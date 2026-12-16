@@ -96,6 +96,15 @@ impl DiceKeyErased {
         }
     }
 
+    /// Whether the key's equality is `EqualityBehavior::PrepareAndCompare`.
+    pub(crate) fn equality_has_prepare(&self) -> bool {
+        match self {
+            DiceKeyErased::Key(k) => k.equality_has_prepare(),
+            // A projection is computed where its base value is, with no cached value at hand.
+            DiceKeyErased::Projection(_) => false,
+        }
+    }
+
     pub(crate) fn hash(&self) -> u64 {
         match self {
             DiceKeyErased::Key(k) => k.hash(),
@@ -147,6 +156,11 @@ impl DiceKeyErased {
                 }
             }
         }
+    }
+
+    /// An equal key in a new allocation.
+    pub(crate) fn reallocated(&self) -> Self {
+        self.as_ref().to_owned()
     }
 
     pub(crate) fn as_ref(&self) -> DiceKeyErasedRef<'_> {
@@ -324,6 +338,8 @@ pub trait DiceKeyDyn: Allocative + Display + Send + Sync + PagableTagged + 'stat
 
     fn equality_is_always_unequal(&self) -> bool;
 
+    fn equality_has_prepare(&self) -> bool;
+
     fn provide<'a>(&'a self, demand: &mut Demand<'a>);
 
     /// Serializes a value associated with this key via the key's `ValueSerialize`.
@@ -380,6 +396,10 @@ where
 
     fn equality_is_always_unequal(&self) -> bool {
         K::equality_behavior().is_always_unequal()
+    }
+
+    fn equality_has_prepare(&self) -> bool {
+        K::equality_behavior().has_prepare()
     }
 
     fn provide<'a>(&'a self, demand: &mut Demand<'a>) {

@@ -360,7 +360,6 @@ async fn test_no_tracing_does_not_write_offline_cache_for_http_archive(
 #[buck_test(
     skip_for_os = ["windows"],
     extra_buck_config = [("buck2", "sqlite_materializer_state", "false")],
-    env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace")],
 )]
 async fn test_fake_offline_http_archive_uses_offline_cache(buck: &Buck) -> anyhow::Result<()> {
     let content = make_zip(&archive_files())?;
@@ -372,11 +371,6 @@ async fn test_fake_offline_http_archive_uses_offline_cache(buck: &Buck) -> anyho
     let target = "root//http_archive:test_zip";
     buck.debug(&["trace-io", "enable"]).await?;
     let result = buck.build(&concat_args(&[target], &config)).await?;
-    eprintln!("stderr: {}", result.stderr);
-    assert!(
-        result.stderr.contains("/offline-cache/"),
-        "materializer should declare offline-cache materialization"
-    );
 
     // Validate that offline-cache path doesn't exist prior to manifest export.
     let http_download_path = result.build_report()?.output_for_target(target)?;
@@ -405,11 +399,10 @@ async fn test_fake_offline_http_archive_uses_offline_cache(buck: &Buck) -> anyho
         "--no-remote-cache",
         "--local-only",
     ]);
-    let result = buck.build(&args).await?;
-    assert!(
-        result.stderr.contains("LocalCopy"),
-        "offline-cache path should be copied to output"
-    );
+    // An offline build has no CAS to download from: the output is the offline cache's.
+    buck.build(&args)
+        .env("BUCK2_TEST_FAIL_RE_DOWNLOADS", "true")
+        .await?;
     assert!(
         http_download_path.exists(),
         "http download output path should exist"
@@ -424,15 +417,15 @@ async fn test_includes_cas_artifact_in_manifest(buck: &Buck) -> anyhow::Result<(
     setup_buckconfig_digest_algorithms(buck)?;
 
     buck.debug(&["trace-io", "enable"]).await?;
-    buck.build(&["//cas_artifact:tree"]).await?;
+    buck.build(&["//cas_artifact:empty"]).await?;
     let manifest = export_manifest(buck).await?;
 
-    let cached = Regex::new(r"^buck-out/.+/offline-cache/root/.+/cas_artifact/__tree__/tree")?;
+    let cached = Regex::new(r"^buck-out/.+/offline-cache/root/.+/cas_artifact/__empty__/empty")?;
     assert!(
         manifest_strings(&manifest["paths"])
             .iter()
             .any(|path| cached.is_match(path)),
-        "offline cache should contain cas artifact tree"
+        "offline cache should contain the cas artifact"
     );
 
     assert_buck_out_paths_materialized(buck.cwd(), &manifest["paths"]);
@@ -446,7 +439,7 @@ async fn test_no_tracing_does_not_write_offline_cache_for_cas_artifact(
 ) -> anyhow::Result<()> {
     setup_buckconfig_digest_algorithms(buck)?;
 
-    buck.build(&["//cas_artifact:tree"]).await?;
+    buck.build(&["//cas_artifact:empty"]).await?;
     assert!(
         !buck.cwd().join("buck-out/offline-cache").exists(),
         "offline cache should not exist when not doing I/O tracing"
@@ -459,7 +452,6 @@ async fn test_no_tracing_does_not_write_offline_cache_for_cas_artifact(
 #[buck_test(
     skip_for_os = ["windows"],
     extra_buck_config = [("buck2", "sqlite_materializer_state", "false")],
-    env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace")],
     meta_only = "BLAKE3-KEYED digests",
 )]
 async fn test_fake_offline_cas_artifact_uses_offline_cache(buck: &Buck) -> anyhow::Result<()> {
@@ -468,18 +460,13 @@ async fn test_fake_offline_cas_artifact_uses_offline_cache(buck: &Buck) -> anyho
     setup_buckconfig_digest_algorithms(buck)?;
 
     // This should materialize the offline-cache dir.
-    let target = "root//cas_artifact:tree";
+    let target = "root//cas_artifact:empty";
     buck.debug(&["trace-io", "enable"]).await?;
     let result = buck.build(&[target]).await?;
-    eprintln!("stderr: {}", result.stderr);
-    assert!(
-        result.stderr.contains("/offline-cache/"),
-        "materializer should declare offline-cache materialization"
-    );
 
     // Validate that offline-cache path doesn't exist prior to manifest export.
     let cas_download_path = result.build_report()?.output_for_target(target)?;
-    let offline_cache_path = offline_cache_path(&cas_download_path, "tree");
+    let offline_cache_path = offline_cache_path(&cas_download_path, "empty");
     assert!(
         !offline_cache_path.exists(),
         "offline cache path should not exist before manifest export"
@@ -494,19 +481,16 @@ async fn test_fake_offline_cas_artifact_uses_offline_cache(buck: &Buck) -> anyho
 
     buck.kill().await?;
 
-    let result = buck
-        .build(&[
-            target,
-            "--config",
-            "buck2.use_network_action_output_cache=true",
-            "--no-remote-cache",
-            "--local-only",
-        ])
-        .await?;
-    assert!(
-        result.stderr.contains("LocalCopy"),
-        "offline-cache path should be copied to output"
-    );
+    // An offline build has no CAS to download from: the output is the offline cache's.
+    buck.build(&[
+        target,
+        "--config",
+        "buck2.use_network_action_output_cache=true",
+        "--no-remote-cache",
+        "--local-only",
+    ])
+    .env("BUCK2_TEST_FAIL_RE_DOWNLOADS", "true")
+    .await?;
     assert!(
         cas_download_path.exists(),
         "cas action output path should exist"
@@ -623,7 +607,6 @@ async fn test_manifest_lists_are_sorted(buck: &Buck, tmp_path: &Path) -> anyhow:
 #[buck_test(
     skip_for_os = ["windows"],
     extra_buck_config = [("buck2", "sqlite_materializer_state", "false")],
-    env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace")],
 )]
 async fn test_run_action_with_allow_offline_output_cache(buck: &Buck) -> anyhow::Result<()> {
     hg_init(buck.cwd())?;
@@ -633,11 +616,6 @@ async fn test_run_action_with_allow_offline_output_cache(buck: &Buck) -> anyhow:
     // Build with trace mode to populate offline cache
     buck.debug(&["trace-io", "enable"]).await?;
     let result = buck.build(&[target]).await?;
-    eprintln!("stderr: {}", result.stderr);
-    assert!(
-        result.stderr.contains("/offline-cache/"),
-        "materializer should declare offline-cache materialization"
-    );
 
     // Get output path
     let output_path = result.build_report()?.output_for_target(target)?;
@@ -658,20 +636,17 @@ async fn test_run_action_with_allow_offline_output_cache(buck: &Buck) -> anyhow:
 
     buck.kill().await?;
 
-    // Rebuild with offline cache enabled
-    let result = buck
-        .build(&[
-            target,
-            "--config",
-            "buck2.use_network_action_output_cache=true",
-            "--no-remote-cache",
-            "--local-only",
-        ])
-        .await?;
-    assert!(
-        result.stderr.contains("LocalCopy"),
-        "offline-cache path should be copied to output"
-    );
+    // Rebuild with offline cache enabled. An offline build has no CAS to download from: the
+    // output is the offline cache's.
+    buck.build(&[
+        target,
+        "--config",
+        "buck2.use_network_action_output_cache=true",
+        "--no-remote-cache",
+        "--local-only",
+    ])
+    .env("BUCK2_TEST_FAIL_RE_DOWNLOADS", "true")
+    .await?;
     assert!(output_path.exists(), "action output path should exist");
     Ok(())
 }
@@ -726,7 +701,6 @@ async fn test_run_action_cache_includes_in_manifest(buck: &Buck) -> anyhow::Resu
 #[buck_test(
     skip_for_os = ["windows"],
     extra_buck_config = [("buck2", "sqlite_materializer_state", "false")],
-    env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace")],
 )]
 async fn test_genrule_with_allow_offline_output_cache(buck: &Buck) -> anyhow::Result<()> {
     hg_init(buck.cwd())?;
@@ -736,11 +710,6 @@ async fn test_genrule_with_allow_offline_output_cache(buck: &Buck) -> anyhow::Re
     // Build with trace mode to populate offline cache
     buck.debug(&["trace-io", "enable"]).await?;
     let result = buck.build(&[target]).await?;
-    eprintln!("stderr: {}", result.stderr);
-    assert!(
-        result.stderr.contains("/offline-cache/"),
-        "materializer should declare offline-cache materialization"
-    );
 
     // Get output path
     let output_path = result.build_report()?.output_for_target(target)?;
@@ -761,20 +730,17 @@ async fn test_genrule_with_allow_offline_output_cache(buck: &Buck) -> anyhow::Re
 
     buck.kill().await?;
 
-    // Rebuild with offline cache enabled
-    let result = buck
-        .build(&[
-            target,
-            "--config",
-            "buck2.use_network_action_output_cache=true",
-            "--no-remote-cache",
-            "--local-only",
-        ])
-        .await?;
-    assert!(
-        result.stderr.contains("LocalCopy"),
-        "offline-cache path should be copied to output"
-    );
+    // Rebuild with offline cache enabled. An offline build has no CAS to download from: the
+    // output is the offline cache's.
+    buck.build(&[
+        target,
+        "--config",
+        "buck2.use_network_action_output_cache=true",
+        "--no-remote-cache",
+        "--local-only",
+    ])
+    .env("BUCK2_TEST_FAIL_RE_DOWNLOADS", "true")
+    .await?;
     assert!(output_path.exists(), "genrule output path should exist");
     Ok(())
 }

@@ -985,12 +985,16 @@ impl<T: Pagable> ArcErase for PagableArc<T> {
         }))
     }
 
-    fn is_unique(&self) -> bool {
-        self.pointer.is_unique()
+    fn strong_count(&self) -> Option<usize> {
+        Some(triomphe::Arc::count(&self.pointer))
     }
 
     fn set_data_key(&self, k: DataKey) {
         self.set_data_key(k);
+    }
+
+    fn keeps_data_key(&self) -> bool {
+        true
     }
 
     fn data_key(&self) -> Option<DataKey> {
@@ -1086,8 +1090,8 @@ impl<T: Pagable> ArcErase for PinnedPagableArc<T> {
         }))
     }
 
-    fn is_unique(&self) -> bool {
-        self.pointer.is_unique()
+    fn strong_count(&self) -> Option<usize> {
+        Some(triomphe::Arc::count(&self.pointer))
     }
 
     fn serialize_inner(

@@ -3,11 +3,6 @@ load("@fbcode//buck2/tests:buck_e2e.bzl", "buck2_core_tests")
 oncall("build_infra")
 
 buck2_core_tests(
-    materializer_variants = [
-        "test_defer_write_actions",
-        "test_write_action_cache",
-        "test_write_cas_probe",
-    ],
     target_extra_attrs = {
         "test_actions": {
             "deps": [
@@ -42,6 +37,17 @@ buck2_core_tests(
                 "ovr_config//os:linux",
                 "ovr_config//os:macos",
             ],
+        },
+        "test_write_minimum_blob_ttl": {
+            "deps": [
+                "fbcode//remote_execution/re_cas_common/grpc/proto:remote_execution-py-no-grpc",
+                "fbsource//third-party/pypi/grpcio:grpcio",
+            ],
+            "env": {
+                "TEST_REPO_DATA": "$(location :test_write_cas_probe_data)/test_write_cas_probe_data",
+            },
+            "require_nano_prelude": True,
+            "skip_for_os": ["darwin", "windows"],
         },
     },
 )

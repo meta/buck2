@@ -22,8 +22,7 @@ use regex::Regex;
 /// The directory of a test's data where golden files usually go.
 pub const GOLDEN_DIRECTORY: &str = "fixtures/";
 
-const UPDATE_HINT: &str =
-    "Re-run test with `-- --env BUCK2_UPDATE_GOLDEN=1` appended to the test command to regenerate the files";
+const UPDATE_HINT: &str = "Re-run test with `-- --env BUCK2_UPDATE_GOLDEN=1` appended to the test command to regenerate the files";
 
 /// Panics unless `output` matches the golden file at `rel_path` in the target's test data source.
 /// With `BUCK2_UPDATE_GOLDEN` set, writes `output` there instead.
@@ -115,7 +114,7 @@ fn golden_at(src: &Path, update: bool, output: &str, rel_path: &str) -> Result<(
     if !rel_path.contains("golden") {
         return Err(format!("Golden path `{rel_path}` must contain `golden`"));
     }
-    // "@generated" is split so that this file is not marked generated itself.
+    // The generated-file marker is split so that this file is not marked generated itself.
     let output = normalize_newlines(&format!(
         "# This file is {}generated, regenerate by re-running test with `-- --env BUCK2_UPDATE_GOLDEN=1` appended to the test command\n\n{output}",
         "@"
@@ -130,8 +129,12 @@ fn golden_at(src: &Path, update: bool, output: &str, rel_path: &str) -> Result<(
         return write().map_err(|e| format!("Writing `{}`: {e}", path.display()));
     }
 
-    let expected = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Golden path `{}` must exist: {e}\n\n{UPDATE_HINT}", path.display()))?;
+    let expected = std::fs::read_to_string(&path).map_err(|e| {
+        format!(
+            "Golden path `{}` must exist: {e}\n\n{UPDATE_HINT}",
+            path.display()
+        )
+    })?;
     if remove_ci_labels(&expected) != remove_ci_labels(&output) {
         let file = path.display().to_string();
         let diff = similar::TextDiff::from_lines(&expected, &output)
@@ -162,7 +165,15 @@ fn split_lines(s: &str) -> Vec<&str> {
     while let Some((i, c)) = chars.next() {
         if matches!(
             c,
-            '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}'
+            '\n' | '\r'
+                | '\x0b'
+                | '\x0c'
+                | '\x1c'
+                | '\x1d'
+                | '\x1e'
+                | '\u{85}'
+                | '\u{2028}'
+                | '\u{2029}'
         ) {
             lines.push(&s[start..i]);
             start = i + c.len_utf8();
@@ -224,10 +235,8 @@ pub fn strip_glog_lines(s: &str) -> String {
 /// allocator configuration, where `MALLOC_CONF` cannot suppress it.
 pub fn strip_jemalloc_invalid_conf(s: &str) -> String {
     static INVALID_CONF: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?m)^[ \t]*<jemalloc>: Invalid conf pair: experimental_infallible_new:true\n?",
-        )
-        .unwrap()
+        Regex::new(r"(?m)^[ \t]*<jemalloc>: Invalid conf pair: experimental_infallible_new:true\n?")
+            .unwrap()
     });
     INVALID_CONF.replace_all(s, "").into_owned()
 }
@@ -415,8 +424,10 @@ pub fn sanitize_build_report(report: &mut serde_json::Value) {
     report.remove("trace_id");
     report.remove("project_root");
     if let Some(serde_json::Value::Object(strings)) = report.get_mut("strings") {
-        let mut values: Vec<serde_json::Value> =
-            std::mem::take(strings).into_iter().map(|(_, v)| v).collect();
+        let mut values: Vec<serde_json::Value> = std::mem::take(strings)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
         values.sort_by_cached_key(|v| sanitize_hashes(v.as_str().unwrap_or_default()));
         // Still shaped like string hashes.
         for (i, value) in values.into_iter().enumerate() {
@@ -483,8 +494,11 @@ mod tests {
 
     #[test]
     fn test_a_plain_change_fails() {
-        let error = check("[\n  \"root//tools:lint\"\n]", "[\n  \"root//tools:fmt\"\n]")
-            .unwrap_err();
+        let error = check(
+            "[\n  \"root//tools:lint\"\n]",
+            "[\n  \"root//tools:fmt\"\n]",
+        )
+        .unwrap_err();
         assert!(error.contains("-  \"root//tools:lint\""), "{error}");
         assert!(error.contains("+  \"root//tools:fmt\""), "{error}");
     }
@@ -500,7 +514,13 @@ mod tests {
 
     #[test]
     fn test_a_lost_dependency_in_a_ci_package_fails() {
-        assert!(check("deps:\n  root//a:a\n  root//ci:lint\n", "deps:\n  root//a:a\n").is_err());
+        assert!(
+            check(
+                "deps:\n  root//a:a\n  root//ci:lint\n",
+                "deps:\n  root//a:a\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]

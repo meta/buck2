@@ -44,14 +44,9 @@ load(
     "@prelude//cxx:cxx_sources.bzl",
     "CxxSrcWithFlags",  # @unused Used as a type
 )
+load("@prelude//cxx:cxx_toolchain_types.bzl", "HeaderMode")
 load("@prelude//cxx:cxx_utility.bzl", "cxx_attrs_get_allow_cache_upload")
-load(
-    "@prelude//cxx:headers.bzl",
-    "CHeader",
-    "HeaderMode",
-    "cxx_attr_headers",
-    "prepare_headers",
-)
+load("@prelude//cxx:headers.bzl", "CHeader", "cxx_attr_headers", "prepare_headers")
 load(
     "@prelude//cxx:link_groups.bzl",
     "get_link_group",
@@ -60,6 +55,7 @@ load(
     "@prelude//cxx:preprocessor.bzl",
     "CPreprocessor",
     "CPreprocessorArgs",
+    "CPreprocessorForTestsInfo",
     "CPreprocessorInfo",  # @unused Used as a type
     "cxx_inherited_preprocessor_infos",
     "cxx_merge_cpreprocessors",
@@ -171,6 +167,8 @@ SwiftCompilationOutput = record(
     exported_pre = field(CPreprocessor),
     # Exported -Swift.h header
     exported_swift_header = field(Artifact),
+    # Internal-inclusive header for the owning target's Clang compilation only.
+    internal_swift_header = field(Artifact | None, None),
     # The umbrella header generated for a mixed module (`__<M>_umbrella__/<M>.h`, when
     # `disable_generated_umbrella_header` is off): the exported header map names it under
     # `<M>/<M>.h`, and `[umbrella-header]` is the one way to build it by label.
@@ -394,6 +392,7 @@ def _get_internal_bridging_header_flags(
     deps_providers: list,
     swift_cxx_flags: list[str],
     framework_search_paths: cmd_args,
+    is_test_target: bool,
 ) -> cmd_args:
     header = getattr(ctx.attrs, "internal_bridging_header", None)
     if header == None:
@@ -401,13 +400,26 @@ def _get_internal_bridging_header_flags(
 
     exported_dep_labels = {dep.label: None for dep in getattr(ctx.attrs, "exported_deps", [])}
     private_deps = [dep for dep in ctx.attrs.deps if dep.label not in exported_dep_labels]
+    # The Swift bridge and underlying Clang module must not see this target's
+    # generated Swift headers: importing one would depend on Swift's own output.
     private_headers = cxx_attr_headers(ctx, get_apple_cxx_headers_layout(ctx))
     private_header_args = cmd_args()
     if private_headers or private_deps:
+        private_preprocessor_infos = cxx_inherited_preprocessor_infos(private_deps)
+        if is_test_target:
+            test_preprocessors = []
+            for dep in private_deps:
+                info = dep.get(CPreprocessorForTestsInfo)
+                if info and ctx.label.name in info.test_names:
+                    test_preprocessors.append(info.own_non_exported_preprocessor)
+            if test_preprocessors:
+                private_preprocessor_infos = [
+                    cxx_merge_cpreprocessors(ctx.actions, test_preprocessors, private_preprocessor_infos),
+                ]
         private_preprocessor_info = _get_pcm_preprocessor_info(
             ctx,
             private_headers,
-            cxx_inherited_preprocessor_infos(private_deps),
+            private_preprocessor_infos,
             "swift-internal-bridging-header-headers",
         )
         private_header_args.add(cmd_args(private_preprocessor_info.set.project_as_args("args"), prepend = "-Xcc"))
@@ -489,6 +501,8 @@ def compile_swift(
     compile_category = SWIFT_COMPILE_CATEGORY,
     compile_swiftmodule_category = SWIFTMODULE_COMPILE_CATEGORY,
     is_macro = False,
+    is_test_target: bool = False,
+    emit_internal_objc_header: bool = False,
 ) -> SwiftCompileResult:
     # If this target imports XCTest we need to pass the search path to its swiftmodule.
     framework_search_paths = cmd_args()
@@ -547,6 +561,7 @@ def compile_swift(
             deps_providers,
             swift_cxx_flags,
             framework_search_paths,
+            is_test_target,
         )
     shared_flags, swift_module_map_artifact = _get_shared_flags(
         ctx = ctx,
@@ -565,6 +580,9 @@ def compile_swift(
 
     if not srcs:
         return SwiftCompileResult(swift_compilation = None, objc_swift_interface = objc_swift_interface_info, swiftinterface = None, ast = None)
+
+    if emit_internal_objc_header and ctx.attrs.swift_compilation_mode != "wmo":
+        fail('enable_internal_swift_objc_header requires swift_compilation_mode = "wmo"')
 
     # Content-based path hashing and Swift incremental compilation are incompatible.
     if uses_content_based_paths and should_build_swift_incrementally(ctx):
@@ -609,6 +627,12 @@ def compile_swift(
             output_ast,
         )
 
+    public_module_flags = shared_flags
+    internal_swift_header = None
+    if emit_internal_objc_header:
+        public_module_flags = cmd_args(shared_flags, "-Xfrontend", "-emit-clang-header-min-access", "-Xfrontend", "public")
+        internal_swift_header = _compile_internal_objc_header(ctx, toolchain, shared_flags, srcs, module_name)
+
     # When compiling with WMO or incremental with split actions enabled, we compile
     # the swiftmodule separately. In pure incremental mode, we generate the swiftmodule
     # as part of the compile action to make use of incrementality.
@@ -616,7 +640,7 @@ def compile_swift(
         _compile_swiftmodule(
             ctx,
             toolchain,
-            shared_flags,
+            public_module_flags,
             srcs,
             output_swiftmodule,
             output_header,
@@ -712,6 +736,13 @@ def compile_swift(
         # The modulemap and headers excluding the Swift header
         clang_debug_artifacts.append(exported_objc_modulemap_pp_info.modulemap_artifact)
 
+    if swift_module_map_artifact and toolchain.provide_swift_debug_info:
+        # The Swift module map names the Clang modules the module was compiled
+        # against, which a debugger needs on disk to evaluate expressions in
+        # it. Not in the Swift debug info, whose artifacts the linker adds to
+        # the Swift AST section.
+        clang_debug_artifacts.append(swift_module_map_artifact)
+
     # Pass up the swiftmodule paths for this module and its exported_deps
     return SwiftCompileResult(
         swift_compilation = SwiftCompilationOutput(
@@ -732,6 +763,7 @@ def compile_swift(
             pre = pre,
             exported_pre = exported_pp_info,
             exported_swift_header = exported_swift_header.artifact,
+            internal_swift_header = internal_swift_header,
             generated_umbrella_header = generated_umbrella_header.artifact if generated_umbrella_header else None,
             argsfiles = object_output.argsfiles,
             swift_debug_info = extract_and_merge_swift_debug_infos(ctx, deps_providers, [output_swiftmodule]),
@@ -751,6 +783,38 @@ def compile_swift(
         swiftinterface = output_swiftinterface,
         ast = output_ast,
     )
+
+def _compile_internal_objc_header(
+    ctx: AnalysisContext, toolchain: SwiftToolchainInfo, shared_flags: cmd_args, srcs: list[CxxSrcWithFlags], module_name: str
+) -> Artifact:
+    output = ctx.actions.declare_output(
+        "__swift_internal_objc_header__/" + module_name + "-Swift-Internal.h",
+        has_content_based_path = get_uses_content_based_paths(ctx),
+    )
+    flags = cmd_args(
+        shared_flags,
+        _swiftmodule_flags(ctx, wmo = True, library_evolution = _should_compile_with_evolution(ctx)),
+        "-Xfrontend",
+        "-emit-clang-header-min-access",
+        "-Xfrontend",
+        "internal",
+    )
+    _compile_with_argsfile(
+        ctx = ctx,
+        category = "swift_internal_objc_header",
+        shared_flags = flags,
+        srcs = srcs,
+        additional_flags = cmd_args(
+            # Select a non-codegen driver action; header emission is a supplementary output.
+            "-typecheck",
+            "-emit-objc-header",
+            "-emit-objc-header-path",
+            output.as_output(),
+            include_path_for_relative_module_map_paths(ctx),
+        ),
+        toolchain = toolchain,
+    )
+    return output
 
 def _compile_swiftinterface(
     ctx: AnalysisContext, toolchain: SwiftToolchainInfo, shared_flags: cmd_args, srcs: list[CxxSrcWithFlags], output_swiftinterface: Artifact
@@ -939,6 +1003,16 @@ def _compile_dynamic_thunk(
         compile_argsfile = argsfile.file,
     )
 
+def _swiftmodule_flags(ctx: AnalysisContext, wmo: bool, library_evolution: bool) -> cmd_args:
+    flags = cmd_args("-disable-cmo")
+    if ctx.attrs.swift_module_skip_function_bodies:
+        flags.add("-Xfrontend", "-experimental-skip-non-inlinable-function-bodies-without-types")
+    if wmo:
+        flags.add("-wmo")
+    if library_evolution:
+        flags.add("-enable-library-evolution")
+    return flags
+
 # We use separate actions for swiftmodule and object file output. This
 # improves build parallelism at the cost of duplicated work, but by disabling
 # type checking in function bodies the swiftmodule compilation can be done much
@@ -958,8 +1032,10 @@ def _compile_swiftmodule(
     # we are not emitting library evolution outputs (which require WMO).
     build_swiftmodule_incrementally = should_build_swiftmodule_incrementally(ctx) and swift_framework_output == None
 
-    argfile_cmd = cmd_args(shared_flags)
-    argfile_cmd.add("-disable-cmo")
+    argfile_cmd = cmd_args(
+        shared_flags,
+        _swiftmodule_flags(ctx, wmo = not build_swiftmodule_incrementally, library_evolution = swift_framework_output != None),
+    )
 
     # Shared between WMO and incremental swiftmodule actions: emit the
     # `.swiftmodule` + generated ObjC header, set up the include path for
@@ -974,11 +1050,6 @@ def _compile_swiftmodule(
         output_swiftmodule.as_output(),
     )
     cmd.add(include_path_for_relative_module_map_paths(ctx))
-    if ctx.attrs.swift_module_skip_function_bodies:
-        argfile_cmd.add([
-            "-Xfrontend",
-            "-experimental-skip-non-inlinable-function-bodies-without-types",
-        ])
 
     output_file_map = {}
     incremental_artifacts = None
@@ -992,31 +1063,23 @@ def _compile_swiftmodule(
         incremental_artifacts = IncrementalCompilationInput(
             depfiles = incremental_compilation_output.depfiles,
             swiftdeps = incremental_compilation_output.swiftdeps,
-            swiftdoc = None,
+            swiftdoc = incremental_compilation_output.swiftdoc,
         )
-    else:
-        argfile_cmd.add([
-            "-wmo",
+    elif swift_framework_output:
+        cmd.add([
+            "-emit-module-interface",
+            "-emit-module-interface-path",
+            swift_framework_output.swiftinterface.as_output(),
+            "-emit-private-module-interface-path",
+            swift_framework_output.private_swiftinterface.as_output(),
+            # Module verification fails here as the clang modules
+            # are not loaded correctly.
+            "-no-verify-emitted-module-interface",
         ])
 
-        if swift_framework_output:
-            argfile_cmd.add([
-                "-enable-library-evolution",
-            ])
-            cmd.add([
-                "-emit-module-interface",
-                "-emit-module-interface-path",
-                swift_framework_output.swiftinterface.as_output(),
-                "-emit-private-module-interface-path",
-                swift_framework_output.private_swiftinterface.as_output(),
-                # Module verification fails here as the clang modules
-                # are not loaded correctly.
-                "-no-verify-emitted-module-interface",
-            ])
-
-            # There is no driver flag to specify the swiftdoc output path
-            # TODO: use an output file map for this.
-            cmd.add(cmd_args(hidden = swift_framework_output.swiftdoc.as_output()))
+        # There is no driver flag to specify the swiftdoc output path
+        # TODO: use an output file map for this.
+        cmd.add(cmd_args(hidden = swift_framework_output.swiftdoc.as_output()))
 
     dep_files = {}
     # With -skip-incremental-output the output_file_map is an output, so we
@@ -1452,6 +1515,9 @@ def _get_shared_flags(
         # you cannot nest sandbox actions.
         # https://github.com/swiftlang/swift/pull/70079
         "-disable-sandbox",
+        # Nothing consumes the swiftsourceinfo, and it records absolute source
+        # paths, so it is never declared as an output.
+        "-avoid-emit-module-source-info",
     )
 
     if parse_as_library:
@@ -1750,7 +1816,7 @@ def get_swift_pcm_uncompile_info(
         return SwiftPCMUncompiledInfo(
             clang_importer_args = clang_importer_args,
             exported_clang_importer_args = exported_clang_importer_args,
-            exported_deps = _exported_deps(ctx),
+            exported_deps = get_swift_exported_deps(ctx),
             is_transient = not ctx.attrs.modular or not exported_pre,
             modulemap_artifact = exported_pre.modulemap_artifact if exported_pre else None,
             name = get_module_name(ctx),
@@ -1797,7 +1863,7 @@ def get_swift_dependency_info(
     is_macro: bool,
     swift_ast_dump_artifacts: list[Artifact] = [],
 ) -> SwiftDependencyInfo:
-    exported_deps = _exported_deps(ctx)
+    exported_deps = get_swift_exported_deps(ctx)
 
     if output_module:
         compiled_info = SwiftCompiledModuleInfo(
@@ -1988,11 +2054,12 @@ def _create_objc_swift_interface(ctx: AnalysisContext, shared_flags: cmd_args, m
         ],
     )
 
-def _exported_deps(ctx) -> list[Dependency]:
+def get_swift_exported_deps(ctx: AnalysisContext) -> list[Dependency]:
+    """Return direct deps whose headers the target re-exports to dependents."""
+    exported_deps = getattr(ctx.attrs, "exported_deps", [])
     if ctx.attrs.reexport_all_header_dependencies:
-        return getattr(ctx.attrs, "exported_deps", []) + ctx.attrs.deps
-    else:
-        return getattr(ctx.attrs, "exported_deps", [])
+        return exported_deps + ctx.attrs.deps
+    return exported_deps
 
 def _should_compile_with_evolution(ctx) -> bool:
     if ctx.attrs.enable_library_evolution != None:

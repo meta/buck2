@@ -7,7 +7,7 @@
 # above-listed licenses.
 
 load("@prelude//cxx:cxx_context.bzl", "get_cxx_toolchain_info")
-load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "LinkerInfo")
+load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "LinkerInfo", "LinkerType")
 load(
     "@prelude//cxx:linker.bzl",
     "get_default_shared_library_name",
@@ -26,9 +26,8 @@ load(
 load(":dep_context.bzl", "DepCollectionContext")
 load(
     ":link_info.bzl",
-    "RustCrateIdentities",
-    "crate_identities",
-    "resolve_deps",
+    "RustCrateDeps",
+    "crate_deps",
 )
 load(
     ":rust_toolchain.bzl",
@@ -36,12 +35,7 @@ load(
     "RustToolchainInfo",
     "get_rust_arch_toolchain_info",
 )
-load(
-    ":sources.bzl",
-    "RustSources",
-    "RustSourcesTSet",
-    "symlinked_srcs",
-)
+load(":sources.bzl", "symlinked_srcs")
 
 # Struct for sharing common args between rustc and rustdoc
 # (rustdoc just relays bunch of the same args to rustc when trying to gen docs)
@@ -79,8 +73,8 @@ CompileContext = record(
     # keyed by the environment's origin. A record field cannot be reassigned,
     # so the memo lives in a dict even while "rustc" is its only key.
     processed_env = field(dict[str, tuple]),
-    # This crate and its transitive Rust dependencies, other than proc macros and doc deps.
-    crate_identities = field(RustCrateIdentities),
+    # For `dep_ctx`, so without the doc deps.
+    crate_deps = field(RustCrateDeps),
     cxx_toolchain_info = field(CxxToolchainInfo),
     dep_ctx = field(DepCollectionContext),
     exec_is_windows = field(bool),
@@ -99,8 +93,6 @@ CompileContext = record(
     soname = field(str | None),
     # Symlink root containing all sources.
     symlinked_srcs = field(Artifact),
-    # All sources of transitive Rust dependencies, not including doc dependencies.
-    transitive_srcs = field(RustSourcesTSet),
     # Linker args to pass the linker wrapper to rustc.
     sysroot_args = field(cmd_args),
     toolchain_info = field(RustToolchainInfo),
@@ -131,16 +123,12 @@ def compile_context(ctx: AnalysisContext, binary: bool = False) -> CompileContex
         linker_deps = toolchain_info.linker_deps,
     )
 
-    transitive_srcs = ctx.actions.tset(
-        RustSourcesTSet,
-        value = srcs,
-        children = [d.dep[RustSources].tset for d in resolve_deps(ctx, dep_ctx) if RustSources in d.dep],
-    )
-
     # When we pass explicit sysroot deps, we need to override the default
     # sysroot to avoid accidentally linking against the prebuilt sysroot libs
     # provided by the toolchain.
     if toolchain_info.explicit_sysroot_deps:
+        if not toolchain_info.nightly_features:
+            fail("Explicit sysroot deps are passed with unstable `--extern` modifiers and require a toolchain with `nightly_features = True`")
         # Construct an empty sysroot dir with the similar structure as the real one
         # in order to appease rustc. For instance, even with -Zexternal-clangrt, rustc will emit a
         # -L{sysroot}/lib/rustlib/{target}/lib on the link line, which will fail if the sysroot dir is empty.
@@ -151,7 +139,7 @@ def compile_context(ctx: AnalysisContext, binary: bool = False) -> CompileContex
             },
             has_content_based_path = True,
         )
-        sysroot_args = cmd_args("--sysroot=", empty_sysroot, delimiter = "")
+        sysroot_args = cmd_args(cmd_args("--sysroot=", empty_sysroot, delimiter = ""), "-Zunstable-options")
     elif toolchain_info.sysroot_path:
         sysroot_args = cmd_args("--sysroot=", toolchain_info.sysroot_path, delimiter = "")
     else:
@@ -167,7 +155,7 @@ def compile_context(ctx: AnalysisContext, binary: bool = False) -> CompileContex
         dependency_args = {},
         crate_map_args = {},
         processed_env = {},
-        crate_identities = crate_identities(ctx, dep_ctx),
+        crate_deps = crate_deps(ctx, dep_ctx),
         cxx_toolchain_info = cxx_toolchain_info,
         dep_ctx = dep_ctx,
         exec_is_windows = exec_is_windows,
@@ -177,7 +165,6 @@ def compile_context(ctx: AnalysisContext, binary: bool = False) -> CompileContex
         path_sep = path_sep,
         soname = _attr_soname(ctx),
         symlinked_srcs = srcs,
-        transitive_srcs = transitive_srcs,
         sysroot_args = sysroot_args,
         toolchain_info = toolchain_info,
         arch_toolchain_info = arch_toolchain_info,
@@ -213,11 +200,17 @@ def _linker(ctx: AnalysisContext, linker_info: LinkerInfo, binary: bool = False)
     linker_flags = ctx.attrs.linker_flags
     if getattr(ctx.attrs, "_generated_build_info_enabled", False):
         linker_flags = strip_build_info_linker_flags(linker_flags)
+    linker = linker_info.linker
+    if linker_info.type == LinkerType("windows"):
+        linker = cmd_args(
+            ctx.attrs._rust_internal_tools_toolchain[RustInternalToolsInfo].link_stable_symbols,
+            linker,
+        )
     return cmd_script(
         actions = ctx.actions,
         name = "linker_wrapper",
         cmd = cmd_args(
-            linker_info.linker,
+            linker,
             get_link_flags_for_reproducible_build(linker_info.type),
             linker_info.linker_flags or [],
             # For "binary" rules, add C++ toolchain binary-specific linker flags.

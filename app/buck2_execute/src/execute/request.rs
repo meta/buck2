@@ -369,6 +369,10 @@ pub struct CommandExecutionRequest {
     timeout: Option<Duration>,
     pub executor_preference: ExecutorPreference,
     host_sharing_requirements: Arc<HostSharingRequirements>,
+    /// When this command waits for local permits, it goes behind commands with a smaller value;
+    /// see `HostSharingBroker::acquire_with_priority`. `None` bypasses the priority gate and is
+    /// prioritized ahead of waiting prioritized commands.
+    local_priority: Option<u64>,
     // Used to disable the low pass filter for concurrent local actions. Enabled by default
     low_pass_filter: bool,
     /// Working directory, relative to the project root.
@@ -377,6 +381,8 @@ pub struct CommandExecutionRequest {
     /// overlap stderr download with output downloads, which might be marginally useful to improve
     /// latency.
     prefetch_lossy_stderr: bool,
+    /// Whether stderr is printed when the command succeeds, to every user.
+    always_print_stderr: bool,
     /// Whether to cleanup outputs
     pub outputs_cleanup: bool,
     /// What environment variables to inherit from the Buck2 daemon.
@@ -444,9 +450,11 @@ impl CommandExecutionRequest {
             timeout: None,
             executor_preference: ExecutorPreference::Default,
             host_sharing_requirements: Arc::new(HostSharingRequirements::default()),
+            local_priority: None,
             low_pass_filter: true,
             working_directory: ProjectRelativePathBuf::default(),
             prefetch_lossy_stderr: false,
+            always_print_stderr: false,
             outputs_cleanup: true,
             local_environment_inheritance: None,
             force_full_hybrid_if_capable: false,
@@ -509,6 +517,11 @@ impl CommandExecutionRequest {
         self
     }
 
+    pub fn with_local_priority(mut self, local_priority: Option<u64>) -> Self {
+        self.local_priority = local_priority;
+        self
+    }
+
     pub fn with_low_pass_filter(mut self, low_pass_filter: bool) -> Self {
         self.low_pass_filter = low_pass_filter;
         self
@@ -521,6 +534,11 @@ impl CommandExecutionRequest {
 
     pub fn with_prefetch_lossy_stderr(mut self, prefetch_lossy_stderr: bool) -> Self {
         self.prefetch_lossy_stderr = prefetch_lossy_stderr;
+        self
+    }
+
+    pub fn with_always_print_stderr(mut self, always_print_stderr: bool) -> Self {
+        self.always_print_stderr = always_print_stderr;
         self
     }
 
@@ -542,8 +560,8 @@ impl CommandExecutionRequest {
         self.prefetch_lossy_stderr
     }
 
-    pub fn outputs_cleanup(&self) -> bool {
-        self.outputs_cleanup
+    pub fn always_print_stderr(&self) -> bool {
+        self.always_print_stderr
     }
 
     pub fn all_args(&self) -> impl Iterator<Item = &String> {
@@ -606,6 +624,10 @@ impl CommandExecutionRequest {
 
     pub fn host_sharing_requirements(&self) -> &HostSharingRequirements {
         &self.host_sharing_requirements
+    }
+
+    pub fn local_priority(&self) -> Option<u64> {
+        self.local_priority
     }
 
     pub fn low_pass_filter(&self) -> bool {
@@ -829,26 +851,6 @@ impl CommandExecutionOutputRef<'_> {
         match self {
             Self::BuildArtifact { path, output_type } => Ok(ResolvedCommandExecutionOutput {
                 path: fs.resolve_build(path, content_hash)?,
-                create: OutputCreationBehavior::Parent,
-                output_type: *output_type,
-            }),
-            Self::TestPath { path, create } => Ok(ResolvedCommandExecutionOutput {
-                path: fs.buck_out_path_resolver().resolve_test(path),
-                create: *create,
-                output_type: OutputType::FileOrDirectory,
-            }),
-        }
-    }
-
-    /// Same as `resolve`, but the underlying output path that is returned uses the
-    /// configuration hash regardless of whether the output is content-based or not.
-    pub fn resolve_configuration_hash_path(
-        &self,
-        fs: &ArtifactFs,
-    ) -> buck2_error::Result<ResolvedCommandExecutionOutput> {
-        match self {
-            Self::BuildArtifact { path, output_type } => Ok(ResolvedCommandExecutionOutput {
-                path: fs.resolve_build_configuration_hash_path(path)?,
                 create: OutputCreationBehavior::Parent,
                 output_type: *output_type,
             }),

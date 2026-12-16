@@ -80,7 +80,7 @@ use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::list::AllocList;
 use starlark::values::tuple::AllocTuple;
 
@@ -94,9 +94,10 @@ use crate::resolved_dynamic_value::StarlarkResolvedDynamicValue;
 
 /// The materialized inputs of a dynamic action, by artifact.
 pub type ArtifactValues<'v> =
-    ValueOf<'v, DictType<StarlarkArtifactView<'v>, StarlarkArtifactValue>>;
+    ValueOf<'v, StarlarkDict<'v, StarlarkArtifactView<'v>, StarlarkArtifactValue>>;
 /// The outputs of a dynamic action, declared on its own registry, by the artifact they stand for.
-pub type Outputs<'v> = ValueOf<'v, DictType<StarlarkArtifactView<'v>, StarlarkArtifactView<'v>>>;
+pub type Outputs<'v> =
+    ValueOf<'v, StarlarkDict<'v, StarlarkArtifactView<'v>, StarlarkArtifactView<'v>>>;
 
 pub enum DynamicLambdaArgs<'v> {
     OldPositional {
@@ -372,7 +373,7 @@ pub async fn prepare_and_execute_lambda(
     // materialize any of them. However that is how we execute *all* local actions so in
     // the grand scheme of things that's probably not a huge deal.
     let all_artifact_group_values =
-        ensure_artifacts_built(&lambda.value().static_fields.artifact_values, ctx).await?;
+        ensure_artifacts_built(lambda.value().static_fields().artifact_values(), ctx).await?;
     let ensured_artifacts: BuckMutInsertionMap<_, _> = all_artifact_group_values
         .iter()
         .flat_map(|x| x.iter())
@@ -398,7 +399,7 @@ pub async fn prepare_and_execute_lambda(
                         async |ctx| materialize_inputs(&ensured_artifacts, ctx).await,
                         async |ctx| {
                             resolve_dynamic_values(
-                                &lambda.value().static_fields.dynamic_values,
+                                lambda.value().static_fields().dynamic_values(),
                                 ctx,
                             )
                             .await
@@ -466,7 +467,7 @@ async fn materialize_inputs(
     ctx: &mut DiceComputations<'_>,
 ) -> buck2_error::Result<(InputArtifactsMaterialized, ReadLease)> {
     if ensured_artifacts.is_empty() {
-        return Ok((InputArtifactsMaterialized(()), ReadLease::noop()));
+        return Ok((InputArtifactsMaterialized(()), ReadLease::empty()));
     }
 
     let artifact_fs = ctx.get_artifact_fs().await?;
@@ -802,7 +803,7 @@ pub fn dynamic_lambda_ctx_data<'v>(
     let dynamic_lambda = dynamic_lambda.add_to_heap(env.heap());
 
     let mut registry = AnalysisRegistry::new_from_owner_and_deferred(
-        dynamic_lambda.static_fields.execution_platform.dupe(),
+        dynamic_lambda.static_fields().execution_platform.dupe(),
         DeferredHolderKey::DynamicLambda(self_key),
     )?;
 
@@ -814,8 +815,8 @@ pub fn dynamic_lambda_ctx_data<'v>(
                 artifact_fs,
                 env.heap(),
             )?;
-            let outputs = outputs(&dynamic_lambda.outputs, &mut registry, env.heap())?;
-            if !dynamic_lambda.static_fields.dynamic_values.is_empty() {
+            let outputs = outputs(dynamic_lambda.outputs(), &mut registry, env.heap())?;
+            if !dynamic_lambda.static_fields().dynamic_values().is_empty() {
                 return Err(internal_error!(
                     "Non-empty `dynamic_value` for `dynamic_output`"
                 ));

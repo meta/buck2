@@ -41,7 +41,6 @@ use buck2_build_api::deferred::calculation::DeferredHolder;
 use buck2_build_api::deferred::calculation::EVAL_ANON_TARGET;
 use buck2_build_api::deferred::calculation::GET_PROMISED_ARTIFACT;
 use buck2_build_api::interpreter::rule_defs::context::AnalysisContext;
-use buck2_build_api::interpreter::rule_defs::context::PromisesRun;
 use buck2_build_api::interpreter::rule_defs::plugins::AnalysisPlugins;
 use buck2_build_api::interpreter::rule_defs::provider::collection::ProviderCollection;
 use buck2_build_signals::env::WaitingData;
@@ -112,7 +111,7 @@ use starlark::values::Trace;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::string::StarlarkStr;
 
 use crate::anon_promises::AnonPromises;
@@ -246,7 +245,7 @@ impl BuildSignalsNodeKeyImpl for AnonTargetKey {
 }
 
 impl AnonTargetKey {
-    pub(crate) fn downcast(key: Arc<dyn BaseDeferredKeyDyn>) -> buck2_error::Result<Self> {
+    fn downcast(key: Arc<dyn BaseDeferredKeyDyn>) -> buck2_error::Result<Self> {
         Ok(AnonTargetKey(
             key.into_any()
                 .downcast()
@@ -259,7 +258,7 @@ impl AnonTargetKey {
         execution_platform: &ExecutionPlatformResolution,
         uses_execution_groups: bool,
         rule: ValueTyped<'v, FrozenStarlarkRuleCallable<'v>>,
-        attributes: ValueOf<'v, DictType<StarlarkStr, Value<'v>>>,
+        attributes: ValueOf<'v, StarlarkDict<'v, StarlarkStr, Value<'v>>>,
     ) -> buck2_error::Result<(
         Arc<StarlarkRuleType>,
         TargetLabel,
@@ -333,7 +332,7 @@ impl AnonTargetKey {
         execution_platform: &ExecutionPlatformResolution,
         uses_execution_groups: bool,
         rule: ValueTyped<'v, FrozenStarlarkRuleCallable<'v>>,
-        attributes: ValueOf<'v, DictType<StarlarkStr, Value<'v>>>,
+        attributes: ValueOf<'v, StarlarkDict<'v, StarlarkStr, Value<'v>>>,
         owner_key: &BaseDeferredKey,
     ) -> buck2_error::Result<Self> {
         let (rule_type, name, attrs, exec_cfg) = Self::prepare_anon_target_data(
@@ -348,17 +347,11 @@ impl AnonTargetKey {
             BaseDeferredKey::AnonTarget(anon) => anon.global_cfg_options(),
             BaseDeferredKey::BxlLabel(bxl) => bxl.0.global_cfg_options(),
         };
-        let anon_target = match (&rule_type.path, global_cfg_options) {
-            (BzlOrBxlPath::Bzl(_), _) => {
-                AnonTarget::new(rule_type, name, attrs, exec_cfg, AnonTargetVariant::Bzl)
+        let variant = match (&rule_type.path, global_cfg_options) {
+            (BzlOrBxlPath::Bzl(_), _) => AnonTargetVariant::Bzl,
+            (BzlOrBxlPath::Bxl(_), Some(global_cfg_options)) => {
+                AnonTargetVariant::Bxl(global_cfg_options)
             }
-            (BzlOrBxlPath::Bxl(_), Some(global_cfg_options)) => AnonTarget::new(
-                rule_type,
-                name,
-                attrs,
-                exec_cfg,
-                AnonTargetVariant::Bxl(global_cfg_options),
-            ),
             (BzlOrBxlPath::Bxl(bxl_file_path), None) => {
                 return Err(internal_error!(
                     "Bxl anon target defined at {} must have global configuration options.",
@@ -367,7 +360,9 @@ impl AnonTargetKey {
             }
         };
 
-        Ok(Self(Arc::new(anon_target)))
+        Ok(Self(AnonTarget::intern_new(
+            rule_type, name, attrs, exec_cfg, variant,
+        )))
     }
 
     /// We need to parse a TargetLabel from a String, but it doesn't matter if the pieces aren't
@@ -437,16 +432,6 @@ impl AnonTargetKey {
         dice: &mut DiceComputations<'d>,
     ) -> buck2_error::Result<&'d AnalysisResult> {
         dice.compute(self).await?.as_ref().duped_err()
-    }
-
-    /// Like [`Self::resolve`], also returning the key allocation DICE holds
-    /// for this anon target, shared by all its requesters.
-    pub(crate) async fn resolve_with_key<'d>(
-        &self,
-        dice: &mut DiceComputations<'d>,
-    ) -> buck2_error::Result<(Arc<AnonTargetKey>, &'d AnalysisResult)> {
-        let (key, result) = dice.compute_with_key(self).await?;
-        Ok((key, result.as_ref().duped_err()?))
     }
 
     fn run_analysis<'a>(
@@ -590,10 +575,7 @@ impl AnonTargetKey {
                 Ok((ctx, list_res))
             })?;
 
-            let PromisesRun {
-                split_instants,
-                requested_anon_targets,
-            } = ctx
+            let split_instants = ctx
                 .actions
                 .run_promises(&mut RunAnonPromisesAccessorPair(&mut reentrant_eval, dice))
                 .await?;
@@ -639,7 +621,6 @@ impl AnonTargetKey {
                         num_declared_actions,
                         num_declared_artifacts,
                         validations,
-                        requested_anon_targets,
                         RuleType::Starlark(self.0.rule_type().dupe()),
                     )?,
                     split_instants,
@@ -738,7 +719,7 @@ impl<'v> AnonTargetsRegistry<'v> {
     pub(crate) fn anon_target_key(
         &self,
         rule: ValueTyped<'v, FrozenStarlarkRuleCallable<'v>>,
-        attributes: ValueOf<'v, DictType<StarlarkStr, Value<'v>>>,
+        attributes: ValueOf<'v, StarlarkDict<'v, StarlarkStr, Value<'v>>>,
         owner_key: &BaseDeferredKey,
         execution_group: Option<&ExecutionGroup>,
     ) -> buck2_error::Result<AnonTargetKey> {

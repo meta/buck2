@@ -14,9 +14,7 @@ use std::hash::Hasher;
 use allocative::Allocative;
 use buck2_core::bxl::BxlFilePath;
 use buck2_core::bzl::ImportPath;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
-use buck2_core::cells::name::CellName;
 use dupe::Dupe;
 use pagable::Pagable;
 use starlark::collections::Equivalent;
@@ -55,28 +53,13 @@ impl Equivalent<OwnedStarlarkModulePath> for StarlarkModulePath<'_> {
 }
 
 impl<'a> StarlarkModulePath<'a> {
-    pub fn unpack_load_file(&self) -> Option<&'a ImportPath> {
-        match self {
-            Self::LoadFile(p) => Some(p),
-            _ => None,
-        }
-    }
-
-    pub fn cell(&self) -> CellName {
-        match self {
-            StarlarkModulePath::LoadFile(l) => l.cell(),
-            StarlarkModulePath::BxlFile(b) => b.cell(),
-            StarlarkModulePath::JsonFile(j) => j.cell(),
-            StarlarkModulePath::TomlFile(t) => t.cell(),
-        }
-    }
-
-    pub fn build_file_cell(&self) -> BuildFileCell {
-        match self {
-            StarlarkModulePath::LoadFile(l) => l.build_file_cell(),
-            StarlarkModulePath::BxlFile(b) => b.build_file_cell(),
-            StarlarkModulePath::JsonFile(j) => j.build_file_cell(),
-            StarlarkModulePath::TomlFile(t) => t.build_file_cell(),
+    /// The module that a `load()` of `path` names: data for a `.json` or `.toml` file, and
+    /// Starlark for any other file.
+    pub fn for_import(path: &'a ImportPath) -> Self {
+        match path.path().path().extension() {
+            Some("json") => Self::JsonFile(path),
+            Some("toml") => Self::TomlFile(path),
+            _ => Self::LoadFile(path),
         }
     }
 
@@ -126,6 +109,11 @@ impl StrongHash for OwnedStarlarkModulePath {
 }
 
 impl OwnedStarlarkModulePath {
+    /// See [`StarlarkModulePath::for_import`].
+    pub fn for_import(path: ImportPath) -> Self {
+        StarlarkModulePath::for_import(&path).to_owned()
+    }
+
     pub fn new(path: StarlarkModulePath<'_>) -> Self {
         match path {
             StarlarkModulePath::LoadFile(p) => Self::LoadFile(p.clone()),

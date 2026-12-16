@@ -12,8 +12,6 @@ use allocative::Allocative;
 use derive_more::Display;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
@@ -47,21 +45,10 @@ pub struct StarlarkRequiredTestLocalResource {
 
 starlark_simple_value!(StarlarkRequiredTestLocalResource);
 
-starlark::methods_static!(
-    REQUIRED_TEST_LOCAL_RESOURCE_METHODS = required_test_local_resource_methods
-);
-
 #[starlark_value(type = "RequiredTestLocalResource")]
 impl<'v> StarlarkValue<'v> for StarlarkRequiredTestLocalResource {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(REQUIRED_TEST_LOCAL_RESOURCE_METHODS.methods())
-    }
-}
-
-#[starlark_module]
-pub fn register_required_test_local_resource(builder: &mut GlobalsBuilder) {
-    #[starlark(as_type = StarlarkRequiredTestLocalResource)]
-    fn RequiredTestLocalResource<'v>(
+    #[starlark(constructor)]
+    fn RequiredTestLocalResource(
         #[starlark(require = pos)] name: &str,
         #[starlark(require = named, default = true)] listing: bool,
         #[starlark(require = named, default = true)] execution: bool,
@@ -82,25 +69,26 @@ pub fn register_required_test_local_resource(builder: &mut GlobalsBuilder) {
             },
         ))
     }
-}
 
-#[starlark_module]
-fn required_test_local_resource_methods(builder: &mut MethodsBuilder) {
     #[starlark(attribute)]
     /// Local resource type
-    fn name<'v>(this: &'v StarlarkRequiredTestLocalResource) -> starlark::Result<&'v str> {
+    fn name(this: &'v StarlarkRequiredTestLocalResource) -> starlark::Result<&'v str> {
         Ok(&this.name)
     }
 
     #[starlark(attribute)]
     /// Is this resource type needed for test listing?
-    fn listing<'v>(this: &'v StarlarkRequiredTestLocalResource) -> starlark::Result<bool> {
+    fn listing(this: &'v StarlarkRequiredTestLocalResource) -> starlark::Result<bool> {
         Ok(this.listing)
     }
 
     #[starlark(attribute)]
     /// Is this resource type needed for test execution?
-    fn execution<'v>(this: &'v StarlarkRequiredTestLocalResource) -> starlark::Result<bool> {
+    fn execution(this: &'v StarlarkRequiredTestLocalResource) -> starlark::Result<bool> {
         Ok(this.execution)
     }
+}
+
+pub fn register_required_test_local_resource(builder: &mut GlobalsBuilder) {
+    builder.type_symbol::<StarlarkRequiredTestLocalResource>();
 }

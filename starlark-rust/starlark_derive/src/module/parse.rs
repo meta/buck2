@@ -17,7 +17,6 @@
 
 mod fun;
 
-use dupe::Dupe;
 use syn::Attribute;
 use syn::Expr;
 use syn::ExprLit;
@@ -32,76 +31,18 @@ use syn::Stmt;
 use syn::Type;
 use syn::TypeReference;
 use syn::Visibility;
-use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::token::Comma;
 
 use crate::module::parse::fun::parse_fun;
+use crate::module::parse::fun::parse_member;
 use crate::module::typ::StarConst;
 use crate::module::typ::StarGenerics;
 use crate::module::typ::StarModule;
 use crate::module::typ::StarStmt;
-use crate::module::typ::StarTypeEntry;
+use crate::module::typ::StarTable;
 use crate::module::util::is_type_name;
 
-#[derive(Debug, Copy, Clone, Dupe, PartialEq, Eq)]
-pub(crate) enum ModuleKind {
-    Globals,
-    Methods,
-}
-
-impl ModuleKind {
-    pub(crate) fn statics_macro_name(self) -> &'static str {
-        match self {
-            ModuleKind::Globals => "globals_static",
-            ModuleKind::Methods => "methods_static",
-        }
-    }
-}
-
-/// Parse a single entry in `#[starlark_types(RustType as StarlarkName)]`
-/// or `#[starlark_types(RustType as StarlarkName no_docs)]`.
-impl syn::parse::Parse for StarTypeEntry {
-    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
-        let rust_type: syn::Path = input.parse()?;
-        input.parse::<syn::Token![as]>()?;
-        let starlark_name: syn::Ident = input.parse()?;
-        let no_docs = if input.peek(syn::Ident) {
-            let kw: syn::Ident = input.parse()?;
-            if kw != "no_docs" {
-                return Err(syn::Error::new(kw.span(), "expected `no_docs`"));
-            }
-            true
-        } else {
-            false
-        };
-        Ok(StarTypeEntry {
-            rust_type,
-            starlark_name,
-            no_docs,
-        })
-    }
-}
-
-/// Extract and remove `#[starlark_types(...)]` attributes from the function.
-fn parse_starlark_types(input: &mut ItemFn) -> syn::Result<Vec<StarTypeEntry>> {
-    let mut result = Vec::new();
-    let mut remaining_attrs = Vec::new();
-    for attr in input.attrs.drain(..) {
-        if attr.path().is_ident("starlark_types") {
-            let entries: Punctuated<StarTypeEntry, Comma> =
-                attr.parse_args_with(Punctuated::parse_terminated)?;
-            result.extend(entries);
-        } else {
-            remaining_attrs.push(attr);
-        }
-    }
-    input.attrs = remaining_attrs;
-    Ok(result)
-}
-
 pub(crate) fn parse(mut input: ItemFn) -> syn::Result<StarModule> {
-    let starlark_types = parse_starlark_types(&mut input)?;
     let module_docstring = parse_module_docstring(&input)?;
 
     if input.sig.inputs.len() != 1 {
@@ -113,23 +54,23 @@ pub(crate) fn parse(mut input: ItemFn) -> syn::Result<StarModule> {
     let arg = input.sig.inputs.last_mut().unwrap();
     let arg_span = arg.span();
 
-    let (pat, module_kind) = match arg {
-        FnArg::Typed(PatType { ty, pat, .. }) if is_mut_globals_builder(ty) => {
-            (pat, ModuleKind::Globals)
-        }
-        FnArg::Typed(PatType { ty, pat, .. }) if is_mut_methods_builder(ty) => {
-            (pat, ModuleKind::Methods)
-        }
+    let pat = match arg {
+        FnArg::Typed(PatType { ty, pat, .. }) if is_mut_globals_builder(ty) => pat,
         _ => {
             return Err(syn::Error::new(
                 arg_span,
-                "Expected a mutable globals or methods builder",
+                "Expected a `&mut GlobalsBuilder`",
             ));
         }
     };
-    // FIXME(JakobDegen): Pick one form and enforce it
-    let (syn::Pat::Ident(_) | syn::Pat::Wild(_)) = &mut **pat else {
-        return Err(syn::Error::new(pat.span(), "Expected ident"));
+    let builder = match &**pat {
+        syn::Pat::Ident(ident) => ident.ident.clone(),
+        _ => {
+            return Err(syn::Error::new(
+                pat.span(),
+                "The builder is named: `builder: &mut GlobalsBuilder`",
+            ));
+        }
     };
     // Replace the argument with a known one - the user can't depend on it anyway
     **pat = syn::Pat::Ident(syn::PatIdent {
@@ -149,16 +90,88 @@ pub(crate) fn parse(mut input: ItemFn) -> syn::Result<StarModule> {
     )
     .stmts
     .into_iter()
-    .map(|stmt| parse_stmt(stmt, module_kind))
+    .map(|stmt| parse_stmt(stmt, &builder))
     .collect::<syn::Result<_>>()?;
 
     Ok(StarModule {
         generics: StarGenerics::new(input.sig.generics.clone()),
-        module_kind,
         input,
         docstring: module_docstring,
         stmts,
-        starlark_types,
+    })
+}
+
+/// `MemberTable<T>` as a path, and its `T`.
+fn table_type(ty: Type) -> syn::Result<(syn::TypePath, Type)> {
+    let err = syn::Error::new(
+        ty.span(),
+        "a table of members is a `MemberTable<T>`, for the type `T` the members are declared for",
+    );
+    let Type::Path(path) = ty else {
+        return Err(err);
+    };
+    let Some(last) = path.path.segments.last() else {
+        return Err(err);
+    };
+    if last.ident != "MemberTable" {
+        return Err(err);
+    }
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+        return Err(err);
+    };
+    let table_type = match args.args.iter().collect::<Vec<_>>().as_slice() {
+        [syn::GenericArgument::Type(ty)] => (*ty).clone(),
+        _ => return Err(err),
+    };
+    Ok((path, table_type))
+}
+
+pub(crate) fn parse_table(input: syn::ItemStatic) -> syn::Result<StarTable> {
+    struct Lifetimes;
+
+    impl syn::visit_mut::VisitMut for Lifetimes {
+        fn visit_lifetime_mut(&mut self, i: &mut syn::Lifetime) {
+            *i = syn::parse_quote! { 'v };
+        }
+    }
+
+    if !matches!(input.mutability, syn::StaticMutability::None) {
+        return Err(syn::Error::new(
+            input.mutability.span(),
+            "a table of members is not `mut`",
+        ));
+    }
+    let (ty, mut receiver_type) = table_type(*input.ty)?;
+    // What the generated functions call the type: they declare `'v`, which a `static` cannot
+    // name. A lifetime that is left out is inferred there.
+    syn::visit_mut::VisitMut::visit_type_mut(&mut Lifetimes, &mut receiver_type);
+
+    let Expr::Block(block) = *input.expr else {
+        return Err(syn::Error::new(
+            input.expr.span(),
+            "a table of members is written as a block of its functions: `= { fn .. }`",
+        ));
+    };
+    let members = block
+        .block
+        .stmts
+        .into_iter()
+        .map(|stmt| match stmt {
+            Stmt::Item(Item::Fn(f)) => parse_member(f, &receiver_type),
+            s => Err(syn::Error::new(
+                s.span(),
+                "a table of members holds functions marked `#[starlark(method)]` or \
+                 `#[starlark(attribute)]`",
+            )),
+        })
+        .collect::<syn::Result<_>>()?;
+
+    Ok(StarTable {
+        attrs: input.attrs,
+        vis: input.vis,
+        name: input.ident,
+        ty,
+        members,
     })
 }
 
@@ -188,10 +201,14 @@ fn is_attribute_docstring(x: &Attribute) -> syn::Result<Option<String>> {
     Ok(None)
 }
 
-/// Return (docstring, other attributes)
 fn parse_module_docstring(input: &ItemFn) -> syn::Result<Option<String>> {
+    parse_docstring(&input.attrs)
+}
+
+/// The doc comment among `attrs`, as the documentation of a module or of a type.
+pub(crate) fn parse_docstring(attrs: &[Attribute]) -> syn::Result<Option<String>> {
     let mut doc_attrs = Vec::new();
-    for attr in &input.attrs {
+    for attr in attrs {
         if let Some(ds) = is_attribute_docstring(attr)? {
             doc_attrs.push(ds);
         }
@@ -203,13 +220,24 @@ fn parse_module_docstring(input: &ItemFn) -> syn::Result<Option<String>> {
     }
 }
 
-fn parse_stmt(stmt: Stmt, module_kind: ModuleKind) -> syn::Result<StarStmt> {
+fn parse_stmt(stmt: Stmt, builder: &syn::Ident) -> syn::Result<StarStmt> {
     match stmt {
-        Stmt::Item(Item::Fn(x)) => parse_fun(x, module_kind),
+        Stmt::Item(Item::Fn(x)) => parse_fun(x),
         Stmt::Item(Item::Const(x)) => Ok(StarStmt::Const(parse_const(x)?)),
+        // A call on the builder of globals, by the name the function gives it.
+        Stmt::Expr(Expr::MethodCall(mut call), Some(_))
+            if matches!(
+                &*call.receiver,
+                Expr::Path(receiver) if receiver.path.is_ident(builder)
+            ) =>
+        {
+            call.receiver = syn::parse_quote! { globals_builder };
+            Ok(StarStmt::BuilderCall(call))
+        }
         s => Err(syn::Error::new(
             s.span(),
-            "Can only put constants and functions inside a #[starlark_module]",
+            "Can only put constants, functions and calls on the builder of globals inside a \
+             #[starlark_module]",
         )),
     }
 }
@@ -265,9 +293,4 @@ pub(crate) fn is_ref_something(x: &Type, smth: &str) -> bool {
 // Is the type `&mut GlobalsBuilder`
 fn is_mut_globals_builder(x: &Type) -> bool {
     is_mut_something(x, "GlobalsBuilder")
-}
-
-// Is the type `&mut MethodsBuilder`
-fn is_mut_methods_builder(x: &Type) -> bool {
-    is_mut_something(x, "MethodsBuilder")
 }

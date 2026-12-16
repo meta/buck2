@@ -58,25 +58,25 @@ pub enum DocStringKind {
     ///         The original value, because identity functions are fun.
     /// ```
     Starlark,
-    /// Docstrings used with `#[starlark_module]` in rust.
+    /// Docstrings of native code.
     ///
-    /// These are the documentation strings prefixed by `///` (like these docs) on
-    /// `#[starlark_module]`, and the functions / attributes within it. It supports
+    /// These are the documentation strings prefixed by `///` (like these docs) on a
+    /// `#[starlark_module]` and the functions within it, and on the block of a type and the
+    /// methods and attributes within it or in a `#[starlark_methods]` table. It supports
     /// a section `# Arguments`, and `# Returns`, and removes some lines from code
     /// blocks that are valid for rustdoc, but not useful for people using these
     /// functions via starlark. An example might be something like:
     ///
     /// ```
-    /// # use starlark::starlark_module;
-    /// # use starlark::environment::MethodsBuilder;
-    /// # use starlark::values::Value;
+    /// # use starlark::environment::MemberTable;
+    /// # use starlark::starlark_methods;
+    /// # use starlark::values::string::StarlarkStr;
     ///
-    /// /// These are where the module / object level docs go
-    /// #[starlark_module]
-    /// fn add_some_value(builder: &mut MethodsBuilder) {
+    /// #[starlark_methods]
+    /// static STR_METHODS: MemberTable<StarlarkStr> = {
     ///     /// attr1 is an attribute that does nothing interesting.
     ///     #[starlark(attribute)]
-    ///     fn attr1<'v>(this: Value<'v>) -> starlark::Result<String> {
+    ///     fn attr1(this: &str) -> starlark::Result<String> {
     ///         let _ = this;
     ///         Ok("attr1".to_owned())
     ///     }
@@ -90,11 +90,12 @@ pub enum DocStringKind {
     ///     ///
     ///     /// # Returns
     ///     /// The a copy of the original string.
-    ///     fn copy_string<'v>(this: Value<'v>, s: &str) -> anyhow::Result<String> {
+    ///     #[starlark(method)]
+    ///     fn copy_string(this: &str, s: &str) -> anyhow::Result<String> {
     ///         let _ = this;
     ///         Ok(s.to_owned())
     ///     }
-    /// }
+    /// };
     /// ```
     Rust,
 }

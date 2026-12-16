@@ -25,12 +25,16 @@ import javax.tools.Diagnostic;
 
 class ValidatingTaskListenerFactory implements CompilerTreeApiTest.TaskListenerFactory {
   private final String ruleName;
+  private final Set<String> typesFromNonAbiProcessors;
   private final Set<String> targetsAvailableForSoruceOnly = new HashSet<>();
   private boolean requiredForSourceAbi = false;
   private boolean inheritedMemberTypesOnly = false;
+  private Diagnostic.Kind messageKind = Diagnostic.Kind.ERROR;
+  private ValidatingTaskListener lastListener = null;
 
-  ValidatingTaskListenerFactory(String ruleName) {
+  ValidatingTaskListenerFactory(String ruleName, Set<String> typesFromNonAbiProcessors) {
     this.ruleName = ruleName;
+    this.typesFromNonAbiProcessors = typesFromNonAbiProcessors;
   }
 
   public void setRuleIsRequiredForSourceAbi(boolean value) {
@@ -41,12 +45,42 @@ class ValidatingTaskListenerFactory implements CompilerTreeApiTest.TaskListenerF
     this.inheritedMemberTypesOnly = value;
   }
 
+  /** The kind of the validator's diagnostics: ERROR for source_only, WARNING when migrating. */
+  public void setMessageKind(Diagnostic.Kind value) {
+    this.messageKind = value;
+  }
+
   public void addTargetAvailableForSourceOnlyAbi(String target) {
     targetsAvailableForSoruceOnly.add(target);
   }
 
   @Override
   public TaskListener newTaskListener(BuckJavacTask task) {
+    lastListener = newValidatingTaskListener(task);
+    return lastListener;
+  }
+
+  /** Runs the bridge method checks the last listener still holds, as a compile would. */
+  void finishBridgeChecks() {
+    ValidatingTaskListener listener = lastListener;
+    if (listener != null) {
+      listener.finishBridgeChecks();
+    }
+  }
+
+  /** How many times the checks ran their reads untracked. */
+  int untrackedRuns = 0;
+
+  /** Whether the checks are running untracked right now. */
+  boolean untracked = false;
+
+  /** The bridge method check skips of the last listener this factory created. */
+  int getBridgeCheckSkips() {
+    ValidatingTaskListener listener = lastListener;
+    return listener == null ? 0 : listener.getBridgeCheckSkips();
+  }
+
+  private ValidatingTaskListener newValidatingTaskListener(BuckJavacTask task) {
     return new ValidatingTaskListener(
         new BuckJavacTaskProxyImpl(task),
         new SourceOnlyAbiRuleInfo() {
@@ -82,7 +116,17 @@ class ValidatingTaskListenerFactory implements CompilerTreeApiTest.TaskListenerF
           }
         },
         () -> false,
-        Diagnostic.Kind.ERROR,
-        inheritedMemberTypesOnly);
+        messageKind,
+        inheritedMemberTypesOnly,
+        typesFromNonAbiProcessors,
+        action -> {
+          untrackedRuns++;
+          untracked = true;
+          try {
+            action.run();
+          } finally {
+            untracked = false;
+          }
+        });
   }
 }

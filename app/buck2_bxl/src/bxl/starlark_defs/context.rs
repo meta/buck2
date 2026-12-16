@@ -45,7 +45,6 @@ use derive_more::Display;
 use dice::DiceComputations;
 use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
 use starlark::eval::Evaluator;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -496,11 +495,7 @@ impl<'v> ErrorPrinter for BxlContext<'v> {
     }
 }
 
-starlark::methods_static!(BXL_CONTEXT_METHODS = methods::bxl_context_methods);
-
-#[starlark_value(type = "bxl.Context", no_freeze)]
-impl<'v> StarlarkValue<'v> for BxlContext<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(BXL_CONTEXT_METHODS.methods())
-    }
-}
+/// The bxl context that the top level bxl implementation receives as parameter.
+/// This context contains all the core bxl functions to query, build, create actions, etc.
+#[starlark_value(type = "bxl.Context", no_freeze, methods = methods::BXL_CONTEXT_METHODS)]
+impl<'v> StarlarkValue<'v> for BxlContext<'v> {}

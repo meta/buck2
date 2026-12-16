@@ -1,0 +1,39 @@
+oncall("build_infra")
+
+rust_library(
+    name = "answer",
+    srcs = ["answer.rs"],
+    proc_macro = True,
+)
+
+rust_library(
+    name = "greeting",
+    srcs = ["greeting.rs"],
+    deps = [":answer"],
+)
+
+rust_binary(
+    name = "main",
+    srcs = ["main.rs"],
+    deps = [":greeting"],
+)
+
+rust_test(
+    name = "greeting_test",
+    srcs = ["greeting.rs"],
+    crate_root = "greeting.rs",
+    deps = [":answer"],
+)
+
+cxx_binary(
+    name = "cxx_main",
+    srcs = ["cxx_main.cpp"],
+    deps = [":greeting"],
+)
+
+# Runs a Rust program built for the execution platform.
+genrule(
+    name = "generated",
+    out = "generated.txt",
+    cmd = "$(exe :main) > $OUT",
+)

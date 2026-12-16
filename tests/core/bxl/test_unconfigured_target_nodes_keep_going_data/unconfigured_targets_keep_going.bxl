@@ -94,3 +94,99 @@ test_specific_target_in_failing_package = bxl_main(
     impl = _test_specific_target_in_failing_package_impl,
     cli_args = {},
 )
+
+def _discovery_roots(ctx: bxl.Context):
+    roots, errors = ctx.lazy.unconfigured_target_nodes_keep_going(ctx.cli_args.root).resolve()
+    asserts.equals(0, len(errors))
+    ctx.output.print_json(sorted([str(target.label) for target in roots]))
+
+discovery_roots = bxl_main(
+    impl = _discovery_roots,
+    cli_args = {"root": cli_args.string()},
+)
+
+def _resolved_roots_deps(ctx: bxl.Context):
+    roots, errors = ctx.lazy.unconfigured_target_nodes_keep_going(ctx.cli_args.root).resolve()
+    asserts.equals(0, len(errors))
+    deps = ctx.lazy.uquery().deps(roots, filter = "target_deps()").resolve()
+    ctx.output.print_json(sorted([str(target.label) for target in deps]))
+
+resolved_roots_deps = bxl_main(
+    impl = _resolved_roots_deps,
+    cli_args = {"root": cli_args.string(default = "//:changing_root")},
+)
+
+def _test_target_filter_impl(ctx: bxl.Context):
+    for pattern in ["//:", "//working_package/...", "//..."]:
+        baseline, baseline_errors = ctx.lazy.unconfigured_target_nodes_keep_going(pattern).resolve()
+        filtered, filtered_errors = ctx.lazy.unconfigured_target_nodes_keep_going(pattern, filter = 'kind("go_library", target())').resolve()
+        expected = ctx.uquery().kind("go_library", baseline)
+        asserts.equals([str(t.label) for t in expected], [str(t.label) for t in filtered])
+        asserts.equals(
+            sorted([(str(p), e.root_message) for p, e in baseline_errors.items()]),
+            sorted([(str(p), e.root_message) for p, e in filtered_errors.items()]),
+        )
+
+    success, errors = ctx.lazy.unconfigured_target_nodes_keep_going("//...", filter = 'kind("go_library", target())').resolve()
+    asserts.equals(["root//:go_root"], [str(t.label) for t in success])
+    asserts.true("root//unhealthy_mixed" in [str(p) for p in errors])
+
+    success, errors = ctx.lazy.unconfigured_target_nodes_keep_going("//unhealthy_mixed:", filter = 'kind("go_library", target())').resolve()
+    asserts.equals(0, len(success))
+    asserts.equals(1, len(errors))
+
+    success, errors = ctx.lazy.unconfigured_target_nodes_keep_going("//:go_root", filter = 'kind("(?<=_)go_library", target())').resolve()
+    asserts.equals(1, len(success))
+    asserts.equals(0, len(errors))
+
+    success, errors = ctx.lazy.unconfigured_target_nodes_keep_going("//:foo_lib", filter = 'kind("go_library", target())').resolve()
+    asserts.equals(0, len(success))
+    asserts.equals(0, len(errors))
+
+    success, errors = ctx.lazy.unconfigured_target_nodes_keep_going("//:missing_target", filter = 'kind("^no_matching_kind$", target())').resolve()
+    asserts.equals(0, len(success))
+    asserts.equals(1, len(errors))
+
+    expressions = [
+        "target()",
+        'kind("go_library", target())',
+        'attrfilter("labels", "default", target())',
+        'attrfilter("labels", "selected", target())',
+        'nattrfilter("labels", "selected", target())',
+        'nattrfilter("labels", "absent", kind("go_library", target()))',
+        'attrfilter("mapping", "key", target())',
+        'attrfilter("mapping", "value", target())',
+        'attrfilter("buck.type", "_library", target())',
+        'nattrfilter("buck.type", "_library", target())',
+        'attrfilter("actual", "root//:bar_lib", target())',
+        'attrfilter("labels", "default", kind("^_library$", target()))',
+        'kind("^_library$", attrfilter("labels", "selected", target()))',
+        'nattrfilter("labels", "selected", attrfilter("labels", "default", target()))',
+    ]
+    for expression in expressions:
+        expected = ctx.uquery().eval(expression.replace("target()", "'//:'"))
+        selected, errors = ctx.lazy.unconfigured_target_nodes_keep_going("//:", filter = expression).resolve()
+        asserts.equals(sorted([str(t.label) for t in expected]), sorted([str(t.label) for t in selected]))
+        asserts.equals(0, len(errors))
+
+    for expression in [
+        "",
+        "kind(",
+        'kind("(", target())',
+        "target(1)",
+        'kind("go_library")',
+        "kind(1, target())",
+        'attrfilter("labels", target(), target())',
+        'nattrfilter("labels", "selected")',
+        'attrfilter("labels", "selected", kind("(", target()))',
+        "deps(target())",
+        "target_deps()",
+        '"//:foo_lib"',
+        "target() + target()",
+    ]:
+        asserts.false(ctx.lazy.unconfigured_target_nodes_keep_going("//failing_package/...", filter = expression).catch().resolve().is_ok())
+
+test_target_filter = bxl_main(
+    impl = _test_target_filter_impl,
+    cli_args = {},
+)

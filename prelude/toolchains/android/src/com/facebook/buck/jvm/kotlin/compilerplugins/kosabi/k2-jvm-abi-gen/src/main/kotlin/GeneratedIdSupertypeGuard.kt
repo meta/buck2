@@ -264,27 +264,27 @@ internal class GeneratedIdSupertypeGuard(
     val I_EVENT = ClassId.topLevel(FqName("com.facebook.xapp.messaging.events.interfaces.IEvent"))
     val EVENT_ANNOTATION = FqName("com.facebook.xapp.messaging.events.annotations.Event")
     const val GET_GENERATED_ID = "_getGeneratedId"
+  }
+}
 
-    /** Adds the JVM internal names of the classes under [root]; throws when it cannot read them. */
-    fun addClassNames(root: File, into: MutableSet<String>) {
-      when {
-        root.isDirectory ->
-            root
-                .walkTopDown()
-                .onFail { _, e -> throw e }
-                .filter { it.isFile && it.extension == "class" }
-                .forEach {
-                  into += it.relativeTo(root).invariantSeparatorsPath.removeSuffix(".class")
-                }
-        root.isFile ->
-            JarFile(root).use { jar ->
-              jar.entries()
-                  .asSequence()
-                  .filter { !it.isDirectory && it.name.endsWith(".class") }
-                  .forEach { into += it.name.removeSuffix(".class") }
+/** Adds the JVM internal names of the classes under [root]; throws when it cannot read them. */
+internal fun addClassNames(root: File, into: MutableSet<String>) {
+  when {
+    root.isDirectory ->
+        root
+            .walkTopDown()
+            .onFail { _, e -> throw e }
+            .filter { it.isFile && it.extension == "class" }
+            .forEach {
+              into += it.relativeTo(root).invariantSeparatorsPath.removeSuffix(".class")
             }
-        else -> throw FileNotFoundException("$root is neither a file nor a directory")
-      }
-    }
+    root.isFile ->
+        JarFile(root).use { jar ->
+          jar.entries()
+              .asSequence()
+              .filter { !it.isDirectory && it.name.endsWith(".class") }
+              .forEach { into += it.name.removeSuffix(".class") }
+        }
+    else -> throw FileNotFoundException("$root is neither a file nor a directory")
   }
 }

@@ -17,20 +17,20 @@ pub struct Http {
     /// unset.
     #[setting(
         buckconfig_fallback = "http.connect_timeout_ms",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     connect_timeout_ms: Option<u64>,
     /// Milliseconds to wait for response data; `0` for no limit, `10000`
     /// when unset.
     #[setting(
         buckconfig_fallback = "http.read_timeout_ms",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     read_timeout_ms: Option<u64>,
     /// Milliseconds to send request data; `0` or unset for no limit.
     #[setting(
         buckconfig_fallback = "http.write_timeout_ms",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     write_timeout_ms: Option<u64>,
     /// Whether HTTP/2 is negotiated.
@@ -38,19 +38,19 @@ pub struct Http {
         buckconfig_fallback = "http.http2",
         internal_default = true,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     http2: Option<bool>,
     /// Redirects followed per request; `10` when unset.
     #[setting(
         buckconfig_fallback = "http.max_redirects",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     max_redirects: Option<usize>,
     /// Requests in flight at once; unset for no limit.
     #[setting(
         buckconfig_fallback = "http.max_concurrent_requests",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     max_concurrent_requests: Option<usize>,
     /// In internal builds, the hosts that are reached through the proxy
@@ -58,7 +58,7 @@ pub struct Http {
     /// Every other host is reached directly.
     #[setting(
         buckconfig_fallback = "http.proxy_env_allowlist",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     proxy_env_allowlist: Option<Vec<String>>,
 }

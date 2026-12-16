@@ -39,8 +39,8 @@ of creating BUCK files, defining targets, and building projects.
 
 ### 4. [Tutorial: Adding Dependencies](./tutorial_adding_dependencies.md)
 
-Expand your knowledge by creating libraries, managing dependencies between
-targets, and working with external dependencies.
+Expand your knowledge by creating libraries and managing dependencies between
+targets.
 
 ### 5. [Tutorial: Adding Tests](./tutorial_adding_tests.md)
 
@@ -52,6 +52,12 @@ and reliability.
 Dive deeper into Buck2's core concepts by revisiting what you built in the
 tutorials with a focus on understanding the underlying terminology and
 architecture.
+
+### 7. [Setting Up a New Project](./new_project.md)
+
+Go from the tutorial project to one of your own: what `buck2 init` creates and
+why, and what to decide about toolchains, the prelude and the Buck2 version
+before a codebase depends on it.
 
 ## Prerequisites
 

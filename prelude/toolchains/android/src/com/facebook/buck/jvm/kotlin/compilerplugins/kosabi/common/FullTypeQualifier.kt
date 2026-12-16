@@ -33,6 +33,10 @@ class FullTypeQualifier : Comparable<FullTypeQualifier> {
   /** method or constant value property */
   val member: String?
 
+  private val cachedHashCode: Int
+
+  @Volatile private var cachedPkgAsString: String? = null
+
   constructor(segments: List<String>) {
     this.segments = segments
     val firstUpperCaseIndex = segments.indexOfFirst { it.first().isUpperCase() }
@@ -54,6 +58,7 @@ class FullTypeQualifier : Comparable<FullTypeQualifier> {
         member = null
       }
     }
+    this.cachedHashCode = segments.hashCode()
     if (names.isEmpty() && member == null) {
       Logger.log(
           "Topic: [FullTypeQualifier] Invalid segments: $segments caused empty names and null member in FullTypeQualifier",
@@ -71,9 +76,11 @@ class FullTypeQualifier : Comparable<FullTypeQualifier> {
     this.pkg = pkg
     this.names = names
     this.member = member
+    this.cachedHashCode = segments.hashCode()
   }
 
-  fun pkgAsString(): String = pkg.joinToString(separator = ".")
+  fun pkgAsString(): String =
+      cachedPkgAsString ?: pkg.joinToString(separator = ".").also { cachedPkgAsString = it }
 
   // TopLevelDeclaration:
   // - com.some.package.method
@@ -110,9 +117,7 @@ class FullTypeQualifier : Comparable<FullTypeQualifier> {
     return true
   }
 
-  override fun hashCode(): Int {
-    return segments.hashCode()
-  }
+  override fun hashCode(): Int = cachedHashCode
 
   companion object {
     fun unsafeBuildQualifier(
@@ -140,8 +145,12 @@ fun Collection<FullTypeQualifier>.filterDifferentOuterClassIn(
  * Example: com.facebook.kotlin.SampleClass.method -> com.facebook.kotlin.SampleClass
  */
 fun FullTypeQualifier.outerClassOnlyQualifier(): FullTypeQualifier? =
-    if (names.isEmpty()) null
-    else FullTypeQualifier.unsafeBuildQualifier(pkg + names.first(), pkg, listOf(names.first()))
+    when {
+      names.isEmpty() -> null
+      names.size == 1 && member == null && segments.size == pkg.size + 1 -> this
+      else ->
+          FullTypeQualifier.unsafeBuildQualifier(pkg + names.first(), pkg, listOf(names.first()))
+    }
 
 // Regex matches:
 //  - non-empty upper screaming case

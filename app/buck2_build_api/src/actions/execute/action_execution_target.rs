@@ -10,7 +10,7 @@
 
 use std::fmt::Write;
 
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
 use buck2_core::fs::buck_out_path::BuckOutScratchPath;
 use buck2_data::ToProtoMessage;
@@ -36,7 +36,7 @@ impl<'a> ActionExecutionTarget<'a> {
         self.action.owner()
     }
 
-    pub fn category(&self) -> CategoryRef<'a> {
+    pub fn category(&self) -> Category {
         self.action.category()
     }
 

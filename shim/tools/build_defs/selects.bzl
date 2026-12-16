@@ -66,6 +66,7 @@ def _with_or(conditions):
 
 selects = struct(
     and_ = _and,
+    apply = _prelude_selects.apply,
     cond = _cond,
     or_ = _or,
     if_ = _if,

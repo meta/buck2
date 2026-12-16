@@ -15,9 +15,11 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import com.android.tools.r8.ByteDataView;
 import com.facebook.buck.android.dex.D8ExecutableMain.DexRefCounts;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -304,6 +306,63 @@ public class D8ExecutableMainTest {
     writeDexFile(dir.resolve("com/example/P3.dex"), makeDexHeader(2, 16405, 4));
     writeDexFile(dir.resolve("com/example/B\u00a0C.dex"), makeDexHeader(13, 4, 12));
     assertEquals(ImmutableList.of(), D8ExecutableMain.getClassRefCountLines(dir));
+  }
+
+  @Test
+  public void testToClassRefCountLines_sameLinesAsDexingEachClass() throws Exception {
+    Path dir = tmp.newFolder("per-class").toPath();
+    writeDexFile(dir.resolve("com/example/P3.dex"), makeDexHeader(2, 16405, 4));
+    writeDexFile(dir.resolve("com/example/B$C.dex"), makeDexHeader(13, 4, 12));
+    writeDexFile(dir.resolve("com/example/B.dex"), makeDexHeader(5, 6, 7));
+    ImmutableList<String> expected =
+        ImmutableList.of(
+            "13 4 12 com/example/B$C", "5 6 7 com/example/B", "2 16405 4 com/example/P3");
+    assertEquals(expected, D8ExecutableMain.getClassRefCountLines(dir));
+    assertEquals(
+        expected,
+        D8ExecutableMain.toClassRefCountLines(
+            ImmutableMap.of(
+                "com/example/P3", classUnit("com/example/P3", 2, 16405, 4),
+                "com/example/B", classUnit("com/example/B", 5, 6, 7),
+                "com/example/B$C", classUnit("com/example/B$C", 13, 4, 12))));
+  }
+
+  @Test
+  public void testToClassRefCountLines_noneWhenAClassNameHoldsASpace() {
+    assertEquals(
+        ImmutableList.of(),
+        D8ExecutableMain.toClassRefCountLines(
+            ImmutableMap.of(
+                "com/example/P3", classUnit("com/example/P3", 2, 16405, 4),
+                "com/example/B\u00a0C", classUnit("com/example/B\u00a0C", 13, 4, 12))));
+  }
+
+  @Test
+  public void testToClassRefCountLines_ordersByUtf8BytesNotUtf16() {
+    // UTF-16 puts the surrogate pair of U+1F600 before U+FF61; UTF-8 puts U+FF61 first.
+    assertEquals(
+        ImmutableList.of("1 1 1 com/example/\uFF61", "2 2 2 com/example/\uD83D\uDE00"),
+        D8ExecutableMain.toClassRefCountLines(
+            ImmutableMap.of(
+                "com/example/\uD83D\uDE00", classUnit("com/example/\uD83D\uDE00", 2, 2, 2),
+                "com/example/\uFF61", classUnit("com/example/\uFF61", 1, 1, 1))));
+  }
+
+  @Test
+  public void testToClassRefCountLines_aUnitOfSeveralClassesCountsUnderItsPrimaryClass() {
+    DexUnitInfo unit =
+        new DexUnitInfo(
+            ByteDataView.of(makeDexHeader(1, 2, 3)),
+            ImmutableSet.of("Lcom/example/A;", "Lcom/example/A$$ExternalSyntheticBackport0;"));
+    assertEquals(
+        ImmutableList.of("1 2 3 com/example/A"),
+        D8ExecutableMain.toClassRefCountLines(ImmutableMap.of("com/example/A", unit)));
+  }
+
+  private static DexUnitInfo classUnit(String owner, int methodIds, int fieldIds, int typeIds) {
+    return new DexUnitInfo(
+        ByteDataView.of(makeDexHeader(methodIds, fieldIds, typeIds)),
+        ImmutableSet.of("L" + owner + ";"));
   }
 
   private static void writeDexFile(Path path, byte[] header) throws IOException {

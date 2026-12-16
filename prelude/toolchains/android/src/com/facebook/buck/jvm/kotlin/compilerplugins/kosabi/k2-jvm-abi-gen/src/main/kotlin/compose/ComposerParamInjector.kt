@@ -8,12 +8,10 @@
  * above-listed licenses.
  */
 
-@file:SuppressWarnings("PackageLocationMismatch")
-@file:Suppress("OPT_IN_USAGE_ERROR")
+@file:Suppress("PackageLocationMismatch", "OPT_IN_USAGE_ERROR")
 
 package com.facebook
 
-import com.facebook.kotlin.compilercompat.compatValueParameters
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.createIrBuilder
 import org.jetbrains.kotlin.descriptors.InlineClassRepresentation

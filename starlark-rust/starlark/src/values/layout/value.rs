@@ -46,6 +46,7 @@ use crate::eval::Evaluator;
 use crate::eval::ParametersSpec;
 use crate::eval::compiler::def::Def;
 use crate::eval::runtime::arguments::ArgumentsFull;
+use crate::eval::runtime::cheap_call_stack::FrameFunction;
 use crate::eval::runtime::frame_span::FrameSpan;
 use crate::pagable::starlark_deserialize::StarlarkDeserialize;
 use crate::pagable::starlark_deserialize::StarlarkDeserializeContext;
@@ -66,8 +67,6 @@ use crate::values::ValueError;
 use crate::values::ValueIdentity;
 use crate::values::ValueTyped;
 use crate::values::bool::value::VALUE_FALSE_TRUE;
-use crate::values::dict::Dict;
-use crate::values::dict::value::DictGen;
 use crate::values::dict::value::VALUE_EMPTY_FROZEN_DICT;
 use crate::values::function::BoundMethod;
 use crate::values::function::FUNCTION_TYPE;
@@ -85,21 +84,18 @@ use crate::values::layout::vtable::AValueDynFull;
 use crate::values::layout::vtable::AValueVTable;
 use crate::values::list::value::VALUE_EMPTY_FROZEN_LIST;
 use crate::values::none::none_type::VALUE_NONE;
-use crate::values::range::Range;
 use crate::values::recursive_repr_or_json_guard::JsonStackError;
 use crate::values::recursive_repr_or_json_guard::json_stack_push;
 use crate::values::recursive_repr_or_json_guard::repr_stack_push;
 use crate::values::stack_guard;
 use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::string::str_type::StarlarkStr;
-use crate::values::structs::value::Struct;
 use crate::values::tuple::value::VALUE_EMPTY_TUPLE;
 use crate::values::types::int::inline_int::InlineInt;
 use crate::values::types::int::int_or_big::StarlarkIntRef;
-use crate::values::types::list::value::FrozenListData;
-use crate::values::types::list::value::ListGen;
 use crate::values::types::num::value::NumRef;
 use crate::values::types::tuple::value::Tuple;
+use crate::values::types::type_object::CallableTypeObject;
 
 // We already import another `ValueError`, hence the odd name.
 #[derive(Debug, thiserror::Error)]
@@ -141,6 +137,9 @@ impl Default for Value<'_> {
 
 impl Display for Value<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_cycle_free_leaf() {
+            return Display::fmt(self.get_ref().as_display(), f);
+        }
         match repr_stack_push(*self) {
             Ok(_guard) => {
                 // We want to reuse Display for `repr`, so that means that
@@ -321,6 +320,16 @@ impl<'v> Value<'v> {
     #[inline]
     pub fn is_none(self) -> bool {
         self.ptr_eq(Value::new_none())
+    }
+
+    /// Whether the value is known, without a virtual call, to hold no other values. Such a value
+    /// cannot be part of a cycle, so `repr`, `str` and JSON skip their cycle guards for it.
+    #[inline]
+    fn is_cycle_free_leaf(self) -> bool {
+        self.unpack_inline_int().is_some()
+            || self.is_str()
+            || self.is_none()
+            || self.unpack_bool().is_some()
     }
 
     /// Obtain the underlying numerical value, if it is one.
@@ -619,29 +628,13 @@ impl<'v> Value<'v> {
         self.get_ref().right_shift(other, heap)
     }
 
-    /// Is this type builtin? We perform certain optimizations only on builtin types
-    /// because we know they have well defined semantics.
-    pub(crate) fn is_builtin(self) -> bool {
-        // The list is not comprehensive, this is fine.
-        // If some type is not listed here, some optimizations won't work for this type.
-        self.is_none()
-            || self.is_str()
-            || self.unpack_bool().is_some()
-            || NumRef::unpack_value(self).is_ok_and(|n| n.is_some())
-            || self.downcast_ref::<ListGen<FrozenListData<'v>>>().is_some()
-            || self.downcast_ref::<DictGen<Dict<'v>>>().is_some()
-            || self.downcast_ref::<Tuple<'v>>().is_some()
-            || self.downcast_ref::<Range>().is_some()
-            || self.downcast_ref::<Def<'v>>().is_some()
-            || self.downcast_ref::<NativeFunction<'v>>().is_some()
-            || self.downcast_ref::<Struct<'v>>().is_some()
-    }
-
     /// Can `invoke` be called on this object speculatively?
     /// (E. g. at compiled time when all the arguments are known.)
     pub(crate) fn speculative_exec_safe(self) -> bool {
         if let Some(v) = self.downcast_ref::<NativeFunction>() {
             v.speculative_exec_safe
+        } else if let Some(v) = self.downcast_ref::<CallableTypeObject>() {
+            v.speculative_exec_safe()
         } else if let Some(v) = self.downcast_ref::<BoundMethod>() {
             v.method.speculative_exec_safe
         } else {
@@ -667,7 +660,9 @@ impl<'v> Value<'v> {
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
-        eval.with_call_stack(self, location, |eval| self.get_ref().invoke(args, eval))
+        eval.with_call_stack(FrameFunction::Value(self), location, |eval| {
+            self.get_ref().invoke(args, eval)
+        })
     }
 
     /// Callable parameters if known.
@@ -685,6 +680,8 @@ impl<'v> Value<'v> {
             Some(def.def_info.value.name.as_str())
         } else if let Some(native) = self.downcast_ref::<NativeFunction>() {
             Some(&native.name)
+        } else if let Some(object) = self.downcast_ref::<CallableTypeObject>() {
+            Some(object.name())
         } else {
             None
         }
@@ -797,11 +794,6 @@ impl<'v> Value<'v> {
         self.vtable().starlark_type_id
     }
 
-    /// The literal string that a user would need to use this in type annotations.
-    pub(crate) fn get_type_starlark_repr(self) -> Ty {
-        self.vtable().type_starlark_repr()
-    }
-
     /// Add two [`Value`]s together. Will first try using [`add`](crate::values::StarlarkType::add),
     /// before falling back to [`radd`](crate::values::StarlarkType::radd).
     pub fn add(self, other: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
@@ -858,7 +850,7 @@ impl<'v> Value<'v> {
     }
 
     pub(crate) fn name_for_call_stack(self) -> String {
-        self.get_ref().name_for_call_stack(self)
+        self.get_ref().name_for_call_stack()
     }
 
     /// Convert the value to JSON.
@@ -891,7 +883,7 @@ impl<'v> Value<'v> {
     /// Produce an iterable from a value.
     #[inline]
     pub fn iterate(self, heap: Heap<'v>) -> crate::Result<StarlarkIterator<'v>> {
-        let iter = self.get_ref().iterate(self, heap)?;
+        let iter = self.get_ref().iterate(heap)?;
         Ok(StarlarkIterator::new(iter, heap))
     }
 
@@ -946,6 +938,12 @@ impl<'v> Value<'v> {
 
     /// `repr(x)`.
     pub fn collect_repr(self, collector: &mut String) {
+        if let Some(int) = self.unpack_inline_int() {
+            return int.push_decimal(collector);
+        }
+        if self.is_cycle_free_leaf() {
+            return self.get_ref().collect_repr(collector);
+        }
         match repr_stack_push(self) {
             Ok(_guard) => {
                 self.get_ref().collect_repr(collector);
@@ -962,6 +960,12 @@ impl<'v> Value<'v> {
         if let Some(s) = self.unpack_starlark_str() {
             collector.push_str(s.as_str());
             return;
+        }
+        if let Some(int) = self.unpack_inline_int() {
+            return int.push_decimal(collector);
+        }
+        if self.is_cycle_free_leaf() {
+            return self.get_ref().collect_str(collector);
         }
         match repr_stack_push(self) {
             Ok(_guard) => {
@@ -1035,7 +1039,8 @@ impl<'v> Value<'v> {
     /// Plan is to make this return a data type at some point in the future, possibly
     /// move on to `StarlarkValue` and include data from members.
     pub fn describe(self, name: &str) -> String {
-        if self.get_type() == FUNCTION_TYPE {
+        // A type object that is called is described as a function is.
+        if self.get_type() == FUNCTION_TYPE || self.downcast_ref::<CallableTypeObject>().is_some() {
             format!("def {}: pass", self.to_repr().replace(" = ...", " = None"))
         } else {
             format!("# {} = {}", name, self.to_repr())
@@ -1055,10 +1060,10 @@ impl<'v> Value<'v> {
     /// Return the attribute with the given name.
     pub fn get_attr(self, attribute: &str, heap: Heap<'v>) -> crate::Result<Option<Value<'v>>> {
         let aref = self.get_ref();
-        if let Some(methods) = aref.vtable().methods() {
+        if let Some(members) = aref.vtable().members() {
             let attribute = Hashed::new(attribute);
-            if let Some(v) = methods.get_hashed(attribute) {
-                return Ok(Some(v.at().bind(self, heap)?));
+            if let Some(member) = members.get_str(attribute) {
+                return Ok(Some(member.bind(self, heap)?));
             }
             Ok(aref.get_attr_hashed(attribute, heap))
         } else {
@@ -1078,8 +1083,8 @@ impl<'v> Value<'v> {
     /// [`get_attr`](Value::get_attr) succeeds, but potentially more efficient.
     pub fn has_attr(self, attribute: &str, heap: Heap<'v>) -> bool {
         let aref = self.get_ref();
-        if let Some(methods) = aref.vtable().methods() {
-            if methods.get(attribute).is_some() {
+        if let Some(members) = aref.vtable().members() {
+            if members.get_str(Hashed::new(attribute)).is_some() {
                 return true;
             }
         }
@@ -1090,19 +1095,22 @@ impl<'v> Value<'v> {
     /// `dir()` function.
     pub fn dir_attr(self) -> Vec<String> {
         let aref = self.get_ref();
-        let mut result = if let Some(methods) = aref.vtable().methods() {
-            let mut res = methods.names();
-            res.extend(aref.dir_attr());
-            res
-        } else {
-            aref.dir_attr()
-        };
+        let mut result = aref.dir_attr();
+        if let Some(members) = aref.vtable().members() {
+            result.extend(
+                members
+                    .members()
+                    .into_iter()
+                    .map(|member| member.name().to_owned()),
+            );
+        }
         result.sort();
         result
     }
 
+    /// The `repr` of the value for an error message, with the middle of a long one left out.
     #[cold]
-    fn display_for_type_error(self) -> impl Display + 'v {
+    pub(crate) fn repr_for_type_error(self) -> String {
         fn split_at_safe(s: &str, index: usize) -> (&str, &str) {
             for index in index..s.len() {
                 if s.is_char_boundary(index) {
@@ -1112,31 +1120,41 @@ impl<'v> Value<'v> {
             (s, "")
         }
 
+        let mut repr = self.to_repr();
+
+        let max_len = 60usize;
+
+        if repr.len() > max_len && repr.chars().count() > max_len {
+            let truncated = "<<...>>";
+
+            // 1/3 from back, 2/3 from front, because front is usually more interesting.
+            let take_from_back = max_len.saturating_sub(truncated.len()) / 3;
+            let take_from_front = take_from_back * 2;
+
+            // Resulting repr is approximately `max_len` long.
+            repr = format!(
+                "{}{}{}",
+                split_at_safe(&repr, take_from_front).0,
+                truncated,
+                split_at_safe(&repr, repr.len().saturating_sub(take_from_back)).1
+            );
+        }
+
+        repr
+    }
+
+    #[cold]
+    fn display_for_type_error(self) -> impl Display + 'v {
         struct DisplayWithTypeImpl<'v>(Value<'v>);
 
         impl<'v> Display for DisplayWithTypeImpl<'v> {
             fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                let mut repr = self.0.to_repr();
-
-                let max_len = 60usize;
-
-                if repr.len() > max_len && repr.chars().count() > max_len {
-                    let truncated = "<<...>>";
-
-                    // 1/3 from back, 2/3 from front, because front is usually more interesting.
-                    let take_from_back = max_len.saturating_sub(truncated.len()) / 3;
-                    let take_from_front = take_from_back * 2;
-
-                    // Resulting repr is approximately `max_len` long.
-                    repr = format!(
-                        "{}{}{}",
-                        split_at_safe(&repr, take_from_front).0,
-                        truncated,
-                        split_at_safe(&repr, repr.len().saturating_sub(take_from_back)).1
-                    );
-                }
-
-                write!(f, "{} (repr: {})", self.0.get_type(), repr)
+                write!(
+                    f,
+                    "{} (repr: {})",
+                    self.0.get_type(),
+                    self.0.repr_for_type_error()
+                )
             }
         }
 
@@ -1157,6 +1175,9 @@ impl<'v> Serialize for Value<'v> {
     where
         S: Serializer,
     {
+        if self.is_cycle_free_leaf() {
+            return erased_serde::serialize(self.get_ref().as_serialize(), s);
+        }
         match json_stack_push(*self) {
             Ok(_guard) => erased_serde::serialize(self.get_ref().as_serialize(), s),
             Err(e) => Err(serde::ser::Error::custom(match e {
@@ -1325,6 +1346,12 @@ mod tests {
     }
 
     #[test]
+    fn test_describe_type_with_constructor() {
+        let g = Globals::standard();
+        assert_eq!("def bool: pass", g.get("bool").unwrap().describe("bool"));
+    }
+
+    #[test]
     fn test_function_name_non_callable() {
         assert_eq!(None, Value::new_none().function_name());
         assert_eq!(None, Value::testing_new_int(5).function_name());
@@ -1345,7 +1372,7 @@ mod tests {
             .unwrap_err();
         assert!(
             e.to_string()
-                .contains("Value `function (repr: bool)` is not compatible with"),
+                .contains("Value `type (repr: bool)` is not compatible with"),
             "{e}"
         );
 
@@ -1355,7 +1382,7 @@ mod tests {
             .unwrap_err();
         assert!(
             e.to_string()
-                .contains("Value `function (repr: bool)` is not compatible with"),
+                .contains("Value `type (repr: bool)` is not compatible with"),
             "{e}"
         );
     }

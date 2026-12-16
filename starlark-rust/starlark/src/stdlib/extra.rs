@@ -29,7 +29,7 @@ use crate::values::ValueOf;
 use crate::values::list::AllocList;
 use crate::values::none::NoneOr;
 use crate::values::none::NoneType;
-use crate::values::tuple::TupleType;
+use crate::values::tuple::StarlarkTuple;
 use crate::values::typing::StarlarkCallable;
 use crate::values::typing::iter::StarlarkIter;
 
@@ -46,13 +46,13 @@ pub fn filter(builder: &mut GlobalsBuilder) {
     /// # "#);
     /// ```
     fn filter<'v>(
-        #[starlark(require = pos)] func: NoneOr<StarlarkCallable<'v>>,
+        #[starlark(require = pos)] func: NoneOr<ValueOf<'v, StarlarkCallable>>,
         #[starlark(require = pos)] seq: ValueOf<'v, StarlarkIter<Value<'v>>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<AllocList<Vec<Value<'v>>>> {
         let mut res = Vec::new();
 
-        for v in seq.to_value().iterate(eval.heap())? {
+        for v in seq.iterate(eval.heap())? {
             match func {
                 NoneOr::None => {
                     if !v.is_none() {
@@ -81,11 +81,11 @@ pub fn map(builder: &mut GlobalsBuilder) {
     /// # "#);
     /// ```
     fn map<'v>(
-        #[starlark(require = pos)] func: StarlarkCallable<'v>,
+        #[starlark(require = pos)] func: ValueOf<'v, StarlarkCallable>,
         #[starlark(require = pos)] seq: ValueOf<'v, StarlarkIter<Value<'v>>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<AllocList<Vec<Value<'v>>>> {
-        let it = seq.to_value().iterate(eval.heap())?;
+        let it = seq.iterate(eval.heap())?;
         let mut res = Vec::with_capacity(it.size_hint().0);
         for v in it {
             res.push(func.to_value().invoke_pos(&[v], eval)?);
@@ -135,7 +135,7 @@ impl PrintHandler for StderrPrintHandler {
 pub fn print(builder: &mut GlobalsBuilder) {
     /// Print some values to the output.
     fn print<'v>(
-        #[starlark(args)] args: ValueOf<'v, TupleType<Value<'v>>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v>>,
         #[starlark(require = named, default = " ")] sep: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
@@ -150,7 +150,7 @@ pub fn print(builder: &mut GlobalsBuilder) {
 #[starlark_module]
 pub fn pprint(builder: &mut GlobalsBuilder) {
     fn pprint<'v>(
-        #[starlark(args)] args: ValueOf<'v, TupleType<Value<'v>>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
         // In practice most users may want to put the print somewhere else, but this does for now

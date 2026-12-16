@@ -26,6 +26,12 @@ pub(crate) fn classify_server_stderr(
 ) -> buck2_error::Error {
     let mut tag = if stderr.is_empty() {
         None
+    } else if out_of_memory_allocation_bytes(stderr).is_some() {
+        // The Rust runtime prints this and aborts, and the abort is reported after it:
+        // ```
+        // memory allocation of 2048 bytes failed
+        // ```
+        Some(ErrorTag::ServerAllocationFailed)
     } else if stderr.contains("<jemalloc>: size mismatch detected") {
         // P1181704561
         Some(ErrorTag::ServerJemallocAssert)
@@ -100,6 +106,46 @@ pub(crate) fn classify_server_stderr(
     };
 
     error.tag(tags)
+}
+
+/// The Rust runtime ends its line with this. A message that only quotes it goes on.
+static FAILED_ALLOCATION: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?m)memory allocation of ([0-9]+) bytes failed\r?$")
+        .expect("should be a valid pattern")
+});
+
+/// A daemon is not expected to ask for this much memory at once. Memory corruption is a
+/// likelier source of a size like this than memory running out.
+const IMPLAUSIBLE_ALLOCATION_BYTES: u64 = 1 << 40;
+
+/// The size of the allocation that `stderr` says failed, where that means that the machine ran
+/// out of memory.
+///
+/// It does on Windows, which refuses memory that it cannot back and has no OOM killer. Linux
+/// and macOS hand out memory that they do not have, so there an allocation of an ordinary size
+/// fails for another reason, such as a limit on the mappings or threads of the process, and a
+/// daemon that aborts over it is reported as the crash it is.
+pub(crate) fn out_of_memory_allocation_bytes(stderr: &str) -> Option<u64> {
+    if cfg!(windows) {
+        failed_allocation_bytes(stderr)
+    } else {
+        None
+    }
+}
+
+/// The size of the allocation that `stderr` says failed.
+///
+/// The Rust runtime reports an allocation that failed and then aborts the process. The first
+/// report is the one that counts: printing it can fail an allocation of its own, which is
+/// reported too.
+fn failed_allocation_bytes(stderr: &str) -> Option<u64> {
+    let bytes: u64 = FAILED_ALLOCATION
+        .captures(stderr)?
+        .get(1)?
+        .as_str()
+        .parse()
+        .ok()?;
+    (bytes < IMPLAUSIBLE_ALLOCATION_BYTES).then_some(bytes)
 }
 
 // *** Signal 7 (SIGBUS) (0x25921d78) received by PID 5126 (pthread TID 0xfff1e6ba2380) ...
@@ -295,6 +341,104 @@ mod tests {
 
     fn daemon_disconnect_error() -> buck2_error::Error {
         buck2_error::buck2_error!(ErrorTag::ClientGrpcStream, "broken pipe")
+    }
+
+    const ALLOCATION_FAILED: &str = "memory allocation of 2048 bytes failed
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+";
+
+    #[test]
+    fn test_failed_allocation() {
+        assert_eq!(failed_allocation_bytes(ALLOCATION_FAILED), Some(2048));
+        let error = classify_server_stderr(daemon_disconnect_error(), ALLOCATION_FAILED, false);
+        if cfg!(windows) {
+            assert_eq!(
+                out_of_memory_allocation_bytes(ALLOCATION_FAILED),
+                Some(2048)
+            );
+            assert_eq!(error.best_tag(), Some(ErrorTag::ServerAllocationFailed));
+        } else {
+            assert_eq!(out_of_memory_allocation_bytes(ALLOCATION_FAILED), None);
+            assert_eq!(error.best_tag(), Some(ErrorTag::DaemonDisconnect));
+        }
+    }
+
+    #[test]
+    fn test_similar_messages_are_not_a_failed_allocation() {
+        for stderr in [
+            "memory allocation of 2048 bytes succeeded\n",
+            "memory allocation of many bytes failed\n",
+            "memory allocation failed\n",
+        ] {
+            let error = classify_server_stderr(daemon_disconnect_error(), stderr, false);
+            assert_eq!(
+                error.best_tag(),
+                Some(ErrorTag::DaemonDisconnect),
+                "{stderr}"
+            );
+            assert_eq!(failed_allocation_bytes(stderr), None, "{stderr}");
+        }
+    }
+
+    #[test]
+    fn test_message_that_quotes_a_failed_allocation_is_not_one() {
+        let quoted =
+            "warning: the worker said \"memory allocation of 2048 bytes failed\", retrying\n";
+        assert_eq!(failed_allocation_bytes(quoted), None);
+        let error = classify_server_stderr(daemon_disconnect_error(), quoted, false);
+        assert_eq!(error.best_tag(), Some(ErrorTag::DaemonDisconnect));
+
+        for line_end in ["\n", "\r\n", ""] {
+            let stderr = format!("memory allocation of 2048 bytes failed{line_end}");
+            assert_eq!(failed_allocation_bytes(&stderr), Some(2048), "{line_end:?}");
+        }
+    }
+
+    #[test]
+    fn test_failed_allocation_outranks_the_abort_it_ends_in() {
+        let abort = SIGBUS_WITH_FRAMES.replace("Signal 7 (SIGBUS)", "Signal 6 (SIGABRT)");
+        let aborted = classify_server_stderr(daemon_disconnect_error(), &abort, false);
+        assert_eq!(aborted.best_tag(), Some(ErrorTag::ServerSigabrt));
+
+        let stderr = format!("{ALLOCATION_FAILED}{abort}");
+        let error = classify_server_stderr(daemon_disconnect_error(), &stderr, false);
+        if cfg!(windows) {
+            assert!(error.has_tag(ErrorTag::ServerAllocationFailed));
+            assert!(!error.has_tag(ErrorTag::ServerSigabrt));
+            assert_eq!(error.category_key(), "SERVER_ALLOCATION_FAILED");
+        } else {
+            assert!(!error.has_tag(ErrorTag::ServerAllocationFailed));
+            assert_eq!(error.best_tag(), Some(ErrorTag::ServerSigabrt));
+        }
+    }
+
+    #[test]
+    fn test_failed_allocation_of_an_implausible_size_is_a_crash() {
+        assert_eq!(
+            failed_allocation_bytes("memory allocation of 1099511627775 bytes failed\n"),
+            Some(1099511627775)
+        );
+        let abort = SIGBUS_WITH_FRAMES.replace("Signal 7 (SIGBUS)", "Signal 6 (SIGABRT)");
+        for bytes in [
+            "1099511627776",
+            "7956009159074344562",
+            "99999999999999999999",
+        ] {
+            let stderr = format!("memory allocation of {bytes} bytes failed\n{abort}");
+            assert_eq!(failed_allocation_bytes(&stderr), None, "{bytes}");
+            let error = classify_server_stderr(daemon_disconnect_error(), &stderr, false);
+            assert_eq!(error.best_tag(), Some(ErrorTag::ServerSigabrt), "{bytes}");
+            assert_eq!(error.string_tags().len(), 1, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn test_first_failed_allocation_is_the_one_reported() {
+        let stderr = format!(
+            "{ALLOCATION_FAILED}memory allocation of 16 bytes failed\n\
+            skipping backtrace printing to avoid potential recursion\n"
+        );
+        assert_eq!(failed_allocation_bytes(&stderr), Some(2048));
     }
 
     #[test]

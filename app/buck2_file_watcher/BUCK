@@ -58,6 +58,7 @@ rust_library(
         "//buck2/app/buck2_util:buck2_util",
         "//buck2/dice/dice:dice",
         "//buck2/gazebo/dupe:dupe",
+        "//buck2/pagable:pagable",
         # @oss-disable[end= ]: "//common/rust/shed/detect_eden:detect_eden",
         "//common/rust/shed/fbinit:fbinit",
         "//watchman/rust/watchman_client:watchman_client",

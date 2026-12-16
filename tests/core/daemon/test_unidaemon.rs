@@ -25,6 +25,7 @@ use buck2_e2e::process::Signal;
 use buck2_e2e::process::daemon_is_alive;
 use buck2_e2e::process::send_signal;
 use buck2_e2e::utils::file_id;
+use buck2_e2e::utils::filter_events;
 use buck2_e2e::utils::remove_output;
 use common_unidaemon::THIRTY_SECONDS;
 use common_unidaemon::assert_daemon_exits;
@@ -44,7 +45,6 @@ use common_unidaemon::proxy_slot;
 use common_unidaemon::start_generation;
 use common_unidaemon::status_json;
 use common_unidaemon::tenant_entry;
-use common_unidaemon::tenant_generation;
 use common_unidaemon::unidaemon_checkouts;
 use common_unidaemon::wait_for_evicted_generation;
 use common_unidaemon::wait_for_marker;
@@ -108,13 +108,6 @@ async fn finish(process: Option<BuckProcess>) {
     if let Some(process) = process {
         let _ignored = process.wait().await;
     }
-}
-
-/// What `assertRaisesRegex(BuckException, "evicted")` checked: the command failed, saying so.
-#[track_caller]
-fn assert_evicted(outcome: Result<BuckOutput, BuckError>) {
-    let error = outcome.expect_err("The command was expected to fail");
-    assert!(error.to_string().contains("evicted"), "{error}");
 }
 
 /// Builds `//:tenant_value` in `tenant` and checks that the output holds `value` and lies in
@@ -259,6 +252,153 @@ async fn test_unidaemon_unawaited_final_eviction_stops_daemon(
     Ok(())
 }
 
+bool_cases! { [buck, tmp_path] unidaemon_registration_during_final_drain_is_served {
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_registration_during_final_drain_is_served_False(false);
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_registration_during_final_drain_is_served_True(true);
+}}
+
+/// A command arriving while the daemon drains after its final tenant's eviction registers with that
+/// daemon and is served by it, and the daemon stays up. This holds for another checkout and for the
+/// evicted tenant itself, whose next generation waits inside the daemon for the evicted one's disk.
+async fn unidaemon_registration_during_final_drain_is_served(
+    buck: &Buck,
+    tmp_path: &Path,
+    same_tenant: bool,
+) -> anyhow::Result<()> {
+    let mut tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let mut victim = isolated_buck(&tenants[0], "draining");
+    let gate = tmp_path.join("eviction");
+    {
+        let [one, two] = tenants.as_mut_slice() else {
+            unreachable!()
+        };
+        let mut all = [one, two, &mut victim];
+        set_gate(
+            &mut all,
+            "BUCK2_TEST_UNIDAEMON_EVICTION_GATE",
+            "draining",
+            &gate,
+        );
+        // The gate holds the drain open for as long as the arrival takes; that must not count as a
+        // drain that never finishes.
+        for tenant in all {
+            tenant.set_env("BUCK2_TEST_UNIDAEMON_FINAL_DRAIN_TIMEOUT_S", "600");
+        }
+    }
+    let mut arriving = None;
+    let result = async {
+        victim.build(&["//:tenant_value"]).await?;
+        let old = daemon_pid(&victim).await?;
+        let entries = debug_tenants(&victim).await?;
+        let [entry] = entries.as_slice() else {
+            anyhow::bail!("Expected one tenant, got {entries:?}");
+        };
+        let evicted = generation_of(entry)?;
+        // An eviction nobody waits for and nothing bounds: no client holds the tenant's lifecycle
+        // lock, no watchdog ends the daemon if it overruns, and the gate holds it open. So the
+        // daemon is draining and alive when the next command arrives.
+        victim
+            .debug(&[
+                "tenants",
+                "--evict-generation",
+                &evicted.to_string(),
+                "--no-wait",
+            ])
+            .await?;
+        wait_for_path(&tmp_path.join("eviction.started")).await?;
+        assert!(
+            !process_terminated(old),
+            "The daemon exited before its drain finished"
+        );
+        let client = if same_tenant { &victim } else { &tenants[1] };
+        arriving = Some(client.build(&["//:tenant_value"]).spawn());
+        // The arrival registers while the eviction is still held open. Another checkout's
+        // registration publishes its proxy at once. The evicted tenant's next generation first
+        // waits inside the daemon for the eviction to complete, so its reservation is read from the
+        // registry through a tenant registered for that purpose. That tenant keeps the daemon up by
+        // itself, so the other-checkout case is the one that shows a lone registration keeping the
+        // daemon up; this case shows the evicted tenant's command being served by the draining
+        // daemon rather than starting its own after the eviction.
+        if same_tenant {
+            tenants[1].build(&["//:tenant_value"]).await?;
+        }
+        let slot = proxy_slot(client);
+        let mut last_seen = String::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let registered = if same_tenant {
+                    let seen = debug_tenants(&tenants[1]).await;
+                    last_seen = format!("{seen:?}");
+                    seen.is_ok_and(|entries| {
+                        entries.iter().any(|entry| {
+                            entry["isolation"].as_str() == Some("draining")
+                                && generation_of(entry).is_ok_and(|generation| generation > evicted)
+                        })
+                    })
+                } else {
+                    std::fs::read_to_string(slot.join("proxy-spec.json"))
+                        .ok()
+                        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                        .and_then(|spec| spec["reference"]["generation"].as_u64())
+                        .is_some_and(|generation| generation > evicted)
+                };
+                if registered || arriving.as_mut().unwrap().try_wait().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!("The arriving command did not register during the drain; registry: {last_seen}")
+        })?;
+        // Another checkout's command may finish this early. The evicted tenant's may not: its disk
+        // still belongs to the evicted generation, so an early finish means it was served without
+        // that disk or rejected by the draining daemon.
+        if arriving.as_mut().unwrap().try_wait().is_some() {
+            let outcome = arriving.take().unwrap().wait().await;
+            if same_tenant {
+                anyhow::bail!(
+                    "The evicted tenant's command finished before the eviction released its disk: {outcome:?}"
+                );
+            }
+            outcome.context("The command arriving during the final drain failed")?;
+        }
+        touch(&tmp_path.join("eviction.release"))?;
+        if let Some(process) = arriving.take() {
+            wait_within(process, THIRTY_SECONDS).await??;
+        }
+        assert_eq!(
+            daemon_pid(client).await?,
+            old,
+            "The arriving command was not served by the draining daemon"
+        );
+        assert!(
+            !process_terminated(old),
+            "The daemon exited although a tenant registered during its final eviction"
+        );
+        if same_tenant {
+            // Without the tenant registered to read the registry, the evicted tenant's own
+            // registration is what keeps the daemon up.
+            tenants[1].kill().await?;
+            assert_eq!(daemon_pid(&victim).await?, old);
+            assert!(
+                !process_terminated(old),
+                "The daemon exited although the evicted tenant registered again"
+            );
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    touch(&tmp_path.join("eviction.release"))?;
+    finish(arriving).await;
+    let killed = kill_all([&victim, &tenants[0], &tenants[1]]).await;
+    result?;
+    killed
+}
+
 /// The tenant's slot is served while its generation still initializes: the proxy there
 /// describes the daemon as the tenant will see it afterwards, and another client of the
 /// tenant joins the pending generation instead of starting one of its own.
@@ -296,6 +436,12 @@ async fn test_unidaemon_proxy_publishes_before_tenant_initializes(
             status["daemon_constraints"]["daemon_id"]
         );
         assert!(!truthy(&spec["constraints"]["extra"]["trace_io_enabled"]));
+        let record: Value =
+            serde_json::from_str(&std::fs::read_to_string(slot.join("buckd.info"))?)?;
+        assert_eq!(
+            record["daemon_id"], status["daemon_constraints"]["daemon_id"],
+            "the proxy's record names the shared daemon"
+        );
         second = Some(victim.build(&["//:tenant_value"]).spawn());
         wait_for_pending_registrations(&tenants[1], "initializing", 2).await?;
         assert!(second.as_mut().unwrap().try_wait().is_none());
@@ -325,10 +471,15 @@ async fn test_unidaemon_proxy_publishes_before_tenant_initializes(
     killed
 }
 
-#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
-async fn test_unidaemon_proxy_crash_during_initialization_evicts_generation(
+/// A proxy that crashes while its generation initializes evicts the generation, and the command
+/// registering it registers again. With another tenant registered it is served by a fresh
+/// generation of the same daemon. As the daemon's only tenant it is served by a fresh daemon, since
+/// the eviction ends the one it registered with. A daemon's first tenant initializes before its
+/// proxy is published, so the lone case is a tenant whose predecessor left while it initialized.
+async fn unidaemon_proxy_crash_during_initialization_registers_again(
     buck: &mut Buck,
     tmp_path: &Path,
+    other_tenant: bool,
 ) -> anyhow::Result<()> {
     let gate = tmp_path.join("initialization");
     buck.set_env(
@@ -340,26 +491,65 @@ async fn test_unidaemon_proxy_crash_during_initialization_evicts_generation(
     let mut build = None;
     let result = async {
         tenants[1].build(&["//:tenant_value"]).await?;
-        let daemon = daemon_pid(&tenants[1]).await?;
         build = Some(victim.build(&["//:tenant_value"]).spawn());
         wait_for_marker(&tmp_path.join("initialization.started"), &mut build).await?;
-        let generation = tenant_generation(&debug_tenants(&tenants[1]).await?, "initializing")?;
+        if !other_tenant {
+            tenants[1].kill().await?;
+        }
         let slot = proxy_slot(&victim);
+        let spec: Value =
+            serde_json::from_str(&std::fs::read_to_string(slot.join("proxy-spec.json"))?)?;
+        let generation = spec["reference"]["generation"]
+            .as_u64()
+            .context("the proxy spec names its generation")?;
+        let daemon = u32::try_from(
+            spec["daemon"]["pid"]
+                .as_u64()
+                .context("the proxy spec names its daemon")?,
+        )?;
         let proxy = proxy_pid(&victim)?;
         send_signal(proxy, Signal::Kill)?;
-        wait_for_evicted_generation(&tenants[1], "initializing", generation).await?;
+        // The daemon has evicted the generation once the proxy's loss is recorded.
+        tokio::time::timeout(THIRTY_SECONDS, async {
+            while !unidaemon_events(&victim).is_ok_and(|events| {
+                has_event(&events, "proxy-loss-eviction-start", Some(generation))
+            }) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("Timed out waiting for the proxy's loss to be recorded")?;
         touch(&tmp_path.join("initialization.release"))?;
-        assert_evicted(wait_within(build.take().unwrap(), THIRTY_SECONDS).await?);
-        victim.build(&["//:tenant_value"]).await?;
-        let entries = debug_tenants(&tenants[1]).await?;
-        let newer: Vec<bool> = entries
-            .iter()
-            .filter(|entry| entry["isolation"].as_str() == Some("initializing"))
-            .map(|entry| Ok(generation_of(entry)? > generation))
-            .collect::<anyhow::Result<_>>()?;
-        assert_eq!(newer, [true]);
+        let output = wait_within(build.take().unwrap(), THIRTY_SECONDS)
+            .await?
+            .with_context(|| {
+                format!(
+                    "The command did not register again; proxy events: {:?}",
+                    unidaemon_events(&victim)
+                )
+            })?;
+        assert_eq!(
+            output.stderr.contains("connecting again"),
+            !other_tenant,
+            "Only the daemon's last tenant meets it exiting: {}",
+            output.stderr
+        );
         assert_ne!(slot_pid(&slot.join("buckd.info")), Some(proxy));
-        assert_eq!(daemon_pid(&tenants[1]).await?, daemon);
+        if other_tenant {
+            let entries = debug_tenants(&tenants[1]).await?;
+            let newer: Vec<bool> = entries
+                .iter()
+                .filter(|entry| entry["isolation"].as_str() == Some("initializing"))
+                .map(|entry| Ok(generation_of(entry)? > generation))
+                .collect::<anyhow::Result<_>>()?;
+            assert_eq!(newer, [true]);
+            assert_eq!(daemon_pid(&victim).await?, daemon);
+        } else {
+            // The evicted generation was the daemon's only tenant, so the daemon exited when the
+            // eviction completed and the command registered with a fresh one.
+            assert_ne!(daemon_pid(&victim).await?, daemon);
+            assert_daemon_exits(daemon).await;
+        }
         anyhow::Ok(())
     }
     .await;
@@ -369,6 +559,145 @@ async fn test_unidaemon_proxy_crash_during_initialization_evicts_generation(
     result?;
     killed
 }
+
+bool_cases! { [mut buck, tmp_path] unidaemon_proxy_crash_during_initialization_registers_again {
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_proxy_crash_during_initialization_registers_again_False(false);
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_proxy_crash_during_initialization_registers_again_True(true);
+}}
+
+/// A `buck2 kill` of a shared daemon's last tenant ends the daemon. A command from another
+/// checkout that had already connected to that daemon, and registers once it is gone, connects
+/// again and is served by a fresh daemon. Before this stack it failed on the daemon it had
+/// connected to.
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_kill_of_the_last_tenant_does_not_fail_a_connected_command(
+    buck: &mut Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let gate = tmp_path.join("register");
+    buck.set_env(
+        "BUCK2_TEST_UNIDAEMON_REGISTER_GATE",
+        format!("arriving,{}", gate.display()),
+    );
+    let tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let leaving = &tenants[0];
+    let arriving = isolated_buck(&tenants[1], "arriving");
+    let mut build = None;
+    let result = async {
+        leaving.build(&["//:tenant_value"]).await?;
+        let old = daemon_pid(leaving).await?;
+        build = Some(arriving.build(&["//:tenant_value"]).spawn());
+        wait_for_marker(&tmp_path.join("register.started"), &mut build).await?;
+        leaving.kill().await?;
+        assert_daemon_exits(old).await;
+        touch(&tmp_path.join("register.release"))?;
+        let output = wait_within(build.take().unwrap(), THIRTY_SECONDS)
+            .await?
+            .context("The connected command failed once the daemon it connected to exited")?;
+        assert!(
+            output.stderr.contains("connecting again"),
+            "The command did not connect again: {}",
+            output.stderr
+        );
+        assert_ne!(daemon_pid(&arriving).await?, old);
+        anyhow::Ok(())
+    }
+    .await;
+    touch(&tmp_path.join("register.release"))?;
+    finish(build).await;
+    let killed = kill_all([&arriving, &tenants[0], &tenants[1]]).await;
+    result?;
+    killed
+}
+
+/// A `kill` in a tenant whose generation is still initializing fails the command that is
+/// registering it, with the daemon's refusal and at once: the refusal is not mistaken for a lost
+/// connection when the daemon goes on to exit because that was its only tenant, and is not held
+/// back by a wait for the daemon to go when another tenant keeps it up.
+async fn unidaemon_kill_during_registration_fails_the_command(
+    buck: &mut Buck,
+    tmp_path: &Path,
+    other_tenant: bool,
+) -> anyhow::Result<()> {
+    let gate = tmp_path.join("initialization");
+    buck.set_env(
+        "BUCK2_TEST_BLOCK_TENANT_INITIALIZATION",
+        format!("initializing,{}", gate.display()),
+    );
+    let tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let victim = isolated_buck(&tenants[0], "initializing");
+    let mut build = None;
+    let mut kill = None;
+    let result = async {
+        tenants[1].build(&["//:tenant_value"]).await?;
+        let daemon = daemon_pid(&tenants[1]).await?;
+        build = Some(victim.build(&["//:tenant_value"]).spawn());
+        wait_for_marker(&tmp_path.join("initialization.started"), &mut build).await?;
+        if !other_tenant {
+            tenants[1].kill().await?;
+        }
+        kill = Some(victim.kill().spawn());
+        // The kill has reached the daemon once the generation is gone from the registry; its
+        // initialization is still held, so the registering command has not been answered yet.
+        tokio::time::timeout(THIRTY_SECONDS, async {
+            while isolations(&debug_tenants(&victim).await.unwrap_or_default())
+                .is_ok_and(|isolations| isolations.contains(&"initializing"))
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("The kill did not evict the initializing generation")?;
+        let released = Instant::now();
+        touch(&tmp_path.join("initialization.release"))?;
+        let outcome = wait_within(build.take().unwrap(), THIRTY_SECONDS).await?;
+        let elapsed = Instant::now() - released;
+        wait_within(kill.take().unwrap(), THIRTY_SECONDS).await??;
+        let error = match outcome {
+            Ok(output) => anyhow::bail!(
+                "The kill was undone: the command succeeded with {}",
+                output.stderr
+            ),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            error.contains("evicted"),
+            "The command did not fail with the daemon's refusal: {error}"
+        );
+        assert!(
+            !error.contains("connecting again"),
+            "The refusal was taken for a lost connection: {error}"
+        );
+        // Without a wait for the daemon's lifetime lock, the answer takes the eviction's time,
+        // well under the five seconds a daemon that is still up is otherwise given.
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "The refusal took {elapsed:?} to be reported"
+        );
+        if other_tenant {
+            assert_eq!(daemon_pid(&tenants[1]).await?, daemon);
+        } else {
+            assert_daemon_exits(daemon).await;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    touch(&tmp_path.join("initialization.release"))?;
+    finish(build).await;
+    finish(kill).await;
+    let killed = kill_all([&victim, &tenants[0], &tenants[1]]).await;
+    result?;
+    killed
+}
+
+bool_cases! { [mut buck, tmp_path] unidaemon_kill_during_registration_fails_the_command {
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_kill_during_registration_fails_the_command_False(false);
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_kill_during_registration_fails_the_command_True(true);
+}}
 
 /// Waits up to 30 seconds for `path` to be gone.
 async fn wait_for_missing_path(path: &Path) -> anyhow::Result<()> {
@@ -1233,6 +1562,64 @@ async fn test_unidaemon_failed_proxy_publication_releases_generation(
     killed
 }
 
+/// A proxy that exits before it publishes is reported by its exit status and what it wrote to
+/// its stderr, which the daemon's launcher would otherwise see only as a lost liveness link.
+/// With another tenant registered the command joins a running daemon. Alone it starts the daemon,
+/// which initializes its first tenant before it launches that tenant's proxy.
+async fn unidaemon_proxy_exit_at_startup_is_reported(
+    buck: &mut Buck,
+    tmp_path: &Path,
+    other_tenant: bool,
+) -> anyhow::Result<()> {
+    buck.set_env("BUCK2_TEST_PROXY_EXIT_AT_STARTUP", "exiting");
+    let tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let victim = isolated_buck(&tenants[0], "exiting");
+    let result = async {
+        let daemon = if other_tenant {
+            tenants[1].build(&["//:tenant_value"]).await?;
+            Some(daemon_pid(&tenants[1]).await?)
+        } else {
+            None
+        };
+        let failure = victim.build(&["//:tenant_value"]).await.expect_failure();
+        failure
+            .assert_stderr_matches(
+                r"Launching tenant proxy: Tenant proxy exited during startup \(exit status: [1-9]\d*\)",
+            )
+            .assert_stderr_matches("BUCK2_TEST_PROXY_EXIT_AT_STARTUP. names .exiting");
+        // The slot's log keeps the first proxy's output; the next failure quotes only its own.
+        let quoted = |stderr: &str| stderr.matches("names `exiting`").count();
+        assert!(quoted(&failure.stderr) >= 1);
+        let again = victim.build(&["//:tenant_value"]).await.expect_failure();
+        assert_eq!(quoted(&again.stderr), quoted(&failure.stderr), "{}", again.stderr);
+        assert!(!proxy_slot(&victim).join("buckd.info").exists());
+        if let Some(daemon) = daemon {
+            let entries = debug_tenants(&tenants[1]).await?;
+            assert!(!isolations(&entries)?.contains(&"exiting"));
+            assert_eq!(daemon_pid(&tenants[1]).await?, daemon);
+        } else {
+            // The daemon answered: the command did not take it for one that exited under it.
+            assert!(
+                !failure.stderr.contains("connecting again"),
+                "{}",
+                failure.stderr
+            );
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    let killed = kill_all([&victim, &tenants[0], &tenants[1]]).await;
+    result?;
+    killed
+}
+
+bool_cases! { [mut buck, tmp_path] unidaemon_proxy_exit_at_startup_is_reported {
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_proxy_exit_at_startup_is_reported_False(false);
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_proxy_exit_at_startup_is_reported_True(true);
+}}
+
 #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
 async fn test_unidaemon_repo_killall_preserves_other_checkout(
     buck: &Buck,
@@ -1662,18 +2049,21 @@ async fn unidaemon_corruption_recovery_scope(
         assert!(!process_terminated(daemon));
         if failure == "materializer-deadline" {
             // The eviction never drains, so the daemon's watchdog stops the daemon under the
-            // command that asked for the recovery; the next command gets a fresh daemon.
-            let outcome = wait_within(rebuilding.take().unwrap(), THIRTY_SECONDS).await?;
-            assert!(outcome.is_err(), "{outcome:?}");
+            // command that asked for the recovery. The command finds the daemon gone, connects
+            // again and is served by a fresh daemon, which recovers the corrupt database.
+            let result = wait_within(rebuilding.take().unwrap(), THIRTY_SECONDS)
+                .await?
+                .context("The command whose daemon the watchdog stopped failed")?;
+            assert!(
+                result.stderr.contains("connecting again"),
+                "The command did not connect again: {}",
+                result.stderr
+            );
             wait_for_terminated(daemon, Duration::from_secs(3)).await?;
             for proxy in proxies {
                 wait_for_terminated(proxy, Duration::from_secs(3)).await?;
             }
-            // The database is still the corrupt one; the next command that needs the
-            // missing output recovers it in a fresh daemon, with the eviction left to drain.
             touch(&tmp_path.join("eviction.release"))?;
-            let result = tenants[1].build(&["//:restart_consumer"]).await?;
-            assert!(result.stderr.contains("Your command will now restart"));
             assert_ne!(materializer_identity(&tenants[1], "tenant")?, identities[1]);
             assert_ne!(daemon_pid(&tenants[1]).await?, daemon);
             return anyhow::Ok(());
@@ -1781,6 +2171,95 @@ cases! { [buck] unidaemon_corruption_recovery_scope {
     #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"], allow_soft_errors = true, meta_only = "remote execution: the fresh daemon takes the producer from the action cache instead of rerunning it")]
     #[expect(non_snake_case, reason = "named like the Python harness's parametrized case")]
     fn test_unidaemon_corruption_recovery_scope_True_True_materializer_deadline("materializer-deadline", true, true);
+}}
+
+/// A stopped daemon leaves its proxies to notice its exit and leave on their own, so a command
+/// that replaces the daemon can find a tenant's old proxy still alive, without a server, in the
+/// slot its replacement must publish in. The command waits that proxy out before it registers;
+/// one that does not leave is stopped. The same holds for a command in the other checkout, whose
+/// own old proxy is in the same state.
+async fn unidaemon_restart_waits_out_exiting_proxies(
+    buck: &Buck,
+    proxies_leave: bool,
+) -> anyhow::Result<()> {
+    let tmp_path = buck.cwd().parent().unwrap().join("exiting-proxies");
+    std::fs::create_dir(&tmp_path)?;
+    let mut tenants = unidaemon_checkouts(buck, &tmp_path, false)?;
+    let hold = tmp_path.join("hold-exit");
+    for tenant in &mut tenants {
+        let config = tenant.cwd().join(".buckconfig");
+        std::fs::write(
+            &config,
+            std::fs::read_to_string(&config)?.replace("execution_platforms = root//:platforms", "")
+                + "\n[buck2]\nrestarter = true\n",
+        )?;
+        std::fs::write(tenant.cwd().join("restart-source"), "forkserver recovery")?;
+        let targets = tenant.cwd().join("TARGETS.fixture");
+        std::fs::write(
+            &targets,
+            std::fs::read_to_string(&targets)?
+                + "\nload(\":defs.bzl\", \"restart_copy\")\n\
+                   restart_copy(name = \"restart_seed\", src = \"restart-source\")\n\
+                   restart_copy(name = \"restart_producer\", src = \":restart_seed\")\n\
+                   restart_copy(name = \"restart_consumer\", src = \":restart_producer\", local_only = True)\n",
+        )?;
+        tenant.set_env(
+            "BUCK2_TEST_PROXY_HOLD_EXIT",
+            format!("tenant,{}", hold.display()),
+        );
+    }
+    let mut rebuilding = None;
+    let result = async {
+        for tenant in &tenants {
+            tenant.build(&["//:restart_producer"]).await?;
+        }
+        let status = status_json(&tenants[0]).await?;
+        let daemon = pid_of(&status)?;
+        let forkserver = forkserver_pid(&status)?;
+        let proxies = [proxy_pid(&tenants[0])?, proxy_pid(&tenants[1])?];
+        touch(&hold)?;
+        kill_process(forkserver, Signal::Kill)?;
+        wait_for_terminated(forkserver, Duration::from_secs(3)).await?;
+        rebuilding = Some(tenants[1].build(&["//:restart_consumer"]).spawn());
+        wait_for_terminated(daemon, Duration::from_secs(20)).await?;
+        if proxies_leave {
+            // The proxies have noticed the daemon gone by now, and leave once released.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            remove_file_if_exists(&hold)?;
+        }
+        let result = wait_within(rebuilding.take().unwrap(), Duration::from_secs(20))
+            .await?
+            .context("The command that replaced the daemon failed")?;
+        assert!(result.stderr.contains("Restarting rejected unidaemon"));
+        assert!(
+            !result.stderr.contains("connecting again"),
+            "The command registered with its first replacement: {}",
+            result.stderr
+        );
+        assert!(process_terminated(proxies[1]));
+        assert_ne!(proxy_pid(&tenants[1])?, proxies[1]);
+        // The other checkout's command finds its own old proxy in the same state.
+        tenants[0].build(&["//:tenant_value"]).await?;
+        assert!(process_terminated(proxies[0]));
+        assert_ne!(proxy_pid(&tenants[0])?, proxies[0]);
+        let replacement = daemon_pid(&tenants[0]).await?;
+        assert_ne!(replacement, daemon);
+        assert_eq!(daemon_pid(&tenants[1]).await?, replacement);
+        anyhow::Ok(())
+    }
+    .await;
+    remove_file_if_exists(&hold)?;
+    finish(rebuilding).await;
+    let killed = kill_all(&tenants).await;
+    result?;
+    killed
+}
+
+bool_cases! { [buck] unidaemon_restart_waits_out_exiting_proxies {
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"], allow_soft_errors = true)]
+    fn test_unidaemon_restart_waits_out_exiting_proxies_False(false);
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"], allow_soft_errors = true)]
+    fn test_unidaemon_restart_waits_out_exiting_proxies_True(true);
 }}
 
 async fn unidaemon_client_without_trace_preference_follows_its_proxy(
@@ -2063,7 +2542,7 @@ async fn test_unidaemon_pruning_spares_a_live_daemon_without_the_lifetime_lock(
         )?;
         std::fs::write(sibling.join("buckd.pid"), other_pid.to_string())?;
         tenant.build(&["//:tenant_value"]).await?;
-        tenant.build(&["//:tenant_value"]).await?;
+        tenant.clean(&["--stale=7d"]).await?;
         assert!(
             sibling.join("buckd.info").exists(),
             "the live namespace was left alone"
@@ -2098,7 +2577,11 @@ async fn test_unidaemon_damaged_sibling_namespace_does_not_fail_commands(
     )?;
     let result = async {
         tenant.build(&["//:tenant_value"]).await?;
-        tenant.build(&["//:tenant_value"]).await?;
+        assert!(
+            sibling.exists(),
+            "connecting must not prune exited namespaces"
+        );
+        tenant.clean(&["--stale=7d"]).await?;
         assert!(!sibling.exists(), "the exited sibling namespace was pruned");
         anyhow::Ok(())
     }
@@ -2108,6 +2591,357 @@ async fn test_unidaemon_damaged_sibling_namespace_does_not_fail_commands(
     killed?;
     Ok(())
 }
+
+/// The state a shared daemon kept under its checkout, which it removes only when it exits
+/// normally, is removed by `buck2 clean` and `buck2 clean --stale`
+/// once the namespace is judged exited: set aside under the namespace's lock, then removed. A
+/// namespace whose directory is already gone, removed by a client of another checkout, is found by
+/// the lifetime lock file it leaves under the home.
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_exited_namespace_state_is_pruned(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let tenant = unidaemon_checkouts(buck, tmp_path, false)?.swap_remove(0);
+    let fixture = seed_exited_namespace_state(tmp_path, tenant.cwd()).await?;
+    let state_root = tenant.cwd().join("buck-out").join("._buck2");
+    let result = async {
+        tenant.build(&["//:tenant_value"]).await?;
+        assert!(
+            fixture.sibling.exists(),
+            "connecting must not prune exited namespaces"
+        );
+        for dir in &fixture.left {
+            assert!(dir.exists(), "connecting must not remove {}", dir.display());
+        }
+
+        tenant.clean(&["--stale=7d", "--dry-run"]).await?;
+        assert!(
+            fixture.sibling.exists(),
+            "clean --stale --dry-run must not prune exited namespaces"
+        );
+        for dir in &fixture.left {
+            assert!(
+                dir.exists(),
+                "clean --stale --dry-run must not remove {}",
+                dir.display()
+            );
+        }
+        assert!(
+            unidaemon_prune_events(&tenant).await?.is_empty(),
+            "dry-run must not emit an exited-namespace prune event"
+        );
+
+        tenant.clean(&["--stale=7d"]).await?;
+        assert!(
+            !fixture.sibling.exists(),
+            "the exited sibling namespace was pruned"
+        );
+        for dir in &fixture.left {
+            assert!(!dir.exists(), "{} was set aside", dir.display());
+        }
+        // Removed to completion by the clean command.
+        assert!(
+            !fixture.exited_dir.exists(),
+            "the state set aside was removed"
+        );
+        assert!(
+            fixture.unknown_home_stash.is_dir(),
+            "state of a namespace unknown to this home was left alone"
+        );
+        let own = state_root
+            .join("forkserver")
+            .join(namespace_name(tmp_path)?);
+        assert!(own.is_dir(), "the live namespace's state was left alone");
+        assert!(
+            !fixture.unvisited_namespace.exists(),
+            "a namespace with nothing to reclaim was not visited"
+        );
+        assert_unidaemon_prune_event(&tenant, 6, 6 * "an exited daemon's".len() as u64).await?;
+
+        tenant.clean(&["--stale=7d"]).await?;
+        assert!(
+            unidaemon_prune_events(&tenant).await?.is_empty(),
+            "a clean with no exited state must not emit a prune event"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    let killed = tenant.kill().await;
+    result?;
+    killed?;
+    Ok(())
+}
+
+struct ExitedNamespaceFixture {
+    sibling: PathBuf,
+    left: Vec<PathBuf>,
+    unknown_home_stash: PathBuf,
+    unvisited_namespace: PathBuf,
+    exited_dir: PathBuf,
+}
+
+async fn seed_exited_namespace_state(
+    tmp_path: &Path,
+    checkout: &Path,
+) -> anyhow::Result<ExitedNamespaceFixture> {
+    let namespaces = tmp_path
+        .join("home")
+        .join(".buck")
+        .join("buckd")
+        .join(".unidaemons");
+    let sibling = namespaces.join("0".repeat(64)).join("v2");
+    std::fs::create_dir_all(&sibling)?;
+    std::fs::write(
+        sibling.join("buckd.info"),
+        namespace_record(exited_process_pid().await?, 1),
+    )?;
+    let locks = tmp_path
+        .join("home")
+        .join(".buck")
+        .join("buckd")
+        .join(".unidaemon_locks");
+    std::fs::create_dir_all(&locks)?;
+    std::fs::write(locks.join(format!("{}.alive", "1".repeat(64))), "")?;
+    std::fs::write(locks.join(format!("{}.alive", "2".repeat(64))), "")?;
+    let state_root = checkout.join("buck-out").join("._buck2");
+    let left: Vec<PathBuf> = ["0".repeat(64), "1".repeat(64)]
+        .iter()
+        .flat_map(|key| {
+            let state_root = &state_root;
+            ["forkserver", "stash", "re_logs"]
+                .iter()
+                .map(move |kind| state_root.join(kind).join(key))
+        })
+        .collect();
+    for dir in &left {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("leftover"), "an exited daemon's")?;
+    }
+    let unknown_home_stash = state_root.join("stash").join("3".repeat(64));
+    std::fs::create_dir_all(&unknown_home_stash)?;
+    std::fs::write(unknown_home_stash.join("other_home"), "another home's")?;
+    Ok(ExitedNamespaceFixture {
+        sibling,
+        left,
+        unknown_home_stash,
+        unvisited_namespace: namespaces.join("2".repeat(64)),
+        exited_dir: state_root.join("exited"),
+    })
+}
+
+const UNIDAEMON_EXITED_NAMESPACE_PRUNE_ORIGIN: i64 = 4;
+
+async fn unidaemon_prune_events(buck: &Buck) -> anyhow::Result<Vec<Value>> {
+    let results = filter_events(
+        buck,
+        &["Event", "data", "Instant", "data", "CleanStaleResult"],
+    )
+    .await?;
+    Ok(results
+        .into_iter()
+        .filter(|event| event["origin"].as_i64() == Some(UNIDAEMON_EXITED_NAMESPACE_PRUNE_ORIGIN))
+        .collect())
+}
+
+async fn assert_unidaemon_prune_event(
+    buck: &Buck,
+    expected_artifacts: u64,
+    expected_bytes: u64,
+) -> anyhow::Result<()> {
+    let events = unidaemon_prune_events(buck).await?;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event["kind"].as_i64(), Some(0), "{event}");
+    assert!(event.get("error").is_some_and(Value::is_null), "{event}");
+    assert!(
+        event["command_uuid"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{event}"
+    );
+    let stats = &event["stats"];
+    assert_eq!(
+        stats["cleaned_artifact_count"].as_u64(),
+        Some(expected_artifacts),
+        "{stats}"
+    );
+    assert_eq!(
+        stats["cleaned_bytes"].as_u64(),
+        Some(expected_bytes),
+        "{stats}"
+    );
+    Ok(())
+}
+
+/// An unshared `buck2 clean --stale` removes exited shared-daemon namespaces and their leftover
+/// state under its checkout, while ordinary connects and `--dry-run` leave them untouched and a
+/// live shared daemon's state is preserved.
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unshared_clean_stale_prunes_exited_unidaemon_namespace_state(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let mut tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let live_shared = tenants.pop().unwrap();
+    let mut unshared = tenants.pop().unwrap();
+    let result = async {
+        // Start the shared daemon from `unshared`'s checkout so its live state sits beside the
+        // seeded exited state, then join from `live_shared` to keep that shared daemon alive.
+        unshared.build(&["//:tenant_value"]).await?;
+        live_shared.build(&["//:tenant_value"]).await?;
+        let live_daemon_pid = daemon_pid(&live_shared).await?;
+        let live_namespace = namespace_name(tmp_path)?;
+        let live_state = unshared
+            .cwd()
+            .join("buck-out")
+            .join("._buck2")
+            .join("forkserver")
+            .join(&live_namespace);
+        assert!(live_state.is_dir());
+
+        let fixture = seed_exited_namespace_state(tmp_path, unshared.cwd()).await?;
+        unshared.set_daemon_routing(false)?;
+
+        unshared.build(&["//:tenant_value"]).await?;
+        assert!(
+            fixture.sibling.exists(),
+            "unshared connect must not prune exited namespaces"
+        );
+        for dir in &fixture.left {
+            assert!(
+                dir.exists(),
+                "unshared connect must not remove {}",
+                dir.display()
+            );
+        }
+
+        unshared.clean(&["--stale=7d", "--dry-run"]).await?;
+        assert!(
+            fixture.sibling.exists(),
+            "--dry-run must not prune exited namespaces"
+        );
+        for dir in &fixture.left {
+            assert!(dir.exists(), "--dry-run must not remove {}", dir.display());
+        }
+        assert!(
+            unidaemon_prune_events(&unshared).await?.is_empty(),
+            "dry-run must not emit an exited-namespace prune event"
+        );
+
+        unshared.clean(&["--stale=7d"]).await?;
+
+        assert!(
+            !fixture.sibling.exists(),
+            "the exited sibling namespace was pruned"
+        );
+        for dir in &fixture.left {
+            assert!(!dir.exists(), "{} was removed", dir.display());
+        }
+        assert!(
+            !fixture.exited_dir.exists(),
+            "the state set aside was removed"
+        );
+        assert!(
+            fixture.unknown_home_stash.is_dir(),
+            "state of a namespace unknown to this home was left alone"
+        );
+        assert!(
+            !fixture.unvisited_namespace.exists(),
+            "a namespace with nothing to reclaim was not visited"
+        );
+        assert!(
+            live_state.is_dir(),
+            "the live shared daemon's state was left alone"
+        );
+        assert_eq!(daemon_pid(&live_shared).await?, live_daemon_pid);
+        assert_unidaemon_prune_event(&unshared, 6, 6 * "an exited daemon's".len() as u64).await?;
+        anyhow::Ok(())
+    }
+    .await;
+    let killed = kill_all([&unshared, &live_shared]).await;
+    result?;
+    killed
+}
+
+/// Both shared and unshared `buck2 clean` remove exited shared-daemon namespaces and their
+/// leftover state under the checkout to completion, while `--dry-run` leaves everything untouched
+/// and a live shared daemon's state is preserved.
+async fn clean_prunes_exited_unidaemon_namespace_state(
+    buck: &Buck,
+    tmp_path: &Path,
+    share_daemon: bool,
+) -> anyhow::Result<()> {
+    let mut tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let live_shared = tenants.pop().unwrap();
+    let mut cleaner = tenants.pop().unwrap();
+    let result = async {
+        cleaner.build(&["//:tenant_value"]).await?;
+        live_shared.build(&["//:tenant_value"]).await?;
+        let live_daemon_pid = daemon_pid(&live_shared).await?;
+        let live_namespace = namespace_name(tmp_path)?;
+        let live_state = cleaner
+            .cwd()
+            .join("buck-out")
+            .join("._buck2")
+            .join("forkserver")
+            .join(&live_namespace);
+        assert!(live_state.is_dir());
+
+        let fixture = seed_exited_namespace_state(tmp_path, cleaner.cwd()).await?;
+        if !share_daemon {
+            cleaner.set_daemon_routing(false)?;
+        }
+
+        cleaner.clean(&["--dry-run"]).await?;
+        assert!(
+            fixture.sibling.exists(),
+            "--dry-run must not prune exited namespaces"
+        );
+        for dir in &fixture.left {
+            assert!(dir.exists(), "--dry-run must not remove {}", dir.display());
+        }
+
+        cleaner.clean(&[]).await?;
+
+        assert!(
+            !fixture.sibling.exists(),
+            "the exited sibling namespace was pruned"
+        );
+        for dir in &fixture.left {
+            assert!(!dir.exists(), "{} was removed", dir.display());
+        }
+        assert!(
+            !fixture.exited_dir.exists(),
+            "the state set aside was removed"
+        );
+        assert!(
+            fixture.unknown_home_stash.is_dir(),
+            "state of a namespace unknown to this home was left alone"
+        );
+        assert!(
+            !fixture.unvisited_namespace.exists(),
+            "a namespace with nothing to reclaim was not visited"
+        );
+        assert!(
+            live_state.is_dir(),
+            "the live shared daemon's state was left alone"
+        );
+        assert_eq!(daemon_pid(&live_shared).await?, live_daemon_pid);
+        anyhow::Ok(())
+    }
+    .await;
+    let killed = kill_all([&cleaner, &live_shared]).await;
+    result?;
+    killed
+}
+
+cases! { [buck, tmp_path] clean_prunes_exited_unidaemon_namespace_state {
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_shared_clean_prunes_exited_unidaemon_namespace_state(true);
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unshared_clean_prunes_exited_unidaemon_namespace_state(false);
+}}
 
 #[buck_test(
     data_dir = "test_daemon_data",
@@ -2234,6 +3068,33 @@ async fn test_killall_repo_reports_damaged_slot_metadata(buck: &Buck) -> anyhow:
     let killed = tenant.kill().await;
     result?;
     killed?;
+    Ok(())
+}
+
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"], share_daemon = true)]
+async fn test_tenant_lifecycle_lock_wait_outlasts_a_daemon_start(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.targets(&["//:rule"]).await?;
+    let path = proxy_slot(buck).join("buckd.lifecycle");
+    let lock = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&path)?;
+    lock.lock()?;
+    let start = Instant::now();
+    let failure = buck
+        .targets(&["//:rule"])
+        .env("BUCKD_STARTUP_INIT_TIMEOUT", "2")
+        .await
+        .expect_failure();
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_secs(4), "gave up after {waited:?}");
+    failure.assert_stderr_matches("Error locking buckd.lifecycle of `");
+    failure.assert_stderr_matches("holds while it starts, replaces or stops the checkout's daemon");
+    drop(lock);
+    buck.targets(&["//:rule"]).await?;
+    buck.kill().await?;
     Ok(())
 }
 
@@ -2450,4 +3311,37 @@ fn has_a_file(dir: &Path) -> anyhow::Result<bool> {
         }
     }
     Ok(false)
+}
+
+async fn settled_worker_runtime_tasks(buck: &Buck) -> anyhow::Result<u64> {
+    let mut fewest = u64::MAX;
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let status = buck.status(&["--include-tokio-runtime-metrics"]).await?;
+        let status: Value = serde_json::from_str(&status.stdout)?;
+        let tasks = status["tokio_runtime_metrics"]["num_alive_tasks"]
+            .as_u64()
+            .context("status should report the worker runtime's tasks")?;
+        fewest = fewest.min(tasks);
+    }
+    Ok(fewest)
+}
+
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_joined_tenant_runs_on_worker_runtime(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    tenants[0].build(&["//:tenant_value"]).await?;
+    let before = settled_worker_runtime_tasks(&tenants[0]).await?;
+    tenants[1].build(&["//:tenant_value"]).await?;
+    let after = settled_worker_runtime_tasks(&tenants[0]).await?;
+
+    assert!(
+        after > before,
+        "A tenant that joins a daemon should run its background tasks on the worker runtime: \
+         {before} tasks before it joined, {after} after"
+    );
+    Ok(())
 }

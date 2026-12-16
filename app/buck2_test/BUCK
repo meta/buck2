@@ -19,6 +19,7 @@ rust_library(
     },
     test_deps = [
         "fbsource//third-party/rust:maplit",
+        "fbsource//third-party/rust:tempfile",
     ],
     deps = [
         "fbsource//third-party/rust:async-trait",
@@ -53,6 +54,7 @@ rust_library(
         "//buck2/app/buck2_settings:buck2_settings",
         "//buck2/app/buck2_test_api:buck2_test_api",
         "//buck2/app/buck2_util:buck2_util",
+        "//buck2/app/buck2_wrapper_common:buck2_wrapper_common",
         "//buck2/dice/dice:dice",
         "//buck2/dice/dice_futures:dice_futures",
         "//buck2/gazebo/display_container:display_container",

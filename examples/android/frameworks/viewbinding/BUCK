@@ -1,0 +1,33 @@
+oncall("build_infra")
+
+android_resource(
+    name = "res",
+    package = "com.example.frameworks.viewbinding",
+    res = "src/main/res",
+)
+
+android_library(
+    name = "viewbinding",
+    # As `buildFeatures { viewBinding = true }` in Gradle: `:res[view_binding]` holds the
+    # binding classes of `:res`'s layouts.
+    srcs = glob(["src/main/kotlin/**/*.kt"]) + [":res[view_binding]"],
+    language = "KOTLIN",
+    visibility = ["PUBLIC"],
+    deps = [":res"],
+    # The binding classes implement `ViewBinding`, so dependents that use them need it too.
+    exported_deps = ["//libs/androidx/databinding/viewbinding:viewbinding"],
+)
+
+robolectric_test(
+    name = "tests",
+    srcs = glob(["src/test/kotlin/**/*.kt"]),
+    language = "KOTLIN",
+    manifest = "//testing:TestAndroidManifest.xml",
+    robolectric_runtime_dependencies = ["//libs/org/robolectric/android-all-instrumented:android-all-instrumented"],
+    deps = [
+        ":res",
+        ":viewbinding",
+        "//libs/junit/junit:junit",
+        "//libs/org/robolectric/robolectric:robolectric",
+    ],
+)

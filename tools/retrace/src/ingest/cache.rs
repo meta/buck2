@@ -44,8 +44,8 @@ use crate::types::Outcome;
 
 /// Bump when scan/emission semantics change, even if the wire format does
 /// not. This is deliberately independent of GUI-only binary rebuilds.
-/// Version 14 records the bytes the RE worker moved for each action.
-const CONVERSION_VERSION: u32 = 14;
+/// Version 19 stamps a conversion by its event log, and no longer hashes what it writes.
+pub(super) const CONVERSION_VERSION: u32 = 19;
 const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 
 fn content_digest(path: &Path, cancel: Option<&AtomicBool>) -> anyhow::Result<[u8; 20]> {
@@ -78,7 +78,7 @@ fn digest_reader(reader: &mut impl Read, cancel: Option<&AtomicBool>) -> anyhow:
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct FileIdentity {
+pub(super) struct FileIdentity {
     bytes: u64,
     modified: SystemTime,
     #[cfg(unix)]
@@ -92,7 +92,7 @@ struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn read(path: &Path) -> anyhow::Result<Self> {
+    pub(super) fn read(path: &Path) -> anyhow::Result<Self> {
         let m = std::fs::metadata(path)?;
         anyhow::ensure!(m.is_file(), "{} is not a regular file", path.display());
         Ok(Self {
@@ -276,7 +276,7 @@ impl Artifact {
         );
         let capture = header["capture"]
             .as_str()
-            .filter(|c| c.starts_with("retrace-v1-") && c.len() == 51)
+            .filter(|c| super::stamp::is_stamp(c))
             .ok_or_else(|| anyhow::anyhow!("generation stamp missing"))?
             .to_owned();
         anyhow::ensure!(
@@ -419,6 +419,7 @@ pub(super) fn lookup(
         warnings: receipt.warnings,
         outcome,
         dep_capture,
+        viewing: None,
     }))
 }
 
@@ -545,6 +546,29 @@ mod tests {
     }
 
     #[test]
+    fn a_converted_file_is_known_only_by_a_stamp_of_this_converters_shape() {
+        let d = dir("cache-stamp-shape");
+        let id = testlog::RUN_ID;
+        let path = d.join("graph.json");
+        let stamped = |stamp: &str| {
+            let header = serde_json::json!({"graph": {"run": id, "capture": stamp}});
+            std::fs::write(&path, format!("{header}\n")).unwrap();
+            Artifact::read(&path, id, false, None)
+        };
+        let ours = format!("retrace-v2-{}", "5a".repeat(32));
+        assert_eq!(stamped(&ours).unwrap().capture, ours);
+        // as written before a conversion was stamped by its log
+        let earlier = format!("retrace-v1-{}", "5a".repeat(20));
+        for foreign in [earlier.as_str(), "", "retrace-v2-short"] {
+            let refusal = stamped(foreign).unwrap_err();
+            assert!(
+                refusal.to_string().contains("generation stamp missing"),
+                "{foreign}: {refusal}"
+            );
+        }
+    }
+
+    #[test]
     fn conservative_artifact_identity_detects_preserved_metadata_edits() {
         let d = dir("cache-artifact-content-identity");
         let path = d.join("artifact.json");
@@ -585,6 +609,7 @@ mod tests {
                     result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
                         buck2_cli_proto::BuildResponse::default(),
                     )),
+                    ..Default::default()
                 }),
             )),
         }

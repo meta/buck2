@@ -32,6 +32,7 @@ def bad(s: str, b: bytes, r: range, t: tuple[int, ...], i: int):
     {s: i}[i]
     i in [s]
     i in {s: i}
+    set([s])[s]
 
 Error:
 error: Type `str` does not have [] operator or [] cannot accept `str`
@@ -94,6 +95,13 @@ error: Binary operator `in` is not available on the types `dict[str, int]` and `
   --> filename:28:5
    |
 28 |     i in {s: i}
+   |     ^^^^^^^^^^^
+
+Error:
+error: Type `set[typing.Any]` does not have [] operator or [] cannot accept `str`
+  --> filename:29:5
+   |
+29 |     set([s])[s]
    |     ^^^^^^^^^^^
 
 Types:

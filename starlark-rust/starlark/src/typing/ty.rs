@@ -37,21 +37,18 @@ use crate::typing::arc_ty::ArcTy;
 use crate::typing::basic::TyBasic;
 use crate::typing::call_args::TyCallArgs;
 use crate::typing::callable::TyCallable;
-use crate::typing::custom::TyCustom;
-use crate::typing::custom::TyCustomImpl;
 use crate::typing::error::TypingNoContextError;
-use crate::typing::function::TyCustomFunction;
-use crate::typing::function::TyCustomFunctionImpl;
 use crate::typing::function::TyFunction;
+use crate::typing::nominal::TyNominal;
 use crate::typing::small_arc_vec::SmallArcVec1;
-use crate::typing::starlark_value::HasTyVTable;
-use crate::typing::starlark_value::TyStarlarkValue;
-use crate::typing::structs::TyStruct;
+use crate::typing::structural::TyStructural;
 use crate::typing::tuple::TyTuple;
+use crate::typing::user::TyUser;
 use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::types::bool::value::StarlarkBool;
 use crate::values::typing::never::TypingNever;
+use crate::values::typing::type_compiled::compiled::TypeCompiled;
 
 /// A typing operation wasn't able to produce a precise result,
 /// so made some kind of approximation.
@@ -141,14 +138,6 @@ impl Ty {
         }
     }
 
-    /// This type is `TyStarlarkValue`.
-    pub(crate) fn is_starlark_value(&self) -> Option<TyStarlarkValue> {
-        match self.iter_union() {
-            [TyBasic::StarlarkValue(x)] => Some(*x),
-            _ => None,
-        }
-    }
-
     pub(crate) const fn basic(basic: TyBasic) -> Self {
         Ty {
             alternatives: SmallArcVec1::one(basic),
@@ -211,17 +200,9 @@ impl Ty {
         Ty::basic(TyBasic::dict(key, value))
     }
 
-    pub(crate) fn any_dict() -> Self {
-        Self::dict(Ty::any(), Ty::any())
-    }
-
     /// Create a set type.
     pub fn set(item: Ty) -> Self {
         Ty::basic(TyBasic::set(item))
-    }
-
-    pub(crate) fn any_set() -> Self {
-        Self::set(Ty::any())
     }
 
     /// Create a tuple of two elements
@@ -255,14 +236,7 @@ impl Ty {
 
     /// Create a function type.
     pub fn ty_function(f: TyFunction) -> Self {
-        Self::custom(TyCustomFunction(f))
-    }
-
-    /// Create a function, where the first argument is the result of `.type`.
-    pub fn ctor_function(type_attr: Ty, params: ParamSpec, result: Ty) -> Self {
-        Self::custom(TyCustomFunction(TyFunction::new_with_type_attr(
-            params, result, type_attr,
-        )))
+        Ty::basic(TyBasic::Function(Arc::new(f)))
     }
 
     /// Function type that accepts any arguments and returns any result.
@@ -271,11 +245,11 @@ impl Ty {
     }
 
     pub(crate) fn any_struct() -> Self {
-        Ty::custom(TyStruct::any())
+        Ty::structural(TyStructural::any())
     }
 
     /// Type from the implementation of [`StarlarkValue`].
-    pub const fn starlark_value<'v, T: StarlarkValue<'v> + HasTyVTable>() -> Self {
+    pub const fn starlark_value<'v, T: StarlarkValue<'v>>() -> Self {
         Ty::basic(TyBasic::starlark_value::<T>())
     }
 
@@ -349,9 +323,9 @@ impl Ty {
                 ArcTy::union2(x_k, y_k),
                 ArcTy::union2(x_v, y_v),
             )),
-            (TyBasic::Custom(x), TyBasic::Custom(y)) => match TyCustom::union2(x, y) {
-                Ok(u) => Either::Left(TyBasic::Custom(u)),
-                Err((x, y)) => Either::Right((TyBasic::Custom(x), TyBasic::Custom(y))),
+            (TyBasic::Structural(x), TyBasic::Structural(y)) => match TyStructural::union2(x, y) {
+                Ok(u) => Either::Left(TyBasic::Structural(u)),
+                Err((x, y)) => Either::Right((TyBasic::Structural(x), TyBasic::Structural(y))),
             },
             xy => Either::Right(xy),
         });
@@ -414,26 +388,30 @@ impl Ty {
         }
     }
 
-    /// Create a custom type.
-    /// This is called from generated code.
-    pub fn custom(t: impl TyCustomImpl) -> Self {
-        Ty::basic(TyBasic::Custom(TyCustom(Arc::new(t))))
+    /// A structural type.
+    pub(crate) fn structural(t: TyStructural) -> Self {
+        Ty::basic(TyBasic::Structural(Arc::new(t)))
     }
 
-    /// Create a custom function type.
-    pub fn custom_function<F>(f: F) -> Self
-    where
-        F: TyCustomFunctionImpl,
-    {
-        Ty::custom(TyCustomFunction(f))
+    /// A user-defined type.
+    pub fn user(t: TyUser) -> Self {
+        Ty::basic(TyBasic::Nominal(TyNominal::user(t)))
     }
 
-    /// Typechecker type of value.
+    /// The type of `value`: the type of every value of its Rust type, or what the value says
+    /// that is finer than that, such as the signature of a function.
     pub fn of_value(value: Value) -> Ty {
-        match value.get_ref().typechecker_ty() {
-            Some(t) => t,
-            _ => value.get_type_starlark_repr(),
-        }
+        value.get_ref().value_ty()
+    }
+
+    /// The type that `value` denotes where a type is written: `int` for the function `int`,
+    /// a record's type for its record type, `list[str]` for the value of `list[str]`. An error
+    /// if `value` is not a type.
+    ///
+    /// It is not [`of_value`](Ty::of_value), the type `value` is of: the function `int` is of
+    /// a function type.
+    pub fn denoted_by(value: Value<'_>) -> anyhow::Result<Ty> {
+        TypeCompiled::ty_denoted_by(value)
     }
 
     /// Check if the value of this type can be called with given arguments and expected return type.
@@ -568,8 +546,12 @@ mod tests {
 
     use super::*;
     use crate::typing::ParamSpec;
+    use crate::typing::TyStarlarkValue;
     use crate::typing::function::TyFunction;
+    use crate::typing::user::TyUserParams;
+    use crate::values::dict::StarlarkDict;
     use crate::values::dict::value::FrozenDict;
+    use crate::values::typing::TypeInstanceId;
 
     fn round_trip(ty: &Ty) -> Ty {
         let mut ser = TestingSerializer::new();
@@ -618,13 +600,12 @@ mod tests {
     }
 
     #[test]
-    fn test_ty_custom_arc_dedup_roundtrip() {
-        // Two `Ty` values that share the same `Arc<dyn TyCustomDyn>` should
-        // serialize the body exactly once (Arc identity dedup via
-        // `pagable::typetag::TaggedArc`). After deserialize, the restored Arcs
-        // should be pointer-equal.
+    fn test_ty_function_arc_dedup_roundtrip() {
+        // Two `Ty` values that share the same `Arc<TyFunction>` should serialize the body
+        // exactly once (Arc identity dedup). After deserialize, the restored Arcs should be
+        // pointer-equal.
         let ty1 = Ty::ty_function(TyFunction::new(ParamSpec::empty(), Ty::string()));
-        // Dupe pulls the same Arc<dyn TyCustomDyn> out of ty1.
+        // Dupe pulls the same `Arc<TyFunction>` out of ty1.
         let ty2 = ty1.dupe();
 
         let mut ser = TestingSerializer::new();
@@ -657,13 +638,46 @@ mod tests {
             &restored1.alternatives.as_slice()[0],
             &restored2.alternatives.as_slice()[0],
         ) {
-            (TyBasic::Custom(a), TyBasic::Custom(b)) => {
+            (TyBasic::Function(a), TyBasic::Function(b)) => {
                 assert!(
-                    std::sync::Arc::ptr_eq(&a.0, &b.0),
+                    std::sync::Arc::ptr_eq(a, b),
                     "deduped Arcs should round-trip to the same allocation",
                 );
             }
-            _ => panic!("expected TyBasic::Custom"),
+            _ => panic!("expected TyBasic::Function"),
+        }
+    }
+
+    #[test]
+    fn test_round_trip_user_defined_type_keeps_one_allocation() {
+        // Two `Ty` values of one user-defined type share its `TyUser`, and share it again
+        // after a round trip.
+        let ty1 = Ty::user(
+            TyUser::new(
+                "Rec".to_owned(),
+                TyStarlarkValue::new::<StarlarkDict>(),
+                TypeInstanceId::for_test(&"rec"),
+                TyUserParams::default(),
+            )
+            .unwrap(),
+        );
+        let ty2 = ty1.dupe();
+
+        let mut ser = TestingSerializer::new();
+        ty1.pagable_serialize(&mut ser).unwrap();
+        ty2.pagable_serialize(&mut ser).unwrap();
+        let bytes = ser.finish();
+
+        let mut de = TestingDeserializer::new(&bytes);
+        let restored1 = Ty::pagable_deserialize(&mut de).unwrap();
+        let restored2 = Ty::pagable_deserialize(&mut de).unwrap();
+        assert_eq!(ty1, restored1);
+        assert_eq!(ty2, restored2);
+        match (restored1.iter_union(), restored2.iter_union()) {
+            ([TyBasic::Nominal(a)], [TyBasic::Nominal(b)]) => {
+                assert!(std::ptr::eq(a.as_user().unwrap(), b.as_user().unwrap()));
+            }
+            _ => panic!("expected a nominal type"),
         }
     }
 

@@ -53,15 +53,15 @@ use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueError;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
-use crate::values::dict::DictType;
+use crate::values::dict::StarlarkDict;
 use crate::values::layout::heap::name::StarlarkTestHeapName;
-use crate::values::list::ListOf;
-use crate::values::list_or_tuple::ListOrTupleType;
+use crate::values::list::StarlarkList;
+use crate::values::list_or_tuple::StarlarkListOrTuple;
 use crate::values::none::NoneType;
 use crate::values::string::StarlarkStr;
-use crate::values::tuple::TupleOf;
-use crate::values::type_expr::StarlarkTypeExpr;
+use crate::values::tuple::StarlarkTuple;
 use crate::values::types::int::view::IntView;
 
 #[test]
@@ -315,18 +315,18 @@ fn test_radd() {
     starlark_simple_value!(Select);
 
     impl<'v> UnpackValue<'v> for Select {
-        type Type = Either<Select, ListOrTupleType<IntView<'v>>>;
+        type Type = Either<Select, StarlarkListOrTuple<'v, IntView<'v>>>;
         type Error = crate::Error;
 
-        fn unpack(
-            _value: ValueOf<'v, Self::Type>,
-            get: <Self::Type as StarlarkTypeExpr<'v>>::Get,
-        ) -> crate::Result<Self> {
-            match get {
+        fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> crate::Result<Self> {
+            match read.get() {
                 Either::Left(x) => Ok(x.as_ref().clone()),
                 Either::Right(items) => Ok(Select(
                     items
-                        .map_either(ListOf::try_items::<IntView>, TupleOf::try_items::<IntView>)
+                        .map_either(
+                            StarlarkList::try_items::<IntView>,
+                            StarlarkTuple::try_items::<IntView>,
+                        )
                         .map(|x| x?.to_integer())
                         .collect::<crate::Result<_>>()?,
                 )),
@@ -343,23 +343,23 @@ fn test_radd() {
 
     #[starlark_value(type = "select")]
     impl<'v> StarlarkValue<'v> for Select {
-        fn radd(&self, lhs: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
+        fn radd(this: &Self, lhs: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
             let lhs: Select = Select::unpack_value(lhs).unwrap().unwrap();
-            Some(Ok(heap.alloc(lhs.add(self)).to_value()))
+            Some(Ok(heap.alloc(lhs.add(this)).to_value()))
         }
-        fn add(&self, rhs: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
+        fn add(this: &Self, rhs: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
             let rhs: Select = UnpackValue::unpack_value(rhs).unwrap().unwrap();
-            Some(Ok(heap.alloc(self.clone().add(&rhs)).to_value()))
+            Some(Ok(heap.alloc(this.clone().add(&rhs)).to_value()))
         }
-        fn collect_repr(&self, collector: &mut String) {
-            write!(collector, "{}", self).unwrap()
+        fn collect_repr(this: &Self, collector: &mut String) {
+            write!(collector, "{}", this).unwrap()
         }
     }
 
     #[starlark_module]
     fn module(build: &mut GlobalsBuilder) {
         fn select<'v>(
-            xs: ValueOf<'v, ListOrTupleType<IntView<'v>>>,
+            xs: ValueOf<'v, StarlarkListOrTuple<'v, IntView<'v>>>,
             heap: Heap<'v>,
         ) -> anyhow::Result<ValueOf<'v, Select>> {
             let select = Select(
@@ -544,6 +544,33 @@ add3(8)"#,
         "src/tests/uncategorized_error_display_hash.golden",
         trim_rust_backtrace(&format!("{err:#}")),
     );
+}
+
+/// The call stack of an error that a native method raises ends in the frame of the method,
+/// under the method's name, whichever way the method was called.
+#[test]
+fn test_error_in_native_method_names_its_frame() {
+    let mut a = Assert::new();
+    a.module("imported", "xs = []\nd = {}");
+
+    let frames = |call: &str| -> Vec<String> {
+        let err = a.fail(
+            &format!("load('imported', 'xs', 'd')\ndef f():\n    {call}\nf()"),
+            "Immutable",
+        );
+        err.call_stack()
+            .frames
+            .iter()
+            .map(|frame| frame.name.clone())
+            .collect()
+    };
+
+    // Called by the instruction for a method that is likely one of the standard library's.
+    assert_eq!(frames("xs.append(1)"), ["f", "append"]);
+    // That instruction knows `clear` as the list's, so the dict's is looked up.
+    assert_eq!(frames("d.clear()"), ["f", "clear"]);
+    // Called as a bound method.
+    assert_eq!(frames("g = xs.append\n    g(1)"), ["f", "append"]);
 }
 
 #[test]
@@ -798,17 +825,20 @@ fn test_label_assign() {
 
     #[starlark_value(type = "wrapper")]
     impl<'v> StarlarkType<'v> for WrapperView<'v> {
-        fn get_attr(&self, attribute: &str, _heap: Heap<'v>) -> Option<Value<'v>> {
-            match self {
-                WrapperView::Unfrozen(this) => Some(*this.0.borrow().get(attribute).unwrap()),
+        fn get_attr(this: Self, attribute: &str, _heap: Heap<'v>) -> Option<Value<'v>> {
+            match this {
+                WrapperView::Unfrozen(wrapper) => Some(*wrapper.0.borrow().get(attribute).unwrap()),
                 WrapperView::Frozen(_) => None,
             }
         }
 
-        fn set_attr(&self, attribute: &str, new_value: Value<'v>) -> starlark::Result<()> {
-            match self {
-                WrapperView::Unfrozen(this) => {
-                    this.0.borrow_mut().insert(attribute.to_owned(), new_value);
+        fn set_attr(this: Self, attribute: &str, new_value: Value<'v>) -> starlark::Result<()> {
+            match this {
+                WrapperView::Unfrozen(wrapper) => {
+                    wrapper
+                        .0
+                        .borrow_mut()
+                        .insert(attribute.to_owned(), new_value);
                     Ok(())
                 }
                 WrapperView::Frozen(_) => Err(starlark::Error::new_other(
@@ -1072,11 +1102,12 @@ animal("Joe")
         let mut eval = Evaluator::new(&m);
         let ast = AstModule::parse("code.bzl", code.to_owned(), &Dialect::Standard).unwrap();
         let res: Value = eval.eval_module(ast, &globals).unwrap();
-        let animal: SmallMap<&str, Value> = ValueOf::<DictType<StarlarkStr, Value>>::new_err(res)
-            .unwrap()
-            .try_items::<&str, Value>()
-            .collect::<crate::Result<_>>()
-            .unwrap();
+        let animal: SmallMap<&str, Value> =
+            ValueOf::<StarlarkDict<StarlarkStr, Value>>::new_err(res)
+                .unwrap()
+                .try_items::<&str, Value>()
+                .collect::<crate::Result<_>>()
+                .unwrap();
         println!("animal = {animal:?}");
         crate::Result::Ok(())
     })

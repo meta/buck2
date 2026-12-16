@@ -33,11 +33,12 @@ use crate::client_ctx::ClientCommandContext;
 use crate::path_arg::PathArg;
 
 #[derive(Debug, buck2_error::Error)]
-#[buck2(tag = LogCmd)]
 enum EventLogOptionsError {
     #[error("{0} failed; stderr:\n{}", indent("  ", _1))]
+    #[buck2(tag = LogCmd)]
     DownloadFailed(String, String),
     #[error("Log not found locally by trace id `{0}`")]
+    #[buck2(tag = EventLogNotFound)]
     LogNotFoundLocally(TraceId),
 }
 
@@ -200,5 +201,29 @@ impl EventLogOptions {
         temp_path.close()?;
 
         Ok(log_path.into_abs_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use buck2_error::Tier;
+    use buck2_wrapper_common::invocation_id::TraceId;
+
+    use crate::event_log_options::EventLogOptionsError;
+
+    #[test]
+    fn log_not_found_locally_is_input_error() {
+        let err: buck2_error::Error =
+            EventLogOptionsError::LogNotFoundLocally(TraceId::null()).into();
+
+        assert_eq!(err.get_tier(), Some(Tier::Input), "{err:#}");
+    }
+
+    #[test]
+    fn download_failed_is_not_input_error() {
+        let err: buck2_error::Error =
+            EventLogOptionsError::DownloadFailed("Curl".to_owned(), String::new()).into();
+
+        assert_eq!(err.get_tier(), Some(Tier::Tier0), "{err:#}");
     }
 }

@@ -118,7 +118,7 @@ class BaseJarCommand(
           ),
           jarParameters,
           AbsPathSerializer.deserialize(""),
-          JdkProvidedInMemoryJavac.createJsr199Javac(),
+          JdkProvidedInMemoryJavac(),
           ResolvedJavacOptionsSerializer.deserialize(model.resolvedJavacOptions),
           buildTarget,
           RelPath.get("buck-out/v2"),

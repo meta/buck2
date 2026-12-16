@@ -14,12 +14,13 @@
 
 use super::GState;
 use super::Ready;
+use super::colors;
+use super::looks;
 use super::widgets::ActTableOpts;
 use super::widgets::TRow;
 use super::widgets::Tbl;
 use super::widgets::act_table;
 use super::widgets::draw_tbl;
-use super::widgets::fail_color;
 use super::widgets::popup;
 use crate::analyses;
 use crate::humanize;
@@ -145,7 +146,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
     let retry = std::cell::Cell::new(false);
     let spin = |ui: &mut egui::Ui| match &an_err {
         Some(e) => {
-            ui.colored_label(fail_color(), format!("analysis failed: {e}"));
+            ui.colored_label(looks::failure(ui), format!("analysis failed: {e}"));
             if ui.button("Retry").clicked() {
                 retry.set(true);
             }
@@ -161,6 +162,9 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
     // ---- Build overview ----
     let mut open = app.panels.overview;
     if open {
+        let offer_rerun = super::rerun_ui::offered(app);
+        let graph_recorded = super::rerun_ui::graph_recorded(app);
+        let mut rerun = false;
         popup(
             ctx,
             app.native_popups,
@@ -189,10 +193,9 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                                 let unknown = r.key == "Result" && r.value.starts_with("unknown");
                                 let mut text = egui::RichText::new(&r.value).monospace().size(11.0);
                                 if failed {
-                                    text = text.color(fail_color());
+                                    text = text.color(looks::failure(ui));
                                 } else if unknown {
-                                    text = text
-                                        .color(crate::config::ui_color(crate::config::UI_CAUTION));
+                                    text = text.color(looks::caution(ui));
                                 }
                                 ui.scope(|ui| {
                                     ui.set_min_width(val_w);
@@ -202,6 +205,9 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                                 ui.end_row();
                             }
                         });
+                    if offer_rerun && super::rerun_ui::offer(ui, graph_recorded) {
+                        rerun = true;
+                    }
                     if let Some((q, act, name)) = &an.queue {
                         ui.separator();
                         ui.label(
@@ -225,6 +231,9 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
             },
         );
         app.panels.overview = open;
+        if rerun {
+            super::rerun_ui::open(app, ctx);
+        }
     }
 
     // ---- breakdown by type ----
@@ -570,7 +579,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                                 app.cp_overrides.len()
                             ))
                             .size(11.0)
-                            .color(crate::config::ui_color(crate::config::UI_CAUTION)),
+                            .color(looks::caution(ui)),
                         );
                     }
                     ui.label(
@@ -750,34 +759,33 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                             );
                             let p = ui.painter_at(brect);
                             let mut x = brect.left();
-                            for i in 0..crate::upload::SUB_N {
-                                if r.subs[i].n_measured == 0 {
+                            for (s, &[cr, cg, cb]) in r.subs.iter().zip(&crate::upload::SUB_COLOR) {
+                                if s.n_measured == 0 {
                                     continue;
                                 }
-                                let w = brect.width()
-                                    * (r.subs[i].sum_us.max(0) as f64 / total as f64) as f32;
+                                let w =
+                                    brect.width() * (s.sum_us.max(0) as f64 / total as f64) as f32;
                                 let seg = egui::Rect::from_min_size(
                                     egui::pos2(x, brect.top()),
                                     egui::vec2(w, brect.height()),
                                 );
-                                let [cr, cg, cb] = crate::upload::SUB_COLOR[i];
-                                p.rect_filled(seg, 0.0, egui::Color32::from_rgb(cr, cg, cb));
+                                p.rect_filled(seg, 0.0, colors::rgb([cr, cg, cb]));
                                 x += w;
                             }
                             ui.horizontal_wrapped(|ui| {
-                                for i in 0..crate::upload::SUB_N {
-                                    let [cr, cg, cb] = crate::upload::SUB_COLOR[i];
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(cr, cg, cb),
-                                        "\u{25a0}",
-                                    );
-                                    let s = &r.subs[i];
+                                for ((s, &[cr, cg, cb]), chip) in r
+                                    .subs
+                                    .iter()
+                                    .zip(&crate::upload::SUB_COLOR)
+                                    .zip(crate::upload::SUB_CHIP)
+                                {
+                                    ui.colored_label(colors::rgb([cr, cg, cb]), "\u{25a0}");
                                     ui.label(if s.n_measured == 0 {
-                                        format!("{} unavailable", crate::upload::SUB_CHIP[i])
+                                        format!("{chip} unavailable")
                                     } else {
                                         format!(
                                             "{} {} ({:.0}% of recorded phases)",
-                                            crate::upload::SUB_CHIP[i],
+                                            chip,
                                             humanize::dur(s.sum_us as f64),
                                             100.0 * s.sum_us as f64 / total as f64
                                         )
@@ -1527,7 +1535,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                         ui.separator();
                         ui.label(
                             egui::RichText::new(format!("graph load failed: {e}"))
-                                .color(fail_color()),
+                                .color(looks::failure(ui)),
                         );
                     }
                     GState::Ready { g, quality, .. } => {
@@ -1641,23 +1649,15 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                     .num_columns(2)
                     .striped(true)
                     .show(ui, |ui| {
-                        for (k, d) in [
+                        let gestures = [
                             ("drag", "pan"),
                             ("scroll / two-finger swipe", "pan vertically / horizontally"),
                             ("\u{21e7}scroll", "pan horizontally (either scroll axis)"),
                             (
-                                "Ctrl+Shift+scroll, Cmd+scroll, pinch, or +/-",
+                                "Ctrl+Shift+scroll, Cmd+scroll or pinch",
                                 "zoom time, at the cursor",
                             ),
-                            (
-                                "Ctrl+scroll or ] / [",
-                                "taller / shorter lane rows, at the cursor",
-                            ),
-                            ("f", "fit the whole trace across the width"),
-                            (
-                                "\u{21e7}f",
-                                "fit its height too \u{2014} every lane on screen",
-                            ),
+                            ("Ctrl+scroll", "taller / shorter lane rows, at the cursor"),
                             (
                                 "right-click overview \u{25b8} Reset view",
                                 "fit time, restore lane height and scroll to the top",
@@ -1666,15 +1666,16 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                                 "Cmd/Ctrl+F",
                                 "find an action by name, or paste a digest prefix",
                             ),
-                            ("n / N", "next / previous Find match"),
                             ("left / right", "pan by a third of a screen"),
                             ("up / down", "scroll lanes"),
-                            ("c", "toggle critical-path outline"),
-                            ("Backspace", "back to the previously selected action"),
                             ("Esc", "clear selection / close menu"),
-                            ("\u{21e7}Esc", "close every popup"),
                             ("? or /", "this window"),
-                        ] {
+                        ];
+                        // then the keys of the View menu, as the menu has them
+                        let keys = super::keys::ViewAct::ALL
+                            .iter()
+                            .map(|act| (act.key(), act.name()));
+                        for (k, d) in gestures.into_iter().chain(keys) {
                             ui.label(egui::RichText::new(k).monospace().strong());
                             ui.label(d);
                             ui.end_row();
@@ -1702,9 +1703,12 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                          measured it. The same names appear in legends, \
                          popups, tables, and what-if scenarios; hovering any \
                          chip or popup row shows the same text. One exception \
-                         the table cannot show: on a local action the worker \
-                         fetch is this machine's materializer, and the popup \
-                         says so.",
+                         the table cannot show: for an action that ran on the \
+                         build machine, input preparation is that machine \
+                         fetching and writing what the action needs. It is then \
+                         named local input preparation and measured by this \
+                         machine's materializer; a total over actions of both \
+                         kinds is named input preparation.",
                     )
                     .weak(),
                 );
@@ -1716,15 +1720,16 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         for si in 0..crate::detail::STAGE_N {
                             let c = crate::config::stage_color(si)
-                                .unwrap_or(egui::Color32::from_gray(0x60));
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "\u{25a0} {}",
-                                    crate::detail::STAGE_LABEL[si]
-                                ))
-                                .strong()
-                                .color(c),
-                            );
+                                .unwrap_or(colors::CLASS_COLORED_MARK);
+                            // The square is in the stage's color. Its name is in the look's
+                            // ink: many of the colors are too pale to write in.
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(egui::RichText::new("\u{25a0}").color(c));
+                                ui.label(
+                                    egui::RichText::new(crate::detail::STAGE_LABEL[si]).strong(),
+                                );
+                            });
                             // same order as the row hovers everywhere
                             // else: who measured it, what it is, then
                             // the caveat
@@ -1806,7 +1811,7 @@ fn savings_conditional_note(ui: &mut egui::Ui, gstate: &GState) {
         ui.label(
             egui::RichText::new(format!("▲ {}", crate::quality::SAVINGS_CONDITIONAL))
                 .size(11.0)
-                .color(crate::config::ui_color(crate::config::UI_CAUTION)),
+                .color(looks::caution(ui)),
         );
     }
 }

@@ -15,8 +15,10 @@
  * limitations under the License.
  */
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::fmt::Display;
+use std::sync::Arc;
 
 use allocative::Allocative;
 use dupe::Dupe;
@@ -26,26 +28,27 @@ use crate::typing::Ty;
 use crate::typing::TyFunction;
 use crate::typing::arc_ty::ArcTy;
 use crate::typing::callable::TyCallable;
-use crate::typing::custom::TyCustom;
-use crate::typing::custom::TyCustomImpl;
-use crate::typing::starlark_value::HasTyVTable;
+use crate::typing::nominal::TyNominal;
+use crate::typing::predicate::TyPredicate;
+use crate::typing::recursive::TyRecursive;
 use crate::typing::starlark_value::TyStarlarkValue;
+use crate::typing::structural::TyStructural;
+use crate::typing::structural::TyStructuralKind;
 use crate::typing::tuple::TyTuple;
 use crate::typing::ty::TypeRenderConfig;
+use crate::typing::user::TyUser;
 use crate::values::StarlarkValue;
 use crate::values::none::NoneType;
 use crate::values::string::str_type::StarlarkStr;
 use crate::values::typing::any::TypingAny;
 
 /// Type that is not a union.
-#[derive(
-    Eq, PartialEq, Hash, Clone, Dupe, Debug, Ord, PartialOrd, Allocative, Pagable
-)]
+#[derive(Eq, PartialEq, Hash, Clone, Dupe, Debug, Allocative, Pagable)]
 pub enum TyBasic {
     /// Type that contain anything
     Any,
-    /// Type is handled by `StarlarkValue` trait implementation.
-    StarlarkValue(TyStarlarkValue),
+    /// A nominal type.
+    Nominal(TyNominal),
     /// Iter is a type that supports iteration, only used as arguments to primitive functions.
     /// The inner type is applicable for each iteration element.
     Iter(ArcTy),
@@ -59,10 +62,73 @@ pub enum TyBasic {
     Tuple(TyTuple),
     /// A dictionary, with key and value types
     Dict(ArcTy, ArcTy),
-    /// Custom type.
-    Custom(TyCustom),
+    /// The type of a function.
+    Function(Arc<TyFunction>),
+    /// A predicate type.
+    Predicate(TyPredicate),
+    /// A recursive type.
+    Recursive(TyRecursive),
+    /// A structural type: the type of a struct or of a namespace, by its fields.
+    Structural(Arc<TyStructural>),
     /// A set.
     Set(ArcTy),
+}
+
+impl PartialOrd for TyBasic {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The order of the alternatives of a union, which is the order they are printed in.
+impl Ord for TyBasic {
+    fn cmp(&self, other: &Self) -> Ordering {
+        /// What a type is ordered by. The variants are in the order of the alternatives.
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Key<'a> {
+            Any,
+            StarlarkValue(TyStarlarkValue),
+            Iter(&'a ArcTy),
+            Callable(&'a TyCallable),
+            Type,
+            List(&'a ArcTy),
+            Tuple(&'a TyTuple),
+            Dict(&'a ArcTy, &'a ArcTy),
+            Function(&'a TyFunction),
+            Predicate(&'a TyPredicate),
+            Recursive(&'a TyRecursive),
+            Struct(&'a TyStructural),
+            User(&'a TyUser),
+            Namespace(&'a TyStructural),
+            Set(&'a ArcTy),
+        }
+
+        fn key(ty: &TyBasic) -> Key<'_> {
+            match ty {
+                TyBasic::Any => Key::Any,
+                TyBasic::Nominal(x) => match x.as_user() {
+                    None => Key::StarlarkValue(x.base()),
+                    Some(user) => Key::User(user),
+                },
+                TyBasic::Iter(x) => Key::Iter(x),
+                TyBasic::Callable(x) => Key::Callable(x),
+                TyBasic::Type => Key::Type,
+                TyBasic::List(x) => Key::List(x),
+                TyBasic::Tuple(x) => Key::Tuple(x),
+                TyBasic::Dict(k, v) => Key::Dict(k, v),
+                TyBasic::Function(x) => Key::Function(x),
+                TyBasic::Predicate(x) => Key::Predicate(x),
+                TyBasic::Recursive(x) => Key::Recursive(x),
+                TyBasic::Structural(x) => match x.kind {
+                    TyStructuralKind::Struct => Key::Struct(x),
+                    TyStructuralKind::Namespace => Key::Namespace(x),
+                },
+                TyBasic::Set(x) => Key::Set(x),
+            }
+        }
+
+        key(self).cmp(&key(other))
+    }
 }
 
 impl TyBasic {
@@ -70,8 +136,8 @@ impl TyBasic {
         TyBasic::starlark_value::<NoneType>()
     }
 
-    pub(crate) const fn starlark_value<'v, T: StarlarkValue<'v> + HasTyVTable>() -> TyBasic {
-        TyBasic::StarlarkValue(TyStarlarkValue::new::<T>())
+    pub(crate) const fn starlark_value<'v, T: StarlarkValue<'v>>() -> TyBasic {
+        TyBasic::Nominal(TyNominal::new(TyStarlarkValue::new::<T::Type>()))
     }
 
     pub(crate) const fn string() -> Self {
@@ -79,11 +145,11 @@ impl TyBasic {
     }
 
     pub(crate) const fn int() -> Self {
-        TyBasic::StarlarkValue(TyStarlarkValue::int())
+        TyBasic::Nominal(TyNominal::new(TyStarlarkValue::int()))
     }
 
     pub(crate) const fn float() -> Self {
-        TyBasic::StarlarkValue(TyStarlarkValue::float())
+        TyBasic::Nominal(TyNominal::new(TyStarlarkValue::float()))
     }
 
     /// Create a list type.
@@ -120,21 +186,20 @@ impl TyBasic {
         TyBasic::Set(ArcTy::new(item))
     }
 
-    pub(crate) fn custom(custom: impl TyCustomImpl) -> Self {
-        TyBasic::Custom(TyCustom::new(custom))
-    }
-
     /// Turn a type back into a name, potentially erasing some structure.
     /// E.g. the type `[bool]` would return `list`.
     /// Types like [`Ty::any`] will return `None`.
     pub fn as_name(&self) -> Option<&str> {
         match self {
-            TyBasic::StarlarkValue(t) => Some(t.as_name()),
+            TyBasic::Nominal(t) => Some(t.as_name()),
             TyBasic::List(_) => Some("list"),
             TyBasic::Tuple(_) => Some("tuple"),
             TyBasic::Dict(..) => Some("dict"),
             TyBasic::Type => Some("type"),
-            TyBasic::Custom(c) => c.as_name(),
+            TyBasic::Function(_) => Some("function"),
+            TyBasic::Predicate(x) => Some(x.name()),
+            TyBasic::Recursive(x) => Some(x.name()),
+            TyBasic::Structural(x) => Some(x.as_name()),
             TyBasic::Any | TyBasic::Iter(_) | TyBasic::Callable(_) => None,
             TyBasic::Set(_) => Some("set"),
         }
@@ -143,19 +208,9 @@ impl TyBasic {
     /// If this type is function, return the function type.
     pub(crate) fn as_function(&self) -> Option<&TyFunction> {
         match self {
-            TyBasic::Custom(c) => c.0.as_function_dyn(),
+            TyBasic::Function(x) => Some(x),
             _ => None,
         }
-    }
-
-    /// Type is a tuple, with specified or unspecified member types.
-    pub(crate) fn is_tuple(&self) -> bool {
-        matches!(self, TyBasic::Tuple(_))
-    }
-
-    /// Type is a list, with specified or unspecified member types.
-    pub(crate) fn is_list(&self) -> bool {
-        self.as_name() == Some("list")
     }
 
     pub(crate) fn fmt_with_config(
@@ -165,7 +220,7 @@ impl TyBasic {
     ) -> fmt::Result {
         match self {
             TyBasic::Any => write!(f, "{}", TypingAny::TYPE),
-            TyBasic::StarlarkValue(x) => match config.link(self) {
+            TyBasic::Nominal(x) => match config.link(self) {
                 Some(link) => f.write_str(&link),
                 None => Display::fmt(x, f),
             },
@@ -198,9 +253,21 @@ impl TyBasic {
                 }
             }
             TyBasic::Type => write!(f, "type"),
-            TyBasic::Custom(c) => match config.link(self) {
+            TyBasic::Function(x) => match config.link(self) {
                 Some(link) => f.write_str(&link),
-                None => Display::fmt(c, f),
+                None => Display::fmt(x, f),
+            },
+            TyBasic::Predicate(x) => match config.link(self) {
+                Some(link) => f.write_str(&link),
+                None => Display::fmt(x, f),
+            },
+            TyBasic::Recursive(x) => match config.link(self) {
+                Some(link) => f.write_str(&link),
+                None => Display::fmt(x, f),
+            },
+            TyBasic::Structural(x) => match config.link(self) {
+                Some(link) => f.write_str(&link),
+                None => Display::fmt(x, f),
             },
             TyBasic::Set(x) => write!(f, "set[{}]", x.display_with(config)),
         }

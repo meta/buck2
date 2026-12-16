@@ -12,8 +12,8 @@ package com.facebook.buck.android.apk;
 
 import com.facebook.buck.android.apk.sdk.ApkBuilder;
 import com.facebook.buck.android.apk.sdk.ApkCreationException;
+import com.facebook.buck.android.apk.sdk.ApkJarBuilder;
 import com.facebook.buck.android.apk.sdk.DuplicateFileException;
-import com.facebook.buck.android.apk.sdk.FastPackaging;
 import com.facebook.buck.android.apk.sdk.SealedApkException;
 import com.facebook.infer.annotation.Nullsafe;
 import com.google.common.collect.ImmutableSet;
@@ -70,14 +70,13 @@ public class ApkBuilderUtils {
         output,
         excludedResources,
         storedPaths,
-        null);
+        ApkJarBuilder.DEFAULT_COMPRESSION_THREADS);
   }
 
   /**
    * Builds the APK like {@link #buildApk(Path, Path, Path, ImmutableSet, ImmutableSet,
    * ImmutableSet, ImmutableSet, Path, KeystoreProperties, boolean, PrintStream, ImmutableSet,
-   * Predicate)}, with {@link com.facebook.buck.android.apk.sdk.FastApkJarBuilder} when {@code
-   * fastPackaging} is set.
+   * Predicate)}, deflating entries on {@code compressionThreads} threads.
    */
   public static void buildApk(
       Path resourceApk,
@@ -93,7 +92,7 @@ public class ApkBuilderUtils {
       @Nullable PrintStream output,
       ImmutableSet<String> excludedResources,
       Predicate<String> storedPaths,
-      @Nullable FastPackaging fastPackaging)
+      int compressionThreads)
       throws IOException,
           ApkCreationException,
           KeyStoreException,
@@ -110,7 +109,7 @@ public class ApkBuilderUtils {
             output,
             excludedResources,
             storedPaths,
-            fastPackaging);
+            compressionThreads);
     for (Path nativeLibraryDirectory : nativeLibraryDirectories.stream().sorted().toList()) {
       builder.addNativeLibraries(nativeLibraryDirectory.toFile());
     }

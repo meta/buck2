@@ -63,7 +63,8 @@ public class KotlinClassUsageHelperTest {
     assertEquals(
         ImmutableMap.of(
             TEST_JAR_PATH, Set.of(Paths.get(FOO_TEST_FILE_NAME), Paths.get(BAR_TEST_FILE_NAME))),
-        KotlinClassUsageHelper.readUriBasedClassUsageFile(kaptTempDepPath.getPath()));
+        KotlinClassUsageHelper.readUriBasedClassUsageFile(
+            kaptTempDepPath.getPath(), /* keepLocalAndAnonymousClasses= */ false));
   }
 
   @Test
@@ -107,6 +108,25 @@ public class KotlinClassUsageHelperTest {
                 Paths.get(FOO_TEST_FILE_NAME),
                 Paths.get(BAR_TEST_FILE_NAME),
                 Paths.get(BAZ_TEST_FILE_NAME))),
+        KotlinClassUsageHelper.getClassUsageData(outputDir, tmp.getRoot()));
+  }
+
+  @Test
+  public void testKotlinReportKeepsInlinedAnonymousClassesAndKaptReportDropsThem()
+      throws IOException {
+    String inlinedAnonymous = "FooKt$inlineFun$supplier$1.class";
+    String kaptAnonymous = "Bar$1.class";
+    generateDummyKotlinTempFile(
+        getKotlinTempDepFilePath(outputDir).toString(),
+        ImmutableSet.of(
+            getURI(TEST_JAR_URI, FOO_TEST_FILE_NAME), getURI(TEST_JAR_URI, inlinedAnonymous)));
+    generateDummyKaptTempFile(
+        getKAPTDepFilePath(outputDir).toString(),
+        ImmutableList.of(getURI(TEST_JAR_URI, kaptAnonymous)));
+
+    assertEquals(
+        ImmutableMap.of(
+            TEST_JAR_PATH, Set.of(Paths.get(FOO_TEST_FILE_NAME), Paths.get(inlinedAnonymous))),
         KotlinClassUsageHelper.getClassUsageData(outputDir, tmp.getRoot()));
   }
 

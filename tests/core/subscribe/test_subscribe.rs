@@ -9,8 +9,8 @@
  */
 
 use std::time::Duration;
+use std::time::Instant;
 
-use anyhow::Context;
 use buck2_e2e::prelude::*;
 
 // Length-prefixed protobuf frame for:
@@ -22,14 +22,8 @@ use buck2_e2e::prelude::*;
 // `subscribe_to_active_commands` must remain backward-compatible.
 const SUBSCRIBE_TO_ACTIVE_COMMANDS_REQUEST: &[u8] = b"\x02\x22\x00";
 
-async fn daemon_pid(buck: &Buck) -> anyhow::Result<serde_json::Value> {
-    let status: serde_json::Value = serde_json::from_str(&buck.status(&[]).await?.stdout)?;
-    status
-        .pointer("/process_info/pid")
-        .filter(|pid| pid.is_u64())
-        .cloned()
-        .context("No `process_info.pid` in `buck2 status`")
-}
+/// What `BUCK2_TESTING_INACTIVITY_TIMEOUT` makes the daemon's inactivity timeout.
+const TESTING_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[buck_test]
 async fn test_active_commands(buck: &Buck) -> anyhow::Result<()> {
@@ -68,6 +62,10 @@ async fn test_disconnect_eof(buck: &Buck) -> anyhow::Result<()> {
 
 #[buck_test(env = [("BUCK2_TESTING_INACTIVITY_TIMEOUT", "true")])]
 async fn test_requests_keep_daemon_alive(buck: &Buck) -> anyhow::Result<()> {
+    // Resolved up front: a buck2 command started between two requests would add the time that it
+    // takes to start to the gap that the daemon sees between them.
+    let daemon_stderr = buck.daemon_dir().await?.join("buckd.stderr");
+
     let mut subscribe = buck.subscribe(&[]);
     subscribe
         .process()
@@ -75,18 +73,32 @@ async fn test_requests_keep_daemon_alive(buck: &Buck) -> anyhow::Result<()> {
         .await?;
     subscribe.read_message().await?;
 
-    let pid = daemon_pid(buck).await?;
-
-    for _ in 0..3 {
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        subscribe
-            .process()
-            .write_stdin(SUBSCRIBE_TO_ACTIVE_COMMANDS_REQUEST)
-            .await?;
-        subscribe.read_message().await?;
+    // Nothing but these requests is activity to the daemon once the subscription has started, so
+    // a daemon that has not timed out after more than the timeout was kept alive by them. A
+    // request goes out for each snapshot, which the daemon sends every 100ms: that keeps the
+    // requests well inside the timeout without a sleep here, which a slow machine stretches.
+    let start = Instant::now();
+    let requests: anyhow::Result<()> = async {
+        while start.elapsed() < 2 * TESTING_INACTIVITY_TIMEOUT {
+            subscribe
+                .process()
+                .write_stdin(SUBSCRIBE_TO_ACTIVE_COMMANDS_REQUEST)
+                .await?;
+            subscribe.read_message().await?;
+        }
+        Ok(())
     }
+    .await;
 
-    assert_eq!(daemon_pid(buck).await?, pid);
+    // Before `requests?`: a daemon that timed out also ends the subscription, and that error
+    // does not say why.
+    assert!(
+        !tokio::fs::read_to_string(&daemon_stderr)
+            .await?
+            .contains("inactivity timeout elapsed"),
+        "The daemon's inactivity timeout elapsed while it was receiving requests"
+    );
+    requests?;
     assert!(subscribe.process().try_wait().is_none());
     subscribe.close().await?;
     Ok(())

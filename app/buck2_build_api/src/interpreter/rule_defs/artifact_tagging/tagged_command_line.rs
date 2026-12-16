@@ -12,10 +12,7 @@ use allocative::Allocative;
 use derive_more::Display;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::starlark_complex_value;
-use starlark::starlark_module;
 use starlark::values::Freeze;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
@@ -23,7 +20,6 @@ use starlark::values::StarlarkTypeExpr;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
 use starlark::values::UnpackValue;
-use starlark::values::ValueTyped;
 use starlark::values::starlark_value;
 
 use super::StarlarkTaggedValue;
@@ -58,26 +54,17 @@ impl<'v> StarlarkTaggedCommandLine<'v> {
 
 starlark_complex_value!(pub StarlarkTaggedCommandLine);
 
-starlark::methods_static!(TAGGED_COMMAND_LINE_METHODS = tagged_command_line_methods);
-
-#[starlark_value(type = "TaggedCommandLine")]
-impl<'v> StarlarkValue<'v> for StarlarkTaggedCommandLine<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(TAGGED_COMMAND_LINE_METHODS.methods())
-    }
-
-    #[starlark(implements = StarlarkCmdArgsLike)]
-    fn cmd_args_like(this: ValueTyped<'v, Self>) -> &'v dyn CommandLineArgLike<'v> {
-        this.as_ref()
-    }
-}
-
 /// Internal wrapper type returned by [`ArtifactTag.tag_artifacts()`](../ArtifactTag#artifacttagtag_artifacts)
 /// or [`ArtifactTag.tag_inputs()`](../ArtifactTag#artifacttagtag_inputs) for command-line values.
 ///
-/// For complete documentation, see [`ctx.actions.artifact_tag()`](../AnalysisActions#analysisactionsartifact_tag).
-#[starlark_module]
-fn tagged_command_line_methods(_: &mut MethodsBuilder) {}
+/// For complete documentation, see [Dep Files](https://buck2.build/docs/rule_authors/dep_files/).
+#[starlark_value(type = "TaggedCommandLine")]
+impl<'v> StarlarkValue<'v> for StarlarkTaggedCommandLine<'v> {
+    #[starlark(implements = StarlarkCmdArgsLike)]
+    fn cmd_args_like(this: &Self) -> &'v dyn CommandLineArgLike<'v> {
+        this
+    }
+}
 
 impl<'v> CommandLineArgLike<'v> for StarlarkTaggedCommandLine<'v> {
     fn add_to_command_line(&self, fmt: &mut CommandLineBuilder<'v, '_>) -> buck2_error::Result<()> {
@@ -109,8 +96,6 @@ impl<'v> CommandLineArgLike<'v> for StarlarkTaggedCommandLine<'v> {
     }
 }
 
-#[starlark_module]
-#[starlark_types(
-    StarlarkTaggedCommandLine<'_> as TaggedCommandLine
-)]
-pub(crate) fn register_tagged_command_line(globals: &mut GlobalsBuilder) {}
+pub(crate) fn register_tagged_command_line(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkTaggedCommandLine>();
+}

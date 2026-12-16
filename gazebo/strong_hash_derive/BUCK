@@ -17,5 +17,6 @@ rust_library(
     deps = [
         "fbsource//third-party/rust:quote",
         "fbsource//third-party/rust:syn",
+        "//buck2/gazebo/derive_fields:derive_fields",
     ],
 )

@@ -106,10 +106,10 @@ async fn test_external_buckconfigs(buck: &Buck, tmp_path: &Path) -> anyhow::Resu
         extra_external_config(buck).as_str()
     );
     let values = external_path_configs["values"].as_array().unwrap();
-    assert_eq!(values.len(), 4);
+    assert_eq!(values.len(), 5);
 
-    // Our tests inject file_watcher, readonly_outputs and share_daemon to external configs in
-    // test setup stage
+    // Our tests inject file_watcher, materializer_strict_leases, readonly_outputs and
+    // share_daemon to external configs in test setup stage
     assert_config_value(
         &values[0],
         "buck2",
@@ -117,10 +117,17 @@ async fn test_external_buckconfigs(buck: &Buck, tmp_path: &Path) -> anyhow::Resu
         "fs_hash_crawler",
         false,
     );
-    assert_config_value(&values[1], "buck2", "readonly_outputs", "true", false);
-    assert_config_value(&values[2], "buck2", "share_daemon", "false", false);
     assert_config_value(
-        &values[3],
+        &values[1],
+        "buck2",
+        "materializer_strict_leases",
+        "true",
+        false,
+    );
+    assert_config_value(&values[2], "buck2", "readonly_outputs", "true", false);
+    assert_config_value(&values[3], "buck2", "share_daemon", "false", false);
+    assert_config_value(
+        &values[4],
         "external_path_configs_section",
         "external_path_configs_key",
         "external_path_configs_value",
@@ -303,6 +310,128 @@ async fn test_previous_command_with_mismatched_config(buck: &Buck) -> anyhow::Re
     Ok(())
 }
 
+#[buck_test(write_invocation_record = true, allow_soft_errors = true)]
+async fn test_external_config_selection(buck: &Buck) -> anyhow::Result<()> {
+    for (args, expected_requested, expected_reused, expected_value, expected_warning) in [
+        (
+            vec![
+                "--reuse-current-config",
+                "-c",
+                "my_section.my_key=no_prior",
+                "--style=json",
+                "my_section.my_key",
+            ],
+            true,
+            false,
+            "no_prior",
+            Some("reuse_current_config_without_previous_command"),
+        ),
+        (
+            vec![
+                "-c",
+                "my_section.my_key=fresh",
+                "-c",
+                r#"scuba.defaults='{"normals":{"external_config_control":"preserved"}}'"#,
+                "--style=json",
+                "my_section.my_key",
+            ],
+            false,
+            false,
+            "fresh",
+            None,
+        ),
+        (
+            vec![
+                "--reuse-current-config",
+                "--style=json",
+                "my_section.my_key",
+            ],
+            true,
+            true,
+            "fresh",
+            None,
+        ),
+        (
+            vec![
+                "--reuse-current-config",
+                "-c",
+                "my_section.my_key=ignored",
+                "--style=json",
+                "my_section.my_key",
+            ],
+            true,
+            true,
+            "fresh",
+            Some("reuse_current_config_overrides_ignored"),
+        ),
+    ] {
+        let result = buck.audit_config(&args).await?;
+        assert_eq!(
+            result
+                .audit_config_json()?
+                .get("my_section.my_key")
+                .and_then(Value::as_str),
+            Some(expected_value),
+        );
+        let record = result.invocation_record()?;
+        let warnings: Vec<&str> = record["soft_error_categories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|warning| warning["category"].as_str())
+            .collect();
+        assert_eq!(warnings, expected_warning.into_iter().collect::<Vec<_>>());
+        assert_eq!(
+            record["reuse_current_config_requested"].as_bool(),
+            Some(expected_requested),
+        );
+        assert_eq!(
+            record["external_config_reused"].as_bool(),
+            Some(expected_reused),
+        );
+        assert!(
+            record["metadata"]["strings"]
+                .get("external_config_source")
+                .is_none()
+        );
+        if !expected_requested {
+            assert_eq!(
+                record["metadata"]["strings"]["external_config_control"].as_str(),
+                Some("preserved"),
+            );
+        }
+        let tags: Vec<&str> = record["tags"]
+            .as_array()
+            .context("Invocation record has no tags")?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|tag| tag.starts_with("external-config-source:"))
+            .collect();
+        assert!(
+            tags.is_empty(),
+            "External config source is metadata, not a tag: {tags:?}"
+        );
+    }
+    Ok(())
+}
+
+#[buck_test(write_invocation_record = true)]
+async fn test_fresh_external_config_can_keep_existing_cell_configs(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    let args = ["//:test", "-c", "my_section.my_key=same"];
+    let first = buck.build(&args).await?.invocation_record()?;
+    assert_eq!(first["new_configs_used"].as_bool(), Some(true));
+    let second = buck.build(&args).await?.invocation_record()?;
+    assert_eq!(second["new_configs_used"].as_bool(), Some(false));
+    assert_eq!(
+        second["reuse_current_config_requested"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(second["external_config_reused"].as_bool(), Some(false));
+    Ok(())
+}
+
 /// A line of `buck2 log external-configs`.
 struct ExternalConfigsLog<'a> {
     descriptor: &'a str,
@@ -336,10 +465,14 @@ async fn test_log_external_configs(buck: &Buck) -> anyhow::Result<()> {
         .collect();
     let extra_external_config = extra_external_config(buck);
     let expected = [
-        // Our tests inject file_watcher, readonly_outputs and share_daemon to external configs in
-        // test setup stage
+        // Our tests inject file_watcher, materializer_strict_leases, readonly_outputs and
+        // share_daemon to external configs in test setup stage
         ExternalConfigsLog {
             descriptor: "buck2.file_watcher = fs_hash_crawler",
+            origin: Some(&extra_external_config),
+        },
+        ExternalConfigsLog {
+            descriptor: "buck2.materializer_strict_leases = true",
             origin: Some(&extra_external_config),
         },
         ExternalConfigsLog {
@@ -364,7 +497,7 @@ async fn test_log_external_configs(buck: &Buck) -> anyhow::Result<()> {
             origin: Some("cli"),
         },
     ];
-    assert_eq!(external_configs.len(), 6);
+    assert_eq!(external_configs.len(), 7);
 
     for (s, e) in external_configs.iter().zip(&expected) {
         assert_eq!(s.descriptor, e.descriptor);

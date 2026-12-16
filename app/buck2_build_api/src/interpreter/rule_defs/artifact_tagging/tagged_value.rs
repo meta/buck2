@@ -12,10 +12,7 @@ use allocative::Allocative;
 use derive_more::Display;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::starlark_complex_value;
-use starlark::starlark_module;
 use starlark::values::Freeze;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
@@ -68,21 +65,12 @@ impl<'v> StarlarkTaggedValue<'v> {
 
 starlark_complex_value!(pub StarlarkTaggedValue);
 
-starlark::methods_static!(TAGGED_VALUE_METHODS = tagged_value_methods);
-
-#[starlark_value(type = "TaggedValue")]
-impl<'v> StarlarkValue<'v> for StarlarkTaggedValue<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(TAGGED_VALUE_METHODS.methods())
-    }
-}
-
 /// Opaque type returned by [`ArtifactTag.tag_artifacts()`](../ArtifactTag#artifacttagtag_artifacts)
 /// or [`ArtifactTag.tag_inputs()`](../ArtifactTag#artifacttagtag_inputs) for non-command-line like values.
 ///
-/// For complete documentation, see [`ctx.actions.artifact_tag()`](../AnalysisActions#analysisactionsartifact_tag).
-#[starlark_module]
-fn tagged_value_methods(_: &mut MethodsBuilder) {}
+/// For complete documentation, see [Dep Files](https://buck2.build/docs/rule_authors/dep_files/).
+#[starlark_value(type = "TaggedValue")]
+impl<'v> StarlarkValue<'v> for StarlarkTaggedValue<'v> {}
 
 impl<'v> StarlarkTaggedValue<'v> {
     pub fn value(&self) -> Value<'v> {
@@ -97,6 +85,6 @@ impl<'v> StarlarkTaggedValue<'v> {
     }
 }
 
-#[starlark_module]
-#[starlark_types(StarlarkTaggedValue<'_> as TaggedValue)]
-pub(crate) fn register_tagged_value(globals: &mut GlobalsBuilder) {}
+pub(crate) fn register_tagged_value(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkTaggedValue>();
+}

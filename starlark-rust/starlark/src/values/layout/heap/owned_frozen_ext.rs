@@ -661,8 +661,6 @@ mod tests {
             tail: u32,
         }
 
-        crate::register_starlark_any_complex!(frozen DeferredTestFields<'_>);
-
         type DeferredTestRoot = DeferredOwnedFrozen<
             ValueTyped<'static, StarlarkAnyComplex<DeferredTestFields<'static>>>,
         >;
@@ -856,8 +854,6 @@ mod tests {
             failure: PanicWhenRead,
         }
 
-        crate::register_starlark_any_complex!(frozen DeferredPanicData);
-
         /// Deserialization entered, and the test's permission to finish it.
         static READ_GATE: (Mutex<(bool, bool)>, Condvar) =
             (Mutex::new((false, false)), Condvar::new());
@@ -902,8 +898,6 @@ mod tests {
             gate: BlockWhenRead,
         }
 
-        crate::register_starlark_any_complex!(frozen DeferredBlockData);
-
         thread_local! {
             /// The root a `ReenterWhenRead` reads again from inside its own resolution.
             static REENTER: Cell<*const DeferredOwnedFrozen<Value<'static>>> =
@@ -945,8 +939,6 @@ mod tests {
         struct DeferredReenterData {
             reenter: ReenterWhenRead,
         }
-
-        crate::register_starlark_any_complex!(frozen DeferredReenterData);
 
         #[test]
         fn test_second_reader_waits_for_the_resolving_thread() {
@@ -1245,8 +1237,6 @@ mod tests {
             optional: Deferred<Option<Value<'v>>>,
             children: Deferred<ThinBoxSliceValue<'v>>,
         }
-
-        crate::register_starlark_any_complex!(frozen ResidentFields<'_>);
 
         #[test]
         fn test_deferred_fields_round_trip_is_resident() {

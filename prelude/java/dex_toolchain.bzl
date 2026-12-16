@@ -19,5 +19,10 @@ DexToolchainInfo = provider(
         # uses it instead of the whole classpath for libraries configured with
         # `prelude//android/constraints:pre_dex_desugar_classpath_view[enabled]`.
         "desugar_classpath_view_command": provider_field(typing.Any, default = None),
+        # The jars of core library desugaring, `desugar_jdk_libs` and its configuration. D8 rewrites
+        # calls to `java.*` APIs newer than the min SDK to this library, which `l8_command` adds to
+        # the dexes of an `android_binary`.
+        "desugared_library_jars": provider_field(list[typing.Any], default = []),
+        "l8_command": provider_field(typing.Any, default = None),
     },
 )

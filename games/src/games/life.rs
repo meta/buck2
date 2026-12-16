@@ -508,15 +508,15 @@ impl Component for Game {
             DrawMode::Final => Lines::new(),
             DrawMode::Normal => {
                 let mut fb = FrameBuffer::new();
-                for y in 0..HEIGHT {
-                    for x in 0..WIDTH {
+                for (y, row) in fb.display.iter_mut().enumerate().take(HEIGHT) {
+                    for (x, pixel) in row.iter_mut().enumerate().take(WIDTH) {
                         let is_cursor = x == self.cursor_x && y == self.cursor_y;
                         let color = if is_cursor {
                             CURSOR_COLOR
                         } else {
                             self.cell_color(x, y)
                         };
-                        fb.display[y][x] = color;
+                        *pixel = color;
                     }
                 }
 

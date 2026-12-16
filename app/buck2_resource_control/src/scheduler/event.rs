@@ -21,6 +21,11 @@ use crate::CommandType;
 use crate::memory_tracker::MemoryReading;
 use crate::scheduler::Scene;
 
+/// Tags a `Scheduled` event the daemon reports while no command runs.
+pub(crate) const DAEMON_IDLE_TAG: &str = "daemon_idle";
+/// Tags the `Scheduled` event the daemon reports as it shuts down.
+pub(crate) const DAEMON_SHUTDOWN_TAG: &str = "daemon_shutdown";
+
 pub(crate) struct EventSenderState {
     metadata: IntentionallyStdHashMap<String, String>,
     estimated_memory_cap: u64,
@@ -28,6 +33,10 @@ pub(crate) struct EventSenderState {
     memory_reading: MemoryReading,
     last_scheduled_event_time: Option<Instant>,
     txs: Vec<mpsc::UnboundedSender<ResourceControlEventMostly>>,
+    /// Receives the daemon's own events, those of no command: the idle heartbeat. `None` until
+    /// the daemon registers one, and again once the receiver is gone.
+    daemon_tx: Option<mpsc::UnboundedSender<ResourceControlEventMostly>>,
+    last_daemon_event_time: Option<Instant>,
     tags: Vec<String>,
 }
 
@@ -40,6 +49,8 @@ impl EventSenderState {
             last_scheduled_event_time: None,
             memory_reading: MemoryReading::zero(),
             txs: Vec::new(),
+            daemon_tx: None,
+            last_daemon_event_time: None,
             tags: Vec::new(),
         }
     }
@@ -49,6 +60,13 @@ impl EventSenderState {
         event_tx: mpsc::UnboundedSender<ResourceControlEventMostly>,
     ) {
         self.txs.push(event_tx);
+    }
+
+    pub(crate) fn daemon_started(
+        &mut self,
+        event_tx: mpsc::UnboundedSender<ResourceControlEventMostly>,
+    ) {
+        self.daemon_tx = Some(event_tx);
     }
 
     pub(crate) fn update_memory_reading(&mut self, memory_reading: MemoryReading) {
@@ -68,13 +86,21 @@ impl EventSenderState {
         self.tags = tags;
     }
 
+    /// Sends a `Scheduled` event to the running commands every `freq`, or, while no command
+    /// runs, to the daemon's own receiver every `idle_freq`.
     pub(crate) fn maybe_send_scheduled_event(
         &mut self,
         freq: Duration,
+        idle_freq: Duration,
         actions_running: u64,
         actions_suspended: u64,
         now: Instant,
     ) {
+        self.txs.retain(|tx| !tx.is_closed());
+        if self.txs.is_empty() {
+            self.maybe_send_daemon_idle_event(idle_freq, actions_running, actions_suspended, now);
+            return;
+        }
         if self
             .last_scheduled_event_time
             .is_none_or(|last| now.duration_since(last) >= freq)
@@ -87,6 +113,56 @@ impl EventSenderState {
                 actions_suspended,
             );
         }
+    }
+
+    fn maybe_send_daemon_idle_event(
+        &mut self,
+        idle_freq: Duration,
+        actions_running: u64,
+        actions_suspended: u64,
+        now: Instant,
+    ) {
+        let Some(daemon_tx) = &self.daemon_tx else {
+            return;
+        };
+        if self
+            .last_daemon_event_time
+            .is_some_and(|last| now.duration_since(last) < idle_freq)
+        {
+            return;
+        }
+        self.last_daemon_event_time = Some(now);
+        let event = self.tagged_daemon_event(DAEMON_IDLE_TAG, actions_running, actions_suspended);
+        if daemon_tx.send(event).is_err() {
+            self.daemon_tx = None;
+        }
+    }
+
+    /// The event that reports the daemon's shutdown; the caller delivers it. Retires the
+    /// daemon's sender, so that no idle event follows the shutdown one.
+    pub(crate) fn daemon_shutdown_event(
+        &mut self,
+        actions_running: u64,
+        actions_suspended: u64,
+    ) -> ResourceControlEventMostly {
+        self.daemon_tx = None;
+        self.tagged_daemon_event(DAEMON_SHUTDOWN_TAG, actions_running, actions_suspended)
+    }
+
+    fn tagged_daemon_event(
+        &self,
+        tag: &str,
+        actions_running: u64,
+        actions_suspended: u64,
+    ) -> ResourceControlEventMostly {
+        let mut event = self.make_event(
+            buck2_data::ResourceControlEventKind::Scheduled,
+            None,
+            actions_running,
+            actions_suspended,
+        );
+        event.tags.push(tag.to_owned());
+        event
     }
 
     pub(crate) fn send_event(

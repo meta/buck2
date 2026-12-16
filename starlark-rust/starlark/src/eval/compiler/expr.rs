@@ -37,6 +37,7 @@ use thiserror::Error;
 use crate as starlark;
 use crate::codemap::Spanned;
 use crate::collections::symbol::symbol::Symbol;
+use crate::environment::Member;
 use crate::environment::slots::ModuleSlotId;
 use crate::errors::did_you_mean::did_you_mean;
 use crate::eval::Arguments;
@@ -45,12 +46,12 @@ use crate::eval::compiler::Compiler;
 use crate::eval::compiler::args::ArgsCompiledValue;
 use crate::eval::compiler::call::CallCompiled;
 use crate::eval::compiler::compr::ComprCompiled;
-use crate::eval::compiler::constants::Constants;
 use crate::eval::compiler::def::Def;
 use crate::eval::compiler::def::DefCompiled;
 use crate::eval::compiler::error::CompilerInternalError;
 use crate::eval::compiler::expr_bool::ExprCompiledBool;
 use crate::eval::compiler::known::list_to_tuple;
+use crate::eval::compiler::known_global::KnownGlobal;
 use crate::eval::compiler::opt_ctx::OptCtx;
 use crate::eval::compiler::scope::AssignCount;
 use crate::eval::compiler::scope::Captured;
@@ -70,10 +71,13 @@ use crate::values::StringValue;
 use crate::values::Value;
 use crate::values::ValueError;
 use crate::values::ValueTyped;
+use crate::values::dict::StarlarkDict;
 use crate::values::function::BoundMethod;
-use crate::values::list::ListRef;
+use crate::values::function::NativeFunction;
+use crate::values::list::StarlarkList;
 use crate::values::range::Range;
 use crate::values::string::interpolation::parse_percent_s_one;
+use crate::values::structs::value::Struct;
 use crate::values::tuple::AllocTuple;
 use crate::values::types::bool::value::StarlarkBool;
 use crate::values::types::bytes::value::StarlarkBytes;
@@ -86,7 +90,7 @@ use crate::values::types::list::value::ListData;
 use crate::values::types::string::dot_format::format_one;
 use crate::values::types::string::interpolation::percent_s_one;
 use crate::values::types::tuple::value::Tuple;
-use crate::values::types::unbound::UnboundValue;
+use crate::values::types::type_object::CallableTypeObject;
 
 /// `bool` operation.
 #[derive(Copy, Clone, Dupe, Eq, PartialEq, Debug)]
@@ -322,28 +326,10 @@ impl<'f> ExprCompiled<'f> {
         ValueTyped::new(self.as_value()?)
     }
 
-    /// Expression is builtin `len` function.
-    pub(crate) fn is_fn_len(&self) -> bool {
-        match self.as_value() {
-            Some(value) => Constants::get().fn_len.is(value),
-            None => false,
-        }
-    }
-
-    /// Expression is builtin `type` function.
-    pub(crate) fn is_fn_type(&self) -> bool {
-        match self.as_value() {
-            Some(value) => Constants::get().fn_type.is(value),
-            None => false,
-        }
-    }
-
-    /// Expression is builtin `isinstance` function.
-    pub(crate) fn is_fn_isinstance(&self) -> bool {
-        match self.as_value() {
-            Some(value) => Constants::get().fn_isinstance.is(value),
-            None => false,
-        }
+    /// The global that the compiler knows which this expression is, if it is a constant that
+    /// is one.
+    pub(crate) fn known_global(&self) -> Option<KnownGlobal> {
+        KnownGlobal::of(self.as_value()?)
     }
 
     /// If expression is `type(x)`, return `x`.
@@ -362,12 +348,25 @@ impl<'f> ExprCompiled<'f> {
         }
     }
 
-    /// Expression is a constant which is builtin.
+    /// Expression is a constant of a builtin type. An operator on such constants is evaluated
+    /// when the expression is compiled, because the builtin types have well defined semantics.
     pub(crate) fn as_builtin_value(&self) -> Option<Value<'f>> {
-        match self {
-            Self::Value(x) if x.is_builtin() => Some(*x),
-            _ => None,
-        }
+        let value = self.as_value()?;
+        // The list is not comprehensive, this is fine.
+        // If some type is not listed here, some optimizations won't work for this type.
+        let builtin = value.is_none()
+            || value.is_str()
+            || value.unpack_bool().is_some()
+            || value.unpack_num().is_some()
+            || StarlarkList::from_value(value).is_some()
+            || StarlarkDict::from_value(value).is_some()
+            || Tuple::from_value(value).is_some()
+            || value.downcast_ref::<Range>().is_some()
+            || value.downcast_ref::<Def>().is_some()
+            || value.downcast_ref::<NativeFunction>().is_some()
+            || value.downcast_ref::<CallableTypeObject>().is_some()
+            || value.downcast_ref::<Struct>().is_some();
+        builtin.then_some(value)
     }
 
     /// Is expression a constant string?
@@ -381,9 +380,14 @@ impl<'f> ExprCompiled<'f> {
             ExprCompiled::List(xs) => xs.is_empty(),
             ExprCompiled::Tuple(xs) => xs.is_empty(),
             ExprCompiled::Dict(xs) => xs.is_empty(),
-            // Strings have a length but are not iterable.
-            ExprCompiled::Value(v) if v.is_builtin() && !v.is_str() => {
-                v.length().is_ok_and(|l| l == 0)
+            // A constant of a builtin type that is iterated over as many times as its length
+            // says. A string is not one: it has a length but is not iterable.
+            ExprCompiled::Value(v) => {
+                let iterated_by_length = StarlarkList::from_value(*v).is_some()
+                    || StarlarkDict::from_value(*v).is_some()
+                    || Tuple::from_value(*v).is_some()
+                    || v.downcast_ref::<Range>().is_some();
+                iterated_by_length && v.length().is_ok_and(|l| l == 0)
             }
             _ => false,
         }
@@ -494,9 +498,10 @@ impl<'f> IrSpanned<'f, ExprCompiled<'f>> {
         match &self.node {
             ExprCompiled::List(xs) if xs.len() <= MAX_LEN => Some(ExprShortList::Exprs(xs)),
             ExprCompiled::Value(v) => {
-                let list = ListRef::from_value(*v)?;
-                if list.len() <= MAX_LEN {
-                    Some(ExprShortList::Constants(list.content()))
+                // A constant of the compiled code: nothing changes it under the slice.
+                let content = StarlarkList::from_value(*v)?.repr().content();
+                if content.len() <= MAX_LEN {
+                    Some(ExprShortList::Constants(content))
                 } else {
                     None
                 }
@@ -868,7 +873,7 @@ impl<'f> ExprCompiled<'f> {
             Some(ExprCompiled::Value(heap.alloc(*v).to_value()))
         } else if let Some(v) = v.downcast_ref::<Range>() {
             Some(ExprCompiled::Value(heap.alloc(*v).to_value()))
-        } else if let Some(v) = ListRef::from_value(v) {
+        } else if let Some(v) = StarlarkList::from_value(v) {
             // When spec-safe function returned a non-frozen list,
             // we try to convert that list to a list of constants instruction.
             // Every item becomes an expression, so like long strings,
@@ -929,14 +934,12 @@ impl<'f> ExprCompiled<'f> {
         // We assume `getattr` has no side effects.
         let v = get_attr_hashed_raw(ctx.edge().rebrand(left), attr, ctx.heap()).ok()?;
         match v {
-            MemberOrValue::Member(m) => match m.at() {
-                UnboundValue::Method(m) => Some(
-                    ctx.frozen_heap()
-                        .alloc(BoundMethod::new(left, m))
-                        .to_value(),
-                ),
-                UnboundValue::Attr(..) => None,
-            },
+            // An attribute is not read at compile time.
+            MemberOrValue::Member(member) => Some(
+                ctx.frozen_heap()
+                    .alloc(BoundMethod::new(left, member.as_method()?))
+                    .to_value(),
+            ),
             MemberOrValue::Value(v) => ctx.demote(v),
         }
     }
@@ -1019,7 +1022,12 @@ impl<'f> ExprCompiled<'f> {
         ExprCompiled::Index2(Box::new((array, index0, index1)))
     }
 
-    pub(crate) fn typ(span: FrameSpan<'f>, v: IrSpanned<'f, ExprCompiled<'f>>) -> ExprCompiled<'f> {
+    /// The call `type(v)`, where `fun` is `type`.
+    pub(crate) fn typ(
+        span: FrameSpan<'f>,
+        fun: IrSpanned<'f, ExprCompiled<'f>>,
+        v: IrSpanned<'f, ExprCompiled<'f>>,
+    ) -> ExprCompiled<'f> {
         match &v.node {
             ExprCompiled::Value(v) => ExprCompiled::Value(v.get_type_value().at().to_value()),
             ExprCompiled::Tuple(xs) if xs.iter().all(|e| e.is_pure_infallible()) => {
@@ -1039,10 +1047,7 @@ impl<'f> ExprCompiled<'f> {
             _ => ExprCompiled::Call(Box::new(IrSpanned {
                 span,
                 node: CallCompiled {
-                    fun: IrSpanned {
-                        span,
-                        node: ExprCompiled::Value(Constants::get().fn_type.at()),
-                    },
+                    fun,
                     args: ArgsCompiledValue {
                         pos_named: vec![v],
                         ..ArgsCompiledValue::default()
@@ -1062,8 +1067,10 @@ impl<'f> ExprCompiled<'f> {
         ExprCompiled::Builtin1(Builtin1::TypeIs(t), Box::new(v))
     }
 
+    /// The call `len(arg)`, where `fun` is `len`.
     pub(crate) fn len(
         span: FrameSpan<'f>,
+        fun: IrSpanned<'f, ExprCompiled<'f>>,
         arg: IrSpanned<'f, ExprCompiled<'f>>,
     ) -> ExprCompiled<'f> {
         if let Some(arg) = arg.as_value() {
@@ -1076,10 +1083,7 @@ impl<'f> ExprCompiled<'f> {
         ExprCompiled::Call(Box::new(IrSpanned {
             span,
             node: CallCompiled {
-                fun: IrSpanned {
-                    span,
-                    node: ExprCompiled::Value(Constants::get().fn_len.at()),
-                },
+                fun,
                 args: ArgsCompiledValue {
                     pos_named: vec![arg],
                     ..ArgsCompiledValue::default()
@@ -1199,12 +1203,13 @@ fn get_attr_no_attr_error<'v>(x: Value<'v>, attribute: &Symbol) -> crate::Error 
 }
 
 pub(crate) enum MemberOrValue<'v> {
-    Member(&'static UnboundValue<'static>),
+    /// A member from the type's table.
+    Member(&'static Member),
     Value(Value<'v>),
 }
 
 impl<'v> MemberOrValue<'v> {
-    #[inline]
+    #[inline(always)]
     pub(crate) fn invoke(
         &self,
         this: Value<'v>,
@@ -1213,7 +1218,7 @@ impl<'v> MemberOrValue<'v> {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
         match self {
-            MemberOrValue::Member(member) => member.at().invoke_method(this, span, args, eval),
+            MemberOrValue::Member(member) => member.invoke_method(this, span, args, eval),
             MemberOrValue::Value(value) => value.invoke_with_loc(Some(span), args, eval),
         }
     }
@@ -1226,9 +1231,9 @@ pub(crate) fn get_attr_hashed_raw<'v>(
     heap: Heap<'v>,
 ) -> crate::Result<MemberOrValue<'v>> {
     let aref = x.get_ref();
-    if let Some(methods) = aref.vtable().methods() {
-        if let Some(v) = methods.get_frozen_symbol(attribute) {
-            return Ok(MemberOrValue::Member(v));
+    if let Some(members) = aref.vtable().members() {
+        if let Some(member) = members.get(attribute) {
+            return Ok(MemberOrValue::Member(member));
         }
     }
     match aref.get_attr_hashed(attribute.as_str_hashed(), heap) {
@@ -1243,18 +1248,14 @@ pub(crate) fn get_attr_hashed_bind<'v>(
     heap: Heap<'v>,
 ) -> crate::Result<Value<'v>> {
     let aref = x.get_ref();
-    if let Some(methods) = aref.vtable().methods() {
-        if let Some(v) = methods.get_frozen_symbol(attribute) {
-            return v.at().bind(x, heap);
+    if let Some(members) = aref.vtable().members() {
+        if let Some(member) = members.get(attribute) {
+            return member.bind(x, heap);
         }
     }
     match aref.get_attr_hashed(attribute.as_str_hashed(), heap) {
         None => Err(get_attr_no_attr_error(x, attribute)),
-        Some(x) => {
-            // Only `get_methods` is allowed to return unbound methods or attributes.
-            // Both types are crate private, so we assume `get_attr` never returns them.
-            Ok(x)
-        }
+        Some(x) => Ok(x),
     }
 }
 

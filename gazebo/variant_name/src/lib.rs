@@ -70,6 +70,7 @@ mod tests {
     #[test]
     fn derive_on_empty_enum() {
         #[derive(VariantName)]
+        #[allow(clippy::empty_enums)]
         enum Never {}
 
         fn name(x: Option<&Never>) -> Option<&'static str> {

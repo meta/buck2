@@ -10,6 +10,7 @@
 
 package com.facebook.buck.testrunner;
 
+import com.facebook.buck.test.result.type.ResultType;
 import com.facebook.buck.test.selectors.TestSelectorList;
 import com.facebook.buck.util.environment.Platform;
 import com.facebook.buck.util.environment.PlatformType;
@@ -48,6 +49,8 @@ public abstract class BaseRunner {
   // consumers of that information to understand whether the testrunner they're using supports the
   // new features.
   protected static final String[] RUNNER_CAPABILITIES = {"simple_test_selector"};
+  // Exit code with `--exit-code-on-test-failure` when a test failed: the one `buck2 test` uses.
+  private static final int TESTS_FAILED_EXIT_CODE = 32;
 
   /**
    * Flag indicating whether strings coming from external sources should be processed to remove
@@ -72,6 +75,9 @@ public abstract class BaseRunner {
   protected TestSelectorList testSelectorList;
   protected boolean isDryRun;
   protected boolean shouldExplainTestSelectors;
+  // A test runner that reads only the exit code, such as buck2's own, needs failures in it.
+  private boolean exitCodeOnTestFailure;
+  private boolean anyTestFailed;
 
   private final TestXmlEscaper attributeEscaper = TestXmlEscaper.ATTRIBUTE_ESCAPER;
   private final TestXmlEscaper contentEscaper = TestXmlEscaper.CONTENT_ESCAPER;
@@ -113,6 +119,9 @@ public abstract class BaseRunner {
       // success attribute
       boolean isSuccess = result.isSuccess();
       test.setAttribute("success", Boolean.toString(isSuccess));
+      if (result.type == ResultType.FAILURE) {
+        anyTestFailed = true;
+      }
 
       // type attribute
       test.setAttribute("type", result.type.toString());
@@ -265,6 +274,9 @@ public abstract class BaseRunner {
         case "--dry-run":
           isDryRun = true;
           break;
+        case "--exit-code-on-test-failure":
+          exitCodeOnTestFailure = true;
+          break;
         case "--output":
           outputDirectory = new File(args[++i]);
           if (!outputDirectory.exists() && !outputDirectory.mkdirs()) {
@@ -315,10 +327,10 @@ public abstract class BaseRunner {
     try {
       run();
 
-      // We're using a successful exit code regardless of test outcome since JUnitRunner
-      // is designed to execute all tests and produce a report of success or failure.  We've done
-      // that successfully if we've gotten here.
-      exitCode = 0;
+      // Without `--exit-code-on-test-failure`, we're using a successful exit code regardless of
+      // test outcome since JUnitRunner is designed to execute all tests and produce a report of
+      // success or failure.  We've done that successfully if we've gotten here.
+      exitCode = exitCodeOnTestFailure && anyTestFailed ? TESTS_FAILED_EXIT_CODE : 0;
     } catch (Throwable e) {
       e.printStackTrace();
       // We're using a failed exit code here because something in the test runner crashed. We can't

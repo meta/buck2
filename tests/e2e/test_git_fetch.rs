@@ -116,3 +116,58 @@ async fn test_git_dir_sub_target_is_a_repository(buck: &Buck) -> anyhow::Result<
     );
     Ok(())
 }
+
+#[buck_test(inplace = false)]
+async fn test_git_dir_has_no_template_files(buck: &Buck) -> anyhow::Result<()> {
+    init_repo(buck.cwd())?;
+
+    let git_dir = fetched(buck, "root//:fetch.git[.git]").await?;
+
+    // git's own template installs sample hooks, and a user's can install real ones, which
+    // would then run during the fetch.
+    assert!(!git_dir.join("hooks").exists());
+    Ok(())
+}
+
+#[buck_test(inplace = false)]
+async fn test_hooks_path_hooks_do_not_run(buck: &Buck) -> anyhow::Result<()> {
+    init_repo(buck.cwd())?;
+
+    // A user's config can also name a directory of hooks for every repository.
+    let user = std::path::absolute(
+        buck.cwd()
+            .parent()
+            .context("The project has a parent")?
+            .join("user"),
+    )?;
+    let hooks = user.join("hooks");
+    fs::create_dir_all(&hooks)?;
+    // The first runs as soon as the repository is created, the second at the end.
+    for hook in ["reference-transaction", "post-checkout"] {
+        let path = hooks.join(hook);
+        fs::write(&path, "#!/bin/sh\n: > \"$(dirname \"$0\")/ran\"\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    let gitconfig = user.join("gitconfig");
+    git(
+        &[
+            "config",
+            "--file",
+            &gitconfig.to_string_lossy(),
+            "core.hooksPath",
+            &hooks.to_string_lossy(),
+        ],
+        buck.cwd(),
+    )?;
+
+    buck.build(&["root//:fetch.git"])
+        .env("GIT_CONFIG_GLOBAL", &gitconfig)
+        .await?;
+
+    assert!(!hooks.join("ran").exists());
+    Ok(())
+}

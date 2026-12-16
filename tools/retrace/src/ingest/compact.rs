@@ -37,10 +37,12 @@ pub(super) enum InstantKind {
     TransitiveSetProjectionDef,
     ActionGraphStructureDef,
     ActionGraphAlias,
+    ActionGraphLambdaInputs,
     ActionGraphStart,
     ActionGraphFooter,
     ConcurrentCommands,
     InstallFinished,
+    VersionControlRevision,
     Ignored,
 }
 
@@ -54,10 +56,12 @@ pub(super) fn instant_kind(data: Option<&buck2_data::instant_event::Data>) -> In
         Some(Data::TransitiveSetProjectionDef(_)) => InstantKind::TransitiveSetProjectionDef,
         Some(Data::ActionGraphStructureDef(_)) => InstantKind::ActionGraphStructureDef,
         Some(Data::ActionGraphAlias(_)) => InstantKind::ActionGraphAlias,
+        Some(Data::ActionGraphLambdaInputs(_)) => InstantKind::ActionGraphLambdaInputs,
         Some(Data::ActionGraphStart(_)) => InstantKind::ActionGraphStart,
         Some(Data::ActionGraphFooter(_)) => InstantKind::ActionGraphFooter,
         Some(Data::ConcurrentCommands(_)) => InstantKind::ConcurrentCommands,
         Some(Data::InstallFinished(_)) => InstantKind::InstallFinished,
+        Some(Data::VersionControlRevision(_)) => InstantKind::VersionControlRevision,
         _ => InstantKind::Ignored,
     }
 }
@@ -389,12 +393,20 @@ mod tests {
             ),
             (InstantKind::Snapshot, Instant::Snapshot(Default::default())),
             (
+                InstantKind::VersionControlRevision,
+                Instant::VersionControlRevision(Default::default()),
+            ),
+            (
                 InstantKind::BuildGraphInfo,
                 Instant::BuildGraphInfo(Default::default()),
             ),
             (
                 InstantKind::TransitiveSetProjectionDef,
                 Instant::TransitiveSetProjectionDef(Default::default()),
+            ),
+            (
+                InstantKind::ActionGraphLambdaInputs,
+                Instant::ActionGraphLambdaInputs(Default::default()),
             ),
             (
                 InstantKind::ActionGraphStart,
@@ -459,6 +471,11 @@ mod tests {
             Instant::Snapshot(Default::default()),
             Instant::BuildGraphInfo(Default::default()),
             Instant::InstallFinished(Default::default()),
+            Instant::VersionControlRevision(buck2_data::VersionControlRevision {
+                hg_revision: Some("0123456789abcdef".to_owned()),
+                has_local_changes: Some(true),
+                ..Default::default()
+            }),
             Instant::TransitiveSetProjectionDef(Default::default()),
             Instant::ActionGraphStart(buck2_data::ActionGraphStart { schema: 999 }),
             Instant::ActionGraphFooter(Default::default()),
@@ -498,6 +515,7 @@ mod tests {
             result: Some(buck2_cli_proto::command_result::Result::PingResponse(
                 Default::default(),
             )),
+            ..Default::default()
         }));
         let StreamValue::Result(result) = clean(result, false) else {
             panic!("Result marker removed")
@@ -510,6 +528,7 @@ mod tests {
             result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
                 Default::default(),
             )),
+            ..Default::default()
         }));
         assert_kept(result, false);
         for result in [
@@ -519,6 +538,7 @@ mod tests {
             assert_kept(
                 StreamValue::Result(Box::new(buck2_cli_proto::CommandResult {
                     result: Some(result),
+                    ..Default::default()
                 })),
                 false,
             );

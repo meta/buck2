@@ -15,7 +15,7 @@
 use retrace::analyses;
 use retrace::config;
 use retrace::export;
-use retrace::graph;
+use retrace::loading;
 use retrace::parse;
 use retrace::types::F_NOT_RECIPE;
 use retrace::types::Trace;
@@ -64,6 +64,205 @@ fn usage_error() -> ! {
     std::process::exit(2);
 }
 
+/// Whether a bare `retrace` opens the window instead of printing usage: someone is at a terminal,
+/// with a display to put the window on. Scripts and pipes still get the usage error.
+fn can_open_window() -> bool {
+    use std::io::IsTerminal;
+    let at_terminal = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+    let has_display = if cfg!(target_os = "macos") {
+        // a window opened from an SSH session would appear on the remote screen, if anywhere
+        std::env::var_os("SSH_CONNECTION").is_none()
+    } else if cfg!(windows) {
+        true
+    } else {
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    };
+    at_terminal && has_display
+}
+
+/// A bare `retrace` at a terminal: the window, offering the checkout's recent commands.
+fn open_empty_window() -> ! {
+    if let Err(e) =
+        retrace::gui::run_request(None, None, &parse::LoadOpts::default(), None, None, false)
+    {
+        eprintln!("retrace: {e:#}");
+        usage_error();
+    }
+    std::process::exit(0);
+}
+
+/// `retrace ctl …`: asks a window that a program can drive for one thing, and prints what it
+/// answers. It exits with 0 when that was done, with 1 when it was not, with 3 when it was done
+/// and the window would not do something on the way because a program asked, and with 2 when
+/// the command line was not understood.
+///
+/// What was not done is said in one way, whoever found that it could not be: the window, or
+/// this program before or after it asked. See [`ctl_print`].
+fn ctl_main(args: &[String]) -> ! {
+    use retrace::drive::Ctl;
+
+    let ctl = retrace::drive::ctl_from_args(args).unwrap_or_else(|why| {
+        eprintln!("retrace ctl: {why}\n{}", retrace::drive::CTL_USAGE);
+        std::process::exit(2);
+    });
+    let code = match ctl {
+        Ctl::Manual => {
+            print!("{}", retrace::drive::MANUAL);
+            0
+        }
+        Ctl::Windows => ctl_windows(),
+        Ctl::Ask {
+            window,
+            json,
+            request,
+        } => ctl_ask(window, json, request),
+        Ctl::Shot { window, json, file } => ctl_shot(window, json, &file),
+    };
+    std::process::exit(code);
+}
+
+/// Prints `reply` as `retrace ctl` prints an answer: as one line of JSON when that was asked
+/// for, and else as `said`, the words for it.
+fn ctl_print(json: bool, reply: &retrace::drive::Reply, said: &str) {
+    if json {
+        match serde_json::to_string(reply) {
+            Ok(line) => println!("{line}"),
+            Err(why) => refuse(&format!("the reply cannot be printed: {why}")),
+        }
+    } else {
+        print!("{said}");
+    }
+}
+
+/// Says that what was asked was not done, and `why`, as it is said when a window answers
+/// so: a line that starts with `not done:`, or the JSON of such an answer. This is for what
+/// `retrace ctl` finds itself: there is no window to ask, the window did not answer, or a
+/// file cannot be written. Returns the exit code of what was not done.
+fn ctl_not_done(json: bool, why: &str) -> i32 {
+    let reply = retrace::drive::Reply::failed(why);
+    // which request it was does not change how a failure is put into words
+    let said = retrace::drive::rendered(&retrace::drive::Request::Hello, &reply);
+    ctl_print(json, &reply, &said);
+    1
+}
+
+/// Prints the windows that can be driven, each with the process to name it by.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ctl_windows() -> i32 {
+    use retrace::drive::socket;
+
+    let found = socket::directory().and_then(|dir| Ok((socket::windows()?, dir)));
+    match found {
+        Ok((windows, dir)) => {
+            // No window is listed, and that is the answer. Why none is found is said beside
+            // it, for whoever reads along.
+            if windows.is_empty() {
+                eprintln!("{}", retrace::drive::no_window(&dir));
+            }
+            for window in windows {
+                println!("{}", window.listed());
+            }
+            0
+        }
+        Err(why) => ctl_not_done(false, &format!("{why:#}")),
+    }
+}
+
+/// Asks the window of process `window`, or the only one there is, for `request`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ctl_ask(window: Option<u32>, json: bool, request: retrace::drive::Request) -> i32 {
+    use retrace::drive::Request;
+    use retrace::drive::socket;
+
+    // A file is named from where this program runs, and the window may run somewhere else.
+    let request = match request {
+        Request::Open { what } => Request::Open {
+            what: match std::path::absolute(&what) {
+                Ok(path) if path.exists() => path.to_string_lossy().into_owned(),
+                _ => what,
+            },
+        },
+        other => other,
+    };
+    let asked = socket::window(window)
+        .and_then(|window| socket::ask(&window.path, &request, request.patience()));
+    let reply = match asked {
+        Ok(reply) => reply,
+        Err(why) => return ctl_not_done(json, &format!("{why:#}")),
+    };
+    ctl_print(json, &reply, &retrace::drive::rendered(&request, &reply));
+    match (reply.ok, reply.refused.is_empty()) {
+        (false, _) => 1,
+        (true, true) => 0,
+        (true, false) => 3,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ctl_windows() -> i32 {
+    ctl_not_done(false, retrace::drive::UNAVAILABLE)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ctl_ask(_: Option<u32>, json: bool, _: retrace::drive::Request) -> i32 {
+    ctl_not_done(json, retrace::drive::UNAVAILABLE)
+}
+
+/// Asks the window of process `window`, or the only one there is, for a picture of itself,
+/// and writes it to `file`. The window hands the picture over and writes nothing: the file is
+/// written here, by the program that asked for it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ctl_shot(window: Option<u32>, json: bool, file: &std::path::Path) -> i32 {
+    use retrace::drive::Reply;
+    use retrace::drive::Request;
+    use retrace::drive::Shot;
+    use retrace::drive::socket;
+
+    let request = Request::Shot;
+    let asked = socket::window(window)
+        .and_then(|window| socket::ask(&window.path, &request, request.patience()));
+    let reply = match asked {
+        Ok(reply) => reply,
+        Err(why) => return ctl_not_done(json, &format!("{why:#}")),
+    };
+    // What the window answered is printed as for any other request. All but the picture:
+    // that is for the file.
+    if !reply.ok {
+        ctl_print(json, &reply, &retrace::drive::rendered(&request, &reply));
+        return 1;
+    }
+    let Some(shot) = Shot::of(&reply) else {
+        return ctl_not_done(json, "the window's answer had no picture in it");
+    };
+    if let Err(why) = retrace::picture::put_in(file, &shot.png) {
+        let why = format!("the picture was not written to {}: {why}", file.display());
+        return ctl_not_done(json, &why);
+    }
+    let refused = reply
+        .refused
+        .iter()
+        .map(|refused| format!("refused: {refused}"));
+    let said: String = std::iter::once(shot.said(file))
+        .chain(refused)
+        .map(|line| line + "\n")
+        .collect();
+    let written = Reply {
+        result: serde_json::json!({
+            "file": file.display().to_string(),
+            "width": shot.width,
+            "height": shot.height,
+        }),
+        ..reply
+    };
+    ctl_print(json, &written, &said);
+    if written.refused.is_empty() { 0 } else { 3 }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ctl_shot(_: Option<u32>, json: bool, _: &std::path::Path) -> i32 {
+    ctl_not_done(json, retrace::drive::UNAVAILABLE)
+}
+
 /// `retrace ingest …`: headless export, converter-style status lines
 /// on stdout.
 fn ingest_main(args: &[String]) -> ! {
@@ -81,23 +280,22 @@ fn ingest_main(args: &[String]) -> ! {
             None => refuse("ingest wants an event-log path, a Command ID, or --last"),
         }
     };
-    let out = run_ingest(&source, args, std::path::Path::new("."), false);
+    let out = run_ingest(&source, args, std::path::Path::new("."));
     for line in &out.status_lines {
         println!("{line}");
     }
     std::process::exit(0);
 }
 
-/// Shared ingest driver: resolves `--out=`/`--phases`, refuses on
+/// The `ingest` verb's conversion: resolves `--out=`/`--phases`, refuses on
 /// error, and reports warnings on stderr.  `default_out` is the verb's
-/// own: an explicit `retrace ingest` exports where it is invoked, the
-/// viewer auto-route does not (see `ingest::default_out_dir`).
-/// Only the viewer auto-route reuses completed conversions.
+/// own: an explicit `retrace ingest` exports where it is invoked, and always
+/// converts. Opening an event log goes through `loading::load`, which
+/// reuses a completed conversion.
 fn run_ingest(
     source: &retrace::ingest::Source,
     args: &[String],
     default_out: &std::path::Path,
-    reuse: bool,
 ) -> retrace::ingest::IngestOutput {
     let out_dir = args
         .iter()
@@ -107,12 +305,7 @@ fn run_ingest(
     // a command line names the checkout by being run inside it, so the
     // working directory is the right place to start looking for its logs
     let from = std::env::current_dir().unwrap_or_else(|e| refuse(&format!("{e}")));
-    let ingest = if reuse {
-        retrace::ingest::run_cached
-    } else {
-        retrace::ingest::run
-    };
-    let out = match ingest(source, &out_dir, &from, phases) {
+    let out = match retrace::ingest::run(source, &out_dir, &from, phases) {
         Ok(out) => out,
         Err(e) => refuse(&format!("{e:#}")),
     };
@@ -226,12 +419,20 @@ fn main() {
                 .unwrap_or_else(|_| refuse("arguments must be valid UTF-8"))
         })
         .collect();
+    // `retrace ctl` reads its own words: what follows it is for a window, whatever it looks like.
+    if args.first().map(String::as_str) == Some("ctl") {
+        ctl_main(&args[1..]);
+    }
     if args.iter().any(|a| a == "--help") {
         print_help(true, true);
         std::process::exit(0);
     }
     if args.iter().any(|a| a == "-h") {
         print_help(false, true);
+        std::process::exit(0);
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("retrace {}", retrace::build_id::identify());
         std::process::exit(0);
     }
     // The binary is the only caller: tests and the snapshot suite read
@@ -246,9 +447,23 @@ fn main() {
     if args.first().map(String::as_str) == Some("ingest") {
         ingest_main(&args[1..]);
     }
+    let control = args.iter().any(|a| a == "--control");
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        if control {
+            refuse(&format!("--control: {}", retrace::drive::UNAVAILABLE));
+        }
+    }
     let path = match validate_args(&args, &retrace::help::known_flags()) {
         Some(p) => p.clone(),
         None if args.iter().any(|a| a == "--last") => String::new(),
+        None if args.is_empty() && can_open_window() => open_empty_window(),
+        // A window for a program to drive opens wherever it is asked for: what starts it is a
+        // program as a rule, at no terminal.
+        None if control && args.len() == 1 => {
+            retrace::drive::ask_for_control();
+            open_empty_window()
+        }
         None => usage_error(),
     };
     // A positional that names a log (or a build id, or --last) gets
@@ -343,6 +558,9 @@ fn main() {
     if has("--bench") && (json_want.is_some() || has("--stats")) {
         refuse("--bench adds timing to the summary; it cannot accompany --json or --stats");
     }
+    if control && headless {
+        refuse("--control is for the window; it cannot accompany --json, --stats or --summary");
+    }
     if !headless
         && args.iter().any(|a| {
             [
@@ -413,7 +631,32 @@ fn main() {
                     ))
                 })
         })
-        .unwrap_or(retrace::sim::MAX_CASCADE_STEPS);
+        .unwrap_or(retrace::sim::DEFAULT_CASCADE_STEPS);
+    if has("--no-cache") {
+        if ingest_source.is_none() {
+            refuse(
+                "--no-cache applies to event logs and Command IDs; a trace file is read as it is",
+            );
+        }
+        if !headless {
+            refuse(
+                "--no-cache needs --json, --stats or --summary; the window opens converted files",
+            );
+        }
+        if has("--out") {
+            refuse("--no-cache writes no files, so --out has nothing to name; choose one of them");
+        }
+        if has("--graph") {
+            refuse(
+                "--no-cache takes the dependency graph from the event log; --graph names a file to read instead",
+            );
+        }
+        if value("--action=").is_some_and(|action| action.starts_with("action:")) {
+            refuse(
+                "--no-cache finds an action by its exact name (--action=<name>); action:N is a row number in a converted trace",
+            );
+        }
+    }
     let no_extras = json_want.as_ref().is_some_and(|w| {
         !w.is_empty()
             && w.iter()
@@ -434,8 +677,11 @@ fn main() {
             ),
             None => retrace::gui::open::Request::Trace(path.into()),
         };
+        if control {
+            retrace::drive::ask_for_control();
+        }
         if let Err(e) = retrace::gui::run_request(
-            request,
+            Some(request),
             run_sel,
             &opts,
             graph_path,
@@ -449,83 +695,63 @@ fn main() {
 
     // Headless output remains synchronous. The GUI sends the unresolved
     // request to its cancellable loader before doing any conversion or I/O.
-    let path = match ingest_source {
-        Some(source) => {
-            let out = run_ingest(&source, &args, &retrace::ingest::default_out_dir(), true);
-            for line in &out.status_lines {
-                eprintln!("{line}");
-            }
-            out.trace_path.to_string_lossy().into_owned()
-        }
-        None => path,
+    let cache =
+        value("--out=").map_or_else(retrace::ingest::default_out_dir, std::path::PathBuf::from);
+    // a command line names the checkout by being run inside it, so the
+    // working directory is the right place to start looking for its logs
+    let from = match &ingest_source {
+        Some(_) => std::env::current_dir().unwrap_or_else(|e| refuse(&format!("{e}"))),
+        None => std::path::PathBuf::new(),
     };
-
-    let mut tr = match parse::parse_opts(&path, &opts) {
-        Ok(tr) => tr,
-        // {:#} renders the whole context chain on one line
-        Err(e) => refuse(&format!("{e:#}")),
-    };
-    let run_sel = args.iter().find_map(|a| a.strip_prefix("--run="));
-    let run_id = match parse::select_trace_run(&tr, run_sel) {
-        Ok(run) => run,
-        Err(e) => refuse(&format!("{e:#}")),
-    };
-
-    let explicit = args
-        .iter()
-        .find_map(|a| a.strip_prefix("--graph=").map(|s| s.to_owned()));
-    let discovered = explicit.is_none();
-    let gp = explicit.or_else(|| {
-        (!no_extras)
-            .then(|| graph::sibling_graph_path(&path))
-            .flatten()
-    });
-    let g = match &gp {
-        // an AUTO-DISCOVERED sidecar must not take down analyses that
-        // never asked for a graph; an explicitly named one is the
-        // user's input and refuses loudly (docs/contract.md). The pair
-        // check follows the same policy.
-        Some(p) => match graph::load_graph_opts(
-            p,
-            &graph::GraphLoadOpts {
-                max_input_bytes: opts.max_input_bytes,
-                repair_cycles: args.iter().any(|a| a == "--repair-cycles"),
-                ..Default::default()
+    if has("--no-cache") {
+        eprintln!(
+            "retrace: reading the event log in one pass (--no-cache): nothing is written, and nothing is kept for the next time"
+        );
+    }
+    let request = loading::Request {
+        input: match &ingest_source {
+            Some(source) if has("--no-cache") => loading::Input::LogInOnePass {
+                source,
+                from: &from,
+                phases: has("--phases"),
+                keep: value("--action="),
             },
-        ) {
-            Ok(g) => {
-                let pairing = graph::check_trace_pair(&tr, run_id.as_deref(), &g.meta);
-                match pairing {
-                    Ok(()) => Some(g),
-                    Err(e) if discovered => {
-                        eprintln!("warning: ignoring the graph beside this trace: {e:#}");
-                        tr.health.graph_warning =
-                            Some(format!("auto-discovered graph rejected: {e:#}"));
-                        None
-                    }
-                    Err(e) => refuse(&format!("{e:#}")),
-                }
-            }
-            Err(e) if discovered => {
-                eprintln!("warning: ignoring auto-discovered graph sidecar: {e:#}");
-                tr.health.graph_warning = Some(format!("auto-discovered graph rejected: {e:#}"));
-                None
-            }
-            Err(e) => refuse(&format!("{e:#}")),
+            Some(source) => loading::Input::Log {
+                source,
+                from: &from,
+                cache: &cache,
+                phases: has("--phases"),
+                cache_limit: config::cache_limit(),
+            },
+            None => loading::Input::Trace(&path),
         },
-        None => None,
+        graph: match value("--graph=") {
+            Some(named) => loading::GraphFrom::File(named),
+            None if no_extras => loading::GraphFrom::Nowhere,
+            None => loading::GraphFrom::Beside,
+        },
+        extras: (json_want.is_some() && !no_extras) || has("--stats"),
+        run: value("--run="),
+        repair_cycles: has("--repair-cycles"),
+        limits: &opts,
+        cancel: None,
     };
+    // Status goes to stderr so that stdout stays what was asked for.
+    let loaded = loading::load(&request, &mut |note| match note {
+        loading::Note::Status(line) => eprintln!("{line}"),
+        loading::Note::Warning(warning) => eprintln!("warning: {warning}"),
+    });
+    // `loaded` also holds the command in the local cache until this process is done with it.
+    let loaded = match loaded {
+        Ok(loaded) => loaded,
+        Err(refusal) => refuse(&refusal.to_string()),
+    };
+    let (tr, x) = (&loaded.trace, &loaded.extras);
+    let g = loaded.graph.as_ref();
+    let run_id = loaded.run.as_deref();
 
     if let Some(want) = json_want {
-        let x = if no_extras {
-            analyses::Extras::default()
-        } else {
-            analyses::load_extras(&tr)
-        };
-        if let Some(e) = &x.source_error {
-            refuse(e);
-        }
-        let f = match analyses::Facts::for_run(&tr, &x, run_id.as_deref()) {
+        let f = match analyses::Facts::for_run(tr, x, run_id) {
             Ok(f) => f,
             Err(e) => refuse(&format!("{e:#}")),
         };
@@ -557,7 +783,7 @@ fn main() {
             action: args.iter().find_map(|a| a.strip_prefix("--action=")),
             cprank,
         };
-        let v = export::export(&tr, &f, g.as_ref(), run_id.as_deref(), &want, topk, &ta);
+        let v = export::export(tr, &f, g, run_id, &want, topk, &ta);
         let pretty = !args.iter().any(|a| a == "--compact");
         println!(
             "{}",
@@ -571,23 +797,16 @@ fn main() {
     }
 
     if args.iter().any(|a| a == "--stats") {
-        let x = analyses::load_extras(&tr);
-        if let Some(e) = &x.source_error {
-            refuse(e);
-        }
-        let f = match analyses::Facts::for_run(&tr, &x, run_id.as_deref()) {
+        let f = match analyses::Facts::for_run(tr, x, run_id) {
             Ok(f) => f,
             Err(e) => refuse(&format!("{e:#}")),
         };
-        print!(
-            "{}",
-            export::stats_text(&tr, &f, g.as_ref(), run_id.as_deref())
-        );
+        print!("{}", export::stats_text(tr, &f, g, run_id));
         return;
     }
 
     // Load summary; the GUI lands with its diffs.
-    let selected = tr.selected_summary(run_id.as_deref());
+    let selected = tr.selected_summary(run_id);
     println!(
         "{}: {} actions ({} cache hits, {} failed) | span {:.1}s | {} lanes{}",
         tr.path,
@@ -596,7 +815,7 @@ fn main() {
         retrace::humanize::count(selected.failed as u64),
         selected.span_us as f64 / 1e6,
         selected.lanes,
-        match &run_id {
+        match run_id {
             Some(r) => format!(" | run {r}"),
             None => String::new(),
         }
@@ -604,7 +823,7 @@ fn main() {
     for w in &tr.health.warnings {
         println!("warning: {w}");
     }
-    if let Some(g) = &g {
+    if let Some(g) = g {
         println!(
             "{}: {} nodes ({} joins) | {} edges | load {:.2}s{}{}{}{}{}",
             g.path,
@@ -657,7 +876,7 @@ fn main() {
             },
         );
         let t = std::time::Instant::now();
-        match retrace::dag::build_full(&tr, g, run_id.as_deref()) {
+        match retrace::dag::build_full(tr, g, run_id) {
             Some((b, st)) => {
                 println!(
                     "stitch {:.2}s | {} nodes | {} edges | T1 {:.1}s | CP {:.6}s | \
@@ -706,6 +925,6 @@ fn main() {
         }
     }
     if args.iter().any(|a| a == "--bench") {
-        bench(&tr);
+        bench(tr);
     }
 }

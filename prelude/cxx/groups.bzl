@@ -7,6 +7,7 @@
 # above-listed licenses.
 
 load("@prelude//cxx:groups_types.bzl", "Traversal")
+load("@prelude//cxx:transformation_spec.bzl", "TransformationKind")
 load("@prelude//linking:types.bzl", "Linkage")
 load(
     "@prelude//utils:build_target_pattern.bzl",
@@ -47,7 +48,7 @@ _VALID_ATTRS = [
     "no_as_needed",
     "requires_root_node_exists",
     "prohibit_file_duplicates",
-    "prefer_optimized_experimental",
+    "prefer_compile_flavor",
 ]
 
 # Traversal types in this list will only assign the node
@@ -110,6 +111,9 @@ def parse_groups_definitions(
         for attr in attrs:
             if attr not in _VALID_ATTRS:
                 fail("invalid attr '{}' for link group '{}' found. Valid attributes are {}.".format(attr, name, _VALID_ATTRS))
+        prefer_compile_flavor = attrs.get("prefer_compile_flavor")
+        if prefer_compile_flavor:
+            prefer_compile_flavor = TransformationKind(prefer_compile_flavor)
         group_attrs = GroupAttrs(
             enable_distributed_thinlto = attrs.get("enable_distributed_thinlto", False),
             enable_if_node_count_exceeds = attrs.get("enable_if_node_count_exceeds", None),
@@ -122,7 +126,7 @@ def parse_groups_definitions(
             no_as_needed = attrs.get("no_as_needed", False),
             requires_root_node_exists = attrs.get("requires_root_node_exists", True),
             prohibit_file_duplicates = attrs.get("prohibit_file_duplicates", False),
-            prefer_optimized_experimental = attrs.get("prefer_optimized_experimental", False),
+            prefer_compile_flavor = prefer_compile_flavor,
         )
 
         parsed_mappings = []

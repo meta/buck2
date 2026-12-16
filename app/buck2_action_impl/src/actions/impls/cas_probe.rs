@@ -8,12 +8,9 @@
  * above-listed licenses.
  */
 
-//! Content an action can make, a write or a copy of a source file, that the CAS already holds is
-//! declared as CAS content instead of being made. A write asks when `write_actions.cas_probe` is
-//! on; a copy of a source file asks under the disk-state core, which would otherwise make the
-//! copy now. What the CAS lacks comes to be as `produce` says.
-
-use std::sync::Arc;
+//! Content an action can make, a write or a copy of a source file, is not made when the CAS
+//! already holds it. A write asks when `write_actions.cas_probe` is on; a copy of a source file
+//! always asks. What the CAS lacks comes to be as `produce` says.
 
 use buck2_build_api::actions::ActionExecutionCtx;
 use buck2_common::file_ops::metadata::FileMetadata;
@@ -43,23 +40,15 @@ pub(crate) fn probes_writes(ctx: &dyn ActionExecutionCtx) -> bool {
     ctx.run_action_knobs().write_cas_probe && ctx.may_probe_cas()
 }
 
-/// Whether a copy of a source file asks the CAS before it is made: under the disk-state core
-/// always, since what a hit spares there is a copy made now, a file at a time; under the deferred
-/// core never, since a copy there is a declaration made only when something needs the file, and a
-/// hit would turn it into a download. Never when the invocation asks the CAS nothing.
-pub(crate) fn probes_copies(ctx: &dyn ActionExecutionCtx) -> bool {
-    ctx.materializer().is_disk_state() && ctx.may_probe_cas()
-}
-
-/// Which of `digests` the CAS holds, one answer per digest, with the `CasDownloadInfo` to
-/// declare the hits under; a hit's digest carries the expiration the check found. `None` when
-/// the CAS could not answer, which is reported once and is every digest missing to the caller.
+/// Which of `digests` the CAS holds, one answer per digest; a hit's digest carries the
+/// expiration the check found. `None` when the CAS could not answer, which is reported once and
+/// is every digest missing to the caller.
 pub(crate) async fn probe(
     ctx: &dyn ActionExecutionCtx,
     digests: Vec<TrackedFileDigest>,
-) -> Option<(Arc<CasDownloadInfo>, Vec<bool>)> {
+) -> Option<Vec<bool>> {
     let use_case = ctx.invocation_re_use_case();
-    let info = Arc::new(CasDownloadInfo::new_probed(use_case));
+    let info = CasDownloadInfo::new_probed(use_case);
     // A stale miss only costs producing what would otherwise have been skipped.
     let presence = match ctx
         .re_client()
@@ -78,34 +67,36 @@ pub(crate) async fn probe(
             return None;
         }
     };
-    let in_cas = presence
-        .into_iter()
-        .map(|presence| presence.is_some())
-        .collect();
-    Some((info, in_cas))
+    Some(
+        presence
+            .into_iter()
+            .map(|presence| presence.is_some())
+            .collect(),
+    )
 }
 
-/// The probe over `files`, source files a copy would make: the info to declare the hits under,
-/// and the positions of the files the CAS lacks. `None` when the CAS was not asked
-/// (`probes_copies`) or could not answer, in which case every file is the caller's to make.
+/// The probe over `files`, source files a copy would make: the positions of the files the CAS
+/// lacks. `None` when the invocation asks the CAS nothing (`ActionExecutionCtx::may_probe_cas`)
+/// or the CAS could not answer, in which case every file is the caller's to make.
 pub(crate) async fn missing(
     ctx: &dyn ActionExecutionCtx,
     files: &[SourceFile],
-) -> Option<(Arc<CasDownloadInfo>, Vec<usize>)> {
-    if !probes_copies(ctx) {
+) -> Option<Vec<usize>> {
+    if !ctx.may_probe_cas() {
         return None;
     }
     let digests = files
         .iter()
         .map(|(_, metadata)| metadata.digest.dupe())
         .collect();
-    let (info, in_cas) = probe(ctx, digests).await?;
-    let missing = in_cas
-        .into_iter()
-        .enumerate()
-        .filter_map(|(i, in_cas)| (!in_cas).then_some(i))
-        .collect();
-    Some((info, missing))
+    let in_cas = probe(ctx, digests).await?;
+    Some(
+        in_cas
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, in_cas)| (!in_cas).then_some(i))
+            .collect(),
+    )
 }
 
 /// The files of `entry`, at their paths within it, in walk order.

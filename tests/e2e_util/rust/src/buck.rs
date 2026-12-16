@@ -38,16 +38,10 @@ pub(crate) fn host_shares_daemons() -> bool {
     cfg!(target_os = "linux")
 }
 
-/// The routing block. A shared daemon runs the disk-state materializer, which tests run strict
-/// unless the test opted out; see [`crate::BuckTest::strict_leases`].
-pub(crate) fn daemon_routing_config(share_daemon: bool, strict_leases: bool) -> String {
+/// The routing block.
+pub(crate) fn daemon_routing_config(share_daemon: bool) -> String {
     let share_daemon = share_daemon && host_shares_daemons();
-    let mut block = format!("{DAEMON_ROUTING_MARKER}[buck2]\nshare_daemon = {share_daemon}\n");
-    if share_daemon && strict_leases {
-        block.push_str("materializer_strict_leases = true\n");
-    }
-    block.push_str(DAEMON_ROUTING_END);
-    block
+    format!("{DAEMON_ROUTING_MARKER}[buck2]\nshare_daemon = {share_daemon}\n{DAEMON_ROUTING_END}")
 }
 
 /// The buck2 under test, set up in the test's project. Its methods start commands: awaiting a
@@ -64,15 +58,12 @@ pub struct Buck {
     env: BTreeMap<OsString, OsString>,
     isolation_prefix: Option<String>,
     options: BuckOptions,
-    share_daemon: bool,
 }
 
 /// What the fixture settled for a test's clients; see [`crate::BuckTest`].
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BuckOptions {
     pub(crate) write_invocation_record: bool,
-    pub(crate) disk_state_materializer: bool,
-    pub(crate) strict_leases: bool,
 }
 
 macro_rules! subcommands {
@@ -99,20 +90,12 @@ impl Buck {
             env,
             isolation_prefix: None,
             options,
-            share_daemon: false,
         };
         buck.set_env("NO_BUCKD", "0");
         // An agent's session marks what it runs with this variable, and buck2 treats a command
         // that carries it differently. What a test sees must not depend on who started it.
         buck.remove_env("CODING_AGENT_METADATA");
         buck
-    }
-
-    /// Whether commands run against the disk-state materializer, for an assertion on one
-    /// implementation's own state in a test that runs under both; see `buck2_core_tests`. A
-    /// shared daemon runs it whichever variant the test is.
-    pub fn disk_state_materializer(&self) -> bool {
-        self.options.disk_state_materializer || self.share_daemon
     }
 
     /// The project directory commands run in.
@@ -139,8 +122,8 @@ impl Buck {
                 .context("the test fixture sets `BUCK2_TEST_EXTRA_EXTERNAL_CONFIG`")?,
         );
         let contents = std::fs::read_to_string(&current)?;
-        // Only the routing block goes; what the harness appended after it, such as the
-        // materializer pin or a test's extra configuration, stays.
+        // Only the routing block goes; what the harness appended after it, such as a test's
+        // extra configuration, stays.
         let (before, after) = match contents.split_once(DAEMON_ROUTING_MARKER) {
             Some((before, rest)) => (
                 before,
@@ -149,10 +132,7 @@ impl Buck {
             ),
             None => (contents.as_str(), ""),
         };
-        let routed = format!(
-            "{before}{after}{}",
-            daemon_routing_config(share_daemon, self.options.strict_leases)
-        );
+        let routed = format!("{before}{after}{}", daemon_routing_config(share_daemon));
         let name = hex::encode(Sha256::digest(&routed));
         let path = current.with_file_name(format!("routing-{}.bcfg", &name[..12]));
         if !path.exists() {
@@ -161,7 +141,6 @@ impl Buck {
             std::fs::rename(&tmp, &path)?;
         }
         self.set_env("BUCK2_TEST_EXTRA_EXTERNAL_CONFIG", path);
-        self.share_daemon = share_daemon;
         if own_home && self.env_var("BUCK2_TEST_HOME_DIR").is_none() {
             let home = current
                 .parent()
@@ -203,14 +182,6 @@ impl Buck {
     /// another checkout of the project.
     pub fn set_cwd(&mut self, cwd: impl Into<PathBuf>) {
         self.cwd = cwd.into();
-    }
-
-    /// The directory buck2 keeps its user settings in for this test.
-    pub fn settings_home_dir(&self) -> PathBuf {
-        PathBuf::from(
-            self.env_var("BUCK2_TEST_SETTINGS_HOME_DIR")
-                .expect("the test fixture sets `BUCK2_TEST_SETTINGS_HOME_DIR`"),
-        )
     }
 
     /// The buck2 executable commands run.
@@ -395,8 +366,14 @@ pub struct BuckCommand<'a> {
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     rel_cwd: Option<PathBuf>,
-    stdin: Option<Vec<u8>>,
+    stdin: Option<Stdin>,
     invocation_record: bool,
+}
+
+/// What a command reads from its stdin.
+enum Stdin {
+    Input(Vec<u8>),
+    File(std::fs::File),
 }
 
 pub(crate) struct Prepared {
@@ -422,7 +399,13 @@ impl<'a> BuckCommand<'a> {
 
     /// Writes `input` to the command's stdin. Without it, stdin is empty.
     pub fn stdin(mut self, input: impl Into<Vec<u8>>) -> Self {
-        self.stdin = Some(input.into());
+        self.stdin = Some(Stdin::Input(input.into()));
+        self
+    }
+
+    /// Gives the command the open `file` as its stdin.
+    pub fn stdin_file(mut self, file: std::fs::File) -> Self {
+        self.stdin = Some(Stdin::File(file));
         self
     }
 
@@ -515,17 +498,18 @@ impl<'a> BuckCommand<'a> {
                 .unwrap_or_else(|e| panic!("Could not create `{}`: {e}", parent.display()));
         }
 
+        let (stdin, input) = match self.stdin {
+            None => (Stdio::null(), None),
+            Some(Stdin::Input(input)) => (Stdio::piped(), Some(input)),
+            Some(Stdin::File(file)) => (Stdio::from(file), None),
+        };
         let mut command = tokio::process::Command::new(&prepared.argv[0]);
         command
             .args(&prepared.argv[1..])
             .current_dir(&prepared.cwd)
             .env_clear()
             .envs(&prepared.env)
-            .stdin(if self.stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -535,7 +519,7 @@ impl<'a> BuckCommand<'a> {
                 prepared.argv[0].to_string_lossy()
             )
         });
-        let stdin = self.stdin.map(|input| {
+        let stdin = input.map(|input| {
             let mut pipe = child.stdin.take().expect("stdin is piped");
             tokio::spawn(async move {
                 // buck2 may exit without reading all of it, which is not this command's failure.
@@ -653,8 +637,6 @@ mod tests {
             BTreeMap::new(),
             BuckOptions {
                 write_invocation_record,
-                strict_leases: true,
-                ..BuckOptions::default()
             },
         )
     }
@@ -858,12 +840,11 @@ mod tests {
     fn test_sharing_follows_the_host() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let config = dir.path().join("external.bcfg");
-        std::fs::write(&config, daemon_routing_config(false, true))?;
+        std::fs::write(&config, daemon_routing_config(false))?;
         let mut buck = buck(false);
         buck.set_env("BUCK2_TEST_EXTRA_EXTERNAL_CONFIG", &config);
         buck.set_daemon_routing(true)?;
         let shared = host_shares_daemons();
-        assert_eq!(buck.disk_state_materializer(), shared);
         assert_eq!(
             buck.env_var("BUCK2_TEST_HOME_DIR"),
             Some(dir.path().join("home").as_os_str())
@@ -873,7 +854,6 @@ mod tests {
                 .context("routing set the config")?,
         )?;
         assert_eq!(routed.contains("share_daemon = true"), shared);
-        assert_eq!(routed.contains("materializer_strict_leases = true"), shared);
         Ok(())
     }
 }

@@ -186,6 +186,14 @@ impl TargetInfo {
         }
     }
 
+    /// The crates.io version of a vendored crate.
+    pub(crate) fn version(&self) -> Option<String> {
+        if !self.is_reindeer_third_party() {
+            return None;
+        }
+        self.env.get("CARGO_PKG_VERSION").cloned()
+    }
+
     pub(crate) fn root_module(&self, project_root: &Path) -> PathBuf {
         let p = self.source_folder.join(&self.crate_root);
         canonicalize_to_vcs_path(&p, project_root)
@@ -241,6 +249,24 @@ pub(crate) struct ExpandedAndResolved {
     pub(crate) queried_proc_macros: FxHashMap<Target, MacroOutput>,
     pub(crate) resolved_deps: FxHashMap<Target, TargetInfo>,
     pub(crate) aliases: Option<FxHashMap<Target, Target>>,
+    /// What rust-analyzer needs from the toolchain that most requested targets use.
+    #[serde(default)]
+    pub(crate) sysroot: SysrootInfo,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
+pub(crate) struct SysrootInfo {
+    /// A sysroot whose rustc and proc macro server match the toolchain.
+    pub(crate) root: Option<PathBuf>,
+    /// The standard library, when the toolchain adds it as explicit deps.
+    pub(crate) standard_library: Option<StandardLibrary>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub(crate) struct StandardLibrary {
+    /// The directory holding the standard library's sources.
+    pub(crate) src: PathBuf,
+    pub(crate) resolved_deps: FxHashMap<Target, TargetInfo>,
 }
 
 fn deserialize_named_deps<'de, D>(deserializer: D) -> Result<FxHashMap<String, Target>, D::Error>

@@ -31,8 +31,11 @@ import argparse
 import json
 import pathlib
 import re
+from bisect import bisect_right
 from collections.abc import Iterable
 from typing import Any, TypedDict
+
+_INTERNAL_CLASS_NAME_RE = re.compile(r"[^.;\[\s/]+(?:/[^.;\[\s/]+)*")
 
 
 class DexUnit(TypedDict):
@@ -67,6 +70,22 @@ SUFFIX_MARKER = "^"
 REGEX_MARKER = "^-"
 
 
+def _build_prefix_free_table(prefixes: list[str]) -> list[str]:
+    """Sort and drop redundant prefixes already covered by a shorter prefix.
+
+    In a sorted prefix-free list, at most one entry can be a prefix of any
+    string `s`, and if one exists it is the entry immediately preceding
+    `bisect_right(table, s)`.
+    """
+    if not prefixes:
+        return []
+    table: list[str] = []
+    for prefix in sorted(prefixes):
+        if not table or not prefix.startswith(table[-1]):
+            table.append(prefix)
+    return table
+
+
 class ClassNameFilter:
     def __init__(self, primary_dex_patterns):
         prefixes = []
@@ -76,6 +95,8 @@ class ClassNameFilter:
         regular_expressions = []
 
         for pattern in primary_dex_patterns:
+            if not pattern:
+                continue
             if pattern.startswith(REGEX_MARKER):
                 regular_expressions.append(pattern[2:])
             else:
@@ -98,24 +119,35 @@ class ClassNameFilter:
             re.compile(regular_expression) for regular_expression in regular_expressions
         ]
 
+        self._exact_matches_set = frozenset(exact_matches)
+        self._prefix_table = _build_prefix_free_table(prefixes)
+        self._suffix_tuple = tuple(suffixes)
+        self._substring_search = (
+            re.compile("|".join(re.escape(s) for s in substrings)).search
+            if substrings
+            else None
+        )
+        self._regex_matches = tuple(r.match for r in self.regular_expressions)
+
     def class_name_matches_filter(self, class_name):
-        if class_name in self.exact_matches:
+        if class_name in self._exact_matches_set:
             return True
 
-        for prefix in self.prefixes:
-            if class_name.startswith(prefix):
+        prefix_table = self._prefix_table
+        if prefix_table:
+            idx = bisect_right(prefix_table, class_name) - 1
+            if idx >= 0 and class_name.startswith(prefix_table[idx]):
                 return True
 
-        for suffix in self.suffixes:
-            if class_name.endswith(suffix):
-                return True
+        if self._suffix_tuple and class_name.endswith(self._suffix_tuple):
+            return True
 
-        for substring in self.substrings:
-            if substring in class_name:
-                return True
+        substring_search = self._substring_search
+        if substring_search is not None and substring_search(class_name) is not None:
+            return True
 
-        for regular_expression in self.regular_expressions:
-            if regular_expression.match(class_name):
+        for regex_match in self._regex_matches:
+            if regex_match(class_name):
                 return True
 
         return False
@@ -267,17 +299,20 @@ def _parse_dex_unit(line: str, location: str) -> DexUnit:
         )
     owner = parts[0]
     members = parts[5:]
-    for name in [owner, *members]:
+    fullmatch_class_name = _INTERNAL_CLASS_NAME_RE.fullmatch
+    if fullmatch_class_name(owner) is None:
+        raise ValueError(f"Invalid internal class name in {location}: {owner!r}")
+    for name in members:
         # Validate nonempty slash-separated internal-name components and reject
         # common malformed formats (dots, descriptors, arrays, or whitespace).
         # This is a format sanity check, not Java source-identifier validation.
-        if re.fullmatch(r"[^.;\[\s/]+(?:/[^.;\[\s/]+)*", name) is None:
+        if fullmatch_class_name(name) is None:
             raise ValueError(f"Invalid internal class name in {location}: {name!r}")
     if owner not in members:
         raise ValueError(f"Dex unit owner {owner!r} is not among members in {location}")
-    if len(set(members)) != len(members):
+    if len(members) > 1 and len(set(members)) != len(members):
         raise ValueError(f"Duplicate dex unit members in {location}: {members!r}")
-    if any(re.fullmatch(r"[0-9]+", value) is None for value in parts[1:5]):
+    if any(not (value.isascii() and value.isdigit()) for value in parts[1:5]):
         raise ValueError(
             f"Expected non-negative integer counts in {location}: {parts[1:5]!r}"
         )
@@ -370,14 +405,6 @@ def main():
     json_output = {}
     for i in range(len(dex_target_identifiers)):
         dex_target_name = dex_target_identifiers[i]
-        weight_estimate_path = weight_estimate_paths[i]
-        with open(weight_estimate_path) as weight_estimate_file:
-            weight_estimate = weight_estimate_file.read().strip()
-
-        method_ref_count, field_ref_count, type_ref_count, class_ref_counts = (
-            _parse_ref_counts(ref_count_paths[i])
-        )
-
         class_names_path = class_names_paths[i]
         with open(class_names_path) as class_names_file:
             all_class_names = [line.rstrip() for line in class_names_file]
@@ -401,6 +428,14 @@ def main():
                 "dex_units": [encode_dex_unit(unit) for unit in dex_units]
             }
             continue
+
+        weight_estimate_path = weight_estimate_paths[i]
+        with open(weight_estimate_path) as weight_estimate_file:
+            weight_estimate = weight_estimate_file.read().strip()
+
+        method_ref_count, field_ref_count, type_ref_count, class_ref_counts = (
+            _parse_ref_counts(ref_count_paths[i])
+        )
 
         primary_dex_class_names = []
         secondary_dex_class_names = []

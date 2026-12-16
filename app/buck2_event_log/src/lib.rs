@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 
 pub mod file_names;
 pub mod read;
+pub mod recompress;
 pub mod stream_value;
 pub mod tail;
 pub mod ttl;
@@ -28,6 +29,7 @@ pub mod user_event_types;
 pub mod utils;
 pub mod write;
 pub mod writer;
+pub mod writer_lock;
 
 pub fn should_upload_log() -> buck2_error::Result<bool> {
     if buck2_core::is_open_source() {
@@ -120,6 +122,7 @@ mod tests {
     async fn failure(script: &str, wait: bool, exited: bool) -> Option<String> {
         let mut command = async_background_command("sh");
         command.args(["-c", script]).kill_on_drop(true);
+        command.stdout(Stdio::null());
         command.stderr(if wait { Stdio::piped() } else { Stdio::null() });
         let child = FutureChildOutput::new(command.spawn().unwrap(), wait);
         while exited && !child.task.is_finished() {
@@ -138,7 +141,7 @@ mod tests {
 
         assert_eq!(failure("true", false, true).await, None);
         // Still uploading: that is not waited for, and not a failure.
-        assert_eq!(failure("sleep 600", false, false).await, None);
+        assert_eq!(failure("exec sleep 600", false, false).await, None);
     }
 
     #[tokio::test]

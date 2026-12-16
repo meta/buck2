@@ -26,30 +26,30 @@ load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
 #    target down to that target's own language.
 prelude_rule = record(
     name = field(str),
-    docs = field([str, None], None),
-    examples = field([str, None], None),
-    further = field([str, None], None),
+    docs = field(str | None, None),
+    examples = field(str | None, None),
+    further = field(str | None, None),
     attrs = field(dict[str, Attr]),
-    impl = field([typing.Callable, None], None),
-    uses_plugins = field([list[plugins.PluginKind], None], None),
-    exec_groups = field([list[ExecGroup], None], None),
-    supports_incoming_transition = field([bool, None], None),
+    impl = field(typing.Callable | None, None),
+    uses_plugins = field(list[plugins.PluginKind] | None, None),
+    exec_groups = field(list[ExecGroup] | None, None),
+    supports_incoming_transition = field(bool | None, None),
     is_toolchain_rule = field(bool, False),
     is_configuration_rule = field(bool, False),
     # TODO(mgd): should be `transition | None`, but `transition` does not work as type.
     cfg = field(typing.Any | None, None),
 )
 
-def _unimplemented(name, ctx):
+def _unimplemented(name: str, ctx: AnalysisContext) -> typing.Never:
     fail("Unimplemented rule type `{}` for target `{}`.".format(name, ctx.label))
 
-def _unimplemented_impl(name):
+def _unimplemented_impl(name: str) -> typing.Callable:
     # We could use a lambda here, but then it means every single parse evaluates a lambda.
     # Lambda's have tricky semantics, so using partial lets us test Starlark prototypes with
     # some features disabled.
     return partial(_unimplemented, name)
 
-def make_rule(spec: prelude_rule, extra_attrs: dict[str, typing.Any] = dict(), impl_override: [typing.Callable, None] = None, **kwargs):
+def make_rule(spec: prelude_rule, extra_attrs: dict[str, Attr] = dict(), impl_override: typing.Callable | None = None, **kwargs) -> Rule:
     """The `rule` object for a declaration, with the prelude-wide policies applied."""
     name = spec.name
     attributes = spec.attrs
@@ -114,7 +114,7 @@ def make_rule(spec: prelude_rule, extra_attrs: dict[str, typing.Any] = dict(), i
     kwargs.setdefault("is_toolchain_rule", spec.is_toolchain_rule)
     return rule(impl = impl, attrs = attributes, **kwargs)
 
-def make_rules(specs: dict[str, prelude_rule]) -> dict[str, typing.Any]:
+def make_rules(specs: dict[str, prelude_rule]) -> dict[str, Rule]:
     """The `rule` objects for a registry's declarations, keyed by rule name; bind them with `load_symbols`."""
     for name, spec in specs.items():
         if spec.name != name:

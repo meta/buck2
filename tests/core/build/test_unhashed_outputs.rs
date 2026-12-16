@@ -102,28 +102,6 @@ async fn test_materializer_managed_unhashed_output(buck: &Buck) -> anyhow::Resul
     Ok(())
 }
 
-#[buck_test(skip_for_materializer = ["v2"])]
-async fn test_materializer_managed_unhashed_output_without_materialization(
-    buck: &Buck,
-) -> anyhow::Result<()> {
-    buck.build(&["//pack:trivial_build", "--materializations=none"])
-        .await?;
-    let unhashed = join(
-        buck.cwd(),
-        &["buck-out", "v2", "gen", "root", "pack", "foo.txt"],
-    );
-
-    assert!(!unhashed.is_symlink());
-
-    let materializer_state = buck.audit(&["deferred-materializer", "list"]).await?;
-    assert!(
-        materializer_state
-            .stdout
-            .contains("buck-out/v2/gen/root/pack/foo.txt")
-    );
-    Ok(())
-}
-
 #[buck_test]
 async fn test_build_symlink_does_not_traverse_existing_symlinks(buck: &Buck) -> anyhow::Result<()> {
     buck.build(&["//pack:trivial_build"]).await?;

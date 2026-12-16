@@ -208,7 +208,7 @@ fn closing_an_inherited_claim_copies_it_to_the_committing_branch() {
     let child = s.fork_checked(v(root, 2));
     let c2 = s.assert_at(child, k(0), r(2));
     assert!(s.is_unknown_at(k(1), c2));
-    assert_eq!(s.candidate_at(k(1), c2), Some(c.revision));
+    assert_eq!(s.certs_at(k(1), c2), [c.revision]);
     assert_eq!(s.valid_at(k(1), v(child, 1)), Some(r(1)));
     // The parent's claim is still attached.
     assert_eq!(s.valid_at(k(1), s.head(root)), Some(r(1)));
@@ -287,10 +287,7 @@ fn dirtying_an_inherited_computed_key_closes_it_at_the_child_only() {
     let child = s.fork_checked(v(root, 2));
     let child_v2 = s.dirty_at(child, k(1));
     assert!(s.is_unknown_at(k(1), child_v2));
-    assert_eq!(
-        s.nearest_certificate(k(1), child_v2).map(|c| c.revision),
-        Some(r(1))
-    );
+    assert_eq!(s.certs_at(k(1), child_v2), [r(1)]);
     assert!(s.is_unknown_at(k(2), child_v2));
     assert_eq!(s.valid_at(k(1), v(child, 1)), Some(r(1)));
     assert_eq!(s.valid_at(k(2), v(child, 1)), Some(r(1)));

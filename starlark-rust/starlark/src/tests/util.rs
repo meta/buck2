@@ -43,7 +43,7 @@ use crate::values::Value;
 #[display("TestComplexValue<{}>", _0)]
 pub(crate) struct TestComplexValue<'v>(pub(crate) Value<'v>);
 
-#[starlark_value(type = "TestComplexValue", frozen_vtable, alloc = complex)]
+#[starlark_value(type = "TestComplexValue", alloc = complex_and_frozen)]
 impl<'v> StarlarkValue<'v> for TestComplexValue<'v> {}
 
 impl<'v> Freeze<'v> for TestComplexValue<'v> {

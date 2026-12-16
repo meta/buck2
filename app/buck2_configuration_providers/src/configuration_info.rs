@@ -22,19 +22,20 @@ use buck2_interpreter::types::target_label::StarlarkTargetLabel;
 use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::MemberTable;
 use starlark::eval::Evaluator;
+use starlark::starlark_methods;
 use starlark::starlark_module;
+use starlark::values::EmptyDict;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkTypeExpr;
 use starlark::values::Trace;
-use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::none::NoneOr;
 use starlark::values::string::StarlarkStr;
 
@@ -46,18 +47,17 @@ use crate::constraint_value_info::ConstraintValueInfo;
 /// a configuration or not (`config_setting()`, `constraint_value()`)
 #[internal_provider(
     configuration_info_creator,
-    methods = configuration_info_methods,
+    methods = CONFIGURATION_INFO_METHODS,
 )]
 #[derive(Debug, Trace, Freeze, ProvidesStaticType, Allocative, StarlarkPagable)]
-#[repr(C)]
 pub struct ConfigurationInfo<'v> {
-    constraints: ValueOf<'v, DictType<StarlarkTargetLabel, ConstraintValueInfo<'v>>>,
-    values: ValueOf<'v, DictType<StarlarkStr, StarlarkStr>>,
-    root_values: ValueOf<'v, DictType<StarlarkStr, StarlarkStr>>,
+    constraints: ValueOf<'v, StarlarkDict<'v, StarlarkTargetLabel, ConstraintValueInfo<'v>>>,
+    values: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>,
+    root_values: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>,
 }
 
-type Constraints<'v> = ValueOf<'v, DictType<StarlarkTargetLabel, ConstraintValueInfo<'v>>>;
-type Buckconfigs<'v> = ValueOf<'v, DictType<StarlarkStr, StarlarkStr>>;
+type Constraints<'v> = ValueOf<'v, StarlarkDict<'v, StarlarkTargetLabel, ConstraintValueInfo<'v>>>;
+type Buckconfigs<'v> = ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>;
 
 impl<'v> ConfigurationInfo<'v> {
     pub fn to_config_setting_data(&self) -> buck2_error::Result<ConfigSettingData> {
@@ -169,9 +169,9 @@ fn copy_constraints<'v>(
 }
 
 fn copy_dict<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>>(
-    dict: ValueOf<'v, DictType<K, V>>,
+    dict: ValueOf<'v, StarlarkDict<'v, K, V>>,
     heap: Heap<'v>,
-) -> starlark::Result<ValueOf<'v, DictType<K, V>>> {
+) -> starlark::Result<ValueOf<'v, StarlarkDict<'v, K, V>>> {
     Ok(heap.alloc(AllocDict(
         dict.iter().collect::<starlark::Result<Vec<_>>>()?,
     )))
@@ -182,8 +182,7 @@ fn configuration_info_creator(globals: &mut GlobalsBuilder) {
     fn ConfigurationInfo<'v>(
         #[starlark(require = named)] constraints: Constraints<'v>,
         #[starlark(require = named)] values: Buckconfigs<'v>,
-        #[starlark(require = named, default = ValueOf::new_unchecked(Value::new_empty_dict()))]
-        root_values: Buckconfigs<'v>,
+        #[starlark(require = named, default = EmptyDict)] root_values: Buckconfigs<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, ConfigurationInfo<'v>>> {
         let constraints = copy_constraints(constraints, eval.heap())?;
@@ -216,8 +215,8 @@ fn configuration_info_creator(globals: &mut GlobalsBuilder) {
 }
 
 // Explicit methods definition for ConfigurationInfo provider.
-#[starlark_module]
-fn configuration_info_methods(builder: &mut MethodsBuilder) {
+#[starlark_methods]
+static CONFIGURATION_INFO_METHODS: MemberTable<ConfigurationInfo> = {
     /// A dictionary mapping constraint setting labels to their corresponding constraint values.
     #[starlark(attribute)]
     fn constraints<'v>(this: &ConfigurationInfo<'v>) -> starlark::Result<Constraints<'v>> {
@@ -261,6 +260,7 @@ fn configuration_info_methods(builder: &mut MethodsBuilder) {
     /// if value:
     ///     print("CPU constraint: {}".format(value))
     /// ```
+    #[starlark(method)]
     fn get<'v>(
         this: &ConfigurationInfo<'v>,
         #[starlark(require = pos)] key: ValueOf<'v, ConstraintSettingInfo<'v>>,
@@ -295,6 +295,7 @@ fn configuration_info_methods(builder: &mut MethodsBuilder) {
     /// if old_value:
     ///     print("Replaced previous value: {}".format(old_value))
     /// ```
+    #[starlark(method)]
     fn insert<'v>(
         this: &ConfigurationInfo<'v>,
         #[starlark(require = pos)] value: ValueOf<'v, ConstraintValueInfo<'v>>,
@@ -303,15 +304,7 @@ fn configuration_info_methods(builder: &mut MethodsBuilder) {
         let setting_info = value.setting();
         let label = setting_info.label();
 
-        let mut constraints = this.constraints.dict_mut()?;
-
-        let previous = constraints.aref.insert_hashed(
-            label
-                .to_value()
-                .get_hashed()
-                .expect("StarlarkTargetLabel is hashable"),
-            value.to_value(),
-        );
+        let previous = this.constraints.dict().insert(label, value)?;
 
         match previous {
             Some(v) => Ok(NoneOr::Other(ValueTyped::new_err(v)?)),
@@ -345,21 +338,15 @@ fn configuration_info_methods(builder: &mut MethodsBuilder) {
     /// if removed_value:
     ///     print("Removed: {}".format(removed_value))
     /// ```
+    #[starlark(method)]
     fn pop<'v>(
         this: &ConfigurationInfo<'v>,
         #[starlark(require = pos)] key: ValueOf<'v, ConstraintSettingInfo<'v>>,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneOr<ValueTyped<'v, ConstraintValueInfo<'v>>>> {
         let label = key.label();
-        let mut constraints = this.constraints.dict_mut()?;
-
         // Remove and return the value
-        let removed = constraints.aref.remove_hashed(
-            label
-                .to_value()
-                .get_hashed()
-                .expect("StarlarkTargetLabel is hashable"),
-        );
+        let removed = this.constraints.dict().remove(label.to_value())?;
 
         match removed {
             Some(v) => Ok(NoneOr::Other(ValueTyped::new_err(v)?)),
@@ -385,6 +372,7 @@ fn configuration_info_methods(builder: &mut MethodsBuilder) {
     /// config_copy.insert(new_constraint_value)
     /// # Original config_info remains unchanged
     /// ```
+    #[starlark(method)]
     fn copy<'v>(
         this: &ConfigurationInfo<'v>,
         heap: Heap<'v>,
@@ -395,7 +383,7 @@ fn configuration_info_methods(builder: &mut MethodsBuilder) {
             root_values: copy_dict(this.root_values, heap)?,
         }))
     }
-}
+};
 
 /// Helper function to get the default constraint value from a constraint setting.
 /// Returns the default constraint value if one exists, otherwise returns None.

@@ -38,9 +38,6 @@ use dice::DiceComputations;
 use dupe::Dupe;
 use pagable::Pagable;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
@@ -48,7 +45,7 @@ use starlark::values::Trace;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::starlark_value;
 use strong_hash::StrongHash;
 
@@ -197,7 +194,7 @@ pub(crate) struct BxlActions<'v> {
 
 /// Dependencies configured for the bxl action's execution platform, by the label they were
 /// requested as.
-type Deps<'v> = ValueOf<'v, DictType<StarlarkProvidersLabel, Dependency<'v>>>;
+type Deps<'v> = ValueOf<'v, StarlarkDict<'v, StarlarkProvidersLabel, Dependency<'v>>>;
 
 impl<'v> BxlActions<'v> {
     pub(crate) async fn new<'c>(
@@ -267,32 +264,23 @@ async fn alloc_deps<'v>(
     Ok(heap.alloc(AllocDict(deps)))
 }
 
-starlark::methods_static!(BXL_ACTIONS_METHODS = bxl_actions_methods);
-
-#[starlark_value(type = "bxl.Actions", no_freeze)]
-impl<'v> StarlarkValue<'v> for BxlActions<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(BXL_ACTIONS_METHODS.methods())
-    }
-}
-
 /// The bxl action context is the context for creating actions. This context is obtained after
 /// performing execution platform resolution based on a set of given dependencies and toolchains.
 ///
 /// You can access the analysis actions to create actions, and the resolved dependencies and
 /// toolchains from this context
-#[starlark_module]
-fn bxl_actions_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.Actions", no_freeze)]
+impl<'v> StarlarkValue<'v> for BxlActions<'v> {
     /// Gets the analysis action context to create and register actions on the execution platform
     /// corresponding to this bxl action's execution platform resolution.
     #[starlark(attribute)]
-    fn actions<'v>(this: &BxlActions<'v>) -> starlark::Result<ValueTyped<'v, AnalysisActions<'v>>> {
+    fn actions(this: &BxlActions<'v>) -> starlark::Result<ValueTyped<'v, AnalysisActions<'v>>> {
         Ok(this.actions)
     }
 
     /// Gets the execution deps requested correctly configured for the current execution platform
     #[starlark(attribute)]
-    fn exec_deps<'v>(this: &BxlActions<'v>) -> starlark::Result<Deps<'v>> {
+    fn exec_deps(this: &BxlActions<'v>) -> starlark::Result<Deps<'v>> {
         if this.is_anon_target_or_dyn_action()? {
             return Err(buck2_error!(
                 buck2_error::ErrorTag::Input,
@@ -306,7 +294,7 @@ fn bxl_actions_methods(builder: &mut MethodsBuilder) {
 
     /// Gets the toolchains requested configured for the current execution platform
     #[starlark(attribute)]
-    fn toolchains<'v>(this: &BxlActions<'v>) -> starlark::Result<Deps<'v>> {
+    fn toolchains(this: &BxlActions<'v>) -> starlark::Result<Deps<'v>> {
         if this.is_anon_target_or_dyn_action()? {
             return Err(buck2_error!(
                 buck2_error::ErrorTag::Input,

@@ -19,7 +19,7 @@ pub struct BuildReport {
         buckconfig_fallback = "build_report.print_unconfigured_section",
         internal_default = true,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     print_unconfigured_section: Option<bool>,
 }

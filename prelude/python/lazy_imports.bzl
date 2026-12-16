@@ -54,8 +54,10 @@ def run_lazy_imports_analyzer(ctx: AnalysisContext, resources, output: Artifact,
     cmd = cmd_args(ctx.attrs.lazy_imports_analyzer[RunInfo], hidden = resources)
     cmd.add(dbg_source_db_output)  # First arg: <DB_PATH>
     cmd.add(output.as_output())  # Second arg: <OUTPUT_PATH>
+    cmd.add("--output-format", "msgpack")
     cmd.add("--buck_mode")
     cmd.add("buck-build")
+    cmd.add("--sorted-output")
     _add_python_version_arg(ctx, cmd)
 
     main_module = _get_main_module(ctx)
@@ -93,19 +95,21 @@ def run_lazy_imports_library_analyzer(ctx: AnalysisContext, analyzer: RunInfo, o
 
 def run_lazy_imports_cached_analysis(ctx: AnalysisContext, analyzer: RunInfo, output: Artifact, dep_caches: list[Artifact]) -> DefaultInfo:
     """
-    Run analyze_binary: assemble the final Lifeguard .json from cached
+    Run analyze_binary: assemble the final Lifeguard .msgpack from cached
     library outputs. No per-file analysis happens here.
     """
     python_toolchain = ctx.attrs._python_toolchain[PythonToolchainInfo]
     cmd = cmd_args(analyzer)
     cmd.add("analyze-binary")
     cmd.add(output.as_output())  # <OUTPUT_PATH>
+    cmd.add("--output-format", "msgpack")
 
     cache_args = cmd_args()
     for cache in dep_caches:
         cache_args.add(cache)
     cmd.add("--cache-manifest")
     cmd.add(argfile(actions = ctx.actions, name = "safer_lazy_imports/cache-manifest.txt", args = cache_args, allow_args = True))
+    cmd.add("--sorted-output")
     _add_python_version_arg(ctx, cmd)
 
     main_module = _get_main_module(ctx)

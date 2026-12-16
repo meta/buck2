@@ -97,7 +97,10 @@ impl BxlUqueryFunctions for BxlUqueryFunctionsImpl {
             async move {
                 Ok(uquery_functions()
                     .allpaths(
-                        &self.uquery_env(&self.uquery_delegate(dice).await?).await?,
+                        &self
+                            .uquery_env(&self.uquery_delegate(dice).await?)
+                            .await?
+                            .with_known_targets(from),
                         &DefaultQueryFunctionsModule::new(),
                         from,
                         to,
@@ -120,7 +123,10 @@ impl BxlUqueryFunctions for BxlUqueryFunctionsImpl {
             async move {
                 Ok(uquery_functions()
                     .somepath(
-                        &self.uquery_env(&self.uquery_delegate(dice).await?).await?,
+                        &self
+                            .uquery_env(&self.uquery_delegate(dice).await?)
+                            .await?
+                            .with_known_targets(from),
                         &DefaultQueryFunctionsModule::new(),
                         from,
                         to,
@@ -144,7 +150,10 @@ impl BxlUqueryFunctions for BxlUqueryFunctionsImpl {
                 async move {
                     uquery_functions()
                         .deps(
-                            &self.uquery_env(&self.uquery_delegate(dice).await?).await?,
+                            &self
+                                .uquery_env(&self.uquery_delegate(dice).await?)
+                                .await?
+                                .with_known_targets(targets),
                             &DefaultQueryFunctionsModule::new(),
                             targets,
                             depth,
@@ -169,7 +178,10 @@ impl BxlUqueryFunctions for BxlUqueryFunctionsImpl {
                 async move {
                     uquery_functions()
                         .rdeps(
-                            &self.uquery_env(&self.uquery_delegate(dice).await?).await?,
+                            &self
+                                .uquery_env(&self.uquery_delegate(dice).await?)
+                                .await?
+                                .with_known_targets(universe),
                             &DefaultQueryFunctionsModule::new(),
                             universe,
                             targets,
@@ -192,7 +204,10 @@ impl BxlUqueryFunctions for BxlUqueryFunctionsImpl {
                 async move {
                     uquery_functions()
                         .testsof(
-                            &self.uquery_env(&self.uquery_delegate(dice).await?).await?,
+                            &self
+                                .uquery_env(&self.uquery_delegate(dice).await?)
+                                .await?
+                                .with_known_targets(targets),
                             targets,
                         )
                         .await

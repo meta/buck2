@@ -47,9 +47,8 @@ use crate::values::layout::value_alloc_size::ValueAllocSize;
 /// Bound for the payload type `T` of `AValueSimple<T>` and `AValueFrozen<T>`.
 ///
 /// Bundles `StarlarkValue` + send/sync (always required), plus, under the `pagable` feature,
-/// `StarlarkSerialize`, `StarlarkDeserialize` at every brand (the type is deserialized at the
-/// brand of the heap being paged in, whichever that is; see `StarlarkDeserializeAt`) and
-/// `VtableRegistered`.
+/// `StarlarkSerialize` and `StarlarkDeserialize` at every brand (the type is deserialized at
+/// the brand of the heap being paged in, whichever that is; see `StarlarkDeserializeAt`).
 #[cfg(feature = "pagable")]
 pub trait AValueSimpleBound<'v>:
     StarlarkValue<'v>
@@ -57,7 +56,6 @@ pub trait AValueSimpleBound<'v>:
     + HeapSyncable<'v>
     + crate::pagable::StarlarkSerialize
     + for<'fv> crate::pagable::StarlarkDeserializeAt<'v, 'fv>
-    + crate::pagable::vtable_register::VtableRegistered
 {
 }
 #[cfg(feature = "pagable")]
@@ -67,7 +65,6 @@ impl<'v, T> AValueSimpleBound<'v> for T where
         + HeapSyncable<'v>
         + crate::pagable::StarlarkSerialize
         + for<'fv> crate::pagable::StarlarkDeserializeAt<'v, 'fv>
-        + crate::pagable::vtable_register::VtableRegistered
 {
 }
 
@@ -105,6 +102,15 @@ pub(crate) trait AValue<'v>: Sized + 'v {
 
     /// Type is `StarlarkStr`.
     const IS_STR: bool = false;
+
+    /// Whether a frozen heap holds values of this kind. A frozen heap takes no other kind:
+    /// each of its allocations checks this when it is compiled.
+    ///
+    /// A frozen heap is paged, and page-in finds the vtable of a value by the name of
+    /// `StarlarkValue` alone, so the vtables of these kinds are the ones that are registered
+    /// for it (`VtableRegistration`), and of the kinds of one `StarlarkValue` at most one
+    /// says `true`.
+    const IN_FROZEN_HEAP: bool = false;
 
     /// Memory size of starlark value including `AValueHeader`.
     fn alloc_size_for_extra_len(extra_len: usize) -> ValueAllocSize {

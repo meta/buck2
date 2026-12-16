@@ -26,10 +26,8 @@ use serde::Serialize;
 use starlark::any::ProvidesStaticType;
 use starlark::collections::StarlarkHasher;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
+use starlark::values::EmptyList;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::StarlarkPagable;
@@ -37,7 +35,7 @@ use starlark::values::StarlarkValue;
 use starlark::values::StringValue;
 use starlark::values::UnpackValue;
 use starlark::values::ValueOf;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::starlark_value;
 use starlark::values::string::AllocStrIntern;
 use starlark::values::string::StarlarkStr;
@@ -82,51 +80,39 @@ impl StarlarkTargetLabel {
     }
 }
 
-starlark::methods_static!(TARGET_LABEL_METHODS = label_methods);
-
 #[starlark_value(type = "TargetLabel")]
 impl<'v> StarlarkValue<'v> for StarlarkTargetLabel {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(TARGET_LABEL_METHODS.methods())
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.hash(hasher);
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
-        self.hash(hasher);
+    fn equals(this: &Self, other: &Self) -> bool {
+        this.label == other.label
     }
 
-    fn equals(&self, other: &Self) -> bool {
-        self.label == other.label
+    fn compare(this: &Self, other: &Self) -> std::cmp::Ordering {
+        this.label.cmp(&other.label)
     }
 
-    fn compare(&self, other: &Self) -> std::cmp::Ordering {
-        self.label.cmp(&other.label)
-    }
-}
-
-#[starlark_module]
-fn label_methods(builder: &mut MethodsBuilder) {
     #[starlark(attribute)]
-    fn package<'v>(
-        this: &StarlarkTargetLabel,
-        heap: Heap<'v>,
-    ) -> starlark::Result<StringValue<'v>> {
+    fn package(this: &StarlarkTargetLabel, heap: Heap<'v>) -> starlark::Result<StringValue<'v>> {
         Ok(heap.alloc(AllocStrIntern(
             this.label.pkg().cell_relative_path().as_str(),
         )))
     }
 
     #[starlark(attribute)]
-    fn name<'v>(this: &'v StarlarkTargetLabel) -> starlark::Result<&'v str> {
+    fn name(this: &'v StarlarkTargetLabel) -> starlark::Result<&'v str> {
         Ok(this.label.name().as_str())
     }
 
     #[starlark(attribute)]
-    fn cell<'v>(this: &'v StarlarkTargetLabel) -> starlark::Result<&'v str> {
+    fn cell(this: &'v StarlarkTargetLabel) -> starlark::Result<&'v str> {
         Ok(this.label.pkg().cell_name().as_str())
     }
 
     #[starlark(attribute)]
-    fn path<'v>(
+    fn path(
         this: &StarlarkTargetLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkCellPath>> {
@@ -138,7 +124,7 @@ fn label_methods(builder: &mut MethodsBuilder) {
 
     /// Returns the PackagePath for this target label.
     #[starlark(attribute)]
-    fn package_path<'v>(
+    fn package_path(
         this: &StarlarkTargetLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkPackagePath>> {
@@ -161,11 +147,11 @@ fn label_methods(builder: &mut MethodsBuilder) {
     ///         ctx.output.print(unconfigured_label.with_sub_target("subtarget1"))
     ///         ctx.output.print(unconfigured_label.with_sub_target(["subtarget1", "subtarget2"]))
     /// ```
-    fn with_sub_target<'v>(
+    #[starlark(method)]
+    fn with_sub_target(
         this: &StarlarkTargetLabel,
         // TODO(nga): must be either positional or named.
-        #[starlark(default = SubtargetNameArg::List(ValueOf::empty_list()))]
-        subtarget_name: SubtargetNameArg<'v>,
+        #[starlark(default = EmptyList)] subtarget_name: SubtargetNameArg<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkProvidersLabel>> {
         let providers_name = value_to_providers_name(subtarget_name)?;
@@ -209,31 +195,22 @@ impl StarlarkConfiguredTargetLabel {
     }
 }
 
-starlark::methods_static!(CONFIGURED_TARGET_LABEL_METHODS = configured_label_methods);
-
 #[starlark_value(type = "ConfiguredTargetLabel")]
 impl<'v> StarlarkValue<'v> for StarlarkConfiguredTargetLabel {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(CONFIGURED_TARGET_LABEL_METHODS.methods())
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.hash(hasher);
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
-        self.hash(hasher);
+    fn equals(this: &Self, other: &Self) -> bool {
+        this.label == other.label
     }
 
-    fn equals(&self, other: &Self) -> bool {
-        self.label == other.label
+    fn compare(this: &Self, other: &Self) -> std::cmp::Ordering {
+        this.label.cmp(&other.label)
     }
 
-    fn compare(&self, other: &Self) -> std::cmp::Ordering {
-        self.label.cmp(&other.label)
-    }
-}
-
-#[starlark_module]
-fn configured_label_methods(builder: &mut MethodsBuilder) {
     #[starlark(attribute)]
-    fn package<'v>(
+    fn package(
         this: &StarlarkConfiguredTargetLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<StringValue<'v>> {
@@ -243,17 +220,17 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
     }
 
     #[starlark(attribute)]
-    fn name<'v>(this: &'v StarlarkConfiguredTargetLabel) -> starlark::Result<&'v str> {
+    fn name(this: &'v StarlarkConfiguredTargetLabel) -> starlark::Result<&'v str> {
         Ok(this.label.name().as_str())
     }
 
     #[starlark(attribute)]
-    fn cell<'v>(this: &'v StarlarkConfiguredTargetLabel) -> starlark::Result<&'v str> {
+    fn cell(this: &'v StarlarkConfiguredTargetLabel) -> starlark::Result<&'v str> {
         Ok(this.label.pkg().cell_name().as_str())
     }
 
     #[starlark(attribute)]
-    fn path<'v>(
+    fn path(
         this: &StarlarkConfiguredTargetLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkCellPath>> {
@@ -265,7 +242,7 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
 
     /// Returns the PackagePath for this configured target label.
     #[starlark(attribute)]
-    fn package_path<'v>(
+    fn package_path(
         this: &StarlarkConfiguredTargetLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkPackagePath>> {
@@ -275,7 +252,8 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
         ))
     }
 
-    fn config<'v>(
+    #[starlark(method)]
+    fn config(
         this: &StarlarkConfiguredTargetLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkConfiguration>> {
@@ -286,7 +264,8 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
     }
 
     /// Returns the unconfigured underlying target label.
-    fn raw_target<'v>(
+    #[starlark(method)]
+    fn raw_target(
         this: &StarlarkConfiguredTargetLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetLabel>> {
@@ -309,11 +288,11 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
     ///         ctx.output.print(configured_label.with_sub_target("subtarget1"))
     ///         ctx.output.print(configured_label.with_sub_target(["subtarget1", "subtarget2"]))
     /// ```
-    fn with_sub_target<'v>(
+    #[starlark(method)]
+    fn with_sub_target(
         this: &'v StarlarkConfiguredTargetLabel,
         // TODO(nga): must be either positional or named.
-        #[starlark(default = SubtargetNameArg::List(ValueOf::empty_list()))]
-        subtarget_name: SubtargetNameArg<'v>,
+        #[starlark(default = EmptyList)] subtarget_name: SubtargetNameArg<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkConfiguredProvidersLabel>> {
         let providers_name = value_to_providers_name(subtarget_name)?;
@@ -330,7 +309,7 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
 
 #[derive(UnpackValue)]
 enum SubtargetNameArg<'v> {
-    List(ValueOf<'v, ListType<StarlarkStr>>),
+    List(ValueOf<'v, StarlarkList<'v, StarlarkStr>>),
     Str(ValueOf<'v, StarlarkStr>),
 }
 
@@ -378,9 +357,7 @@ impl<'v> LabelArg<'v> {
     }
 }
 
-#[starlark_module]
-#[starlark_types(
-    StarlarkTargetLabel as TargetLabel,
-    StarlarkConfiguredTargetLabel as ConfiguredTargetLabel
-)]
-pub fn register_target_label(globals: &mut GlobalsBuilder) {}
+pub fn register_target_label(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkTargetLabel>();
+    globals.type_symbol::<StarlarkConfiguredTargetLabel>();
+}

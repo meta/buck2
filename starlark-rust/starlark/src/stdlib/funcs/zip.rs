@@ -15,56 +15,17 @@
  * limitations under the License.
  */
 
-use allocative::Allocative;
-use pagable::Pagable;
 use starlark_derive::starlark_module;
 
 use crate as starlark;
-use crate::codemap::Span;
 use crate::environment::GlobalsBuilder;
-use crate::typing::ParamSpec;
-use crate::typing::Ty;
-use crate::typing::TypingOracleCtx;
-use crate::typing::call_args::TyCallArgs;
-use crate::typing::callable::TyCallable;
-use crate::typing::error::TypingOrInternalError;
-use crate::typing::function::TyCustomFunctionImpl;
+use crate::typing::function::TyCallRule;
 use crate::values::Heap;
 use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::list::AllocList;
-use crate::values::tuple::TupleType;
+use crate::values::tuple::StarlarkTuple;
 use crate::values::typing::StarlarkIter;
-
-#[derive(
-    Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Allocative, Pagable
-)]
-struct ZipType;
-
-impl TyCustomFunctionImpl for ZipType {
-    fn as_callable(&self) -> TyCallable {
-        // TODO(nga): this should be obtained from function signature from function definition.
-        TyCallable::new(ParamSpec::args(Ty::iter(Ty::any())), Ty::list(Ty::any()))
-    }
-
-    fn validate_call(
-        &self,
-        _span: Span,
-        args: &TyCallArgs,
-        oracle: TypingOracleCtx,
-    ) -> Result<Ty, TypingOrInternalError> {
-        let mut iter_item_types: Vec<Ty> = Vec::new();
-        for pos in &args.pos {
-            let item_ty = oracle.iter_item(pos.as_ref())?;
-            iter_item_types.push(item_ty);
-        }
-        if args.args.is_some() {
-            Ok(Ty::list(Ty::any()))
-        } else {
-            Ok(Ty::list(Ty::tuple(iter_item_types)))
-        }
-    }
-}
 
 #[starlark_module]
 pub(crate) fn register_zip(globals: &mut GlobalsBuilder) {
@@ -86,27 +47,80 @@ pub(crate) fn register_zip(globals: &mut GlobalsBuilder) {
     /// zip(range(5), "abc".elems())    == [(0, "a"), (1, "b"), (2, "c")]
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe, ty_custom_function = ZipType)]
+    #[starlark(speculative_exec_safe, call_rule = TyCallRule::Zip)]
     fn zip<'v>(
-        #[starlark(args)] args: ValueOf<'v, TupleType<StarlarkIter<Value<'v>>>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v, StarlarkIter<Value<'v>>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<AllocList<Vec<Value<'v>>>> {
-        let mut v = Vec::new();
+        // The rows are collected before any of them is allocated: appending one argument at a
+        // time to a tuple on the heap copies the tuple once per argument, so the bytes a call
+        // takes grow with the square of the number of arguments.
+        let mut rows: Vec<Vec<Value<'v>>> = Vec::new();
         let mut first = true;
         for arg in args.iter() {
             let mut idx = 0;
-            for e in arg?.to_value().iterate(heap)? {
+            for e in arg?.iterate(heap)? {
                 if first {
-                    v.push(heap.alloc((e,)).to_value());
+                    rows.push(vec![e]);
                     idx += 1;
-                } else if idx < v.len() {
-                    v[idx] = v[idx].add(heap.alloc((e,)).to_value(), heap)?;
+                } else if idx < rows.len() {
+                    rows[idx].push(e);
                     idx += 1;
                 }
             }
-            v.truncate(idx);
+            rows.truncate(idx);
             first = false;
         }
-        Ok(AllocList(v))
+        Ok(AllocList(
+            rows.into_iter()
+                .map(|row| heap.alloc_tuple(&row).to_value())
+                .collect(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use starlark_derive::starlark_module;
+
+    use crate as starlark;
+    use crate::assert::Assert;
+    use crate::environment::GlobalsBuilder;
+    use crate::values::Heap;
+
+    #[test]
+    fn test_zip_bytes_are_linear_in_the_number_of_arguments() {
+        #[starlark_module]
+        fn helpers(builder: &mut GlobalsBuilder) {
+            fn peak_usage(heap: Heap<'_>) -> anyhow::Result<i32> {
+                Ok(heap.peak_allocated_bytes() as i32)
+            }
+        }
+
+        let mut a = Assert::new();
+        a.globals_add(helpers);
+        // Eight times the arguments over the same number of rows is eight times the items, so
+        // well under sixteen times the bytes. Building each row by appending to a tuple takes
+        // about forty times as many, because each row is copied once per argument. The peak is
+        // what is read, so that a collection between the two reads does not hide the copies.
+        a.is_true(
+            r#"
+def check():
+    few = [range(64)] * 8
+    many = [range(64)] * 64
+    before_few = peak_usage()
+    rows_few = zip(*few)
+    few_bytes = peak_usage() - before_few
+    before_many = peak_usage()
+    rows_many = zip(*many)
+    many_bytes = peak_usage() - before_many
+    if len(rows_few) != 64 or len(rows_few[0]) != 8:
+        fail("rows_few is " + repr(rows_few))
+    if len(rows_many) != 64 or len(rows_many[0]) != 64:
+        fail("rows_many is " + repr(rows_many))
+    return many_bytes < 16 * few_bytes
+check()
+"#,
+        );
     }
 }

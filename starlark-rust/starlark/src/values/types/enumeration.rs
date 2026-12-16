@@ -35,11 +35,15 @@
 //! # "#);
 //! ```
 
+#[cfg(test)]
+pub(crate) mod behaviour;
+pub mod declared;
 mod enum_type;
 pub(crate) mod globals;
-mod matcher;
 mod ty_enum_type;
 mod value;
 
+pub use declared::DeclaredEnum;
 pub(crate) use enum_type::EnumTypeView;
+pub use starlark_derive::Enum;
 pub use value::EnumValue;

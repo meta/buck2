@@ -167,6 +167,24 @@ async fn test_covers_attribute_has_the_files_of_a_lean_target(buck: &Buck) -> an
     Ok(())
 }
 
+// prelude/lean/binary.bzl `lean_test`
+#[buck_test(inplace = false)]
+async fn test_lean_test_takes_network_access(buck: &Buck) -> anyhow::Result<()> {
+    let res = buck
+        .uquery(&[
+            "--output-attribute",
+            "^network_access$",
+            "root//lean_covers:spec_check",
+        ])
+        .await?;
+    let targets: Value = serde_json::from_str(&res.stdout)?;
+    assert_eq!(
+        targets,
+        serde_json::json!({"root//lean_covers:spec_check": {"network_access": "none"}})
+    );
+    Ok(())
+}
+
 // prelude/lean/library.bzl `lean_default_info`
 #[buck_test(inplace = false)]
 async fn test_covers_sub_target_is_a_directory_of_the_files(buck: &Buck) -> anyhow::Result<()> {
@@ -238,15 +256,12 @@ async fn test_a_resource_at_the_main_link_is_an_error(buck: &Buck) {
 
 // prelude/http_archive/unarchive.bzl `unarchive`
 #[buck_test(inplace = false, skip_for_os = ["windows", "darwin"])]
-async fn test_excluded_names_are_read_by_tar_as_globs(buck: &Buck) -> anyhow::Result<()> {
-    // The exclusion list holds the member names that matched the `excludes`
-    // regexes, but tar reads every `--exclude-from` line as a glob: `[id].js`
-    // keeps the excluded file and drops `i.js` and `d.js` instead.
+async fn test_excluded_names_are_matched_literally(buck: &Buck) -> anyhow::Result<()> {
     let out = output(buck, "root//archive:unpacked").await?;
     let mut names = std::fs::read_dir(out.join("pages"))?
         .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
         .collect::<anyhow::Result<Vec<_>>>()?;
     names.sort();
-    assert_eq!(names, ["[id].js", "keep.js"]);
+    assert_eq!(names, ["d.js", "i.js", "keep.js"]);
     Ok(())
 }

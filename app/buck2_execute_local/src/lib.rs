@@ -8,8 +8,6 @@
  * above-listed licenses.
  */
 
-#![cfg_attr(windows, feature(windows_process_extensions_main_thread_handle))]
-
 use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
@@ -68,6 +66,7 @@ pub struct CollectedExecutionStats {
     pub cpu_instructions_kernel: Option<u64>,
     pub userspace_events: Option<buck2_data::CpuCounter>,
     pub kernel_events: Option<buck2_data::CpuCounter>,
+    pub execution_isa: Option<String>,
 }
 
 #[derive(Debug)]

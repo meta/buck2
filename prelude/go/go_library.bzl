@@ -51,7 +51,7 @@ load(":compile.bzl", "GoPkgCompileInfo", "GoTestInfo")
 load(":coverage.bzl", "GoCoverageMode")
 load(":link.bzl", "GoPkgLinkInfo", "get_inherited_link_pkgs")
 load(":package_builder.bzl", "GoBuildConfig", "GoSourceInputs", "declare_package_build")
-load(":packages.bzl", "cgo_exported_preprocessor", "go_attr_pkg_name", "merge_pkgs")
+load(":packages.bzl", "GoPkgDriverInfos", "cgo_exported_preprocessor", "go_attr_pkg_name", "merge_pkgs")
 load(":toolchain.bzl", "GoToolchainInfo", "evaluate_cgo_enabled", "get_toolchain_env_vars")
 
 def go_library_impl(ctx: AnalysisContext) -> list[Provider]:
@@ -91,6 +91,7 @@ def go_library_impl(ctx: AnalysisContext) -> list[Provider]:
     return [
         DefaultInfo(default_output = default_output),
         GoPkgCompileInfo(pkgs = pkgs),
+        GoPkgDriverInfos(infos = {pkg_import_path: pkg_info}),
         GoPkgLinkInfo(
             pkgs = merge_pkgs([
                 pkgs,

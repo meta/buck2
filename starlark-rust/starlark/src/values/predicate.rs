@@ -36,23 +36,23 @@
 //!
 //! `StarlarkCmdArgsLike` is then a [`StarlarkTypeExpr`] whose [`Get`](StarlarkTypeExpr::Get)
 //! is the trait object, so `ValueOf<'v, StarlarkCmdArgsLike>` is a parameter, a field and a
-//! handle, and `StarlarkCmdArgsLike::global()` is the value that names the type in Starlark.
+//! handle, and `globals.type_symbol::<StarlarkCmdArgsLike>()` sets the global that names the
+//! type in Starlark.
 //!
-//! A type is a member by a conversion from its handle to the predicate's, written in its own
-//! `#[starlark_value]` block:
+//! A type is a member by a conversion from a value of it to the predicate's handle, written in
+//! its own `#[starlark_value]` block:
 //!
 //! ```ignore
 //! #[starlark(implements = StarlarkCmdArgsLike)]
-//! fn cmd_args_like(this: ValueTyped<'v, Self>) -> &'v dyn CommandLineArgLike<'v> {
-//!     this.as_ref()
+//! fn cmd_args_like(this: &Self) -> &'v dyn CommandLineArgLike<'v> {
+//!     this
 //! }
 //! ```
 //!
-//! The parameter is the type's [`Get`](crate::values::StarlarkType::Get): `ValueTyped<'v, Self>`
-//! for a type with one representation, the view itself, by value, for a type with several. The
-//! result is the predicate's handle, which lives as long as the heap, and that is why the
-//! conversion starts from the handle and not from `&self`. A type is a member once, for every
-//! representation.
+//! The parameter is written as the [receiver](crate::values::StarlarkType#the-receiver) of a
+//! method is: `this: &Self` for a type with one representation, the view itself, by value, for
+//! a type with several. The result is the predicate's handle, which lives as long as the heap,
+//! as the `&Self` does. A type is a member once, for every representation.
 //!
 //! A type that cannot name the trait, because it is defined upstream of it, is named in the
 //! declaration instead, as `StarlarkStr` is above, in the crate that implements the trait for
@@ -82,6 +82,7 @@ use std::ptr;
 use pagable::StaticValue;
 
 use crate::typing::Ty;
+use crate::typing::TyBasic;
 use crate::typing::TyStarlarkValue;
 use crate::typing::predicate::TyPredicate;
 use crate::values::StarlarkTypeExpr;
@@ -216,11 +217,12 @@ pub unsafe trait StarlarkPredicate: for<'v> StarlarkTypeExpr<'v> + 'static {
 
 /// The `Ty` of the predicate type `P`: a named type that is not a union.
 pub fn predicate_ty<P: StarlarkPredicate>() -> Ty {
-    Ty::custom(TyPredicate::new(P::PREDICATE))
+    Ty::basic(TyBasic::Predicate(TyPredicate::new(P::PREDICATE)))
 }
 
 /// Stands for the representation in the type of a [`Membership`] that a vtable holds: the
 /// vtable is of one representation, and its type does not say which.
+#[allow(clippy::empty_enums)]
 pub(crate) enum AnyRepresentation {}
 
 /// A membership of a type in a predicate type, for one representation `R` of the type: the
@@ -269,11 +271,6 @@ impl<R: ?Sized + 'static> Membership<R> {
         }
     }
 
-    /// The predicate type this is a membership in.
-    pub(crate) fn predicate(&self) -> Predicate {
-        self.predicate
-    }
-
     /// The memberships of a representation, as its vtable holds them.
     pub(crate) const fn in_vtable(
         memberships: &'static [Membership<R>],
@@ -291,7 +288,7 @@ impl<R: ?Sized + 'static> Membership<R> {
 /// [`#[starlark_value]`](crate::values::starlark_value) implements this for every type, from
 /// the functions of the type's block that are marked `#[starlark(implements = ..)]`: each
 /// becomes one [`Membership`] per representation, which first makes the type's
-/// [`Get`](crate::values::StarlarkType::Get) of the representation's handle
+/// [`Get`](crate::values::StarlarkTypeExpr::Get) of the representation's handle
 /// ([`get_typed`](StarlarkValue::get_typed)) and then is the function. There is nothing to
 /// write by hand.
 pub trait Memberships<'v, R: StarlarkValue<'v>> {
@@ -391,9 +388,9 @@ fn upstream_handle_out_of_line<'v, P: StarlarkPredicate>(
 ///   order written.
 ///
 /// This declares the marker as a [`StarlarkTypeExpr`](crate::values::StarlarkTypeExpr) whose
-/// `Get` is the handle, makes the handle a parameter binding and a payload of a
-/// `#[derive(UnpackValue)]` union, and gives the marker a function `global()`, the value that
-/// stands for the type in Starlark, to set in a `GlobalsBuilder` under the name.
+/// `Get` is the handle, makes the handle a parameter binding, and gives the type a symbol:
+/// [`GlobalsBuilder::type_symbol`](crate::environment::GlobalsBuilder::type_symbol) sets the
+/// global that names it in Starlark.
 #[macro_export]
 macro_rules! starlark_predicate_type {
     (
@@ -405,6 +402,8 @@ macro_rules! starlark_predicate_type {
     ) => {
         $(#[doc = $docs])*
         $vis struct $marker;
+
+        impl<$lt> $crate::values::type_expr::OpenArm<$lt> for $marker {}
 
         impl<$lt> $crate::values::StarlarkTypeExpr<$lt> for $marker {
             type Get = $handle;
@@ -478,33 +477,17 @@ macro_rules! starlark_predicate_type {
 
             #[inline]
             fn unpack(
-                _value: $crate::values::ValueOf<$lt, $marker>,
-                get: $handle,
+                read: $crate::values::ValueOfAndGet<$lt, $marker>,
             ) -> ::std::result::Result<Self, ::std::convert::Infallible> {
-                ::std::result::Result::Ok(get)
+                ::std::result::Result::Ok(read.get())
             }
         }
 
-        impl<$lt> $crate::values::type_expr::UnionPayload<$lt> for $handle {
-            type Expr = $marker;
-
-            #[inline]
-            fn from_value(value: $crate::values::Value<$lt>) -> ::std::option::Option<Self> {
-                <$marker as $crate::values::StarlarkTypeExpr<$lt>>::get(value)
-            }
+        impl $crate::environment::HasTypeSymbol for $marker {
+            const TYPE_SYMBOL: $crate::environment::TypeSymbol =
+                $crate::environment::TypeSymbol::predicate(
+                    <$marker as $crate::values::predicate::StarlarkPredicate>::PREDICATE,
+                );
         }
-
-        const _: () = {
-            $crate::declare_starlark_value_as_type!(TYPE, $marker, new_predicate);
-
-            impl $marker {
-                /// The value that stands for this type in Starlark.
-                // Not every predicate type is given a global.
-                #[allow(dead_code)]
-                $vis fn global() -> $crate::values::starlark_value_as_type::StarlarkValueAsType<$marker> {
-                    TYPE
-                }
-            }
-        };
     };
 }

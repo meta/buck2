@@ -19,9 +19,6 @@ use serde::Serialize;
 use starlark::any::ProvidesStaticType;
 use starlark::collections::StarlarkHasher;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
@@ -59,30 +56,21 @@ impl StarlarkPackagePath {
     }
 }
 
-starlark::methods_static!(PACKAGE_PATH_METHODS = package_path_methods);
-
+/// A PackagePath represents a Buck package like package `root//foo/bar`
 #[starlark_value(type = "PackagePath")]
 impl<'v> StarlarkValue<'v> for StarlarkPackagePath {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(PACKAGE_PATH_METHODS.methods())
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.hash(hasher);
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
-        self.hash(hasher);
+    fn equals(this: &Self, other: &Self) -> bool {
+        this.pkg == other.pkg
     }
 
-    fn equals(&self, other: &Self) -> bool {
-        self.pkg == other.pkg
+    fn compare(this: &Self, other: &Self) -> std::cmp::Ordering {
+        this.pkg.cmp(&other.pkg)
     }
 
-    fn compare(&self, other: &Self) -> std::cmp::Ordering {
-        self.pkg.cmp(&other.pkg)
-    }
-}
-
-/// A PackagePath represents a Buck package like package `root//foo/bar`
-#[starlark_module]
-fn package_path_methods(builder: &mut MethodsBuilder) {
     /// Returns the name of the cell of the package
     ///
     /// # Examples
@@ -92,11 +80,11 @@ fn package_path_methods(builder: &mut MethodsBuilder) {
     /// package_path.cell  # Returns: "root"
     /// ```
     #[starlark(attribute)]
-    fn cell<'v>(this: &'v StarlarkPackagePath) -> starlark::Result<&'v str> {
+    fn cell(this: &'v StarlarkPackagePath) -> starlark::Result<&'v str> {
         Ok(this.pkg.cell_name().as_str())
     }
 }
 
-#[starlark_module]
-#[starlark_types(StarlarkPackagePath as PackagePath)]
-pub fn register_package_path(globals: &mut GlobalsBuilder) {}
+pub fn register_package_path(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkPackagePath>();
+}

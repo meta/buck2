@@ -22,8 +22,8 @@ use std::vec;
 use dupe::Dupe;
 use starlark_syntax::ErrorKind;
 use starlark_syntax::codemap::FileSpan;
-use starlark_syntax::slice_vec_ext::SliceExt;
 
+use crate::environment::NativeMethod;
 use crate::errors::Frame;
 use crate::eval::CallStack;
 use crate::eval::runtime::frame_span::FrameSpan;
@@ -33,13 +33,50 @@ use crate::values::Trace;
 use crate::values::Tracer;
 use crate::values::Value;
 
+/// What a frame is the call of.
+#[derive(Clone, Copy, Dupe, Debug)]
+pub(crate) enum FrameFunction<'v> {
+    /// A value that was called. `None` stands for the top level of a module.
+    Value(Value<'v>),
+    /// A native method that was called on its receiver. It is not a value: a method is one
+    /// only once it is bound, and a bound method that is called is a `Value` frame.
+    Method(&'static NativeMethod),
+}
+
+impl<'v> FrameFunction<'v> {
+    /// The function, if it is a value.
+    pub(crate) fn value(self) -> Option<Value<'v>> {
+        match self {
+            FrameFunction::Value(value) => Some(value),
+            FrameFunction::Method(_) => None,
+        }
+    }
+
+    fn name_for_call_stack(self) -> String {
+        match self {
+            FrameFunction::Value(value) => value.name_for_call_stack(),
+            FrameFunction::Method(method) => method.name.to_owned(),
+        }
+    }
+}
+
 // A value akin to Frame, but can be created cheaply, since it doesn't resolve
 // anything in advance.
 // The downside is it has a lifetime on 'v and keeps alive the whole CodeMap.
 #[derive(Clone, Copy, Dupe)]
 struct CheapFrame<'v> {
-    function: Value<'v>,
+    function: FrameFunction<'v>,
     span: Option<&'v FrameSpan<'v>>,
+}
+
+impl CheapFrame<'_> {
+    /// What a slot of the stack holds while it is not in use.
+    fn unused() -> Self {
+        CheapFrame {
+            function: FrameFunction::Value(Value::new_none()),
+            span: None,
+        }
+    }
 }
 
 impl CheapFrame<'_> {
@@ -92,12 +129,7 @@ impl<'v> Default for CheapCallStack<'v> {
     fn default() -> Self {
         Self {
             count: 0,
-            stack: Box::new(
-                [CheapFrame {
-                    function: Value::new_none(),
-                    span: None,
-                }; 0],
-            ),
+            stack: Box::new([CheapFrame::unused(); 0]),
         }
     }
 }
@@ -106,13 +138,14 @@ unsafe impl<'v> Trace<'v> for CheapCallStack<'v> {
     fn trace(&mut self, tracer: &Tracer<'v>) {
         let (used, unused) = self.stack.split_at_mut(self.count);
         for x in used {
-            x.function.trace(tracer);
+            if let FrameFunction::Value(function) = &mut x.function {
+                function.trace(tracer);
+            }
         }
         // Not required, but since we are choosing not to walk those above
         // the current stack depth, it's good practice to blank those values out
         for x in unused {
-            x.function = Value::new_none();
-            x.span = None;
+            *x = CheapFrame::unused();
         }
     }
 }
@@ -137,14 +170,7 @@ impl<'v> CheapCallStack<'v> {
             };
         }
 
-        self.stack = vec![
-            CheapFrame {
-                function: Value::new_none(),
-                span: None,
-            };
-            max_size
-        ]
-        .into_boxed_slice();
+        self.stack = vec![CheapFrame::unused(); max_size].into_boxed_slice();
         Ok(())
     }
 
@@ -152,7 +178,7 @@ impl<'v> CheapCallStack<'v> {
     /// with a `pop`.
     pub(crate) fn push(
         &mut self,
-        function: Value<'v>,
+        function: FrameFunction<'v>,
         span: Option<&'v FrameSpan<'v>>,
     ) -> crate::Result<()> {
         if unlikely(self.count >= self.stack.len()) {
@@ -204,12 +230,12 @@ impl<'v> CheapCallStack<'v> {
     }
 
     /// `n`-th element from the top of the stack.
-    pub(crate) fn top_nth_function(&self, n: usize) -> anyhow::Result<Value<'v>> {
+    pub(crate) fn top_nth_function(&self, n: usize) -> anyhow::Result<FrameFunction<'v>> {
         self.top_nth_function_opt(n)
             .ok_or_else(|| CallStackError::StackIsTooShallowForNthTopFrame(n, self.count).into())
     }
 
-    pub(crate) fn top_nth_function_opt(&self, n: usize) -> Option<Value<'v>> {
+    pub(crate) fn top_nth_function_opt(&self, n: usize) -> Option<FrameFunction<'v>> {
         let index = self.count.checked_sub(1).and_then(|x| x.checked_sub(n))?;
         Some(self.stack[index].function)
     }
@@ -224,8 +250,11 @@ impl<'v> CheapCallStack<'v> {
         CallStack { frames }
     }
 
-    /// List the entries on the stack as values
+    /// The functions on the stack that are values, which the frame of a native method is not.
     pub(crate) fn to_function_values(&self) -> Vec<Value<'v>> {
-        self.stack[1..self.count].map(|x| x.function)
+        self.stack[1..self.count]
+            .iter()
+            .filter_map(|x| x.function.value())
+            .collect()
     }
 }

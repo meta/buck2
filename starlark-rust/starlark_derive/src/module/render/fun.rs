@@ -21,7 +21,10 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::Expr;
 use syn::ExprLit;
+use syn::ExprUnary;
 use syn::Lit;
+use syn::UnOp;
+use syn::spanned::Spanned;
 
 use crate::module::param_spec::ParamSpec;
 use crate::module::render::render_none;
@@ -36,21 +39,8 @@ use crate::module::typ::StarFunSource;
 use crate::module::util::ident_string;
 
 impl StarFun {
-    fn ty_custom_expr(&self) -> syn::Expr {
-        match &self.starlark_ty_custom_function {
-            Some(x) => syn::parse_quote! {
-                std::option::Option::Some(starlark::typing::Ty::custom_function(#x))
-            },
-            None => {
-                syn::parse_quote! {
-                    std::option::Option::None
-                }
-            }
-        }
-    }
-
-    fn special_builtin_function_expr(&self) -> syn::Expr {
-        match &self.special_builtin_function {
+    fn call_rule_expr(&self) -> syn::Expr {
+        match &self.starlark_call_rule {
             Some(x) => syn::parse_quote! {
                 std::option::Option::Some(#x)
             },
@@ -59,20 +49,6 @@ impl StarFun {
                     std::option::Option::None
                 }
             }
-        }
-    }
-
-    fn as_type_expr(&self) -> syn::Expr {
-        match &self.as_type {
-            Some(x) => syn::parse_quote! {
-                    std::option::Option::Some((
-                        <#x as starlark::values::StarlarkValue>::get_type_starlark_repr(),
-                        starlark::docs::DocType::from_starlark_value::<#x>(),
-                    ))
-            },
-            None => syn::parse_quote! {
-                std::option::Option::None
-            },
         }
     }
 
@@ -142,48 +118,45 @@ impl StarFun {
         ident_string(&self.name)
     }
 
-    /// Globals builder call to register the function.
-    fn builder_set(&self) -> syn::Result<syn::Stmt> {
+    /// What declares the function to its module. For a global, the call that registers it
+    /// with the builder. For a method, the static that is the method and, as the value of the
+    /// enclosing block, the `Member` for the module's table.
+    fn builder_set(&self) -> syn::Result<TokenStream> {
         let name_str = self.name_str();
         let components = render_native_callable_components(self)?;
         let param_spec = render_signature(self)?;
 
-        let special_builtin_function = self.special_builtin_function_expr();
-
         if self.is_method() {
-            if self.as_type.is_some() {
+            if self.starlark_call_rule.is_some() {
                 return Err(syn::Error::new(
                     self.span(),
-                    "methods cannot have an `as_type` attribute",
+                    "methods cannot have a `call_rule` attribute",
                 ));
             }
-            if self.starlark_ty_custom_function.is_some() {
-                return Err(syn::Error::new(
-                    self.span(),
-                    "methods cannot have a `ty_custom_function` attribute",
-                ));
-            }
-            Ok(syn::parse_quote! {
-                #[allow(clippy::redundant_closure)]
-                globals_builder.set_method(
+            let speculative_exec_safe = self.speculative_exec_safe;
+            Ok(quote! {
+                static __STARLARK_MEMBER: starlark::environment::NativeMethod =
+                    starlark::environment::NativeMethod::new(
+                        #name_str,
+                        #speculative_exec_safe,
+                        || #components,
+                        __starlark_invoke_outer,
+                    );
+                starlark::environment::Member::method(
                     #name_str,
-                    #components,
-                    |__heap| #param_spec,
+                    &__STARLARK_MEMBER,
                     __starlark_invoke_outer,
-                );
+                )
             })
         } else {
-            let as_type = self.as_type_expr();
-            let ty_custom = self.ty_custom_expr();
-            Ok(syn::parse_quote! {
+            let call_rule = self.call_rule_expr();
+            Ok(quote! {
                 #[allow(clippy::redundant_closure)]
                 globals_builder.set_function(
                     #name_str,
                     #components,
-                    |__heap| #param_spec,
-                    #as_type,
-                    #ty_custom,
-                    #special_builtin_function,
+                    || #param_spec,
+                    #call_rule,
                     __starlark_invoke_outer,
                 );
             })
@@ -191,13 +164,18 @@ impl StarFun {
     }
 }
 
-pub(crate) fn render_fun(x: StarFun) -> syn::Result<syn::Stmt> {
+/// A block with the function's items in it. For a global it registers the function and has
+/// no value; for a method its value is the `Member`.
+pub(crate) fn render_fun(x: StarFun) -> syn::Result<syn::Expr> {
     let (this_outer_param, this_inner_param, this_prepare, this_arg) = x.this_param_arg();
     let (eval_param, eval_arg) = x.eval_param_arg();
     let (heap_param, heap_arg) = x.heap_param_arg();
     let (binding_params, prepare, binding_args) = x.binding_params_arg()?;
 
     let builder_set = x.builder_set()?;
+    let is_method = x.is_method();
+    let binds_through_signature = matches!(x.source, StarFunSource::Signature { .. });
+    let method_signature = render_signature(&x)?;
 
     let StarFun {
         attrs,
@@ -227,6 +205,10 @@ pub(crate) fn render_fun(x: StarFun) -> syn::Result<syn::Stmt> {
         // TODO(nga): copy lifetime parameter from declaration,
         //   so the warning would be precise.
         #[allow(clippy::extra_unused_lifetimes)]
+        // The glue below is its one caller. Without the hint, whether a body ends up in its
+        // glue depends on what else the crate holds: half of `str`'s methods stopped being
+        // inlined when the type began to name its table, 36 instructions per call.
+        #[inline]
         #( #attrs )*
         fn __starlark_invoke_impl<'v>(
             #( #invoke_params, )*
@@ -254,15 +236,46 @@ pub(crate) fn render_fun(x: StarFun) -> syn::Result<syn::Stmt> {
         }
     };
 
+    // A function is handed its signature, which is stored with it. A method's is a static
+    // that only the methods that bind through one have.
+    let (signature_param, signature_static, signature_local): (
+        Option<syn::FnArg>,
+        Option<syn::ItemStatic>,
+        Option<syn::Stmt>,
+    ) = if !is_method {
+        (
+            Some(syn::parse_quote! {
+                signature: &starlark::eval::ParametersSpec<starlark::values::Value<'v>>
+            }),
+            None,
+            None,
+        )
+    } else if binds_through_signature {
+        (
+            None,
+            Some(syn::parse_quote! {
+                static __STARLARK_SIGNATURE: starlark::__derive_refs::sig::NativeSignature =
+                    starlark::__derive_refs::sig::NativeSignature::new(|| #method_signature);
+            }),
+            Some(syn::parse_quote! {
+                let signature = __STARLARK_SIGNATURE.get();
+            }),
+        )
+    } else {
+        (None, None, None)
+    };
+    let signature_param = signature_param.into_iter();
+
     let impl_invoke_outer: syn::ItemFn = syn::parse_quote! {
         #[allow(non_snake_case)] // Starlark doesn't have this convention
         fn __starlark_invoke_outer<'v>(
             eval: &mut starlark::eval::Evaluator<'v, '_, '_>,
             #(#this_outer_param,)*
-            signature: &starlark::eval::ParametersSpec<starlark::values::Value<'v>>,
+            #(#signature_param,)*
             parameters: &starlark::eval::Arguments<'v, '_>,
         ) -> starlark::Result<starlark::values::Value<'v>> {
             #this_prepare
+            #signature_local
             #prepare
             match __starlark_invoke_impl(#( #invoke_args, )*) {
                 Ok(v) => Ok(eval.heap().alloc(v).to_value()),
@@ -275,6 +288,7 @@ pub(crate) fn render_fun(x: StarFun) -> syn::Result<syn::Stmt> {
         {
             #item_invoke_impl
             #item_return_type_repr
+            #signature_static
             #impl_invoke_outer
             #builder_set
         }
@@ -387,22 +401,23 @@ fn render_unpack_value(value: syn::Expr, arg: &StarArg) -> syn::Expr {
 /// Convert an expression of type `Option<Value>` to an expression of type of parameter.
 fn render_unpack_option_value(option_value: syn::Expr, arg: &StarArg) -> syn::Expr {
     let name_str = ident_string(&arg.param.ident);
-    if arg.is_option_value() {
-        // If we already have a `Option<Value>`, no need to unpack it.
-        option_value
-    } else if arg.is_option() {
+    if let (Some(default), true) = (&arg.default, arg.is_value()) {
+        // A `Value` parameter takes every value: there is nothing to check its default against.
+        let default = render_default(default);
         syn::parse_quote! {
-            starlark::__derive_refs::parse_args::check_optional(#name_str, #option_value)?
-        }
-    } else if arg.is_value() {
-        // We call `check_required` even if `default` is set because for `Value`,
-        // default is pulled into `ParametersSpec`.
-        syn::parse_quote! {
-            starlark::__derive_refs::parse_args::check_required(#name_str, #option_value)?
+            starlark::__derive_refs::parse_args::check_defaulted_value(#option_value, || #default)
         }
     } else if let Some(default) = &arg.default {
-        syn::parse_quote! {
-            starlark::__derive_refs::parse_args::check_defaulted(#name_str, #option_value, || #default)?
+        // Spanned as the default, so that one that is not of the parameter's type is reported
+        // there.
+        let span = default.span();
+        let default = render_default(default);
+        syn::parse_quote_spanned! { span =>
+            starlark::__derive_refs::parse_args::check_defaulted(
+                #name_str,
+                #option_value,
+                || #default,
+            )?
         }
     } else {
         syn::parse_quote! {
@@ -438,8 +453,7 @@ fn render_binding_arg(arg: &StarArg) -> syn::Result<BindingArg> {
     })
 }
 
-// Given the arguments, create an expression building the `ParametersSpec` on the builder's
-// heap, which is in scope as `__heap`.
+// Given the arguments, create an expression building the `ParametersSpec`.
 fn render_signature(x: &StarFun) -> syn::Result<syn::Expr> {
     let name_str = ident_string(&x.name);
 
@@ -486,11 +500,13 @@ fn render_option(expr: Option<syn::Expr>) -> syn::Expr {
     }
 }
 
+/// The type of a parameter that has no default. Spanned to the parameter's type, which is
+/// what a union that does not keep the rules of one is an error about.
 fn render_starlark_type(typ: &syn::Type) -> syn::Expr {
-    syn::parse_quote! {
+    syn::parse_quote_spanned! { typ.span() =>
         {
             fn get_type_string<'v>() -> starlark::typing::Ty {
-                <<#typ as starlark::values::UnpackValue<'v>>::Type as starlark::values::StarlarkTypeExpr<'v>>::starlark_type_repr()
+                starlark::__derive_refs::parse_args::param_ty::<#typ, _, _>()
             }
             get_type_string()
         }
@@ -498,38 +514,30 @@ fn render_starlark_type(typ: &syn::Type) -> syn::Expr {
 }
 
 fn render_regular_native_callable_param(arg: &StarArg) -> syn::Result<syn::Expr> {
-    let ty = render_starlark_type(arg.without_option());
     let name_str = ident_string(&arg.param.ident);
     let doc_hidden = arg.doc_hidden;
-    let required: syn::Expr = match (&arg.default, arg.is_option()) {
-        (Some(_), true) => {
-            return Err(syn::Error::new(
-                arg.span,
-                "Option arguments cannot have defaults",
-            ));
-        }
-        (None, true) => render_some(
-            syn::parse_quote! { starlark::__derive_refs::param_spec::NativeCallableParamDefaultValue::Optional },
+    let param_ty = &arg.param.ty;
+    let (ty, required): (syn::Expr, syn::Expr) = match arg.default.as_ref().map(render_default) {
+        None => (render_starlark_type(param_ty), render_none()),
+        Some(default) => (
+            // Spanned as `render_starlark_type` is.
+            syn::parse_quote_spanned! { param_ty.span() =>
+                {
+                    fn get_type_string<'v>() -> starlark::typing::Ty {
+                        starlark::__derive_refs::parse_args::defaulted_param_ty::<#param_ty, _, _, _>(&#default)
+                    }
+                    get_type_string()
+                }
+            },
+            render_some(syn::parse_quote! {
+                {
+                    fn documented<'v>() -> starlark::__derive_refs::param_spec::NativeCallableParamDefaultValue {
+                        starlark::__derive_refs::parse_args::documented_default::<#param_ty, _>(#default)
+                    }
+                    documented()
+                }
+            }),
         ),
-        (None, false) => render_none(),
-        (Some(default), _) => {
-            // For things that are type Value, we put them on the frozen heap.
-            // For things that aren't type value, use optional and then next_opt/unwrap
-            // to avoid the to/from value conversion.
-            let default = if arg.is_value() {
-                Some(syn::parse_quote! { |__heap| __heap.alloc(#default).to_value() })
-            } else {
-                render_default_as_value(default)
-            };
-            render_some(match default {
-                None => {
-                    syn::parse_quote! { starlark::__derive_refs::param_spec::NativeCallableParamDefaultValue::Optional }
-                }
-                Some(_) => {
-                    syn::parse_quote! { starlark::__derive_refs::param_spec::NativeCallableParamDefaultValue::Value(#default) }
-                }
-            })
-        }
     };
 
     Ok(syn::parse_quote! {
@@ -630,28 +638,19 @@ fn render_native_callable_components(x: &StarFun) -> syn::Result<TokenStream> {
     ))
 }
 
-#[allow(clippy::large_enum_variant)]
 enum SignatureRegularArgMode {
     Required,
     Optional,
-    Defaulted(syn::Expr),
 }
 
 impl SignatureRegularArgMode {
     fn from_star_arg(arg: &StarArg) -> SignatureRegularArgMode {
-        if arg.is_option() {
+        if arg.default.is_some() {
+            // A parameter with a default is optional in the signature, and the function binds
+            // an argument that was left out from the default: there the conversion of a
+            // constant folds, and a function that takes its arguments by position only does
+            // not need the signature at all.
             SignatureRegularArgMode::Optional
-        } else if let Some(default) = &arg.default {
-            // For things that are type Value, we put them on the frozen heap.
-            // For things that aren't type value, use optional and then next_opt/unwrap
-            // to avoid the to/from value conversion.
-            if arg.is_value() {
-                SignatureRegularArgMode::Defaulted(syn::parse_quote! {
-                    __heap.alloc(#default).to_value()
-                })
-            } else {
-                SignatureRegularArgMode::Optional
-            }
         } else {
             SignatureRegularArgMode::Required
         }
@@ -680,9 +679,6 @@ impl SignatureRegularArg {
             }
             SignatureRegularArgMode::Optional => {
                 syn::parse_quote! { starlark::__derive_refs::sig::NativeSigArg::Optional(#name_str) }
-            }
-            SignatureRegularArgMode::Defaulted(value) => {
-                syn::parse_quote! { starlark::__derive_refs::sig::NativeSigArg::Defaulted(#name_str, #value) }
             }
         }
     }
@@ -733,31 +729,46 @@ fn parameter_spec_args(star_args: &[StarArg]) -> syn::Result<ParametersSpecArgs>
     })
 }
 
-/// We have an argument that the user wants to use as a default.
-/// That _might_ have a valid Starlark value representation, if so, it would be great to use for
-/// documentation. Try and synthesise it if we can, as a function of the builder's heap.
-fn render_default_as_value(default: &Expr) -> Option<syn::Expr> {
-    let x = quote!(#default).to_string();
-    if let Ok(x) = x.trim_end_matches("i32").parse::<i32>() {
-        Some(syn::parse_quote! { |__heap| __heap.alloc(#x).to_value() })
-    } else if let Ok(x) = x.parse::<bool>() {
-        Some(syn::parse_quote! { |_| starlark::values::Value::new_bool(#x) })
-    } else if x == "NoneOr :: None" {
-        Some(syn::parse_quote! { |_| starlark::values::Value::new_none() })
-    } else if matches!(
-        default,
+/// Whether `default` is an integer literal, with or without a sign.
+fn is_int_literal(default: &Expr) -> bool {
+    let unsigned = match default {
+        Expr::Unary(ExprUnary {
+            op: UnOp::Neg(_),
+            expr,
+            ..
+        }) => expr,
+        _ => default,
+    };
+    matches!(
+        unsigned,
         Expr::Lit(ExprLit {
-            lit: Lit::Str(_),
+            lit: Lit::Int(_),
             ..
         })
-    ) {
-        // Make sure we don't splice in `x` again, or we double quote the string
-        Some(syn::parse_quote! { |__heap| __heap.alloc(#default).to_value() })
-    } else if x == "ValueOf :: empty_list()" {
-        Some(syn::parse_quote! { |_| starlark::values::Value::new_empty_list() })
-    } else if x == "ValueOf :: empty_dict()" {
-        Some(syn::parse_quote! { |_| starlark::values::Value::new_empty_dict() })
-    } else {
-        None
+    )
+}
+
+/// The default a parameter or a field of a declared record was given, as an expression of a
+/// type that is a `starlark::values::ParamDefault`. That is what the author wrote, except for two literals
+/// that only a macro can do something for:
+///
+/// - A string literal: a `&str` is not a Starlark value, and the macro makes the static string.
+/// - An integer literal: not every `i32` is an `int` that exists without a heap on every
+///   target, and in a constant one that is not fails to compile.
+pub(crate) fn render_default(default: &Expr) -> syn::Expr {
+    match default {
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(_), ..
+        }) => syn::parse_quote! { starlark::const_frozen_string!(#default) },
+        // A `const` item and not a `const` block: an item is evaluated wherever the function
+        // is type checked, a block only where the function is compiled to code.
+        _ if is_int_literal(default) => syn::parse_quote_spanned! {default.span()=>
+            {
+                const DEFAULT: starlark::__derive_refs::param_spec::IntLiteralDefault =
+                    starlark::__derive_refs::param_spec::IntLiteralDefault::new(#default);
+                DEFAULT
+            }
+        },
+        _ => default.clone(),
     }
 }

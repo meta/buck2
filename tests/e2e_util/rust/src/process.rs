@@ -13,7 +13,6 @@
 use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(unix)]
 use anyhow::Context;
 use serde_json::Value;
 
@@ -64,6 +63,12 @@ pub async fn wait_for_daemon_pid(buck: &Buck, timeout: Duration) -> anyhow::Resu
         );
         tokio::time::sleep(POLL_INTERVAL).await;
     }
+}
+
+/// Ends the process `pid` at once, without its cooperation: with `SIGKILL` on Unix, and with
+/// `TerminateProcess` on Windows, where the process then exits with code 1.
+pub fn kill(pid: u32) -> anyhow::Result<()> {
+    imp::kill(pid)
 }
 
 fn pid_from_status(stdout: &str) -> Option<u32> {
@@ -144,6 +149,10 @@ mod imp {
         let found = unsafe { libc::kill(pid, 0) } == 0;
         found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
+
+    pub(super) fn kill(pid: u32) -> anyhow::Result<()> {
+        super::send_signal(pid, super::Signal::Kill)
+    }
 }
 
 #[cfg(windows)]
@@ -155,6 +164,30 @@ mod imp {
     use windows_sys::Win32::System::Threading::GetExitCodeProcess;
     use windows_sys::Win32::System::Threading::OpenProcess;
     use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+    use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+
+    use super::Context;
+
+    pub(super) fn kill(pid: u32) -> anyhow::Result<()> {
+        // SAFETY: `OpenProcess` and `TerminateProcess` take no pointers; after the null check
+        // `handle` is a valid process handle owned here, and `CloseHandle` closes it once, after
+        // its last use.
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("Opening process {pid} to end it"));
+            }
+            let ended = if TerminateProcess(handle, 1) != 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            };
+            CloseHandle(handle);
+            ended.with_context(|| format!("Ending process {pid}"))
+        }
+    }
 
     pub(super) fn process_exists(pid: u32) -> bool {
         // SAFETY: `OpenProcess` and `GetLastError` take no pointers; after the null check `handle` is
@@ -217,6 +250,34 @@ mod tests {
             !wait_for_exit(std::process::id(), Duration::from_millis(50)).await,
             "this process is still running"
         );
+    }
+
+    #[test]
+    fn test_kill_ends_a_running_process() {
+        let mut command = if cfg!(windows) {
+            // The command interpreter runs until its input ends.
+            let mut command = std::process::Command::new("cmd");
+            command
+                .arg("/k")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null());
+            command
+        } else {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("60");
+            command
+        };
+        let mut child = command.spawn().unwrap();
+        kill(child.id()).unwrap();
+        let status = child.wait().unwrap();
+        #[cfg(windows)]
+        assert_eq!(status.code(), Some(1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
     }
 
     #[test]

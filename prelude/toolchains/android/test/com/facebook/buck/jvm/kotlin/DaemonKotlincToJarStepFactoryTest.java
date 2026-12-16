@@ -218,6 +218,27 @@ public class DaemonKotlincToJarStepFactoryTest {
     }
   }
 
+  @Test
+  public void ownGeneratedClassRootsCountOnlyWhenEveryProcessorAffectsTheAbi() {
+    ResolvedJavacPluginProperties affects = getUsualPlugin();
+    ResolvedJavacPluginProperties doesNotAffect =
+        new ResolvedJavacPluginProperties(
+            true /* canReuseClassLoader */,
+            true /* doesNotAffectAbi */,
+            false /* supportsAbiGenerationFromSource */,
+            false /* runsOnJavaOnly */,
+            ImmutableSortedSet.of("com.example.NonAbiPlugin"),
+            ImmutableList.of(RelPath.get("some/path/non_abi.jar")),
+            ImmutableMap.of() /* pathParams */,
+            ImmutableList.of() /* arguments */);
+    assertTrue(DaemonKotlincToJarStepFactory.everyProcessorAffectsAbi(ImmutableList.of(affects)));
+    assertFalse(
+        DaemonKotlincToJarStepFactory.everyProcessorAffectsAbi(
+            ImmutableList.of(affects, doesNotAffect)));
+    assertFalse(
+        DaemonKotlincToJarStepFactory.everyProcessorAffectsAbi(ImmutableList.of(doesNotAffect)));
+  }
+
   private static ResolvedJavacPluginProperties getUsualPlugin() {
     return getPluginProperties(
         false /* runsOnJavaOnly */, "com.example.UsualPlugin", "some/path/to_other.jar");

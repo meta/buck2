@@ -10,6 +10,7 @@
 
 //! Implementation of test running.
 
+pub(crate) mod binary_dir;
 pub mod command;
 pub mod downward_api;
 pub mod executor_launcher;

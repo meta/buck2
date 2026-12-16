@@ -34,10 +34,10 @@ use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictRef;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::list::AllocList;
-use starlark::values::list::ListRef;
-use starlark::values::tuple::TupleRef;
+use starlark::values::list::StarlarkList;
+use starlark::values::tuple::StarlarkTuple;
 use static_interner::Intern;
 use static_interner::interner;
 use strong_hash::StrongHash;
@@ -427,17 +427,17 @@ impl<'v> ModifierSource<'v> for Value<'v> {
     }
 
     fn list(self) -> Option<Vec<Self>> {
-        let items = <Either<&ListRef, &TupleRef>>::unpack_value_opt(self)?;
         Some(
-            items
-                .either(|list| list.content(), |tuple| tuple.content())
-                .to_vec(),
+            match <Either<StarlarkList, StarlarkTuple>>::unpack_value_opt(self)? {
+                Either::Left(list) => list.content().to_vec(),
+                Either::Right(tuple) => tuple.content().to_vec(),
+            },
         )
     }
 
     fn entries(self) -> Option<Vec<(&'v str, Self)>> {
-        DictRef::from_value(self)?
-            .iter()
+        StarlarkDict::from_value(self)?
+            .entries()
             .map(|(k, v)| Some((k.unpack_str()?, v)))
             .collect()
     }

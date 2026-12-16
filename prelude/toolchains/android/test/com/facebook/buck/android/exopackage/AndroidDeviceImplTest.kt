@@ -13,7 +13,11 @@ package com.facebook.buck.android.exopackage
 import com.facebook.buck.installer.android.AndroidInstallErrorClassifier
 import com.facebook.buck.installer.android.AndroidInstallErrorTag
 import com.facebook.buck.installer.android.AndroidInstallException
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.security.MessageDigest
@@ -1001,6 +1005,135 @@ class AndroidDeviceImplTest {
         androidDevice.compareInstalledApk(packageName, apkFile),
     )
     verify(mockAdbUtils).executeAdbShellCommand("md5sum $onDeviceApkPath", serialNumber)
+  }
+
+  /**
+   * Writes a synthetic APK to [target] containing a v2 APK Signing Block with [v2Payload] and no v1
+   * signature file entry. Note: only EOCD `cdOffset` is patched (not Central Directory local-header
+   * offsets), so the fixture is valid for signing-block parsing but not for `ZipFile` entry reads.
+   */
+  private fun writeV2OnlyApk(target: File, v2Payload: ByteArray) {
+    val rawZip = ByteArrayOutputStream()
+    ZipOutputStream(rawZip).use { zos ->
+      zos.putNextEntry(ZipEntry("classes.dex"))
+      zos.write("dex-bytes".toByteArray(StandardCharsets.UTF_8))
+      zos.closeEntry()
+    }
+    val zipBytes = rawZip.toByteArray()
+    val eocdOffset = zipBytes.size - 22
+    val eocd = ByteBuffer.wrap(zipBytes, eocdOffset, 22).slice().order(ByteOrder.LITTLE_ENDIAN)
+    val cdOffset = eocd.getInt(16)
+    val cdAndEocd = zipBytes.copyOfRange(cdOffset, zipBytes.size)
+
+    val pairLen = 4L + v2Payload.size.toLong()
+    val blockSize = 8L + pairLen + 8L + 16L
+    val block = ByteBuffer.allocate((blockSize + 8L).toInt()).order(ByteOrder.LITTLE_ENDIAN)
+    block.putLong(blockSize)
+    block.putLong(pairLen)
+    block.putInt(0x7109871a)
+    block.put(v2Payload)
+    block.putLong(blockSize)
+    block.put("APK Sig Block 42".toByteArray(StandardCharsets.US_ASCII))
+
+    val patchedCdAndEocd = cdAndEocd.copyOf()
+    ByteBuffer.wrap(patchedCdAndEocd, patchedCdAndEocd.size - 22, 22)
+        .slice()
+        .order(ByteOrder.LITTLE_ENDIAN)
+        .putInt(16, cdOffset + block.capacity())
+
+    target.outputStream().use { out ->
+      out.write(zipBytes, 0, cdOffset)
+      out.write(block.array())
+      out.write(patchedCdAndEocd)
+    }
+  }
+
+  @Test
+  fun testInstalledApkQueryMatchesV2OnlyApkWithoutUnzipOrMd5() {
+    val installedApk = File(apkFile.parentFile, "installed-v2.apk")
+    val sigPayload = "v2-signature-payload-same".toByteArray(StandardCharsets.UTF_8)
+    writeV2OnlyApk(apkFile, sigPayload)
+    writeV2OnlyApk(installedApk, sigPayload)
+
+    runInstalledApkQueryWith(
+        "pm() { printf 'package:%s\\n' '${installedApk.absolutePath}'; }\n" +
+            "unzip() { echo 'unzip should not be needed for v2 apks' >&2; return 127; }",
+    )
+
+    assertEquals(
+        AndroidDevice.InstalledApk.SAME,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+    verify(mockAdbUtils, never())
+        .executeAdbShellCommand(argThat { startsWith("md5sum") }, any(), any())
+  }
+
+  @Test
+  fun testInstalledApkQueryDetectsDifferentV2OnlyApkWithoutMd5() {
+    val installedApk = File(apkFile.parentFile, "installed-v2-old.apk")
+    writeV2OnlyApk(apkFile, "v2-signature-payload-new".toByteArray(StandardCharsets.UTF_8))
+    writeV2OnlyApk(installedApk, "v2-signature-payload-old".toByteArray(StandardCharsets.UTF_8))
+
+    runInstalledApkQueryWith(
+        "pm() { printf 'package:%s\\n' '${installedApk.absolutePath}'; }\n" +
+            "unzip() { return 127; }",
+    )
+
+    assertEquals(
+        AndroidDevice.InstalledApk.DIFFERENT,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+    verify(mockAdbUtils, never())
+        .executeAdbShellCommand(argThat { startsWith("md5sum") }, any(), any())
+  }
+
+  @Test
+  fun testCompareInstalledApkFallsBackToV1ManifestWhenLocalApkIsV1Only() {
+    val installedApk = File(apkFile.parentFile, "installed-v1-and-v2.apk")
+    writeV2OnlyApk(installedApk, "v2-signature-payload".toByteArray(StandardCharsets.UTF_8))
+    // Local apkFile has only a v1 .SF (no v2 signing block). Device query must still emit the v1
+    // manifest digest even when v2 is present so we fall back to v1 rather than full-APK md5sum.
+    writeApkWithManifestDigest("bG9jYWw=")
+    runInstalledApkQueryWith(
+        "pm() { printf 'package:%s\\n' '${installedApk.absolutePath}'; }\n" +
+            """
+            unzip() {
+              case "${'$'}1" in
+                -l) printf '  Length  Name\n      230  META-INF/CERT.SF\n' ;;
+                -p) printf 'Signature-Version: 1.0\nSHA-256-Digest-Manifest: bG9jYWw=\n' ;;
+              esac
+            }
+            """
+                .trimIndent(),
+    )
+
+    assertEquals(
+        AndroidDevice.InstalledApk.SAME,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+    verify(mockAdbUtils, never())
+        .executeAdbShellCommand(argThat { startsWith("md5sum") }, any(), any())
+  }
+
+  @Test
+  fun testCompareInstalledApkFallsBackToMd5WhenLocalApkHasNoV2Block() {
+    val installedApk = File(apkFile.parentFile, "installed-v2-only.apk")
+    writeV2OnlyApk(installedApk, "v2-signature-payload".toByteArray(StandardCharsets.UTF_8))
+    // apkFile has plain non-zip bytes (no v2 signing block, no v1 .SF).
+    runInstalledApkQueryWith(
+        "pm() { printf 'package:%s\\n' '${installedApk.absolutePath}'; }\n" +
+            "unzip() { return 127; }",
+    )
+    whenever(
+        mockAdbUtils.executeAdbShellCommand("md5sum ${installedApk.absolutePath}", serialNumber),
+    )
+        .thenReturn("${md5Hex(installedApk)}  ${installedApk.absolutePath}")
+
+    assertEquals(
+        AndroidDevice.InstalledApk.DIFFERENT,
+        androidDevice.compareInstalledApk(packageName, apkFile),
+    )
+    verify(mockAdbUtils).executeAdbShellCommand("md5sum ${installedApk.absolutePath}", serialNumber)
   }
 
   @Test

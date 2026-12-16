@@ -183,7 +183,9 @@ ExternalRunnerTestInfo(type = "custom", command = [...], exec_group = TestRun)
   `executor_overrides` alone is not enough, because the test runs in the
   default group whenever the test runner picks no override.
 
-See [Test Execution](test_execution.md) for executors and overrides.
+See [Choosing a Test's Machine](execution_groups/test_machine.md) for a full
+example and how this differs from `default_executor`, and
+[Test Execution](test_execution.md) for executors and overrides.
 
 ## Anon targets
 

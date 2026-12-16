@@ -24,7 +24,7 @@
     Tests :: [string()],
     TestInfo :: #test_info{},
     OutputDir :: file:filename_all(),
-    Listing :: #test_spec_test_case{},
+    Listing :: [binary()],
     Timeout :: timeout(),
     StdoutStreaming :: output_to_stdout | no_output_to_stdout.
 run_tests(Tests, #test_info{} = TestInfo, OutputDir, Listing, Timeout, StdoutStreaming) ->
@@ -92,7 +92,15 @@ execute_test_suite(TestEnv) ->
         TestEnv#test_env.ct_stdout_fingerprint
     ),
     FormattedSpec = [io_lib:format("~tp.~n", [Entry]) || Entry <- TestSpec],
-    file:write_file(TestSpecFile, FormattedSpec, [raw, binary]),
+    % Transcode: group/test names may hold non-latin1 codepoints, which the
+    % raw file write would reject. Unencodable content fails loudly instead
+    % of writing a corrupt spec.
+    SpecBytes =
+        case unicode:characters_to_binary(FormattedSpec) of
+            Bytes when is_binary(Bytes) -> Bytes;
+            _ -> error({test_spec_unencodable, TestSpecFile})
+        end,
+    ok = file:write_file(TestSpecFile, SpecBytes, [raw, binary]),
     NewTestEnv = TestEnv#test_env{test_spec_file = TestSpecFile, ct_opts = CtOpts},
     try run_test(NewTestEnv, Timeout) of
         ok -> ok
@@ -480,8 +488,8 @@ add_spec_if_absent({Key, Value}, CtOpts) ->
         _ -> CtOpts
     end.
 
--spec reorder_tests(list(#ct_test{}), #test_spec_test_case{}) -> list(#ct_test{}).
-reorder_tests(Tests, #test_spec_test_case{testcases = TestCases}) ->
+-spec reorder_tests(list(#ct_test{}), [binary()]) -> list(#ct_test{}).
+reorder_tests(Tests, TestNames) ->
     % This is the ordered lists of test from the suite as
     % binary strings.
     MapNameToTests = lists:foldl(
@@ -490,14 +498,14 @@ reorder_tests(Tests, #test_spec_test_case{testcases = TestCases}) ->
         Tests
     ),
     lists:foldr(
-        fun(#test_spec_test_info{name = TestName}, ListOrdered) ->
+        fun(TestName, ListOrdered) ->
             case MapNameToTests of
                 #{TestName := Test} -> [Test | ListOrdered];
                 _ -> ListOrdered
             end
         end,
         [],
-        TestCases
+        TestNames
     ).
 
 -doc """

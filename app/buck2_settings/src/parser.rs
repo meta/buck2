@@ -9,7 +9,7 @@
  */
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::ffi::OsStr;
 use std::sync::Arc;
 
 use buck2_core::buck2_env;
@@ -20,6 +20,7 @@ use buck2_error::BuckErrorContext;
 use buck2_fs::fs_util;
 use buck2_fs::paths::abs_path::AbsPath;
 use buck2_fs::paths::abs_path::AbsPathBuf;
+use buck2_fs::paths::file_name::FileName;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -33,7 +34,11 @@ use crate::path::DEFAULT_SETTINGS_SOURCES;
 use crate::path::DOT_BUCKSETTINGS;
 use crate::path::SettingsSource as SettingsPathSource;
 #[cfg(fbcode_build)]
+use crate::path::isolation_dir_rollouts_path;
+#[cfg(fbcode_build)]
 use crate::path::rollouts_path;
+#[cfg(fbcode_build)]
+use crate::path::unidaemon_rollouts_path;
 #[cfg(fbcode_build)]
 use crate::rollouts::SelectedRollout;
 #[cfg(fbcode_build)]
@@ -48,9 +53,12 @@ pub enum SettingOrigin {
     /// The repository's `.bucksettings.toml`.
     #[display("repository settings file `{_0}`")]
     Repository(AbsPathBuf),
-    /// A `.bucksettings.local.toml`, or the `BUCK2_SETTINGS_OVERRIDE` file.
-    #[display("local settings file `{_0}`")]
-    Local(AbsPathBuf),
+    /// The user's home `.bucksettings.local.toml`.
+    #[display("home local settings file `{_0}`")]
+    HomeLocal(AbsPathBuf),
+    /// The repository's `.bucksettings.local.toml`.
+    #[display("repository local settings file `{_0}`")]
+    RepoLocal(AbsPathBuf),
     /// The wrapper's rollout cache.
     #[display("rollout cache `{_0}`")]
     Rollout(AbsPathBuf),
@@ -67,7 +75,8 @@ impl SettingOrigin {
         match self {
             Self::Repository(_) => SettingSource::Base,
             Self::Rollout(_) => SettingSource::Rollout,
-            Self::Local(_) => SettingSource::Override(OverrideSource::LocalSettings),
+            Self::HomeLocal(_) => SettingSource::Override(OverrideSource::HomeLocalSettings),
+            Self::RepoLocal(_) => SettingSource::Override(OverrideSource::RepoLocalSettings),
             Self::CommandLine => SettingSource::Override(OverrideSource::CommandLine),
             // Never merged as a layer, so never checked against a policy.
             Self::Buckconfig(_) => SettingSource::Base,
@@ -145,8 +154,6 @@ impl ResolvedSettings {
 enum SettingsError {
     #[error("Error parsing buck settings: {0}")]
     Parse(toml::de::Error),
-    #[error("BUCK2_SETTINGS_OVERRIDE file `{0}` does not exist")]
-    OverrideFileMissing(String),
     #[error("Buck setting `{key}` cannot be overridden from {origin}")]
     InvalidOverride {
         key: String,
@@ -164,14 +171,10 @@ struct SettingsLayer {
 /// The rollout layer and what was left out of it.
 #[derive(Default)]
 struct RolloutLayer {
+    /// The rollout cache read, or the last one tried. `None` when there is none to read.
+    origin: Option<SettingOrigin>,
     layer: Option<SettingsLayer>,
     ignored: Vec<IgnoredSetting>,
-}
-
-#[cfg(fbcode_build)]
-struct LoadedRollout {
-    path: AbsPathBuf,
-    selected: SelectedRollout,
 }
 
 impl SettingsLayer {
@@ -184,6 +187,32 @@ impl SettingsLayer {
 
     fn setting_flag(table: toml::Table) -> Self {
         Self::new(SettingOrigin::CommandLine, table)
+    }
+
+    /// Validates that every declared setting in this layer is allowed by its override policy.
+    fn validate(&self, sections: &[SectionMetadata]) -> buck2_error::Result<()> {
+        for (section_name, value) in &self.table {
+            let toml::Value::Table(section_table) = value else {
+                continue;
+            };
+            for key_name in section_table.keys() {
+                let key = SettingKeyRef {
+                    section: section_name,
+                    name: key_name,
+                };
+                let Some(metadata) = find_setting_metadata(sections, key) else {
+                    continue;
+                };
+                if !metadata.allows_source(self.provenance.setting_source()) {
+                    return Err(SettingsError::InvalidOverride {
+                        key: format!("{section_name}.{key_name}"),
+                        origin: Arc::clone(&self.provenance),
+                    }
+                    .into());
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -233,51 +262,6 @@ impl MergedSettings {
             .into_iter()
             .map(|(key, value)| (key, value.into_value()))
             .collect()
-    }
-
-    fn validate_inner<'a>(
-        &'a self,
-        sections: &[SectionMetadata],
-        path: &mut Vec<&'a str>,
-    ) -> buck2_error::Result<()> {
-        for (name, value) in &self.0 {
-            path.push(name);
-            match value {
-                SourcedValue::Section(section) => {
-                    section.validate_inner(sections, path)?;
-                }
-                SourcedValue::Leaf { provenance, .. } => {
-                    let (name, section) = path.split_last().expect("a setting always has a name");
-                    if section.is_empty() {
-                        path.pop();
-                        continue;
-                    }
-                    let section = section.join(".");
-                    let key = SettingKeyRef {
-                        section: &section,
-                        name,
-                    };
-                    let Some(metadata) = find_setting_metadata(sections, key) else {
-                        path.pop();
-                        continue;
-                    };
-                    if !metadata.allows_source(provenance.setting_source()) {
-                        return Err(SettingsError::InvalidOverride {
-                            key: path.join("."),
-                            origin: Arc::clone(provenance),
-                        }
-                        .into());
-                    }
-                }
-            }
-            path.pop();
-        }
-        Ok(())
-    }
-
-    /// Validates override sources for final merged values, ignoring overridden values.
-    fn validate(&self, sections: &[SectionMetadata]) -> buck2_error::Result<()> {
-        self.validate_inner(sections, &mut Vec::new())
     }
 
     /// The origin of every `section.key` leaf.
@@ -331,31 +315,31 @@ fn parse_layers(
     let mut local_layers = Vec::new();
     let mut local_reports = Vec::new();
     for source in DEFAULT_SETTINGS_SOURCES {
-        let (path, is_base) = match source {
+        let (path, origin, is_base) = match source {
+            SettingsPathSource::RepoRootFile(name) if *name == DOT_BUCKSETTINGS => {
+                let path = repo_root.join(name);
+                let origin = SettingOrigin::Repository(path.clone());
+                (path, origin, true)
+            }
             SettingsPathSource::RepoRootFile(name) => {
                 let path = repo_root.join(name);
-                (path, *name == DOT_BUCKSETTINGS)
+                let origin = SettingOrigin::RepoLocal(path.clone());
+                (path, origin, false)
             }
             SettingsPathSource::HomeFile(name) => {
                 let Some(home_dir) = home_dir else {
                     continue;
                 };
-                (home_dir.join(name), false)
+                let path = home_dir.join(name);
+                let origin = SettingOrigin::HomeLocal(path.clone());
+                (path, origin, false)
             }
         };
         let table = parse_table(&path)?;
-        let (origin, layers, reports) = if is_base {
-            (
-                SettingOrigin::Repository(path),
-                &mut base_layers,
-                &mut base_reports,
-            )
+        let (layers, reports) = if is_base {
+            (&mut base_layers, &mut base_reports)
         } else {
-            (
-                SettingOrigin::Local(path),
-                &mut local_layers,
-                &mut local_reports,
-            )
+            (&mut local_layers, &mut local_reports)
         };
         reports.push(SettingsLayerReport {
             origin: origin.clone(),
@@ -367,9 +351,7 @@ fn parse_layers(
         }
     }
 
-    if let Some(home_dir) = home_dir
-        && let Some(origin) = rollout_origin(home_dir)
-    {
+    if let Some(origin) = rollout.origin {
         base_reports.push(SettingsLayerReport {
             origin,
             applied: rollout.layer.is_some(),
@@ -383,39 +365,113 @@ fn parse_layers(
 }
 
 #[cfg(fbcode_build)]
-fn rollout_origin(home_dir: &AbsPath) -> Option<SettingOrigin> {
-    Some(SettingOrigin::Rollout(rollouts_path(home_dir)))
+fn try_load_rollout(path: &AbsPath) -> buck2_error::Result<Option<SelectedRollout>> {
+    Ok(parse_table(path)?.map(select_rollout_table))
 }
 
-#[cfg(not(fbcode_build))]
-fn rollout_origin(_home_dir: &AbsPath) -> Option<SettingOrigin> {
-    None
+/// Which home-directory rollout cache layout to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeRolloutCache {
+    PerIsolationDir,
+    LegacyOnly,
 }
 
+impl HomeRolloutCache {
+    fn from_env() -> Self {
+        Self::from_wrapper_env(
+            std::env::var_os(buck2_wrapper_common::BUCK2_WRAPPER_ENV_VAR).as_deref(),
+            std::env::var_os(buck2_wrapper_common::BUCK_WRAPPER_ISOLATION_DIR_ROLLOUTS_ENV_VAR)
+                .as_deref(),
+        )
+    }
+
+    /// A wrapper that sets `BUCK2_WRAPPER=1` without `BUCK_WRAPPER_ISOLATION_DIR_ROLLOUTS=1`
+    /// refreshes only `~/.bucksettings.rollouts`, so ignore per-isolation-dir caches left
+    /// behind by a newer wrapper.
+    fn from_wrapper_env(
+        launched_via_wrapper: Option<&OsStr>,
+        isolation_dir_rollouts: Option<&OsStr>,
+    ) -> Self {
+        let via_wrapper = launched_via_wrapper == Some(OsStr::new("1"));
+        let supports_isolation_dir = isolation_dir_rollouts == Some(OsStr::new("1"));
+        if via_wrapper && !supports_isolation_dir {
+            Self::LegacyOnly
+        } else {
+            Self::PerIsolationDir
+        }
+    }
+}
+
+/// Candidate rollout cache paths in priority order for `home_dir`.
 #[cfg(fbcode_build)]
-fn try_load_rollout(home_dir: Option<&AbsPath>) -> buck2_error::Result<Option<LoadedRollout>> {
-    let Some(home_dir) = home_dir else {
-        return Ok(None);
-    };
-    let path = rollouts_path(home_dir);
-    let Some(versioned_settings) = parse_table(&path)? else {
-        return Ok(None);
-    };
-    Ok(Some(LoadedRollout {
-        path,
-        selected: select_rollout_table(versioned_settings),
-    }))
+fn home_rollout_candidates(
+    home_dir: &AbsPath,
+    isolation_dir: Option<&FileName>,
+    cache: HomeRolloutCache,
+) -> Vec<AbsPathBuf> {
+    if cache == HomeRolloutCache::LegacyOnly {
+        return vec![rollouts_path(home_dir)];
+    }
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(isolation_dir) = isolation_dir {
+        candidates.push(isolation_dir_rollouts_path(home_dir, isolation_dir));
+    }
+    candidates.push(unidaemon_rollouts_path(home_dir));
+    candidates.push(rollouts_path(home_dir));
+    candidates
+}
+
+/// Loads the first rollout cache present in `candidates`.
+///
+/// Missing files (`Ok(None)`) fall through to the next candidate; an existing
+/// file (even empty or unreadable) stops the search so a present cache does not
+/// fall back to a broader one. When every candidate is missing, reports the
+/// first candidate as the origin.
+#[cfg(fbcode_build)]
+fn load_first_present_rollout(
+    candidates: &[AbsPathBuf],
+) -> (AbsPathBuf, buck2_error::Result<Option<SelectedRollout>>) {
+    let mut iter = candidates.iter();
+    let first = iter
+        .next()
+        .expect("candidates should contain at least one rollout cache path");
+    for path in std::iter::once(first).chain(iter) {
+        match try_load_rollout(path) {
+            Ok(None) => continue,
+            result => return (path.clone(), result),
+        }
+    }
+    (first.clone(), Ok(None))
 }
 
 /// Loads the rollout layer. Nothing in the cache fails the command: a file
 /// that cannot be read or parsed is skipped whole, and a stanza's unusable
 /// keys are skipped one by one. Both are reported and logged, not shown: the
 /// user cannot do anything about the wrapper's cache.
+///
+/// Without an `isolation_dir` (a daemon shared between isolation dirs), reads
+/// the `unidaemon` cache, falling back to the legacy cache if `unidaemon` is
+/// absent. With an `isolation_dir`, reads that isolation dir's own cache,
+/// falling back to `unidaemon` and then the legacy cache when absent.
 #[cfg(fbcode_build)]
-fn rollout_layer(home_dir: Option<&AbsPath>) -> RolloutLayer {
-    let LoadedRollout { path, selected } = match try_load_rollout(home_dir) {
-        Ok(Some(loaded)) => loaded,
-        Ok(None) => return RolloutLayer::default(),
+fn rollout_layer(
+    home_dir: Option<&AbsPath>,
+    isolation_dir: Option<&FileName>,
+    cache: HomeRolloutCache,
+) -> RolloutLayer {
+    let Some(home_dir) = home_dir else {
+        return RolloutLayer::default();
+    };
+    let (path, loaded) =
+        load_first_present_rollout(&home_rollout_candidates(home_dir, isolation_dir, cache));
+    let selected = match loaded {
+        Ok(Some(selected)) => selected,
+        Ok(None) => {
+            return RolloutLayer {
+                origin: Some(SettingOrigin::Rollout(path)),
+                ..RolloutLayer::default()
+            };
+        }
         Err(error) => {
             let reason = format!("{error:#}");
             soft_error_or_panic!(
@@ -423,6 +479,7 @@ fn rollout_layer(home_dir: Option<&AbsPath>) -> RolloutLayer {
                 error.context("Ignoring the settings rollout cache")
             );
             return RolloutLayer {
+                origin: Some(SettingOrigin::Rollout(path)),
                 layer: None,
                 ignored: vec![IgnoredSetting::layer(reason)],
             };
@@ -449,16 +506,22 @@ fn rollout_layer(home_dir: Option<&AbsPath>) -> RolloutLayer {
             )
         );
     }
-    let layer = (!selected.layer.is_empty())
-        .then(|| SettingsLayer::new(SettingOrigin::Rollout(path), selected.layer));
+    let origin = SettingOrigin::Rollout(path);
+    let layer =
+        (!selected.layer.is_empty()).then(|| SettingsLayer::new(origin.clone(), selected.layer));
     RolloutLayer {
+        origin: Some(origin),
         layer,
         ignored: selected.ignored,
     }
 }
 
 #[cfg(not(fbcode_build))]
-fn rollout_layer(_home_dir: Option<&AbsPath>) -> RolloutLayer {
+fn rollout_layer(
+    _home_dir: Option<&AbsPath>,
+    _isolation_dir: Option<&FileName>,
+    _cache: HomeRolloutCache,
+) -> RolloutLayer {
     RolloutLayer::default()
 }
 
@@ -485,14 +548,24 @@ fn merge_layers(layers: Vec<SettingsLayer>) -> MergedSettings {
     merged
 }
 
+fn resolve_with_sections<T: DeserializeOwned>(
+    layers: Vec<SettingsLayer>,
+    sections: &[SectionMetadata],
+) -> buck2_error::Result<(T, BTreeMap<(String, String), Arc<SettingOrigin>>)> {
+    for layer in &layers {
+        layer.validate(sections)?;
+    }
+    let merged = merge_layers(layers);
+    let origins = merged.origins();
+    let data: T = merged.deserialize()?;
+    Ok((data, origins))
+}
+
 fn resolve_layers(
     layers: Vec<SettingsLayer>,
     reports: Vec<SettingsLayerReport>,
 ) -> buck2_error::Result<ResolvedSettings> {
-    let merged = merge_layers(layers);
-    merged.validate(ALL_SECTION_METADATA)?;
-    let origins = merged.origins();
-    let data: BuckSettingsData = merged.deserialize()?;
+    let (data, origins) = resolve_with_sections::<BuckSettingsData>(layers, ALL_SECTION_METADATA)?;
     Ok(ResolvedSettings {
         settings: data.into(),
         layers: reports,
@@ -514,74 +587,93 @@ pub fn resolve_setting_flags(tables: Vec<toml::Table>) -> buck2_error::Result<Bu
     )
 }
 
+/// Resolves the settings of an invocation in `isolation_dir`, which picks the rollout cache.
+/// Without one, reads only the rollout cache shared by every isolation dir, whose rollouts don't
+/// depend on the isolation dir, as a daemon shared between isolation dirs needs.
 pub fn parse_settings(
     project_fs: &ProjectRoot,
+    isolation_dir: Option<&FileName>,
     settings_args: &[toml::Table],
 ) -> buck2_error::Result<BuckSettings> {
-    Ok(resolve_settings(project_fs, settings_args)?.settings)
+    Ok(resolve_settings(project_fs, isolation_dir, settings_args)?.settings)
 }
 
 /// Like [`parse_settings`], keeping where each value came from.
 pub fn resolve_settings(
     project_fs: &ProjectRoot,
+    isolation_dir: Option<&FileName>,
     settings_args: &[toml::Table],
 ) -> buck2_error::Result<ResolvedSettings> {
     let repo_root = project_fs.root().as_abs_path();
-    let home_dir = buck2_env!("BUCK2_TEST_SETTINGS_HOME_DIR", applicability = testing)?
-        .map(PathBuf::from)
-        .or_else(dirs::home_dir);
+    // Under the harness variable the command takes no home settings and no
+    // rollout cache; with no home, both are skipped below.
+    let e2e_defaults = buck2_env!(
+        crate::E2E_TEST_DEFAULTS_ENV_VAR,
+        bool,
+        applicability = testing
+    )?;
+    let home_dir = if e2e_defaults { None } else { dirs::home_dir() };
     let home_dir = home_dir.map(AbsPathBuf::new).transpose()?;
-    let override_file = buck2_env!("BUCK2_SETTINGS_OVERRIDE", applicability = testing)?
-        .map(|path| {
-            // Absolute only: this parses in the daemon, whose cwd is not the
-            // caller's, so a relative path has nothing sound to resolve
-            // against.
-            AbsPathBuf::new(PathBuf::from(path))
-                .buck_error_context("`BUCK2_SETTINGS_OVERRIDE` must be an absolute path")
-        })
-        .transpose()?;
-    resolve_settings_with_home(
+    resolve_settings_with_home_and_cache(
         repo_root,
         home_dir.as_deref(),
-        override_file.as_deref(),
+        isolation_dir,
+        HomeRolloutCache::from_env(),
         settings_args,
     )
 }
 
+/// The default isolation dir. For tests.
+#[cfg(test)]
+pub(crate) fn default_isolation_dir() -> &'static FileName {
+    FileName::new(buck2_wrapper_common::DEFAULT_ISOLATION_DIR)
+        .expect("The default isolation dir is a valid file name")
+}
+
+/// Settings of an invocation in the default isolation dir. For tests.
 #[cfg(test)]
 fn parse_settings_with_home(
     repo_root: &AbsPath,
     home_dir: Option<&AbsPath>,
-    override_file: Option<&AbsPath>,
     settings_args: &[toml::Table],
 ) -> buck2_error::Result<BuckSettings> {
-    Ok(resolve_settings_with_home(repo_root, home_dir, override_file, settings_args)?.settings)
+    Ok(resolve_settings_with_home(
+        repo_root,
+        home_dir,
+        Some(default_isolation_dir()),
+        settings_args,
+    )?
+    .settings)
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_settings_with_home(
     repo_root: &AbsPath,
     home_dir: Option<&AbsPath>,
-    override_file: Option<&AbsPath>,
+    isolation_dir: Option<&FileName>,
     settings_args: &[toml::Table],
 ) -> buck2_error::Result<ResolvedSettings> {
-    let (mut layers, mut reports) = parse_layers(repo_root, home_dir, rollout_layer(home_dir))?;
-    // Outranks every on-disk layer so a harness can pin settings; only
-    // per-command `--setting` flags are more specific.
-    if let Some(path) = override_file {
-        // Unlike ordinary layers, missing is an error: the caller asked for
-        // this file by name, so running without it is the silent wrong answer.
-        let table = parse_table(path)?
-            .ok_or_else(|| SettingsError::OverrideFileMissing(path.display().to_string()))?;
-        reports.push(SettingsLayerReport {
-            origin: SettingOrigin::Local(path.to_owned()),
-            applied: true,
-            ignored: Vec::new(),
-        });
-        layers.push(SettingsLayer::new(
-            SettingOrigin::Local(path.to_owned()),
-            table,
-        ));
-    }
+    resolve_settings_with_home_and_cache(
+        repo_root,
+        home_dir,
+        isolation_dir,
+        HomeRolloutCache::PerIsolationDir,
+        settings_args,
+    )
+}
+
+fn resolve_settings_with_home_and_cache(
+    repo_root: &AbsPath,
+    home_dir: Option<&AbsPath>,
+    isolation_dir: Option<&FileName>,
+    home_rollout_cache: HomeRolloutCache,
+    settings_args: &[toml::Table],
+) -> buck2_error::Result<ResolvedSettings> {
+    let (mut layers, mut reports) = parse_layers(
+        repo_root,
+        home_dir,
+        rollout_layer(home_dir, isolation_dir, home_rollout_cache),
+    )?;
     for table in settings_args {
         reports.push(SettingsLayerReport {
             origin: SettingOrigin::CommandLine,
@@ -633,11 +725,19 @@ mod tests {
     const TEST_SETTINGS_METADATA: &[SettingKeyMetadata] = &[
         SettingKeyMetadata::for_test(
             "test_flag",
-            &[OverrideSource::CommandLine, OverrideSource::LocalSettings],
+            &[
+                OverrideSource::CommandLine,
+                OverrideSource::HomeLocalSettings,
+                OverrideSource::RepoLocalSettings,
+            ],
         ),
         SettingKeyMetadata::for_test(
             "test_value",
-            &[OverrideSource::CommandLine, OverrideSource::LocalSettings],
+            &[
+                OverrideSource::CommandLine,
+                OverrideSource::HomeLocalSettings,
+                OverrideSource::RepoLocalSettings,
+            ],
         ),
     ];
 
@@ -645,15 +745,15 @@ mod tests {
         layers: Vec<SettingsLayer>,
         metadata: &'static [SettingKeyMetadata],
     ) -> buck2_error::Result<T> {
-        let merged = merge_layers(layers);
-        merged.validate(&[SectionMetadata {
+        let sections = [SectionMetadata {
             section_name: "test_section",
             section_version: 0,
             scope: SectionScope::Daemon,
             doc: "",
             settings: metadata,
-        }])?;
-        merged.deserialize()
+        }];
+        let (data, _origins) = resolve_with_sections(layers, &sections)?;
+        Ok(data)
     }
 
     fn resolve_from_files_and_args(
@@ -742,7 +842,6 @@ mod tests {
             parse_settings_with_home(
                 repo.path().root().as_abs_path(),
                 Some(home.path().root().as_abs_path()),
-                None,
                 &[],
             )
         }
@@ -762,7 +861,7 @@ mod tests {
             let repo_root = repo.path().root().as_abs_path();
             let home_dir = home.path().root().as_abs_path();
 
-            let settings = parse_settings_with_home(repo_root, Some(home_dir), None, &[])?;
+            let settings = parse_settings_with_home(repo_root, Some(home_dir), &[])?;
             assert_eq!(
                 settings
                     .daemon
@@ -776,7 +875,7 @@ mod tests {
                 DOT_BUCKSETTINGS_LOCAL,
                 "[log_download]\nlog_url = \"https://home-local/\"\n",
             );
-            let settings = parse_settings_with_home(repo_root, Some(home_dir), None, &[])?;
+            let settings = parse_settings_with_home(repo_root, Some(home_dir), &[])?;
             assert_eq!(
                 settings
                     .daemon
@@ -790,7 +889,7 @@ mod tests {
                 DOT_BUCKSETTINGS_LOCAL,
                 "[log_download]\nlog_url = \"https://repo-local/\"\n",
             );
-            let settings = parse_settings_with_home(repo_root, Some(home_dir), None, &[])?;
+            let settings = parse_settings_with_home(repo_root, Some(home_dir), &[])?;
             assert_eq!(
                 settings
                     .daemon
@@ -800,34 +899,8 @@ mod tests {
                 Some("https://repo-local/")
             );
 
-            let override_dir = ProjectRootTemp::new()?;
-            override_dir.write_file(
-                "override.toml",
-                "[log_download]\nlog_url = \"https://override/\"\n",
-            );
-            let override_file = override_dir
-                .path()
-                .root()
-                .as_abs_path()
-                .join("override.toml");
-            let settings =
-                parse_settings_with_home(repo_root, Some(home_dir), Some(&override_file), &[])?;
-            assert_eq!(
-                settings
-                    .daemon
-                    .log_download
-                    .log_url(&mut NoBuckconfig)?
-                    .as_deref(),
-                Some("https://override/")
-            );
-
             let settings_args = [table("[log_download]\nlog_url = \"https://command-line/\"")];
-            let settings = parse_settings_with_home(
-                repo_root,
-                Some(home_dir),
-                Some(&override_file),
-                &settings_args,
-            )?;
+            let settings = parse_settings_with_home(repo_root, Some(home_dir), &settings_args)?;
             assert_eq!(
                 settings
                     .daemon
@@ -836,15 +909,274 @@ mod tests {
                     .as_deref(),
                 Some("https://command-line/")
             );
+            Ok(())
+        }
 
-            // A missing override file is an error, not an absent layer.
-            let missing = override_dir.path().root().as_abs_path().join("nope.toml");
-            let result = parse_settings_with_home(repo_root, Some(home_dir), Some(&missing), &[]);
-            assert!(
-                result.is_err(),
-                "a missing BUCK2_SETTINGS_OVERRIDE file must refuse, not fall through"
+        /// The `log_url` an invocation in `isolation_dir` resolves, and the rollout cache it
+        /// reports.
+        fn rollout_log_url(
+            home: &ProjectRootTemp,
+            isolation_dir: &str,
+        ) -> buck2_error::Result<(Option<String>, Option<SettingOrigin>)> {
+            resolve_rollout_log_url(
+                home,
+                Some(FileName::new(isolation_dir).expect("The test isolation dir should be valid")),
+            )
+        }
+
+        fn resolve_rollout_log_url(
+            home: &ProjectRootTemp,
+            isolation_dir: Option<&FileName>,
+        ) -> buck2_error::Result<(Option<String>, Option<SettingOrigin>)> {
+            resolve_rollout_log_url_with_cache(
+                home,
+                isolation_dir,
+                HomeRolloutCache::PerIsolationDir,
+            )
+        }
+
+        fn resolve_rollout_log_url_with_cache(
+            home: &ProjectRootTemp,
+            isolation_dir: Option<&FileName>,
+            cache: HomeRolloutCache,
+        ) -> buck2_error::Result<(Option<String>, Option<SettingOrigin>)> {
+            let repo = ProjectRootTemp::new()?;
+            repo.write_file(
+                DOT_BUCKSETTINGS,
+                &format!("[log_download]\nlog_url = \"{REPO_URL}\"\n"),
+            );
+            let resolved = resolve_settings_with_home_and_cache(
+                repo.path().root().as_abs_path(),
+                Some(home.path().root().as_abs_path()),
+                isolation_dir,
+                cache,
+                &[],
+            )?;
+            let origin = resolved
+                .layers
+                .iter()
+                .find(|layer| matches!(layer.origin, SettingOrigin::Rollout(_)))
+                .map(|layer| layer.origin.clone());
+            Ok((
+                resolved
+                    .settings
+                    .daemon
+                    .log_download
+                    .log_url(&mut NoBuckconfig)?,
+                origin,
+            ))
+        }
+
+        fn write_isolation_dir_rollout(home: &ProjectRootTemp, isolation_dir: &str, content: &str) {
+            home.write_file(
+                &buck2_wrapper_common::settings_rollouts_filename(isolation_dir),
+                content,
+            );
+        }
+
+        fn write_unidaemon_rollout(home: &ProjectRootTemp, content: &str) {
+            home.write_file(
+                &buck2_wrapper_common::unidaemon_settings_rollouts_filename(),
+                content,
+            );
+        }
+
+        #[test]
+        fn isolation_dir_without_its_own_rollout_cache_reads_the_shared_one()
+        -> buck2_error::Result<()> {
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://legacy/\"").as_bytes(),
+            );
+            write_isolation_dir_rollout(
+                &home,
+                "custom",
+                &rollout_toml("log_url = \"https://custom/\""),
+            );
+            let home_dir = home.path().root().as_abs_path();
+
+            assert_eq!(
+                rollout_log_url(&home, "custom")?,
+                (
+                    Some("https://custom/".to_owned()),
+                    Some(SettingOrigin::Rollout(
+                        home_dir.join(".buck/bucksettings-rollouts/isolation-dirs/custom")
+                    ))
+                ),
+                "an isolation dir with its own cache reads it"
+            );
+            for isolation_dir in ["v2", "other"] {
+                assert_eq!(
+                    rollout_log_url(&home, isolation_dir)?,
+                    (
+                        Some("https://legacy/".to_owned()),
+                        Some(SettingOrigin::Rollout(rollout_path(&home)))
+                    ),
+                    "`{isolation_dir}` falls back to the legacy cache when both its own and unidaemon are absent"
+                );
+            }
+
+            write_unidaemon_rollout(&home, &rollout_toml("log_url = \"https://unidaemon/\""));
+            for isolation_dir in ["v2", "other"] {
+                assert_eq!(
+                    rollout_log_url(&home, isolation_dir)?,
+                    (
+                        Some("https://unidaemon/".to_owned()),
+                        Some(SettingOrigin::Rollout(
+                            home_dir.join(".buck/bucksettings-rollouts/unidaemon")
+                        ))
+                    ),
+                    "`{isolation_dir}` falls back to the unidaemon cache before the legacy one"
+                );
+            }
+
+            write_isolation_dir_rollout(&home, "v2", &rollout_toml("log_url = \"https://v2/\""));
+            assert_eq!(
+                rollout_log_url(&home, "v2")?.0.as_deref(),
+                Some("https://v2/"),
+                "the default isolation dir reads its own cache once it has one"
             );
             Ok(())
+        }
+
+        #[test]
+        fn isolation_dir_with_its_own_rollout_cache_never_reads_the_shared_one()
+        -> buck2_error::Result<()> {
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://legacy/\"").as_bytes(),
+            );
+            write_unidaemon_rollout(&home, &rollout_toml("log_url = \"https://unidaemon/\""));
+            write_isolation_dir_rollout(&home, "empty", "");
+            std::fs::create_dir(
+                home.path()
+                    .root()
+                    .as_abs_path()
+                    .join(buck2_wrapper_common::settings_rollouts_filename(
+                        "unreadable",
+                    ))
+                    .as_path(),
+            )
+            .expect("Creating rollout test directory should succeed");
+
+            for isolation_dir in ["empty", "unreadable"] {
+                assert_eq!(
+                    rollout_log_url(&home, isolation_dir)?.0.as_deref(),
+                    Some(REPO_URL),
+                    "`{isolation_dir}` has a cache of its own, so it must not read a shared one"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn without_an_isolation_dir_reads_only_the_shared_rollout_cache() -> buck2_error::Result<()>
+        {
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://legacy/\"").as_bytes(),
+            );
+            write_isolation_dir_rollout(&home, "v2", &rollout_toml("log_url = \"https://v2/\""));
+
+            assert_eq!(
+                rollout_log_url(&home, "v2")?.0.as_deref(),
+                Some("https://v2/")
+            );
+            assert_eq!(
+                resolve_rollout_log_url(&home, None)?,
+                (
+                    Some("https://legacy/".to_owned()),
+                    Some(SettingOrigin::Rollout(rollout_path(&home)))
+                ),
+                "without an isolation dir, a per-isolation-dir cache must not be read"
+            );
+
+            write_unidaemon_rollout(&home, &rollout_toml("log_url = \"https://unidaemon/\""));
+            assert_eq!(
+                resolve_rollout_log_url(&home, None)?,
+                (
+                    Some("https://unidaemon/".to_owned()),
+                    Some(SettingOrigin::Rollout(
+                        home.path()
+                            .root()
+                            .as_abs_path()
+                            .join(".buck/bucksettings-rollouts/unidaemon")
+                    ))
+                ),
+                "a shared daemon prefers the unidaemon cache over the legacy one"
+            );
+
+            write_unidaemon_rollout(&home, "");
+            assert_eq!(
+                resolve_rollout_log_url(&home, None)?.0.as_deref(),
+                Some(REPO_URL),
+                "an empty unidaemon cache must not fall back to the legacy one"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn legacy_wrapper_reads_only_the_legacy_rollout_cache() -> buck2_error::Result<()> {
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://legacy/\"").as_bytes(),
+            );
+            write_unidaemon_rollout(&home, &rollout_toml("log_url = \"https://unidaemon/\""));
+            write_isolation_dir_rollout(&home, "v2", &rollout_toml("log_url = \"https://v2/\""));
+
+            let legacy_origin = Some(SettingOrigin::Rollout(rollout_path(&home)));
+            for isolation_dir in [Some(default_isolation_dir()), None] {
+                assert_eq!(
+                    resolve_rollout_log_url_with_cache(
+                        &home,
+                        isolation_dir,
+                        HomeRolloutCache::LegacyOnly,
+                    )?,
+                    (Some("https://legacy/".to_owned()), legacy_origin.clone()),
+                    "a rolled-back wrapper must read the legacy cache instead of stale per-dir caches"
+                );
+            }
+
+            std::fs::remove_file(rollout_path(&home).as_path())
+                .expect("Removing the legacy rollout cache should succeed");
+            for isolation_dir in [Some(default_isolation_dir()), None] {
+                assert_eq!(
+                    resolve_rollout_log_url_with_cache(
+                        &home,
+                        isolation_dir,
+                        HomeRolloutCache::LegacyOnly,
+                    )?,
+                    (Some(REPO_URL.to_owned()), legacy_origin.clone()),
+                    "a rolled-back wrapper must not read stale per-dir caches when the legacy cache is absent"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn home_rollout_cache_selects_legacy_only_for_older_wrappers() {
+            let cases = [
+                (None, None, HomeRolloutCache::PerIsolationDir),
+                (None, Some("0"), HomeRolloutCache::PerIsolationDir),
+                (Some("0"), None, HomeRolloutCache::PerIsolationDir),
+                (Some("1"), Some("1"), HomeRolloutCache::PerIsolationDir),
+                (Some("1"), None, HomeRolloutCache::LegacyOnly),
+                (Some("1"), Some("0"), HomeRolloutCache::LegacyOnly),
+            ];
+            for (via_wrapper, isolation_dir_rollouts, expected) in cases {
+                assert_eq!(
+                    HomeRolloutCache::from_wrapper_env(
+                        via_wrapper.map(OsStr::new),
+                        isolation_dir_rollouts.map(OsStr::new),
+                    ),
+                    expected,
+                    "BUCK2_WRAPPER={via_wrapper:?}, BUCK_WRAPPER_ISOLATION_DIR_ROLLOUTS={isolation_dir_rollouts:?}"
+                );
+            }
         }
 
         #[test]
@@ -889,7 +1221,7 @@ mod tests {
             let resolved = resolve_settings_with_home(
                 repo.path().root().as_abs_path(),
                 Some(home.path().root().as_abs_path()),
-                None,
+                Some(default_isolation_dir()),
                 &[],
             )?;
             assert_eq!(
@@ -932,7 +1264,6 @@ mod tests {
             let settings = parse_settings_with_home(
                 repo.path().root().as_abs_path(),
                 Some(home.path().root().as_abs_path()),
-                None,
                 &[],
             )?;
             assert_eq!(
@@ -963,7 +1294,6 @@ mod tests {
             parse_settings_with_home(
                 repo.path().root().as_abs_path(),
                 Some(home.path().root().as_abs_path()),
-                None,
                 &[],
             )
         }
@@ -1049,7 +1379,6 @@ mod tests {
         let settings = parse_settings_with_home(
             repo.path().root().as_abs_path(),
             Some(home.path().root().as_abs_path()),
-            None,
             &[],
         )?;
         assert_eq!(
@@ -1130,6 +1459,7 @@ mod tests {
             repo.path().root().as_abs_path(),
             Some(home.path().root().as_abs_path()),
             RolloutLayer {
+                origin: Some(SettingOrigin::Rollout(rollout_path.clone())),
                 layer: Some(SettingsLayer::new(
                     SettingOrigin::Rollout(rollout_path.clone()),
                     table("[test_section]\ntest_value = \"rollout\""),
@@ -1158,11 +1488,12 @@ mod tests {
                 }
             );
         }
-        assert!(
-            reports.iter().any(|report| {
-                matches!(report.origin, SettingOrigin::Local(_)) && report.applied
-            })
-        );
+        assert!(reports.iter().any(|report| {
+            matches!(report.origin, SettingOrigin::HomeLocal(_)) && report.applied
+        }));
+        assert!(reports.iter().any(|report| {
+            matches!(report.origin, SettingOrigin::RepoLocal(_)) && report.applied
+        }));
         assert_eq!(layers[0].provenance.as_ref(), &repository);
         assert_eq!(layers[0].provenance.setting_source(), SettingSource::Base);
         assert_eq!(
@@ -1175,7 +1506,7 @@ mod tests {
         );
         assert_eq!(
             layers[2].provenance.as_ref(),
-            &SettingOrigin::Local(
+            &SettingOrigin::HomeLocal(
                 home.path()
                     .root()
                     .as_abs_path()
@@ -1184,7 +1515,7 @@ mod tests {
         );
         assert_eq!(
             layers[3].provenance.as_ref(),
-            &SettingOrigin::Local(
+            &SettingOrigin::RepoLocal(
                 repo.path()
                     .root()
                     .as_abs_path()
@@ -1219,14 +1550,14 @@ mod tests {
                     name: "test_value",
                 })
                 .map(SettingOrigin::setting_source),
-            Some(SettingSource::Override(OverrideSource::LocalSettings))
+            Some(SettingSource::Override(OverrideSource::HomeLocalSettings))
         );
         assert_eq!(
             merged.provenance(SettingKeyRef {
                 section: "test_section",
                 name: "test_value",
             }),
-            Some(&SettingOrigin::Local(
+            Some(&SettingOrigin::HomeLocal(
                 home.path()
                     .root()
                     .as_abs_path()
@@ -1236,31 +1567,130 @@ mod tests {
         Ok(())
     }
 
+    // Internal-only policy: open source builds skip the override check.
+    #[cfg(fbcode_build)]
     #[test]
-    fn test_rejects_disallowed_local_settings_override() {
+    fn test_rejects_disallowed_home_and_repo_local_settings_overrides() {
         let local = ProjectRootTemp::new().unwrap();
         let path = local
             .path()
             .root()
             .as_abs_path()
             .join(".bucksettings.local.toml");
-        let error = resolve_with_metadata::<TestBuckSettingsData>(
+
+        let home_error = resolve_with_metadata::<TestBuckSettingsData>(
             vec![SettingsLayer::new(
-                SettingOrigin::Local(path.clone()),
+                SettingOrigin::HomeLocal(path.clone()),
                 table("[test_section]\ntest_flag = true"),
             )],
             &[TEST_FLAG_METADATA],
         )
         .unwrap_err();
         assert_eq!(
-            error.to_string(),
+            home_error.to_string(),
             format!(
-                "Buck setting `test_section.test_flag` cannot be overridden from local settings file `{}`",
+                "Buck setting `test_section.test_flag` cannot be overridden from home local settings file `{}`",
+                path.display()
+            )
+        );
+
+        let repo_error = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![SettingsLayer::new(
+                SettingOrigin::RepoLocal(path.clone()),
+                table("[test_section]\ntest_flag = true"),
+            )],
+            &[TEST_FLAG_METADATA],
+        )
+        .unwrap_err();
+        assert_eq!(
+            repo_error.to_string(),
+            format!(
+                "Buck setting `test_section.test_flag` cannot be overridden from repository local settings file `{}`",
                 path.display()
             )
         );
     }
 
+    // Internal-only policy: open source builds skip the override check.
+    #[cfg(fbcode_build)]
+    #[test]
+    fn test_home_local_and_repo_local_policies_are_independent() -> buck2_error::Result<()> {
+        const HOME_ONLY: &[SettingKeyMetadata] = &[SettingKeyMetadata::for_test(
+            "test_flag",
+            &[OverrideSource::HomeLocalSettings],
+        )];
+        const REPO_LOCAL_ONLY: &[SettingKeyMetadata] = &[SettingKeyMetadata::for_test(
+            "test_flag",
+            &[OverrideSource::RepoLocalSettings],
+        )];
+
+        let home = ProjectRootTemp::new()?;
+        let home_path = home
+            .path()
+            .root()
+            .as_abs_path()
+            .join(".bucksettings.local.toml");
+        let repo = ProjectRootTemp::new()?;
+        let repo_path = repo
+            .path()
+            .root()
+            .as_abs_path()
+            .join(".bucksettings.local.toml");
+
+        let from_home = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![SettingsLayer::new(
+                SettingOrigin::HomeLocal(home_path.clone()),
+                table("[test_section]\ntest_flag = true"),
+            )],
+            HOME_ONLY,
+        )?;
+        assert_eq!(from_home.test_section.unwrap().test_flag, Some(true));
+
+        let repo_rejected = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![SettingsLayer::new(
+                SettingOrigin::RepoLocal(repo_path.clone()),
+                table("[test_section]\ntest_flag = true"),
+            )],
+            HOME_ONLY,
+        )
+        .unwrap_err();
+        assert_eq!(
+            repo_rejected.to_string(),
+            format!(
+                "Buck setting `test_section.test_flag` cannot be overridden from repository local settings file `{}`",
+                repo_path.display()
+            )
+        );
+
+        let from_repo = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![SettingsLayer::new(
+                SettingOrigin::RepoLocal(repo_path),
+                table("[test_section]\ntest_flag = true"),
+            )],
+            REPO_LOCAL_ONLY,
+        )?;
+        assert_eq!(from_repo.test_section.unwrap().test_flag, Some(true));
+
+        let home_rejected = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![SettingsLayer::new(
+                SettingOrigin::HomeLocal(home_path.clone()),
+                table("[test_section]\ntest_flag = true"),
+            )],
+            REPO_LOCAL_ONLY,
+        )
+        .unwrap_err();
+        assert_eq!(
+            home_rejected.to_string(),
+            format!(
+                "Buck setting `test_section.test_flag` cannot be overridden from home local settings file `{}`",
+                home_path.display()
+            )
+        );
+        Ok(())
+    }
+
+    // Internal-only policy: open source builds skip the override check.
+    #[cfg(fbcode_build)]
     #[test]
     fn test_rejects_disallowed_command_line_override() {
         let error = resolve_with_metadata::<TestBuckSettingsData>(
@@ -1295,6 +1725,30 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(fbcode_build))]
+    #[test]
+    fn test_oss_overrides_bypass_policy() -> buck2_error::Result<()> {
+        let local = ProjectRootTemp::new()?;
+        let resolved = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![
+                SettingsLayer::new(
+                    SettingOrigin::HomeLocal(
+                        local
+                            .path()
+                            .root()
+                            .as_abs_path()
+                            .join(".bucksettings.local.toml"),
+                    ),
+                    table("[test_section]\ntest_flag = false"),
+                ),
+                SettingsLayer::setting_flag(table("[test_section]\ntest_flag = true")),
+            ],
+            TEST_FLAG_NOT_OVERRIDABLE,
+        )?;
+        assert_eq!(resolved.test_section.unwrap().test_flag, Some(true));
+        Ok(())
+    }
+
     #[test]
     fn test_top_level_keys_are_rejected() {
         let error = resolve_setting_flags(vec![table("log_use_manifold = false")]).unwrap_err();
@@ -1318,27 +1772,66 @@ mod tests {
         Ok(())
     }
 
+    // Internal-only policy: open source builds skip the override check.
+    #[cfg(fbcode_build)]
     #[test]
-    fn test_overridden_disallowed_source_is_ignored() -> buck2_error::Result<()> {
-        let local = ProjectRootTemp::new()?;
-        let shadowed = resolve_with_metadata::<TestBuckSettingsData>(
+    fn test_overridden_disallowed_source_is_rejected() {
+        let home = ProjectRootTemp::new().unwrap();
+        let home_path = home
+            .path()
+            .root()
+            .as_abs_path()
+            .join(".bucksettings.local.toml");
+        let error = resolve_with_metadata::<TestBuckSettingsData>(
             vec![
                 SettingsLayer::new(
-                    SettingOrigin::Local(
-                        local
-                            .path()
-                            .root()
-                            .as_abs_path()
-                            .join(".bucksettings.local.toml"),
-                    ),
+                    SettingOrigin::HomeLocal(home_path.clone()),
                     table("[test_section]\ntest_flag = false"),
                 ),
                 SettingsLayer::setting_flag(table("[test_section]\ntest_flag = true")),
             ],
             &[TEST_FLAG_METADATA],
-        )?;
-        assert_eq!(shadowed.test_section.unwrap().test_flag, Some(true));
-        Ok(())
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Buck setting `test_section.test_flag` cannot be overridden from home local settings file `{}`",
+                home_path.display()
+            )
+        );
+
+        const REPO_LOCAL_ONLY: &[SettingKeyMetadata] = &[SettingKeyMetadata::for_test(
+            "test_flag",
+            &[OverrideSource::RepoLocalSettings],
+        )];
+        let repo = ProjectRootTemp::new().unwrap();
+        let repo_path = repo
+            .path()
+            .root()
+            .as_abs_path()
+            .join(".bucksettings.local.toml");
+        let error = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![
+                SettingsLayer::new(
+                    SettingOrigin::HomeLocal(home_path.clone()),
+                    table("[test_section]\ntest_flag = false"),
+                ),
+                SettingsLayer::new(
+                    SettingOrigin::RepoLocal(repo_path),
+                    table("[test_section]\ntest_flag = true"),
+                ),
+            ],
+            REPO_LOCAL_ONLY,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Buck setting `test_section.test_flag` cannot be overridden from home local settings file `{}`",
+                home_path.display()
+            )
+        );
     }
 
     #[test]

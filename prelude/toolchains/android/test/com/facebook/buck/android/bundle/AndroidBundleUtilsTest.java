@@ -65,6 +65,78 @@ public class AndroidBundleUtilsTest {
     assertSameEntries(buildModule(best, /* isBaseModule */ false), buildModule(fast, false));
   }
 
+  @Test
+  public void bundleZipRecompressorIsByteIdenticalAcrossThreadsAndTightBudget() throws Exception {
+    Path stored = tmp.getRoot().toPath().resolve("stored.aab");
+    try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(stored))) {
+      ZipEntry dir = new ZipEntry("base/");
+      dir.setMethod(ZipEntry.STORED);
+      dir.setSize(0);
+      dir.setCompressedSize(0);
+      dir.setCrc(0);
+      out.putNextEntry(dir);
+      out.closeEntry();
+
+      writeStored(out, "base/a.txt", repeated("alpha ", 500));
+      writeStored(out, "base/b.bin", vertices(2_000));
+      writeStored(out, "base/c.txt", repeated("gamma ", 300));
+    }
+
+    Path singleThread = tmp.getRoot().toPath().resolve("out-1t.aab");
+    Path fourThreads = tmp.getRoot().toPath().resolve("out-4t.aab");
+    Path tinyBudget = tmp.getRoot().toPath().resolve("out-tiny-budget.aab");
+    Path standardZip = tmp.getRoot().toPath().resolve("out-zos.aab");
+
+    BundleZipRecompressor.compress(stored, singleThread, 1);
+    BundleZipRecompressor.compress(stored, fourThreads, 4);
+    // Tiny budget forces true O(1)-memory streaming deflate on b.bin via CustomZipOutputStream.
+    BundleZipRecompressor.compress(stored, tinyBudget, 4, 2048L);
+    // Reference default-level ZipOutputStream (matching bundletool's ZipBuilder).
+    try (ZipFile zf = new ZipFile(stored.toFile());
+        ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(standardZip))) {
+      for (ZipEntry e : Collections.list(zf.entries())) {
+        if (e.isDirectory()) {
+          ZipEntry dir = new ZipEntry(e.getName());
+          dir.setMethod(ZipEntry.STORED);
+          dir.setSize(0);
+          dir.setCompressedSize(0);
+          dir.setCrc(0);
+          zos.putNextEntry(dir);
+          zos.closeEntry();
+        } else {
+          zos.putNextEntry(new ZipEntry(e.getName()));
+          zf.getInputStream(e).transferTo(zos);
+          zos.closeEntry();
+        }
+      }
+    }
+
+    assertSameEntries(standardZip, singleThread);
+    assertSameEntries(singleThread, fourThreads);
+    assertSameEntries(singleThread, tinyBudget);
+    assertArrayEquals(Files.readAllBytes(singleThread), Files.readAllBytes(fourThreads));
+  }
+
+  @Test(expected = IllegalArgumentException.class)
+  public void bundleZipRecompressorRejectsNonPositiveThreads() throws Exception {
+    Path dummy = tmp.newFile("dummy.aab").toPath();
+    BundleZipRecompressor.compress(dummy, tmp.getRoot().toPath().resolve("out.aab"), 0);
+  }
+
+  private static void writeStored(ZipOutputStream out, String name, byte[] data)
+      throws IOException {
+    ZipEntry entry = new ZipEntry(name);
+    entry.setMethod(ZipEntry.STORED);
+    entry.setSize(data.length);
+    entry.setCompressedSize(data.length);
+    CRC32 crc = new CRC32();
+    crc.update(data);
+    entry.setCrc(crc.getValue());
+    out.putNextEntry(entry);
+    out.write(data);
+    out.closeEntry();
+  }
+
   private Path buildModule(Path apk, boolean isBaseModule) throws Exception {
     Path module = tmp.getRoot().toPath().resolve("module-" + System.nanoTime() + ".zip");
     File fakeResourceApk = tmp.newFile();

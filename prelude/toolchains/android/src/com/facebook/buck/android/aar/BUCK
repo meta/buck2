@@ -24,6 +24,7 @@ buck_java_library(
 buck_java_binary(
     name = "aar_builder_binary",
     main_class = "com.facebook.buck.android.aar.AarBuilderExecutableMain",
+    short_lived = True,
     visibility = ["PUBLIC"],
     deps = [
         ":aar_builder",

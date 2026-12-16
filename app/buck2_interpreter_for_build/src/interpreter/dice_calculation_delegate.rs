@@ -20,8 +20,8 @@ use buck2_common::legacy_configs::dice::OpaqueLegacyBuckConfigOnDice;
 use buck2_common::package_listing::dice::DicePackageListingResolver;
 use buck2_common::package_listing::listing::PackageListing;
 use buck2_core::build_file_path::BuildFilePath;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
+use buck2_core::cells::name::CellName;
 use buck2_core::package::PackageLabel;
 use buck2_core::package::package_relative_path::PackageRelativePath;
 use buck2_error::BuckErrorContext;
@@ -117,41 +117,32 @@ impl<'c, 'd> HasCalculationDelegate<'c, 'd> for DiceComputations<'d> {
         &'c mut self,
         path: OwnedStarlarkPath,
     ) -> buck2_error::Result<DiceCalculationDelegate<'c, 'd>> {
-        let build_file_cell = path.borrow().build_file_cell();
         let dir = path
             .borrow()
             .path()
             .parent()
             .expect("starlark path to have parent")
             .to_owned();
-        calculator_for_dir(self, dir, build_file_cell).await
+        calculator_for_dir(self, dir).await
     }
 
     async fn get_interpreter_calculator_for_package(
         &'c mut self,
         package: PackageLabel,
     ) -> buck2_error::Result<DiceCalculationDelegate<'c, 'd>> {
-        calculator_for_dir(
-            self,
-            package.as_cell_path().to_owned(),
-            BuildFileCell::new(package.cell_name()),
-        )
-        .await
+        calculator_for_dir(self, package.as_cell_path().to_owned()).await
     }
 }
 
-/// The interpreter configuration is per directory and build-file cell; see
-/// `InterpreterConfigForDirKey`.
+/// The interpreter configuration is per directory; see `InterpreterConfigForDirKey`.
 async fn calculator_for_dir<'c, 'd>(
     ctx: &'c mut DiceComputations<'d>,
     dir: CellPath,
-    build_file_cell: BuildFileCell,
 ) -> buck2_error::Result<DiceCalculationDelegate<'c, 'd>> {
     {
         #[derive(Clone, Display, Debug, Eq, Hash, PartialEq, Allocative, Pagable)]
-        #[display("{}@{}", _0, _1)]
         #[pagable_typetag(dice::DiceKeyDyn)]
-        struct InterpreterConfigForDirKey(CellPath, BuildFileCell);
+        struct InterpreterConfigForDirKey(CellPath);
 
         #[async_trait]
         impl Key for InterpreterConfigForDirKey {
@@ -163,14 +154,16 @@ async fn calculator_for_dir<'c, 'd>(
             ) -> Self::Value {
                 let global_state = ctx.get_global_interpreter_state().await?;
 
-                let cell_alias_resolver = ctx.get_cell_alias_resolver(self.0.cell()).await?;
+                let cell = self.0.cell();
 
-                let implicit_import_paths = ctx.import_paths_for_cell(self.1).await?;
+                let cell_alias_resolver = ctx.get_cell_alias_resolver(cell).await?;
+
+                let implicit_import_paths = ctx.import_paths_for_cell(cell).await?;
 
                 let dirs_allowing_relative_paths = ctx.dirs_allowing_relative_paths(self.0).await?;
 
                 let cell_info = InterpreterCellInfo::new(
-                    self.1,
+                    cell,
                     ctx.get_cell_resolver().await?.dupe(),
                     cell_alias_resolver.dupe(),
                 )?;
@@ -192,22 +185,20 @@ async fn calculator_for_dir<'c, 'd>(
             }
         }
 
+        let cell = dir.cell();
         let configs = ctx
-            .compute(&InterpreterConfigForDirKey(dir, build_file_cell))
+            .compute(&InterpreterConfigForDirKey(dir))
             .await?
             .as_ref()
             .duped_err()?;
 
-        Ok(DiceCalculationDelegate {
-            build_file_cell,
-            ctx,
-            configs,
-        })
+        Ok(DiceCalculationDelegate { cell, ctx, configs })
     }
 }
 
 pub struct DiceCalculationDelegate<'c, 'd> {
-    build_file_cell: BuildFileCell,
+    /// The cell of the files that this evaluates.
+    cell: CellName,
     ctx: &'c mut DiceComputations<'d>,
     configs: &'d Arc<InterpreterForDir>,
 }
@@ -222,9 +213,7 @@ impl<'c, 'd: 'c> DiceCalculationDelegate<'c, 'd> {
     async fn get_legacy_buck_config_for_starlark(
         &mut self,
     ) -> buck2_error::Result<OpaqueLegacyBuckConfigOnDice<'d>> {
-        self.ctx
-            .get_legacy_config_on_dice(self.build_file_cell.name())
-            .await
+        self.ctx.get_legacy_config_on_dice(self.cell).await
     }
 
     async fn parse_file(
@@ -659,26 +648,66 @@ impl<'c, 'd: 'c> DiceCalculationDelegate<'c, 'd> {
         mode: BuildFileEvaluationMode,
         cancellation: &CancellationContext,
     ) -> (TimeSpan, buck2_error::Result<Arc<EvaluationResult>>) {
+        match self.prepare_build_file(package, mode).await {
+            Ok(prepared) => self.eval_prepared_build_file(prepared, cancellation).await,
+            Err(e) => (TimeSpan::empty_now(), Err(e)),
+        }
+    }
+
+    /// Everything a build file's evaluation needs that is not the evaluation itself: the
+    /// package listing, the parsed build file and its imports, and the `PACKAGE` files that
+    /// apply to it. The reads, and the imports and `PACKAGE` files the first package of a
+    /// directory tree finds unevaluated, are waits; parsing the build file is CPU, as much as
+    /// the file is long.
+    pub(crate) async fn prepare_build_file(
+        &mut self,
+        package: PackageLabel,
+        mode: BuildFileEvaluationMode,
+    ) -> buck2_error::Result<PreparedBuildFile> {
+        let ((), listing) = self
+            .ctx
+            .try_compute2(
+                async |ctx| check_starlark_stack_size(ctx).await,
+                async |ctx| Self::resolve_package_listing(ctx, package.dupe(), mode).await,
+            )
+            .await?;
+
+        let build_file_path = BuildFilePath::new(package.dupe(), listing.buildfile().to_owned());
+        let (ast, deps) = self
+            .prepare_eval(StarlarkPath::BuildFile(&build_file_path))
+            .await?;
+        let super_package = self
+            .eval_package_file_for_build_file(package.dupe(), &listing)
+            .await?;
+
+        Ok(PreparedBuildFile {
+            package,
+            listing,
+            build_file_path,
+            ast,
+            deps,
+            super_package,
+        })
+    }
+
+    /// Evaluates a prepared build file: the build file's Starlark, and nothing else that is
+    /// not cached by the time the first package of the command has been through here.
+    pub(crate) async fn eval_prepared_build_file(
+        &mut self,
+        prepared: PreparedBuildFile,
+        cancellation: &CancellationContext,
+    ) -> (TimeSpan, buck2_error::Result<Arc<EvaluationResult>>) {
+        let PreparedBuildFile {
+            package,
+            listing,
+            build_file_path,
+            ast,
+            deps,
+            super_package,
+        } = prepared;
         let mut now = None;
         let eval_kind = StarlarkEvalKind::LoadBuildFile(package.dupe());
         let eval_result: buck2_error::Result<_> = try {
-            let ((), listing) = self
-                .ctx
-                .try_compute2(
-                    async |ctx| check_starlark_stack_size(ctx).await,
-                    async |ctx| Self::resolve_package_listing(ctx, package.dupe(), mode).await,
-                )
-                .await?;
-
-            let build_file_path =
-                BuildFilePath::new(package.dupe(), listing.buildfile().to_owned());
-            let (ast, deps) = self
-                .prepare_eval(StarlarkPath::BuildFile(&build_file_path))
-                .await?;
-            let super_package = self
-                .eval_package_file_for_build_file(package.dupe(), &listing)
-                .await?;
-
             let buckconfig = self.get_legacy_buck_config_for_starlark().await?;
             let root_buckconfig = self.ctx.get_legacy_root_config_on_dice().await?;
             let module_id = build_file_path.to_string();
@@ -760,6 +789,23 @@ impl<'c, 'd: 'c> DiceCalculationDelegate<'c, 'd> {
             now.map_or(TimeSpan::empty_now(), |v| v.end_now()),
             eval_result.map(Arc::new),
         )
+    }
+}
+
+/// A build file with its inputs resolved, ready to evaluate; see
+/// `DiceCalculationDelegate::prepare_build_file`.
+pub struct PreparedBuildFile {
+    package: PackageLabel,
+    listing: PackageListing,
+    build_file_path: BuildFilePath,
+    ast: AstModule,
+    deps: ModuleDeps,
+    super_package: SuperPackage,
+}
+
+impl PreparedBuildFile {
+    pub fn package(&self) -> PackageLabel {
+        self.package.dupe()
     }
 }
 

@@ -15,16 +15,12 @@
  * limitations under the License.
  */
 
-//! A predicate type and its members: a type with one representation, a type with two, an
-//! upstream member, and a `TyUser` that names the predicate type as a supertype. A second
-//! predicate type, with other members and some of the same, and a third with the name of the
-//! first. And a recursive type over the predicate type.
-
-use std::sync::OnceLock;
+//! A predicate type and its members: a type with one representation, a type with two, and an
+//! upstream member. A second predicate type, with other members and some of the same, and a
+//! third with the name of the first. And a recursive type over the predicate type.
 
 use allocative::Allocative;
 use derive_more::Display;
-use dupe::Dupe;
 use either::Either;
 use starlark_derive::NoSerialize;
 use starlark_derive::StarlarkPagable;
@@ -41,26 +37,25 @@ use crate::environment::GlobalsBuilder;
 use crate::starlark_predicate_type;
 use crate::starlark_recursive_type;
 use crate::starlark_simple_value;
+use crate::typing::ParamSpec;
 use crate::typing::Ty;
 use crate::typing::TyStarlarkValue;
-use crate::typing::TyUser;
-use crate::typing::TyUserParams;
 use crate::values::Heap;
 use crate::values::StarlarkType;
 use crate::values::StarlarkTypeExpr;
 use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
+use crate::values::int::IntView;
 use crate::values::list::AllocList;
-use crate::values::list::ListOf;
-use crate::values::list::ListType;
+use crate::values::list::StarlarkList;
 use crate::values::predicate::StarlarkPredicate;
-use crate::values::starlark_value_as_type::StarlarkValueAsType;
 use crate::values::string::StarlarkStr;
-use crate::values::tuple::TupleType;
+use crate::values::tuple::StarlarkTuple;
 use crate::values::types::list::value::ListData;
-use crate::values::types::type_instance_id::TypeInstanceId;
+use crate::values::typing::TypeObject;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
 
 /// What a shape is used through.
@@ -82,14 +77,21 @@ starlark_recursive_type! {
     /// A shape, or a list of these.
     StarlarkShapes<'v>;
     name "Shapes";
-    is Either<StarlarkShape, ListType<StarlarkShapes>>;
+    is Either<StarlarkList<'v, StarlarkShapes>, StarlarkShape>;
 }
 
 starlark_recursive_type! {
     /// A flag, or a tuple of these: no value is both this and `Shapes`.
     StarlarkFlags<'v>;
     name "Flags";
-    is Either<bool, TupleType<StarlarkFlags>>;
+    is Either<bool, StarlarkTuple<'v, StarlarkFlags>>;
+}
+
+starlark_recursive_type! {
+    /// An integer, or a list of these. The expression names the marker's lifetime.
+    StarlarkInts<'v>;
+    name "Ints";
+    is Either<IntView<'v>, StarlarkList<'v, StarlarkInts>>;
 }
 
 /// What something painted is used through.
@@ -145,8 +147,8 @@ impl<'v> ShapeLike<'v> for Square {
 #[starlark_value(type = "square")]
 impl<'v> StarlarkValue<'v> for Square {
     #[starlark(implements = StarlarkShape)]
-    fn shape(this: ValueTyped<'v, Self>) -> &'v dyn ShapeLike<'v> {
-        this.as_ref()
+    fn shape(this: &Self) -> &'v dyn ShapeLike<'v> {
+        this
     }
 }
 
@@ -203,7 +205,7 @@ impl<'v> PaintedLike<'v> for ManySided {
     }
 }
 
-/// A member of two predicate types.
+// A member of two predicate types.
 #[starlark_value(type = "polygon")]
 impl<'v> StarlarkType<'v> for PolygonView<'v> {
     #[starlark(implements = StarlarkShape)]
@@ -255,8 +257,8 @@ impl<'v> PaintedLike<'v> for Paint {
 #[starlark_value(type = "paint")]
 impl<'v> StarlarkValue<'v> for Paint {
     #[starlark(implements = StarlarkPainted)]
-    fn painted(this: ValueTyped<'v, Self>) -> &'v dyn PaintedLike<'v> {
-        this.as_ref()
+    fn painted(this: &Self) -> &'v dyn PaintedLike<'v> {
+        this
     }
 }
 
@@ -282,48 +284,12 @@ impl<'v> OtherShapeLike<'v> for Oval {
 #[starlark_value(type = "oval")]
 impl<'v> StarlarkValue<'v> for Oval {
     #[starlark(implements = StarlarkOtherShape)]
-    fn other_shape(this: ValueTyped<'v, Self>) -> &'v dyn OtherShapeLike<'v> {
-        this.as_ref()
+    fn other_shape(this: &Self) -> &'v dyn OtherShapeLike<'v> {
+        this
     }
 }
 
-/// Not a member, with a static type that says it is one: a `TyUser` that names the predicate
-/// type as a supertype, as the type of a provider made at run time names `Provider`.
-#[derive(
-    Debug,
-    Display,
-    ProvidesStaticType,
-    NoSerialize,
-    Allocative,
-    StarlarkPagable
-)]
-#[display("outline")]
-struct Outline;
-starlark_simple_value!(Outline);
-
-#[starlark_value(type = "outline")]
-impl<'v> StarlarkValue<'v> for Outline {
-    fn get_type_starlark_repr() -> Ty {
-        static TY: OnceLock<Ty> = OnceLock::new();
-        TY.get_or_init(|| {
-            Ty::custom(
-                TyUser::new(
-                    "Outline".to_owned(),
-                    TyStarlarkValue::new::<Outline>(),
-                    TypeInstanceId::for_test(&"outline"),
-                    TyUserParams {
-                        supertypes: StarlarkShape::starlark_type_repr().iter_union().to_vec(),
-                        ..TyUserParams::default()
-                    },
-                )
-                .unwrap(),
-            )
-        })
-        .dupe()
-    }
-}
-
-/// Not a member at all.
+/// Not a member.
 #[derive(
     Debug,
     Display,
@@ -341,29 +307,29 @@ impl<'v> StarlarkValue<'v> for Blot {}
 
 #[starlark_module]
 fn shape_globals(globals: &mut GlobalsBuilder) {
-    const Shape: StarlarkValueAsType<StarlarkShape> = StarlarkShape::global();
+    globals.type_symbol::<StarlarkShape>();
 
     fn sides<'v>(shape: ValueOf<'v, StarlarkShape>) -> starlark::Result<i32> {
         Ok(shape.sides() as i32)
     }
 
-    const Shapes: StarlarkValueAsType<StarlarkShapes> = StarlarkShapes::global();
+    globals.type_symbol::<StarlarkShapes>();
 
-    const Flags: StarlarkValueAsType<StarlarkFlags> = StarlarkFlags::global();
+    globals.type_symbol::<StarlarkFlags>();
 
     fn count_shapes<'v>(shapes: ValueOf<'v, StarlarkShapes>) -> starlark::Result<i32> {
         fn count<'v>(
-            shapes: Either<&'v dyn ShapeLike<'v>, ListOf<'v, StarlarkShapes>>,
+            shapes: Either<StarlarkList<'v, StarlarkShapes>, &'v dyn ShapeLike<'v>>,
         ) -> starlark::Result<i32> {
             match shapes {
-                Either::Left(_) => Ok(1),
-                Either::Right(list) => {
+                Either::Left(list) => {
                     let mut n = 0;
                     for item in list.iter() {
                         n += count(item?.try_get()?)?;
                     }
                     Ok(n)
                 }
+                Either::Right(_) => Ok(1),
             }
         }
         count(shapes.try_get()?)
@@ -386,10 +352,6 @@ fn shape_globals(globals: &mut GlobalsBuilder) {
         Ok(ManySided(sides as usize))
     }
 
-    fn outline() -> starlark::Result<Outline> {
-        Ok(Outline)
-    }
-
     fn blot() -> starlark::Result<Blot> {
         Ok(Blot)
     }
@@ -410,7 +372,6 @@ fn test_handle() {
         );
         assert_eq!(Some(5), sides_of(heap.alloc_str("abcde").to_value()));
         assert_eq!(None, sides_of(heap.alloc_simple(Blot).to_value()));
-        assert_eq!(None, sides_of(heap.alloc_simple(Outline).to_value()));
         assert_eq!(None, sides_of(heap.alloc(1i32).to_value()));
         assert_eq!(None, sides_of(Value::new_none()));
 
@@ -487,7 +448,6 @@ fn test_matcher() {
             (heap.alloc_simple(ManySided(5)).to_value(), true),
             (heap.alloc_str("abc").to_value(), true),
             (heap.alloc_simple(Blot).to_value(), false),
-            (heap.alloc_simple(Outline).to_value(), false),
             (heap.alloc(1i32).to_value(), false),
         ] {
             assert_eq!(expected, matcher.matches(value), "{value}");
@@ -504,6 +464,27 @@ fn test_ty() {
     assert_eq!(ty, StarlarkShape::starlark_type_repr());
 }
 
+/// Where a predicate type and a recursive type are printed among the alternatives of a union.
+#[test]
+fn test_place_in_union() {
+    let union = Ty::unions(vec![
+        Ty::set(Ty::int()),
+        Ty::any_struct(),
+        StarlarkShapes::starlark_type_repr(),
+        StarlarkPainted::starlark_type_repr(),
+        StarlarkShape::starlark_type_repr(),
+        StarlarkFlags::starlark_type_repr(),
+        Ty::function(ParamSpec::empty(), Ty::none()),
+        Ty::dict(Ty::int(), Ty::string()),
+        Ty::int(),
+    ]);
+    assert_eq!(
+        union.to_string(),
+        "int | dict[int, str] | def() -> None | Painted | Shape | Flags | Shapes | struct(..) \
+         | set[int]"
+    );
+}
+
 /// A type says once which predicate types it is a member of, whatever its representations,
 /// and the typechecker knows them in the order the block has them.
 #[test]
@@ -512,15 +493,10 @@ fn test_implemented_predicates() {
         vec![StarlarkShape::PREDICATE],
         TyStarlarkValue::new::<Square>().implemented_predicates()
     );
-    for polygon in [
-        TyStarlarkValue::new::<Triangle>(),
-        TyStarlarkValue::new::<ManySided>(),
-    ] {
-        assert_eq!(
-            vec![StarlarkShape::PREDICATE, StarlarkPainted::PREDICATE],
-            polygon.implemented_predicates()
-        );
-    }
+    assert_eq!(
+        vec![StarlarkShape::PREDICATE, StarlarkPainted::PREDICATE],
+        TyStarlarkValue::new::<PolygonView>().implemented_predicates()
+    );
     assert!(
         TyStarlarkValue::new::<Blot>()
             .implemented_predicates()
@@ -572,9 +548,30 @@ noop(by_annotation)(1)
     );
 }
 
-/// The typechecker takes a nominal type that says it is a member, an upstream member, a
-/// `TyUser` that names the type as a supertype, and anything it does not know the type of; it
-/// does not take a nominal type that is none of these.
+/// A dict that `dict[str, Shape]` accepted is rejected once it holds something that is no
+/// shape.
+#[test]
+fn test_dict_of_the_type_is_checked_again_after_a_mutation() {
+    let mut a = Assert::new();
+    a.globals_add(shape_globals);
+    let accepted = r#"
+def f(d: dict[str, Shape]):
+    pass
+d = noop({"k" + str(i): square() for i in range(40)})
+f(d)
+d["s"] = "a string"
+f(d)
+"#;
+    a.pass(accepted);
+    a.fail(
+        &format!("{accepted}\nd[\"k0\"] = blot()\nf(d)\n"),
+        "does not match the type annotation `dict[str, Shape]` for argument `d`",
+    );
+}
+
+/// The typechecker takes a nominal type that says it is a member, an upstream member, and
+/// anything it does not know the type of; it does not take a nominal type that is none of
+/// these.
 #[test]
 fn test_typechecker() {
     let mut a = Assert::new();
@@ -589,13 +586,11 @@ def test(x, s: str, shape: Shape):
     sides(triangle())
     sides(polygon(5))
     sides(s)
-    sides(outline())
     sides(x)
     sides(shape)
     takes(square())
     takes(polygon(5))
     takes(s)
-    takes(outline())
     takes(shape)
 "#,
     );
@@ -644,10 +639,51 @@ def test(shape: Shape):
     );
 }
 
-/// The value that stands for the type is documented by the declaration.
+/// A value of a type that values of any nominal type may be of (a predicate type, a recursive
+/// type, a callable, an iterable, `type`) may have any member and any operator, since nothing
+/// is known of the type of the value: the typechecker passes every operation on one.
+///
+/// What it does not pass is an operator that the other side decides alone: only `+` and `*`
+/// have a reflected method, so the value on the right of another operator has no say.
+#[test]
+fn test_operations_on_open_types() {
+    let mut a = Assert::new();
+    a.globals_add(shape_globals);
+    for ty in [
+        "Shape",
+        "Shapes",
+        "typing.Callable",
+        "typing.Iterable",
+        "type",
+    ] {
+        let test = |operation: &str| format!("def test(x: {ty}):\n    {operation}\n");
+        a.pass(&test("x.attr"));
+        a.pass(&test("x[0]"));
+        a.pass(&test("x + 1"));
+        a.pass(&test("1 in x"));
+        a.pass(&test("-x"));
+        a.pass(&test("x[1:]"));
+        a.pass(&test("1 + x"));
+        a.pass(&test("1 * x"));
+        a.fail(&test("1 - x"), "Binary operator `-` is not available");
+    }
+    // `typing.Any` on the right of an operator that the left side does not have.
+    a.pass("def test(x):\n    None + x\n");
+    a.fail(
+        "def test(x):\n    None - x\n",
+        "Binary operator `-` is not available",
+    );
+}
+
+/// The type object of the type is documented by the declaration.
 #[test]
 fn test_docs() {
-    let DocItem::Type(doc) = StarlarkShape::global().to_value().documentation() else {
+    let doc = Heap::temp(|heap| {
+        heap.alloc(TypeObject::<StarlarkShape>::new())
+            .to_value()
+            .documentation()
+    });
+    let DocItem::Type(doc) = doc else {
         panic!("a predicate type is documented as a type");
     };
     let docs = doc.docs.unwrap();
@@ -680,10 +716,7 @@ fn test_pagable_round_trip() {
     use pagable::testing::TestingDeserializer;
     use pagable::testing::TestingSerializer;
 
-    use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBoxAlloc;
+    use crate::values::typing::type_compiled::matcher::Matcher;
 
     let ty = StarlarkShape::starlark_type_repr();
     let mut ser = TestingSerializer::new();
@@ -692,14 +725,46 @@ fn test_pagable_round_trip() {
     let mut de = TestingDeserializer::new(&bytes);
     assert_eq!(ty, Ty::pagable_deserialize(&mut de).unwrap());
 
-    let matcher = TypeMatcherBoxAlloc.ty(&ty);
+    let matcher = Matcher::of(&ty);
     let mut ser = TestingSerializer::new();
     matcher.pagable_serialize(&mut ser).unwrap();
     let bytes = ser.finish();
     let mut de = TestingDeserializer::new(&bytes);
-    let matcher = TypeMatcherBox::pagable_deserialize(&mut de).unwrap();
+    let matcher = Matcher::pagable_deserialize(&mut de).unwrap();
     Heap::temp(|heap| {
         assert!(matcher.matches(heap.alloc_simple(Square).to_value()));
+        assert!(!matcher.matches(heap.alloc_simple(Blot).to_value()));
+    });
+}
+
+/// A recursive type and its matcher are written out by the name of the type and read back as
+/// the same.
+#[cfg(feature = "pagable")]
+#[test]
+fn test_recursive_type_pagable_round_trip() {
+    use pagable::PagableDeserialize;
+    use pagable::PagableSerialize;
+    use pagable::testing::TestingDeserializer;
+    use pagable::testing::TestingSerializer;
+
+    use crate::values::typing::type_compiled::matcher::Matcher;
+
+    let ty = StarlarkShapes::starlark_type_repr();
+    let mut ser = TestingSerializer::new();
+    ty.pagable_serialize(&mut ser).unwrap();
+    let bytes = ser.finish();
+    let mut de = TestingDeserializer::new(&bytes);
+    assert_eq!(ty, Ty::pagable_deserialize(&mut de).unwrap());
+
+    let matcher = Matcher::of(&ty);
+    let mut ser = TestingSerializer::new();
+    matcher.pagable_serialize(&mut ser).unwrap();
+    let bytes = ser.finish();
+    let mut de = TestingDeserializer::new(&bytes);
+    let matcher = Matcher::pagable_deserialize(&mut de).unwrap();
+    Heap::temp(|heap| {
+        let squares = heap.alloc(AllocList([heap.alloc_simple(Square).to_value()]));
+        assert!(matcher.matches(squares.to_value()));
         assert!(!matcher.matches(heap.alloc_simple(Blot).to_value()));
     });
 }
@@ -742,9 +807,6 @@ fn test_recursive_type_typechecker() {
     a.globals_add(shape_globals);
     a.pass(
         r#"
-def takes(x: Shapes):
-    pass
-
 def test(x, xs: list, shape: Shape, shapes: Shapes):
     count_shapes(square())
     count_shapes("ab")
@@ -757,7 +819,6 @@ def test(x, xs: list, shape: Shape, shapes: Shapes):
     count_shapes([shape])
     count_shapes(shapes)
     count_shapes([shapes])
-    takes([outline()])
     sides(shapes)
 "#,
     );
@@ -818,14 +879,48 @@ assert_false(isinstance([], Flags))
     );
 }
 
-/// The value that stands for a recursive type is documented by the declaration.
+/// The type object of a recursive type is documented by the declaration.
 #[test]
 fn test_recursive_type_docs() {
-    let DocItem::Type(doc) = StarlarkShapes::global().to_value().documentation() else {
+    let doc = Heap::temp(|heap| {
+        heap.alloc(TypeObject::<StarlarkShapes>::new())
+            .to_value()
+            .documentation()
+    });
+    let DocItem::Type(doc) = doc else {
         panic!("a recursive type is documented as a type");
     };
     assert_eq!("A shape, or a list of these.", doc.docs.unwrap().summary);
     assert_eq!(StarlarkShapes::starlark_type_repr(), doc.ty);
+}
+
+/// The expression of a recursive type may name the marker's lifetime, as a view does.
+#[test]
+fn test_recursive_type_expression_names_its_lifetime() {
+    assert_eq!("Ints", StarlarkInts::starlark_type_repr().to_string());
+    Heap::temp(|heap| {
+        let ints = heap.alloc(TypeObject::<StarlarkInts>::new());
+        assert_eq!("Ints", ints.to_value().to_string());
+        let nested = heap.alloc(AllocList([heap.alloc(AllocList([1i32, 2]))]));
+        assert!(ValueOf::<StarlarkInts>::new(nested.to_value()).is_some());
+        assert!(ValueOf::<StarlarkInts>::new(heap.alloc(1i32).to_value()).is_some());
+        assert!(ValueOf::<StarlarkInts>::new(heap.alloc("s").to_value()).is_none());
+    });
+}
+
+/// A value of a recursive type unfolds, with its read, to the same value as one of the type's
+/// expression.
+#[test]
+fn test_recursive_type_read_unfolds() {
+    Heap::temp(|heap| {
+        let ints = heap.alloc(AllocList([1i32, 2])).to_value();
+        let read = ValueOfAndGet::<StarlarkInts>::new(ints).unwrap();
+        let Either::Right(list) = read.unfold().split() else {
+            panic!("a list is the right side");
+        };
+        assert!(list.handle().to_value().ptr_eq(ints));
+        assert_eq!(2, list.get().len());
+    });
 }
 
 /// A recursive type whose expression looks into a list is checked when it is made and again

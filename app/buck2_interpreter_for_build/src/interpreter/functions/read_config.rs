@@ -14,6 +14,7 @@ use starlark::starlark_module;
 use starlark::values::StringValue;
 use starlark::values::Value;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 
 use crate::interpreter::build_context::BuildContext;
 
@@ -23,9 +24,7 @@ pub(crate) fn register_read_config(globals: &mut GlobalsBuilder) {
     /// being evaluated: the `BUCK`, `PACKAGE` or `bxl` file, also when the call is in a
     /// function that the file loaded from another cell.
     ///
-    /// At the top level of a `.bzl` file, that is the cell of the `.bzl` file if the root
-    /// cell sets `buck2.eval_bzl_in_own_cell = true`. Otherwise it is the cell of the file
-    /// that loads the `.bzl` file, and the `.bzl` file is evaluated once for each such cell.
+    /// At the top level of a `.bzl` file, that is the cell of the `.bzl` file.
     ///
     /// As an example, if that cell's .buckconfig contains:
     ///
@@ -51,24 +50,23 @@ pub(crate) fn register_read_config(globals: &mut GlobalsBuilder) {
     fn read_config<'v>(
         section: StringValue,
         key: StringValue,
-        default: Option<Value<'v>>,
+        #[starlark(default = NoneType)] default: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let buckconfigs = &BuildContext::from_context(eval)?.buckconfigs;
         match buckconfigs.current_cell_get(section, key, eval)? {
             Some(v) => Ok(v.to_value()),
-            None => Ok(default.unwrap_or_else(Value::new_none)),
+            None => Ok(default),
         }
     }
 
     /// Like `read_config` but the project root `.buckconfig` is always consulted,
     /// regardless of the cell of the originating `BUCK` file.
-    #[starlark(speculative_exec_safe)]
     fn read_root_config<'v>(
         #[starlark(require = pos)] section: StringValue,
         #[starlark(require = pos)] key: StringValue,
         // Unlike `read_config` we only allow string or `None` as default.
-        #[starlark(require = pos, default = NoneOr::None)] default: NoneOr<StringValue<'v>>,
+        #[starlark(require = pos, default = NoneType)] default: NoneOr<StringValue<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneOr<StringValue<'v>>> {
         let buckconfigs = &BuildContext::from_context(eval)?.buckconfigs;

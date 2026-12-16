@@ -24,8 +24,6 @@ use dupe::Dupe;
 use either::Either;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::values::Freeze;
 use starlark::values::FreezeResult;
 use starlark::values::Freezer;
@@ -40,7 +38,6 @@ use starlark::values::ValueTyped;
 use starlark::values::starlark_value;
 use starlark_map::StarlarkHasher;
 
-use crate::interpreter::rule_defs::artifact::methods::any_artifact_methods;
 use crate::interpreter::rule_defs::artifact::starlark_artifact::StarlarkArtifact;
 use crate::interpreter::rule_defs::artifact::starlark_artifact_like::ArtifactFingerprint;
 use crate::interpreter::rule_defs::artifact::starlark_artifact_like::ArtifactOrOutputArtifact;
@@ -221,46 +218,6 @@ impl<'v> StarlarkArtifactLike<'v> for FrozenStarlarkOutputArtifact<'v> {
     }
 }
 
-starlark::methods_static!(
-    OUTPUT_ARTIFACT_METHODS = |b| {
-        any_artifact_methods(b);
-        output_artifact_methods(b);
-    }
-);
-
-#[starlark_value(type = "OutputArtifact")]
-impl<'v> StarlarkType<'v> for StarlarkOutputArtifactView<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(OUTPUT_ARTIFACT_METHODS.methods())
-    }
-
-    fn equals(&self, other: ArtifactOrOutputArtifact<'v>) -> bool {
-        StarlarkArtifactLike::equals(self.as_artifact_like(), other)
-    }
-
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
-        StarlarkArtifactLike::write_hash(self.as_artifact_like(), hasher)
-    }
-
-    #[starlark(implements = StarlarkCmdArgsLike)]
-    fn cmd_args_like(this: Self) -> &'v dyn CommandLineArgLike<'v> {
-        match this {
-            StarlarkOutputArtifactView::Unfrozen(x) => x.as_ref(),
-            StarlarkOutputArtifactView::Frozen(x) => x.as_ref(),
-        }
-    }
-}
-
-#[starlark_value]
-impl<'v> StarlarkValue<'v> for StarlarkOutputArtifact<'v> {
-    type Type = StarlarkOutputArtifactView<'v>;
-}
-
-#[starlark_value(frozen_vtable)]
-impl<'v> StarlarkValue<'v> for FrozenStarlarkOutputArtifact<'v> {
-    type Type = StarlarkOutputArtifactView<'v>;
-}
-
 /// An artifact marked as an output of an action.
 ///
 /// When you create custom actions with `ctx.actions.run()`, you need to tell Buck2 which artifacts
@@ -296,11 +253,31 @@ impl<'v> StarlarkValue<'v> for FrozenStarlarkOutputArtifact<'v> {
 /// - Each declared artifact can only be bound to one action
 /// - All declared artifacts must be bound before the rule finishes
 /// - If you forget to bind a declared artifact, Buck2 will raise an error
-#[starlark_module]
-fn output_artifact_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(
+    type = "OutputArtifact",
+    methods = crate::interpreter::rule_defs::artifact::methods::ANY_ARTIFACT_METHODS
+)]
+impl<'v> StarlarkType<'v> for StarlarkOutputArtifactView<'v> {
+    fn equals(this: Self, other: ArtifactOrOutputArtifact<'v>) -> bool {
+        StarlarkArtifactLike::equals(this.as_artifact_like(), other)
+    }
+
+    fn write_hash(this: Self, hasher: &mut StarlarkHasher) {
+        StarlarkArtifactLike::write_hash(this.as_artifact_like(), hasher)
+    }
+
+    #[starlark(implements = StarlarkCmdArgsLike)]
+    fn cmd_args_like(this: Self) -> &'v dyn CommandLineArgLike<'v> {
+        match this {
+            StarlarkOutputArtifactView::Unfrozen(x) => x.as_ref(),
+            StarlarkOutputArtifactView::Frozen(x) => x.as_ref(),
+        }
+    }
+
     /// Returns the input artifact from which this output artifact was constructed
-    fn as_input<'v>(
-        this: StarlarkOutputArtifactView<'v>,
+    #[starlark(method)]
+    fn as_input(
+        this: Self,
     ) -> starlark::Result<
         Either<ValueTyped<'v, StarlarkDeclaredArtifact<'v>>, ValueTyped<'v, StarlarkArtifact>>,
     > {
@@ -309,6 +286,16 @@ fn output_artifact_methods(builder: &mut MethodsBuilder) {
             StarlarkOutputArtifactView::Frozen(v) => Either::Right(v.inner()),
         })
     }
+}
+
+#[starlark_value]
+impl<'v> StarlarkValue<'v> for StarlarkOutputArtifact<'v> {
+    type Type = StarlarkOutputArtifactView<'v>;
+}
+
+#[starlark_value(alloc = frozen)]
+impl<'v> StarlarkValue<'v> for FrozenStarlarkOutputArtifact<'v> {
+    type Type = StarlarkOutputArtifactView<'v>;
 }
 
 impl<'v> CommandLineArgLike<'v> for StarlarkOutputArtifact<'v> {
@@ -374,8 +361,6 @@ impl<'v> CommandLineArgLike<'v> for FrozenStarlarkOutputArtifact<'v> {
 }
 
 /// The result of calling [`Artifact.as_output()`](../Artifact/#artifactas_output).
-#[starlark_module]
-#[starlark_types(
-    StarlarkOutputArtifact<'_> as OutputArtifact
-)]
-pub(crate) fn register_output_artifact(globals: &mut GlobalsBuilder) {}
+pub(crate) fn register_output_artifact(globals: &mut GlobalsBuilder) {
+    globals.type_symbol_as::<StarlarkOutputArtifactView>("OutputArtifact");
+}

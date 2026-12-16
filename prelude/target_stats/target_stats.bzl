@@ -49,6 +49,28 @@ def _file_stats_action(ctx: AnalysisContext, tools: TargetStatsToolsInfo, src: A
     )
     return out
 
+def _ui_class_stats_action(ctx: AnalysisContext, tools: TargetStatsToolsInfo, srcs: dict[str, Artifact], snapshots: Artifact) -> Artifact:
+    files = {src: None for src in srcs.values() if src.is_source and paths.split_extension(src.short_path)[1] in [".swift", ".h", ".m", ".mm"]}
+    sources = ctx.actions.write_json(_OUT_DIR + "/glean_sources.json", list(files), with_inputs = True, has_content_based_path = True)
+    out = ctx.actions.declare_output(_OUT_DIR, "ui_classes.json", has_content_based_path = True)
+    ctx.actions.run(
+        cmd_args([
+            tools.glean_ui_classes,
+            "--sources",
+            sources,
+            "--glean-cli",
+            tools.glean_dotslash,
+            "--snapshots",
+            snapshots,
+            "--output",
+            out.as_output(),
+        ]),
+        category = "target_stats_glean_ui_classes",
+        local_only = True,
+        allow_cache_upload = False,
+    )
+    return out
+
 def _extract_target_data_action(ctx: AnalysisContext, tools: TargetStatsToolsInfo, file_stats_by_path: dict[str, Artifact]) -> Artifact:
     manifest = ctx.actions.write_json(
         _OUT_DIR + "/extract_manifest.json",
@@ -166,17 +188,19 @@ def target_stats_providers_and_subtargets(
     target_data = _extract_target_data_action(ctx, tools, file_stats_by_path)
     cycles = _cycles_action(ctx, tools, cycle_mode, target_data, module_name, swift_dot)
 
+    manifest_data = {
+        "cycles": cycles,
+        "file_stats": file_stats_by_path,
+        "target": label,
+        "target_data": target_data,
+    }
+    ui_classes = None
+    if cycle_mode == CycleMode("file") and tools.glean_snapshots != None:
+        ui_classes = _ui_class_stats_action(ctx, tools, srcs, tools.glean_snapshots)
+        manifest_data["ui_classes"] = ui_classes
+
     manifest = ctx.actions.declare_output(_OUT_DIR, "target_stats.json", has_content_based_path = True)
-    manifest_inputs = ctx.actions.write_json(
-        manifest,
-        {
-            "cycles": cycles,
-            "file_stats": file_stats_by_path,
-            "target": label,
-            "target_data": target_data,
-        },
-        with_inputs = True,
-    )
+    manifest_inputs = ctx.actions.write_json(manifest, manifest_data, with_inputs = True)
 
     children = [dep[TargetStatsInfo].tset for dep in deps if dep.get(TargetStatsInfo) != None]
     tset = ctx.actions.tset(
@@ -194,4 +218,6 @@ def target_stats_providers_and_subtargets(
         "all_target_stats": _all_target_stats_subtarget(ctx, tset),
         "target_stats": [DefaultInfo(default_output = manifest, other_outputs = [manifest_inputs]), info],
     }
+    if ui_classes != None:
+        subtargets["ui_class_stats"] = [DefaultInfo(default_output = ui_classes)]
     return [info], subtargets

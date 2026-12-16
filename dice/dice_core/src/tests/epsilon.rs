@@ -27,8 +27,8 @@ fn with_injected_leaf() -> (State, BranchId) {
     (s, root)
 }
 
-/// A certificate stamped before a dirty does not cover versions after it, and is not offered
-/// for re-establishment there either, though it remains the nearest certificate.
+/// A certificate stamped before a dirty does not cover versions after it. It is offered there
+/// all the same, under an ε that is not the version's.
 #[test]
 fn a_dirty_ends_the_cover_of_earlier_certificates() {
     let (mut s, root) = with_injected_leaf();
@@ -38,11 +38,7 @@ fn a_dirty_ends_the_cover_of_earlier_certificates() {
     let v4 = s.dirty_at(root, k(9));
     for at in [v3, v4] {
         assert!(s.is_unknown_at(k(1), at));
-        assert_eq!(s.candidate_at(k(1), at), None);
-        assert_eq!(
-            s.nearest_certificate(k(1), at).map(|c| c.revision),
-            Some(r(1))
-        );
+        assert_eq!(s.certs_at(k(1), at), [r(1)]);
         assert_ne!(s.epsilon(k(1), at), c.epsilon);
     }
     assert!(!s.write_checked(&c).installed_anywhere());

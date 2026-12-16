@@ -20,8 +20,6 @@ use display_container::fmt_container;
 use display_container::iter_display_chain;
 use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -32,7 +30,7 @@ use starlark::values::Trace;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueTyped;
-use starlark::values::list::ListRef;
+use starlark::values::list::StarlarkList;
 use starlark::values::starlark_value;
 
 use crate::artifact_groups::ArtifactGroup;
@@ -109,7 +107,7 @@ impl<'v> TransitiveSetArgsProjection<'v> {
     ) -> buck2_error::Result<impl CommandLineArgLike<'v> + 'v> {
         enum Impl<'v> {
             Item(&'v dyn CommandLineArgLike<'v>),
-            List(&'v [Value<'v>]),
+            List(StarlarkList<'v>),
         }
         impl<'v> CommandLineArgLike<'v> for Impl<'v> {
             fn add_to_command_line(
@@ -119,8 +117,8 @@ impl<'v> TransitiveSetArgsProjection<'v> {
                 match self {
                     Impl::Item(v) => v.add_to_command_line(fmt),
                     Impl::List(items) => {
-                        for v in *items {
-                            <&dyn CommandLineArgLike>::unpack_value_err(*v)?
+                        for v in items.values() {
+                            <&dyn CommandLineArgLike>::unpack_value_err(v)?
                                 .add_to_command_line(fmt)?;
                         }
                         Ok(())
@@ -132,8 +130,8 @@ impl<'v> TransitiveSetArgsProjection<'v> {
                 match self {
                     Impl::Item(v) => v.contains_arg_attr(),
                     Impl::List(items) => {
-                        for v in *items {
-                            if <&dyn CommandLineArgLike>::unpack_value_err(*v)
+                        for v in items.values() {
+                            if <&dyn CommandLineArgLike>::unpack_value_err(v)
                                 .unwrap()
                                 .contains_arg_attr()
                             {
@@ -153,8 +151,8 @@ impl<'v> TransitiveSetArgsProjection<'v> {
                 match self {
                     Impl::Item(v) => v.visit_write_to_file_macros(visitor, artifact_path_mapping),
                     Impl::List(items) => {
-                        for v in *items {
-                            <&dyn CommandLineArgLike>::unpack_value_err(*v)?
+                        for v in items.values() {
+                            <&dyn CommandLineArgLike>::unpack_value_err(v)?
                                 .visit_write_to_file_macros(visitor, artifact_path_mapping)?;
                         }
                         Ok(())
@@ -169,8 +167,8 @@ impl<'v> TransitiveSetArgsProjection<'v> {
                 match self {
                     Impl::Item(v) => v.visit_artifacts(visitor),
                     Impl::List(items) => {
-                        for v in *items {
-                            <&dyn CommandLineArgLike>::unpack_value_err(*v)?
+                        for v in items.values() {
+                            <&dyn CommandLineArgLike>::unpack_value_err(v)?
                                 .visit_artifacts(visitor)?;
                         }
                         Ok(())
@@ -180,11 +178,11 @@ impl<'v> TransitiveSetArgsProjection<'v> {
         }
 
         let value = v.to_value();
-        if let Some(values) = ListRef::from_value(value) {
-            for v in values.content() {
-                <&dyn CommandLineArgLike>::unpack_value_err(*v)?;
+        if let Some(values) = StarlarkList::from_value(value) {
+            for v in values.values() {
+                <&dyn CommandLineArgLike>::unpack_value_err(v)?;
             }
-            Ok(Impl::List(values.content()))
+            Ok(Impl::List(values))
         } else {
             Ok(Impl::Item(<&dyn CommandLineArgLike>::unpack_value_err(
                 value,
@@ -195,22 +193,40 @@ impl<'v> TransitiveSetArgsProjection<'v> {
 
 starlark_complex_value!(pub TransitiveSetArgsProjection);
 
-starlark::methods_static!(
-    TRANSITIVE_SET_ARGS_PROJECTION_METHODS = transitive_set_args_projection_methods
-);
-
 #[starlark_value(type = "TransitiveSetArgsProjection")]
-impl<'v> StarlarkValue<'v> for TransitiveSetArgsProjection<'v>
-where
-    Self: ProvidesStaticType<'v>,
-{
-    fn get_methods() -> Option<&'static Methods> {
-        Some(TRANSITIVE_SET_ARGS_PROJECTION_METHODS.methods())
+impl<'v> StarlarkValue<'v> for TransitiveSetArgsProjection<'v> {
+    #[starlark(implements = StarlarkCmdArgsLike)]
+    fn cmd_args_like(this: &Self) -> &'v dyn CommandLineArgLike<'v> {
+        this
     }
 
-    #[starlark(implements = StarlarkCmdArgsLike)]
-    fn cmd_args_like(this: ValueTyped<'v, Self>) -> &'v dyn CommandLineArgLike<'v> {
-        this.as_ref()
+    #[starlark(method)]
+    fn traverse(
+        this: ValueTyped<'v, TransitiveSetArgsProjection<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<Value<'v>> {
+        Ok(heap
+            .alloc(TransitiveSetProjectionTraversal {
+                transitive_set: this.transitive_set,
+                projection: this.projection,
+                ordering: this.ordering,
+            })
+            .to_value())
+    }
+
+    #[starlark(attribute)]
+    fn projection_name(
+        this: ValueTyped<'v, TransitiveSetArgsProjection<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<StringValue<'v>> {
+        Ok(heap.alloc(this.projection_name()?))
+    }
+
+    #[starlark(attribute)]
+    fn transitive_set(
+        this: ValueTyped<'v, TransitiveSetArgsProjection<'v>>,
+    ) -> starlark::Result<ValueTyped<'v, TransitiveSet<'v>>> {
+        Ok(this.transitive_set)
     }
 }
 
@@ -276,36 +292,5 @@ impl<'v> CommandLineArgLike<'v> for TransitiveSetArgsProjection<'v> {
         // TODO(cjhopman): This seems wrong, there's no verification that the projected
         // values don't have write_to_file_macros in them.
         Ok(())
-    }
-}
-
-#[starlark_module]
-fn transitive_set_args_projection_methods(builder: &mut MethodsBuilder) {
-    fn traverse<'v>(
-        this: ValueTyped<'v, TransitiveSetArgsProjection<'v>>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<Value<'v>> {
-        Ok(heap
-            .alloc(TransitiveSetProjectionTraversal {
-                transitive_set: this.transitive_set,
-                projection: this.projection,
-                ordering: this.ordering,
-            })
-            .to_value())
-    }
-
-    #[starlark(attribute)]
-    fn projection_name<'v>(
-        this: ValueTyped<'v, TransitiveSetArgsProjection<'v>>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<StringValue<'v>> {
-        Ok(heap.alloc(this.projection_name()?))
-    }
-
-    #[starlark(attribute)]
-    fn transitive_set<'v>(
-        this: ValueTyped<'v, TransitiveSetArgsProjection<'v>>,
-    ) -> starlark::Result<ValueTyped<'v, TransitiveSet<'v>>> {
-        Ok(this.transitive_set)
     }
 }

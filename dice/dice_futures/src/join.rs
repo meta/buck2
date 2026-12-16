@@ -127,6 +127,7 @@ trait Outcomes<F: Future> {
 
 struct AllOutcomes;
 
+#[allow(clippy::empty_enums)]
 enum Never {}
 
 impl<F: Future> Outcomes<F> for AllOutcomes {

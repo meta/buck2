@@ -272,9 +272,10 @@ impl TargetHashingTargetNode for TargetNode {
         Ok(target_set)
     }
 }
+type HashResult = buck2_error::Result<BuckTargetHash>;
+
 pub struct TargetHashes {
-    // key is an unconfigured target label, but the hash is generated from the configured target label.
-    target_mapping: BuckMutMap<TargetLabel, buck2_error::Result<BuckTargetHash>>,
+    target_mapping: BuckMutMap<TargetLabel, HashResult>,
 }
 
 #[derive(buck2_error::Error, Debug)]
@@ -287,7 +288,7 @@ enum TargetHashError {
 }
 
 impl TargetHashes {
-    pub fn get(&self, label: &TargetLabel) -> Option<&buck2_error::Result<BuckTargetHash>> {
+    pub fn get(&self, label: &TargetLabel) -> Option<&HashResult> {
         self.target_mapping.get(label)
     }
 
@@ -402,6 +403,7 @@ impl TargetHashes {
     }
 
     async fn compute_immediate_target_hashes<T: TargetHashingTargetNode>(
+        dice: &DiceTransaction,
         targets: TargetSet<T>,
         file_hasher: Option<Arc<dyn FileHasher>>,
         use_fast_hash: bool,
@@ -409,45 +411,90 @@ impl TargetHashes {
     where
         T::Key: ConfiguredOrUnconfiguredTargetLabel,
     {
-        let hashing_futures: Vec<_> = targets
-            .into_iter()
-            .map(|target| {
-                let file_hasher = file_hasher.dupe();
-                async move {
-                    let hash_result: buck2_error::Result<BuckTargetHash> = try {
-                        let mut hasher = TargetHashes::new_hasher(use_fast_hash);
-                        TargetHashes::hash_node(&target, &mut *hasher)?;
+        const BATCH_SIZE: usize = 256;
+        const IN_FLIGHT_BATCHES: usize = 64;
+        let target_count = targets.len();
+        let mut targets = targets.into_iter();
 
-                        if let Some(file_hasher) = file_hasher {
-                            let mut input_futs = Vec::new();
-                            target.inputs_for_each(|cell_path| {
-                                let file_hasher = file_hasher.dupe();
-                                input_futs.push(async move {
-                                    let file_hash = file_hasher.hash_path(&cell_path).await;
-                                    (cell_path, file_hash)
+        let target_mapping = if target_count > BATCH_SIZE {
+            let data = dice.per_transaction_data();
+            let mut tasks = FuturesUnordered::new();
+            let mut hashes = BuckMutMap::with_capacity_and_hasher(target_count, Default::default());
+            loop {
+                while tasks.len() < IN_FLIGHT_BATCHES {
+                    let batch: Vec<_> = targets.by_ref().take(BATCH_SIZE).collect();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let file_hasher = file_hasher.dupe();
+                    tasks.push(spawn_dropcancel(
+                        |_| {
+                            async move {
+                                let jobs = batch.into_iter().map(|target| {
+                                    Self::hash_immediate_target(
+                                        target,
+                                        file_hasher.as_deref(),
+                                        use_fast_hash,
+                                    )
                                 });
-                                buck2_error::Ok(())
-                            })?;
-
-                            let input_hashes = buck2_util::future::join_all(input_futs).await;
-                            TargetHashes::hash_files(input_hashes, &mut *hasher)?;
-                        }
-
-                        hasher.finish_u128()
-                    };
-                    (target.node_key().unconfigured_label().dupe(), hash_result)
+                                buck2_util::future::join_all(jobs).await
+                            }
+                            .boxed()
+                        },
+                        &*data.spawner,
+                        data,
+                    ));
                 }
-                .boxed()
-                .shared()
-            })
-            .collect();
-
-        let target_mapping: BuckMutMap<TargetLabel, buck2_error::Result<BuckTargetHash>> =
-            buck2_util::future::join_all(hashing_futures)
-                .await
-                .into_iter()
-                .collect();
+                let Some(batch) = tasks.next().await else {
+                    break;
+                };
+                hashes.extend(batch);
+            }
+            hashes
+        } else {
+            buck2_util::future::join_all(
+                targets
+                    .map(|target| {
+                        Self::hash_immediate_target(target, file_hasher.as_deref(), use_fast_hash)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .await
+            .into_iter()
+            .collect()
+        };
         Ok(Self { target_mapping })
+    }
+
+    async fn hash_immediate_target<T: TargetHashingTargetNode>(
+        target: T,
+        file_hasher: Option<&dyn FileHasher>,
+        use_fast_hash: bool,
+    ) -> (TargetLabel, HashResult)
+    where
+        T::Key: ConfiguredOrUnconfiguredTargetLabel,
+    {
+        let hash_result: HashResult = try {
+            let mut hasher = TargetHashes::new_hasher(use_fast_hash);
+            TargetHashes::hash_node(&target, &mut *hasher)?;
+
+            if let Some(file_hasher) = file_hasher {
+                let mut input_futs = Vec::new();
+                target.inputs_for_each(|cell_path| {
+                    input_futs.push(async move {
+                        let file_hash = file_hasher.hash_path(&cell_path).await;
+                        (cell_path, file_hash)
+                    });
+                    buck2_error::Ok(())
+                })?;
+
+                let input_hashes = buck2_util::future::join_all(input_futs).await;
+                TargetHashes::hash_files(input_hashes, &mut *hasher)?;
+            }
+
+            hasher.finish_u128()
+        };
+        (target.node_key().unconfigured_label().dupe(), hash_result)
     }
 
     pub fn compute_immediate_one(node: &TargetNode, use_fast_hash: bool) -> BuckTargetHash {
@@ -478,7 +525,7 @@ impl TargetHashes {
             Self::compute_recursive_target_hashes(dice, lookup, targets, file_hasher, use_fast_hash)
                 .await
         } else {
-            Self::compute_immediate_target_hashes(targets, file_hasher, use_fast_hash).await
+            Self::compute_immediate_target_hashes(&dice, targets, file_hasher, use_fast_hash).await
         }
     }
 

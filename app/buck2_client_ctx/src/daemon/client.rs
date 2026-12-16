@@ -92,8 +92,9 @@ pub struct BuckdLifecycleLock {
 
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = BuckdLifecycleLock)]
-#[error("Error locking buckd.lifecycle: {error:#}")]
+#[error("Error locking buckd.lifecycle of `{daemon_dir}`: {error:#}")]
 pub struct LifecycleLockError {
+    daemon_dir: DaemonDir,
     #[source]
     error: buck2_error::Error,
 }
@@ -155,9 +156,9 @@ impl BuckdLifecycleLock {
             })
         }
 
-        lock_inner(daemon_dir, deadline)
+        lock_inner(daemon_dir.clone(), deadline)
             .await
-            .map_err(|e| LifecycleLockError { error: e })
+            .map_err(|error| LifecycleLockError { daemon_dir, error })
     }
 
     /// Remove metadata while preserving the lifecycle lock file.
@@ -361,6 +362,7 @@ pub struct FlushingBuckdClient<'a> {
     inner: &'a mut BuckdClient,
 }
 
+#[allow(clippy::empty_enums)]
 pub enum NoPartialResult {}
 
 impl TryFrom<buck2_cli_proto::partial_result::PartialResult> for NoPartialResult {
@@ -598,7 +600,7 @@ impl FlushingBuckdClient<'_> {
         ctargets,
         ConfiguredTargetsRequest,
         ConfiguredTargetsResponse,
-        NoPartialResult
+        buck2_cli_proto::StdoutBytes
     );
     stream_method!(build, BuildRequest, BuildResponse, NoPartialResult);
     stream_method!(bxl, BxlRequest, BxlResponse, buck2_cli_proto::StdoutBytes);

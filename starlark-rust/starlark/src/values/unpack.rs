@@ -20,28 +20,43 @@
 use std::convert::Infallible;
 use std::fmt::Debug;
 
-use anyhow::Context;
 use either::Either;
-use starlark_syntax::StarlarkResultExt;
 
 use crate::typing::Ty;
 use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::type_expr::StarlarkTypeExpr;
 
-/// The error for a value that is not of the type `ty` names.
-#[cold]
-pub(crate) fn expected_type_error(value: Value<'_>, ty: fn() -> Ty) -> crate::Error {
-    #[derive(thiserror::Error, Debug)]
-    #[error("Expected `{0}`, but got `{1}`")]
-    struct IncorrectType(Ty, String);
+/// What an error about a `value` that is not of a type says of the type: its
+/// [`mismatch`](StarlarkTypeExpr::mismatch), as the type that was expected and what follows the
+/// value in the message.
+fn expected<'v>(value: Value<'v>, mismatch: Mismatch<'v>) -> (Ty, String) {
+    let (ty, why) = mismatch(value);
+    let why = match why {
+        Some(why) => format!(": {why}"),
+        None => String::new(),
+    };
+    (ty, why)
+}
 
+/// [`StarlarkTypeExpr::mismatch`] of a type, as the errors here take it: they are not generic.
+pub(crate) type Mismatch<'v> = fn(Value<'v>) -> (Ty, Option<String>);
+
+/// The error for a value that is not of the type whose `mismatch` this is.
+#[cold]
+pub(crate) fn expected_type_error<'v>(value: Value<'v>, mismatch: Mismatch<'v>) -> crate::Error {
+    #[derive(thiserror::Error, Debug)]
+    #[error("Expected `{0}`, but got `{1}`{2}")]
+    struct IncorrectType(Ty, String, String);
+
+    let (ty, why) = expected(value, mismatch);
     crate::Error::new_runtime_type(
         crate::RuntimeTypeErrorKind::ValueUnpack,
-        IncorrectType(ty(), value.to_string_for_type_error()),
+        IncorrectType(ty, value.to_string_for_type_error(), why),
     )
 }
 
@@ -51,8 +66,6 @@ pub(crate) fn check_matches_agreement<'v, T: StarlarkTypeExpr<'v>>(
     value: Value<'v>,
     matched: bool,
 ) {
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-
     let by_type = type_matcher::<T>().matches(value);
     if by_type != matched {
         panic!(
@@ -87,7 +100,7 @@ pub(crate) fn changed_since_checked_error<'v, T: StarlarkTypeExpr<'v>>(
 /// checks compare an implementation against.
 #[cfg(any(debug_assertions, test))]
 pub(crate) fn type_matcher<'v, T: StarlarkTypeExpr<'v>>()
--> std::sync::Arc<crate::values::typing::type_compiled::matcher::TypeMatcherBox> {
+-> std::sync::Arc<crate::values::typing::type_compiled::matcher::Matcher> {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -95,14 +108,12 @@ pub(crate) fn type_matcher<'v, T: StarlarkTypeExpr<'v>>()
 
     use dupe::Dupe;
 
-    use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBoxAlloc;
+    use crate::values::typing::type_compiled::matcher::Matcher;
 
     // Keyed by the type name: `TypeId::of` wants `'static`, the handle types carry `'v`, and
     // `StarlarkTypeExpr` does not require the `ProvidesStaticType` that would erase it. The name
     // erases lifetimes too, and they cannot change the `Ty`.
-    static MATCHERS: OnceLock<Mutex<HashMap<&'static str, Arc<TypeMatcherBox>>>> = OnceLock::new();
+    static MATCHERS: OnceLock<Mutex<HashMap<&'static str, Arc<Matcher>>>> = OnceLock::new();
 
     let rust_type = std::any::type_name::<T>();
     let matchers = MATCHERS.get_or_init(Default::default);
@@ -115,7 +126,7 @@ pub(crate) fn type_matcher<'v, T: StarlarkTypeExpr<'v>>()
         Some(matcher) => matcher,
         None => {
             // Built outside the lock: a type repr may do arbitrary work.
-            let matcher = Arc::new(TypeMatcherBoxAlloc.ty(&T::starlark_type_repr()));
+            let matcher = Arc::new(Matcher::of(&T::starlark_type_repr()));
             matchers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -205,7 +216,7 @@ impl<A: UnpackValueErrorInfallible, B: UnpackValueErrorInfallible> UnpackValueEr
 ///
 /// Every step between a caller and the test of the value's type is `#[inline(always)]`: this
 /// function, [`unpack_value`](UnpackValue::unpack_value) and its relatives, [`ValueOf::new`]
-/// and [`ValueOf::new_with_get`], a type's `get` and [`ValueTyped::new`]. None of them does
+/// and [`ValueOfAndGet::new`], a type's `get` and [`ValueTyped::new`]. None of them does
 /// anything of its own, and with only the `#[inline]` hint, which of them ends up a call
 /// depends on how the crate is split into codegen units. A step that returns a `Result` is
 /// an expensive place for the call: with it at `unpack_value`, `xs[i]` measured ten
@@ -218,30 +229,35 @@ pub(crate) fn unpack_then<'v, T: UnpackValue<'v>, R>(
     not_of_type: impl FnOnce() -> R,
     failed: impl FnOnce(crate::Error) -> R,
 ) -> R {
-    match ValueOf::<T::Type>::new_with_get(value) {
+    match ValueOfAndGet::<T::Type>::new(value) {
         None => not_of_type(),
-        Some((value, get)) => match T::unpack(value, get) {
+        Some(read) => match T::unpack(read) {
             Ok(x) => converted(x),
             Err(e) => failed(T::Error::into_error(e)),
         },
     }
 }
 
+/// The type that the conversion `C` converts from, for where a type is written: a value that
+/// `C` converts is held as a `ValueOf<'v, TypeOf<'v, C>>`, and a list of them is a
+/// `StarlarkList<'v, TypeOf<'v, C>>`.
+pub type TypeOf<'v, C> = <C as UnpackValue<'v>>::Type;
+
 /// A conversion from a Starlark type to a Rust type: how a parameter of a
 /// [`#[starlark_module]`](macro@crate::starlark_module) function is bound.
 ///
 /// [`Type`](Self::Type) is the Starlark type converted from, which is what the typechecker and
-/// the documentation go by, and [`unpack`](Self::unpack) is handed a value already known to be
-/// of it. A conversion can fail, but it cannot accept or reject differently from its type.
+/// the documentation go by, and [`unpack`](Self::unpack) is handed a value that was read as
+/// it. A conversion can fail, but it cannot accept or reject differently from its type.
 ///
 /// Most Rust types are conversions from themselves: a [`StarlarkTypeExpr`] whose
-/// [`Get`](StarlarkTypeExpr::Get) is itself, such as a view, a `#[derive(UnpackValue)]` union
-/// or [`Value`], and `&T` for a type `T` with one representation, which a blanket impl covers.
+/// [`Get`](StarlarkTypeExpr::Get) is itself, such as a view or [`Value`], and `&T` for a
+/// type `T` with one representation, which a blanket impl covers.
 /// A Rust type that is not a type expression writes the impl:
 ///
 /// ```
 /// # use either::Either;
-/// # use starlark::values::{UnpackValue, ValueOf};
+/// # use starlark::values::{ValueOfAndGet, UnpackValue};
 /// # use starlark::values::int::IntView;
 ///
 /// struct BoolOrInt(i32);
@@ -250,17 +266,20 @@ pub(crate) fn unpack_then<'v, T: UnpackValue<'v>, R>(
 ///     type Type = Either<bool, IntView<'v>>;
 ///     type Error = starlark::Error;
 ///
-///     fn unpack(
-///         _value: ValueOf<'v, Self::Type>,
-///         get: Either<bool, IntView<'v>>,
-///     ) -> starlark::Result<Self> {
-///         match get {
+///     fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> starlark::Result<Self> {
+///         match read.get() {
 ///             Either::Left(b) => Ok(BoolOrInt(b as i32)),
 ///             Either::Right(int) => Ok(BoolOrInt(int.to_integer()?)),
 ///         }
 ///     }
 /// }
 /// ```
+///
+/// An enum whose variants each hold a conversion derives the conversion from the union of
+/// their types: [`#[derive(UnpackValue)]`](macro@crate::values::UnpackValue).
+#[diagnostic::on_unimplemented(
+    note = "an optional parameter of a native function is, in order of preference: a parameter with a default (`#[starlark(default = 0)] x: i32`); a `NoneOr<T>` with `default = NoneType`; an `Option<T>` with `default = Absent`, where `None` must not be accepted (see `starlark::values::Absent`)"
+)]
 pub trait UnpackValue<'v>: Sized {
     /// The Starlark type converted from: what a parameter of this Rust type accepts.
     type Type: StarlarkTypeExpr<'v>;
@@ -271,18 +290,16 @@ pub trait UnpackValue<'v>: Sized {
     /// Typically [`starlark::Error`](crate::Error), [`anyhow::Error`], or [`Infallible`].
     type Error: UnpackValueError;
 
-    /// Converts `value`, which is of [`Type`](Self::Type), from `get`, what it was read as.
+    /// Converts a value of [`Type`](Self::Type) from `read`: its handle, and what the type
+    /// read it as.
     ///
-    /// Both are the same value. `get` is the reading that found the value to be of the type,
-    /// handed on because a `ValueOf` of a type that is not
+    /// [`read.get()`](ValueOfAndGet::get) is the reading that found the value to be of the type. It
+    /// is handed on because a `ValueOf` of a type that is not
     /// [`StarlarkTypeExprStable`](crate::values::StarlarkTypeExprStable) cannot be read again
     /// without the reading possibly failing; with it, a conversion from such a type, and the
-    /// `Either`, `NoneOr` and tuple combinators, stay total. `value` is for a conversion that
-    /// keeps the value or reads it as something else.
-    fn unpack(
-        value: ValueOf<'v, Self::Type>,
-        get: <Self::Type as StarlarkTypeExpr<'v>>::Get,
-    ) -> Result<Self, Self::Error>;
+    /// `Either`, `NoneOr` and tuple combinators, stay total.
+    /// [`read.handle()`](ValueOfAndGet::handle) is for a conversion that keeps the value.
+    fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> Result<Self, Self::Error>;
 
     /// `value` converted, if it is of [`Type`](Self::Type): `None` if it is not, an error if it
     /// is but does not convert.
@@ -297,8 +314,7 @@ pub trait UnpackValue<'v>: Sized {
     where
         Self::Error: UnpackValueErrorInfallible,
     {
-        let (value, get) = ValueOf::<Self::Type>::new_with_get(value)?;
-        match Self::unpack(value, get) {
+        match Self::unpack(ValueOfAndGet::new(value)?) {
             Ok(x) => Some(x),
             Err(e) => Self::Error::into_infallible(e),
         }
@@ -307,8 +323,7 @@ pub trait UnpackValue<'v>: Sized {
     /// [`unpack_value`](Self::unpack_value), with an error instead of `None`.
     #[inline(always)] // A step of a conversion: see `unpack_then`.
     fn unpack_value_err(value: Value<'v>) -> crate::Result<Self> {
-        Self::unpack_value(value)?
-            .ok_or_else(|| expected_type_error(value, Self::Type::starlark_type_repr))
+        Self::unpack_value(value)?.ok_or_else(|| expected_type_error(value, Self::Type::mismatch))
     }
 
     /// [`unpack_value`](Self::unpack_value), with an error about a parameter's type instead of
@@ -316,50 +331,70 @@ pub trait UnpackValue<'v>: Sized {
     #[inline(always)] // A step of a conversion: see `unpack_then`.
     fn unpack_param(value: Value<'v>) -> crate::Result<Self> {
         #[cold]
-        fn error<'v>(value: Value<'v>, ty: fn() -> Ty) -> crate::Error {
+        fn error<'v>(value: Value<'v>, mismatch: Mismatch<'v>) -> crate::Error {
             #[derive(thiserror::Error, Debug)]
-            #[error("Type of parameters mismatch, expected `{0}`, actual `{1}`")]
-            struct IncorrectParameterTypeWithExpected(Ty, String);
+            #[error("Type of parameters mismatch, expected `{0}`, actual `{1}`{2}")]
+            struct IncorrectParameterTypeWithExpected(Ty, String, String);
 
+            let (ty, why) = expected(value, mismatch);
             crate::Error::new_runtime_type(
                 crate::RuntimeTypeErrorKind::Parameter,
-                IncorrectParameterTypeWithExpected(ty(), value.to_string_for_type_error()),
+                IncorrectParameterTypeWithExpected(ty, value.to_string_for_type_error(), why),
             )
         }
 
-        Self::unpack_value(value)?.ok_or_else(|| error(value, Self::Type::starlark_type_repr))
+        Self::unpack_value(value)?.ok_or_else(|| error(value, Self::Type::mismatch))
     }
 
     /// [`unpack_value`](Self::unpack_value), with an error about the named parameter's type
     /// instead of `None`.
-    #[inline]
+    #[inline(always)] // A step of a conversion: see `unpack_then`.
     fn unpack_named_param(value: Value<'v>, param_name: &str) -> crate::Result<Self> {
         #[cold]
-        fn error<'v>(value: Value<'v>, param_name: &str, ty: fn() -> Ty) -> crate::Error {
+        #[inline(never)]
+        fn not_of_type<'v>(
+            value: Value<'v>,
+            param_name: &str,
+            mismatch: Mismatch<'v>,
+        ) -> crate::Error {
             #[derive(thiserror::Error, Debug)]
-            #[error("Type of parameter `{0}` doesn't match, expected `{1}`, actual `{2}`")]
-            struct IncorrectParameterTypeNamedWithExpected(String, Ty, String);
+            #[error("Type of parameter `{0}` doesn't match, expected `{1}`, actual `{2}`{3}")]
+            struct IncorrectParameterTypeNamedWithExpected(String, Ty, String, String);
 
+            let (ty, why) = expected(value, mismatch);
             crate::Error::new_runtime_type(
                 crate::RuntimeTypeErrorKind::Parameter,
                 IncorrectParameterTypeNamedWithExpected(
                     param_name.to_owned(),
-                    ty(),
+                    ty,
                     value.to_string_for_type_error(),
+                    why,
                 ),
             )
         }
 
-        Self::unpack_value(value)
-            .into_anyhow_result()
-            .with_context(|| {
-                format!(
-                    "Error unpacking value for parameter `{}` of type `{}",
+        #[cold]
+        #[inline(never)]
+        fn failed(e: crate::Error, param_name: &str, ty: fn() -> Ty) -> crate::Error {
+            e.into_anyhow()
+                .context(format!(
+                    "Error unpacking value for parameter `{}` of type `{}`",
                     param_name,
-                    Self::Type::starlark_type_repr()
-                )
-            })?
-            .ok_or_else(|| error(value, param_name, Self::Type::starlark_type_repr))
+                    ty()
+                ))
+                .into()
+        }
+
+        // The errors are built out of line by functions that are not generic, and the
+        // conversion's own error gets its context there: this is inlined into every native
+        // function once per parameter, and `with_context` on the result here is a call that
+        // returns the converted value through memory, which measured 25 to 75 instructions
+        // per argument.
+        match Self::unpack_value(value) {
+            Ok(Some(x)) => Ok(x),
+            Ok(None) => Err(not_of_type(value, param_name, Self::Type::mismatch)),
+            Err(e) => Err(failed(e, param_name, Self::Type::starlark_type_repr)),
+        }
     }
 }
 
@@ -368,8 +403,8 @@ impl<'v> UnpackValue<'v> for Value<'v> {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(value: ValueOf<'v, Value<'v>>, _get: Value<'v>) -> Result<Self, Infallible> {
-        Ok(value.to_value())
+    fn unpack(read: ValueOfAndGet<'v, Value<'v>>) -> Result<Self, Infallible> {
+        Ok(read.get())
     }
 }
 
@@ -385,8 +420,8 @@ where
     type Error = Infallible;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, T>, get: ValueTyped<'v, T>) -> Result<Self, Infallible> {
-        Ok(get.as_ref())
+    fn unpack(read: ValueOfAndGet<'v, T>) -> Result<Self, Infallible> {
+        Ok(read.get().as_ref())
     }
 }
 
@@ -396,18 +431,27 @@ impl<'v, TLeft: UnpackValue<'v>, TRight: UnpackValue<'v>> UnpackValue<'v>
     type Type = Either<TLeft::Type, TRight::Type>;
     type Error = Either<TLeft::Error, TRight::Error>;
 
-    fn unpack(
-        value: ValueOf<'v, Self::Type>,
-        get: <Self::Type as StarlarkTypeExpr<'v>>::Get,
-    ) -> Result<Self, Self::Error> {
-        let value = value.to_value();
-        match get {
-            Either::Left(left) => TLeft::unpack(ValueOf::new_unchecked(value), left)
-                .map(Either::Left)
-                .map_err(Either::Left),
-            Either::Right(right) => TRight::unpack(ValueOf::new_unchecked(value), right)
+    #[inline]
+    fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> Result<Self, Self::Error> {
+        match read.split() {
+            Either::Left(left) => TLeft::unpack(left).map(Either::Left).map_err(Either::Left),
+            Either::Right(right) => TRight::unpack(right)
                 .map(Either::Right)
                 .map_err(Either::Right),
+        }
+    }
+}
+
+impl<'v, A: StarlarkTypeExpr<'v>, B: StarlarkTypeExpr<'v>> ValueOfAndGet<'v, Either<A, B>> {
+    /// The side of the union that the value was read as: the value as a value of that side, with
+    /// that side's read of it.
+    #[inline(always)]
+    pub fn split(self) -> Either<ValueOfAndGet<'v, A>, ValueOfAndGet<'v, B>> {
+        let value = self.handle().to_value();
+        // A union's `get` gives a side's read of the value it was asked about.
+        match self.get() {
+            Either::Left(left) => Either::Left(ValueOfAndGet::new_unchecked(value, left)),
+            Either::Right(right) => Either::Right(ValueOfAndGet::new_unchecked(value, right)),
         }
     }
 }
@@ -435,10 +479,7 @@ impl<'v, A: StarlarkTypeExpr<'v>, B: StarlarkTypeExpr<'v>> ValueOf<'v, Either<A,
         } else if let Some(b) = ValueOf::<B>::new(value) {
             Ok(Either::Right(b))
         } else {
-            Err(expected_type_error(
-                value,
-                Either::<A, B>::starlark_type_repr,
-            ))
+            Err(expected_type_error(value, Either::<A, B>::mismatch))
         }
     }
 }

@@ -29,8 +29,8 @@ use starlark::values::StarlarkPagable;
 use starlark::values::Trace;
 use starlark::values::ValueOf;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
-use starlark::values::list::ListType;
+use starlark::values::dict::StarlarkDict;
+use starlark::values::list::StarlarkList;
 use starlark::values::string::StarlarkStr;
 
 use crate::dep_only_incompatible_rollout::DepOnlyIncompatibleRollout;
@@ -71,9 +71,9 @@ use crate::dep_only_incompatible_rollout::DepOnlyIncompatibleRollout;
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub struct DepOnlyIncompatibleInfo<'v> {
-    pub custom_soft_errors: ValueOf<'v, DictType<StarlarkStr, DepOnlyIncompatibleRollout<'v>>>,
+    pub custom_soft_errors:
+        ValueOf<'v, StarlarkDict<'v, StarlarkStr, DepOnlyIncompatibleRollout<'v>>>,
 }
 
 #[starlark_module]
@@ -81,7 +81,7 @@ fn dep_only_incompatible_info_creator(globals: &mut GlobalsBuilder) {
     fn DepOnlyIncompatibleInfo<'v>(
         #[starlark(require = named)] custom_soft_errors: ValueOf<
             'v,
-            DictType<StarlarkStr, DepOnlyIncompatibleRollout<'v>>,
+            StarlarkDict<'v, StarlarkStr, DepOnlyIncompatibleRollout<'v>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, DepOnlyIncompatibleInfo<'v>>> {
@@ -131,7 +131,7 @@ impl<'v> DepOnlyIncompatibleInfo<'v> {
         cell_resolver: &CellResolver,
         cell_alias_resolver: &CellAliasResolver,
     ) -> buck2_error::Result<DepOnlyIncompatibleCustomSoftErrors> {
-        let patterns = |patterns: ValueOf<'v, ListType<StarlarkStr>>| {
+        let patterns = |patterns: ValueOf<'v, StarlarkList<'v, StarlarkStr>>| {
             patterns
                 .iter()
                 .map(|pattern| {

@@ -13,3 +13,6 @@
 
 [build]
     execution_platforms = root//:platforms
+
+[project]
+    ignore = .hg

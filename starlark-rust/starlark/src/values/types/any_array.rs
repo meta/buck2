@@ -101,19 +101,6 @@ impl<T: Debug + 'static> Drop for AnyArray<T> {
 // This struct has zero length array of `T`, so check it actually declares it has drop.
 const _: () = assert!(mem::needs_drop::<AnyArray<String>>());
 
-/// Marker trait certifying that `T` has a registered typing vtable entry
-/// for `AnyArray<T>`. Implemented per-`T` by
-/// [`register_any_array!`][crate::register_any_array].
-///
-/// Same orphan-rule workaround as `StarlarkAnyRegistered`.
-pub(crate) trait AnyArrayRegistered: Debug + 'static {
-    /// Typing vtable entry for `AnyArray<Self>`.
-    #[allow(dead_code)] // Only read by the `pagable`-gated `HasTyVTable` impl below.
-    const TY_VTABLE_STATIC: pagable::StaticValue<
-        crate::typing::starlark_value::TyStarlarkValueVTable,
-    >;
-}
-
 // Only ever allocated in frozen heaps (see `AValueAnyArray`), whose contents are not frozen
 // again; the impl is what lets a `ValueTyped<'v, AnyArray<T>>` be a field of a frozen type.
 impl<'v, T: Debug + 'static> Freeze<'v> for AnyArray<T> {
@@ -124,53 +111,8 @@ impl<'v, T: Debug + 'static> Freeze<'v> for AnyArray<T> {
     }
 }
 
-#[cfg(feature = "pagable")]
-impl<T> crate::typing::HasTyVTable for AnyArray<T>
-where
-    T: AnyArrayRegistered,
-{
-    const TY_VTABLE_STATIC: pagable::StaticValue<
-        crate::typing::starlark_value::TyStarlarkValueVTable,
-    > = <T as AnyArrayRegistered>::TY_VTABLE_STATIC;
-}
-
 #[starlark_value(type = "AnyArray")]
-impl<'v, T: AnyArrayRegistered> StarlarkValue<'v> for AnyArray<T> {}
-
-/// Register a typing vtable entry for `AnyArray<T>`.
-#[macro_export]
-macro_rules! register_any_array {
-    ($t:ty) => {
-        const _: () = {
-            $crate::__declare_ty_vtable_static!($crate::values::types::any_array::AnyArray<$t>);
-            impl $crate::values::types::any_array::AnyArrayRegistered for $t {
-                const TY_VTABLE_STATIC: pagable::StaticValue<
-                    $crate::__derive_refs::TyStarlarkValueVTable,
-                > = VTABLE_STATIC;
-            }
-
-            $crate::__starlark_pagable_only! {
-                // Register the deserialization vtable so heap-level ser/de of
-                // `AnyArray<T>` can look up `AValueAnyArray<T>`.
-                $crate::__derive_refs::inventory::submit! {
-                    $crate::__derive_refs::VTableRegistryEntry {
-                        deser_type_id: $crate::__derive_refs::DeserTypeId::of::<
-                            $crate::values::types::any_array::AnyArray<$t>
-                        >(),
-                        vtable: $crate::__derive_refs::AValueVTable::new::<
-                            $crate::__derive_refs::AValueAnyArray<$t>
-                        >(),
-                    }
-                }
-            }
-        };
-    };
-}
-
-// Registrations for types used with `FrozenHeap::alloc_any_slice` inside
-// starlark. External users register their own `T` via `register_any_array!`.
-crate::register_any_array!(crate::eval::runtime::slots::LocalSlotId);
-crate::register_any_array!(crate::eval::bc::stack_ptr::BcSlotOut);
+impl<'v, T: Debug + 'static> StarlarkValue<'v> for AnyArray<T> {}
 
 #[cfg(test)]
 mod tests {
@@ -181,7 +123,6 @@ mod tests {
     use dupe::Dupe;
 
     use crate as starlark;
-    use crate::register_starlark_any;
     use crate::values::FrozenHeap;
     use crate::values::OwnedFrozenHeap;
 
@@ -194,10 +135,6 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
-
-    register_starlark_any!(IncrementOnDrop);
-    register_any_array!(IncrementOnDrop);
-    register_any_array!(i32);
 
     #[test]
     fn test_drop() {
@@ -234,7 +171,6 @@ mod tests {
     }
 
     // Register i32 for use with alloc_any_slice in pagable mode.
-    register_starlark_any!(i32);
 
     #[test]
     fn test_allocation_size() {

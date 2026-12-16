@@ -533,7 +533,7 @@ rules_attributes = {
             trampolines that are used for the test node
         """,
         ),
-        "_providers": attrs.string(default = ""),
+        "_providers": attrs.arg(default = ""),
         "_test_binary_lib": attrs.dep(providers = [ErlangAppInfo], default = "prelude//erlang/common_test/test_binary:test_binary"),
         "_toolchain": attrs.toolchain_dep(default = "toolchains//:erlang-default"),
         "_trampolines": attrs.list(

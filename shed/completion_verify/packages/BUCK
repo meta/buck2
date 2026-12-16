@@ -4,10 +4,16 @@ oncall("build_infra")
 
 download_rpm(
     name = "zsh",
-    rpm_name = "zsh.x86_64",
+    rpm_name = select({
+        "DEFAULT": "zsh.x86_64",
+        "ovr_config//os:linux-arm64": "zsh.aarch64",
+    }),
 )
 
 download_rpm(
     name = "fish",
-    rpm_name = "fish.x86_64",
+    rpm_name = select({
+        "DEFAULT": "fish.x86_64",
+        "ovr_config//os:linux-arm64": "fish.aarch64",
+    }),
 )

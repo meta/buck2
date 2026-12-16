@@ -20,4 +20,6 @@ pub use flow_control::configure_endpoint;
 pub use flow_control::server_builder;
 pub use server::ServerHandle;
 pub use server::spawn_oneshot;
+pub use util::status_from_error;
+pub use util::take_error_tags;
 pub use util::to_tonic;

@@ -14,6 +14,7 @@ import com.android.ide.common.xml.XmlFormatPreferences;
 import com.android.ide.common.xml.XmlFormatStyle;
 import com.android.ide.common.xml.XmlPrettyPrinter;
 import com.android.manifmerger.ManifestMerger2;
+import com.android.manifmerger.ManifestSystemProperty;
 import com.android.manifmerger.MergingReport;
 import com.android.manifmerger.PlaceholderHandler;
 import com.android.utils.ILogger;
@@ -81,6 +82,9 @@ public class GenerateManifest {
       String moduleName,
       ImmutableList<Path> libraryManifestPaths,
       ImmutableMap<String, String> placeholders,
+      SdkVersions defaultSdkVersions,
+      @Nullable String namespace,
+      @Nullable String applicationId,
       Path outManifestPath,
       Path mergeReportPath,
       @Nullable Path preprocessLogPath,
@@ -103,8 +107,24 @@ public class GenerateManifest {
     preprocessLogger.log("Module name: %s\n", moduleName);
     preprocessLogger.log("Library manifests count: %d\n\n", libraryManifestPaths.size());
 
-    // Extract SDK versions from the skeleton manifest
-    SdkVersions sdkVersions = extractSdkVersions(skeletonManifestPath.toFile(), logger);
+    // The skeleton's SDK versions, else the defaults: the versions the binary declares, which
+    // a manifest without <uses-sdk> leaves to the build, as Gradle's minSdk and targetSdk do.
+    SdkVersions skeletonSdkVersions = extractSdkVersions(skeletonManifestPath.toFile(), logger);
+    SdkVersions missingSdkVersions =
+        new SdkVersions(
+            skeletonSdkVersions.getMinSdkVersion() == null
+                ? defaultSdkVersions.getMinSdkVersion()
+                : null,
+            skeletonSdkVersions.getTargetSdkVersion() == null
+                ? defaultSdkVersions.getTargetSdkVersion()
+                : null);
+    SdkVersions sdkVersions =
+        new SdkVersions(
+            firstNonNull(
+                skeletonSdkVersions.getMinSdkVersion(), missingSdkVersions.getMinSdkVersion()),
+            firstNonNull(
+                skeletonSdkVersions.getTargetSdkVersion(),
+                missingSdkVersions.getTargetSdkVersion()));
 
     // Preprocess library manifests to inject targetSdkVersion and minSdkVersion if missing
     String tmpDirEnv = System.getenv("BUCK_SCRATCH_PATH");
@@ -129,6 +149,9 @@ public class GenerateManifest {
             moduleName,
             skeletonManifestPath.toFile(),
             libraryManifestFiles,
+            missingSdkVersions,
+            namespace,
+            applicationId,
             mergeReportPath,
             logger);
 
@@ -175,16 +198,51 @@ public class GenerateManifest {
     return manifest;
   }
 
-  private static MergingReport mergeManifests(
+  /**
+   * Merges the library manifests into the main one. {@code missingSdkVersions} are the SDK versions
+   * the main manifest does not declare, which the merger takes as if it did. {@code namespace}, if
+   * not null, is the package of the merged manifest, as Gradle's {@code namespace} is; the main
+   * manifest then needs no {@code package} attribute. {@code applicationId}, if not null, replaces
+   * that package as Gradle's {@code applicationId} does: the app is installed as it and {@code
+   * ${applicationId}} is replaced with it, while class names stay relative to the namespace.
+   */
+  @VisibleForTesting
+  static MergingReport mergeManifests(
       String moduleName,
       File mainManifestFile,
       List<File> libraryManifestFiles,
+      SdkVersions missingSdkVersions,
+      @Nullable String namespace,
+      @Nullable String applicationId,
       Path mergeReportPath,
-      ILogger logger) {
+      ILogger logger)
+      throws IOException {
     try {
       ManifestMerger2.Invoker manifestInvoker =
           ManifestMerger2.newMerger(
               mainManifestFile, logger, ManifestMerger2.MergeType.APPLICATION);
+      String classPackage = namespace;
+      if (classPackage == null && applicationId != null) {
+        classPackage =
+            Strings.emptyToNull(
+                DefaultAndroidManifestReader.forPath(mainManifestFile.toPath()).getPackage());
+      }
+      if (classPackage != null) {
+        manifestInvoker.setNamespace(classPackage);
+      }
+      String packageName = applicationId != null ? applicationId : namespace;
+      if (packageName != null) {
+        manifestInvoker.setOverride(ManifestSystemProperty.Document.PACKAGE, packageName);
+      }
+      String minSdkVersion = missingSdkVersions.getMinSdkVersion();
+      if (minSdkVersion != null) {
+        manifestInvoker.setOverride(ManifestSystemProperty.UsesSdk.MIN_SDK_VERSION, minSdkVersion);
+      }
+      String targetSdkVersion = missingSdkVersions.getTargetSdkVersion();
+      if (targetSdkVersion != null) {
+        manifestInvoker.setOverride(
+            ManifestSystemProperty.UsesSdk.TARGET_SDK_VERSION, targetSdkVersion);
+      }
       if (!APKModule.isRootModule(moduleName)) {
         manifestInvoker.setPlaceHolderValue("split", moduleName);
       } else {
@@ -488,6 +546,11 @@ public class GenerateManifest {
       preprocessLogger.log("  -> Using original manifest\n");
     }
     return originalFile;
+  }
+
+  @Nullable
+  private static String firstNonNull(@Nullable String first, @Nullable String second) {
+    return first != null ? first : second;
   }
 
   /**

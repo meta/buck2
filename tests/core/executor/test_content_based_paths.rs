@@ -418,9 +418,7 @@ async fn test_download_with_content_based_path_and_no_metadata(buck: &Buck) {
     );
 }
 
-// The offline build reads the cache the traced build left behind, at paths nothing leases, as
-// the tooling that archives the cache does; strict leases would take them off disk first.
-#[buck_test(strict_leases = false, meta_only = "remote execution")]
+#[buck_test(meta_only = "remote execution")]
 async fn test_offline_cas_artifact_with_content_based_path(buck: &Buck) -> anyhow::Result<()> {
     hg_init(buck.cwd()).await?;
 
@@ -451,8 +449,7 @@ async fn test_offline_cas_artifact_with_content_based_path(buck: &Buck) -> anyho
     Ok(())
 }
 
-// As above: the offline build reads the cache the traced build left at unleased paths.
-#[buck_test(strict_leases = false)]
+#[buck_test]
 async fn test_offline_download_with_content_based_path(buck: &Buck) -> anyhow::Result<()> {
     let content = archive()?;
     let server = StaticHttpServer::start([("/archive", content.clone())]).await?;

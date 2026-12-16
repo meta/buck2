@@ -32,7 +32,6 @@ use crate::attrs::inspect_options::AttrInspectOptions;
 use crate::nodes::targets_map::TargetsMap;
 use crate::nodes::unconfigured::TargetNode;
 use crate::nodes::unconfigured::TargetNodeRef;
-use crate::super_package::SuperPackage;
 
 /// Heuristic to determine if a target is generated or not, used for UI things.
 ///
@@ -252,7 +251,6 @@ pub struct EvaluationResult {
     /// its own cell, so we don't need a full ImportPath here.
     buildfile_path: Arc<BuildFilePath>,
     imports: Vec<ImportPath>,
-    super_package: SuperPackage,
     targets: TargetsMap,
     #[pagable(discard = "None")]
     pub starlark_profile: Option<Arc<dyn StarlarkProfileDataAndStatsDyn>>,
@@ -264,18 +262,38 @@ impl EvaluationResult {
     pub fn new(
         buildfile_path: Arc<BuildFilePath>,
         imports: Vec<ImportPath>,
-        super_package: SuperPackage,
         targets: TargetsMap,
     ) -> Self {
         Self {
             buildfile_path,
             imports,
-            super_package,
             targets,
             // This is populated later when `Evaluator` is finalized.
             starlark_profile: None,
             starlark_peak_allocated_bytes: 0,
         }
+    }
+
+    /// Whether evaluating the build file again gave the same targets and imports.
+    /// Peak memory is not compared.
+    pub fn same_result(&self, other: &EvaluationResult) -> bool {
+        let EvaluationResult {
+            buildfile_path,
+            imports,
+            targets,
+            starlark_profile,
+            starlark_peak_allocated_bytes: _,
+        } = self;
+        // A profile belongs to one evaluation, so a result that carries one equals no other.
+        // The cost: while a package is profiled, each evaluation of its build file counts as
+        // changed, and so does the first one after, and whatever reads the result is computed
+        // again.
+        if starlark_profile.is_some() || other.starlark_profile.is_some() {
+            return false;
+        }
+        *buildfile_path == other.buildfile_path
+            && *imports == other.imports
+            && targets.same_targets(&other.targets)
     }
 
     pub fn buildfile_path(&self) -> &Arc<BuildFilePath> {
@@ -292,10 +310,6 @@ impl EvaluationResult {
 
     pub fn imports(&self) -> &[ImportPath] {
         &self.imports
-    }
-
-    pub fn super_package(&self) -> &SuperPackage {
-        &self.super_package
     }
 
     pub fn get_target<'a>(&'a self, name: &TargetNameRef) -> Option<TargetNodeRef<'a>> {

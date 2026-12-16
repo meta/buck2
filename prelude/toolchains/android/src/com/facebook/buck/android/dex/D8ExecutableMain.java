@@ -23,17 +23,20 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.io.MoreFiles;
 import com.google.common.io.RecursiveDeleteOption;
+import com.google.common.primitives.UnsignedBytes;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.List;
@@ -98,6 +101,10 @@ public class D8ExecutableMain {
   @Nullable
   private String minSdkVersionString = null;
 
+  /** The jars of the desugared library, when the app uses core library desugaring. */
+  @Option(name = "--desugared-lib")
+  private List<String> desugaredLibraryJars = new ArrayList<>();
+
   @Option(name = "--weight-estimate-path")
   @Nullable
   private String weightEstimateOutput = null;
@@ -115,8 +122,9 @@ public class D8ExecutableMain {
   private String refCountOutput = null;
 
   /**
-   * Also write each class's ref counts to the ref count file, for a library over a 64K limit. This
-   * dexes the library a second time, one class at a time.
+   * Also write each class's ref counts to the ref count file, for a library over a 64K limit. With
+   * --file-per-class-file the counts come from the class-file dex units; without it, this dexes the
+   * library a second time, one class at a time.
    */
   @Option(name = "--class-ref-counts")
   private boolean classRefCounts = false;
@@ -166,6 +174,10 @@ public class D8ExecutableMain {
   @Option(name = "--secondary-dex-canary-class-name")
   @Nullable
   private String secondaryDexCanaryClassName = null;
+
+  @Option(name = "--synthesize-canary-class-name")
+  @Nullable
+  private String synthesizeCanaryClassName = null;
 
   private static final String DEX_JAR_SUFFIX = ".dex.jar";
 
@@ -259,6 +271,7 @@ public class D8ExecutableMain {
 
     Optional<Integer> minSdkVersion =
         Optional.ofNullable(minSdkVersionString).map(Integer::parseInt);
+    Optional<String> desugaredLibraryConfiguration = readDesugaredLibraryConfiguration();
     Optional<Path> weightEstimatePath = Optional.ofNullable(weightEstimateOutput).map(Paths::get);
     Optional<Path> classNamesPath = Optional.ofNullable(classNamesOutput).map(Paths::get);
     Optional<Path> syntheticContextsPath =
@@ -276,6 +289,10 @@ public class D8ExecutableMain {
             ? Files.createTempDirectory(scratchDir, "dexTmpDir")
             : outputPath;
 
+    Optional<byte[]> canaryClassBytes =
+        Optional.ofNullable(synthesizeCanaryClassName)
+            .map(name -> CanaryUtils.createCanaryClassByteCode(name.replace('.', '/')));
+
     try {
       D8Output d8InternalData =
           selectedClassNamesPath.isPresent()
@@ -287,7 +304,9 @@ public class D8ExecutableMain {
                   selectedClassNamesPath.get(),
                   Paths.get(androidJar),
                   classpathFiles,
-                  minSdkVersion)
+                  minSdkVersion,
+                  canaryClassBytes,
+                  desugaredLibraryConfiguration)
               : D8Utils.runD8Command(
                   new D8Utils.D8DiagnosticsHandler(),
                   d8Output,
@@ -296,12 +315,14 @@ public class D8ExecutableMain {
                   primaryDexClassNamesPath,
                   Paths.get(androidJar),
                   classpathFiles,
-                  minSdkVersion);
+                  minSdkVersion,
+                  canaryClassBytes,
+                  desugaredLibraryConfiguration);
 
       Collection<String> referencedResources = d8InternalData.getResources();
       Collection<String> writtenClassDescriptors = d8InternalData.getWrittenClassDescriptors();
 
-      if (d8Output.endsWith(DEX_JAR_SUFFIX)) {
+      if (d8Output.endsWith(DEX_JAR_SUFFIX) && !filePerClassFile) {
         ZipScrubber.scrubZip(d8Output);
       }
 
@@ -372,22 +393,39 @@ public class D8ExecutableMain {
         // AARs). In that case, writing "0 0 0" is correct -- the library contributes no
         // method/field/type refs to any dex file.
         if (outputPath.toString().endsWith(DEX_JAR_SUFFIX)) {
-          try (ZipFile dexJar = new ZipFile(outputPath.toFile())) {
-            DexRefCounts jarCounts = readDexRefCountsFromJar(dexJar);
-            methodRefCount = jarCounts.methodIds;
-            fieldRefCount = jarCounts.fieldIds;
-            typeRefCount = jarCounts.typeIds;
+          if (filePerClassFile) {
+            for (DexUnitInfo unit : d8InternalData.getDexUnits().values()) {
+              methodRefCount += unit.getMethodRefs();
+              fieldRefCount += unit.getFieldRefs();
+              typeRefCount += unit.getTypeRefs();
+            }
+          } else {
+            try (ZipFile dexJar = new ZipFile(outputPath.toFile())) {
+              DexRefCounts jarCounts = readDexRefCountsFromJar(dexJar);
+              methodRefCount = jarCounts.methodIds;
+              fieldRefCount = jarCounts.fieldIds;
+              typeRefCount = jarCounts.typeIds;
+            }
           }
           if (wantsClassRefCounts(
               classRefCounts,
               new DexRefCounts(methodRefCount, fieldRefCount, typeRefCount),
               d8InternalData.getSyntheticToSynthesizingContext())) {
-            Path perClassDexDir = Files.createTempDirectory(scratchDir, "dexFilePerClass");
-            try {
-              dexEachClass(perClassDexDir, filesToDex, classpathFiles, minSdkVersion);
-              classLines = getClassRefCountLines(perClassDexDir);
-            } finally {
-              MoreFiles.deleteRecursively(perClassDexDir, RecursiveDeleteOption.ALLOW_INSECURE);
+            if (filePerClassFile) {
+              classLines = toClassRefCountLines(d8InternalData.getDexUnits());
+            } else {
+              Path perClassDexDir = Files.createTempDirectory(scratchDir, "dexFilePerClass");
+              try {
+                dexEachClass(
+                    perClassDexDir,
+                    filesToDex,
+                    classpathFiles,
+                    minSdkVersion,
+                    desugaredLibraryConfiguration);
+                classLines = getClassRefCountLines(perClassDexDir);
+              } finally {
+                MoreFiles.deleteRecursively(perClassDexDir, RecursiveDeleteOption.ALLOW_INSECURE);
+              }
             }
           }
         } else if (outputPath.toString().endsWith(".dex")) {
@@ -462,7 +500,7 @@ public class D8ExecutableMain {
                 d8InternalData.getDexUnits(),
                 sourceClassWeights,
                 weightFactor == null ? 1 : Integer.parseInt(weightFactor));
-        D8Utils.writeDexUnitMetadata(outputPath, unitLines);
+        D8Utils.writeDexUnitArchive(outputPath, d8InternalData.getDexUnitPayloads(), unitLines);
         if (dexUnitsOutput != null) {
           Files.write(Paths.get(dexUnitsOutput), unitLines);
         }
@@ -552,7 +590,8 @@ public class D8ExecutableMain {
       Path perClassDexDir,
       ImmutableSet<Path> filesToDex,
       ImmutableSet<Path> classpathFiles,
-      Optional<Integer> minSdkVersion)
+      Optional<Integer> minSdkVersion,
+      Optional<String> desugaredLibraryConfiguration)
       throws CompilationFailedException, IOException {
     D8Utils.runD8Command(
         new D8Utils.D8DiagnosticsHandler(),
@@ -565,7 +604,13 @@ public class D8ExecutableMain {
         Optional.empty(),
         Paths.get(androidJar),
         classpathFiles,
-        minSdkVersion);
+        minSdkVersion,
+        desugaredLibraryConfiguration);
+  }
+
+  private Optional<String> readDesugaredLibraryConfiguration() throws IOException {
+    return DesugaredLibrary.readConfiguration(
+        desugaredLibraryJars.stream().map(Paths::get).collect(ImmutableList.toImmutableList()));
   }
 
   /**
@@ -598,6 +643,37 @@ public class D8ExecutableMain {
         counts = readDexRefCounts(is);
       }
       lines.add(counts.methodIds + " " + counts.fieldIds + " " + counts.typeIds + " " + className);
+    }
+    return lines.build();
+  }
+
+  /**
+   * Returns the lines of {@link #getClassRefCountLines} from D8's class-file dex units. Both come
+   * from the same D8 compilation: a unit holds a class with its companions, the same group that
+   * dexing each class writes to one file, so its header counts are the counts of that file. Returns
+   * no lines when a class name holds a space, as the line could not be read back.
+   */
+  static ImmutableList<String> toClassRefCountLines(Map<String, DexUnitInfo> units) {
+    List<String> owners = new ArrayList<>(units.keySet());
+    // getClassRefCountLines orders the lines by "<class>.dex" path, which sorts by UTF-8 bytes.
+    owners.sort(
+        Comparator.comparing(
+            (String owner) -> (owner + ".dex").getBytes(StandardCharsets.UTF_8),
+            UnsignedBytes.lexicographicalComparator()));
+    ImmutableList.Builder<String> lines = ImmutableList.builder();
+    for (String owner : owners) {
+      if (owner.codePoints().anyMatch(c -> Character.isWhitespace(c) || Character.isSpaceChar(c))) {
+        return ImmutableList.of();
+      }
+      DexUnitInfo unit = Objects.requireNonNull(units.get(owner));
+      lines.add(
+          unit.getMethodRefs()
+              + " "
+              + unit.getFieldRefs()
+              + " "
+              + unit.getTypeRefs()
+              + " "
+              + owner);
     }
     return lines.build();
   }

@@ -72,28 +72,32 @@ _CONTENT_HASH_PLACEHOLDER: str = "/output_artifacts/"
 
 
 def create_pyc_hash_dict(args: argparse.Namespace) -> dict[str, str]:
-    """Construct a map of bytecode artifact path prefixes to content hashes."""
+    """Map placeholder bytecode output roots to their resolved paths."""
     pyc_hash_dict: dict[str, str] = {}
-    pattern = re.compile(r"(.*)/([a-fA-F0-9]{16})/bytecode_UNCHECKED_HASH")
+    pattern = re.compile(r"(.*)/([a-fA-F0-9]{16})/(bytecode_[^/]*CHECKED_HASH)")
     for bytecode_artifact in args.bytecode_artifacts:
         with open(bytecode_artifact) as f:
             for line in f:
-                match = pattern.search(line)
+                match = pattern.search(line.strip())
                 if match:
-                    prefix = match.group(1)
-                    content_hash = match.group(2)
-                    pyc_hash_dict[prefix] = content_hash
+                    prefix, content_hash, basename = match.groups()
+                    placeholder = f"{prefix}/output_artifacts/{basename}"
+                    resolved = f"{prefix}/{content_hash}/{basename}"
+                    pyc_hash_dict[placeholder] = resolved
     return pyc_hash_dict
 
 
 def replace_pyc_hash_placeholder(path: str, pyc_hash_dict: dict[str, str]) -> str:
-    """Replace the placeholder string in a bytecode artifact path with the actual content hash."""
-    if _CONTENT_HASH_PLACEHOLDER in path:
-        prefix = path.split(_CONTENT_HASH_PLACEHOLDER)[0]
-        content_hash = pyc_hash_dict.get(prefix)
-        if content_hash:
-            path = path.replace(_CONTENT_HASH_PLACEHOLDER, f"/{content_hash}/")
-    return path
+    """Resolve a bytecode output root while preserving the path below it."""
+    prefix, placeholder, remainder = path.partition(_CONTENT_HASH_PLACEHOLDER)
+    if not placeholder:
+        return path
+    basename, separator, relative = remainder.partition("/")
+    output_root = f"{prefix}{placeholder}{basename}"
+    resolved = pyc_hash_dict.get(output_root)
+    if resolved is None:
+        return path
+    return f"{resolved}{separator}{relative}"
 
 
 def parse_args() -> argparse.Namespace:
@@ -283,9 +287,8 @@ def _lexists(path: Path) -> bool:
 def create_modules_dir(args: argparse.Namespace) -> None:
     args.modules_dir.mkdir(parents=True, exist_ok=True)
 
-    # Build a mapping of content-based path prefixes to resolved content hashes.
-    # This is used to replace placeholder "/output_artifacts/" paths in bytecode
-    # manifest entries with their actual content-hashed paths.
+    # Build a mapping from placeholder bytecode output roots to their resolved
+    # content-based paths for entries in the bytecode manifests.
     pyc_hash_dict = create_pyc_hash_dict(args)
 
     # Mapping of destination files -> the symlink target (e.g. "../foo")

@@ -19,7 +19,7 @@ pub struct BuckOut {
         buckconfig_fallback = "buck2.create_unhashed_links",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     unhashed_links: Option<bool>,
 }

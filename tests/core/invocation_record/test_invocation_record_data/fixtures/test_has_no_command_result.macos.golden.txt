@@ -1,0 +1,11 @@
+# This file is @generated, regenerate by re-running test with `-- --env BUCK2_UPDATE_GOLDEN=1` appended to the test command
+
+[<TIMESTAMP>] Buck UI: https://www.internalfb.com/buck2/<UUID>
+BUILD FAILED
+Command failed: Buck daemon event bus encountered an error, the root cause (if available) is displayed above this message.
+
+Caused by:
+    0: Buck2 daemon was killed with SIGKILL. `buck2 kill` of an unresponsive daemon, `buck2 killall` and `kill -9` do that. macOS can also kill a process that way when it runs out of swap
+    1: code: 'Unknown error', message: "h2 protocol error: error reading a body from connection", source: hyper::Error(Body, Error { kind: Io(Custom { kind: BrokenPipe, error: "stream closed because of a broken pipe" }) })
+    2: error reading a body from connection
+    3: stream closed because of a broken pipe

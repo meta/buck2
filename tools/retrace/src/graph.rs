@@ -22,8 +22,9 @@
 //! both representations for independent structural checks.
 //!
 //! Row parsing avoids `serde_json::Value` entirely: rows are scanned by
-//! hand straight into interned ids (fb4a's graph is 2.5 GB / 46.6M
-//! edges). The single header is rare, so it falls back to `serde_json`.
+//! hand straight into interned ids (the graph of one large mobile app is
+//! 2.5 GB / 46.6M edges). The single header is rare, so it falls back to
+//! `serde_json`.
 //!
 //! Row grammar: a row is a JSON object. A line that is not JSON is a
 //! dropped line, and dropped lines are told apart by position: those
@@ -174,6 +175,134 @@ impl Rows {
     }
 }
 
+/// What a [`NameIndex`] keeps for one name.
+#[derive(Clone, Copy)]
+struct Named {
+    id: u32,
+    /// The earliest batch of the file that has added the name, counted from the start of the
+    /// file. Only a scan by several threads reads it.
+    met_in: u32,
+}
+
+/// Target names to their IDs.
+///
+/// A scan by one thread keeps one map. A scan by several threads spreads the names over
+/// [`NameIndex::SPREAD`] maps by a hash of the name, so that each thread can add names to a
+/// different map at the same moment.
+pub struct NameIndex {
+    maps: Vec<FxHashMap<Arc<str>, Named>>,
+}
+
+impl NameIndex {
+    /// How many maps the threads of one scan share. A power of two.
+    const SPREAD: usize = 256;
+
+    fn single() -> Self {
+        Self {
+            maps: vec![FxHashMap::default()],
+        }
+    }
+
+    /// Which of `maps` maps holds `name`. `maps` is a power of two greater than one.
+    fn map_among(name: &str, maps: usize) -> usize {
+        use std::hash::Hasher as _;
+
+        // Each map places its entries by its own hash of the name. Starting this one from
+        // another state keeps the two apart: were they the same bits, the names of one map
+        // would all start their search in the same few places of its table.
+        let mut hasher = fxhash::FxHasher::default();
+        hasher.write_u64(0x9e37_79b9_7f4a_7c15);
+        hasher.write(name.as_bytes());
+        (hasher.finish() >> (u64::BITS - maps.trailing_zeros())) as usize
+    }
+
+    fn map_of(&self, name: &str) -> usize {
+        match self.maps.len() {
+            1 => 0,
+            maps => Self::map_among(name, maps),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<u32> {
+        self.maps[self.map_of(name)].get(name).map(|named| named.id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.maps.iter().map(FxHashMap::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.maps.iter().all(FxHashMap::is_empty)
+    }
+
+    fn insert(&mut self, name: Arc<str>, id: u32) {
+        let map = self.map_of(&name);
+        self.maps[map].insert(name, Named { id, met_in: 0 });
+    }
+
+    fn remove(&mut self, name: &str) {
+        let map = self.map_of(name);
+        self.maps[map].remove(name);
+    }
+
+    /// Gives every name the ID `renumbered` has for its present one, and forgets the names it
+    /// has none for.
+    fn renumber(&mut self, renumbered: impl Fn(u32) -> Option<u32>) {
+        for map in &mut self.maps {
+            map.retain(|_, named| match renumbered(named.id) {
+                Some(id) => {
+                    named.id = id;
+                    true
+                }
+                None => false,
+            });
+        }
+    }
+
+    /// Every name with its ID, in the order of the names.
+    fn sorted(&self) -> Vec<(&str, u32)> {
+        let mut names: Vec<(&str, u32)> = self
+            .maps
+            .iter()
+            .flatten()
+            .map(|(name, named)| (&**name, named.id))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// The name as the index holds it, with its ID.
+    #[cfg(test)]
+    fn held(&self, name: &str) -> Option<(&Arc<str>, u32)> {
+        self.maps[self.map_of(name)]
+            .get_key_value(name)
+            .map(|(name, named)| (name, named.id))
+    }
+}
+
+/// Two indexes are equal where they give the same names the same IDs, however many maps each
+/// spreads them over.
+impl PartialEq for NameIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && self
+                .maps
+                .iter()
+                .flatten()
+                .all(|(name, named)| other.get(name) == Some(named.id))
+    }
+}
+
+impl Eq for NameIndex {}
+
+/// The names in their own order: the order the maps hold them in differs from one scan of a
+/// file to the next.
+impl std::fmt::Debug for NameIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.sorted()).finish()
+    }
+}
+
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Graph {
@@ -181,7 +310,7 @@ pub struct Graph {
     /// interned target names (row targets AND dep references)
     pub targets: Vec<Arc<str>>,
     /// name -> target id
-    pub index: FxHashMap<Arc<str>, u32>,
+    pub index: NameIndex,
     /// target i appeared as some row's `"t"`; a dep reference alone
     /// does not set this
     pub is_key: Vec<bool>,
@@ -229,7 +358,7 @@ pub struct Graph {
 
 impl Graph {
     pub fn id(&self, name: &str) -> Option<u32> {
-        self.index.get(name).copied()
+        self.index.get(name)
     }
 
     pub fn n_targets(&self) -> usize {
@@ -452,13 +581,20 @@ enum RowErr {
 
 struct Interner {
     targets: Vec<Arc<str>>,
-    index: FxHashMap<Arc<str>, u32>,
+    index: NameIndex,
 }
 
 impl Interner {
+    fn new() -> Self {
+        Self {
+            targets: Vec::new(),
+            index: NameIndex::single(),
+        }
+    }
+
     #[inline]
     fn get_or(&mut self, s: &str) -> u32 {
-        if let Some(&i) = self.index.get(s) {
+        if let Some(i) = self.index.get(s) {
             return i;
         }
         let i = self.targets.len() as u32;
@@ -765,10 +901,7 @@ impl GraphRows {
         let mut rows = Rows::default();
         rows.off.push(0);
         Self {
-            it: Interner {
-                targets: Vec::new(),
-                index: FxHashMap::default(),
-            },
+            it: Interner::new(),
             rows,
             meta: None,
             dropped_interior: 0,
@@ -875,16 +1008,123 @@ fn parse_graph_header(path: &str, b: &[u8], meta: &mut Option<GraphMeta>) -> any
     Ok(true)
 }
 
+/// Where a row's dependencies end among all those read so far, as the row table keeps it.
+fn end_of_row(path: &str, dependencies: usize) -> anyhow::Result<u32> {
+    u32::try_from(dependencies).map_err(|_| {
+        anyhow::anyhow!(
+            "{path}: more than {} dependency edges — the CSR uses u32 offsets; \
+             this is far past any real build and almost certainly a corrupt file",
+            u32::MAX
+        )
+    })
+}
+
+/// The rows of a graph that is in no file, handed over by what would have written them.
+///
+/// It holds what a scan of the written file would have read: the header line as text, and
+/// the rows with their names numbered in the order the file would have shown them. The
+/// graph is then made by the second half of the loader, as for a file.
+pub(crate) struct UnwrittenRows {
+    path: String,
+    header: Vec<u8>,
+    scanned: GraphRows,
+    /// The loader's number for each of the writer's numbers that a row has shown.
+    numbers: Vec<u32>,
+    started: Instant,
+}
+
+impl UnwrittenRows {
+    const NOT_SHOWN: u32 = u32::MAX;
+
+    /// `path` stands where the path of the file would. `header` is the header line the
+    /// file would start with. The writer's numbers for its names are all below `names`,
+    /// and it has `rows` rows to give that hold `edges` dependencies between them.
+    pub(crate) fn new(
+        path: &str,
+        header: Vec<u8>,
+        names: usize,
+        (rows, edges): (usize, usize),
+    ) -> Self {
+        let mut scanned = GraphRows::new();
+        scanned.rows.t.reserve_exact(rows);
+        scanned.rows.j.reserve_exact(rows);
+        scanned.rows.off.reserve_exact(rows);
+        scanned.rows.deps.reserve_exact(edges);
+        Self {
+            path: path.to_owned(),
+            header,
+            scanned,
+            numbers: vec![Self::NOT_SHOWN; names],
+            started: Instant::now(),
+        }
+    }
+
+    fn number<'a>(&mut self, theirs: u32, name: &impl Fn(u32) -> &'a str) -> anyhow::Result<u32> {
+        let number = self
+            .numbers
+            .get_mut(theirs as usize)
+            .with_context(|| format!("{}: a row names a target that has no name", self.path))?;
+        if *number == Self::NOT_SHOWN {
+            // By name, as a scan of the file does: two of the writer's numbers that have
+            // one name are one target.
+            *number = self.scanned.it.get_or(name(theirs));
+        }
+        Ok(*number)
+    }
+
+    /// The row that follows those given so far: `target` depends on `dependencies`, in
+    /// that order, and is a join where `join` says so. `name` gives the name of one of the
+    /// writer's numbers.
+    pub(crate) fn row<'a>(
+        &mut self,
+        target: u32,
+        dependencies: &[u32],
+        join: bool,
+        name: &impl Fn(u32) -> &'a str,
+    ) -> anyhow::Result<()> {
+        // A row is written as `{"d":[...],"t":"..."}`, its dependencies before its target,
+        // and the names are numbered in the order the file shows them.
+        for &dependency in dependencies {
+            let number = self.number(dependency, name)?;
+            self.scanned.rows.deps.push(number);
+        }
+        let target = self.number(target, name)?;
+        self.scanned.rows.t.push(target);
+        self.scanned.rows.j.push(join);
+        let end = end_of_row(&self.path, self.scanned.rows.deps.len())?;
+        self.scanned.rows.off.push(end);
+        Ok(())
+    }
+
+    /// The graph, or why the rows do not make one: what loading the written file would
+    /// have given. `check` is asked now and then whether to go on.
+    pub(crate) fn into_graph<F: Fn() -> anyhow::Result<()>>(
+        mut self,
+        opts: GraphLoadOpts,
+        check: &F,
+    ) -> anyhow::Result<Graph> {
+        drop(self.numbers);
+        let is_header = parse_graph_header(&self.path, &self.header, &mut self.scanned.meta)?;
+        anyhow::ensure!(is_header, "{}: the graph's header is not JSON", self.path);
+        graph_from_rows(
+            &self.path,
+            self.scanned,
+            opts,
+            check,
+            // rows that were never text have no lines to drop
+            &mut |_, _| {},
+            self.started,
+        )
+    }
+}
+
 fn scan_rows_serial<R: BufRead, F: Fn() -> anyhow::Result<()>>(
     rd: &mut R,
     path: &str,
     need_deps: bool,
     check: &F,
 ) -> anyhow::Result<GraphRows> {
-    let mut it = Interner {
-        targets: Vec::new(),
-        index: FxHashMap::default(),
-    };
+    let mut it = Interner::new();
     let mut rows = Rows::default();
     rows.off.push(0);
     let mut meta: Option<GraphMeta> = None;
@@ -976,14 +1216,7 @@ fn scan_rows_serial<R: BufRead, F: Fn() -> anyhow::Result<()>>(
                 rows.j.push(j_flag);
                 rows.deps.extend_from_slice(&dbuf);
                 rows.deps.extend_from_slice(&obuf);
-                let Ok(off) = u32::try_from(rows.deps.len()) else {
-                    anyhow::bail!(
-                        "{path}: more than {} dependency edges — the CSR uses u32 offsets; \
-                         this is far past any real build and almost certainly a corrupt file",
-                        u32::MAX
-                    );
-                };
-                rows.off.push(off);
+                rows.off.push(end_of_row(path, rows.deps.len())?);
             }
         }
     }
@@ -1079,15 +1312,59 @@ fn load_graph_checked<F: Fn() -> anyhow::Result<()>>(
     load_graph_with_workers(path, opts, check, crate::parallelism::graph_workers())
 }
 
+/// What a load has to say about the lines of its file that are not JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DroppedLines {
+    pub(crate) dropped: u64,
+    pub(crate) interior: u64,
+}
+
+/// Loads a graph while its trace is being read. `stop` ends the load early. What the load
+/// would print about dropped lines is handed back instead, for [`dropped_line_notice`] to
+/// print once the trace is known to be good: a load on its own prints it before its
+/// refusals, so it is handed back beside a refusal too.
+pub(crate) fn load_graph_beside_trace(
+    path: &str,
+    opts: GraphLoadOpts,
+    workers: usize,
+    stop: &AtomicBool,
+) -> (anyhow::Result<Graph>, Option<DroppedLines>) {
+    let mut noted = None;
+    let graph = load_graph_noting(
+        path,
+        opts,
+        || {
+            anyhow::ensure!(!stop.load(Ordering::Relaxed), "graph load stopped");
+            Ok(())
+        },
+        workers,
+        &mut |dropped, interior| noted = Some(DroppedLines { dropped, interior }),
+    );
+    (graph, noted)
+}
+
 fn load_graph_with_workers<F: Fn() -> anyhow::Result<()>>(
     path: &str,
     opts: GraphLoadOpts,
     check: F,
     workers: usize,
 ) -> anyhow::Result<Graph> {
+    load_graph_noting(path, opts, check, workers, &mut |dropped, interior| {
+        dropped_line_notice(path, dropped, interior)
+    })
+}
+
+/// `note` is given the count of dropped lines, and of those inside the file, at the point
+/// where a load that is not quiet prints its notice about them.
+fn load_graph_noting<F: Fn() -> anyhow::Result<()>>(
+    path: &str,
+    opts: GraphLoadOpts,
+    check: F,
+    workers: usize,
+    note: &mut dyn FnMut(u64, u64),
+) -> anyhow::Result<Graph> {
     let GraphLoadOpts {
         need_deps,
-        quiet,
         max_input_bytes,
         ..
     } = opts;
@@ -1102,14 +1379,7 @@ fn load_graph_with_workers<F: Fn() -> anyhow::Result<()>>(
     }
     let mut rd = std::io::BufReader::with_capacity(1 << 20, f);
 
-    let GraphRows {
-        mut it,
-        mut rows,
-        meta,
-        dropped_interior,
-        pending_drops,
-        bad_rows,
-    } = if workers == 0 {
+    let scanned = if workers == 0 {
         scan_rows_serial(&mut rd, path, need_deps, &check)?
     } else {
         parallel::scan(
@@ -1120,6 +1390,33 @@ fn load_graph_with_workers<F: Fn() -> anyhow::Result<()>>(
             &check,
         )?
     };
+    graph_from_rows(path, scanned, opts, &check, note, t_start)
+}
+
+/// The graph of the rows that were read. This is the second half of loading a graph, whatever
+/// its rows were read from: it says which names are defined and which are only referred to,
+/// refuses what the contract refuses, and lays the dependencies out target by target.
+///
+/// `note` is as for [`load_graph_noting`], and `t_start` is when the load began.
+fn graph_from_rows<F: Fn() -> anyhow::Result<()>>(
+    path: &str,
+    scanned: GraphRows,
+    opts: GraphLoadOpts,
+    check: &F,
+    note: &mut dyn FnMut(u64, u64),
+    t_start: Instant,
+) -> anyhow::Result<Graph> {
+    let GraphLoadOpts {
+        need_deps, quiet, ..
+    } = opts;
+    let GraphRows {
+        mut it,
+        mut rows,
+        meta,
+        dropped_interior,
+        pending_drops,
+        bad_rows,
+    } = scanned;
 
     // Both scanners must fit the shared ID space before any ID is used.
     check_target_count(path, it.targets.len())?;
@@ -1130,7 +1427,7 @@ fn load_graph_with_workers<F: Fn() -> anyhow::Result<()>>(
     let torn_tail = pending_drops;
     let dropped = dropped_interior + torn_tail;
     if !quiet {
-        dropped_line_notice(path, dropped, dropped_interior);
+        note(dropped, dropped_interior);
     }
 
     let mut nt = it.targets.len();
@@ -1205,11 +1502,8 @@ fn load_graph_with_workers<F: Fn() -> anyhow::Result<()>>(
             i += 1;
             keep
         });
-        it.index.retain(|_, id| {
-            let next = remap[*id as usize];
-            *id = next;
-            next != u32::MAX
-        });
+        it.index
+            .renumber(|id| Some(remap[id as usize]).filter(|&next| next != u32::MAX));
         for id in rows.t.iter_mut().chain(rows.deps.iter_mut()) {
             *id = remap[*id as usize];
         }
@@ -1291,7 +1585,7 @@ fn load_graph_with_workers<F: Fn() -> anyhow::Result<()>>(
         (succ_off, succs)
     };
 
-    let (targets_in_cycles, cycle_samples) = find_cycles(&pred_off, &preds, &it.targets, &check)?;
+    let (targets_in_cycles, cycle_samples) = find_cycles(&pred_off, &preds, &it.targets, check)?;
     if targets_in_cycles > 0 && need_deps && !opts.repair_cycles {
         anyhow::bail!(
             "{path}: {targets_in_cycles} target(s) lie on a dependency cycle; a build graph is \
@@ -1423,14 +1717,89 @@ mod tests {
             let graph = load_graph_with_workers(&path, QUIET, || Ok(()), workers)
                 .expect("should load shared graph names");
             for name in &graph.targets {
-                let (key, &id) = graph
+                let (key, id) = graph
                     .index
-                    .get_key_value(name.as_ref())
+                    .held(name.as_ref())
                     .expect("should find every interned name in the index");
                 assert!(Arc::ptr_eq(name, key));
                 assert!(Arc::ptr_eq(name, &graph.targets[id as usize]));
             }
         }
+    }
+
+    #[test]
+    fn a_name_index_is_the_same_mapping_however_many_maps_hold_it() {
+        let names: Vec<Arc<str>> = (0..2000)
+            .map(|i| Arc::from(format!("cell//pkg{}:t{i} (compile)", i % 13)))
+            .collect();
+        let mut single = NameIndex::single();
+        let mut spread = NameIndex {
+            maps: (0..NameIndex::SPREAD)
+                .map(|_| FxHashMap::default())
+                .collect(),
+        };
+        assert!(single.is_empty() && spread.is_empty());
+        for (id, name) in names.iter().enumerate() {
+            single.insert(name.clone(), id as u32);
+            spread.insert(name.clone(), id as u32);
+        }
+        assert_eq!((single.len(), spread.len()), (2000, 2000));
+        assert_eq!(single, spread);
+        assert_eq!(format!("{single:?}"), format!("{spread:?}"));
+        for (id, name) in names.iter().enumerate() {
+            assert_eq!(spread.get(name), Some(id as u32));
+            let (held, held_id) = spread.held(name).expect("should hold every inserted name");
+            assert!(Arc::ptr_eq(held, name));
+            assert_eq!(held_id, id as u32);
+        }
+        assert_eq!(spread.get("cell//pkg0:never (compile)"), None);
+
+        // the odd IDs go; the even ones are halved
+        let halved = |id: u32| id.is_multiple_of(2).then_some(id / 2);
+        single.renumber(halved);
+        spread.renumber(halved);
+        assert_eq!(spread.len(), 1000);
+        assert_eq!(single, spread);
+        assert_eq!(spread.get(&names[10]), Some(5));
+        assert_eq!(spread.get(&names[11]), None);
+
+        spread.remove(&names[10]);
+        assert_eq!(spread.get(&names[10]), None);
+        assert_ne!(single, spread);
+        spread.insert(names[10].clone(), 6);
+        assert_ne!(
+            single, spread,
+            "the same names with another ID are not equal"
+        );
+    }
+
+    #[test]
+    fn the_names_of_one_map_start_their_search_all_over_its_table() {
+        use std::hash::BuildHasher as _;
+
+        // A map starts the search for a name at the low bits of its own hash of the name.
+        // Among the names that share one map, those bits have to take every value.
+        let own = fxhash::FxBuildHasher::default();
+        let mut starts = vec![[false; 32]; NameIndex::SPREAD];
+        let mut held = vec![0usize; NameIndex::SPREAD];
+        for i in 0..200_000 {
+            let name = format!(
+                "cell//some/package{}:target{i} (cxx_compile file{i}.cpp)",
+                i % 301
+            );
+            let map = NameIndex::map_among(&name, NameIndex::SPREAD);
+            starts[map][(own.hash_one(name.as_str()) & 31) as usize] = true;
+            held[map] += 1;
+        }
+        for (map, starts) in starts.iter().enumerate() {
+            assert!(
+                starts.iter().all(|&seen| seen),
+                "the names of map {map} start their search in only {} of 32 places",
+                starts.iter().filter(|&&seen| seen).count()
+            );
+        }
+        // about 781 names a map; none is left empty or holds several times its share
+        assert!(held.iter().all(|&n| (300..2000).contains(&n)), "{held:?}");
     }
 
     #[test]
@@ -1798,10 +2167,7 @@ mod tests {
         }
         assert!(cases.len() > 5000, "{}", cases.len());
 
-        let mut it = Interner {
-            targets: Vec::new(),
-            index: FxHashMap::default(),
-        };
+        let mut it = Interner::new();
         it.get_or("seed");
         let mut n_accepted = 0;
         for b in &cases {
@@ -2044,5 +2410,129 @@ mod tests {
             Some(PathBuf::from(fixture("smoke-graph.jsonl")))
         );
         assert_eq!(sibling_graph_path("/tmp/nothing-here.json"), None);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct WrittenRow {
+        t: String,
+        d: Vec<String>,
+        #[serde(default)]
+        j: u8,
+    }
+
+    /// The header line and the rows of `text`, a graph file with no line that is not a row.
+    fn header_and_rows(text: &str) -> (&str, Vec<WrittenRow>) {
+        let mut lines = text.lines();
+        let header = lines.next().expect("a header line");
+        let rows = lines
+            .map(|line| serde_json::from_str(line).expect("a row"))
+            .collect();
+        (header, rows)
+    }
+
+    /// The graph of `rows`, handed over as what writes a graph hands them over.
+    fn handed_over(
+        path: &str,
+        header: &str,
+        rows: &[WrittenRow],
+        opts: GraphLoadOpts,
+    ) -> anyhow::Result<Graph> {
+        let header = header.as_bytes().to_vec();
+        // The writer's numbers are in an order of its own, and it has two for every name.
+        let mut names: Vec<&str> = rows
+            .iter()
+            .flat_map(|row| std::iter::once(&row.t).chain(&row.d))
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names.reverse();
+        let number = |name: &str, nth_use: usize| {
+            let at = names
+                .iter()
+                .position(|known| *known == name)
+                .expect("known");
+            (2 * at + nth_use % 2) as u32
+        };
+        let edges = rows.iter().map(|row| row.d.len()).sum();
+        let mut unwritten = UnwrittenRows::new(path, header, 2 * names.len(), (rows.len(), edges));
+        for (nth, row) in rows.iter().enumerate() {
+            let deps: Vec<u32> = row
+                .d
+                .iter()
+                .enumerate()
+                .map(|(at, name)| number(name, nth + at))
+                .collect();
+            unwritten.row(number(&row.t, nth), &deps, row.j == 1, &|theirs| {
+                names[theirs as usize / 2]
+            })?;
+        }
+        unwritten.into_graph(opts, &|| Ok(()))
+    }
+
+    #[test]
+    fn rows_handed_over_make_the_graph_that_the_file_of_them_makes() {
+        let repair = GraphLoadOpts {
+            repair_cycles: true,
+            ..Default::default()
+        };
+        let mut refused = 0;
+        for name in [
+            "smoke-graph.jsonl",
+            "chain-graph.jsonl",
+            "activity-graph.jsonl",
+            "partial-graph.jsonl",
+            "review-cycle-graph.jsonl",
+            "review-declared-missing-graph.jsonl",
+            "review-mismatched-run-graph.jsonl",
+        ] {
+            let text = std::fs::read_to_string(fixture(name)).expect("should read the fixture");
+            let (header, rows) = header_and_rows(&text);
+            // the file of these rows as a conversion writes it: each row's dependencies
+            // come before its target
+            let written: Vec<String> = std::iter::once(header.to_owned())
+                .chain(rows.iter().map(|row| {
+                    let d = serde_json::to_string(&row.d).expect("should print the names");
+                    let t = serde_json::to_string(&row.t).expect("should print the name");
+                    let j = if row.j == 1 { r#""j":1,"# } else { "" };
+                    format!(r#"{{"d":{d},{j}"t":{t}}}"#)
+                }))
+                .collect();
+            let path = crate::temp_path(&format!("handed-over-{name}"));
+            std::fs::write(&path, written.join("\n") + "\n").expect("should write the graph");
+            let path = path.to_string_lossy().into_owned();
+            for opts in [GraphLoadOpts::default(), repair] {
+                let said = |result: anyhow::Result<Graph>| {
+                    result
+                        .map(|mut graph| {
+                            graph.load_ms = 0;
+                            graph
+                        })
+                        .map_err(|error| format!("{error:#}"))
+                };
+                let from_file = said(load_graph_opts(&path, &opts));
+                let handed = said(handed_over(&path, header, &rows, opts));
+                assert_eq!(handed, from_file, "{name}, repair {}", opts.repair_cycles);
+                refused += usize::from(from_file.is_err());
+            }
+            std::fs::remove_file(path).expect("should remove the graph");
+        }
+        // a cycle is refused both ways, and repaired both ways
+        assert!(refused >= 1, "no fixture was refused");
+
+        // a number that the writer has no name for is refused, not read out of bounds
+        let mut unwritten =
+            UnwrittenRows::new("no-file", br#"{"graph":{"enc":2}}"#.to_vec(), 2, (1, 1));
+        let error = unwritten
+            .row(0, &[2], false, &|_| "a")
+            .expect_err("should refuse");
+        assert!(error.to_string().contains("has no name"), "{error:#}");
+        // and rows with no header make no graph
+        let headless = UnwrittenRows::new("no-file", b"not JSON".to_vec(), 0, (0, 0));
+        assert!(
+            headless
+                .into_graph(GraphLoadOpts::default(), &|| Ok(()))
+                .is_err()
+        );
     }
 }

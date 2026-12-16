@@ -32,6 +32,7 @@ use crate::cgroup::MemoryPressureHandle;
 use crate::host_swap::HostSwap;
 use crate::host_swap::HostSwapReader;
 use crate::pool::CgroupPool;
+use crate::scheduler::ResourceControlEventMostly;
 use crate::scheduler::SceneIdRef;
 use crate::scheduler::SceneResourceReading;
 use crate::scheduler::Scheduler;
@@ -98,6 +99,9 @@ pub struct MemoryTrackerSharedState {
     pub(crate) scene_action_mapping: tokio::sync::Mutex<BuckMutMap<SceneIdRef, ActionScene>>,
     /// `true` while the scheduler sees memory pressure; see [`Self::memory_pressure`].
     memory_pressure: watch::Sender<bool>,
+    /// Sends the daemon's own events, those of no command, under one trace id for the daemon's
+    /// life. Null when the daemon does not report them.
+    daemon_dispatcher: EventDispatcher,
 }
 
 impl MemoryTrackerSharedState {
@@ -107,6 +111,48 @@ impl MemoryTrackerSharedState {
     pub fn memory_pressure(&self) -> watch::Receiver<bool> {
         self.memory_pressure.subscribe()
     }
+
+    /// Reports the daemon's final reading, so that a daemon whose events simply stop can be told
+    /// from one that ended on purpose. Bypasses the event queue, as the daemon is about to exit.
+    pub async fn report_daemon_shutdown(&self) {
+        let event = self
+            .action_cgroups
+            .lock()
+            .unwrap()
+            .daemon_shutdown_event()
+            .complete(self.daemon_dispatcher.trace_id());
+        self.daemon_dispatcher.instant_event_send_now(event).await;
+    }
+
+    /// The share of the last minute, in percent, in which every task of buck's processes was
+    /// stalled waiting for memory, as the kernel averages it. `None` if it cannot be read.
+    pub async fn memory_pressure_60s_avg(&self) -> Option<f64> {
+        let pressure = self.cgroup_tree.allprocs().read_memory_pressure().await;
+        Some(pressure.ok()?.full.avg60)
+    }
+
+    /// The share, in percent, of the memory of buck's processes that the actions and the
+    /// forkserver hold, the rest being the daemon's. Memory here is anonymous memory and what
+    /// was moved to swap. `None` if it cannot be read, or if buck's processes hold none.
+    pub async fn actions_memory_percent(&self) -> Option<f64> {
+        let allprocs = self.cgroup_tree.allprocs();
+        let actions = self.cgroup_tree.forkserver_and_actions();
+        let (allprocs_stat, allprocs_swap, actions_stat, actions_swap) = tokio::try_join!(
+            allprocs.read_memory_stat(),
+            allprocs.read_swap_current(),
+            actions.read_memory_stat(),
+            actions.read_swap_current(),
+        )
+        .ok()?;
+        percent_of(
+            actions_stat.anon + actions_swap,
+            allprocs_stat.anon + allprocs_swap,
+        )
+    }
+}
+
+fn percent_of(part: u64, whole: u64) -> Option<f64> {
+    (whole > 0).then(|| 100.0 * part as f64 / whole as f64)
 }
 
 pub struct MemoryReporter {
@@ -156,10 +202,13 @@ impl Drop for MemoryReporter {
     }
 }
 
+/// `daemon_dispatcher` carries the daemon's own events, those of no command. It is used only
+/// with `enable_daemon_heartbeat`; pass a null one otherwise.
 pub async fn create_memory_tracker(
     cgroup_tree: Option<BuckCgroupTree>,
     resource_control_config: &ResourceControlConfig,
     daemon_id: &DaemonId,
+    daemon_dispatcher: EventDispatcher,
 ) -> buck2_error::Result<Option<MemoryTrackerHandle>> {
     let Some(cgroup_tree) = cgroup_tree else {
         return Ok(None);
@@ -171,19 +220,28 @@ pub async fn create_memory_tracker(
     )
     .await?;
     let effective_resource_constraints = *cgroup_tree.effective_resource_constraints();
-    let action_cgroups = Scheduler::init(
+    let mut action_cgroups = Scheduler::init(
         resource_control_config,
         daemon_id,
         effective_resource_constraints,
         buck2_util::system_stats::system_memory_stats(),
         Instant::now(),
     );
+    let daemon_dispatcher = if resource_control_config.enable_daemon_heartbeat {
+        let (daemon_event_tx, daemon_event_rx) = mpsc::unbounded_channel();
+        action_cgroups.daemon_started(daemon_event_tx);
+        spawn_daemon_reporter(daemon_dispatcher.dupe(), daemon_event_rx);
+        daemon_dispatcher
+    } else {
+        EventDispatcher::null()
+    };
     let handle = MemoryTrackerSharedState {
         cgroup_tree,
         action_cgroups: std::sync::Mutex::new(action_cgroups),
         pool: tokio::sync::Mutex::new(cgroup_pool),
         scene_action_mapping: tokio::sync::Mutex::new(BuckMutMap::default()),
         memory_pressure: watch::Sender::new(false),
+        daemon_dispatcher,
     };
     let handle = Arc::new(handle);
     let memory_tracker = MemoryTracker {
@@ -194,6 +252,24 @@ pub async fn create_memory_tracker(
     const TICK_DURATION: Duration = Duration::from_millis(300);
     memory_tracker.spawn(TICK_DURATION).await?;
     Ok(Some(handle))
+}
+
+/// Forwards the daemon's own events, which the scheduler sends while no command is registered,
+/// for the life of the daemon. Like a command's reporter, it bypasses the event queue, which is
+/// what stalls under the memory pressure these events are most wanted in.
+fn spawn_daemon_reporter(
+    dispatcher: EventDispatcher,
+    mut daemon_event_rx: mpsc::UnboundedReceiver<ResourceControlEventMostly>,
+) {
+    tokio::task::spawn(async move {
+        while let Some(resource_control_event) = daemon_event_rx.recv().await {
+            let event = resource_control_event.complete(dispatcher.trace_id());
+            let dispatcher = dispatcher.dupe();
+            tokio::spawn(async move {
+                dispatcher.instant_event_send_now(event).await;
+            });
+        }
+    });
 }
 
 struct MemoryTracker {
@@ -319,6 +395,13 @@ mod tests {
     use super::*;
     use crate::buck_cgroup_tree::PreppedBuckCgroups;
 
+    #[test]
+    fn test_percent_of() {
+        assert_eq!(percent_of(1, 4), Some(25.0));
+        assert_eq!(percent_of(0, 4), Some(0.0));
+        assert_eq!(percent_of(0, 0), None, "Nothing to take a share of");
+    }
+
     #[tokio::test]
     async fn test_current_memory_changes_tracked() -> buck2_error::Result<()> {
         let Some(prepped) = PreppedBuckCgroups::testing_new().await else {
@@ -329,9 +412,14 @@ mod tests {
             ..ResourceControlConfig::testing_default()
         };
         let cgroup_tree = BuckCgroupTree::set_up(prepped, &config).await?;
-        let tracker = create_memory_tracker(Some(cgroup_tree), &config, &DaemonId::new())
-            .await?
-            .unwrap();
+        let tracker = create_memory_tracker(
+            Some(cgroup_tree),
+            &config,
+            &DaemonId::new(),
+            EventDispatcher::null(),
+        )
+        .await?
+        .unwrap();
         let (resource_control_event_tx, mut resource_control_event_rx) = mpsc::unbounded_channel();
         tracker
             .action_cgroups

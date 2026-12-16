@@ -6,19 +6,17 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-load("@prelude//utils:arglike.bzl", "ArgLike")
-
 # Create an argument file.
 # Return `cmd_args` which is single string containing `@path/to/argfile`.
 # Returned `cmd_args` contains given files as hidden artifacts.
 def at_argfile(
     *,
     # ctx.actions
-    actions,
+    actions: AnalysisActions,
     # name of the argument file
     name: str | Artifact,
     # the arguments to write to the argument file
-    args,
+    args: CmdArgsInput,
     # pass to `ctx.actions.write`
     allow_args: bool = False,
     has_content_based_path: bool = False,
@@ -34,7 +32,7 @@ def at_argfile(
 #
 # TODO(jtbraun): if "associated artifacts" ever become inheritable/transitive,
 # attaching `args` to `argsfile` would be a better solution.
-def argsfile_with_artifacts(argsfile: Artifact, args: ArgLike) -> cmd_args:
+def argsfile_with_artifacts(argsfile: Artifact, args: CmdArgsInput) -> cmd_args:
     return cmd_args(argsfile, hidden = args)
 
 # Write arguments to a file and return an `argsfile_with_artifacts()` cmd_args
@@ -43,7 +41,7 @@ def mk_argsfile(
     *,
     actions: AnalysisActions,
     name: str | Artifact,
-    args: ArgLike,
+    args: CmdArgsInput,
     has_content_based_path: bool = False,
 ) -> cmd_args:
     # Write actions may spill additional file artifacts out to the side for
@@ -57,11 +55,11 @@ def mk_argsfile(
 def argfile(
     *,
     # ctx.actions
-    actions,
+    actions: AnalysisActions,
     # name of the argument file
     name: str | Artifact,
     # the arguments to write to the argument file
-    args,
+    args: CmdArgsInput,
     # pass to `ctx.actions.write`
     allow_args: bool = False,
     has_content_based_path: bool = False,

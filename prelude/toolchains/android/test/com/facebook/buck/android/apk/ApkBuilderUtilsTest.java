@@ -14,7 +14,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 
-import com.facebook.buck.android.apk.sdk.FastPackaging;
+import com.facebook.buck.android.apk.sdk.ApkJarBuilder;
 import com.google.common.collect.ImmutableSet;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -29,7 +29,6 @@ import java.util.zip.Deflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
-import org.jetbrains.annotations.Nullable;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -164,39 +163,35 @@ public class ApkBuilderUtilsTest {
   }
 
   @Test
-  public void fastPackagingWritesTheSameBytes() throws Exception {
+  public void compressionThreadCountsWriteTheSameBytes() throws Exception {
     Predicate<String> storedPaths = path -> path.equals(NATIVE_LIB);
-    byte[] legacy = Files.readAllBytes(buildApk(storedPaths, null));
+    byte[] singleThread = Files.readAllBytes(buildApk(storedPaths, 1));
 
-    for (int threads : new int[] {1, 4, 8}) {
+    for (int threads : new int[] {2, 4, 8}) {
       assertArrayEquals(
-          threads + " threads",
-          legacy,
-          Files.readAllBytes(buildApk(storedPaths, FastPackaging.withCompressionThreads(threads))));
+          threads + " threads", singleThread, Files.readAllBytes(buildApk(storedPaths, threads)));
     }
   }
 
   @Test
-  public void fastPackagingKeepsTheApkIndependentOfTheResourceApkLevel() throws Exception {
+  public void parallelDeflationKeepsTheApkIndependentOfTheResourceApkLevel() throws Exception {
     byte[] model = vertices(30_000);
     byte[] arsc = repeated("resource table\n", 2_000);
-    FastPackaging fast = FastPackaging.withCompressionThreads(4);
     resourceApk = writeResourceApk("resources-fast.ap_", Deflater.BEST_SPEED, model, arsc);
-    byte[] legacy = Files.readAllBytes(buildApk(path -> false, null));
-    byte[] fromFastResources = Files.readAllBytes(buildApk(path -> false, fast));
+    byte[] singleThread = Files.readAllBytes(buildApk(path -> false, 1));
+    byte[] fromFastResources = Files.readAllBytes(buildApk(path -> false, 4));
     resourceApk = writeResourceApk("resources-best.ap_", Deflater.BEST_COMPRESSION, model, arsc);
-    byte[] fromBestResources = Files.readAllBytes(buildApk(path -> false, fast));
+    byte[] fromBestResources = Files.readAllBytes(buildApk(path -> false, 4));
 
-    assertArrayEquals(legacy, fromFastResources);
-    assertArrayEquals(legacy, fromBestResources);
+    assertArrayEquals(singleThread, fromFastResources);
+    assertArrayEquals(singleThread, fromBestResources);
   }
 
   private Path buildApk(Predicate<String> storedPaths) throws Exception {
-    return buildApk(storedPaths, null);
+    return buildApk(storedPaths, ApkJarBuilder.DEFAULT_COMPRESSION_THREADS);
   }
 
-  private Path buildApk(Predicate<String> storedPaths, @Nullable FastPackaging fastPackaging)
-      throws Exception {
+  private Path buildApk(Predicate<String> storedPaths, int compressionThreads) throws Exception {
     Path apk = tmp.getRoot().toPath().resolve("out-" + System.nanoTime() + ".apk");
     ApkBuilderUtils.buildApk(
         resourceApk,
@@ -213,7 +208,7 @@ public class ApkBuilderUtilsTest {
         null,
         ImmutableSet.of(),
         storedPaths,
-        fastPackaging);
+        compressionThreads);
     return apk;
   }
 

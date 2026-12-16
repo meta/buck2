@@ -205,6 +205,105 @@ fn test_dep_attr_providers_are_provider_types() {
         .unwrap();
     tester.run_starlark_bzl_test_expecting_error(
         "attrs.dep(providers = [DefaultInfo, 1])\n",
-        "Type of parameter `providers` doesn't match, expected `list[ProviderCallable] | tuple[ProviderCallable, ...]`, actual `list (repr: [DefaultInfo, 1])`",
+        "Type of parameter `providers` doesn't match, expected `list[ProviderCallable]`, actual `list (repr: [DefaultInfo, 1])`: item 1 is `int (repr: 1)`, not a `ProviderCallable`",
     );
+}
+
+/// `type` says of a builtin provider type what it says of a provider type of a `provider(..)`.
+#[test]
+fn test_type_of_a_builtin_provider_type() {
+    let mut tester = provider_tester();
+    tester
+        .run_starlark_bzl_test(indoc!(
+            r#"
+            FooInfo = provider(fields = ["foo"])
+
+            def test():
+                assert_eq(type(FooInfo), "type")
+                assert_eq(type(DefaultInfo), type(FooInfo))
+            "#
+        ))
+        .unwrap();
+}
+
+/// The type that the typechecker has for a provider type prints as the type of the type it is.
+#[test]
+fn test_what_the_type_of_a_provider_type_prints_as() {
+    let mut tester = provider_tester();
+    tester.run_starlark_bzl_test_expecting_error(
+        indoc!(
+            r#"
+            FooInfo = provider(fields = ["foo"])
+
+            def takes(x: int):
+                pass
+
+            def f():
+                takes(FooInfo)
+
+            def test():
+                pass
+            "#
+        ),
+        "Expected type `int` but got `type[FooInfo]`",
+    );
+    tester.run_starlark_bzl_test_expecting_error(
+        indoc!(
+            r#"
+            def takes(x: int):
+                pass
+
+            def f():
+                takes(DefaultInfo)
+
+            def test():
+                pass
+            "#
+        ),
+        "Expected type `int` but got `type[DefaultInfo]`",
+    );
+}
+
+/// A function may choose between two provider types and call the one it chose with what that
+/// one takes.
+#[test]
+fn test_typechecker_tells_two_provider_types_apart() {
+    let mut tester = provider_tester();
+    tester
+        .run_starlark_bzl_test(indoc!(
+            r#"
+            def choose_run_info(c: bool):
+                info = RunInfo if c else DefaultInfo
+                return info(args = [])
+
+            def choose_default_info(c: bool):
+                info = RunInfo if c else DefaultInfo
+                return info(default_outputs = [])
+
+            def test():
+                choose_run_info(True)
+                choose_default_info(False)
+            "#
+        ))
+        .unwrap();
+    tester
+        .run_starlark_bzl_test(indoc!(
+            r#"
+            FooInfo = provider(fields = {"foo": int})
+            BarInfo = provider(fields = {"bar": int})
+
+            def choose_foo_info(c: bool):
+                info = FooInfo if c else BarInfo
+                return info(foo = 1)
+
+            def choose_bar_info(c: bool):
+                info = FooInfo if c else BarInfo
+                return info(bar = 1)
+
+            def test():
+                choose_foo_info(True)
+                choose_bar_info(False)
+            "#
+        ))
+        .unwrap();
 }

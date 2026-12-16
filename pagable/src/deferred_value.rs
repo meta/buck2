@@ -83,6 +83,8 @@ struct PendingValue<T, M> {
 enum Loader<T> {
     /// A stored arc, restored by key.
     Arc(ArcLoader<T>),
+    /// A value handed over in place of the stored one; see [`DeferredValue::adopt`].
+    Adopted(T),
     #[cfg(test)]
     Custom(#[allocative(skip)] Box<dyn Fn() -> crate::Result<T> + Send + Sync>),
 }
@@ -95,16 +97,6 @@ struct ArcLoader<T> {
     key: DataKey,
     #[allocative(skip)]
     restore: fn(&PagableStorageHandle, DataKey) -> crate::Result<T>,
-}
-
-impl<T> Loader<T> {
-    fn load(&self) -> crate::Result<T> {
-        match self {
-            Loader::Arc(loader) => loader.load(),
-            #[cfg(test)]
-            Loader::Custom(load) => load(),
-        }
-    }
 }
 
 impl<T> ArcLoader<T> {
@@ -125,11 +117,21 @@ impl<T> ArcLoader<T> {
 impl<T, M> PendingValue<T, M> {
     fn load(&self) -> crate::Result<T> {
         let mut loader = self.load.lock();
-        let value = loader
+        let value = match loader
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("resolved native field has no loader"))?
-            .load()?;
-        // A resident value no longer needs the loader's resources.
+        {
+            Loader::Arc(loader) => loader.load()?,
+            Loader::Adopted(_) => {
+                let Some(Loader::Adopted(value)) = loader.take() else {
+                    unreachable!("the adopted loader is locked");
+                };
+                return Ok(value);
+            }
+            #[cfg(test)]
+            Loader::Custom(load) => load()?,
+        };
+        // Keep the loader on errors and unwinding; release it only after success.
         *loader = None;
         Ok(value)
     }
@@ -333,6 +335,23 @@ impl<T, M> DeferredValue<T, M> {
         }
     }
 
+    /// Hand an unread field the value it would load, so that reading it needs no storage
+    /// access. The caller must make `value` equal to the stored one.
+    ///
+    /// Never waits: a field that is resolved, or that another thread is loading right now,
+    /// is left as it is.
+    pub fn adopt(&self, value: T) {
+        let DeferredValueState::Pending(pending) = &self.0 else {
+            return;
+        };
+        // A load in progress holds this lock for as long as it takes.
+        if let Some(mut loader) = pending.load.try_lock()
+            && loader.is_some()
+        {
+            *loader = Some(Loader::Adopted(value));
+        }
+    }
+
     /// Whether reading this field can return without invoking its loader.
     pub fn is_resolved(&self) -> bool {
         match &self.0 {
@@ -457,6 +476,59 @@ mod tests {
         assert_eq!(loads.load(Ordering::Relaxed), 2);
         let ready = DeferredValue::new(17);
         assert_eq!(value.metadata_or_else(|v| v), ready.metadata_or_else(|v| v));
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_value_is_read_without_loading() -> crate::Result<()> {
+        let loads = Arc::new(AtomicUsize::new(0));
+        let count = loads.clone();
+        let value = DeferredValue::pending(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(1)
+        });
+
+        value.adopt(2);
+        assert_eq!(*value.read()?, 2);
+        assert_eq!(
+            loads.load(Ordering::Relaxed),
+            0,
+            "the loader should not run"
+        );
+
+        value.adopt(3);
+        assert_eq!(*value.read()?, 2, "a resolved field keeps its value");
+
+        let ready = DeferredValue::<u32>::new(5);
+        ready.adopt(6);
+        assert_eq!(
+            *ready.read()?,
+            5,
+            "a field that was never deferred keeps its value"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adopt_does_not_wait_for_a_load_in_progress() -> crate::Result<()> {
+        let started = Arc::new(Barrier::new(2));
+        let finish = Arc::new(Barrier::new(2));
+        let (loader_started, loader_finish) = (started.clone(), finish.clone());
+        let value = DeferredValue::pending(move || {
+            loader_started.wait();
+            loader_finish.wait();
+            Ok(1)
+        });
+
+        let reader = value.clone();
+        let read = std::thread::spawn(move || reader.read().copied());
+        started.wait();
+        // The load is blocked until `finish`; this returns anyway.
+        value.adopt(2);
+        finish.wait();
+
+        assert_eq!(read.join().expect("reader should not panic")?, 1);
+        assert_eq!(*value.read()?, 1, "the load in progress decides the value");
         Ok(())
     }
 

@@ -1,0 +1,3 @@
+load(":defs.bzl", "check_sigchld")
+
+check_sigchld(name = "check_sigchld")

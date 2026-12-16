@@ -56,7 +56,6 @@ use buck2_core::cells::name::CellName;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::facebook_only;
 use buck2_core::fs::project::ProjectRoot;
-use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_core::is_open_source;
 use buck2_core::rollout_percentage::RolloutPercentage;
 use buck2_core::soft_error_or_panic;
@@ -65,9 +64,12 @@ use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_error::ErrorTag;
 use buck2_error::buck2_error;
+use buck2_events::EventSink;
 use buck2_events::EventSinkWithStats;
 use buck2_events::daemon_id::DaemonId;
 use buck2_events::dispatch::EventDispatcher;
+use buck2_events::metadata;
+use buck2_events::schedule_type::SandcastleScheduleType;
 use buck2_events::sink::remote;
 use buck2_events::sink::tee::TeeSink;
 use buck2_events::source::ChannelEventSource;
@@ -89,23 +91,20 @@ use buck2_execute::re::ttl_refresh::ReChecker;
 use buck2_execute::re::ttl_refresh::StandaloneTtlRefreshCounters;
 use buck2_execute::re::ttl_refresh::TtlRefresher;
 use buck2_execute_impl::executors::local::ForkserverAccess;
-use buck2_execute_impl::materializers::deferred::AccessTimesUpdates;
-use buck2_execute_impl::materializers::deferred::DeferredMaterializer;
-use buck2_execute_impl::materializers::deferred::DeferredMaterializerConfigs;
-use buck2_execute_impl::materializers::deferred::TtlRefreshConfiguration;
-use buck2_execute_impl::materializers::deferred::clean_stale::CleanStaleConfig;
-use buck2_execute_impl::materializers::v2::core as disk_state;
+use buck2_execute_impl::executors::worker::WorkerPool;
+use buck2_execute_impl::materializers::v2::clean_stale_policy::CleanStaleConfig;
+use buck2_execute_impl::materializers::v2::config::AccessTimesUpdates;
+use buck2_execute_impl::materializers::v2::config::MaterializerConfigs;
 use buck2_execute_impl::materializers::v2::core::DiskStateMaterializer;
 use buck2_execute_impl::re::paranoid_download::ParanoidDownloader;
 use buck2_execute_impl::sqlite::dep_file_state_db::PersistedDepFileStore;
 use buck2_execute_impl::sqlite::incremental_state_db::IncrementalDbState;
-use buck2_execute_impl::sqlite::materializer_db::MaterializerState;
-use buck2_execute_impl::sqlite::materializer_db::MaterializerStateSqliteDb;
 use buck2_file_watcher::dep_files::DepFileCache;
 use buck2_file_watcher::dep_files::create_dep_file_cache;
 use buck2_file_watcher::file_watcher::FileWatcher;
 use buck2_file_watcher::ignores::FileWatcherIgnores;
 use buck2_fs::cwd::WorkingDirectory;
+use buck2_fs::cwd::WorkingDirectoryState;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::file_name::FileName;
@@ -118,6 +117,7 @@ use buck2_http::HttpClientBuilder;
 use buck2_re_configuration::RemoteExecutionStaticMetadata;
 use buck2_re_configuration::RemoteExecutionStaticMetadataImpl;
 use buck2_resource_control::buck_cgroup_tree::BuckCgroupTree;
+use buck2_resource_control::buck_cgroup_tree::read_current_cgroup;
 use buck2_resource_control::memory_tracker;
 use buck2_resource_control::memory_tracker::MemoryTrackerHandle;
 use buck2_server_ctx::concurrency::ConcurrencyHandler;
@@ -125,6 +125,7 @@ use buck2_server_ctx::ctx::LockedPreviousCommandData;
 use buck2_settings::DaemonBuckSettings;
 use buck2_settings::PackageVisibilityDefaultIntersection;
 use buck2_util::future::join_all;
+use buck2_util::system_stats::system_memory_stats;
 use buck2_util::threads::thread_spawn;
 use buck2_wrapper_common::invocation_id::TraceId;
 use dice::Dice;
@@ -152,10 +153,12 @@ use crate::daemon::disk_state::delete_unknown_disk_state;
 use crate::daemon::disk_state::maybe_initialize_dep_file_sqlite_db;
 use crate::daemon::disk_state::maybe_initialize_incremental_sqlite_db;
 use crate::daemon::disk_state::maybe_initialize_materializer_sqlite_db;
+use crate::daemon::event_log::DaemonEventLogSender;
 use crate::daemon::forkserver::launch_forkserver;
 use crate::daemon::io_provider::create_io_provider;
 use crate::daemon::panic::DaemonStatePanicDiceDump;
 use crate::daemon::server::BuckdServerInitPreferences;
+use crate::daemon::server::DaemonShutdown;
 use crate::daemon::server::TenantDiceInputs;
 use crate::daemon::server::TenantStateInitPreferences;
 use crate::daemon::tenting_provider::create_tenting_acl_provider;
@@ -351,9 +354,6 @@ pub struct RepoState {
     /// A unique identifier for the materializer state.
     pub materializer_state_identity: Option<SqliteIdentity>,
 
-    /// Which materializer `materializer` is, `deferred` or `v2`; reported in command metadata.
-    pub materializer_implementation: &'static str,
-
     /// Tracks data about previous command (e.g. configs)
     pub previous_command_data: Arc<LockedPreviousCommandData>,
 
@@ -399,12 +399,10 @@ pub struct RepoState {
     /// (`buck2.clean_scratch_on_idle`). The sweep runs through this repo's `materializer`.
     pub(crate) clean_scratch_on_idle: bool,
 
-    /// Whether a write action's content stays off its output path until something needs the
-    /// file (`buck2.defer_write_actions`): the deferred core's doing, at `declare_write`; the
-    /// write action's under the disk-state core, which keeps the content in the BlobStore's
-    /// memory. Read once, with the core's configuration, so that every command of this repo
-    /// answers the same.
-    pub(crate) materializer_defers_writes: bool,
+    /// Whether a write action's content stays off its output path, in the BlobStore's memory,
+    /// until something needs the file (`buck2.defer_write_actions`). Read once, so that every
+    /// command of this repo answers the same.
+    pub(crate) defer_write_actions: bool,
 
     /// How often this repo's `materializer` refreshes TTLs (`buck2.ttl_refresh_frequency_seconds`).
     /// The daemon-wide walk over the digest interner runs at the first repo's.
@@ -413,6 +411,11 @@ pub struct RepoState {
     /// Resource-pressure thresholds for automatic idle page-out, selected for this tenant's
     /// isolation. `None` disables automatic idle page-out for this tenant.
     pub(crate) page_out_on_idle: Option<PageOutThresholds>,
+
+    /// The worker pool of the commands that keep persistent workers across commands
+    /// (`buck2.persistent_workers_across_commands`). The first such command creates it.
+    #[allocative(skip)]
+    shared_worker_pool: parking_lot::Mutex<Option<Arc<WorkerPool>>>,
 }
 
 struct TenantStateInit<'a> {
@@ -584,34 +587,7 @@ impl TenantState {
         let fs = paths.project_root().clone();
         let cells = &legacy_cells.cell_resolver;
 
-        let default_digest_algorithm =
-            buck2_env!("BUCK_DEFAULT_DIGEST_ALGORITHM", type=DigestAlgorithmFamily)?;
-
-        let default_digest_algorithm = default_digest_algorithm.unwrap_or_else(|| {
-            if is_open_source() {
-                DigestAlgorithmFamily::Sha256
-            } else {
-                DigestAlgorithmFamily::Sha1
-            }
-        });
-
-        let digest_algorithms = init_ctx
-            .daemon_startup_config
-            .startup_options
-            .digest_algorithms
-            .as_ref()
-            .map(|algos| {
-                algos
-                    .split(',')
-                    .map(DigestAlgorithmFamily::from_str)
-                    .collect::<Result<_, _>>()
-            })
-            .transpose()
-            .buck_error_context("Invalid digest_algorithms")?
-            .unwrap_or_else(|| vec![default_digest_algorithm])
-            .into_iter()
-            .map(convert_algorithm_kind)
-            .collect::<Result<Vec<_>, _>>()?;
+        let digest_algorithms = digest_algorithms(&init_ctx.daemon_startup_config)?;
 
         let preferred_source_algorithm = init_ctx
             .daemon_startup_config
@@ -672,53 +648,31 @@ impl TenantState {
         let cache_dir_path = paths.cache_dir_path();
         let valid_cache_dirs = paths.valid_cache_dirs();
 
-        let disk_state_core =
-            disk_state::selected_by(&init_ctx.daemon_startup_config.startup_options);
-        let deferred_materializer_configs = {
-            let defer_write_actions = root_config
-                .parse::<RolloutPercentage>(BuckconfigKeyRef {
-                    section: "buck2",
-                    property: "defer_write_actions",
-                })?
-                .unwrap_or_else(RolloutPercentage::never)
-                .roll();
+        let defer_write_actions = root_config
+            .parse::<RolloutPercentage>(BuckconfigKeyRef {
+                section: "buck2",
+                property: "defer_write_actions",
+            })?
+            .unwrap_or_else(RolloutPercentage::never)
+            .roll();
 
-            // RE will refresh any TTL < 1 hour, so we check twice an hour and refresh any TTL
-            // < 1 hour.
-            let ttl_refresh_frequency = root_config
+        // RE will refresh any TTL < 1 hour, so we check twice an hour and refresh any TTL
+        // < 1 hour.
+        let ttl_refresh_frequency = Duration::from_secs(
+            root_config
                 .parse(BuckconfigKeyRef {
                     section: "buck2",
                     property: "ttl_refresh_frequency_seconds",
                 })?
-                .unwrap_or(1800);
+                .unwrap_or(1800),
+        );
 
-            let ttl_refresh_min_ttl = root_config
-                .parse(BuckconfigKeyRef {
-                    section: "buck2",
-                    property: "ttl_refresh_min_ttl_seconds",
-                })?
-                .unwrap_or(3600);
-
-            let ttl_refresh_enabled = root_config
-                .parse::<RolloutPercentage>(BuckconfigKeyRef {
-                    section: "buck2",
-                    property: "ttl_refresh_enabled",
-                })?
-                .unwrap_or_else(RolloutPercentage::never)
-                .roll();
-
+        let materializer_configs = {
             let update_access_times =
                 AccessTimesUpdates::try_new_from_config_value(root_config.get(BuckconfigKeyRef {
                     section: "buck2",
                     property: "update_access_times",
                 }))?;
-
-            let verbose_materializer_log = root_config
-                .parse(BuckconfigKeyRef {
-                    section: "buck2",
-                    property: "verbose_materializer_event_log",
-                })?
-                .unwrap_or(false);
 
             let strict_leases = root_config
                 .parse(BuckconfigKeyRef {
@@ -727,11 +681,7 @@ impl TenantState {
                 })?
                 .unwrap_or(false);
 
-            let mut clean_stale_config = CleanStaleConfig::from_buck_config(root_config)?;
-            // The disk-state core's TTLs are refreshed by the daemon-wide walk whatever the knob
-            // says of the deferred core's own refresher.
-            clean_stale_config
-                .suppress_unmaterialize_without_ttl_refresh(ttl_refresh_enabled || disk_state_core);
+            let clean_stale_config = CleanStaleConfig::from_buck_config(root_config)?;
             let readonly_outputs = root_config
                 .parse::<RolloutPercentage>(BuckconfigKeyRef {
                     section: "buck2",
@@ -740,26 +690,18 @@ impl TenantState {
                 .unwrap_or_else(RolloutPercentage::never)
                 .roll();
 
-            DeferredMaterializerConfigs {
+            MaterializerConfigs {
                 materialize_final_artifacts: matches!(
                     final_artifact_materialization,
                     FinalArtifactMaterialization::Enabled
                 ),
-                defer_write_actions,
-                ttl_refresh: TtlRefreshConfiguration {
-                    frequency: Duration::from_secs(ttl_refresh_frequency),
-                    min_ttl: jiff::SignedDuration::from_secs(ttl_refresh_min_ttl),
-                    enabled: ttl_refresh_enabled,
-                },
+                ttl_refresh_frequency,
                 update_access_times,
-                verbose_materializer_log,
                 clean_stale_config,
                 readonly_outputs,
                 strict_leases,
             }
         };
-        let materializer_defers_writes = deferred_materializer_configs.defer_write_actions;
-        let ttl_refresh_frequency = deferred_materializer_configs.ttl_refresh.frequency;
 
         let use_eden_thrift_read = root_config
             .parse(BuckconfigKeyRef {
@@ -790,7 +732,7 @@ impl TenantState {
                     &paths,
                     blocking_executor.dupe() as Arc<dyn BlockingExecutor>,
                     root_config,
-                    &deferred_materializer_configs,
+                    defer_write_actions,
                     digest_config,
                     init_ctx,
                     shared.daemon_id,
@@ -864,26 +806,19 @@ impl TenantState {
             }
             None => (tenant_stash, blocking_executor.dupe()),
         };
-        if disk_state_core {
-            // The daemon has one stash, started empty; every tenant after the first finds it
-            // attached.
-            BlobStore::global().attach_stash(stash, digest_config.cas_digest_config(), stash_io);
-        } else {
-            // Nothing refers to what a previous daemon left, whichever core it ran.
-            buck2_execute::blob_store::discard_stash(&stash, stash_io);
-        }
-        let materializer = RepoState::create_materializer(
-            disk_state_core,
+        // The daemon has one stash, started empty; every tenant after the first finds it attached.
+        BlobStore::global().attach_stash(stash, digest_config.cas_digest_config(), stash_io);
+        let materializer: Arc<dyn Materializer> = Arc::new(DiskStateMaterializer::new(
             io.project_root().dupe(),
             digest_config,
             paths.buck_out_dir(),
             re_client_manager.dupe(),
             blocking_executor.dupe(),
-            deferred_materializer_configs,
+            materializer_configs,
             materializer_db,
             materializer_state,
             daemon_dispatcher,
-        )?;
+        )?);
         tracing::info!("Creating tenting ACL provider...");
         let tenting_acl_provider = create_tenting_acl_provider(fb, paths.project_root());
 
@@ -905,6 +840,7 @@ impl TenantState {
             .await?;
 
         let dep_file_cache = create_dep_file_cache();
+        eviction_gate.add_dep_files(&dep_file_cache);
 
         let file_watcher = if init_ctx.in_process
             && root_config
@@ -1039,7 +975,6 @@ impl TenantState {
             disk_state_options,
             create_unhashed_outputs_lock: Arc::new(Mutex::new(())),
             materializer_state_identity,
-            materializer_implementation: if disk_state_core { "v2" } else { "deferred" },
             previous_command_data: LockedPreviousCommandData::new(),
             incremental_db_state,
             persisted_dep_file_cache,
@@ -1051,7 +986,7 @@ impl TenantState {
             tags,
             system_warning_config: SystemWarningConfig::from_config(root_config)?,
             detect_eden_restart,
-            materializer_defers_writes,
+            defer_write_actions,
             ttl_refresh_frequency,
             clean_scratch_on_idle: root_config
                 .parse::<RolloutPercentage>(BuckconfigKeyRef {
@@ -1061,6 +996,7 @@ impl TenantState {
                 .unwrap_or_else(RolloutPercentage::never)
                 .roll(),
             page_out_on_idle,
+            shared_worker_pool: parking_lot::Mutex::new(None),
         });
 
         #[cfg(fbcode_build)]
@@ -1099,43 +1035,21 @@ impl TenantState {
 }
 
 impl RepoState {
-    fn create_materializer(
-        disk_state_core: bool,
-        fs: ProjectRoot,
-        digest_config: DigestConfig,
-        buck_out_path: ProjectRelativePathBuf,
-        re_client_manager: Arc<ReConnectionManager>,
-        blocking_executor: Arc<dyn BlockingExecutor>,
-        deferred_materializer_configs: DeferredMaterializerConfigs,
-        materializer_db: Option<MaterializerStateSqliteDb>,
-        materializer_state: Option<MaterializerState>,
-        daemon_dispatcher: EventDispatcher,
-    ) -> buck2_error::Result<Arc<dyn Materializer>> {
-        if disk_state_core {
-            Ok(Arc::new(DiskStateMaterializer::new(
-                fs,
-                digest_config,
-                buck_out_path,
-                re_client_manager,
-                blocking_executor,
-                deferred_materializer_configs,
-                materializer_db,
-                materializer_state,
-                daemon_dispatcher,
-            )?))
-        } else {
-            Ok(Arc::new(DeferredMaterializer::new(
-                fs,
-                digest_config,
-                buck_out_path,
-                re_client_manager,
-                blocking_executor,
-                deferred_materializer_configs,
-                materializer_db,
-                materializer_state,
-                daemon_dispatcher,
-            )?))
-        }
+    /// The worker pool kept across the commands of this repo, with a command's settings applied.
+    pub(crate) fn shared_worker_pool(
+        &self,
+        graceful_shutdown_timeout_s: Option<u32>,
+        idle_timeout: Duration,
+    ) -> Arc<WorkerPool> {
+        let pool = self
+            .shared_worker_pool
+            .lock()
+            .get_or_insert_with(|| {
+                WorkerPool::across_commands(graceful_shutdown_timeout_s, idle_timeout)
+            })
+            .dupe();
+        pool.begin_command(graceful_shutdown_timeout_s, idle_timeout);
+        pool
     }
 }
 
@@ -1153,18 +1067,237 @@ struct TenantStateRegistry {
     disk_owners: StdMutex<BuckMutMap<TenantKey, Weak<Semaphore>>>,
     #[allocative(skip)]
     dice_engines: StdMutex<Vec<Weak<Dice>>>,
-    tenants: StdMutex<BuckMutMap<TenantKey, Arc<TenantStateSlot<TenantState>>>>,
+    tenants: Arc<StdMutex<TenantMap>>,
     #[allocative(skip)]
     next_generation: AtomicU64,
     #[allocative(skip)]
-    draining: AtomicBool,
+    exit: ExitGate,
     #[allocative(skip)]
-    evictions: StdMutex<BuckMutMap<(TenantKey, u64), TenantEviction>>,
+    evictions: Arc<StdMutex<EvictionMap>>,
     /// What last evicted each tenant key, reported by the next generation of that tenant.
     #[allocative(skip)]
     eviction_reasons: StdMutex<BuckMutMap<TenantKey, String>>,
     /// Under daemon sharing a command must name a registered tenant generation.
     unidaemon: bool,
+    #[allocative(skip)]
+    runtime: Handle,
+}
+
+/// The one decision that ends a shared daemon. It commits to exit when nothing is registered and no
+/// eviction is still draining, checked under the registry lock as each eviction completes. A
+/// registration either lands before the commit and is served, or finds it.
+#[derive(Clone, Dupe)]
+struct ExitGate(Arc<ExitGateState>);
+
+struct ExitGateState {
+    tenants: Arc<StdMutex<TenantMap>>,
+    /// Evictions begun and not yet settled. The daemon exits only after the last one, so it never
+    /// leaves while an eviction holds a tenant's disk.
+    draining: AtomicUsize,
+    /// Set once, under the `tenants` lock: no tenant registers after this.
+    committed: AtomicBool,
+    /// Started once, when the commit is made here. A whole-daemon shutdown that commits for itself
+    /// starts its own.
+    shutdown: OnceLock<Weak<DaemonShutdown>>,
+    /// When the registry last became empty, while it is empty. Kept under the `tenants` lock.
+    vacant_since: StdMutex<Option<Instant>>,
+    /// The registry's evictions, read for the bounds clients put on them.
+    evictions: Arc<StdMutex<EvictionMap>>,
+    /// The worker runtime, which evictions drain on. It is never shut down, so a drain outlives any
+    /// request and ends only with the process.
+    runtime: Handle,
+}
+
+impl Deref for ExitGate {
+    type Target = ExitGateState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl ExitGate {
+    fn new(
+        tenants: Arc<StdMutex<TenantMap>>,
+        evictions: Arc<StdMutex<EvictionMap>>,
+        runtime: Handle,
+    ) -> Self {
+        Self(Arc::new(ExitGateState {
+            tenants,
+            draining: AtomicUsize::new(0),
+            committed: AtomicBool::new(false),
+            shutdown: OnceLock::new(),
+            vacant_since: StdMutex::new(None),
+            evictions,
+            runtime,
+        }))
+    }
+
+    fn exiting(&self) -> bool {
+        self.committed.load(Ordering::Acquire)
+    }
+
+    /// Records a change to the registry; called with the `tenants` lock held.
+    fn registry_changed_locked(&self, tenants: &TenantMap) {
+        let mut vacant_since = self
+            .vacant_since
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match (tenants.is_empty(), *vacant_since) {
+            (true, None) => *vacant_since = Some(Instant::now()),
+            (false, Some(_)) => *vacant_since = None,
+            _ => {}
+        }
+    }
+
+    /// Commits if nothing is registered and `admit` agrees. Runs under the `tenants` lock, the only
+    /// place a commit is made. Returns whether this call made it.
+    fn commit_if(&self, admit: impl FnOnce() -> bool) -> bool {
+        let committed_now = {
+            let tenants = self
+                .tenants
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // `admit` always runs, under the lock: `settle` counts its eviction out of `draining`
+            // in it, and the refusal to recreate an unshared daemon's tenant reads `draining` under
+            // the same lock.
+            let admitted = admit();
+            if !admitted || self.exiting() || !tenants.is_empty() {
+                return false;
+            }
+            // Installed before the daemon serves and dropped only as it exits. Committing with no
+            // shutdown to start would refuse every request for good.
+            let Some(shutdown) = self.shutdown.get().and_then(Weak::upgrade) else {
+                tracing::error!(
+                    "The registry has no shutdown to start, and does not commit to exit"
+                );
+                return false;
+            };
+            self.committed.store(true, Ordering::Release);
+            shutdown
+        };
+        committed_now.start_after_final_tenant_eviction();
+        true
+    }
+
+    /// Commits to exit when nothing has been registered for `at_least` and no running eviction is
+    /// bounded by a client's budget. For a drain that never finishes: the daemon exits anyway and
+    /// the shutdown watchdog ends the drain with the process. A bounded eviction is left to its
+    /// bound. Returns whether this call made the commit.
+    fn commit_if_vacant_for(&self, at_least: Duration) -> bool {
+        self.commit_if(|| {
+            self.vacant_since
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some_and(|since| Instant::now() - since >= at_least)
+                && !self
+                    .evictions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .values()
+                    .any(|eviction| eviction.running() && eviction.watchdog.armed())
+        })
+    }
+
+    /// Commits regardless of what is registered, for a whole-daemon shutdown its caller starts.
+    /// Called with the `tenants` lock held so nothing registers in between.
+    fn commit_locked(&self, _tenants: &TenantMap) {
+        self.committed.store(true, Ordering::Release);
+    }
+
+    /// Settles an eviction: commits if nothing is registered and no other eviction is draining.
+    /// Returns whether the daemon exits. Called once per eviction begun.
+    fn settle(&self) -> bool {
+        self.commit_if(|| self.draining.fetch_sub(1, Ordering::AcqRel) == 1);
+        self.exiting()
+    }
+}
+
+/// The eviction reason for a generation whose proxy was lost: the daemon's own doing, unlike a
+/// client's `kill` or `clean`.
+const PROXY_LOSS_EVICTION: &str = "proxy-loss";
+
+/// Why a generation is evicted.
+#[derive(Clone, Copy)]
+enum EvictionCause<'a> {
+    /// A client's command, named by its reason.
+    Client(&'a str),
+    /// The daemon's cleanup of a registration that failed, named by the registering command. Unlike
+    /// a client's command, it does not stand against the generation's other registrants.
+    FailedRegistration(&'a str),
+    /// The daemon's own doing, on the loss of the generation's proxy. `recovery_allowed` lets the
+    /// lost proxy's supervisor register a replacement once the eviction completes; nobody asked for
+    /// that, and a proxy stopped on purpose forgoes it. A registration in flight is a request and
+    /// is made again whatever lost the proxy.
+    ProxyLoss { recovery_allowed: bool },
+}
+
+impl<'a> EvictionCause<'a> {
+    fn reason(self) -> &'a str {
+        match self {
+            Self::Client(reason) | Self::FailedRegistration(reason) => reason,
+            Self::ProxyLoss { .. } => PROXY_LOSS_EVICTION,
+        }
+    }
+
+    fn recovery_allowed(self) -> bool {
+        matches!(
+            self,
+            Self::ProxyLoss {
+                recovery_allowed: true
+            }
+        )
+    }
+}
+
+/// How long the registry may stay empty while an unbounded eviction drains before the daemon exits
+/// without it. Generous, because it only matters for a drain that never finishes; a bounded
+/// eviction has a client's budget instead.
+const FINAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often a drain past its budget is checked against [`FINAL_DRAIN_TIMEOUT`].
+const FINAL_DRAIN_POLL: Duration = Duration::from_secs(5);
+
+/// [`FINAL_DRAIN_TIMEOUT`], or what a test holding an eviction open allows instead.
+fn final_drain_timeout() -> Duration {
+    buck2_env!(
+        "BUCK2_TEST_UNIDAEMON_FINAL_DRAIN_TIMEOUT_S",
+        type = u64,
+        applicability = testing
+    )
+    .ok()
+    .flatten()
+    .map_or(FINAL_DRAIN_TIMEOUT, Duration::from_secs)
+}
+
+/// Why a tenant could not be reserved a generation.
+pub(crate) enum ReservationFailure {
+    /// The daemon has committed to exit; see [`DaemonStateData::exiting`].
+    Exiting,
+    Failed(buck2_error::Error),
+}
+
+impl ReservationFailure {
+    pub(crate) fn into_error(self) -> buck2_error::Error {
+        match self {
+            Self::Exiting => buck2_error!(
+                ErrorTag::Input,
+                "The daemon is shutting down after its final tenant was evicted"
+            ),
+            Self::Failed(error) => error,
+        }
+    }
+}
+
+/// Why a reserved tenant could not be registered.
+pub(crate) enum RegistrationFailure {
+    /// The generation was evicted by the loss of its proxy before its registration completed. The
+    /// tenant itself is fine and a new registration gets a fresh generation. An eviction a client
+    /// asked for, by `kill` or `clean`, is reported as [`Self::Failed`], since it meant to stop the
+    /// command.
+    Evicted(buck2_error::Error),
+    /// The tenant could not be initialized.
+    Failed(buck2_error::Error),
 }
 
 /// A tenant generation in the registry whose state has not been initialized by the caller yet.
@@ -1181,6 +1314,14 @@ impl TenantReservation {
     /// Attaches a registrant to the generation for as long as the registration runs.
     pub(crate) fn registrant(&self) -> Registrant {
         Registrant::attach(&self.entry)
+    }
+
+    /// Whether the generation was evicted on its proxy's loss. Read after the registrant has left,
+    /// so the eviction and the registrant cannot both miss each other. An eviction that found the
+    /// registrant attached leaves the generation to it. One that found it gone may recover the
+    /// tenant too, through a registration that shares the next generation.
+    pub(crate) fn proxy_lost(&self) -> Arc<AtomicBool> {
+        self.entry.proxy_lost.dupe()
     }
 }
 
@@ -1203,7 +1344,9 @@ impl<T: Allocative> Registrant<T> {
     /// Detaches from the generation. Returns whether it was the last registrant of a generation
     /// whose state never initialized, which nothing else will evict.
     pub(crate) fn leave(self) -> bool {
-        let remaining = self.entry.registrants.fetch_sub(1, Ordering::AcqRel) - 1;
+        // Ordered with the eviction's reads of `proxy_lost` and `registrants`, so one of the two
+        // sees the other; see [`TenantReservation::proxy_lost`].
+        let remaining = self.entry.registrants.fetch_sub(1, Ordering::SeqCst) - 1;
         remaining == 0 && self.entry.state.get().is_none()
     }
 }
@@ -1216,6 +1359,10 @@ struct TenantStateSlot<T: Allocative> {
     disk_ownership: Arc<Semaphore>,
     cancellation: Arc<CancellationScope>,
     registrants: AtomicUsize,
+    /// The generation was evicted because its proxy was lost, not by a client's command, so a
+    /// registration it overtook may be made again. Shared with its eviction, which a client's
+    /// command may join.
+    proxy_lost: Arc<AtomicBool>,
 }
 
 impl<T: Allocative> Allocative for TenantStateSlot<T> {
@@ -1245,6 +1392,7 @@ impl<T: Allocative> TenantStateSlot<T> {
             disk_ownership,
             cancellation,
             registrants: AtomicUsize::new(0),
+            proxy_lost: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1283,7 +1431,11 @@ impl TenantStateRegistry {
             .cloned()
     }
 
-    async fn new(initial_tenant: Arc<TenantState>, unidaemon: bool) -> buck2_error::Result<Self> {
+    async fn new(
+        initial_tenant: Arc<TenantState>,
+        unidaemon: bool,
+        runtime: Handle,
+    ) -> buck2_error::Result<Self> {
         let spec = TenantSpec::from_tenant_paths(&initial_tenant.repo.paths);
         let disk_ownership = initial_tenant.disk_ownership.clone();
         let entry = Arc::new(TenantStateSlot::new(
@@ -1296,10 +1448,16 @@ impl TenantStateRegistry {
             .state
             .set(initial_tenant.clone())
             .map_err(|_| buck2_error!(ErrorTag::Tier0, "Initial tenant slot should be empty"))?;
+        let tenants = Arc::new(StdMutex::new(BuckMutMap::from_iter([(
+            spec.key().clone(),
+            entry,
+        )])));
+        let evictions = Arc::new(StdMutex::new(BuckMutMap::default()));
         Ok(Self {
             initial_state: Arc::downgrade(&initial_tenant),
             initial_metadata: TenantStatusMetadata::new(&initial_tenant.repo),
-            tenants: StdMutex::new(BuckMutMap::from_iter([(spec.key().clone(), entry)])),
+            exit: ExitGate::new(tenants.dupe(), evictions.dupe(), runtime.clone()),
+            tenants,
             disk_owners: StdMutex::new(BuckMutMap::from_iter([(
                 spec.key().clone(),
                 Arc::downgrade(&disk_ownership),
@@ -1308,10 +1466,10 @@ impl TenantStateRegistry {
                 initial_tenant.dice_manager.unsafe_dice(),
             )]),
             next_generation: AtomicU64::new(TenantGeneration::INITIAL_NUMBER + 1),
-            draining: AtomicBool::new(false),
-            evictions: StdMutex::new(BuckMutMap::default()),
+            evictions,
             eviction_reasons: StdMutex::new(BuckMutMap::default()),
             unidaemon,
+            runtime,
         })
     }
 
@@ -1328,7 +1486,9 @@ impl TenantStateRegistry {
             + 'static,
         Fut: Future<Output = buck2_error::Result<Arc<TenantState>>> + Send + 'static,
     {
-        let entry = self.reserve(&spec, allow_registration, expected_generation)?;
+        let entry = self
+            .reserve(&spec, allow_registration, expected_generation)
+            .map_err(ReservationFailure::into_error)?;
         self.initialize(entry, create).await
     }
 
@@ -1339,17 +1499,34 @@ impl TenantStateRegistry {
         key: &TenantKey,
         before_generation: u64,
     ) -> Vec<Shared<BoxFuture<'static, ()>>> {
-        self.evictions
+        let evictions = self
+            .evictions
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .iter()
-            .filter(|((evicted, generation), eviction)| {
-                evicted == key
-                    && *generation < before_generation
-                    && eviction.completed.clone().now_or_never().is_none()
-            })
+            .unwrap_or_else(|error| error.into_inner());
+        running_evictions(&evictions, key)
+            .filter(|(generation, _)| *generation < before_generation)
             .map(|(_, eviction)| eviction.completed.clone())
             .collect()
+    }
+
+    /// An unshared daemon serves one tenant and does not recreate it. Once evicted, the tenant
+    /// leaves with the eviction and the next command starts a daemon of its own. Called with the
+    /// `tenants` lock held.
+    fn refuse_recreation_locked(
+        &self,
+        tenants: &TenantMap,
+        key: &TenantKey,
+    ) -> Result<(), ReservationFailure> {
+        if !self.unidaemon
+            && !tenants.contains_key(key)
+            && self.exit.draining.load(Ordering::Acquire) > 0
+        {
+            return Err(ReservationFailure::Failed(buck2_error!(
+                ErrorTag::Input,
+                "The daemon is shutting down: its tenant was evicted"
+            )));
+        }
+        Ok(())
     }
 
     /// The registry's entry for the tenant, created with a new generation if it has none. The
@@ -1359,78 +1536,140 @@ impl TenantStateRegistry {
         spec: &TenantSpec,
         allow_registration: bool,
         expected_generation: Option<u64>,
-    ) -> buck2_error::Result<Arc<TenantStateSlot<TenantState>>> {
+    ) -> Result<Arc<TenantStateSlot<TenantState>>, ReservationFailure> {
         let key = spec.key().clone();
-        let requested_spec = spec.clone();
         let entry = {
             let mut tenants = self
                 .tenants
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.draining.load(Ordering::Acquire) {
-                return Err(buck2_error!(
-                    ErrorTag::Input,
-                    "The daemon is shutting down after its final tenant was evicted"
-                ));
-            }
+            self.refuse_if_exiting()?;
+            self.refuse_recreation_locked(&tenants, &key)?;
             if self.unidaemon && !allow_registration {
-                let current = tenants
-                    .get(&key)
-                    .ok_or_else(|| buck2_error!(ErrorTag::Input, "Tenant requires registration"))?;
+                let current = tenants.get(&key).ok_or_else(|| {
+                    ReservationFailure::Failed(buck2_error!(
+                        ErrorTag::Input,
+                        "Tenant requires registration"
+                    ))
+                })?;
                 if expected_generation != Some(current.generation) {
-                    return Err(buck2_error!(
+                    return Err(ReservationFailure::Failed(buck2_error!(
                         ErrorTag::Input,
                         "Command addressed an evicted tenant generation"
-                    ));
+                    )));
                 }
             }
-            tenants
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-                    // Consumed here: the reason names the eviction this generation replaces,
-                    // and a later generation joining a vacated slot is a plain join.
-                    let started_reason = match self
-                        .eviction_reasons
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&key)
-                    {
-                        Some(evicted_by) => format!("recreated:{evicted_by}"),
-                        None => "joined".to_owned(),
-                    };
-                    let mut owners = self
-                        .disk_owners
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    owners.retain(|_, gate| gate.strong_count() != 0);
-                    let disk_ownership =
-                        owners.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
-                            let gate = Arc::new(Semaphore::new(1));
-                            owners.insert(key.clone(), Arc::downgrade(&gate));
-                            gate
-                        });
-                    Arc::new(TenantStateSlot::new(
-                        spec.clone(),
-                        Arc::new(TenantGeneration::new(
-                            key.clone(),
-                            generation,
-                            started_reason,
-                        )),
-                        disk_ownership,
-                        Arc::new(CancellationScope::new()),
-                    ))
-                })
-                .clone()
+            let entry = tenants
+                .entry(key)
+                .or_insert_with(|| self.new_slot_locked(spec))
+                .clone();
+            self.exit.registry_changed_locked(&tenants);
+            entry
         };
-        if entry.spec != requested_spec {
-            return Err(buck2_error!(
-                buck2_error::ErrorTag::Input,
-                "Tenant key `{:?}` was requested with conflicting specifications",
-                key
-            ));
-        }
+        Self::check_spec(&entry, spec)?;
         Ok(entry)
+    }
+
+    fn refuse_if_exiting(&self) -> Result<(), ReservationFailure> {
+        if self.exit.exiting() {
+            return Err(ReservationFailure::Exiting);
+        }
+        Ok(())
+    }
+
+    fn check_spec(
+        entry: &TenantStateSlot<TenantState>,
+        spec: &TenantSpec,
+    ) -> Result<(), ReservationFailure> {
+        if entry.spec != *spec {
+            return Err(ReservationFailure::Failed(buck2_error!(
+                ErrorTag::Input,
+                "Tenant key `{:?}` was requested with conflicting specifications",
+                spec.key()
+            )));
+        }
+        Ok(())
+    }
+
+    /// A slot for a new generation of the tenant; called with the `tenants` lock held.
+    fn new_slot_locked(&self, spec: &TenantSpec) -> Arc<TenantStateSlot<TenantState>> {
+        let key = spec.key().clone();
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        // Taken here: the reason names the eviction this generation replaces. A later generation
+        // joining a vacated slot is a plain join.
+        let started_reason = match self
+            .eviction_reasons
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key)
+        {
+            Some(evicted_by) => format!("recreated:{evicted_by}"),
+            None => "joined".to_owned(),
+        };
+        let mut owners = self
+            .disk_owners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        owners.retain(|_, gate| gate.strong_count() != 0);
+        let disk_ownership = owners.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let gate = Arc::new(Semaphore::new(1));
+            owners.insert(key.clone(), Arc::downgrade(&gate));
+            gate
+        });
+        Arc::new(TenantStateSlot::new(
+            spec.clone(),
+            Arc::new(TenantGeneration::new(key, generation, started_reason)),
+            disk_ownership,
+            Arc::new(CancellationScope::new()),
+        ))
+    }
+
+    /// Evicts generation `generation` of the tenant, if it is the current one, and reserves the
+    /// next under the same lock. The tenant is never absent from the registry, so an exit decided
+    /// meanwhile cannot end the daemon under it, and an eviction of the tenant meanwhile takes the
+    /// next generation too.
+    fn replace_generation(
+        &self,
+        spec: &TenantSpec,
+        generation: u64,
+        reason: &str,
+    ) -> Result<(Option<TenantEviction>, Arc<TenantStateSlot<TenantState>>), ReservationFailure>
+    {
+        let key = spec.key();
+        let mut tenants = self
+            .tenants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut evictions = self
+            .evictions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.refuse_if_exiting()?;
+        self.refuse_recreation_locked(&tenants, key)?;
+        if let Some(current) = tenants.get(key) {
+            Self::check_spec(current, spec)?;
+        }
+        let eviction = match tenants.get(key) {
+            Some(current) if current.generation == generation => {
+                let entry = tenants
+                    .remove(key)
+                    .expect("should be present: it was found under the lock");
+                // The next generation is reserved below, so the registry is never left empty.
+                Some(self.evict_entry_locked(
+                    &mut evictions,
+                    entry,
+                    EvictionCause::Client(reason),
+                    false,
+                ))
+            }
+            _ => None,
+        };
+        let entry = tenants
+            .entry(key.clone())
+            .or_insert_with(|| self.new_slot_locked(spec))
+            .clone();
+        self.exit.registry_changed_locked(&tenants);
+        Ok((eviction, entry))
     }
 
     /// Waits for the entry's tenant state, initializing it if no one has.
@@ -1451,16 +1690,11 @@ impl TenantStateRegistry {
                 let disk_ownership = entry.disk_ownership.clone();
                 let cancellation = entry.cancellation.clone();
                 let identity = entry.identity.dupe();
-                let (initialize, _) =
-                    entry
-                        .cancellation
-                        .spawn(&Handle::current(), move |context| {
-                            context
-                                .critical_section(move || {
-                                    create(disk_ownership, cancellation, identity)
-                                })
-                                .boxed()
-                        });
+                let (initialize, _) = entry.cancellation.spawn(&self.runtime, move |context| {
+                    context
+                        .critical_section(move || create(disk_ownership, cancellation, identity))
+                        .boxed()
+                });
                 let state = initialize.await.map_err(|error| {
                     buck2_error!(
                         ErrorTag::Input,
@@ -1526,9 +1760,7 @@ impl TenantStateRegistry {
             .flatten()
     }
 
-    fn count_initialized(
-        tenants: &BuckMutMap<TenantKey, Arc<TenantStateSlot<TenantState>>>,
-    ) -> usize {
+    fn count_initialized(tenants: &TenantMap) -> usize {
         tenants
             .values()
             .filter(|entry| entry.is_initialized())
@@ -1550,28 +1782,32 @@ impl TenantStateRegistry {
         expected: Option<u64>,
         reason: &str,
     ) -> Option<TenantEviction> {
+        self.evict_generation_impl(key, expected, EvictionCause::Client(reason))
+    }
+
+    /// Evicts generation `expected` of a tenant whose registration failed, if it is still current,
+    /// joining an eviction already under way.
+    fn evict_failed_generation(
+        &self,
+        key: &TenantKey,
+        expected: u64,
+        reason: &str,
+    ) -> Option<TenantEviction> {
         self.evict_generation_impl(
             key,
-            expected,
-            GenerationEviction::Retire {
-                recovery_allowed: false,
-            },
-            reason,
+            Some(expected),
+            EvictionCause::FailedRegistration(reason),
         )
     }
 
+    /// Evicts the tenant's generation, `expected` or the current one, joining an eviction already
+    /// under way.
     fn evict_generation_impl(
         &self,
         key: &TenantKey,
         expected: Option<u64>,
-        intent: GenerationEviction,
-        reason: &str,
+        cause: EvictionCause,
     ) -> Option<TenantEviction> {
-        let (recovery_allowed, drains) = match intent {
-            GenerationEviction::Retire { recovery_allowed } => (recovery_allowed, true),
-            GenerationEviction::Replace => (false, false),
-        };
-        let started = Instant::now();
         let mut tenants = self
             .tenants
             .lock()
@@ -1580,45 +1816,78 @@ impl TenantStateRegistry {
             .evictions
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(expected) = expected {
-            if let Some(eviction) = evictions.get(&(key.clone(), expected)) {
-                if !recovery_allowed {
+        let under_way = match expected {
+            Some(expected) => evictions.get(&(key.clone(), expected)),
+            // A request for the current generation of a tenant that has none means the latest one
+            // still being evicted, if any.
+            None if !tenants.contains_key(key) => running_evictions(&evictions, key)
+                .max_by_key(|(generation, _)| *generation)
+                .map(|(_, eviction)| eviction),
+            None => None,
+        };
+        if let Some(eviction) = under_way {
+            // A completed eviction's marks have already been read; a fenced request still
+            // reports it.
+            if eviction.running() {
+                if !cause.recovery_allowed() {
                     eviction.recovery_allowed.store(false, Ordering::Release);
                 }
-                return Some(eviction.clone());
+                if let EvictionCause::Client(_) = cause {
+                    eviction.proxy_lost.store(false, Ordering::Release);
+                }
             }
-            if !tenants
+            return Some(eviction.clone());
+        }
+        if let Some(expected) = expected
+            && !tenants
                 .get(key)
                 .is_some_and(|entry| entry.generation == expected)
-            {
-                return None;
-            }
+        {
+            return None;
         }
         let entry = tenants.remove(key)?;
-        self.record_eviction_reason(key, reason);
+        self.exit.registry_changed_locked(&tenants);
+        let empties_registry = tenants.is_empty();
+        Some(self.evict_entry_locked(&mut evictions, entry, cause, empties_registry))
+    }
+
+    /// Evicts `entry`, which the caller removed from `tenants` under the lock it still holds.
+    fn evict_entry_locked(
+        &self,
+        evictions: &mut EvictionMap,
+        entry: Arc<TenantStateSlot<TenantState>>,
+        cause: EvictionCause,
+        empties_registry: bool,
+    ) -> TenantEviction {
+        let key = entry.spec.key().clone();
+        self.record_eviction_reason(&key, cause.reason());
+        if let EvictionCause::ProxyLoss { .. } = cause {
+            entry.proxy_lost.store(true, Ordering::SeqCst);
+        }
         entry.cancellation.cancel();
         if let Some(state) = entry.state.get() {
             state.dice_manager.retire();
         }
-        // A generation that never finished initializing has no tenant to give back: the client
-        // that registered it gets the failure and decides whether to try again.
-        let recovery_allowed = recovery_allowed && entry.state.get().is_some();
-        let final_tenant = drains && tenants.is_empty();
-        if final_tenant {
-            self.draining.store(true, Ordering::Release);
-        }
+        // A generation that never finished initializing has no tenant to give back. One still being
+        // registered is its registrant's to register again: that client gets the failure and
+        // decides whether to retry.
+        let recovery_allowed = cause.recovery_allowed()
+            && entry.state.get().is_some()
+            && entry.registrants.load(Ordering::SeqCst) == 0;
         let watchdog = Arc::new(super::proxies::TenantEvictionWatchdog::default());
+        let proxy_lost = entry.proxy_lost.dupe();
         let eviction = TenantEviction {
             generation: entry.generation,
-            final_tenant,
-            completed: Self::finish_eviction(vec![entry], Some(watchdog.clone()), !final_tenant),
-            started,
+            empties_registry,
+            completed: Self::finish_eviction(vec![entry], Some(watchdog.dupe()), self.exit.dupe()),
+            started: Instant::now(),
             watchdog,
             recovery_allowed: Arc::new(AtomicBool::new(recovery_allowed)),
+            proxy_lost,
         };
-        evictions.retain(|_, previous| previous.completed.clone().now_or_never().is_none());
-        evictions.insert((key.clone(), eviction.generation), eviction.clone());
-        Some(eviction)
+        evictions.retain(|_, previous| previous.running());
+        evictions.insert((key, eviction.generation), eviction.clone());
+        eviction
     }
 
     /// Must be called with the `tenants` lock held so a replacement cannot register in between.
@@ -1646,9 +1915,12 @@ impl TenantStateRegistry {
             .unwrap_or_else(|error| error.into_inner());
         let mut generations = Vec::new();
         let mut evicted = Vec::new();
+        let in_project = |key: &TenantKey| {
+            key.project_root() == project_root
+                && isolation.is_none_or(|isolation| key.isolation() == isolation)
+        };
         tenants.retain(|key, entry| {
-            let matches = key.project_root() == project_root
-                && isolation.is_none_or(|isolation| key.isolation() == isolation);
+            let matches = in_project(key);
             if matches {
                 self.record_eviction_reason(key, reason);
                 entry.cancellation.cancel();
@@ -1660,11 +1932,8 @@ impl TenantStateRegistry {
             }
             !matches
         });
+        self.exit.registry_changed_locked(&tenants);
         generations.sort_unstable();
-        let final_tenant = !generations.is_empty() && tenants.is_empty();
-        if final_tenant {
-            self.draining.store(true, Ordering::Release);
-        }
         // The evictions are recorded per generation like any other, so that a registration of
         // one of these tenants waits for them and a fenced request for a generation joins them.
         // No request of its own bounds a project eviction; a fenced request for one of its
@@ -1673,27 +1942,53 @@ impl TenantStateRegistry {
         let watchdog = Arc::new(super::proxies::TenantEvictionWatchdog::default());
         let keys: Vec<_> = evicted
             .iter()
-            .map(|entry| (entry.spec.key().clone(), entry.generation))
+            .map(|entry| {
+                (
+                    entry.spec.key().clone(),
+                    entry.generation,
+                    entry.proxy_lost.dupe(),
+                )
+            })
             .collect();
-        let completed = Self::finish_eviction(evicted, Some(watchdog.clone()), !final_tenant);
-        evictions.retain(|_, previous| previous.completed.clone().now_or_never().is_none());
-        for (key, generation) in keys {
+        evictions.retain(|_, previous| previous.running());
+        // The project's evictions already under way count as this client's too, so no lost proxy's
+        // generation is recovered, and no registration they overtook is made again.
+        let mut under_way = Vec::new();
+        for ((key, _), eviction) in evictions.iter() {
+            if in_project(key) {
+                eviction.recovery_allowed.store(false, Ordering::Release);
+                eviction.proxy_lost.store(false, Ordering::Release);
+                under_way.push(eviction.completed.clone());
+            }
+        }
+        // Nothing evicted means nothing to settle: a project with no tenant here does not decide
+        // the daemon's exit. The project's eviction completes together with the evictions already
+        // under way; each generation keeps its own record.
+        let empties_registry = !evicted.is_empty() && tenants.is_empty();
+        let completed = if evicted.is_empty() {
+            futures::future::ready(()).boxed().shared()
+        } else {
+            Self::finish_eviction(evicted, Some(watchdog.dupe()), self.exit.dupe())
+        };
+        under_way.push(completed.clone());
+        let project_completed = join_all(under_way).map(|_| ()).boxed().shared();
+        for (key, generation, proxy_lost) in keys {
             evictions.insert(
                 (key, generation),
                 TenantEviction {
                     generation,
-                    final_tenant,
+                    empties_registry,
                     completed: completed.clone(),
                     started,
-                    watchdog: watchdog.clone(),
+                    watchdog: watchdog.dupe(),
                     recovery_allowed: Arc::new(AtomicBool::new(false)),
+                    proxy_lost,
                 },
             );
         }
         ProjectTenantEviction {
             generations,
-            final_tenant,
-            completed,
+            completed: project_completed,
         }
     }
 
@@ -1707,7 +2002,7 @@ impl TenantStateRegistry {
             .evictions
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        self.draining.store(true, Ordering::Release);
+        self.exit.commit_locked(&tenants);
         for (key, entry) in tenants.drain() {
             self.record_eviction_reason(&key, reason);
             entry.cancellation.cancel();
@@ -1715,16 +2010,22 @@ impl TenantStateRegistry {
                 state.dice_manager.retire();
             }
             let watchdog = Arc::new(super::proxies::TenantEvictionWatchdog::default());
+            let proxy_lost = entry.proxy_lost.dupe();
             evictions.insert(
                 (key, entry.generation),
                 TenantEviction {
                     generation: entry.generation,
-                    // The whole-daemon shutdown waits for every generation before exiting.
-                    final_tenant: false,
-                    completed: Self::finish_eviction(vec![entry], Some(watchdog.clone()), false),
+                    empties_registry: true,
+                    // Bounded by the shutdown its caller starts.
+                    completed: Self::finish_eviction(
+                        vec![entry],
+                        Some(watchdog.dupe()),
+                        self.exit.dupe(),
+                    ),
                     started,
                     watchdog,
                     recovery_allowed: Arc::new(AtomicBool::new(false)),
+                    proxy_lost,
                 },
             );
         }
@@ -1737,13 +2038,14 @@ impl TenantStateRegistry {
             .collect()
     }
 
-    /// Cancels the generations and waits for their work to stop. With `retire_proxies`, their
-    /// proxies are then told to exit; an eviction the daemon exits with leaves its proxies to exit
-    /// when they see the daemon gone, so that a client waiting for a proxy waits for the daemon too.
+    /// Cancels the generations, waits for their work to stop, then lets the daemon decide whether
+    /// it exits. If it continues, the generations' proxies are told to exit. If it exits, the
+    /// proxies are left to notice it gone, so a client waiting on a proxy also waits for the
+    /// daemon.
     fn finish_eviction(
         entries: Vec<Arc<TenantStateSlot<TenantState>>>,
         watchdog: Option<Arc<super::proxies::TenantEvictionWatchdog>>,
-        retire_proxies: bool,
+        exit: ExitGate,
     ) -> Shared<BoxFuture<'static, ()>> {
         let scopes = entries
             .iter()
@@ -1762,7 +2064,21 @@ impl TenantStateRegistry {
                 .any(|entry| entry.spec.key().isolation().as_str() == *isolation)
         })
         .map(|(_, path)| path.to_owned());
-        let cleanup = tokio::spawn(async move {
+        let proxies: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.spec.key().project_root().to_string(),
+                    entry.spec.key().isolation().to_string(),
+                    entry.generation,
+                )
+            })
+            .collect();
+        // Under the caller's `tenants` lock, so no commit is decided between the tenant leaving the
+        // registry and its eviction counting as draining.
+        exit.draining.fetch_add(1, Ordering::AcqRel);
+        let runtime = exit.runtime.clone();
+        let drained = runtime.spawn(async move {
             if let Some(gate) = gate {
                 tokio::fs::write(format!("{gate}.started"), b"evicting")
                     .await
@@ -1771,16 +2087,6 @@ impl TenantStateRegistry {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
-            let proxies: Vec<_> = entries
-                .iter()
-                .map(|entry| {
-                    (
-                        entry.spec.key().project_root().to_string(),
-                        entry.spec.key().isolation().to_string(),
-                        entry.generation,
-                    )
-                })
-                .collect();
             // The generations' work refers to their state too. Waiting for it first makes
             // the references given up below the last ones, so that the state is dropped
             // there and not by whichever task ends last.
@@ -1798,6 +2104,35 @@ impl TenantStateRegistry {
                 .buffer_unordered(16)
                 .collect::<Vec<_>>()
                 .await;
+        });
+        // On its own task: a drain that panics must still leave the daemon exiting when nothing is
+        // registered, instead of lingering with no tenant.
+        let settled = runtime.spawn(async move {
+            let mut drained = drained;
+            // A drain past its budget does not keep a tenantless daemon alive. Once nothing has
+            // been registered for the budget, the daemon exits without the drain and the shutdown
+            // watchdog ends it with the process. With a tenant registered the drain goes on, and
+            // the eviction settles when it finishes.
+            let outcome = loop {
+                match tokio::time::timeout(FINAL_DRAIN_POLL, &mut drained).await {
+                    Ok(outcome) => break outcome,
+                    Err(_) => {
+                        if exit.commit_if_vacant_for(final_drain_timeout()) {
+                            tracing::warn!(
+                                "Tenant eviction outlasted its budget; the daemon exits without it"
+                            );
+                            if let Some(watchdog) = watchdog {
+                                watchdog.complete();
+                            }
+                            return;
+                        }
+                    }
+                }
+            };
+            if let Err(error) = outcome {
+                tracing::warn!("Tenant cancellation cleanup did not finish: {error:#}");
+            }
+            let retire_proxies = !exit.settle();
             if let (true, Some(retire)) = (retire_proxies, super::proxies::RETIRE_PROXY.get()) {
                 if let Err(error) = tokio::task::spawn_blocking(move || {
                     for (project_root, isolation, generation) in &proxies {
@@ -1813,12 +2148,11 @@ impl TenantStateRegistry {
                 watchdog.complete();
             }
         });
-        cleanup
+        settled
             .map(|result| {
-                // The task does not finish when the runtime shuts down with the daemon, or when
-                // it panicked; a waiter outside the runtime must not turn either into an abort.
+                // A task that panicked is reported here, not to whoever waits for the eviction.
                 if let Err(error) = result {
-                    tracing::warn!("Tenant cancellation cleanup did not finish: {error:#}");
+                    tracing::warn!("Tenant eviction did not settle: {error:#}");
                 }
             })
             .boxed()
@@ -1878,28 +2212,47 @@ pub struct TenantStateInfo {
     pub pending_registrations: usize,
 }
 
-/// Whether the daemon may drain when the evicted generation was its last tenant.
-#[derive(Clone, Copy)]
-enum GenerationEviction {
-    /// The tenant is leaving the daemon.
-    Retire { recovery_allowed: bool },
-    /// The same tenant registers again as soon as the eviction completes.
-    Replace,
+type TenantMap = BuckMutMap<TenantKey, Arc<TenantStateSlot<TenantState>>>;
+type EvictionMap = BuckMutMap<(TenantKey, u64), TenantEviction>;
+
+/// The evictions of the tenant still running, by generation.
+fn running_evictions<'a>(
+    evictions: &'a EvictionMap,
+    key: &'a TenantKey,
+) -> impl Iterator<Item = (u64, &'a TenantEviction)> + 'a {
+    evictions
+        .iter()
+        .filter(move |((evicted, _), eviction)| evicted == key && eviction.running())
+        .map(|((_, generation), eviction)| (*generation, eviction))
 }
 
+/// An eviction under way. Whether the daemon exits after it is the registry's call once `completed`
+/// resolves; see [`DaemonStateData::exiting`].
 #[derive(Clone)]
 pub struct TenantEviction {
     pub generation: u64,
-    pub final_tenant: bool,
+    /// The eviction began with nothing else registered. It ends the daemon unless a tenant
+    /// registers before it completes.
+    pub empties_registry: bool,
     pub(crate) completed: Shared<BoxFuture<'static, ()>>,
     pub(crate) started: Instant,
     pub(crate) watchdog: Arc<super::proxies::TenantEvictionWatchdog>,
     pub(crate) recovery_allowed: Arc<AtomicBool>,
+    /// The evicted generation's flag, cleared by a client's command that joins the eviction.
+    pub(crate) proxy_lost: Arc<AtomicBool>,
 }
 
+impl TenantEviction {
+    /// Whether the eviction has not completed.
+    pub(crate) fn running(&self) -> bool {
+        self.completed.clone().now_or_never().is_none()
+    }
+}
+
+/// The evictions of a project's tenants. Whether the daemon exits after them is the registry's call
+/// once `completed` resolves; see [`DaemonStateData::exiting`].
 pub struct ProjectTenantEviction {
     pub generations: Vec<u64>,
-    pub final_tenant: bool,
     pub(crate) completed: Shared<BoxFuture<'static, ()>>,
 }
 
@@ -2188,33 +2541,16 @@ impl DaemonStateData {
         }
     }
 
-    pub async fn register_tenant_for_client_context(
-        self: &Arc<Self>,
-        client_context: &ClientContext,
-    ) -> buck2_error::Result<u64> {
-        self.register_tenant_with_rejected_materializer(client_context, None)
-            .await
-    }
-
-    pub(crate) async fn register_tenant_with_rejected_materializer(
-        self: &Arc<Self>,
-        client_context: &ClientContext,
-        reject_materializer_state: Option<SqliteIdentity>,
-    ) -> buck2_error::Result<u64> {
-        let reservation = self.reserve_tenant_for_client_context(client_context)?;
-        self.register_reserved_tenant(reservation, reject_materializer_state)
-            .await
-    }
-
     /// Gives the tenant addressed by a registering client its generation without initializing
     /// it, so that the generation can be published before the initialization that a kill of it
     /// has to wait for.
     pub(crate) fn reserve_tenant_for_client_context(
         &self,
         client_context: &ClientContext,
-    ) -> buck2_error::Result<TenantReservation> {
-        let paths = tenant_paths_from_client_context(client_context)?
-            .internal_error("Tenant registration requires an identity")?;
+    ) -> Result<TenantReservation, ReservationFailure> {
+        let paths = tenant_paths_from_client_context(client_context)
+            .and_then(|paths| paths.internal_error("Tenant registration requires an identity"))
+            .map_err(ReservationFailure::Failed)?;
         let spec = TenantSpec::from_tenant_paths(&paths);
         let entry = self.tenants.reserve(&spec, true, None)?;
         Ok(TenantReservation { paths, entry })
@@ -2234,10 +2570,14 @@ impl DaemonStateData {
         self: &Arc<Self>,
         reservation: TenantReservation,
         reject_materializer_state: Option<SqliteIdentity>,
-    ) -> buck2_error::Result<u64> {
+    ) -> Result<u64, RegistrationFailure> {
         let TenantReservation { paths, entry } = reservation;
+        // Whether the daemon evicted the generation on its proxy's loss before initialization
+        // returned. The eviction cancels initialization, which then fails or is thrown away.
+        let reserved = entry.dupe();
+        let evicted_by_proxy_loss = move || reserved.proxy_lost.load(Ordering::Acquire);
         let data = self.dupe();
-        let state = self
+        let initialized = self
             .tenants
             .initialize(
                 entry,
@@ -2256,25 +2596,42 @@ impl DaemonStateData {
                         .await
                 },
             )
-            .await?;
+            .await;
+        let state = match initialized {
+            Ok(state) => state,
+            Err(error) if evicted_by_proxy_loss() => {
+                return Err(RegistrationFailure::Evicted(error));
+            }
+            Err(error) => return Err(RegistrationFailure::Failed(error)),
+        };
         let key = TenantKey::from_tenant_paths(&state.repo.paths);
         let tenants = self
             .tenants
             .tenants
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let slot = tenants.get(&key).ok_or_else(|| {
-            buck2_error!(ErrorTag::Input, "Tenant was evicted during registration")
-        })?;
+        let overtaken = |error: buck2_error::Error| {
+            if evicted_by_proxy_loss() {
+                RegistrationFailure::Evicted(error)
+            } else {
+                RegistrationFailure::Failed(error)
+            }
+        };
+        let Some(slot) = tenants.get(&key) else {
+            return Err(overtaken(buck2_error!(
+                ErrorTag::Input,
+                "Tenant was evicted during registration"
+            )));
+        };
         if !slot
             .state
             .get()
             .is_some_and(|registered| Arc::ptr_eq(registered, &state))
         {
-            return Err(buck2_error!(
+            return Err(overtaken(buck2_error!(
                 ErrorTag::Input,
                 "Tenant generation changed during registration"
-            ));
+            )));
         }
         Ok(slot.generation)
     }
@@ -2336,6 +2693,52 @@ impl DaemonStateData {
         ))
     }
 
+    /// Evicts the generation whose registration by `client_context` failed; see
+    /// [`EvictionCause::FailedRegistration`].
+    pub(crate) fn evict_failed_tenant_generation(
+        &self,
+        client_context: &ClientContext,
+        generation: u64,
+    ) -> buck2_error::Result<Option<TenantEviction>> {
+        let paths = tenant_paths_from_client_context(client_context)?
+            .internal_error("Tenant eviction requires an identity")?;
+        Ok(self.tenants.evict_failed_generation(
+            &TenantKey::from_tenant_paths(&paths),
+            generation,
+            eviction_reason(client_context),
+        ))
+    }
+
+    /// Whether the daemon has committed to exit. Nothing registers after this, and evictions under
+    /// way leave their proxies to exit with the daemon.
+    pub fn exiting(&self) -> bool {
+        self.tenants.exit.exiting()
+    }
+
+    /// Installs the shutdown the registry starts when it commits to exit.
+    pub(crate) fn on_exit_committed(&self, shutdown: Weak<DaemonShutdown>) {
+        if self.tenants.exit.shutdown.set(shutdown).is_err() {
+            tracing::warn!("The exit shutdown was already installed");
+        }
+    }
+
+    /// Evicts generation `generation` of the tenant, if it is still current, and reserves the next
+    /// in the same step, so the tenant is never absent from the registry.
+    pub(crate) fn replace_tenant_generation(
+        &self,
+        client_context: &ClientContext,
+        generation: u64,
+    ) -> Result<(Option<TenantEviction>, TenantReservation), ReservationFailure> {
+        let paths = tenant_paths_from_client_context(client_context)
+            .and_then(|paths| paths.internal_error("Tenant replacement requires an identity"))
+            .map_err(ReservationFailure::Failed)?;
+        let spec = TenantSpec::from_tenant_paths(&paths);
+        let (eviction, entry) =
+            self.tenants
+                .replace_generation(&spec, generation, eviction_reason(client_context))?;
+        Ok((eviction, TenantReservation { paths, entry }))
+    }
+
     pub fn evict_tenant_after_proxy_loss(
         &self,
         context: &ClientContext,
@@ -2347,25 +2750,7 @@ impl DaemonStateData {
         Ok(self.tenants.evict_generation_impl(
             &TenantKey::from_tenant_paths(&paths),
             Some(generation),
-            GenerationEviction::Retire { recovery_allowed },
-            "proxy-loss",
-        ))
-    }
-
-    /// Evicts a tenant generation that the caller registers again as soon as the eviction
-    /// completes, so the daemon keeps serving even when the generation was its last tenant.
-    pub fn evict_tenant_generation_for_replacement(
-        &self,
-        client_context: &ClientContext,
-        generation: u64,
-    ) -> buck2_error::Result<Option<TenantEviction>> {
-        let paths = tenant_paths_from_client_context(client_context)?
-            .internal_error("Tenant replacement requires an identity")?;
-        Ok(self.tenants.evict_generation_impl(
-            &TenantKey::from_tenant_paths(&paths),
-            Some(generation),
-            GenerationEviction::Replace,
-            eviction_reason(client_context),
+            EvictionCause::ProxyLoss { recovery_allowed },
         ))
     }
 
@@ -2551,6 +2936,18 @@ impl DaemonState {
                 .build();
 
             tracing::info!("Creating memory tracker...");
+            // The daemon's own resource-control events, those of no command, go to Scribe under
+            // one trace id for the daemon's life.
+            let daemon_heartbeat_dispatcher = match &scribe_sink {
+                Some(sink) => EventDispatcher::new(
+                    TraceId::new(),
+                    daemon_id.dupe(),
+                    sink.dupe().to_event_sync(),
+                ),
+                None => EventDispatcher::null(),
+            };
+            let resource_control_enabled = cgroup_tree.is_some();
+            let daemon_start_dispatcher = daemon_heartbeat_dispatcher.dupe();
             let memory_tracker = memory_tracker::create_memory_tracker(
                 cgroup_tree,
                 &init_ctx
@@ -2558,6 +2955,7 @@ impl DaemonState {
                     .startup_options
                     .resource_control,
                 &daemon_id,
+                daemon_heartbeat_dispatcher,
             )
             .await?;
 
@@ -2573,6 +2971,30 @@ impl DaemonState {
             .await?;
 
             let (init_ctx, daemon_originating_cgroup) = init_ctx.split();
+            if scribe_sink.is_some() {
+                let daemon_id = daemon_id.dupe();
+                let daemon_originating_cgroup = daemon_originating_cgroup.clone();
+                let repository = root_config
+                    .get(BuckconfigKeyRef {
+                        section: "log",
+                        property: "repository",
+                    })
+                    .map(str::to_owned);
+                let isolation_dir = invocation_paths.isolation.as_str().to_owned();
+                tokio::task::spawn_blocking(move || {
+                    let daemon_start = build_daemon_start_event(
+                        &daemon_id,
+                        DaemonStartInfo {
+                            cgroup_path: read_current_cgroup(),
+                            daemon_originating_cgroup,
+                            repository,
+                            isolation_dir,
+                            resource_control_enabled,
+                        },
+                    );
+                    daemon_start_dispatcher.instant_event(Box::new(daemon_start));
+                });
+            }
             let unidaemon = init_ctx
                 .daemon_startup_config
                 .startup_options
@@ -2591,6 +3013,7 @@ impl DaemonState {
                 Some(invocation_paths.re_logs_dir()?),
                 invocation_paths.daemon_working_dir()?,
                 init_ctx.daemon_startup_config.startup_options.paranoid,
+                digest_algorithms(&init_ctx.daemon_startup_config)?,
             ));
             let shared_stash = unidaemon
                 .then(|| -> buck2_error::Result<_> {
@@ -2655,7 +3078,9 @@ impl DaemonState {
                 .daemon_buck_settings()
                 .package_visibility
                 .default_intersection();
-            let tenants = TenantStateRegistry::new(tenant, unidaemon).await?;
+            let tenants =
+                TenantStateRegistry::new(tenant, unidaemon, tenant_state_factory.runtime.clone())
+                    .await?;
             let data = Arc::new(DaemonStateData {
                 tenants,
                 tenant_state_factory,
@@ -2690,25 +3115,25 @@ impl DaemonState {
             .map(|maybe_scribe| maybe_scribe.map(|scribe| Arc::new(scribe) as _))
     }
 
-    /// Prepares an event stream for a request by bootstrapping an event source and EventDispatcher pair. The given
-    /// EventDispatcher will log to the returned EventSource and (optionally) to Scribe if enabled via buckconfig.
-    pub async fn prepare_events(
+    /// The source of a command's events for its client, and the dispatcher that sends them
+    /// there, to Scribe, and to `event_log` if the daemon writes one of the command.
+    pub(crate) async fn prepare_events(
         &self,
         trace_id: TraceId,
+        event_log: Option<DaemonEventLogSender>,
     ) -> buck2_error::Result<(ChannelEventSource, EventDispatcher)> {
         // facebook only: logging events to Scribe.
         facebook_only();
         let (events, sink) = buck2_events::create_source_sink_pair();
         let data = self.data();
-        let dispatcher = if let Some(scribe_sink) = data.scribe_sink.dupe() {
-            EventDispatcher::new(
-                trace_id,
-                self.data.daemon_id.dupe(),
-                TeeSink::new(scribe_sink.to_event_sync(), sink),
-            )
-        } else {
-            EventDispatcher::new(trace_id, self.data.daemon_id.dupe(), sink)
-        };
+        let mut sink: Arc<dyn EventSink> = Arc::new(sink);
+        if let Some(event_log) = event_log {
+            sink = Arc::new(event_log.tee(sink));
+        }
+        if let Some(scribe_sink) = data.scribe_sink.dupe() {
+            sink = Arc::new(TeeSink::new(scribe_sink.to_event_sync(), sink));
+        }
+        let dispatcher = EventDispatcher::new(trace_id, self.data.daemon_id.dupe(), sink);
         Ok((events, dispatcher))
     }
 
@@ -2780,18 +3205,24 @@ impl DaemonState {
     }
 
     pub fn validate_cwd(&self) -> buck2_error::Result<()> {
-        let res = self.working_directory.is_stale().and_then(|stale| {
-            if stale {
-                Err(buck2_error!(
+        let res = self
+            .working_directory
+            .state()
+            .and_then(|state| match state {
+                WorkingDirectoryState::Current => Ok(()),
+                WorkingDirectoryState::Replaced => Err(buck2_error!(
                     buck2_error::ErrorTag::DaemonStaleWorkingDir,
                     "Buck appears to be running in a stale working directory. \
                      This will likely lead to failed or slow builds. \
                      To remediate, restart Buck2."
-                ))
-            } else {
-                Ok(())
-            }
-        });
+                )),
+                WorkingDirectoryState::Deleted => Err(buck2_error!(
+                    buck2_error::ErrorTag::IsolationDirDeleted,
+                    "Buck's working directory `{}` was deleted while the daemon was running. \
+                     To remediate, restart Buck2.",
+                    self.working_directory.path()
+                )),
+            });
 
         tag_result!(
             "stale_cwd",
@@ -2858,6 +3289,40 @@ impl DaemonState {
 
         Ok(())
     }
+}
+
+/// The algorithms the daemon digests content with, which its startup configuration decides:
+/// every tenant of a daemon digests the same way.
+fn digest_algorithms(
+    startup_config: &DaemonStartupConfig,
+) -> buck2_error::Result<Vec<DigestAlgorithm>> {
+    let default_digest_algorithm =
+        buck2_env!("BUCK_DEFAULT_DIGEST_ALGORITHM", type=DigestAlgorithmFamily)?;
+
+    let default_digest_algorithm = default_digest_algorithm.unwrap_or_else(|| {
+        if is_open_source() {
+            DigestAlgorithmFamily::Sha256
+        } else {
+            DigestAlgorithmFamily::Sha1
+        }
+    });
+
+    startup_config
+        .startup_options
+        .digest_algorithms
+        .as_ref()
+        .map(|algos| {
+            algos
+                .split(',')
+                .map(DigestAlgorithmFamily::from_str)
+                .collect::<Result<_, _>>()
+        })
+        .transpose()
+        .buck_error_context("Invalid digest_algorithms")?
+        .unwrap_or_else(|| vec![default_digest_algorithm])
+        .into_iter()
+        .map(convert_algorithm_kind)
+        .collect()
 }
 
 fn convert_algorithm_kind(kind: DigestAlgorithmFamily) -> buck2_error::Result<DigestAlgorithm> {
@@ -2934,6 +3399,36 @@ async fn http_client_from_startup_config(
     }
 
     Ok(builder)
+}
+
+struct DaemonStartInfo {
+    cgroup_path: Option<String>,
+    daemon_originating_cgroup: Option<String>,
+    repository: Option<String>,
+    isolation_dir: String,
+    resource_control_enabled: bool,
+}
+
+fn build_daemon_start_event(
+    daemon_id: &DaemonId,
+    info: DaemonStartInfo,
+) -> buck2_data::DaemonStart {
+    let mut event_metadata = metadata::collect(daemon_id);
+    if let Ok(schedule_type) = SandcastleScheduleType::new() {
+        if let Some(schedule_type_str) = schedule_type.as_str() {
+            event_metadata.insert("schedule_type".to_owned(), schedule_type_str.to_owned());
+        }
+    }
+    buck2_data::DaemonStart {
+        metadata: event_metadata,
+        pid: Some(std::process::id()),
+        cgroup_path: info.cgroup_path,
+        daemon_originating_cgroup: info.daemon_originating_cgroup,
+        repository: info.repository,
+        isolation_dir: Some(info.isolation_dir),
+        system_total_memory_bytes: Some(system_memory_stats()),
+        resource_control_enabled: info.resource_control_enabled,
+    }
 }
 
 #[cfg(test)]
@@ -3174,5 +3669,49 @@ mod tests {
         assert_eq!(None, builder.write_timeout());
 
         Ok(())
+    }
+
+    #[test]
+    fn test_build_daemon_start_event() {
+        let daemon_id = DaemonId::new();
+        let event = build_daemon_start_event(
+            &daemon_id,
+            DaemonStartInfo {
+                cgroup_path: Some(
+                    "/sys/fs/cgroup/buck2_daemon.fbsource.v2.test/allprocs/daemon".to_owned(),
+                ),
+                daemon_originating_cgroup: Some("/sys/fs/cgroup/user/session".to_owned()),
+                repository: Some("fbsource".to_owned()),
+                isolation_dir: "v2".to_owned(),
+                resource_control_enabled: true,
+            },
+        );
+
+        assert_eq!(
+            event.metadata.get("daemon_uuid").map(String::as_str),
+            Some(daemon_id.to_string().as_str())
+        );
+        let sys_info = metadata::system_info();
+        assert_eq!(
+            event.metadata.get("hostname").map(String::as_str),
+            sys_info.hostname.as_deref()
+        );
+        assert_eq!(
+            event.metadata.get("username").map(String::as_str),
+            sys_info.username.as_deref()
+        );
+        assert_eq!(event.pid, Some(std::process::id()));
+        assert_eq!(
+            event.cgroup_path.as_deref(),
+            Some("/sys/fs/cgroup/buck2_daemon.fbsource.v2.test/allprocs/daemon")
+        );
+        assert_eq!(
+            event.daemon_originating_cgroup.as_deref(),
+            Some("/sys/fs/cgroup/user/session")
+        );
+        assert_eq!(event.repository.as_deref(), Some("fbsource"));
+        assert_eq!(event.isolation_dir.as_deref(), Some("v2"));
+        assert!(event.system_total_memory_bytes.is_some());
+        assert!(event.resource_control_enabled);
     }
 }

@@ -43,10 +43,13 @@ fn entries(report: &Value) -> BTreeMap<String, &Value> {
 async fn test_report_names_values_and_origins(buck: &Buck) -> anyhow::Result<()> {
     std::fs::write(
         buck.cwd().join(".bucksettings.toml"),
-        "[analysis]\nrecord_requested_anon_targets = false\n",
+        "[hydration]\npage_out_min_free_disk_gb = 50\n",
     )?;
-    let home_local = buck.settings_home_dir().join(".bucksettings.local.toml");
-    std::fs::write(&home_local, "[log_download]\nlog_url = \"https://home/\"\n")?;
+    let repo_local = buck.cwd().join(".bucksettings.local.toml");
+    std::fs::write(
+        &repo_local,
+        "[log_download]\nlog_url = \"https://repo-local/\"\n",
+    )?;
     std::fs::File::options()
         .append(true)
         .open(buck.cwd().join(".buckconfig"))?
@@ -75,21 +78,21 @@ async fn test_report_names_values_and_origins(buck: &Buck) -> anyhow::Result<()>
         .map(|layer| (&layer["origin"]["kind"], &layer["applied"]))
         .collect();
     assert!(layers.contains(&(&json!("repository"), &json!(true))));
-    assert!(layers.contains(&(&json!("local"), &json!(true))));
+    assert!(layers.contains(&(&json!("repo_local"), &json!(true))));
     assert!(layers.contains(&(&json!("command_line"), &json!(true))));
 
     let entries = entries(&report);
-    let anon = entries["analysis.record_requested_anon_targets"];
-    assert_eq!(anon["value"], false);
-    assert_eq!(anon["origin"]["kind"], "repository");
-    assert_eq!(anon["internal_default"], true);
+    let free_disk = entries["hydration.page_out_min_free_disk_gb"];
+    assert_eq!(free_disk["value"], 50);
+    assert_eq!(free_disk["origin"]["kind"], "repository");
+    assert_eq!(free_disk["internal_default"], 100);
 
     let log_url = entries["log_download.log_url"];
-    assert_eq!(log_url["value"], "https://home/");
-    assert_eq!(log_url["origin"]["kind"], "local");
+    assert_eq!(log_url["value"], "https://repo-local/");
+    assert_eq!(log_url["origin"]["kind"], "repo_local");
     assert_eq!(
         log_url["origin"]["path"],
-        home_local.to_string_lossy().as_ref()
+        repo_local.to_string_lossy().as_ref()
     );
 
     let enabled = entries["agent_materialization.enabled"];
@@ -137,20 +140,39 @@ async fn test_report_names_values_and_origins(buck: &Buck) -> anyhow::Result<()>
 async fn test_text_report(buck: &Buck) -> anyhow::Result<()> {
     std::fs::write(
         buck.cwd().join(".bucksettings.toml"),
-        "[analysis]\nrecord_requested_anon_targets = false\n",
+        "[hydration]\npage_out_min_free_disk_gb = 50\n",
     )?;
     let result = buck.audit(&["settings", "--detailed"]).await?;
     assert!(result.stdout.contains("Buck settings buck2settings-"));
     assert!(result.stdout.contains("Layers, lowest priority first:"));
-    assert!(result.stdout.contains("[analysis]  daemon scope, version"));
-    assert!(
-        result
-            .stdout
-            .contains("record_requested_anon_targets = false")
-    );
+    assert!(result.stdout.contains("[hydration]  daemon scope, version"));
+    assert!(result.stdout.contains("page_out_min_free_disk_gb = 50"));
     assert!(result.stdout.contains("(repository)"));
     assert!(result.stdout.contains("defer_field_reads = true"));
     assert!(result.stdout.contains("(default)"));
     assert!(result.stdout.contains("overridable in:"));
+    Ok(())
+}
+
+#[buck_test(
+    meta_only = "open source builds allow every override, so there is no policy to enforce"
+)]
+async fn test_non_overridable_setting_rejected_from_setting(buck: &Buck) -> anyhow::Result<()> {
+    // `default_intersection` allows no overrides.
+    let failed = buck
+        .audit(&[
+            "settings",
+            "--setting",
+            "package_visibility.default_intersection=enforce",
+        ])
+        .await
+        .expect_failure();
+    assert!(
+        failed
+            .stderr
+            .contains("cannot be overridden from `--setting`"),
+        "unexpected stderr: {}",
+        failed.stderr
+    );
     Ok(())
 }

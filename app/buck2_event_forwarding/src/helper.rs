@@ -19,14 +19,10 @@ use futures::future::BoxFuture;
 use tokio::io::AsyncWrite;
 use tokio::process::Child;
 
-/// The environment variable that gives a helper its command's event forwarding keys, separated
-/// by commas.
-pub(crate) const KEY_VARIABLE: &str = "BUCK2_EVENT_FORWARDING_KEY";
-
 /// Starts helpers: real processes in the daemon, fakes in tests.
 pub(crate) trait LaunchHelper: Send + Sync {
-    /// Starts `program`, with no arguments, in `working_dir`, with [`KEY_VARIABLE`] set to `keys`.
-    fn launch(&self, program: &AbsPath, working_dir: &AbsPath, keys: &str) -> io::Result<Helper>;
+    /// Starts `program`, with no arguments, in `working_dir`.
+    fn launch(&self, program: &AbsPath, working_dir: &AbsPath) -> io::Result<Helper>;
 }
 
 /// A running helper.
@@ -46,19 +42,18 @@ pub(crate) trait HelperProcess: Send {
 }
 
 /// Starts each helper as a child process of the daemon: on Unix in a process group of its own,
-/// with the daemon's environment plus [`KEY_VARIABLE`], its standard input a pipe, and its
-/// standard output and error discarded. Dropping a helper kills it.
+/// with the daemon's environment, its standard input a pipe, and its standard output and error
+/// discarded. Dropping a helper kills it.
 ///
 /// Starting a process can block, for example while the program's file system answers slowly, so
 /// call [`LaunchHelper::launch`] from a thread that may block.
 pub(crate) struct ProcessLauncher;
 
 impl LaunchHelper for ProcessLauncher {
-    fn launch(&self, program: &AbsPath, working_dir: &AbsPath, keys: &str) -> io::Result<Helper> {
+    fn launch(&self, program: &AbsPath, working_dir: &AbsPath) -> io::Result<Helper> {
         let mut command = background_command(program.as_path());
         command
             .current_dir(working_dir.as_path())
-            .env(KEY_VARIABLE, keys)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -123,8 +118,6 @@ mod tests {
 
     use super::*;
 
-    const KEY: &str = "the key of the command";
-
     /// Runs `script` as a helper through `sh`, in a fresh directory.
     #[cfg(unix)]
     async fn launch_script(script: &str) -> (tempfile::TempDir, Helper) {
@@ -143,7 +136,7 @@ mod tests {
         // script fails with "Text file busy" until that process runs its own program.
         let helper = within_a_minute(async {
             loop {
-                match ProcessLauncher.launch(&program, &working_dir, KEY) {
+                match ProcessLauncher.launch(&program, &working_dir) {
                     Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
@@ -165,11 +158,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn the_helper_reads_its_input_in_its_working_directory_with_its_key() {
-        let (dir, mut helper) = launch_script(&format!(
-            "pwd > where; printf %s \"${KEY_VARIABLE}\" > key; cat > input"
-        ))
-        .await;
+    async fn the_helper_reads_its_input_in_its_working_directory() {
+        let (dir, mut helper) = launch_script("pwd > where; cat > input").await;
         helper.input.write_all(b"one line\n").await.unwrap();
         drop(helper.input);
         within_a_minute(helper.process.exited()).await;
@@ -178,12 +168,10 @@ mod tests {
         assert_eq!(
             (
                 std::fs::canonicalize(read("where").trim()).unwrap(),
-                read("key"),
                 read("input")
             ),
             (
                 std::fs::canonicalize(dir.path()).unwrap(),
-                KEY.to_owned(),
                 "one line\n".to_owned()
             )
         );
@@ -275,6 +263,6 @@ mod tests {
             .build()
             .unwrap();
         let _guard = runtime.enter();
-        assert!(ProcessLauncher.launch(&program, &working_dir, KEY).is_err());
+        assert!(ProcessLauncher.launch(&program, &working_dir).is_err());
     }
 }

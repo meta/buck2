@@ -19,9 +19,9 @@ use crate::console::control_to_direction;
 use crate::framebuffer::FrameBuffer;
 
 pub fn shuffle(framebuffer: &mut FrameBuffer) {
-    for x in 0..160 {
-        for y in 0..80 {
-            framebuffer.display[y][x] = Color::Rgb {
+    for row in framebuffer.display.iter_mut() {
+        for pixel in row.iter_mut() {
+            *pixel = Color::Rgb {
                 r: rand::random(),
                 g: rand::random(),
                 b: rand::random(),

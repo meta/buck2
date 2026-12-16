@@ -236,7 +236,10 @@ pub trait ServerCommandContextTrait: Send + Sync {
     async fn config_metadata(
         &self,
         ctx: &mut DiceComputations<'_>,
-    ) -> buck2_error::Result<IntentionallyStdHashMap<String, String>>;
+    ) -> buck2_error::Result<(
+        IntentionallyStdHashMap<String, String>,
+        buck2_data::ExternalConfigSelection,
+    )>;
 
     fn log_target_pattern(
         &self,
@@ -340,12 +343,16 @@ impl ServerCommandDiceContext for dyn ServerCommandContextTrait + '_ {
                                 let events = self.events().dupe();
 
                                 let request_metadata = self.request_metadata().await?;
-                                let config_metadata = self.config_metadata(&mut dice.ctx()).await?;
+                                let (config_metadata, external_config_selection) =
+                                    self.config_metadata(&mut dice.ctx()).await?;
                                 events
                                     .span_async(
                                         CommandCriticalStart {
                                             metadata: config_metadata.clone(),
                                             dice_version: dice.version().to_string(),
+                                            external_config_selection: Some(
+                                                external_config_selection,
+                                            ),
                                         },
                                         async move {
                                             let res = buck2_build_signals::env::scope(

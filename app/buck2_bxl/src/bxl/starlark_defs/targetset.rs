@@ -26,36 +26,28 @@ use pagable::PagableSerialize;
 use starlark::any::IsStaticType;
 use starlark::any::ProvidesStaticType;
 use starlark::docs::DocItem;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
+use starlark::docs::DocType;
 use starlark::pagable::StarlarkDeserialize;
 use starlark::pagable::StarlarkDeserializeContext;
 use starlark::pagable::StarlarkSerialize;
 use starlark::pagable::StarlarkSerializeContext;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
-use starlark::typing::HasTyVTable;
 use starlark::typing::Ty;
 use starlark::typing::TyStarlarkValue;
 use starlark::typing::TyUser;
 use starlark::typing::TyUserIndex;
 use starlark::typing::TyUserParams;
-use starlark::values::AllocFrozenRepresentation;
-use starlark::values::AllocRepresentation;
-use starlark::values::Allocator;
 use starlark::values::Freeze;
 use starlark::values::FreezeResult;
-use starlark::values::FrozenAllocator;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
 use starlark::values::Value;
 use starlark::values::ValueError;
-use starlark::values::ValueTyped;
 use starlark::values::starlark_value;
-use starlark::values::typing::TypeCompiled;
 use starlark::values::typing::TypeInstanceId;
+use starlark::values::typing::TypeObject;
 
 use crate::bxl::starlark_defs::alloc_node::AllocNode;
 
@@ -92,14 +84,11 @@ impl TargetSetNode for ActionQueryNode {
 /// All node kinds share one generic `StarlarkValue` impl, and with it the `target_set` type
 /// name, so the node kind is carried by this `TyUser` instead. That gives each kind a distinct
 /// name in signatures and type errors, and types iterating and indexing as the node.
-fn new_target_set_ty<Node: NodeLike>() -> Ty
-where
-    StarlarkTargetSet<Node>: HasTyVTable,
-{
+fn new_target_set_ty<Node: NodeLike>() -> Ty {
     let node_ty = Node::starlark_ty();
     let name = format!("bxl.TargetSet[{node_ty}]");
     let id = TypeInstanceId::from_identity(Buck2TypeIdDomain::BxlTargetSet, &name.as_str());
-    Ty::custom(
+    Ty::user(
         TyUser::new(
             name,
             TyStarlarkValue::new::<StarlarkTargetSet<Node>>(),
@@ -129,18 +118,6 @@ impl<'fv, Node: NodeLike> StarlarkDeserialize<'fv> for StarlarkTargetSet<Node> {
     }
 }
 
-unsafe impl<N: QueryTarget + 'static> starlark::pagable::VtableRegistered for StarlarkTargetSet<N> {}
-
-starlark::register_simple_vtable_entry!(
-    StarlarkTargetSet<buck2_node::nodes::unconfigured::TargetNode>
-);
-starlark::register_simple_vtable_entry!(
-    StarlarkTargetSet<buck2_node::nodes::configured::ConfiguredTargetNode>
-);
-starlark::register_simple_vtable_entry!(
-    StarlarkTargetSet<buck2_build_api::actions::query::ActionQueryNode>
-);
-
 #[derive(Debug, Display, Clone, Pagable)]
 #[derive(NoSerialize, Allocative)] // TODO maybe this should be
 /// The StarlarkValue implementation for TargetSet to expose it to starlark.
@@ -163,182 +140,6 @@ impl<'v, Node: QueryTarget> Freeze<'v> for StarlarkTargetSet<Node> {
         _freezer: &starlark::values::Freezer<'v, 'fv>,
     ) -> FreezeResult<Self::Frozen<'fv>> {
         Ok(self)
-    }
-}
-
-// A type with type parameters gets no allocation impls from `#[starlark_value]`.
-impl<'v, Node: NodeLike> AllocRepresentation<'v> for StarlarkTargetSet<Node>
-where
-    Self: HasTyVTable,
-{
-    type Repr = Self;
-
-    fn alloc(self, allocator: Allocator<'v>) -> ValueTyped<'v, Self> {
-        allocator.alloc_simple(self)
-    }
-}
-
-impl<'fv, Node: NodeLike> AllocFrozenRepresentation<'fv> for StarlarkTargetSet<Node>
-where
-    Self: HasTyVTable,
-{
-    type Repr = Self;
-
-    fn alloc_frozen(self, allocator: FrozenAllocator<'fv>) -> ValueTyped<'fv, Self> {
-        allocator.alloc_simple(self)
-    }
-}
-
-starlark::methods_static!(STARLARK_TARGET_SET_METHODS = starlark_target_set_methods);
-
-#[starlark_value(type = "target_set")]
-impl<'v, Node: NodeLike> StarlarkValue<'v> for StarlarkTargetSet<Node>
-where
-    Self: HasTyVTable,
-{
-    fn get_type_starlark_repr() -> Ty {
-        Node::target_set_ty()
-    }
-
-    fn get_methods() -> Option<&'static Methods> {
-        Some(STARLARK_TARGET_SET_METHODS.methods())
-    }
-
-    fn iterate_collect(&self, heap: Heap<'v>) -> starlark::Result<Vec<Value<'v>>> {
-        Ok(Node::alloc_all(self.0.iter(), heap))
-    }
-
-    fn at(&self, index: i32, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
-        if let Ok(i) = usize::try_from(index) {
-            if let Some(node) = self.0.get_index(i) {
-                return Ok(node.dupe().alloc(heap));
-            }
-        }
-        Err(ValueError::IndexOutOfBound(index).into())
-    }
-
-    fn length(&self) -> starlark::Result<i32> {
-        self.0.len().try_into().map_err(starlark::Error::new_other)
-    }
-
-    // The operators take a set of the same node kind and give one. The typechecker reads that
-    // off `Self`, whose type is the kind's `TyUser` (`get_type_starlark_repr` above).
-    fn add(&self, other: &Self) -> Self {
-        Self(self.0.union(&other.0))
-    }
-
-    fn sub(&self, other: &Self) -> starlark::Result<Self> {
-        let difference = self.0.difference(&other.0)?;
-        Ok(Self(difference))
-    }
-
-    fn equals(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-
-    fn bit_and(&self, other: &Self) -> starlark::Result<Self> {
-        let intersect = self.0.intersect(&other.0)?;
-        Ok(Self(intersect))
-    }
-}
-
-// Register each concrete type of TargetSet for HasTyVTable
-starlark::register_ty_starlark_value!(StarlarkTargetSet<TargetNode>);
-starlark::register_ty_starlark_value!(StarlarkTargetSet<ConfiguredTargetNode>);
-starlark::register_ty_starlark_value!(StarlarkTargetSet<ActionQueryNode>);
-
-impl<Node: QueryTarget> From<TargetSet<Node>> for StarlarkTargetSet<Node> {
-    fn from(v: TargetSet<Node>) -> Self {
-        Self(v)
-    }
-}
-
-impl<Node: QueryTarget> FromIterator<Node> for StarlarkTargetSet<Node> {
-    fn from_iter<Iter: IntoIterator<Item = Node>>(iter: Iter) -> Self {
-        let targets = TargetSet::from_iter(iter);
-        Self(targets)
-    }
-}
-
-impl<Node: QueryTarget> Deref for StarlarkTargetSet<Node> {
-    type Target = TargetSet<Node>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-// Values of `bxl.TargetSet[...]` and the `bxl.*TargetSet` globals. Frozen modules can hold these,
-// and pagable serialization can only refer to statics registered by this macro.
-starlark::declare_starlark_value_as_type!(pub(crate) UNCONFIGURED_TARGET_SET_TYPE, StarlarkTargetSet<TargetNode>);
-starlark::declare_starlark_value_as_type!(pub(crate) CONFIGURED_TARGET_SET_TYPE, StarlarkTargetSet<ConfiguredTargetNode>);
-starlark::declare_starlark_value_as_type!(pub(crate) ACTION_QUERY_TARGET_SET_TYPE, StarlarkTargetSet<ActionQueryNode>);
-
-#[derive(Debug, buck2_error::Error)]
-#[buck2(tag = Input)]
-enum TargetSetTypeError {
-    #[error(
-        "`bxl.TargetSet` expects one of [`bxl.UnconfiguredTargetNode`, `bxl.ConfiguredTargetNode`, `bxl.ActionQueryNode`], got `{0}`"
-    )]
-    UnsupportedNodeType(Ty),
-}
-
-/// The value of `bxl.TargetSet`. As a type it matches a target set of any node kind;
-/// `bxl.TargetSet[<node type>]` is the type of target sets of that kind.
-#[derive(
-    Debug,
-    Display,
-    ProvidesStaticType,
-    NoSerialize,
-    Allocative,
-    StarlarkPagable
-)]
-#[display("bxl.TargetSet")]
-pub(crate) struct StarlarkTargetSetType;
-
-starlark_simple_value!(StarlarkTargetSetType);
-
-impl StarlarkTargetSetType {
-    /// Type of a target set of any node kind.
-    fn any_kind_ty() -> Ty {
-        Ty::unions(vec![
-            TargetNode::target_set_ty(),
-            ConfiguredTargetNode::target_set_ty(),
-            ActionQueryNode::target_set_ty(),
-        ])
-    }
-}
-
-#[starlark_value(type = "bxl.TargetSet")]
-impl<'v> StarlarkValue<'v> for StarlarkTargetSetType {
-    fn eval_type(&self) -> Option<Ty> {
-        Some(Self::any_kind_ty())
-    }
-
-    fn at(&self, index: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
-        let node_ty = TypeCompiled::new(index, heap)?;
-        let node_ty = node_ty.as_ty();
-        if *node_ty == TargetNode::starlark_ty() {
-            Ok(heap.alloc(UNCONFIGURED_TARGET_SET_TYPE).to_value())
-        } else if *node_ty == ConfiguredTargetNode::starlark_ty() {
-            Ok(heap.alloc(CONFIGURED_TARGET_SET_TYPE).to_value())
-        } else if *node_ty == ActionQueryNode::starlark_ty() {
-            Ok(heap.alloc(ACTION_QUERY_TARGET_SET_TYPE).to_value())
-        } else {
-            Err(
-                buck2_error::Error::from(TargetSetTypeError::UnsupportedNodeType(node_ty.dupe()))
-                    .into(),
-            )
-        }
-    }
-
-    fn documentation(&self) -> DocItem {
-        // All node kinds share one methods table, so its docs describe every target set.
-        DocItem::Type(
-            STARLARK_TARGET_SET_METHODS
-                .methods()
-                .documentation(Self::any_kind_ty()),
-        )
     }
 }
 
@@ -393,8 +194,143 @@ impl<'v> StarlarkValue<'v> for StarlarkTargetSetType {
 /// # Intersection of sets
 /// common = targets1 & targets2
 /// ```
-#[starlark_module]
-fn starlark_target_set_methods(builder: &mut MethodsBuilder) {}
+#[starlark_value(type = "target_set", alloc = simple)]
+impl<'v, Node: NodeLike> StarlarkValue<'v> for StarlarkTargetSet<Node> {
+    fn starlark_type_repr() -> Ty {
+        Node::target_set_ty()
+    }
+
+    fn iterate_collect(this: &Self, heap: Heap<'v>) -> starlark::Result<Vec<Value<'v>>> {
+        Ok(Node::alloc_all(this.0.iter(), heap))
+    }
+
+    fn at(this: &Self, index: i32, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        if let Ok(i) = usize::try_from(index) {
+            if let Some(node) = this.0.get_index(i) {
+                return Ok(node.dupe().alloc(heap));
+            }
+        }
+        Err(ValueError::IndexOutOfBound(index).into())
+    }
+
+    fn length(this: &Self) -> starlark::Result<i32> {
+        this.0.len().try_into().map_err(starlark::Error::new_other)
+    }
+
+    // The operators take a set of the same node kind and give one. The typechecker reads that
+    // off `Self`, whose type is the kind's `TyUser` (`starlark_type_repr` above).
+    fn add(this: &Self, other: &Self) -> Self {
+        Self(this.0.union(&other.0))
+    }
+
+    fn sub(this: &Self, other: &Self) -> starlark::Result<Self> {
+        let difference = this.0.difference(&other.0)?;
+        Ok(Self(difference))
+    }
+
+    fn equals(this: &Self, other: &Self) -> bool {
+        this.0 == other.0
+    }
+
+    fn bit_and(this: &Self, other: &Self) -> starlark::Result<Self> {
+        let intersect = this.0.intersect(&other.0)?;
+        Ok(Self(intersect))
+    }
+}
+
+impl<Node: QueryTarget> From<TargetSet<Node>> for StarlarkTargetSet<Node> {
+    fn from(v: TargetSet<Node>) -> Self {
+        Self(v)
+    }
+}
+
+impl<Node: QueryTarget> FromIterator<Node> for StarlarkTargetSet<Node> {
+    fn from_iter<Iter: IntoIterator<Item = Node>>(iter: Iter) -> Self {
+        let targets = TargetSet::from_iter(iter);
+        Self(targets)
+    }
+}
+
+impl<Node: QueryTarget> Deref for StarlarkTargetSet<Node> {
+    type Target = TargetSet<Node>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[derive(Debug, buck2_error::Error)]
+#[buck2(tag = Input)]
+enum TargetSetTypeError {
+    #[error(
+        "`bxl.TargetSet` expects one of [`bxl.UnconfiguredTargetNode`, `bxl.ConfiguredTargetNode`, `bxl.ActionQueryNode`], got `{0}`"
+    )]
+    UnsupportedNodeType(Ty),
+}
+
+/// The value of `bxl.TargetSet`. As a type it matches a target set of any node kind;
+/// `bxl.TargetSet[<node type>]` is the type of target sets of that kind.
+#[derive(
+    Debug,
+    Display,
+    ProvidesStaticType,
+    NoSerialize,
+    Allocative,
+    StarlarkPagable
+)]
+#[display("bxl.TargetSet")]
+pub(crate) struct StarlarkTargetSetType;
+
+starlark_simple_value!(StarlarkTargetSetType);
+
+impl StarlarkTargetSetType {
+    /// Type of a target set of any node kind.
+    fn any_kind_ty() -> Ty {
+        Ty::unions(vec![
+            TargetNode::target_set_ty(),
+            ConfiguredTargetNode::target_set_ty(),
+            ActionQueryNode::target_set_ty(),
+        ])
+    }
+}
+
+#[starlark_value(type = "bxl.TargetSet")]
+impl<'v> StarlarkValue<'v> for StarlarkTargetSetType {
+    fn eval_type(_this: &Self) -> Option<Ty> {
+        Some(Self::any_kind_ty())
+    }
+
+    fn at(_this: &Self, index: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        let node_ty = &Ty::denoted_by(index)?;
+        if *node_ty == TargetNode::starlark_ty() {
+            Ok(heap
+                .alloc(TypeObject::<StarlarkTargetSet<TargetNode>>::new())
+                .to_value())
+        } else if *node_ty == ConfiguredTargetNode::starlark_ty() {
+            Ok(heap
+                .alloc(TypeObject::<StarlarkTargetSet<ConfiguredTargetNode>>::new())
+                .to_value())
+        } else if *node_ty == ActionQueryNode::starlark_ty() {
+            Ok(heap
+                .alloc(TypeObject::<StarlarkTargetSet<ActionQueryNode>>::new())
+                .to_value())
+        } else {
+            Err(
+                buck2_error::Error::from(TargetSetTypeError::UnsupportedNodeType(node_ty.dupe()))
+                    .into(),
+            )
+        }
+    }
+
+    fn documentation(_this: &Self) -> DocItem {
+        // All node kinds have the same methods, so the docs of one kind's describe every
+        // target set.
+        DocItem::Type(DocType {
+            ty: Self::any_kind_ty(),
+            ..DocType::from_starlark_value::<StarlarkTargetSet<TargetNode>>()
+        })
+    }
+}
 
 starlark::__starlark_pagable_only! {
     #[cfg(test)]
@@ -519,7 +455,6 @@ starlark::__starlark_pagable_only! {
                 0,
                 0,
                 None,
-                Vec::new(),
                 RuleType::Forward,
             ).expect("test analysis should have valid providers");
             let node = ActionQueryNode::new_analysis(ConfiguredProvidersLabel::default_for(label), analysis);

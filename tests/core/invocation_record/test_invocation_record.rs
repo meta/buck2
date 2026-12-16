@@ -98,10 +98,13 @@ async fn test_has_no_command_result(buck: &Buck) -> anyhow::Result<()> {
         *record
     );
 
-    golden(
-        &sanitize_stderr(&result.stderr),
-        "fixtures/test_has_no_command_result.golden.txt",
-    );
+    // Only macOS tells the client what the daemon died of.
+    let golden_file = if cfg!(target_os = "macos") {
+        "fixtures/test_has_no_command_result.macos.golden.txt"
+    } else {
+        "fixtures/test_has_no_command_result.golden.txt"
+    };
+    golden(&sanitize_stderr(&result.stderr), golden_file);
     Ok(())
 }
 
@@ -183,6 +186,32 @@ async fn test_client_metadata_env_without_daemon(buck: &Buck) -> anyhow::Result<
     );
 
     assert_eq!(record["metadata"]["strings"]["client"], "baz");
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"], write_invocation_record = true)]
+async fn test_client_metadata_env_vars(buck: &Buck) -> anyhow::Result<()> {
+    std::fs::write(
+        buck.cwd().join(".bucksettings.toml"),
+        "[client_metadata]\nenv_vars = [\"TEST_SESSION=session\"]\n",
+    )?;
+    let res = buck
+        .build(&["--client-metadata=id=baz"])
+        .env("BUCK2_CLIENT_METADATA", "session=stale,env_foo=env_bar")
+        .env("TEST_SESSION", "fresh")
+        .await?;
+
+    let record = res.invocation_record()?;
+
+    // `TEST_SESSION` replaces the `session` entry from `BUCK2_CLIENT_METADATA`.
+    assert_eq!(
+        record["client_metadata"],
+        json!([
+            {"key": "env_foo", "value": "env_bar"},
+            {"key": "session", "value": "fresh"},
+            {"key": "id", "value": "baz"},
+        ])
+    );
     Ok(())
 }
 

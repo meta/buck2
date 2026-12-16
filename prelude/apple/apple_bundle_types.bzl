@@ -132,6 +132,13 @@ AppleBundleBinaryOutput = record(
     selected_debug_info = field([AppleSelectedDebugInfo, None], None),
     # When set, the dSYM actions of the binary also get these archives as inputs.
     dsym_archives = field([AppleSelectedDsymArchives, None], None),
+    # With the `dsym_allowlist` strategy, the debuggable info of the binary with
+    # all its debug info, as without selective debugging: `debuggable_info` only
+    # has the selected part.
+    full_debuggable_info = field([AppleDebuggableInfo, None], None),
+    # With selective debugging that only applies to `[focused-debug]`, the
+    # `AppleBundleBinaryOutput` of the binary with the selected debug info.
+    focused = field(typing.Any, None),
 )
 
 AppleBundleTypeDefault = AppleBundleType("default")

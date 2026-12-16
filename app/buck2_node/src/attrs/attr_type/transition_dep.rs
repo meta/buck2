@@ -173,16 +173,6 @@ pub struct CoercedTransitionDep {
     pub transition: Option<Arc<TransitionId>>,
 }
 
-impl CoercedTransitionDep {
-    /// If there's a dynamic transition, return the target
-    pub fn get_dynamic_transition(&self) -> Option<&ProvidersLabel> {
-        match &**self.transition.as_ref()? {
-            TransitionId::Target(t) => Some(t),
-            TransitionId::MagicObject { .. } => unreachable!(),
-        }
-    }
-}
-
 impl Kind for kinds::TransitionDep {
     type Fields = (Label, OptLabel);
 }

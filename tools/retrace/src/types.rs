@@ -77,7 +77,10 @@ pub struct Act {
     pub color: u8, // index into COLORS/CLASS_NAMES
     pub flags: u8, // F_* bits above
     pub name: u32, // index into Trace::names
-    pub off: u64,  // byte offset of source line (lazy full-record load)
+    /// Where this action's whole row is in the trace's source, for a later read of all of
+    /// it: its byte offset and its length. A row that the source does not hold has length
+    /// zero: see [`Trace::holds_row`].
+    pub off: u64,
     pub len: u32,
     /// file order of this act (acts are re-sorted by lane); ts-sorted
     /// views must break ts ties on this so ordering matches the source.
@@ -127,6 +130,8 @@ pub struct RunInfo {
     /// the workspace root; popups confine trace-named paths to it
     pub cwd: Option<String>,
     pub argv: Option<String>,
+    /// What the run header says that running the command again takes.
+    pub recorded: crate::rerun::Recorded,
     /// stamp of the capture this trace was written from; the graph
     /// beside it must carry the same one (`graph::check_pair`)
     pub capture: Option<String>,
@@ -189,6 +194,16 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// What a command's recorded result says about how it ended, in the words the command
+    /// profile keeps it in. `None` when it kept none, or one that does not say.
+    pub fn from_recorded_result(result: Option<&str>) -> Option<Outcome> {
+        match result {
+            Some("success") => Some(Outcome::Success),
+            Some("failed" | "tests-failed") => Some(Outcome::Failed),
+            _ => None,
+        }
+    }
+
     /// The one reading of a `run_end` every consumer shares: the
     /// `outcome` string when the record carries one, else the
     /// `result`/`exit` integer. An absent or null value is unknown.
@@ -395,6 +410,7 @@ pub struct StructureCounts {
     pub definitions: Option<u64>,
     pub definition_events: Option<u64>,
     pub alias_events: Option<u64>,
+    pub lambda_input_events: Option<u64>,
     pub unproven: Option<u64>,
 }
 
@@ -407,8 +423,11 @@ fn false_flag(flag: &bool) -> bool {
 }
 
 impl StructureCapture {
-    fn count_pairs(&self) -> [(&'static str, Option<u64>, Option<u64>); 4] {
-        [
+    /// Each count the recorder declared, beside the count of what was read. A trace written
+    /// before lambda input events were counted has neither count of them: it is held to the
+    /// counts it has, as it was when it was written.
+    fn count_pairs(&self) -> Vec<(&'static str, Option<u64>, Option<u64>)> {
+        let mut pairs = vec![
             (
                 "structural definitions",
                 self.declared.definitions,
@@ -429,7 +448,15 @@ impl StructureCapture {
                 self.declared.unproven,
                 self.observed.unproven,
             ),
-        ]
+        ];
+        let lambda_inputs = (
+            self.declared.lambda_input_events,
+            self.observed.lambda_input_events,
+        );
+        if lambda_inputs != (None, None) {
+            pairs.insert(3, ("lambda input events", lambda_inputs.0, lambda_inputs.1));
+        }
+        pairs
     }
 
     pub fn is_complete(&self) -> bool {
@@ -813,6 +840,7 @@ mod capture_tests {
             definitions: Some(1),
             definition_events: Some(2),
             alias_events: Some(1),
+            lambda_input_events: Some(1),
             unproven: Some(0),
         };
         let complete = StructureCapture {
@@ -840,6 +868,28 @@ mod capture_tests {
         let mut unavailable = complete.clone();
         unavailable.complete = None;
         assert!(!unavailable.is_complete());
+        // A trace written before lambda input events were counted has neither count of them.
+        let mut uncounted = complete.clone();
+        uncounted.declared.lambda_input_events = None;
+        uncounted.observed.lambda_input_events = None;
+        assert!(uncounted.is_complete(), "{:?}", uncounted.problems());
+        assert!(uncounted.problems().is_empty());
+        // One count without the other is still a count that does not agree.
+        let mut undeclared = complete.clone();
+        undeclared.declared.lambda_input_events = None;
+        assert!(!undeclared.is_complete());
+        assert_eq!(
+            undeclared.problems(),
+            ["lambda input events: declared None, observed Some(1)"]
+        );
+        let mut unobserved = complete.clone();
+        unobserved.observed.lambda_input_events = None;
+        assert!(!unobserved.is_complete());
+        // And the other counts are never taken as agreeing when both are absent.
+        let mut no_aliases = complete.clone();
+        no_aliases.declared.alias_events = None;
+        no_aliases.observed.alias_events = None;
+        assert!(!no_aliases.is_complete());
         let state = CaptureState::Started(CaptureStatus {
             structure: Some(complete),
             ..Default::default()
@@ -1058,6 +1108,8 @@ mod capture_tests {
 
 #[derive(Debug)]
 pub struct Trace {
+    /// The trace file. For a build that was loaded from its event log in one pass, with no
+    /// trace file written, what names the log.
     pub path: String,
     /// The opened generation the offsets address. Never reopen `path`
     /// for a lazy read: another ingest may have replaced that name.
@@ -1138,8 +1190,22 @@ impl Trace {
         summary
     }
 
+    /// Whether every row of this trace can be read again from its file. A build loaded in
+    /// one pass has no file: only the rows it was asked to keep can be read again.
+    pub fn rows_are_in_a_file(&self) -> bool {
+        matches!(self.source.rows, Rows::File { .. })
+    }
+
+    /// Whether the whole row of `action` can be read again: see [`Self::source_reader`].
+    pub fn holds_row(&self, action: &Act) -> bool {
+        self.rows_are_in_a_file() || action.len != 0
+    }
+
     /// A separate positional cursor over the parsed generation. A lazy
     /// consumer must also validate after reading, before publishing data.
+    ///
+    /// For a build loaded in one pass the cursor is over the rows that were kept, and no
+    /// others: an [`Act`] whose row was not kept has no length.
     pub fn source_reader(&self) -> anyhow::Result<TraceReader<'_>> {
         self.validate_source()?;
         Ok(TraceReader {
@@ -1161,11 +1227,17 @@ impl Trace {
     /// on the command line. Empty when the capture records none and the
     /// argv recovery found nothing.
     pub fn run_targets(&self, run_id: Option<&str>) -> &[String] {
-        let r = match run_id {
+        self.run_named(run_id)
+            .and_then(|r| r.targets.as_deref())
+            .unwrap_or(&[])
+    }
+
+    /// The run with the Command ID `run_id`, or the trace's first run when none is asked for.
+    pub fn run_named(&self, run_id: Option<&str>) -> Option<&RunInfo> {
+        match run_id {
             Some(id) => self.runs.iter().find(|r| r.run == id),
             None => self.runs.first(),
-        };
-        r.and_then(|r| r.targets.as_deref()).unwrap_or(&[])
+        }
     }
 }
 
@@ -1202,14 +1274,31 @@ impl SourceStamp {
 
 #[derive(Debug)]
 pub(crate) struct TraceSource {
-    file: File,
-    stamp: SourceStamp,
+    rows: Rows,
+}
+
+/// Where the rows of a trace can be read again.
+#[derive(Debug)]
+enum Rows {
+    /// The trace file, as it was when it was parsed.
+    File { file: File, stamp: SourceStamp },
+    /// No file: the rows that were kept as text while the trace was made, one after another.
+    Kept(Vec<u8>),
 }
 
 impl TraceSource {
     pub(crate) fn new(file: File) -> io::Result<Self> {
         let stamp = SourceStamp::read(&file)?;
-        Ok(Self { file, stamp })
+        Ok(Self {
+            rows: Rows::File { file, stamp },
+        })
+    }
+
+    /// The source of a trace that is in no file. `rows` are the rows to read again later.
+    pub(crate) fn kept(rows: Vec<u8>) -> Self {
+        Self {
+            rows: Rows::Kept(rows),
+        }
     }
 
     pub(crate) fn reader(&self) -> TraceReader<'_> {
@@ -1220,12 +1309,25 @@ impl TraceSource {
     }
 
     pub(crate) fn validate(&self) -> io::Result<()> {
-        if SourceStamp::read(&self.file)? != self.stamp {
-            return Err(io::Error::other(
-                "the parsed trace file changed; cached byte offsets are no longer valid",
-            ));
+        match &self.rows {
+            Rows::File { file, stamp } => {
+                if SourceStamp::read(file)? != *stamp {
+                    return Err(io::Error::other(
+                        "the parsed trace file changed; cached byte offsets are no longer valid",
+                    ));
+                }
+                Ok(())
+            }
+            // what was kept cannot change
+            Rows::Kept(_) => Ok(()),
         }
-        Ok(())
+    }
+
+    fn len(&self) -> u64 {
+        match &self.rows {
+            Rows::File { stamp, .. } => stamp.len,
+            Rows::Kept(rows) => rows.len() as u64,
+        }
     }
 }
 
@@ -1239,10 +1341,18 @@ pub struct TraceReader<'a> {
 impl Read for TraceReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.source.validate()?;
-        #[cfg(unix)]
-        let n = self.source.file.read_at(buf, self.pos)?;
-        #[cfg(windows)]
-        let n = self.source.file.seek_read(buf, self.pos)?;
+        let n = match &self.source.rows {
+            #[cfg(unix)]
+            Rows::File { file, .. } => file.read_at(buf, self.pos)?,
+            #[cfg(windows)]
+            Rows::File { file, .. } => file.seek_read(buf, self.pos)?,
+            Rows::Kept(rows) => {
+                let from = usize::try_from(self.pos).map_or(rows.len(), |at| at.min(rows.len()));
+                let n = buf.len().min(rows.len() - from);
+                buf[..n].copy_from_slice(&rows[from..from + n]);
+                n
+            }
+        };
         self.pos += n as u64;
         Ok(n)
     }
@@ -1252,7 +1362,7 @@ impl Seek for TraceReader<'_> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let next = match pos {
             SeekFrom::Start(n) => i128::from(n),
-            SeekFrom::End(n) => i128::from(self.source.stamp.len) + i128::from(n),
+            SeekFrom::End(n) => i128::from(self.source.len()) + i128::from(n),
             SeekFrom::Current(n) => i128::from(self.pos) + i128::from(n),
         };
         self.pos = u64::try_from(next)

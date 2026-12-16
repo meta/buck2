@@ -25,7 +25,6 @@ use buck2_node::cfg_constructor::CfgConstructorModifiers;
 use buck2_node::modifiers::CfgModifiers;
 use buck2_node::nodes::unconfigured::TargetNodeRef;
 use buck2_node::rule_type::RuleType;
-use buck2_node::super_package::SuperPackage;
 use derive_more::Display;
 use dice::CancellationContext;
 use dice::DiceComputations;
@@ -47,6 +46,13 @@ enum CalculationCfgConstructorError {
          Use the first-class `modifiers` attribute instead."
     )]
     MetadataModifiersNotSupported(TargetLabel),
+    #[error(
+        "Modifiers were given (`{}`), but this project does not enable modifiers: the `PACKAGE` \
+         file in its root has to call `set_cfg_constructor`. See \
+         https://buck2.build/docs/users/how_tos/modifiers_setup/",
+        .0.join("`, `")
+    )]
+    ModifiersWithoutCfgConstructor(Vec<String>),
 }
 
 pub struct CfgConstructorCalculationInstance;
@@ -101,7 +107,6 @@ impl CfgConstructorCalculationImpl for CfgConstructorCalculationInstance {
         &self,
         ctx: &mut DiceComputations<'_>,
         target: TargetNodeRef<'_>,
-        super_package: &SuperPackage,
         cfg: ConfigurationData,
         modifiers: CfgConstructorModifiers,
         rule_type: &RuleType,
@@ -165,12 +170,23 @@ impl CfgConstructorCalculationImpl for CfgConstructorCalculationInstance {
         }
 
         let Some(cfg_constructor) = get_cfg_constructor(ctx).await? else {
-            // To facilitate rollout of modifiers, return original configuration if
-            // no cfg constructors are available.
+            // The modifiers of a `PACKAGE` file or a target can come from code that is shared
+            // with projects that do enable modifiers, so only the ones that the command or a
+            // BXL script asked for are an error.
+            if let CfgConstructorModifiers::TargetPlatform(requested) = &modifiers
+                && !requested.is_empty()
+            {
+                return Err(
+                    CalculationCfgConstructorError::ModifiersWithoutCfgConstructor(
+                        requested.to_vec(),
+                    )
+                    .into(),
+                );
+            }
             return Ok(cfg);
         };
         let modifier_key = cfg_constructor.key();
-        let package_cfg_modifiers = super_package.cfg_modifiers().duped();
+        let package_cfg_modifiers = target.package_cfg_modifiers().duped();
 
         // metadata["buck.cfg_modifiers"] is no longer supported. Fail loudly so the developer
         // knows the modifier they wrote won't be applied.

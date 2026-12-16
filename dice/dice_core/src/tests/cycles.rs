@@ -26,7 +26,7 @@ fn a_self_premised_certificate_installs_nowhere() {
     let c = cert(k(1), r(1), &[(k(1), r(1))], EpsilonToken::INITIAL);
     assert!(!s.write_checked(&c).installed_anywhere());
     assert!(s.is_unknown_at(k(1), v(root, 1)));
-    assert_eq!(s.candidate_at(k(1), v(root, 1)), None);
+    assert!(s.certs_at(k(1), v(root, 1)).is_empty());
     assert!(!s.is_referenced(k(1), r(1)));
 }
 

@@ -29,16 +29,13 @@ use buck2_execute::blob_store::BlobStore;
 use buck2_execute::blob_store::FileToLink;
 use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::directory::ActionDirectoryBuilder;
-use buck2_execute::directory::ActionDirectoryEntry;
 use buck2_execute::directory::ActionDirectoryMember;
-use buck2_execute::directory::ActionImmutableDirectory;
 use buck2_execute::directory::INTERNER;
+use buck2_execute::directory::new_symlink;
 use buck2_execute::execute::blocking::testing::DummyBlockingExecutor;
 use buck2_execute::materialize::materializer::CleanStaleArtifactsArgs;
 use buck2_execute::materialize::materializer::CleanStaleArtifactsPolicy;
-use buck2_execute::materialize::materializer::CopiedArtifact;
 use buck2_execute::materialize::materializer::DeclareArtifactPayload;
-use buck2_execute::materialize::materializer::DeclareMatchOutcome;
 use buck2_execute::materialize::materializer::MaterializationPurpose;
 use buck2_execute::materialize::materializer::MaterializeRequest;
 use buck2_execute::materialize::materializer::MaterializeResponse;
@@ -61,14 +58,13 @@ use jiff::Timestamp;
 use tokio::time::sleep;
 use tokio::time::timeout;
 
-use crate::materializers::deferred::AccessTimesUpdates;
-use crate::materializers::deferred::DeferredMaterializerConfigs;
-use crate::materializers::deferred::TtlRefreshConfiguration;
-use crate::materializers::deferred::artifact_tree::ArtifactClassification;
-use crate::materializers::deferred::clean_stale::CleanStaleConfig;
-use crate::materializers::deferred::tests::state_machine::Op;
-use crate::materializers::deferred::tests::state_machine::StubIoHandler;
+use crate::materializers::v2::clean_stale_policy::CleanStaleConfig;
+use crate::materializers::v2::config::AccessTimesUpdates;
+use crate::materializers::v2::config::MaterializerConfigs;
 use crate::materializers::v2::core::DiskStateMaterializer;
+use crate::materializers::v2::entry::ArtifactClassification;
+use crate::materializers::v2::io_stub::Op;
+use crate::materializers::v2::io_stub::StubIoHandler;
 use crate::sqlite::materializer_db::MaterializerStateSqliteDb;
 use crate::sqlite::materializer_db::testing_materializer_state_sqlite_db;
 
@@ -115,6 +111,23 @@ fn dir(files: &[(&str, &str)]) -> ArtifactValue {
     )
 }
 
+/// An exhaustive directory holding `link`, a symlink to `target`.
+fn dir_with_link(target: &str) -> buck2_error::Result<ArtifactValue> {
+    let mut builder = ActionDirectoryBuilder::empty_exhaustive();
+    builder
+        .insert(
+            ForwardRelativePath::unchecked_new("link"),
+            DirectoryEntry::Leaf(new_symlink(target)?),
+        )
+        .unwrap();
+    builder.mark_uniformly_exhaustive();
+    Ok(ArtifactValue::dir(
+        builder
+            .fingerprint(DigestConfig::testing_default().as_directory_serializer())
+            .shared(&*INTERNER),
+    ))
+}
+
 /// `value`, with a dep region: `dep_path` holding `dep`, under a non-exhaustive scaffold from the
 /// project root, which is how symlink targets travel with a value.
 fn with_dep(value: &ArtifactValue, dep_path: &str, dep: &ArtifactValue) -> ArtifactValue {
@@ -130,17 +143,11 @@ fn with_dep(value: &ArtifactValue, dep_path: &str, dep: &ArtifactValue) -> Artif
     ArtifactValue::new(value.entry().dupe(), Some(deps))
 }
 
-fn configs() -> DeferredMaterializerConfigs {
-    DeferredMaterializerConfigs {
+fn configs() -> MaterializerConfigs {
+    MaterializerConfigs {
         materialize_final_artifacts: true,
-        defer_write_actions: false,
-        ttl_refresh: TtlRefreshConfiguration {
-            frequency: std::time::Duration::default(),
-            min_ttl: jiff::SignedDuration::ZERO,
-            enabled: false,
-        },
+        ttl_refresh_frequency: std::time::Duration::default(),
         update_access_times: AccessTimesUpdates::Disabled,
-        verbose_materializer_log: false,
         clean_stale_config: CleanStaleConfig::default(),
         readonly_outputs: false,
         strict_leases: false,
@@ -199,6 +206,36 @@ fn make_slow(
     )
 }
 
+/// `made`, with links typed as on Windows or not, whatever the platform.
+fn typing_links(
+    made: (
+        Arc<DiskStateMaterializer<StubIoHandler>>,
+        Arc<StubIoHandler>,
+    ),
+    typed_links: bool,
+) -> (
+    Arc<DiskStateMaterializer<StubIoHandler>>,
+    Arc<StubIoHandler>,
+) {
+    let (mut dm, io) = made;
+    Arc::get_mut(&mut dm)
+        .expect("not shared yet")
+        .type_links(typed_links);
+    (dm, io)
+}
+
+/// `make_slow`, with links typed as on Windows or not, whatever the platform.
+fn make_slow_typing_links(
+    fs: &ProjectRoot,
+    slow: &[(&ProjectRelativePathBuf, Duration)],
+    typed_links: bool,
+) -> (
+    Arc<DiskStateMaterializer<StubIoHandler>>,
+    Arc<StubIoHandler>,
+) {
+    typing_links(make_slow(fs, slow), typed_links)
+}
+
 fn make_with_io(
     fs: &ProjectRoot,
     io: StubIoHandler,
@@ -216,7 +253,7 @@ fn make_with_configs(
     io: StubIoHandler,
     db: Option<MaterializerStateSqliteDb>,
     state: Option<crate::sqlite::materializer_db::MaterializerState>,
-    configs: DeferredMaterializerConfigs,
+    configs: MaterializerConfigs,
 ) -> (
     Arc<DiskStateMaterializer<StubIoHandler>>,
     Arc<StubIoHandler>,
@@ -229,7 +266,7 @@ fn make_with_configs_and_stash(
     io: StubIoHandler,
     db: Option<MaterializerStateSqliteDb>,
     state: Option<crate::sqlite::materializer_db::MaterializerState>,
-    configs: DeferredMaterializerConfigs,
+    configs: MaterializerConfigs,
     with_stash: bool,
 ) -> (
     Arc<DiskStateMaterializer<StubIoHandler>>,
@@ -262,14 +299,6 @@ fn make_with_configs_and_stash(
     )
     .unwrap();
     (Arc::new(dm), io)
-}
-
-/// A file value's entry as a copy names it at its destination.
-fn leaf(value: &ArtifactValue) -> ActionDirectoryEntry<ActionImmutableDirectory> {
-    match value.entry() {
-        DirectoryEntry::Leaf(leaf) => DirectoryEntry::Leaf(leaf.dupe()),
-        DirectoryEntry::Dir(_) => panic!("a file"),
-    }
 }
 
 /// Whether the store has `content`, by asking it to put the content at `dest`.
@@ -420,14 +449,8 @@ async fn test_materialize_downloads_once_and_then_matches() -> buck2_error::Resu
         materialize_ok(&dm, vec![(p.clone(), file("A"))]).await?;
         assert_eq!(io.take_log(), vec![]);
         assert!(dm.has_artifact_at(p.clone()).await?);
-        assert!(matches!(
-            dm.declare_match(vec![(p.clone(), file("A"))]).await?,
-            DeclareMatchOutcome::Match
-        ));
-        assert!(matches!(
-            dm.declare_match(vec![(p.clone(), file("B"))]).await?,
-            DeclareMatchOutcome::NotMatch
-        ));
+        assert!(dm.tracks(&p, &file("A")).await?);
+        assert!(!dm.tracks(&p, &file("B")).await?);
         materialize_ok(&dm, vec![(p.clone(), file("B"))]).await?;
         assert_eq!(io.take_log(), vec![(Op::Materialize, p.clone())]);
         abort(dm);
@@ -480,7 +503,7 @@ async fn test_a_report_outside_the_lease_is_refused() -> buck2_error::Result<()>
         // A lease this materializer did not grant is refused too.
         let err = dm
             .declare_existing(
-                &WriteLease::noop(),
+                &WriteLease::empty(),
                 vec![DeclareArtifactPayload {
                     path: a.clone(),
                     artifact: file("A"),
@@ -535,15 +558,8 @@ async fn test_a_path_inside_a_tracked_directory() -> buck2_error::Result<()> {
             dm.has_artifact_at(d.join(ForwardRelativePath::unchecked_new("b")))
                 .await?
         );
-        assert!(matches!(
-            dm.declare_match(vec![(a.clone(), file("A2"))]).await?,
-            DeclareMatchOutcome::Match
-        ));
-        assert!(matches!(
-            dm.declare_match(vec![(d.clone(), dir(&[("a", "A"), ("b", "B")]))])
-                .await?,
-            DeclareMatchOutcome::NotMatch
-        ));
+        assert!(dm.tracks(&a, &file("A2")).await?);
+        assert!(!dm.tracks(&d, &dir(&[("a", "A"), ("b", "B")])).await?);
         abort(dm);
         Ok(())
     })
@@ -570,10 +586,7 @@ async fn test_a_directory_around_a_read_held_file_does_not_wait_for_it() -> buck
             .await
             .expect("the write on `d` excludes `d/b` and waits for nobody")?;
         assert_eq!(io.take_log(), vec![(Op::Materialize, d.clone())]);
-        assert!(matches!(
-            dm.declare_match(vec![(d.clone(), whole)]).await?,
-            DeclareMatchOutcome::Match
-        ));
+        assert!(dm.tracks(&d, &whole).await?);
         drop(reading);
         abort(dm);
         Ok(())
@@ -772,6 +785,191 @@ async fn test_a_dropped_request_hands_its_download_to_the_next() -> buck2_error:
 }
 
 #[tokio::test]
+async fn test_a_handed_over_download_restarts_when_the_plans_type_its_links_differently()
+-> buck2_error::Result<()> {
+    ignore_stack_overflow_checks_for_future(async {
+        // `pkg/link` points at `payload`.
+        let (pkg, payload) = (path("buck-out/v2/gen/pkg"), path("buck-out/v2/gen/payload"));
+        let links = dir_with_link("../payload")?;
+        let directory = || dir(&[("child", "C")]);
+        for (typed_links, case, wanted_first, wanted_second, downloads) in [
+            // The first request's directory link suits the second.
+            (
+                true,
+                "a directory, then another",
+                Some(directory()),
+                Some(dir(&[("other", "O")])),
+                1,
+            ),
+            // The first request's directory link would not suit the second.
+            (
+                true,
+                "a directory, then a file",
+                Some(directory()),
+                Some(file("P")),
+                2,
+            ),
+            // The second request leaves the link to the disk, so the first request's typed
+            // download is adopted.
+            (true, "a file, then nothing", Some(file("P")), None, 1),
+            // The first request left the link to the disk, so it does not serve a typed plan.
+            (
+                true,
+                "nothing, then a directory",
+                None,
+                Some(directory()),
+                2,
+            ),
+            // A link without a type suits any target.
+            (
+                false,
+                "a directory, then a file",
+                Some(directory()),
+                Some(file("P")),
+                1,
+            ),
+        ] {
+            let temp = ProjectRootTemp::new()?;
+            let (dm, io) = make_slow_typing_links(temp.path(), &[(&pkg, SLOW)], typed_links);
+
+            let first = tokio::spawn({
+                let dm = dm.dupe();
+                let mut wants = vec![(pkg.clone(), links.dupe())];
+                wants.extend(wanted_first.map(|wanted| (payload.clone(), wanted)));
+                async move { materialize_held(&dm, wants).await }
+            });
+            sleep(A_BIT).await;
+            let second = tokio::spawn({
+                let dm = dm.dupe();
+                let mut wants = vec![(pkg.clone(), links.dupe())];
+                wants.extend(wanted_second.map(|wanted| (payload.clone(), wanted)));
+                async move { materialize_held(&dm, wants).await }
+            });
+            sleep(A_BIT).await;
+            first.abort();
+            let second = second.await.unwrap()?;
+            assert_eq!(
+                io.take_log()
+                    .into_iter()
+                    .filter(|entry| *entry == (Op::Materialize, pkg.clone()))
+                    .count(),
+                downloads,
+                "`pkg` downloads when the requests want {case} at `payload`, links typed: {typed_links}"
+            );
+            drop(second);
+            // Adopting a typed task under an untyped-target plan must still record the task's
+            // actual link type so a later request with the opposite type re-downloads.
+            if case == "a file, then nothing" {
+                let third = materialize_held(
+                    &dm,
+                    vec![(pkg.clone(), links.dupe()), (payload.clone(), directory())],
+                )
+                .await?;
+                assert_eq!(
+                    io.take_log()
+                        .into_iter()
+                        .filter(|entry| *entry == (Op::Materialize, pkg.clone()))
+                        .count(),
+                    1,
+                    "adopted file link should re-download when a later request wants a directory"
+                );
+                drop(third);
+            }
+            abort(dm);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn test_a_finished_download_is_read_only_by_requests_that_type_its_links_alike()
+-> buck2_error::Result<()> {
+    ignore_stack_overflow_checks_for_future(async {
+        // `pkg/link` points at `payload`, which the first request wants as a directory.
+        let (pkg, payload) = (path("buck-out/v2/gen/pkg"), path("buck-out/v2/gen/payload"));
+        let links = dir_with_link("../payload")?;
+        for (typed_links, case, wanted_second, downloads) in [
+            // The first request's directory link suits the second.
+            (true, "another directory", Some(dir(&[("other", "O")])), 1),
+            // The first request's directory link would not suit the second.
+            (true, "a file", Some(file("P")), 2),
+            // The second request leaves the link's type to the disk, so any link suits it.
+            (true, "nothing", None, 1),
+            // A link without a type suits any target.
+            (false, "a file", Some(file("P")), 1),
+        ] {
+            let temp = ProjectRootTemp::new()?;
+            let (dm, io) = make_slow_typing_links(temp.path(), &[], typed_links);
+            for wanted in [Some(dir(&[("child", "C")])), wanted_second] {
+                let mut wants = vec![(pkg.clone(), links.dupe())];
+                wants.extend(wanted.map(|wanted| (payload.clone(), wanted)));
+                drop(materialize_held(&dm, wants).await?);
+            }
+            assert_eq!(
+                io.take_log()
+                    .into_iter()
+                    .filter(|entry| *entry == (Op::Materialize, pkg.clone()))
+                    .count(),
+                downloads,
+                "`pkg` downloads when the second request wants {case} at `payload`, links typed: {typed_links}"
+            );
+            abort(dm);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn test_a_restart_keeps_the_types_of_a_downloads_links() -> buck2_error::Result<()> {
+    ignore_stack_overflow_checks_for_future(async {
+        // `pkg/link` points at `payload`, which the first daemon's request wants as a directory.
+        let (pkg, payload) = (path("buck-out/v2/gen/pkg"), path("buck-out/v2/gen/payload"));
+        let links = dir_with_link("../payload")?;
+        for (typed_links, case, wanted_second, downloads) in [
+            // The directory link from before the restart suits the second request.
+            (true, "another directory", Some(dir(&[("other", "O")])), 0),
+            // The directory link from before the restart would not suit the second request.
+            (true, "a file", Some(file("P")), 1),
+            // The second request leaves the link's type to the disk, so any link suits it.
+            (true, "nothing", None, 0),
+            // A link without a type suits any target.
+            (false, "a file", Some(file("P")), 0),
+        ] {
+            let temp = ProjectRootTemp::new()?;
+            let fs = temp.path().dupe();
+            let (db, _) = testing_materializer_state_sqlite_db(&fs, versions(), metadata(), None)?;
+            let (dm, _io) = typing_links(make(&fs, Some(db), None), typed_links);
+            let wants = vec![
+                (pkg.clone(), links.dupe()),
+                (payload.clone(), dir(&[("child", "C")])),
+            ];
+            drop(materialize_held(&dm, wants).await?);
+            abort(dm);
+
+            let (db, state) =
+                testing_materializer_state_sqlite_db(&fs, versions(), metadata(), None)?;
+            let (dm, io) = typing_links(make(&fs, Some(db), Some(state?)), typed_links);
+            let mut wants = vec![(pkg.clone(), links.dupe())];
+            wants.extend(wanted_second.map(|wanted| (payload.clone(), wanted)));
+            drop(materialize_held(&dm, wants).await?);
+            assert_eq!(
+                io.take_log()
+                    .into_iter()
+                    .filter(|entry| *entry == (Op::Materialize, pkg.clone()))
+                    .count(),
+                downloads,
+                "`pkg` downloads after a restart when the request wants {case} at `payload`, links typed: {typed_links}"
+            );
+            abort(dm);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn test_a_dropped_request_with_no_one_waiting_parks_its_download() -> buck2_error::Result<()>
 {
     ignore_stack_overflow_checks_for_future(async {
@@ -860,7 +1058,6 @@ async fn test_fill_keeps_a_matching_root_and_remakes_any_other() -> buck2_error:
                 lease,
                 output.clone(),
                 value,
-                None,
                 RemoteExecutorUseCase::buck2_default(),
                 &cancellations,
             )
@@ -1051,24 +1248,6 @@ async fn test_the_store_finds_content_out_of_a_tracked_path() -> buck2_error::Re
 }
 
 #[tokio::test]
-async fn test_ensuring_paths_without_values_asks_nothing() -> buck2_error::Result<()> {
-    ignore_stack_overflow_checks_for_future(async {
-        let temp = ProjectRootTemp::new()?;
-        let (dm, io) = make(temp.path(), None, None);
-        let tracked = path("buck-out/v2/gen/incremental/out");
-        drop(report(&dm, &tracked, file("previous")).await?);
-        dm.ensure_materialized(
-            vec![tracked, path("buck-out/v2/gen/incremental/never")],
-            MaterializationPurpose::IntermediateOnly,
-        )
-        .await?;
-        assert_eq!(io.take_log(), vec![]);
-        abort(dm);
-        Ok(())
-    })
-    .await
-}
-#[tokio::test]
 async fn test_tracked_state_survives_a_restart() -> buck2_error::Result<()> {
     ignore_stack_overflow_checks_for_future(async {
         let temp = ProjectRootTemp::new()?;
@@ -1142,8 +1321,8 @@ async fn test_a_loaded_root_is_trusted_as_the_rows_say() -> buck2_error::Result<
         io.take_log();
         abort(dm);
         // Disk disagrees with the rows: one file gone, one of another size, one directory with a
-        // directory where a file was. The rows are trusted all the same, as the deferred core
-        // trusts its own: nothing is checked, nothing is put there again.
+        // directory where a file was. The rows are trusted all the same: nothing is checked,
+        // nothing is put there again.
         fs.write_file(&changed, "longer", false)?;
         fs.write_file(d.join(ForwardRelativePath::unchecked_new("a")), "A", false)?;
         std::fs::create_dir_all(fs.resolve(d.join(ForwardRelativePath::unchecked_new("b"))))?;
@@ -1196,42 +1375,6 @@ async fn test_clean_stale_deletes_what_this_daemon_has_not_used() -> buck2_error
         );
         assert!(dm.has_artifact_at(p).await?);
         assert!(!dm.has_artifact_at(d).await?);
-        abort(dm);
-        Ok(())
-    })
-    .await
-}
-
-/// What a dep-file hit matches against stays active for the cleaner, as it does under the
-/// deferred core, where a match re-declares the outputs.
-#[tokio::test]
-async fn test_a_match_keeps_a_loaded_root_from_the_cleaner() -> buck2_error::Result<()> {
-    ignore_stack_overflow_checks_for_future(async {
-        let temp = ProjectRootTemp::new()?;
-        let fs = temp.path().dupe();
-        let (matched, unused) = (
-            path("buck-out/v2/gen/matched"),
-            path("buck-out/v2/gen/unused"),
-        );
-        let (dm, _io) = restarted_with(
-            &fs,
-            vec![(matched.clone(), file("M")), (unused.clone(), file("U"))],
-        )
-        .await?;
-        assert!(
-            dm.declare_match(vec![(matched.clone(), file("M"))])
-                .await?
-                .is_match()
-        );
-        assert!(
-            !dm.declare_match(vec![(unused.clone(), file("other"))])
-                .await?
-                .is_match()
-        );
-
-        dm.clean_stale_artifacts(clean_unused()).await?;
-        assert!(dm.has_artifact_at(matched).await?);
-        assert!(!dm.has_artifact_at(unused).await?);
         abort(dm);
         Ok(())
     })
@@ -1304,10 +1447,10 @@ async fn test_clean_stale_dry_run_deletes_nothing() -> buck2_error::Result<()> {
 
 #[tokio::test]
 async fn test_an_active_root_stays_when_its_upload_fails() -> buck2_error::Result<()> {
-    use crate::materializers::deferred::clean_stale::DEFAULT_MAX_ADAPTIVE_ROUNDS;
-    use crate::materializers::deferred::clean_stale::LowDiskCleanConfig;
-    use crate::materializers::deferred::clean_stale::LowDiskCleanMode;
-    use crate::materializers::deferred::clean_stale::UnmaterializationUploadConfig;
+    use crate::materializers::v2::clean_stale_policy::DEFAULT_MAX_ADAPTIVE_ROUNDS;
+    use crate::materializers::v2::clean_stale_policy::LowDiskCleanConfig;
+    use crate::materializers::v2::clean_stale_policy::LowDiskCleanMode;
+    use crate::materializers::v2::clean_stale_policy::UnmaterializationUploadConfig;
 
     ignore_stack_overflow_checks_for_future(async {
         let temp = ProjectRootTemp::new()?;
@@ -1316,8 +1459,7 @@ async fn test_an_active_root_stays_when_its_upload_fails() -> buck2_error::Resul
         // is promoted, and active intermediates are unmaterialized, uploaded first when the CAS
         // is not known to hold them. The stub cannot upload.
         let mut configs = configs();
-        configs.ttl_refresh.enabled = true;
-        configs.ttl_refresh.frequency = Duration::from_secs(3600);
+        configs.ttl_refresh_frequency = Duration::from_secs(3600);
         configs.clean_stale_config = CleanStaleConfig {
             low_disk: Some(LowDiskCleanConfig {
                 threshold_percent: 100.0,
@@ -1368,8 +1510,8 @@ async fn test_an_active_root_stays_when_its_upload_fails() -> buck2_error::Resul
 /// measurement must not rewrite the outcome and shortfall.
 #[tokio::test]
 async fn test_interrupted_second_round_skips_finish() -> buck2_error::Result<()> {
-    use crate::materializers::deferred::clean_stale::LowDiskCleanConfig;
-    use crate::materializers::deferred::clean_stale::LowDiskCleanMode;
+    use crate::materializers::v2::clean_stale_policy::LowDiskCleanConfig;
+    use crate::materializers::v2::clean_stale_policy::LowDiskCleanMode;
 
     ignore_stack_overflow_checks_for_future(async {
         let temp = ProjectRootTemp::new()?;
@@ -1470,67 +1612,6 @@ async fn test_interrupted_second_round_skips_finish() -> buck2_error::Result<()>
     .await
 }
 
-/// The destination's value names the same digests as the source's, so nothing is copied, held or
-/// tracked: whoever needs the destination materializes it from them.
-#[tokio::test]
-async fn test_a_copy_of_buck_out_content_is_nothing_to_the_core() -> buck2_error::Result<()> {
-    ignore_stack_overflow_checks_for_future(async {
-        let temp = ProjectRootTemp::new()?;
-        let (dm, io) = make(temp.path(), None, None);
-        let (src, dest) = (path("buck-out/v2/gen/src"), path("buck-out/v2/gen/copy"));
-        drop(report(&dm, &src, file("S")).await?);
-        dm.declare_copy_impl(
-            dest.clone(),
-            file("S"),
-            vec![CopiedArtifact::new(
-                src.clone(),
-                dest.clone(),
-                leaf(&file("S")),
-                None,
-            )],
-        )
-        .await?;
-        // So is a copy with no sources at all, the symlink at a configuration path.
-        dm.declare_copy_impl(path("buck-out/v2/gen/link"), file("L"), vec![])
-            .await?;
-        assert_eq!(io.take_log(), vec![]);
-        assert!(!dm.has_artifact_at(dest).await?);
-        // The source is not held: it can be taken for writing right away.
-        drop(
-            timeout(A_BIT, dm.prepare_outputs(vec![src]))
-                .await
-                .expect("nothing holds the source")?,
-        );
-        abort(dm);
-        Ok(())
-    })
-    .await
-}
-
-/// A copy of a source file is the action's to make under `hold_or_take`: declared to this core,
-/// it is refused.
-#[tokio::test]
-async fn test_a_copy_from_outside_buck_out_is_refused() -> buck2_error::Result<()> {
-    ignore_stack_overflow_checks_for_future(async {
-        let temp = ProjectRootTemp::new()?;
-        let (dm, io) = make(temp.path(), None, None);
-        let (src, dest) = (path("src/b.txt"), path("buck-out/v2/gen/copy"));
-        assert!(
-            dm.declare_copy_impl(
-                dest.clone(),
-                file("B"),
-                vec![CopiedArtifact::new(src, dest, leaf(&file("B")), None)],
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(io.take_log(), vec![]);
-        abort(dm);
-        Ok(())
-    })
-    .await
-}
-
 /// Under `readonly_outputs` a reported root's files lose their write bits, a write's as a local
 /// action's, directories keep theirs, and an incremental action's run gets the bits back.
 #[tokio::test]
@@ -1583,7 +1664,7 @@ async fn test_tracked_files_are_read_only_under_the_knob() -> buck2_error::Resul
 
         // The run of an incremental action may write them again.
         let lease = dm.prepare_outputs(vec![d.clone()]).await?;
-        dm.make_outputs_writable(vec![d.clone()]).await?;
+        dm.make_outputs_writable(&lease, vec![d.clone()]).await?;
         assert!(!readonly(&a)? && !readonly(&b)?);
         drop(lease);
         abort(dm);

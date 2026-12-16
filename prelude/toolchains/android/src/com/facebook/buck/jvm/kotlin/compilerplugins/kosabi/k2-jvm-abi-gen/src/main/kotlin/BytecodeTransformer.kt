@@ -22,6 +22,15 @@ import kotlin.metadata.jvm.setterSignature
 import kotlin.metadata.jvm.signature
 import kotlin.metadata.visibility
 import org.jetbrains.kotlin.load.java.JvmAnnotationNames
+import org.jetbrains.kotlin.metadata.ProtoBuf
+import org.jetbrains.kotlin.metadata.deserialization.Flags
+import org.jetbrains.kotlin.metadata.deserialization.NameResolver
+import org.jetbrains.kotlin.metadata.deserialization.TypeTable
+import org.jetbrains.kotlin.metadata.jvm.JvmProtoBuf
+import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmNameResolver
+import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmProtoBufUtil
+import org.jetbrains.kotlin.metadata.jvm.serialization.JvmStringTable
+import org.jetbrains.kotlin.protobuf.MessageLite
 import org.jetbrains.org.objectweb.asm.AnnotationVisitor
 import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.ClassVisitor
@@ -44,6 +53,85 @@ interface BytecodeTransformer {
 }
 
 /**
+ * Removes the private method that [InlineBodyStage] adds to a class so that the backend numbers the
+ * class's `$WhenMappings` tables and cases as the full compile does. The method only replays that
+ * order; the full compile has no such method.
+ */
+class WhenMappingsOrderMethodRemover : BytecodeTransformer {
+  private val name = WHEN_MAPPINGS_ORDER_METHOD.toByteArray(Charsets.UTF_8)
+
+  override fun transform(bytes: ByteArray): ByteArray? {
+    // The name is in the constant pool of every class that has the method.
+    if (!containsBytes(bytes, name)) return null
+    val node = ClassNode()
+    ClassReader(bytes).accept(node, 0)
+    if (!node.methods.removeIf { it.name == WHEN_MAPPINGS_ORDER_METHOD }) return null
+    val writer = ClassWriter(0)
+    node.accept(writer)
+    return writer.toByteArray()
+  }
+}
+
+/** Whether [needle] occurs in [haystack], scanned directly without copying [haystack]. */
+internal fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean {
+  val needleLen = needle.size
+  if (needleLen == 0 || haystack.size < needleLen) return false
+  val first = needle[0]
+  val max = haystack.size - needleLen
+  var i = 0
+  while (i <= max) {
+    if (haystack[i] != first) {
+      i++
+      continue
+    }
+    var j = 1
+    while (j < needleLen && haystack[i + j] == needle[j]) {
+      j++
+    }
+    if (j == needleLen) return true
+    i++
+  }
+  return false
+}
+
+/**
+ * Removes the private placeholder that [InlineBodyStage] adds before a kept inline function so that
+ * the backend numbers its local classes and lifted functions after those of earlier same-named
+ * bodies the source-only ABI does not keep, with the local functions the backend lifted out of it.
+ * The full compile has neither.
+ */
+// The backend lifts a placeholder's local functions into methods named `<name>$<local name>` with
+// the `$` of the local name replaced (`render$_kosabi_numbering1`).
+private val LIFTED_NUMBERING_PLACEHOLDER_MARKER =
+    "$" + NUMBERING_PLACEHOLDER_MARKER.replace('$', '_')
+
+class NumberingPlaceholderRemover : BytecodeTransformer {
+  private val marker = NUMBERING_PLACEHOLDER_MARKER.toByteArray(Charsets.UTF_8)
+
+  override fun transform(bytes: ByteArray): ByteArray? {
+    // The marker is in the constant pool of every class that has the placeholder: it names the
+    // placeholder's parameter in its LocalVariableTable.
+    if (!containsBytes(bytes, marker)) return null
+    val node = ClassNode()
+    ClassReader(bytes).accept(node, 0)
+    val removed =
+        node.methods.removeIf {
+          it.access and Opcodes.ACC_PRIVATE != 0 &&
+              (it.name.contains(NUMBERING_PLACEHOLDER_MARKER) ||
+                  it.name.contains(LIFTED_NUMBERING_PLACEHOLDER_MARKER) ||
+                  (NUMBERING_PLACEHOLDER_DESCRIPTOR.matches(it.desc) &&
+                      it.localVariables.orEmpty().any { variable ->
+                        variable.name == NUMBERING_PLACEHOLDER_MARKER
+                      }))
+        }
+    if (!removed) return null
+    val writer = ClassWriter(0)
+    node.accept(writer)
+    return writer.toByteArray()
+  }
+}
+
+/**
  * Strips @Throws annotations from bytecode.
  *
  * K2 JVM backend writes @Throws to both the method's throws clause AND to
@@ -54,6 +142,8 @@ interface BytecodeTransformer {
  */
 class ThrowsAnnotationStripper : BytecodeTransformer {
   override fun transform(bytes: ByteArray): ByteArray? {
+    // An annotation's descriptor is in the constant pool of every class that it annotates.
+    if (THROWS_DESCRIPTORS.none { containsBytes(bytes, it) }) return null
     val reader = ClassReader(bytes)
     val writer = ClassWriter(0) // Don't compute frames/maxs, just copy
 
@@ -137,7 +227,35 @@ class ThrowsAnnotationStripper : BytecodeTransformer {
     reader.accept(visitor, 0)
     return if (found) writer.toByteArray() else null
   }
+
+  private companion object {
+    val THROWS_DESCRIPTORS =
+        listOf("Lkotlin/jvm/Throws;", "Lkotlin/Throws;").map { it.toByteArray(Charsets.UTF_8) }
+  }
 }
+
+/**
+ * Fails the protobuf-level stripping of [PrivateMetadataStripper] for the named classes (internal
+ * names, separated by commas), so tests can reach what a failed stripping does.
+ */
+const val CONTRACT_METADATA_INJECTED_FAILURES_PROPERTY = "kosabi.abi.contractMetadata.injectFailure"
+
+/**
+ * Fails the compiler's protobuf read of the metadata in [PrivateMetadataStripper] for the named
+ * classes (internal names, separated by commas), so tests can reach what a failed read does.
+ */
+const val CONTRACT_METADATA_INJECTED_READ_FAILURES_PROPERTY =
+    "kosabi.abi.contractMetadata.injectReadFailure"
+
+private fun isInjectedFailure(property: String, className: String): Boolean =
+    System.getProperty(property)?.split(',')?.any { it.trim() == className } == true
+
+/**
+ * A class whose metadata [PrivateMetadataStripper] kept whole: one of its functions has a `holdsIn`
+ * or "implies returns" contract clause, and stripping its private declarations at the protobuf
+ * level failed with [detail].
+ */
+data class UnstrippedContractMetadata(val className: String, val detail: String)
 
 /**
  * Strips private declarations from @Metadata annotation in bytecode.
@@ -157,7 +275,24 @@ class PrivateMetadataStripper : BytecodeTransformer {
   private val privateVisibilities =
       setOf(Visibility.PRIVATE, Visibility.PRIVATE_TO_THIS, Visibility.LOCAL)
 
-  override fun transform(bytes: ByteArray): ByteArray? {
+  /**
+   * The classes whose metadata [transform] kept whole, private declarations included, because its
+   * protobuf-level stripping failed.
+   */
+  val unstrippedContractMetadata: MutableList<UnstrippedContractMetadata> = mutableListOf()
+
+  override fun transform(bytes: ByteArray): ByteArray? = transform(bytes, {}, {})
+
+  /**
+   * As [transform]. Passes [onDeclarations] the declarations of the class when it has no private
+   * declaration (this then returns null), and otherwise [onMetadata] the metadata of the class that
+   * this returns (the input class when this returns null), when this read it.
+   */
+  fun transform(
+      bytes: ByteArray,
+      onDeclarations: (MetadataDeclarations) -> Unit,
+      onMetadata: (KotlinClassMetadata) -> Unit,
+  ): ByteArray? {
     val reader = ClassReader(bytes)
 
     // First pass: collect metadata annotation values
@@ -213,6 +348,14 @@ class PrivateMetadataStripper : BytecodeTransformer {
         ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES,
     )
 
+    // Only the metadata of a class with a private declaration changes, and only that needs
+    // kotlin-metadata-jvm to rewrite it.
+    val declarations = MetadataDeclarations.read(metadataKind, metadataVersion, data1, data2)
+    if (declarations != null && !declarations.hasPrivateDeclarations) {
+      onDeclarations(declarations)
+      return null
+    }
+
     // If no metadata annotation found, skip this file
     if (metadataKind == null || data1 == null || data2 == null) {
       return null
@@ -235,6 +378,25 @@ class PrivateMetadataStripper : BytecodeTransformer {
         } catch (e: Exception) {
           return null
         }
+
+    // When the protobuf-level stripping fails, the metadata may have a `holdsIn` clause that the
+    // kotlin-metadata-jvm path below would drop, so the class keeps its metadata whole instead.
+    val withContracts: Pair<Metadata, KotlinClassMetadata>?
+    try {
+      withContracts =
+          stripWithContracts(header, reader.className)?.let {
+            it to if (it === header) metadata else KotlinClassMetadata.readStrict(it)
+          }
+    } catch (e: Exception) {
+      unstrippedContractMetadata += UnstrippedContractMetadata(reader.className, e.toString())
+      onMetadata(metadata)
+      return null
+    }
+    if (withContracts != null) {
+      val (newHeader, newMetadata) = withContracts
+      onMetadata(newMetadata)
+      return if (newHeader === header) null else rewrite(reader, newHeader)
+    }
 
     // Filter private declarations based on metadata type
     var modified = false
@@ -276,6 +438,7 @@ class PrivateMetadataStripper : BytecodeTransformer {
 
     // If nothing was modified, skip rewriting the class file
     if (!modified) {
+      onMetadata(metadata)
       return null
     }
 
@@ -287,7 +450,137 @@ class PrivateMetadataStripper : BytecodeTransformer {
           return null
         }
 
-    // Second pass: rewrite the class file with updated metadata
+    return rewrite(reader, newHeader).also { onMetadata(metadata) }
+  }
+
+  /**
+   * The metadata in [header] without its private declarations, stripped at the protobuf level, when
+   * one of its non-private functions has a contract clause with a condition kind
+   * ([hasConditionalContract]): [header] itself when it declares nothing private, and null when no
+   * such function has such a clause, or when [readConditionalContractData] cannot tell.
+   * kotlin-metadata-jvm does not model a `holdsIn` clause (`condition.holdsIn(block)`, an effect
+   * with a condition kind in the protobuf): writing its model back drops the clause, and a consumer
+   * compiled against the ABI loses the smart cast it gives (`runIf(x != null) { x.length }`). The
+   * compiler's own protobuf classes read and write every field, and the string table is kept whole,
+   * so the rest of the metadata is the full compile's.
+   */
+  private fun stripWithContracts(header: Metadata, className: String): Metadata? {
+    val (resolver, proto) = readConditionalContractData(header, className) ?: return null
+    val message: MessageLite =
+        when (proto) {
+          is ProtoBuf.Class -> {
+            val functions = proto.functionList.filterNot { isPrivate(it.flags) }
+            val properties = proto.propertyList.filterNot { isPrivate(it.flags) }
+            val constructors = proto.constructorList.filterNot { isPrivate(it.flags) }
+            if (
+                functions.size == proto.functionCount &&
+                    properties.size == proto.propertyCount &&
+                    constructors.size == proto.constructorCount
+            ) {
+              return header
+            }
+            proto
+                .toBuilder()
+                .clearFunction()
+                .addAllFunction(functions)
+                .clearProperty()
+                .addAllProperty(properties)
+                .clearConstructor()
+                .addAllConstructor(constructors)
+                .build()
+          }
+          is ProtoBuf.Package -> {
+            val functions = proto.functionList.filterNot { isPrivate(it.flags) }
+            val properties = proto.propertyList.filterNot { isPrivate(it.flags) }
+            if (functions.size == proto.functionCount && properties.size == proto.propertyCount) {
+              return header
+            }
+            proto
+                .toBuilder()
+                .clearFunction()
+                .addAllFunction(functions)
+                .clearProperty()
+                .addAllProperty(properties)
+                .build()
+          }
+          else -> return null
+        }
+    check(!isInjectedFailure(CONTRACT_METADATA_INJECTED_FAILURES_PROPERTY, className)) {
+      "injected failure for `$className`"
+    }
+    val strings = JvmStringTable(resolver)
+    val newData1 = JvmProtoBufUtil.writeData(message, strings)
+    return Metadata(
+        kind = header.kind,
+        metadataVersion = header.metadataVersion,
+        data1 = newData1,
+        data2 = strings.strings.toTypedArray(),
+        extraString = header.extraString,
+        packageName = header.packageName,
+        extraInt = header.extraInt,
+    )
+  }
+
+  /**
+   * [header]'s metadata as read by the compiler's protobuf classes, when one of its non-private
+   * functions has a contract clause with a condition kind ([hasConditionalContract]). Null when
+   * none has, and when the read fails: such metadata is not known to have such a clause, so it
+   * takes the kotlin-metadata-jvm path, which already read it, as before. A `holdsIn` clause on a
+   * private function goes with the function, so it does not count.
+   */
+  private fun readConditionalContractData(
+      header: Metadata,
+      className: String,
+  ): Pair<JvmNameResolver, MessageLite>? {
+    val data: Triple<JvmNameResolver, MessageLite, List<ProtoBuf.Function>> =
+        try {
+          check(!isInjectedFailure(CONTRACT_METADATA_INJECTED_READ_FAILURES_PROPERTY, className)) {
+            "injected read failure for `$className`"
+          }
+          when (header.kind) {
+            CLASS_KIND ->
+                JvmProtoBufUtil.readClassDataFrom(header.data1, header.data2).let { (r, p) ->
+                  Triple(r, p, p.functionList)
+                }
+            FILE_FACADE_KIND,
+            MULTI_FILE_CLASS_PART_KIND ->
+                JvmProtoBufUtil.readPackageDataFrom(header.data1, header.data2).let { (r, p) ->
+                  Triple(r, p, p.functionList)
+                }
+            else -> return null
+          }
+        } catch (e: Exception) {
+          return null
+        }
+    val (resolver, proto, functions) = data
+    return if (functions.any { !isPrivate(it.flags) && hasConditionalContract(it) }) {
+      resolver to proto
+    } else {
+      null
+    }
+  }
+
+  /**
+   * Whether [function]'s contract has a clause with a condition kind (`holdsIn`, or "implies
+   * returns"), which kotlin-metadata-jvm does not model.
+   */
+  private fun hasConditionalContract(function: ProtoBuf.Function): Boolean =
+      function.hasContract() &&
+          function.contract.effectList.any {
+            it.hasConditionKind() &&
+                it.conditionKind != ProtoBuf.Effect.EffectConditionKind.CONCLUSION_CONDITION
+          }
+
+  private fun isPrivate(flags: Int): Boolean =
+      when (Flags.VISIBILITY.get(flags)) {
+        ProtoBuf.Visibility.PRIVATE,
+        ProtoBuf.Visibility.PRIVATE_TO_THIS,
+        ProtoBuf.Visibility.LOCAL -> true
+        else -> false
+      }
+
+  /** [reader]'s class with the `kotlin.Metadata` of [newHeader]. */
+  private fun rewrite(reader: ClassReader, newHeader: Metadata): ByteArray {
     val writer = ClassWriter(0)
     val visitor =
         object : ClassVisitor(Opcodes.ASM9, writer) {
@@ -330,6 +623,12 @@ class PrivateMetadataStripper : BytecodeTransformer {
     reader.accept(visitor, 0)
     return writer.toByteArray()
   }
+
+  private companion object {
+    const val CLASS_KIND = 1
+    const val FILE_FACADE_KIND = 2
+    const val MULTI_FILE_CLASS_PART_KIND = 5
+  }
 }
 
 /**
@@ -341,6 +640,8 @@ class PrivateMetadataStripper : BytecodeTransformer {
  */
 class SuspendInlineDispatchStubber : BytecodeTransformer {
   override fun transform(bytes: ByteArray): ByteArray? {
+    // The name of every `$$forInline` twin is in the constant pool of its class.
+    if (!containsBytes(bytes, FOR_INLINE_SUFFIX_BYTES)) return null
     val node = ClassNode()
     ClassReader(bytes).accept(node, 0)
     // The inliner copies local and anonymous classes (which have an EnclosingMethod attribute) to
@@ -384,6 +685,64 @@ class SuspendInlineDispatchStubber : BytecodeTransformer {
 
   private companion object {
     const val FOR_INLINE_SUFFIX = "\$\$forInline"
+    val FOR_INLINE_SUFFIX_BYTES = FOR_INLINE_SUFFIX.toByteArray(Charsets.UTF_8)
+  }
+}
+
+/**
+ * A kept inline-body numbering donor to stub post-codegen, identified by the internal name of its
+ * owner class and its JVM name and descriptor.
+ */
+data class DonorMethod(val owner: String, val name: String, val desc: String)
+
+/**
+ * Stubs the methods InlineBodyStage lowered real for their numbering side effect.
+ *
+ * A kept body behind a same-named donor numbers its local classes as in a full compile only when
+ * the donor's inlined content lowers with it. The donor method itself must not ship: it is not a
+ * kept inline body, so it is replaced with `aconst_null; athrow` exactly as a class ABI stubs a
+ * non-ABI method. An empty donor set leaves every class unchanged.
+ */
+class NumberingDonorStubber : BytecodeTransformer {
+  var donors: Set<DonorMethod> = emptySet()
+
+  private val consumed = HashSet<DonorMethod>()
+
+  /** Recorded donors no class file matched: their real bodies would ship silently. */
+  fun unmatched(): Set<DonorMethod> = donors - consumed
+
+  override fun transform(bytes: ByteArray): ByteArray? {
+    if (donors.isEmpty()) {
+      return null
+    }
+    val node = ClassNode()
+    ClassReader(bytes).accept(node, 0)
+    var stubbed = false
+    for (method in node.methods) {
+      if (DonorMethod(node.name, method.name, method.desc) !in donors) {
+        continue
+      }
+      consumed += DonorMethod(node.name, method.name, method.desc)
+      val static = method.access and Opcodes.ACC_STATIC != 0
+      method.instructions =
+          InsnList().apply {
+            add(InsnNode(Opcodes.ACONST_NULL))
+            add(InsnNode(Opcodes.ATHROW))
+          }
+      method.tryCatchBlocks = mutableListOf()
+      method.localVariables = null
+      method.visibleLocalVariableAnnotations = null
+      method.invisibleLocalVariableAnnotations = null
+      method.maxStack = 1
+      method.maxLocals = (Type.getArgumentsAndReturnSizes(method.desc) shr 2) - if (static) 1 else 0
+      stubbed = true
+    }
+    if (!stubbed) {
+      return null
+    }
+    val writer = ClassWriter(0)
+    node.accept(writer)
+    return writer.toByteArray()
   }
 }
 
@@ -404,14 +763,26 @@ class SuspendInlineDispatchStubber : BytecodeTransformer {
  * readable Kotlin metadata.
  */
 class StubLineNumberStripper : BytecodeTransformer {
-  override fun transform(bytes: ByteArray): ByteArray? {
+  override fun transform(bytes: ByteArray): ByteArray? = transform(bytes, metadata = null)
+
+  /**
+   * As [transform], with the Kotlin [metadata] of the class or its [declarations] when the caller
+   * has already read either.
+   */
+  fun transform(
+      bytes: ByteArray,
+      metadata: KotlinClassMetadata?,
+      declarations: MetadataDeclarations? = null,
+  ): ByteArray? {
+    // The attribute's name is in the constant pool of every class with a line number.
+    if (!containsBytes(bytes, LINE_NUMBER_TABLE)) return null
     val node = ClassNode()
     ClassReader(bytes).accept(node, 0)
     // Only local and anonymous classes have an EnclosingMethod attribute.
     if (node.outerClass != null) {
       return null
     }
-    val isKept = keptInlineMethodPredicate(node) ?: return null
+    val isKept = keptInlineMethodPredicate(node, metadata, declarations) ?: return null
     var stripped = false
     for (method in node.methods) {
       if (isKept(method.name, method.desc)) {
@@ -438,8 +809,17 @@ class StubLineNumberStripper : BytecodeTransformer {
    * function or accessor, or the `$default` or `$$forInline` method of one. Null leaves the class
    * unchanged.
    */
-  internal fun keptInlineMethodPredicate(node: ClassNode): ((String, String) -> Boolean)? {
-    val inline = inlineSignatures(node) ?: return null
+  internal fun keptInlineMethodPredicate(
+      node: ClassNode,
+      metadata: KotlinClassMetadata? = null,
+      declarations: MetadataDeclarations? = null,
+  ): ((String, String) -> Boolean)? {
+    val inline =
+        when {
+          metadata != null -> inlineSignatures(node, metadata)
+          declarations != null -> declarations.inlineSignatures(node.name)
+          else -> inlineSignatures(node, readMetadata(node))
+        } ?: return null
     val signatures = inline.mapTo(HashSet()) { it.name + it.descriptor }
     val names = inline.mapTo(HashSet()) { it.name }
     return { name, descriptor ->
@@ -449,9 +829,12 @@ class StubLineNumberStripper : BytecodeTransformer {
   }
 
   /** The inline functions and accessors of [node], or null to leave the class unchanged. */
-  private fun inlineSignatures(node: ClassNode): Set<JvmMethodSignature>? {
+  private fun inlineSignatures(
+      node: ClassNode,
+      metadata: KotlinClassMetadata?,
+  ): Set<JvmMethodSignature>? {
     val container: KmDeclarationContainer =
-        when (val metadata = readMetadata(node)) {
+        when (metadata) {
           is KotlinClassMetadata.Class -> metadata.kmClass
           is KotlinClassMetadata.FileFacade -> metadata.kmPackage
           is KotlinClassMetadata.MultiFileClassPart -> metadata.kmPackage
@@ -491,6 +874,168 @@ class StubLineNumberStripper : BytecodeTransformer {
 
   private companion object {
     val VARIANT_SUFFIXES = listOf("\$default", "\$\$forInline")
+    val LINE_NUMBER_TABLE = "LineNumberTable".toByteArray(Charsets.UTF_8)
+  }
+}
+
+/**
+ * What [PrivateMetadataStripper] and [StubLineNumberStripper] read of the Kotlin metadata of a
+ * class: whether a function, property or constructor is private, and the JVM signatures of the
+ * inline functions and accessors.
+ *
+ * Reads them with the compiler's metadata classes. kotlinc loads a compiler plugin in a new class
+ * loader for every compilation, so the plugin's kotlin-metadata-jvm runs cold in each one, while
+ * the compiler's metadata classes have already read the classpath. The answers are those of
+ * `KotlinClassMetadata.readLenient`, which reads the same protobuf messages; [read] returns null
+ * where that throws.
+ */
+class MetadataDeclarations
+private constructor(
+    private val kind: Int,
+    /** Whether a function, property or constructor is private, private to this, or local. */
+    val hasPrivateDeclarations: Boolean,
+    private val inlineSignatures: Set<JvmMethodSignature>?,
+) {
+  /**
+   * The inline functions and accessors of the class named [internalName], as
+   * [StubLineNumberStripper] reads them from `KotlinClassMetadata`: null to leave the class
+   * unchanged.
+   */
+  fun inlineSignatures(internalName: String): Set<JvmMethodSignature>? =
+      when (kind) {
+        KotlinClassMetadata.CLASS_KIND,
+        KotlinClassMetadata.FILE_FACADE_KIND,
+        KotlinClassMetadata.MULTI_FILE_CLASS_PART_KIND -> inlineSignatures
+        KotlinClassMetadata.SYNTHETIC_CLASS_KIND ->
+            if (internalName.endsWith("\$DefaultImpls")) emptySet() else null
+        else -> null
+      }
+
+  companion object {
+    /** The declarations of the `kotlin.Metadata` with these arguments, or null if unreadable. */
+    fun read(
+        kind: Int?,
+        metadataVersion: IntArray?,
+        data1: Array<String>?,
+        data2: Array<String>?,
+    ): MetadataDeclarations? {
+      if (kind == null || !isReadable(metadataVersion)) return null
+      return try {
+        when (kind) {
+          KotlinClassMetadata.CLASS_KIND -> {
+            if (data1.isNullOrEmpty()) return null
+            val (strings, proto) = JvmProtoBufUtil.readClassDataFrom(data1, data2 ?: emptyArray())
+            of(
+                kind,
+                strings,
+                TypeTable(proto.typeTable),
+                proto.functionList,
+                proto.propertyList,
+                proto.constructorList,
+            )
+          }
+          KotlinClassMetadata.FILE_FACADE_KIND,
+          KotlinClassMetadata.MULTI_FILE_CLASS_PART_KIND -> {
+            if (data1.isNullOrEmpty()) return null
+            val (strings, proto) = JvmProtoBufUtil.readPackageDataFrom(data1, data2 ?: emptyArray())
+            of(
+                kind,
+                strings,
+                TypeTable(proto.typeTable),
+                proto.functionList,
+                proto.propertyList,
+                emptyList(),
+            )
+          }
+          else -> MetadataDeclarations(kind, hasPrivateDeclarations = false, null)
+        }
+      } catch (e: Exception) {
+        null
+      }
+    }
+
+    // `readLenient` reads every version from 1.1.0, Kotlin 1.0's, on.
+    private fun isReadable(version: IntArray?): Boolean {
+      if (version == null || version.isEmpty()) return false
+      val major = version[0]
+      val minor = version.getOrElse(1) { -1 }
+      val patch = version.getOrElse(2) { -1 }
+      return major > 1 || (major == 1 && (minor > 1 || (minor == 1 && patch >= 0)))
+    }
+
+    private val privateVisibilities = setOf(
+        ProtoBuf.Visibility.PRIVATE,
+        ProtoBuf.Visibility.PRIVATE_TO_THIS,
+        ProtoBuf.Visibility.LOCAL,
+    )
+
+    private fun isPrivate(flags: Int): Boolean = Flags.VISIBILITY.get(flags) in privateVisibilities
+
+    private fun of(
+        kind: Int,
+        strings: NameResolver,
+        types: TypeTable,
+        functions: List<ProtoBuf.Function>,
+        properties: List<ProtoBuf.Property>,
+        constructors: List<ProtoBuf.Constructor>,
+    ): MetadataDeclarations {
+      val hasPrivateDeclarations =
+          functions.any { isPrivate(it.flags) } ||
+              properties.any { isPrivate(it.flags) } ||
+              constructors.any { isPrivate(it.flags) }
+      return MetadataDeclarations(
+          kind,
+          hasPrivateDeclarations,
+          inlineSignatures(strings, types, functions, properties),
+      )
+    }
+
+    // As `KmFunction.signature`, `KmProperty.getterSignature` and `setterSignature`, and the
+    // `isInline` of a function and of an accessor, whose flags default to non-inline ones.
+    private fun inlineSignatures(
+        strings: NameResolver,
+        types: TypeTable,
+        functions: List<ProtoBuf.Function>,
+        properties: List<ProtoBuf.Property>,
+    ): Set<JvmMethodSignature>? {
+      val signatures = mutableSetOf<JvmMethodSignature>()
+      for (function in functions) {
+        if (Flags.IS_INLINE.get(function.flags)) {
+          val signature =
+              JvmProtoBufUtil.getJvmMethodSignature(function, strings, types) ?: return null
+          signatures += JvmMethodSignature(signature.name, signature.desc)
+        }
+      }
+      for (property in properties) {
+        val signature =
+            if (property.hasExtension(JvmProtoBuf.propertySignature)) {
+              property.getExtension(JvmProtoBuf.propertySignature)
+            } else {
+              null
+            }
+        if (property.hasGetterFlags() && Flags.IS_INLINE_ACCESSOR.get(property.getterFlags)) {
+          if (signature == null || !signature.hasGetter()) return null
+          signatures +=
+              JvmMethodSignature(
+                  strings.getString(signature.getter.name),
+                  strings.getString(signature.getter.desc),
+              )
+        }
+        if (
+            Flags.HAS_SETTER.get(property.flags) &&
+                property.hasSetterFlags() &&
+                Flags.IS_INLINE_ACCESSOR.get(property.setterFlags)
+        ) {
+          if (signature == null || !signature.hasSetter()) return null
+          signatures +=
+              JvmMethodSignature(
+                  strings.getString(signature.setter.name),
+                  strings.getString(signature.setter.desc),
+              )
+        }
+      }
+      return signatures
+    }
   }
 }
 

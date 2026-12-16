@@ -9,6 +9,7 @@
  */
 
 use std::ffi::OsStr;
+use std::fs::File;
 #[cfg(all(fbcode_build, target_os = "linux"))]
 use std::fs::OpenOptions;
 #[cfg(all(fbcode_build, target_os = "linux"))]
@@ -16,6 +17,7 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 #[cfg(all(fbcode_build, target_os = "linux"))]
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -43,21 +45,22 @@ use buck2_forkserver_proto::forkserver_server::Forkserver;
 use buck2_fs::error::IoResultExt;
 #[cfg(all(fbcode_build, target_os = "linux"))]
 use buck2_fs::fs_util;
+use buck2_fs::fs_util::PinnedExecutable;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::abs_path::AbsPath;
+#[cfg(all(fbcode_build, target_os = "linux"))]
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
-use buck2_grpc::to_tonic;
+use buck2_grpc::status_from_error;
 use buck2_resource_control::ActionFreezeEvent;
 use buck2_resource_control::ActionFreezeEventReceiver;
 use buck2_resource_control::path::CgroupPathBuf;
 use buck2_util::process::background_command;
+use buck2_util::process::inherit_across_exec;
 use futures::FutureExt;
 use futures::pin_mut;
 use futures::stream::Stream;
 use futures::stream::StreamExt;
-use rand::distr::Alphanumeric;
-use rand::distr::SampleString;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -210,16 +213,25 @@ impl UnixForkserverService {
     fn setup_process_command(
         &self,
         validated_cmd: &ValidatedCommand,
-    ) -> buck2_error::Result<(Command, Option<AbsNormPathBuf>)> {
+    ) -> buck2_error::Result<(Command, Option<File>)> {
         let (mut cmd, miniperf_output) = match (validated_cmd.enable_miniperf, &self.miniperf) {
             // Wraps the user command with miniperf for performance monitoring
             (true, Some(miniperf)) => {
-                miniperf.check_present()?;
-                let mut cmd = background_command(miniperf.miniperf.as_path());
-                let output_path = miniperf.allocate_output_path();
-                cmd.arg(output_path.as_path());
+                let output = MiniperfContainer::new_output()?;
+                let mut cmd = background_command(miniperf.miniperf.program());
+                cmd.arg0(miniperf.miniperf.path().as_path());
+                // Inheriting a descriptor makes `Command` spawn with fork + exec instead of
+                // `posix_spawn`.
+                let output_fd = inherit_across_exec(
+                    &mut cmd,
+                    output
+                        .try_clone()
+                        .buck_error_context("Error duplicating the miniperf output descriptor")?
+                        .into(),
+                );
+                cmd.arg(output_fd.to_string());
                 cmd.arg(&validated_cmd.exe);
-                (cmd, Some(output_path))
+                (cmd, Some(output))
             }
             // Direct execution of the command
             _ => (background_command(&validated_cmd.exe), None),
@@ -241,7 +253,6 @@ impl UnixForkserverService {
                 cmd.env("DOTSLASH_OFFLINE", "1");
             }
 
-            use std::os::unix::process::CommandExt;
             // Safety: unshare() is async-signal-safe.
             // It only makes a single syscall with no memory allocation.
             unsafe {
@@ -256,7 +267,7 @@ impl UnixForkserverService {
         }
 
         // cmd: ready-to-spawn process command
-        // miniperf_output: path to miniperf output file (if monitoring)
+        // miniperf_output: the file miniperf writes its output to (if monitoring)
         Ok((cmd, miniperf_output))
     }
 
@@ -267,7 +278,7 @@ impl UnixForkserverService {
         + Send
         + Unpin
         + 'static,
-        miniperf_output: Option<AbsNormPathBuf>,
+        miniperf_output: Option<File>,
         freeze_rx: impl ActionFreezeEventReceiver,
     ) -> buck2_error::Result<RunStream> {
         let timeout = validated_cmd.timeout;
@@ -331,7 +342,7 @@ impl Forkserver for UnixForkserverService {
         &self,
         req: Request<Streaming<RequestEvent>>,
     ) -> Result<Response<Self::RunStream>, Status> {
-        to_tonic(async move {
+        let stream: buck2_error::Result<Self::RunStream> = async move {
             let mut stream = req.into_inner();
 
             let cmd_request = Self::parse_command_request(&mut stream).await?;
@@ -389,8 +400,10 @@ impl Forkserver for UnixForkserverService {
             .await?;
 
             Ok(stream)
-        })
-        .await
+        }
+        .await;
+
+        stream.map(Response::new).map_err(|e| status_from_error(&e))
     }
 
     async fn set_log_filter(
@@ -406,19 +419,9 @@ impl Forkserver for UnixForkserverService {
     }
 }
 
-/// Spawning through a deleted miniperf fails with ENOENT, which would otherwise be reported as the
-/// user's executable failing to spawn.
-#[derive(buck2_error::Error, Debug)]
-#[buck2(environment, tag = Tier0)]
-#[error("Forkserver state was deleted while the daemon was running: `{0}` is missing")]
-struct ForkserverStateMissing(String);
-
 struct MiniperfContainer {
     /// The Miniperf binary
-    miniperf: AbsNormPathBuf,
-
-    /// The directory where Miniperf outputs go.
-    output_dir: AbsNormPathBuf,
+    miniperf: PinnedExecutable,
 }
 
 impl MiniperfContainer {
@@ -433,11 +436,9 @@ impl MiniperfContainer {
         {
             let miniperf =
                 forkserver_state_dir.join(ForwardRelativePath::unchecked_new("miniperf"));
-            let output_dir = forkserver_state_dir.join(ForwardRelativePath::unchecked_new("out"));
 
             fs_util::remove_all(&miniperf).categorize_internal()?;
-            fs_util::remove_all(&output_dir).categorize_internal()?;
-            fs_util::create_dir_all(&output_dir)?;
+            fs_util::create_dir_all(forkserver_state_dir)?;
 
             let mut opts = OpenOptions::new();
             opts.create_new(true);
@@ -456,64 +457,68 @@ impl MiniperfContainer {
                 .with_buck_error_context(|| {
                     format!("Error writing miniperf to `{}`", miniperf.display())
                 })?;
+            // A file that is open for writing cannot be exec'd.
+            drop(miniperf_writer);
 
-            Ok(Some(Self {
-                miniperf,
-                output_dir,
-            }))
+            let miniperf = fs_util::pin_executable(&miniperf).categorize_internal()?;
+
+            Ok(Some(Self { miniperf }))
         }
     }
 
-    fn check_present(&self) -> buck2_error::Result<()> {
-        for path in [&self.miniperf, &self.output_dir] {
-            if std::fs::symlink_metadata(path.as_path())
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
-                return Err(ForkserverStateMissing(path.display().to_string()).into());
-            }
+    /// A file for one Miniperf process to write its output to. It has no path: Miniperf inherits
+    /// its descriptor.
+    fn new_output() -> buck2_error::Result<File> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(internal_error!("Miniperf is only available on Linux"))
         }
-        Ok(())
-    }
 
-    fn allocate_output_path(&self) -> AbsNormPathBuf {
-        let name = Alphanumeric.sample_string(&mut rand::rng(), 16);
-        self.output_dir
-            .join(ForwardRelativePath::unchecked_new(&name))
+        #[cfg(target_os = "linux")]
+        {
+            let fd = nix::sys::memfd::memfd_create(
+                c"buck2-miniperf-output",
+                nix::sys::memfd::MFdFlags::MFD_CLOEXEC,
+            )
+            .map_err(std::io::Error::from)
+            .buck_error_context("Error creating a file for miniperf output")?;
+            Ok(File::from(fd))
+        }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::io::Seek;
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+
     use super::*;
 
-    fn container(dir: &AbsNormPath) -> MiniperfContainer {
-        MiniperfContainer {
-            miniperf: dir.join(ForwardRelativePath::unchecked_new("miniperf")),
-            output_dir: dir.join(ForwardRelativePath::unchecked_new("out")),
-        }
-    }
-
     #[test]
-    fn test_check_present_ok_when_state_exists() -> buck2_error::Result<()> {
-        let tempdir = tempfile::tempdir()?;
-        let dir = AbsNormPath::new(tempdir.path())?;
-        let miniperf = container(dir);
-        std::fs::write(miniperf.miniperf.as_path(), "")?;
-        std::fs::create_dir(miniperf.output_dir.as_path())?;
-        miniperf.check_present()
-    }
+    fn test_output_is_inherited_only_through_inherit_across_exec() -> buck2_error::Result<()> {
+        let write_to = |output: &File, inherit: bool| -> buck2_error::Result<bool> {
+            let mut cmd = background_command("sh");
+            let fd = if inherit {
+                inherit_across_exec(&mut cmd, output.try_clone()?.into())
+            } else {
+                output.as_raw_fd()
+            };
+            cmd.arg("-c")
+                .arg(format!("echo written >&{fd}"))
+                .stderr(Stdio::null());
+            Ok(cmd.status()?.success())
+        };
 
-    #[test]
-    fn test_check_present_errors_when_state_deleted() -> buck2_error::Result<()> {
-        let tempdir = tempfile::tempdir()?;
-        let dir = AbsNormPath::new(tempdir.path())?;
-        let miniperf = container(dir);
-        std::fs::create_dir(miniperf.output_dir.as_path())?;
-        let error = miniperf.check_present().unwrap_err();
+        let mut output = MiniperfContainer::new_output()?;
         assert!(
-            error.to_string().contains("miniperf` is missing"),
-            "{error}"
+            !write_to(&output, false)?,
+            "The output should be closed on exec by default"
         );
+        assert!(write_to(&output, true)?);
+
+        output.rewind()?;
+        assert_eq!(std::io::read_to_string(&mut output)?, "written\n");
         Ok(())
     }
 }

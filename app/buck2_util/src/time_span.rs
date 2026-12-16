@@ -122,26 +122,6 @@ impl TimeSpan {
         self.end - self.start
     }
 
-    /// Returns the duration in seconds as a floating-point number.
-    pub fn duration_secs_f64(&self) -> f64 {
-        self.duration().as_secs_f64()
-    }
-
-    /// Returns the duration in milliseconds.
-    pub fn duration_millis(&self) -> u128 {
-        self.duration().as_millis()
-    }
-
-    /// Returns the duration in microseconds.
-    pub fn duration_micros(&self) -> u128 {
-        self.duration().as_micros()
-    }
-
-    /// Returns the duration in nanoseconds.
-    pub fn duration_nanos(&self) -> u128 {
-        self.duration().as_nanos()
-    }
-
     /// Checks if this time span contains the given instant.
     pub fn contains(&self, instant: Instant) -> bool {
         instant >= self.start && instant <= self.end
@@ -177,13 +157,6 @@ impl TimeSpan {
         } else if instant > self.end {
             self.end = instant;
         }
-    }
-
-    /// Returns a new time span extended to include the given instant.
-    pub fn extended_to_include(&self, instant: Instant) -> TimeSpan {
-        let mut result = *self;
-        result.extend_to_include(instant);
-        result
     }
 
     /// Shifts this time span by the given duration.
@@ -259,11 +232,6 @@ impl TimeSpanBuilder {
     /// Completes the time span by setting the end time to now.
     pub fn end_now(self) -> TimeSpan {
         TimeSpan::new_unchecked(self.start, Instant::now())
-    }
-
-    /// Completes the time span by setting the end time to the given instant.
-    pub fn end_at(self, end: Instant) -> Result<TimeSpan, TimeSpanError> {
-        TimeSpan::new(self.start, end)
     }
 
     /// Completes the time span by adding the given duration to the start time.

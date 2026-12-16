@@ -17,8 +17,8 @@ use buck2_node::attrs::configurable::AttrIsConfigurable;
 use dupe::IterDupedExt;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
-use starlark::values::list::ListRef;
-use starlark::values::tuple::TupleRef;
+use starlark::values::list::StarlarkList;
+use starlark::values::tuple::StarlarkTuple;
 
 use crate::attrs::coerce::AttrTypeCoerce;
 use crate::attrs::coerce::attr_type::AttrTypeExt;
@@ -55,10 +55,10 @@ impl AttrTypeCoerce for TupleAttrType {
                 Err(TupleError::TooManyElements(self.xs.len()).into())
             }
         };
-        if let Some(list) = ListRef::from_value(value) {
+        if let Some(list) = StarlarkList::from_value(value) {
             coerce(list.content())
         } else {
-            coerce(<&TupleRef>::unpack_value_err(value)?.content())
+            coerce(<StarlarkTuple>::unpack_value_err(value)?.content())
         }
     }
 

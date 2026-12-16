@@ -18,8 +18,6 @@ use display_container::fmt_container;
 use display_container::iter_display_chain;
 use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -114,20 +112,10 @@ impl<'v> TransitiveSetJsonProjection<'v> {
 
 starlark_complex_value!(pub TransitiveSetJsonProjection);
 
-starlark::methods_static!(
-    TRANSITIVE_SET_JSON_PROJECTION_METHODS = transitive_set_json_projection_methods
-);
-
 #[starlark_value(type = "TransitiveSetJsonProjection")]
 impl<'v> StarlarkValue<'v> for TransitiveSetJsonProjection<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(TRANSITIVE_SET_JSON_PROJECTION_METHODS.methods())
-    }
-}
-
-#[starlark_module]
-fn transitive_set_json_projection_methods(builder: &mut MethodsBuilder) {
-    fn traverse<'v>(
+    #[starlark(method)]
+    fn traverse(
         this: ValueTyped<'v, TransitiveSetJsonProjection<'v>>,
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
@@ -141,7 +129,7 @@ fn transitive_set_json_projection_methods(builder: &mut MethodsBuilder) {
     }
 
     #[starlark(attribute)]
-    fn projection_name<'v>(
+    fn projection_name(
         this: ValueTyped<'v, TransitiveSetJsonProjection<'v>>,
         heap: Heap<'v>,
     ) -> starlark::Result<StringValue<'v>> {
@@ -149,7 +137,7 @@ fn transitive_set_json_projection_methods(builder: &mut MethodsBuilder) {
     }
 
     #[starlark(attribute)]
-    fn transitive_set<'v>(
+    fn transitive_set(
         this: ValueTyped<'v, TransitiveSetJsonProjection<'v>>,
     ) -> starlark::Result<ValueTyped<'v, TransitiveSet<'v>>> {
         Ok(this.transitive_set)

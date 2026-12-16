@@ -17,7 +17,7 @@
 
 //! A `record` type, comprising of a fixed set of fields.
 //!
-//! Calling `record()` produces a `RecordType`. Calling `RecordType` produces a [`Record`].
+//! Calling `record()` produces a `RecordType`. Calling `RecordType` produces a [`struct@Record`].
 //! The field names of the record are only stored once, potentially reducing memory usage.
 //! Created in Starlark using the `record()` function, which accepts keyword arguments.
 //! The keys become field names, and values are the types. Calling the resulting
@@ -41,15 +41,19 @@
 //! # "#);
 //! ```
 
+#[cfg(test)]
+pub(crate) mod behaviour;
+pub mod declared;
 pub(crate) mod field;
 pub(crate) mod globals;
 pub(crate) mod instance;
-pub(crate) mod matcher;
 pub(crate) mod record_type;
 pub(crate) mod ty_record_type;
 
+pub use starlark_derive::Record;
+
+pub use crate::values::record::declared::DeclaredRecord;
 pub use crate::values::record::field::Field;
 pub use crate::values::record::instance::Record;
-pub use crate::values::record::matcher::RecordTypeMatcher;
 pub use crate::values::record::record_type::FrozenRecordType;
 pub use crate::values::record::record_type::RecordType;

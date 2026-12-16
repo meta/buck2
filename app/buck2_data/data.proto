@@ -224,10 +224,13 @@ message PageOutSummary {
   bool cancelled = 5;
   optional ErrorReport error = 6;
   /// Process resident set size (bytes) before / after the page-out. Absent if
-  /// the platform doesn't report RSS.
+  /// the platform doesn't report RSS. On a row for a command that started no
+  /// page-out, "before" is the size at the end of the command and "after" is
+  /// absent.
   optional uint64 resident_bytes_before = 7;
   optional uint64 resident_bytes_after = 8;
-  /// jemalloc bytes allocated before / after the page-out. Absent when not
+  /// jemalloc bytes allocated before / after the page-out, with the same
+  /// meaning on a row for a command that started no page-out. Absent when not
   /// built with jemalloc.
   optional uint64 allocated_bytes_before = 9;
   optional uint64 allocated_bytes_after = 10;
@@ -251,6 +254,10 @@ message PageOutSummary {
   optional uint64 data_key_bytes_out = 19;
   optional uint64 data_keys_in = 20;
   optional uint64 data_key_bytes_in = 21;
+  /// Of `data_keys_out`, the rows this page-out wrote for values that it did
+  /// not go on to page out, because it was cancelled or failed first. The
+  /// next page-out of such a value writes its rows again.
+  optional uint64 data_keys_discarded = 43;
   /// Cumulative memory paging has moved since daemon start, measured from the
   /// allocator where values are actually dropped and rebuilt rather than
   /// inferred from serialized sizes. An arc still shared with a resident value
@@ -305,6 +312,84 @@ message PageOutSummary {
   optional uint64 command_page_in_fetch_us = 40;
   optional uint64 command_page_in_deser_us = 41;
   optional int64 command_page_in_restored_bytes = 42;
+  /// The part of `daemon_evicted_count` and `daemon_evicted_bytes` that is
+  /// first-time evictions: the values of keys that had no value evicted
+  /// before, and the memory dropping them freed. A value that is evicted, read
+  /// back and evicted again adds to the `daemon_evicted` totals each time and
+  /// to these once, so these do not grow past what the graph has held. The
+  /// bytes are an estimate; see `EvictionSnapshot::bytes_first_evicted`.
+  optional uint64 daemon_first_evicted_count = 44;
+  optional int64 daemon_first_evicted_bytes = 45;
+  /// Daemon-lifetime totals over the evictions that ran while the daemon was
+  /// idle: with no command active and no page-out running, both when the
+  /// eviction started and when it ended. Little else moves the process's
+  /// memory then, so its change across the eviction is what the eviction
+  /// freed: `resident_bytes_freed` is the fall in resident memory, read after
+  /// the freed pages went back to the OS, and `allocated_bytes_freed` the fall
+  /// in allocated memory. Both cover the dep-file entries the eviction dropped
+  /// as well as the graph's values, and are negative if the memory grew.
+  /// `daemon_idle_evicted_count` and `daemon_idle_evicted_bytes` are the part
+  /// of `daemon_evicted_count` and `daemon_evicted_bytes` from the same
+  /// evictions, to compare them with. Absent until such an eviction has run.
+  /// In a daemon whose tenants each have an engine, the engines evict at the
+  /// same onset of memory pressure, so the memory one sees freed includes what
+  /// the others freed meanwhile.
+  optional uint64 daemon_idle_evicted_count = 46;
+  optional int64 daemon_idle_evicted_bytes = 47;
+  optional int64 daemon_idle_eviction_resident_bytes_freed = 48;
+  optional int64 daemon_idle_eviction_allocated_bytes_freed = 49;
+  /// When a command asked this page-out to stop, in milliseconds from the
+  /// start of the page-out, as `duration_ms` counts them; 0 if the command
+  /// asked before then. What follows it, up to `duration_ms`, is the time the
+  /// page-out took to stop. Absent unless `cancelled`.
+  optional uint64 cancel_requested_at_ms = 50;
+  /// When the steps of the page-out ended, in the order they run and in the
+  /// same milliseconds. A cancelled page-out goes through all of them after
+  /// the first. Absent for a step that the page-out did not reach, and all
+  /// absent if it had nothing to write or failed.
+  ///
+  /// The values to write were collected, and the workers started on them.
+  optional uint64 writing_started_at_ms = 51;
+  /// No worker was left serializing a value or handing a row to the store.
+  optional uint64 workers_stopped_at_ms = 52;
+  /// The task that pages out, while the workers run, the values whose rows
+  /// have committed had finished its last round.
+  optional uint64 evictor_stopped_at_ms = 53;
+  /// Of a cancelled page-out only: the store had had a moment to write the
+  /// rows still queued, and was told to drop those it had not written.
+  optional uint64 rows_dropped_at_ms = 54;
+  /// Of a cancelled page-out only: the values whose rows had committed by
+  /// then were paged out, and their arcs bound to their rows.
+  optional uint64 cancel_committed_at_ms = 55;
+  /// The store had no row left to write: what was queued was committed, or
+  /// the write that was in progress when a cancelled page-out dropped the
+  /// rest.
+  optional uint64 rows_flushed_at_ms = 56;
+  /// The values whose rows had committed were paged out, and the arcs bound
+  /// to their rows.
+  optional uint64 values_committed_at_ms = 57;
+  /// The record of the arcs written was freed.
+  optional uint64 arcs_dropped_at_ms = 58;
+  /// The store's caches were released and its size measured. What is left of
+  /// `duration_ms` goes to the deferred writes, the reclaim and the purge of
+  /// freed memory.
+  optional uint64 storage_finished_at_ms = 59;
+}
+
+/// Emitted once when a Buck2 daemon finishes initializing its core services.
+message DaemonStart {
+  map<string, string> metadata = 1;
+  optional uint32 pid = 2;
+  /// The daemon's own cgroup v2 path (under `/sys/fs/cgroup`), after resource
+  /// control moves the daemon into its managed cgroup when enabled.
+  optional string cgroup_path = 3;
+  /// The cgroup v2 path of the launching process before Buck2 moved the daemon
+  /// into its managed cgroup.
+  optional string daemon_originating_cgroup = 4;
+  optional string repository = 5;
+  optional string isolation_dir = 6;
+  optional uint64 system_total_memory_bytes = 7;
+  bool resource_control_enabled = 8;
 }
 
 // An event that represents a single point in time.
@@ -461,8 +546,17 @@ message InstantEvent {
     // A settings value seen by this daemon for the first time.
     BuckSettingsObserved buck_settings_observed = 70;
 
+    ActionGraphLambdaInputs action_graph_lambda_inputs = 73;
+
     // What the client of the command said about itself.
     ClientSnapshot client_snapshot = 74;
+
+    DaemonEventLog daemon_event_log = 72;
+
+    // The critical path of one top-level target of the build.
+    TopLevelTargetCriticalPath top_level_target_critical_path = 75;
+
+    DaemonStart daemon_start = 76;
   }
 }
 
@@ -500,39 +594,60 @@ message ActionGraphAlias {
 // An action that this command depends on but did not run, defining the id the
 // recorded graph refers to it by, so that the graph stays connected through
 // results this command did not compute. Written after the command, once per
-// such action that an action run by this command depends on, directly or
-// through other reused actions.
+// such action that the recorded graph refers to: one among the inputs of an
+// action that ran, or of a reused action or a transitive-set projection that
+// is defined with its inputs.
 message ActionGraphStructureDef {
   uint64 reused_id = 1;
   ActionKey key = 2;
   ActionName name = 3;
-  // Its inputs, as in `ActionExecutionEnd.graph_producers`.
+  // Its inputs, as in `ActionExecutionEnd.graph_producers`, and for an action a
+  // dynamic output created, what its lambdas read, as in
+  // `ActionGraphLambdaInputs`.
   ActionGraphProducers producers = 4;
   // Set when nothing that ran in this command is below this action: its
   // inputs took no time in this command, so they are not recorded.
   bool inputs_omitted = 5;
 }
 
-// The contents of one transitive-set projection that a recorded action
-// referred to, or that such a projection contains. Written after the command,
-// once per projection; a projection too big for one event is split across
-// several with the same `tset_id`, and readers union them.
+// The contents of one transitive-set projection that the recorded graph refers
+// to: one among the inputs of an action that ran, or of a reused action or
+// another projection that is defined with its inputs. Written after the
+// command, once per projection; a projection too big for one event is split
+// across several with the same `tset_id`, and readers union them.
 message TransitiveSetProjectionDef {
+  reserved 3; // display_key
   // Per-command id, as in `ActionGraphProducers.tset_ids`.
   uint64 tset_id = 1;
   // This node's own producers, and its child projections as `tset_ids`.
   ActionGraphProducers producers = 2;
-  // For display only; truncated, and not an identity.
-  string display_key = 3;
   // Set when nothing that ran in this command is below this projection: its
   // contents took no time in this command, so they are not recorded.
   bool contents_omitted = 4;
+}
+
+// What an action that ran in this command and that a dynamic output created
+// also waited for: the producers of what the dynamic output's lambda read
+// before it ran, and of what each lambda that created that one, or whose value
+// it read, read in turn. They are not the action's inputs, so they are not in
+// its `ActionExecutionEnd.graph_producers`. Written after the command, once
+// per such action whose lambdas read anything.
+//
+// Only what a lambda is declared to read is recorded. A BXL lambda can also
+// start a build or resolve a dynamic value on its own; the actions it creates
+// waited for that too, and nothing here says so.
+message ActionGraphLambdaInputs {
+  // The span id of the action's ActionExecution event.
+  uint64 span_id = 1;
+  ActionGraphProducers producers = 2;
 }
 
 // Written when a command starts recording the action graph
 // (`--log-action-graph`), so that a log cut off before the footer still says
 // which schema it uses.
 message ActionGraphStart {
+  // 2. A schema-1 recording has no `ActionGraphLambdaInputs` events: it does
+  // not have what the lambdas of a dynamic output read.
   uint32 schema = 1;
 }
 
@@ -549,9 +664,9 @@ message ActionGraphFooter {
     FAIL_FAST = 2;
     // The command hit `--overall-timeout`.
     TIMEOUT = 3;
-    // Writing the transitive-set or reused-action definitions did not finish,
-    // or what a dynamic output read could not be looked up for an action that
-    // ran.
+    // Something the walk after the command looks up could not be read, so it
+    // did not write everything: transitive-set and reused-action definitions,
+    // and what dynamic outputs read.
     UNFINISHED_WALK = 4;
   }
 
@@ -572,6 +687,14 @@ message ActionGraphFooter {
   uint64 structure_defs = 7;
   // Alias events written.
   uint64 aliases = 8;
+  // `ActionGraphLambdaInputs` events written.
+  uint64 lambda_inputs = 9;
+  // Set when nothing below the actions that ran, that is, among their inputs,
+  // direct or indirect, was reused: every action there ran in this command. A
+  // projection written with `contents_omitted` then has no built file below
+  // it, and the graph is the whole graph below the actions that ran. Not set
+  // by a command in which no action ran.
+  bool nothing_reused = 10;
 }
 
 message PreviousCommandWithMismatchedConfig {
@@ -734,9 +857,11 @@ enum PageOutStarted {
   PAGE_OUT_STARTED_UNSPECIFIED = 0;
   // A background idle page-out was scheduled.
   PAGE_OUT_STARTED_STARTED = 1;
-  // Idle page-out is disabled: `hydration.page_out_on_idle` off, or
+  // Idle page-out is disabled: `hydration.page_out_on_idle` off;
   // `hydration.eviction_policy` is `on_memory_pressure` on a daemon with no
-  // memory tracker, so nothing a page-out wrote would ever be evicted.
+  // memory tracker, so nothing a page-out wrote would ever be evicted; or
+  // the daemon's Fog template indicates a remote root volume and
+  // `hydration.page_on_remote_volume` is off.
   PAGE_OUT_STARTED_DISABLED = 2;
   // Nothing to page out (no pagable candidates).
   PAGE_OUT_STARTED_NOTHING_TO_PAGE_OUT = 3;
@@ -802,6 +927,12 @@ message PagingSummary {
   // the next memory-pressure eviction would drop, in serialized rather than
   // in-memory bytes, excluding nested PagableArc sub-values. A lower bound.
   optional uint64 paging_evictable_bytes = 24;
+  // Successful pack materializations completed in this command's time window.
+  // Counts are process-wide, so overlapping commands can observe the same read.
+  optional uint64 blob_store_packed_served_files = 25;
+  optional uint64 blob_store_packed_read_bytes = 26; // Compressed bytes.
+  optional uint64 blob_store_packed_materialize_us =
+      27; // Read, decompress and write.
 }
 
 // What paging in a Starlark value costs at heap granularity versus value
@@ -903,15 +1034,14 @@ message StructuredError {
   bool action_cache_is_corrupted = 10;
   reserved 11;
   // The error the soft error reported, if it has
-  // `daemon_in_memory_state_is_corrupted` or `daemon_restart_requested`. A
-  // command that was sent it, and that the daemon then shutting down
-  // interrupts, fails with it.
+  // `daemon_in_memory_state_is_corrupted`. A command that was sent it, and
+  // that the daemon then shutting down interrupts, fails with it.
   //
   // We should consider setting this on every soft error, and using it to
   // replace `payload`, `location`, the flags above, etc.
   ErrorReport error = 12;
-  // The daemon is to be replaced now. A daemon that can restart itself sends
-  // this to every running command and shuts down.
+  // The daemon is to be replaced now. A daemon that can restart itself shuts
+  // down with `DaemonShutdown.restart_error`.
   bool daemon_restart_requested = 13;
 }
 
@@ -936,6 +1066,13 @@ message CriticalPathEntry2 {
     // absent/0 = whole (unsplit), 1 = part before anon targets, 2 = part after
     // anon targets
     optional uint32 part = 3;
+  }
+
+  message AnalysisQuery {
+    string query = 1;
+    // Shared by the query's resolved literals. Absent for a query without
+    // literals.
+    optional Configuration configuration = 2;
   }
 
   message AnonAnalysis {
@@ -1094,6 +1231,7 @@ message CriticalPathEntry2 {
     AnonAnalysis anon_analysis = 112;
     PageIn page_in = 113;
     Install install = 114;
+    AnalysisQuery analysis_query = 115;
   }
 }
 
@@ -1347,6 +1485,64 @@ message TargetRuleTypeName {
   string rule_type = 1;
 }
 
+// Where the daemon writes the event log of this command, which holds every
+// event of it. Sent to a client that asks with
+// `ClientContext.daemon_event_log`, at the start of the command.
+message DaemonEventLog {
+  // The log's file on the daemon's host.
+  string path = 1;
+  // Whether the daemon writes the log at a lower level of compression than a
+  // log is uploaded at, for what uploads the log to compress it again.
+  bool recompressed_for_upload = 2;
+}
+
+// What an invocation record takes from the events that a command emits for
+// every action, analysis and load, counted up to some point of the command.
+message InvocationStats {
+  // How many events the command emitted.
+  uint64 event_count = 1;
+  // When the first of each started.
+  google.protobuf.Timestamp first_action_execution = 2;
+  // Of the action that ended last so far.
+  google.protobuf.Timestamp last_action_execution_end = 3;
+  // The first local or remote execution of a command.
+  google.protobuf.Timestamp first_command_execution_start = 4;
+  google.protobuf.Timestamp first_analysis = 5;
+  google.protobuf.Timestamp first_build_file_load = 6;
+  google.protobuf.Timestamp first_test_discovery = 7;
+  google.protobuf.Timestamp first_test_run = 8;
+  // The most that were in progress at once.
+  uint64 max_in_progress_actions = 9;
+  uint64 max_in_progress_local_actions = 10;
+  uint64 max_in_progress_remote_actions = 11;
+  uint64 max_in_progress_remote_uploads = 12;
+  uint64 analysis_count = 13;
+  uint64 load_count = 14;
+  uint64 exec_time_ms = 15;
+  uint64 cache_upload_count = 16;
+  uint64 cache_upload_attempt_count = 17;
+  uint64 dep_file_upload_count = 18;
+  uint64 dep_file_upload_attempt_count = 19;
+  uint64 dep_file_db_probes = 20;
+  uint64 dep_file_db_probe_duration_us = 21;
+  uint64 dep_file_db_fetches = 22;
+  uint64 dep_file_db_fetch_duration_us = 23;
+  uint64 dep_file_db_hits = 24;
+  uint64 dep_file_db_writes_queued = 25;
+  uint64 re_action_cache_query_error_count = 26;
+  repeated string re_exceeded_quotas = 27;
+  uint64 materialization_output_size = 28;
+  uint64 materialization_files = 29;
+  bool eligible_for_full_hybrid = 30;
+  // Unset if the command did not wait for a command that ran at the same time.
+  google.protobuf.Duration concurrent_command_blocking_duration = 31;
+  // Of the critical path of the build, from its `BuildGraphExecutionInfo`:
+  // how long it is, how much of that is paging in, and what computed it.
+  google.protobuf.Duration critical_path_duration = 32;
+  google.protobuf.Duration critical_path_page_in = 33;
+  optional string critical_path_backend = 34;
+}
+
 // A snapshot of current system state, with useful info.
 message Snapshot {
   reserved 102, 120;
@@ -1512,7 +1708,8 @@ message Snapshot {
   uint64 deferred_materializer_intermediate_only_logical_bytes = 203;
   // The BlobStore's stash: the files in it and their bytes, the bytes it has
   // unlinked and the files it has put at their destinations since the daemon
-  // started.
+  // started. Bytes are logical, the blobs' sizes as their digests state them,
+  // not what they take on disk, where clones share extents.
   uint64 blob_store_entries = 204;
   uint64 blob_store_bytes = 205;
   uint64 blob_store_removed_bytes = 206;
@@ -1526,6 +1723,7 @@ message Snapshot {
   uint64 blob_store_memory_entries = 209;
   uint64 blob_store_memory_bytes = 210;
   uint64 blob_store_memory_served_files = 211;
+  reserved 472 to 474; // Pack materialization counters moved to PagingSummary.
 
   optional UnixSystemStats unix_system_stats = 300;
 
@@ -1868,6 +2066,14 @@ message CommandCriticalStart {
 
   // DICE transaction version number.
   string dice_version = 3;
+  ExternalConfigSelection external_config_selection = 4;
+}
+
+message ExternalConfigSelection {
+  // Includes reuse requested implicitly by the command's settings.
+  bool reuse_requested = 1;
+  // The committed transaction selected previously injected external values.
+  bool reused = 2;
 }
 
 message AuditCommandStart {}
@@ -2129,6 +2335,9 @@ message CleanStaleResult {
     CLEANALL_COMMAND = 2;
     // The daemon's clean-stale schedule.
     DAEMON_SCHEDULE = 3;
+    // Exited shared-daemon namespace state pruning run by `buck2 clean`,
+    // `buck2 clean --stale`, or `buck2 killall`.
+    UNIDAEMON_EXITED_NAMESPACE_PRUNE = 4;
   }
 
   enum PolicyMode {
@@ -2646,11 +2855,11 @@ message ActionExecutionEnd {
   reserved 48, 49;
 
   // The producers of this action's direct inputs, recorded only with
-  // `--log-action-graph`. For an action a dynamic output created, they include
-  // the producers of what its lambda read, since the action could not start
-  // before those were built. Inputs that arrive through a transitive set are
-  // referenced by the set's id instead of being expanded. Written to the event
-  // log only, not to Scribe.
+  // `--log-action-graph`. Inputs that arrive through a transitive set are
+  // referenced by its tset id instead of being expanded. For an action a
+  // dynamic output created, what its lambda read is recorded after the command,
+  // in an `ActionGraphLambdaInputs`. Written to the event log only, not to
+  // Scribe.
   ActionGraphProducers graph_producers = 50;
 
   // The name of the execution group the action ran in; empty for the default
@@ -2985,6 +3194,9 @@ message ReExecute {
   optional string action_key = 3;
   string use_case = 4;
   bool persistent_worker = 5;
+  // Whether the action was submitted with a sketch of its input files, which
+  // the service uses to run it on a host that already has most of them.
+  bool has_affinity_sketch = 6;
 }
 
 message RePlatform {
@@ -3147,8 +3359,8 @@ message CacheHitTimings {
   optional uint64 tree_fetch_us = 2;
   // Building the output metadata from the result, and claiming the action.
   optional uint64 local_bookkeeping_us = 3;
-  // Declaring the outputs to the materializer. Unset in paranoid mode, which
-  // downloads and declares in one step.
+  // Declaring the outputs to the deferred materializer. Unset by daemons
+  // without one.
   optional uint64 declare_us = 4;
   // Number of output trees in the result.
   uint64 tree_count = 5;
@@ -3496,6 +3708,9 @@ message Invocation {
   string working_dir = 2;
   optional string trace_id = 3;
   google.protobuf.Timestamp start_time = 4;
+  // The command's client metadata, in the order the client sent it. Only the
+  // logs that event forwarding writes fill it.
+  repeated ClientMetadata client_metadata = 12;
 }
 
 message RecordEvent {
@@ -3551,6 +3766,16 @@ message ActionConcurrencyPercentile {
   uint32 percentile = 1;
   // The number of actions executing concurrently at that percentile.
   uint64 concurrency = 2;
+}
+
+// How many of a command's actions executed at the same time, over the time
+// that at least one did.
+message ActionConcurrency {
+  repeated ActionConcurrencyPercentile percentiles = 1;
+  // The mean, weighted by time.
+  double avg_concurrency = 2;
+  // How long at least one action was executing.
+  uint64 active_duration_ms = 3;
 }
 
 // See `Caller` in buck2_client_ctx/src/agent_detection.rs.
@@ -3682,6 +3907,13 @@ message InvocationRecord {
   optional uint64 system_total_memory_bytes = 46;
   // See `SystemInfo.container_memory_limit_bytes`.
   optional uint64 container_memory_limit_bytes = 776;
+  // See `SystemInfo.container_memory_hard_limit_bytes`.
+  optional uint64 container_memory_hard_limit_bytes = 790;
+  // See `SystemInfo.fog_template`.
+  optional string fog_template = 780;
+  // VM root disk backing inferred from the Fog template name, not a probe of
+  // the filesystem containing buck-out. Absent when the template is unknown.
+  optional FogVolumeType fog_volume_type = 782;
   // Information of file changes provided by file watcher
   FileWatcherStats file_watcher_stats = 47;
   // How long did we spend querying the file watcher
@@ -3705,7 +3937,8 @@ message InvocationRecord {
   repeated SoftError soft_error_categories = 57;
   // Version number of EdenFS if mount is EdenFS
   optional string eden_version = 58;
-  // Duration of when the concurrent command is blocking
+  // How long the command waited for commands that ran at the same time; zero
+  // when it did not wait.
   google.protobuf.Duration concurrent_command_blocking_duration = 59;
   // How many analyses were executed
   optional uint64 analysis_count = 60;
@@ -3752,6 +3985,9 @@ message InvocationRecord {
   // configs are observed in each state (cell, command etc.), it will be set
   // to true.
   optional bool new_configs_used = 84;
+  // Unset when no committed external-config selection was observed.
+  optional bool reuse_current_config_requested = 785;
+  optional bool external_config_reused = 786;
   // Max sustained RE download speed
   optional uint64 re_max_download_speed = 85;
   // Max sustained RE upload speed
@@ -4093,6 +4329,17 @@ message InvocationRecord {
   optional uint64 dep_file_db_writes_queued = 758;
   // Names of the RE quotas that throttled this command's actions.
   repeated string re_exceeded_quotas = 761;
+  // The daemon's BlobStore stash at its largest during this command: the files
+  // in it and their logical bytes, the blobs' sizes as their digests state
+  // them, from `Snapshot`. Daemon-wide, so under daemon sharing every tenant's
+  // content counts.
+  optional uint64 peak_blob_store_entries = 783;
+  optional uint64 peak_blob_store_logical_bytes = 784;
+  // The most bytes of events, as the event log encodes them, that waited at
+  // one time for the daemon to write them to the command's event log. The
+  // daemon holds what waits in memory, without a bound. Absent when the client
+  // writes the log.
+  optional uint64 event_log_peak_queued_bytes = 791;
 }
 
 enum InvocationOutcome {
@@ -4372,6 +4619,11 @@ message PersistEventLogSubprocess {
   optional string remote_error_category = 5;
   bool remote_success = 6;
   map<string, string> metadata = 8;
+  // How many bytes of the log's file the uploader read, and how many bytes it
+  // uploaded. They differ when it compresses the log again for the upload.
+  // Unset by a Buck2 that does not report them.
+  optional uint64 read_bytes = 9;
+  optional uint64 uploaded_bytes = 10;
 }
 
 message StarlarkFailNoStacktrace {
@@ -4387,6 +4639,10 @@ message DaemonShutdown {
   // Tags the errors of the commands this shutdown interrupts, in place of
   // INTERRUPTED_BY_DAEMON_SHUTDOWN.
   optional buck.data.error.ErrorTag error_tag = 5;
+  // The error a daemon that shuts down to be replaced does so for. The client
+  // of a command that this shutdown interrupts runs it again on a new daemon;
+  // a command that is not run again fails with this error.
+  ErrorReport restart_error = 6;
 }
 
 message ConsolePreferences {
@@ -4480,7 +4736,8 @@ message ReSubmitStart {}
 message ReSubmitEnd {
   // Waiting for a client-side execution slot.
   uint64 slot_wait_us = 1;
-  // Building the RE request after getting the slot.
+  // Building the RE request after getting the slot. For an action that is
+  // sent with a sketch of its input files, this includes computing the sketch.
   uint64 request_prep_us = 2;
   // Opening RE's progress stream.
   uint64 rpc_open_us = 3;
@@ -4533,6 +4790,12 @@ message InstallFinished {
   optional string installer_name = 4;
 }
 
+enum FogVolumeType {
+  FOG_VOLUME_TYPE_UNKNOWN = 0;
+  FOG_VOLUME_TYPE_LOCAL = 1;
+  FOG_VOLUME_TYPE_REMOTE = 2;
+}
+
 message SystemInfo {
   optional uint64 system_total_memory_bytes = 1;
   optional uint64 memory_pressure_threshold_percent = 2;
@@ -4553,12 +4816,27 @@ message SystemInfo {
   // the host, this is the container's own size. Absent outside such
   // containers.
   optional uint64 container_memory_limit_bytes = 15;
+  // The name of the VM template that the devserver the daemon runs on was
+  // provisioned from, e.g. `dev7_xlarge_2tb_rv`. Absent off Meta devservers,
+  // and on a devserver that does not say.
+  optional string fog_template = 16;
+  // The memory limit at which the container the daemon runs in is killed, as
+  // published by the container's launcher. `container_memory_limit_bytes` is
+  // the container's request, which the launcher may let it exceed. Absent
+  // outside such containers, and where the launcher does not publish it.
+  optional uint64 container_memory_hard_limit_bytes = 17;
 }
 
 message CpuCounter {
   uint64 count = 1;
   uint64 time_enabled = 2;
   uint64 time_running = 3;
+}
+
+enum ExecutionIsa {
+  EXECUTION_ISA_UNKNOWN = 0;
+  EXECUTION_ISA_X86_64 = 1;
+  EXECUTION_ISA_AARCH64 = 2;
 }
 
 message CommandExecutionStats {
@@ -4569,6 +4847,10 @@ message CommandExecutionStats {
   /// Peak memory of the execution. On cache hits this describes the original
   /// execution, not this build, so filter on cache status before using it.
   optional uint64 memory_peak = 5;
+  /// ISA of the process that produced these counters. On cache hits and
+  /// deduplicated work this describes the original execution. Unset when the
+  /// execution environment did not report one.
+  optional ExecutionIsa execution_isa = 6;
 }
 
 enum NetworkKind {

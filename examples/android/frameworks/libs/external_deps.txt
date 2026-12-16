@@ -1,0 +1,36 @@
+# Maven coordinates for the frameworks example. Regenerate the BUCK files under libs/ with:
+#   python3 ../../../tools/maven_to_buck/maven_to_buck.py libs/external_deps.txt --out libs --package //libs --prune
+
+# Room: KSP processor and runtime
+androidx.room:room-runtime:2.7.2
+androidx.room:room-compiler:2.7.2
+
+# Moshi: KSP code generation
+com.squareup.moshi:moshi:1.15.2
+com.squareup.moshi:moshi-kotlin-codegen:1.15.2
+
+# Dagger: KSP and Java annotation processor
+com.google.dagger:dagger:2.60.1
+com.google.dagger:dagger-compiler:2.60.1
+
+# Hilt
+com.google.dagger:hilt-android:2.60.1
+com.google.dagger:hilt-compiler:2.60.1
+
+# AutoValue: Java annotation processor
+com.google.auto.value:auto-value-annotations:1.11.0
+com.google.auto.value:auto-value:1.11.0
+
+# View binding: the runtime of the generated binding classes
+androidx.databinding:viewbinding:8.13.0
+
+# Compiler plugins, at the Kotlin version of the toolchain
+org.jetbrains.kotlin:kotlin-serialization-compiler-plugin-embeddable:2.4.21
+org.jetbrains.kotlin:kotlin-parcelize-compiler:2.4.21
+org.jetbrains.kotlin:kotlin-parcelize-runtime:2.4.21
+org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0
+
+# Tests
+junit:junit:4.13.2
+org.robolectric:robolectric:4.14
+org.robolectric:android-all-instrumented:15-robolectric-12650502-i7

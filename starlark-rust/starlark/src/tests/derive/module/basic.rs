@@ -15,18 +15,18 @@
  * limitations under the License.
  */
 
+use starlark_derive::starlark_methods;
 use starlark_derive::starlark_module;
 
 use crate as starlark;
 use crate::assert::Assert;
 use crate::environment::GlobalsBuilder;
-use crate::environment::MethodsBuilder;
+use crate::environment::MemberTable;
 use crate::values::Heap;
 use crate::values::StringValue;
-use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::int::IntView;
-use crate::values::list_or_tuple::ListOrTupleType;
+use crate::values::list_or_tuple::StarlarkListOrTuple;
 use crate::values::none::NoneType;
 use crate::values::string::StarlarkStr;
 use crate::values::typing::StarlarkCallable;
@@ -38,7 +38,7 @@ fn test_starlark_module() {
     fn global(builder: &mut GlobalsBuilder) {
         fn cc_binary<'v>(
             name: &str,
-            srcs: ValueOf<'v, ListOrTupleType<StarlarkStr>>,
+            srcs: ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>,
         ) -> anyhow::Result<String> {
             // real implementation may write it to a global variable
             let srcs = srcs.try_to_vec::<&str>().map_err(|e| e.into_anyhow())?;
@@ -57,26 +57,27 @@ fn test_starlark_module() {
 
 #[test]
 fn test_starlark_methods() {
-    #[starlark_module]
-    fn methods(builder: &mut MethodsBuilder) {
+    #[starlark_methods]
+    static METHODS: MemberTable<StarlarkStr> = {
+        #[starlark(method)]
         fn r#enum<'v>(
-            this: Value<'v>,
+            this: &str,
             #[starlark(require = named, default = 3)] index: i32,
             heap: Heap<'v>,
         ) -> anyhow::Result<StringValue<'v>> {
             Ok(heap.alloc(format!("{this} {index}")))
         }
-    }
+    };
 
-    MethodsBuilder::new().with(methods).build();
+    let members = METHODS.for_type::<StarlarkStr, _>().table().members();
+    assert_eq!(1, members.len());
 }
 
 #[test]
 fn test_static_allowed() {
     #[starlark_module]
     fn globals(globals: &mut GlobalsBuilder) {
-        fn test<'v>()
-        -> anyhow::Result<ValueOf<'v, StarlarkCallable<'v, (IntView<'static>,), NoneType>>>
+        fn test<'v>() -> anyhow::Result<ValueOf<'v, StarlarkCallable<(IntView<'static>,), NoneType>>>
         {
             panic!()
         }

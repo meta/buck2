@@ -10,7 +10,7 @@ load("@prelude//apple/user:apple_ipa_package.bzl", "make_apple_ipa_package_targe
 load("@prelude//utils:selects.bzl", "selects")
 load(":apple_bundle_config.bzl", "apple_bundle_config")
 load(":apple_info_plist_substitutions_parsing.bzl", "parse_codesign_entitlements")
-load(":apple_package_config.bzl", "apple_package_config")
+load(":apple_package_config.bzl", "apple_package_config", "apple_package_parallel_config")
 load(
     ":apple_rules_impl_utility.bzl",
     "APPLE_ARCHIVE_OBJECTS_LOCALLY_OVERRIDE_ATTR_NAME",
@@ -146,6 +146,7 @@ def apple_binary_macro_impl(apple_binary_rule = None, apple_universal_executable
 
 def apple_package_macro_impl(apple_package_rule = None, apple_ipa_package_rule = None, **kwargs):
     kwargs.update(apple_package_config())
+    kwargs.update(apple_package_parallel_config())
     apple_package_rule(_ipa_package = make_apple_ipa_package_target(apple_ipa_package_rule, **kwargs), **kwargs)
 
 def apple_universal_executable_macro_impl(apple_universal_executable_rule = None, **kwargs):

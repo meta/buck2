@@ -36,6 +36,7 @@ use buck2_node::attrs::configured_attr::ConfiguredAttr;
 use buck2_query::query::environment::QueryTarget;
 use buck2_query::query::graph::node::LabeledNode;
 use buck2_query::query::graph::node::NodeKey;
+use buck2_query::query::syntax::simple::eval::error::QueryError;
 use buck2_util::late_binding::LateBinding;
 use derivative::Derivative;
 use dice::DiceComputations;
@@ -360,8 +361,7 @@ impl QueryTarget for ActionQueryNode {
 
     /// Return the path to the buildfile that defines this target, e.g. `fbcode//foo/bar/TARGETS`
     fn buildfile_path(&self) -> buck2_error::Result<&BuildFilePath> {
-        // TODO(cjhopman): In addition to implementing this, we should be able to return an buck2_error::Error here rather than panicking.
-        unimplemented!("buildfile not yet implemented in aquery")
+        Err(QueryError::NotAvailableInContext("buildfile").into())
     }
 
     fn deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
@@ -404,6 +404,7 @@ impl QueryTarget for ActionQueryNode {
         F: FnMut(&str, &Self::Attr<'_>) -> Result<(), E>,
     >(
         &self,
+        _filter: &dyn Fn(&str) -> bool,
         mut _func: F,
     ) -> Result<(), E> {
         Ok(())
@@ -414,8 +415,16 @@ impl QueryTarget for ActionQueryNode {
         F: FnMut(&str, &Self::Attr<'_>) -> Result<(), E>,
     >(
         &self,
+        filter: &dyn Fn(&str) -> bool,
         mut func: F,
     ) -> Result<(), E> {
+        let mut func = |name: &str, attr: &ActionAttr| {
+            if filter(name) {
+                func(name, attr)
+            } else {
+                Ok(())
+            }
+        };
         func("kind", ActionAttr::new(&self.rule_type()))?;
 
         let action = match &self.data {
@@ -447,7 +456,7 @@ impl QueryTarget for ActionQueryNode {
         &self,
         func: F,
     ) -> Result<(), E> {
-        self.attrs_for_each(func)
+        self.attrs_for_each(&|_| true, func)
     }
 
     fn map_attr<R, F: FnMut(Option<&Self::Attr<'_>>) -> R>(
@@ -457,10 +466,8 @@ impl QueryTarget for ActionQueryNode {
     ) -> buck2_error::Result<R> {
         let mut res = None;
 
-        self.attrs_for_each(|k, attr| {
-            if k == key {
-                res = Some(func(Some(attr)));
-            }
+        self.attrs_for_each(&|k| k == key, |_, attr| {
+            res = Some(func(Some(attr)));
             Ok::<(), buck2_error::Error>(())
         })?;
         Ok(match res {
@@ -469,12 +476,11 @@ impl QueryTarget for ActionQueryNode {
         })
     }
 
-    fn inputs_for_each<E: From<buck2_error::Error>, F: FnMut(CellPath) -> Result<(), E>>(
+    fn inputs_for_each<F: FnMut(CellPath) -> buck2_error::Result<()>>(
         &self,
         mut _func: F,
-    ) -> Result<(), E> {
-        // TODO(cjhopman): In addition to implementing this, we should be able to return an buck2_error::Error here rather than panicking.
-        unimplemented!("inputs not yet implemented in aquery")
+    ) -> buck2_error::Result<()> {
+        Err(QueryError::NotAvailableInContext("inputs").into())
     }
 
     fn map_any_attr<R, F: FnMut(Option<&Self::Attr<'_>>) -> R>(

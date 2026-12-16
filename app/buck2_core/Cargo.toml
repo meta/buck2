@@ -22,6 +22,7 @@ ctor.workspace = true
 derivative.workspace = true
 derive_more.workspace = true
 dupe.workspace = true
+embed.workspace = true
 equivalent.workspace = true
 futures.workspace = true
 hex.workspace = true

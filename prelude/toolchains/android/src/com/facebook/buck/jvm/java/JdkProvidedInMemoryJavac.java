@@ -10,50 +10,80 @@
 
 package com.facebook.buck.jvm.java;
 
+import com.facebook.buck.cd.model.java.AbiGenerationMode;
+import com.facebook.buck.core.filesystems.RelPath;
+import com.facebook.buck.jvm.core.BuildTargetValue;
+import com.facebook.buck.jvm.java.abi.source.api.SourceOnlyAbiRuleInfoFactory;
 import com.facebook.buck.jvm.java.javax.SynchronizedToolProvider;
 import com.facebook.infer.annotation.Nullsafe;
-import com.google.common.base.MoreObjects;
+import com.google.common.base.Joiner;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSortedSet;
 import javax.tools.JavaCompiler;
 import org.jspecify.annotations.Nullable;
 
+/** Runs the JDK's system javac in process through the JSR-199 API. */
 @Nullsafe(Nullsafe.Mode.LOCAL)
-public class JdkProvidedInMemoryJavac extends Jsr199Javac {
+public final class JdkProvidedInMemoryJavac implements ResolvedJavac {
 
-  public static final JdkProvidedInMemoryJavac INSTANCE = new JdkProvidedInMemoryJavac();
-
-  private JdkProvidedInMemoryJavac() {}
-
-  /** Creates in memory javac */
-  public static ResolvedJsr199Javac createJsr199Javac() {
-    return new ResolvedJsr199Javac() {
-
-      @Override
-      protected JavaCompiler createCompiler(JavacExecutionContext context) {
-        JavaCompiler compiler = SynchronizedToolProvider.getSystemJavaCompiler();
-        if (compiler == null) {
-          throw new RuntimeException(
-              "No system compiler found. Did you install the JRE instead of the JDK?");
-        }
-        return compiler;
-      }
-    };
-  }
-
-  @Override
-  public boolean equals(@Nullable Object o) {
-    if (this == o) {
-      return true;
+  private static JavaCompiler createCompiler() {
+    JavaCompiler compiler = SynchronizedToolProvider.getSystemJavaCompiler();
+    if (compiler == null) {
+      throw new RuntimeException(
+          "No system compiler found. Did you install the JRE instead of the JDK?");
     }
-    return o != null && getClass() == o.getClass();
+    return compiler;
   }
 
   @Override
-  public int hashCode() {
-    return super.hashCode();
+  public String getDescription(ImmutableList<String> options, RelPath pathToSrcsList) {
+    StringBuilder builder = new StringBuilder("javac ");
+    Joiner.on(" ").appendTo(builder, options);
+    builder.append(" ");
+    builder.append("@").append(pathToSrcsList);
+
+    return builder.toString();
   }
 
   @Override
-  public String toString() {
-    return MoreObjects.toStringHelper(this).toString();
+  public String getShortName() {
+    return "javac";
+  }
+
+  @Override
+  public ResolvedJavac.Invocation newBuildInvocation(
+      JavacExecutionContext context,
+      BuildTargetValue invokingRule,
+      CompilerOutputPathsValue compilerOutputPathsValue,
+      ImmutableList<String> options,
+      JavacPluginParams annotationProcessorParams,
+      JavacPluginParams pluginParams,
+      ImmutableSortedSet<RelPath> javaSourceFilePaths,
+      RelPath pathToSrcsList,
+      RelPath workingDirectory,
+      boolean trackClassUsage,
+      @Nullable JarParameters abiJarParameters,
+      @Nullable JarParameters libraryJarParameters,
+      AbiGenerationMode abiGenerationMode,
+      AbiGenerationMode abiCompatibilityMode,
+      @Nullable SourceOnlyAbiRuleInfoFactory ruleInfoFactory,
+      ImmutableList<RelPath> localClassDirectories) {
+    return new Jsr199JavacInvocation(
+        JdkProvidedInMemoryJavac::createCompiler,
+        context,
+        invokingRule,
+        compilerOutputPathsValue,
+        options,
+        annotationProcessorParams,
+        pluginParams,
+        javaSourceFilePaths,
+        pathToSrcsList,
+        trackClassUsage,
+        abiJarParameters,
+        libraryJarParameters,
+        abiGenerationMode,
+        abiCompatibilityMode,
+        ruleInfoFactory,
+        localClassDirectories);
   }
 }

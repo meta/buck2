@@ -17,6 +17,7 @@ use nix::sys::event::FilterFlag;
 use nix::sys::event::KEvent64;
 use nix::sys::event::Kevent64Flags;
 use nix::sys::event::Kqueue;
+use tokio::sync::OnceCell;
 
 // What caused a memory kill, from XNU's bsd/sys/event_private.h. Unlike `NOTE_EXIT_MEMORY`
 // these bits are not a public interface.
@@ -32,6 +33,18 @@ const MEMORY_IDLE: u32 = 0x08000000;
 const MEMORY_VNODE: u32 = 0x04000000;
 const MEMORY_FCTHRASHING: u32 = 0x02000000;
 
+// Where `NOTE_EXITSTATUS` puts the `wait` status in the event's data, below the detail flags.
+const EXIT_STATUS_MASK: u32 = 0xffff;
+
+/// What the kernel says about how a process exited.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ExitEvent {
+    /// The `wait` status, which the kernel gives only for a process this one may signal.
+    status: Option<libc::c_int>,
+    /// The `NOTE_EXIT_DETAIL` flags.
+    detail: u32,
+}
+
 /// Receives the kernel's account of why a process exits.
 ///
 /// The process must be alive when this is created. It does not have to be a child of this
@@ -39,6 +52,8 @@ const MEMORY_FCTHRASHING: u32 = 0x02000000;
 pub(crate) struct DaemonExitMonitor {
     queue: Kqueue,
     pid: u64,
+    /// The account, kept from the one time the kernel gives it.
+    exit: OnceCell<Option<ExitEvent>>,
 }
 
 impl DaemonExitMonitor {
@@ -53,22 +68,32 @@ impl DaemonExitMonitor {
         let monitor = Self {
             queue: Kqueue::new()?,
             pid: pid as u64,
+            exit: OnceCell::new(),
         };
+        let detail = libc::NOTE_EXIT | libc::NOTE_EXIT_DETAIL;
+        match monitor.register(detail | libc::NOTE_EXITSTATUS) {
+            // The status is refused for a process this one may not signal, and before macOS 11
+            // for any process but a child.
+            Err(error) if error.raw_os_error() == Some(libc::EACCES) => monitor.register(detail)?,
+            result => result?,
+        }
+        Ok(monitor)
+    }
+
+    fn register(&self, fflags: u32) -> io::Result<()> {
         let change = KEvent64::new(
-            monitor.pid,
+            self.pid,
             EventFilter::EVFILT_PROC,
             EvFlags::EV_ADD | EvFlags::EV_ONESHOT | EvFlags::EV_RECEIPT,
-            // `NOTE_EXITSTATUS` is refused for some processes, `NOTE_EXIT_DETAIL` for none.
-            FilterFlag::from_bits_retain(libc::NOTE_EXIT | libc::NOTE_EXIT_DETAIL),
+            FilterFlag::from_bits_retain(fflags),
             0,
             0,
             [0; 2],
         );
         let mut receipts = [empty_event()];
-        let count =
-            monitor
-                .queue
-                .kevent64(&[change], &mut receipts, Kevent64Flags::empty(), None)?;
+        let count = self
+            .queue
+            .kevent64(&[change], &mut receipts, Kevent64Flags::empty(), None)?;
         let receipt = receipts[0];
         if count != 1 || !receipt.flags().contains(EvFlags::EV_ERROR) {
             return Err(io::Error::other("Missing daemon exit registration receipt"));
@@ -76,14 +101,14 @@ impl DaemonExitMonitor {
         if receipt.data() != 0 {
             return Err(io::Error::from_raw_os_error(receipt.data() as i32));
         }
-        Ok(monitor)
+        Ok(())
     }
 
-    /// The exit detail if the process has exited, without blocking.
+    /// How the process exited if it has, without blocking.
     ///
     /// The registration is for the process that had the PID when it was made, not for one that
     /// reuses the PID later, and it reports once.
-    fn exit_detail(&self) -> io::Result<Option<u32>> {
+    fn exit_event(&self) -> io::Result<Option<ExitEvent>> {
         let mut events = [empty_event()];
         let count =
             self.queue
@@ -95,30 +120,20 @@ impl DaemonExitMonitor {
         if event.flags().contains(EvFlags::EV_ERROR) {
             return Err(io::Error::from_raw_os_error(event.data() as i32));
         }
-        Ok(Some(event.data() as u32))
+        let data = event.data() as u32;
+        Ok(Some(ExitEvent {
+            status: (event.fflags().bits() & libc::NOTE_EXITSTATUS != 0)
+                .then_some((data & EXIT_STATUS_MASK) as libc::c_int),
+            detail: data & !EXIT_STATUS_MASK,
+        }))
     }
 
-    /// Why macOS memory management killed the process, if it did.
-    ///
-    /// The kill macOS makes when swap runs out is not one of these: the kernel sends the
-    /// process holding the most compressed memory an ordinary `SIGKILL`, with no exit detail.
-    pub(crate) async fn oom_reason(&self) -> Option<String> {
-        // The daemon's sockets close before the kernel posts its exit, and a connection can fail
-        // while the daemon lives on, so wait for the exit, but not for long.
-        let detail = self.wait_for_exit(Duration::from_secs(1)).await?;
-        let reason = memory_kill_reason(detail)?;
-        Some(format!(
-            "macOS memory management killed daemon PID {}: {reason}",
-            self.pid
-        ))
-    }
-
-    /// The exit detail, once the process exits within `timeout`.
-    async fn wait_for_exit(&self, timeout: Duration) -> Option<u32> {
+    /// How the process exits, once it does within `timeout`.
+    async fn wait_for_exit(&self, timeout: Duration) -> Option<ExitEvent> {
         tokio::time::timeout(timeout, async {
             loop {
-                match self.exit_detail() {
-                    Ok(Some(detail)) => return Some(detail),
+                match self.exit_event() {
+                    Ok(Some(exit)) => return Some(exit),
                     Ok(None) => tokio::time::sleep(Duration::from_millis(10)).await,
                     Err(error) => {
                         tracing::debug!("Failed to read daemon exit notification: {error}");
@@ -130,6 +145,39 @@ impl DaemonExitMonitor {
         .await
         .ok()
         .flatten()
+    }
+
+    /// How the process exited, if it has by a moment after the first call.
+    async fn exit(&self) -> Option<ExitEvent> {
+        // The daemon's sockets close before the kernel posts its exit, and a connection can fail
+        // while the daemon lives on, so wait for the exit, but not for long.
+        *self
+            .exit
+            .get_or_init(|| self.wait_for_exit(Duration::from_secs(1)))
+            .await
+    }
+
+    /// Why macOS memory management killed the process, if it did.
+    ///
+    /// The kill macOS makes when swap runs out is not one of these: the kernel sends the
+    /// process holding the most compressed memory an ordinary `SIGKILL`, with no exit detail.
+    pub(crate) async fn oom_reason(&self) -> Option<String> {
+        let reason = memory_kill_reason(self.exit().await?.detail)?;
+        Some(format!(
+            "macOS memory management killed daemon PID {}: {reason}",
+            self.pid
+        ))
+    }
+
+    /// Whether the process was killed with `SIGKILL` and the kernel says nothing more about
+    /// why. The kernel's own kill for lack of swap is one of these, and so is anyone else's.
+    pub(crate) async fn was_sigkilled(&self) -> bool {
+        self.exit().await.is_some_and(|exit| {
+            exit.detail == 0
+                && exit.status.is_some_and(|status| {
+                    libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL
+                })
+        })
     }
 }
 
@@ -345,19 +393,30 @@ mod tests {
         let pid = child.pid();
         let monitor = DaemonExitMonitor::try_new(pid).unwrap();
         // The wait has seen the process alive by the time the process is let run.
-        let (detail, ()) = tokio::join!(monitor.wait_for_exit(Duration::from_secs(60)), async {
+        let (exit, ()) = tokio::join!(monitor.wait_for_exit(Duration::from_secs(60)), async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             child.resume();
         });
         assert_eq!(
-            detail.and_then(memory_kill_reason),
-            Some("memory limit exceeded")
+            exit,
+            Some(ExitEvent {
+                status: Some(libc::SIGKILL),
+                detail: libc::NOTE_EXIT_MEMORY | MEMORY_PID
+            })
         );
         let status = child.wait();
         assert!(
             libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL,
             "The kernel should kill a process over its memory limit, wait status {status:#x}"
         );
+    }
+
+    #[test]
+    fn test_exit_of_a_process_that_cannot_be_signaled() {
+        // The kernel keeps the exit status of launchd, which runs as root, from other users,
+        // so this watch is the one without it.
+        let monitor = DaemonExitMonitor::try_new(1).unwrap();
+        assert_eq!(monitor.exit_event().unwrap(), None);
     }
 
     #[tokio::test]
@@ -371,25 +430,27 @@ mod tests {
             "`dd` should succeed within its memory limit, wait status {status:#x}"
         );
         assert_eq!(monitor.oom_reason().await, None);
+        assert!(!monitor.was_sigkilled().await);
     }
 
-    #[test]
-    fn test_manual_sigkill_is_not_oom() {
-        let mut child = background_command("/bin/cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let monitor = DaemonExitMonitor::try_new(child.id() as i64).unwrap();
-        assert_eq!(monitor.exit_detail().unwrap(), None);
-        child.kill().unwrap();
-        child.wait().unwrap();
-        let detail = monitor
-            .exit_detail()
-            .unwrap()
-            .expect("kernel exit notification");
-        assert_eq!(memory_kill_reason(detail), None);
-        assert_eq!(monitor.exit_detail().unwrap(), None);
+    #[tokio::test]
+    async fn test_sigkill_is_told_from_other_exits() {
+        for (signal, sigkilled) in [(libc::SIGKILL, true), (libc::SIGTERM, false)] {
+            let mut child = background_command("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let monitor = DaemonExitMonitor::try_new(child.id() as i64).unwrap();
+            assert_eq!(monitor.exit_event().unwrap(), None);
+            // SAFETY: Signals a child of this process that has not been waited for.
+            assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+            child.wait().unwrap();
+            assert_eq!(monitor.was_sigkilled().await, sigkilled);
+            // Not a memory kill either way, and the answers do not change when asked again.
+            assert_eq!(monitor.oom_reason().await, None);
+            assert_eq!(monitor.was_sigkilled().await, sigkilled);
+        }
     }
 
     #[test]
@@ -409,20 +470,23 @@ mod tests {
             .read_line(&mut pid)
             .unwrap();
         let monitor = DaemonExitMonitor::try_new(pid.trim().parse().unwrap()).unwrap();
-        assert_eq!(monitor.exit_detail().unwrap(), None);
+        assert_eq!(monitor.exit_event().unwrap(), None);
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success());
-        let detail = monitor
-            .exit_detail()
-            .unwrap()
-            .expect("non-child exit notification");
-        assert_eq!(memory_kill_reason(detail), None);
+        assert_eq!(
+            monitor.exit_event().unwrap(),
+            Some(ExitEvent {
+                status: Some(0),
+                detail: 0
+            })
+        );
+        assert_eq!(monitor.exit_event().unwrap(), None);
     }
 
     #[tokio::test]
     async fn test_wait_for_a_live_process_is_bounded() {
         let monitor = DaemonExitMonitor::try_new(std::process::id() as i64).unwrap();
-        assert_eq!(monitor.exit_detail().unwrap(), None);
+        assert_eq!(monitor.exit_event().unwrap(), None);
         let reason = tokio::time::timeout(Duration::from_secs(5), monitor.oom_reason())
             .await
             .expect("exit detection must not hang on a live process");

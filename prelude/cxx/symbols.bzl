@@ -12,8 +12,46 @@ load(
     "@prelude//cxx:cxx_toolchain_types.bzl",
     "CxxToolchainInfo",
     "LinkerType",
+    "MultiArchFatCompile",
 )
 load("@prelude//os_lookup:defs.bzl", "Os", "OsLookup")
+
+# Filters shared by all symbol-extraction pipelines: grab the symbol name,
+# strip off ABI versions, drop filtered-out symbols, then sort and dedup.
+#
+# The ASAN ODR patterns remove __odr_asan_gen_* symbols. They are
+# handled by a separate asan_dynamic_list.txt list of asan patterns.
+# BUT MORE IMPORTANTLY, symbols like __odr_asan_XXX[abi:cxx11] force
+# lld into a code path that repeatedly does a linear scan of all
+# symbols for O(num_patterns_with_bracket * num_symbols) (because of
+# the [] being treated as a glob pattern). This totally tanks link
+# time for builds with sanitizers! Anecdotally, a binary with 3.7M
+# symbols and 2K __odr_asan_XXX[abi:cxx11] can spend 6 mins
+# processing patterns and 10s actually linking. We use sed instead
+# of grep -v here to avoid an error exit code when there's no input
+# symbols, which is not an error for us.
+#
+# These symbols are meant to be weak locals in the binary, with
+# definitions found on the platform. When using open source
+# toolchain and declaring these symbols as weak, the symbols
+# get promoted to global weak and thus failed to link due to
+# undefined symbols.
+#
+# All filter patterns are in a single sed invocation (one pass over
+# the symbol list), not one sed per pattern.
+#
+# Sort and dedup symbols. Use the `C` locale and do it in-memory to
+# make it significantly faster. CAUTION: if ten of these processes
+# run in parallel, they'll have cumulative allocations larger than
+# RAM.
+_SYMBOLS_FILTER_SUFFIX = (
+    # Grab only the symbol name field.
+    ' | cut -d" " -f2 '
+    # Strip off ABI Version (@...) when using llvm-nm to keep compat with buck1
+    + " | cut -d@ -f1 "
+    + ' | sed -e "/__odr_asan_gen_.*/d" -e "/__gmon_start__/d" -e "/_ITM_deregisterTMCloneTable/d" -e "/_ITM_registerTMCloneTable/d" -e "/MallocExtension_Internal_GetNumericProperty/d" -e "/_ZTHN3c104impl26raw_local_dispatch_key_setE/d"'
+    + " | LC_ALL=C sort -S 10% -u"
+)
 
 def _extract_symbol_names(
     ctx: AnalysisContext,
@@ -162,42 +200,9 @@ exit /b 1
         script = (
             "set -euo pipefail; "
             + '"$1" {} "${{@:2}}"'.format(nm_flags)
-            + (' | (grep -v "\\sw\\s*$" || true)' if undefined_only and not undefined_weak else "")
-            +
-            # Grab only the symbol name field.
-            ' | cut -d" " -f2 '
-            +
-            # Strip off ABI Version (@...) when using llvm-nm to keep compat with buck1
-            " | cut -d@ -f1 "
-            +
-            # Remove ASAN ODR generated symbols: __odr_asan_gen_*. They are
-            # handled by a separate asan_dynamic_list.txt list of asan patterns.
-            # BUT MORE IMPORTANTLY, symbols like __odr_asan_XXX[abi:cxx11] force
-            # lld into a code path that repeatedly does a linear scan of all
-            # symbols for O(num_patterns_with_bracket * num_symbols) (because of
-            # the [] being treated as a glob pattern). This totally tanks link
-            # time for builds with sanitizers! Anecdotally, a binary with 3.7M
-            # symbols and 2K __odr_asan_XXX[abi:cxx11] can spend 6 mins
-            # processing patterns and 10s actually linking. We use sed instead
-            # of grep -v here to avoid an error exit code when there's no input
-            # symbols, which is not an error for us.
-            ' | sed "/__odr_asan_gen_.*/d"'
-            +
-            # These symbols are meant to be weak locals in the binary, with
-            # definitions found on the platform. When using open source
-            # toolchain and declaring these symbols as weak, the symbols
-            # get promoted to global weak and thus failed to link due to
-            # undefined symbols.
-            ' | sed "/__gmon_start__/d"'
-            + ' | sed "/_ITM_deregisterTMCloneTable/d"'
-            + ' | sed "/_ITM_registerTMCloneTable/d"'
-            + ' | sed "/MallocExtension_Internal_GetNumericProperty/d"'
-            + ' | sed "/_ZTHN3c104impl26raw_local_dispatch_key_setE/d"'
-            +
-            # Sort and dedup symbols.  Use the `C` locale and do it in-memory to
-            # make it significantly faster. CAUTION: if ten of these processes
-            # run in parallel, they'll have cumulative allocations larger than RAM.
-            " | LC_ALL=C sort -S 10% -u > {}"
+            + (' | (grep -v -E "\\s[wv](\\s+[0-9a-fA-F]+)*\\s*$" || true)' if undefined_only and not undefined_weak else "")
+            + _SYMBOLS_FILTER_SUFFIX
+            + " > {}"
         )
         symbol_extraction_args = [
             "/usr/bin/env",
@@ -289,6 +294,205 @@ def extract_symbol_names(ctx: AnalysisContext, cxx_toolchain: CxxToolchainInfo, 
     else:
         return _extract_symbol_names(ctx = ctx, cxx_toolchain = cxx_toolchain, name = name, **kwargs)
 
+def _extract_symbol_names_pair(
+    ctx: AnalysisContext,
+    cxx_toolchain: CxxToolchainInfo,
+    category_prefix: str,
+    undefined_name: str,
+    global_name: str,
+    objects: list[Artifact],
+    identifier: [str, None] = None,
+    undefined_weak: bool = True,
+    prefer_local: bool = False,
+    local_only: bool = False,
+    allow_cache_upload: bool = False,
+) -> (Artifact, Artifact):
+    """
+    Extract the undefined and global symbols of the given objects in a
+    single action (one nm invocation producing two symbol files) instead
+    of two separate extraction actions.
+    """
+    if not objects:
+        fail("no objects provided")
+
+    is_windows = hasattr(ctx.attrs, "_exec_os_type") and ctx.attrs._exec_os_type[OsLookup].os == Os("windows")
+    # darwin objects don't have dynamic symbol tables.
+    use_dynamic = cxx_toolchain.linker_info.type != LinkerType("darwin")
+    if is_windows or not use_dynamic:
+        # Windows/Mach-O nm output has a different shape; keep the
+        # previous two-action behavior there.
+        return (
+            _extract_symbol_names(
+                ctx = ctx,
+                cxx_toolchain = cxx_toolchain,
+                name = undefined_name,
+                objects = objects,
+                category = "{}_undefined_syms".format(category_prefix),
+                identifier = identifier,
+                dynamic = True,
+                global_only = True,
+                undefined_only = True,
+                undefined_weak = undefined_weak,
+                prefer_local = prefer_local,
+                local_only = local_only,
+                allow_cache_upload = allow_cache_upload,
+            ),
+            _extract_symbol_names(
+                ctx = ctx,
+                cxx_toolchain = cxx_toolchain,
+                name = global_name,
+                objects = objects,
+                category = "{}_global_syms".format(category_prefix),
+                identifier = identifier,
+                dynamic = True,
+                global_only = True,
+                prefer_local = prefer_local,
+                local_only = local_only,
+                allow_cache_upload = allow_cache_upload,
+            ),
+        )
+
+    nm = cxx_toolchain.binary_utilities_info.nm
+    undefined_output = ctx.actions.declare_output(paths.join("__symbols__", undefined_name), has_content_based_path = True)
+    global_output = ctx.actions.declare_output(paths.join("__symbols__", global_name), has_content_based_path = True)
+
+    # In `nm -P` output the third field is the nm type letter. Undefined
+    # symbols are the lines with type U, plus w (weak undefined) when weak
+    # symbols are kept, and the global-symbol set is every line, so one nm
+    # run can feed both symbol files.
+    script = (
+        "set -euo pipefail; "
+        + 'nm_raw="$(mktemp)"; '
+        + '"$3" -APgD "${@:4}" > "$nm_raw"; '
+        + 'awk \'$3 == "U"{}\' "$nm_raw"'.format(' || $3 == "w"' if undefined_weak else "")
+        + _SYMBOLS_FILTER_SUFFIX
+        + ' > "$1"; '
+        + 'cat "$nm_raw"'
+        + _SYMBOLS_FILTER_SUFFIX
+        + ' > "$2"; '
+        + 'rm -f "$nm_raw"'
+    )
+    ctx.actions.run(
+        [
+            "/usr/bin/env",
+            "bash",
+            "-c",
+            script,
+            "",
+            undefined_output.as_output(),
+            global_output.as_output(),
+        ]
+        + [nm]
+        + objects,
+        category = "{}_extract_syms".format(category_prefix),
+        identifier = identifier,
+        prefer_local = prefer_local,
+        local_only = local_only,
+        weight_percentage = 15,  # 10% + a little padding
+        allow_cache_upload = allow_cache_upload,
+    )
+    return (undefined_output, global_output)
+
+_SymbolsPairInfo = provider(
+    fields = {
+        "global_artifact": provider_field(typing.Any, default = None),  # "global_syms"
+        "undefined_artifact": provider_field(typing.Any, default = None),  # "undefined_syms"
+    }
+)
+
+def _anon_extract_symbol_names_pair_impl(ctx):
+    undefined_output, global_output = _extract_symbol_names_pair(
+        ctx = ctx,
+        cxx_toolchain = ctx.attrs._cxx_toolchain[CxxToolchainInfo],
+        category_prefix = ctx.attrs.category_prefix,
+        undefined_name = ctx.attrs.undefined_name,
+        global_name = ctx.attrs.global_name,
+        identifier = ctx.attrs.identifier,
+        objects = ctx.attrs.objects,
+        prefer_local = ctx.attrs.prefer_local,
+        local_only = ctx.attrs.local_only,
+        undefined_weak = ctx.attrs.undefined_weak,
+        allow_cache_upload = ctx.attrs.allow_cache_upload,
+    )
+    return [EMPTY_DEFAULT_INFO, _SymbolsPairInfo(undefined_artifact = undefined_output, global_artifact = global_output)]
+
+# Anonymous wrapper for `extract_symbol_names_pair`.
+_anon_extract_symbol_names_pair_impl_rule = anon_rule(
+    impl = _anon_extract_symbol_names_pair_impl,
+    attrs = {
+        "allow_cache_upload": attrs.bool(default = False),
+        "category_prefix": attrs.string(),
+        "global_name": attrs.string(),
+        "identifier": attrs.option(attrs.string(), default = None),
+        "local_only": attrs.bool(default = False),
+        "objects": attrs.list(attrs.source()),
+        "prefer_local": attrs.bool(default = False),
+        "undefined_name": attrs.string(),
+        "undefined_weak": attrs.bool(default = True),
+        "_cxx_toolchain": attrs.dep(providers = [CxxToolchainInfo]),
+    },
+    artifact_promise_mappings = {
+        "global_syms": lambda p: p[_SymbolsPairInfo].global_artifact,
+        "undefined_syms": lambda p: p[_SymbolsPairInfo].undefined_artifact,
+    },
+)
+
+def extract_symbol_names_pair(
+    ctx: AnalysisContext,
+    cxx_toolchain: CxxToolchainInfo,
+    output: Artifact,
+    category_prefix: str,
+    weak: bool = True,
+    prefer_local: bool = False,
+    anonymous: bool = False,
+    allow_cache_upload: bool = False,
+    hash_counter = 0,
+) -> (Artifact, Artifact):
+    """
+    Extract the undefined and global symbols of a library in a single
+    action, returning (undefined_symfile, global_symfile).
+    """
+    undefined_name = "extracted_symbol_names/{}-{}.undefined_syms.txt".format(str(hash(output.short_path)), str(hash_counter))
+    global_name = output.short_path + ".global_syms.txt"
+
+    if anonymous:
+        cxx_toolchain_from_attrs = ctx.attrs._cxx_toolchain[CxxToolchainInfo]
+        if cxx_toolchain != cxx_toolchain_from_attrs:
+            fail("anon symbol extraction requires that the cxx_toolchain be from the _cxx_toolchain attr")
+        target = ctx.actions.anon_target(
+            _anon_extract_symbol_names_pair_impl_rule,
+            dict(
+                _cxx_toolchain = ctx.attrs._cxx_toolchain,
+                allow_cache_upload = allow_cache_upload,
+                category_prefix = category_prefix,
+                global_name = global_name,
+                identifier = output.short_path,
+                objects = [output],
+                prefer_local = prefer_local,
+                undefined_name = undefined_name,
+                undefined_weak = weak,
+            ),
+        )
+        undefined_artifact = ctx.actions.assert_has_content_based_path(target.artifact("undefined_syms"))
+        global_artifact = ctx.actions.assert_has_content_based_path(target.artifact("global_syms"))
+        return (
+            ctx.actions.assert_short_path(undefined_artifact, short_path = paths.join("__symbols__", undefined_name)),
+            ctx.actions.assert_short_path(global_artifact, short_path = paths.join("__symbols__", global_name)),
+        )
+    else:
+        return _extract_symbol_names_pair(
+            ctx = ctx,
+            cxx_toolchain = cxx_toolchain,
+            category_prefix = category_prefix,
+            undefined_name = undefined_name,
+            global_name = global_name,
+            identifier = output.short_path,
+            objects = [output],
+            prefer_local = prefer_local,
+            undefined_weak = weak,
+            allow_cache_upload = allow_cache_upload,
+        )
+
 def extract_defined_syms(
     ctx: AnalysisContext,
     cxx_toolchain: CxxToolchainInfo,
@@ -373,6 +577,7 @@ def _create_symbols_file_from_script(
     prefer_local: bool,
     weight_percentage: int,
     identifier: [str, None] = None,
+    exec_group = None,
 ) -> Artifact:
     """
     Generate a symbols file from from the given objects and
@@ -397,12 +602,17 @@ def _create_symbols_file_from_script(
         prefer_local = prefer_local,
         weight_percentage = weight_percentage,
         identifier = identifier,
+        exec_group = exec_group,
     )
     return output
 
 def get_undefined_symbols_args(
     ctx: AnalysisContext, name: str, symbol_files: list[Artifact], category: [str, None] = None, identifier: [str, None] = None, prefer_local: bool = False
 ) -> cmd_args:
+    # The argsfile is produced by a host-agnostic shell script (sort/sed over
+    # symbol-name text files), so route it through the fat exec group when
+    # the target opted into one; the output is identical on either host arch.
+    exec_group = MultiArchFatCompile if getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None) != None else None
     argsfile = create_undefined_symbols_argsfile(
         ctx.actions,
         name,
@@ -410,11 +620,18 @@ def get_undefined_symbols_args(
         category,
         identifier,
         prefer_local,
+        exec_group = exec_group,
     )
     return cmd_args(argsfile, format = "@{}")
 
 def create_undefined_symbols_argsfile(
-    actions: AnalysisActions, name: str, symbol_files: list[Artifact], category: [str, None] = None, identifier: [str, None] = None, prefer_local: bool = False
+    actions: AnalysisActions,
+    name: str,
+    symbol_files: list[Artifact],
+    category: [str, None] = None,
+    identifier: [str, None] = None,
+    prefer_local: bool = False,
+    exec_group = None,
 ) -> Artifact:
     """
     Combine files with sorted lists of symbols names into an argsfile to pass
@@ -433,6 +650,7 @@ LC_ALL=C sort -S 10% -u -m --files0-from="$2.files0.txt" | sed "s/^/-u/" > "$2"
         identifier = identifier,
         prefer_local = prefer_local,
         weight_percentage = 15,  # 10% + a little padding
+        exec_group = exec_group,
     )
 
 def create_undefined_symbols_linker_script(
@@ -486,7 +704,13 @@ echo "};" >> "$2"
     )
 
 def create_dynamic_list_version_script(
-    actions: AnalysisActions, name: str, symbol_files: list[Artifact], identifier: [str, None] = None, category: [str, None] = None, prefer_local: bool = False
+    actions: AnalysisActions,
+    name: str,
+    symbol_files: list[Artifact],
+    identifier: [str, None] = None,
+    category: [str, None] = None,
+    prefer_local: bool = False,
+    exec_group = None,
 ) -> Artifact:
     """
     Combine files with sorted lists of symbols names into a dynamic list version
@@ -507,4 +731,5 @@ echo "};" >> "$2"
         identifier = identifier,
         prefer_local = prefer_local,
         weight_percentage = 15,  # 10% + a little padding
+        exec_group = exec_group,
     )

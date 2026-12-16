@@ -20,6 +20,7 @@ use pagable::Pagable;
 use starlark_map::sorted_vec::SortedVec;
 
 use crate::NamedSemaphores;
+use crate::priority_gate::PriorityGate;
 
 const SINGLE_RUN: usize = 1;
 
@@ -130,6 +131,7 @@ pub struct HostSharingBroker {
     permits: SharedSemaphore,
     num_machine_permits: usize,
     named_semaphores: Arc<NamedSemaphores>,
+    priority_gate: PriorityGate,
 }
 
 pub struct RequestedPermits {
@@ -181,6 +183,7 @@ impl HostSharingBroker {
             permits,
             num_machine_permits,
             named_semaphores,
+            priority_gate: PriorityGate::default(),
         }
     }
 
@@ -200,25 +203,49 @@ impl HostSharingBroker {
         &self,
         host_sharing_requirements: &HostSharingRequirements,
     ) -> HostSharingGuard {
+        self.acquire_with_priority(host_sharing_requirements, None)
+            .await
+    }
+
+    /// Like `acquire`, but a request with a priority waits at `PriorityGate` behind waiting
+    /// requests with a smaller priority, and behind those with the same priority that came first.
+    /// Only one prioritized request waits for permits at a time; once it waits, it is not
+    /// overtaken. Requests without a priority (including local build/link actions and
+    /// `ExclusiveAccess` requests, which ignore the priority so draining the machine does not
+    /// block shared runs) bypass `PriorityGate` and wait directly on `permits`, so they are
+    /// prioritized ahead of waiting prioritized requests behind the gate.
+    pub async fn acquire_with_priority(
+        &self,
+        host_sharing_requirements: &HostSharingRequirements,
+        priority: Option<u64>,
+    ) -> HostSharingGuard {
         match host_sharing_requirements {
             HostSharingRequirements::Shared(weight_class) => {
                 let permits = self.requested_permits(weight_class).into_count();
-                self.acquire_from_permits_and_identifiers(permits, iter::empty())
+                self.acquire_from_permits_and_identifiers(permits, iter::empty(), priority)
                     .await
             }
             HostSharingRequirements::ExclusiveAccess => {
-                self.acquire_from_permits_and_identifiers(self.num_machine_permits, iter::empty())
-                    .await
+                self.acquire_from_permits_and_identifiers(
+                    self.num_machine_permits,
+                    iter::empty(),
+                    None,
+                )
+                .await
             }
             HostSharingRequirements::OnePerToken(identifier, weight_class) => {
                 let permits = self.requested_permits(weight_class).into_count();
-                self.acquire_from_permits_and_identifiers(permits, iter::once(identifier))
+                self.acquire_from_permits_and_identifiers(permits, iter::once(identifier), priority)
                     .await
             }
             HostSharingRequirements::OnePerTokens(sorted_identifiers, weight_class) => {
                 let permits = self.requested_permits(weight_class).into_count();
-                self.acquire_from_permits_and_identifiers(permits, sorted_identifiers.iter())
-                    .await
+                self.acquire_from_permits_and_identifiers(
+                    permits,
+                    sorted_identifiers.iter(),
+                    priority,
+                )
+                .await
             }
         }
     }
@@ -227,6 +254,7 @@ impl HostSharingBroker {
         &self,
         num_requested_permits: usize,
         sorted_identifiers: impl Iterator<Item = &'a String>,
+        priority: Option<u64>,
     ) -> HostSharingGuard {
         // Ensure that there is only one active run per identifier. The identifiers must be sorted
         // to avoid a potential deadlock. A repeated identifier is skipped: its semaphore has a
@@ -246,7 +274,13 @@ impl HostSharingBroker {
             let name_guard = run_semaphore.acquire(SINGLE_RUN).await;
             name_guards.push(name_guard);
         }
-        let run_guard = self.permits.acquire(num_requested_permits).await;
+        let run_guard = match priority {
+            None => self.permits.acquire(num_requested_permits).await,
+            Some(priority) => {
+                let _turn = self.priority_gate.pass(priority).await;
+                self.permits.acquire(num_requested_permits).await
+            }
+        };
 
         HostSharingGuard {
             _run_guard: run_guard,
@@ -322,6 +356,87 @@ mod tests {
         assert!(other_acquire.as_mut().poll(&mut cx).is_pending());
         drop(guard);
         assert!(other_acquire.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn test_prioritized_requests_wait_smallest_first() {
+        use std::future::Future;
+        use std::task::Context;
+        use std::task::Poll;
+        use std::task::Waker;
+
+        let broker = HostSharingBroker::new(HostSharingStrategy::Fifo, 1);
+        let mut cx = Context::from_waker(Waker::noop());
+        let shared = HostSharingRequirements::default();
+
+        let held = match std::pin::pin!(broker.acquire(&shared))
+            .as_mut()
+            .poll(&mut cx)
+        {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => panic!("a free permit is acquired on the first poll"),
+        };
+
+        // `head` finds the gate open and waits for the permit; the others wait at the gate.
+        let mut head = std::pin::pin!(broker.acquire_with_priority(&shared, Some(9)));
+        let mut slow = std::pin::pin!(broker.acquire_with_priority(&shared, Some(5)));
+        let mut fast = std::pin::pin!(broker.acquire_with_priority(&shared, Some(1)));
+        assert!(head.as_mut().poll(&mut cx).is_pending());
+        assert!(slow.as_mut().poll(&mut cx).is_pending());
+        assert!(fast.as_mut().poll(&mut cx).is_pending());
+
+        drop(held);
+        assert!(slow.as_mut().poll(&mut cx).is_pending());
+        assert!(fast.as_mut().poll(&mut cx).is_pending());
+        let Poll::Ready(head_guard) = head.as_mut().poll(&mut cx) else {
+            panic!("the request already waiting for permits keeps its place");
+        };
+
+        drop(head_guard);
+        assert!(slow.as_mut().poll(&mut cx).is_pending());
+        let Poll::Ready(fast_guard) = fast.as_mut().poll(&mut cx) else {
+            panic!("then the smaller priority goes first");
+        };
+
+        drop(fast_guard);
+        assert!(slow.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn test_exclusive_request_does_not_block_shared_prioritized_requests() {
+        use std::future::Future;
+        use std::task::Context;
+        use std::task::Poll;
+        use std::task::Waker;
+
+        let broker = HostSharingBroker::new(HostSharingStrategy::SmallerTasksFirst, 2);
+        let mut cx = Context::from_waker(Waker::noop());
+        let shared = HostSharingRequirements::default();
+        let exclusive = HostSharingRequirements::ExclusiveAccess;
+
+        // Hold 1 of 2 permits so an exclusive request must wait while 1 permit remains free.
+        let Poll::Ready(held) = std::pin::pin!(broker.acquire(&shared))
+            .as_mut()
+            .poll(&mut cx)
+        else {
+            panic!("a free permit is acquired on the first poll");
+        };
+
+        let mut excl = std::pin::pin!(broker.acquire_with_priority(&exclusive, Some(1)));
+        assert!(excl.as_mut().poll(&mut cx).is_pending());
+
+        // A shared prioritized request must not be blocked behind the draining exclusive request.
+        let Poll::Ready(backfill) = std::pin::pin!(broker.acquire_with_priority(&shared, Some(5)))
+            .as_mut()
+            .poll(&mut cx)
+        else {
+            panic!("exclusive request must bypass the priority gate");
+        };
+
+        drop(backfill);
+        assert!(excl.as_mut().poll(&mut cx).is_pending());
+        drop(held);
+        assert!(excl.as_mut().poll(&mut cx).is_ready());
     }
 
     #[test]

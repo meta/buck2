@@ -38,8 +38,14 @@ def _convert_to_artifact_dir(ctx: AnalysisContext, attr: [Dependency, dict, Arti
         return attr
 
 def android_resource_impl(ctx: AnalysisContext) -> list[Provider]:
+    view_binding_generator = ctx.attrs._android_toolchain[AndroidToolchainInfo].view_binding_generator
     if ctx.attrs._build_only_native_code:
-        return [DefaultInfo()]
+        if not view_binding_generator:
+            return [DefaultInfo()]
+
+        # An `android_library` with `[view_binding]` in its `srcs` needs it even when it builds no Java.
+        unused = ctx.actions.write("view_binding.src.zip", [], has_content_based_path = False)
+        return [DefaultInfo(sub_targets = {"view_binding": [DefaultInfo(default_output = unused)]})]
 
     sub_targets = {}
     providers = []
@@ -62,6 +68,17 @@ def android_resource_impl(ctx: AnalysisContext) -> list[Provider]:
         default_output = r_dot_txt_output
 
         r_dot_java_package = _get_package(ctx, ctx.attrs.package, ctx.attrs.manifest)
+        if view_binding_generator:
+            sub_targets["view_binding"] = [
+                DefaultInfo(
+                    default_output = _generate_view_binding(
+                        ctx,
+                        view_binding_generator[RunInfo],
+                        res,
+                        r_dot_java_package,
+                    )
+                )
+            ]
         resource_info = AndroidResourceInfo(
             raw_target = ctx.label.raw_target(),
             aapt2_compile_output = aapt2_compile_output,
@@ -145,6 +162,15 @@ def aapt2_compile(
 
     return aapt2_output
 
+def _generate_view_binding(ctx: AnalysisContext, generator: RunInfo, res: Artifact, r_dot_java_package: Artifact) -> Artifact:
+    output = ctx.actions.declare_output("view_binding.src.zip", has_content_based_path = True)
+    cmd = cmd_args(generator, "--res", res, "--package-file", r_dot_java_package, "--output", output.as_output())
+    for resource_info in _get_dep_resource_infos(ctx.attrs.deps):
+        if resource_info.res:
+            cmd.add("--dep", resource_info.r_dot_java_package, resource_info.res)
+    ctx.actions.run(cmd, category = "view_binding")
+    return output
+
 def _get_package(ctx: AnalysisContext, package: [str, None], manifest: Artifact | None) -> Artifact:
     if package:
         return ctx.actions.write(JAVA_PACKAGE_FILENAME, package, has_content_based_path = True)
@@ -188,6 +214,17 @@ def get_text_symbols(ctx: AnalysisContext, res: Artifact, deps: list[Dependency]
 
     return text_symbols
 
+def _get_dep_resource_infos(deps: list[Dependency]) -> list[AndroidResourceInfo]:
+    resource_infos = []
+    for dep in deps:
+        android_resource_info = dep.get(AndroidResourceInfo)
+        exported_android_resource_info = dep.get(ExportedAndroidResourceInfo)
+        if android_resource_info:
+            resource_infos.append(android_resource_info)
+        if exported_android_resource_info:
+            resource_infos += exported_android_resource_info.resource_infos
+    return dedupe(resource_infos)
+
 def _get_dep_symbols(deps: list[Dependency]) -> list[Artifact]:
     dep_symbols = []
     for dep in deps:
@@ -214,6 +251,14 @@ android_resource = prelude_rule(
 
         The output of an `android_resource()` is an `R.txt` file
         generated via `aapt --output-text-symbols`.
+
+        With the open-source Android toolchain, the `[view_binding]` sub-target is a
+        `.src.zip` of the resources' view binding classes, as the Android Gradle plugin
+        generates them with `viewBinding` enabled: `<package>.databinding.<Layout>Binding`
+        for each layout. Put it in the `srcs` of the `android_library` that uses them, which
+        also needs `androidx.viewbinding:viewbinding` 7.1 or later in its `exported_deps`
+        (or its `deps`, when no dependent uses the classes). An
+        `<include>` can name the layouts of these resources and of their `deps`.
     """,
     examples = """
         Most of the time, an `android_resource` rule defines only `name`, `res`, and `package`. By convention,

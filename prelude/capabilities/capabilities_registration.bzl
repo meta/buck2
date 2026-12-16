@@ -30,6 +30,8 @@ def _project_as_manifest_json(entry):
         result["exception_metadata"] = entry.exception_metadata
     if entry.adds_features:
         result["adds_features"] = True
+    if entry.versioned_enum_props:
+        result["versioned_enum_props"] = entry.versioned_enum_props
     return result
 
 CapabilitiesRegistrationEntry = record(
@@ -39,6 +41,7 @@ CapabilitiesRegistrationEntry = record(
     features = field(dict[str, typing.Any], {}),
     exception_metadata = field(dict[str, str], {}),
     adds_features = field(bool, False),
+    versioned_enum_props = field(list[str], []),
 )
 
 CapabilitiesRegistrationTSet = transitive_set(
@@ -73,6 +76,7 @@ def capabilities_registration_providers(ctx) -> list:
                     features = reg.get("features", {}),
                     exception_metadata = reg.get("exception_metadata", {}),
                     adds_features = reg.get("adds_features", False),
+                    versioned_enum_props = reg.get("versioned_enum_props", []),
                 )
             )
 

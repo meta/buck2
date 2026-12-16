@@ -8,11 +8,14 @@
  * above-listed licenses.
  */
 
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include "Python.h"
+
+#if PY_VERSION_HEX < 0x030C0000
+#error "Native Python requires Python 3.12 or later."
+#endif
 
 typedef PyObject* (*pyinitfunc)();
 
@@ -101,7 +104,7 @@ static PyObject* _create_module(PyObject* self, PyObject* spec) {
   // _Ci_PyImport_CreateBuiltinFromSpecAndInitfunc is now obsolete and
   // can be avoided.
   mod = PyImport_CreateModuleFromInitfunc(spec, initfunc);
-#elif PY_VERSION_HEX >= 0x030C0000
+#else
   // Python 3.12-3.13: directly call the init function. Meta Python 3.12
   // exposes a custom C-API for package context handling; there is no
   // supported Meta/Cinder Python 3.13 build, so 3.13 falls back to the stock
@@ -111,9 +114,6 @@ static PyObject* _create_module(PyObject* self, PyObject* spec) {
 #else
   mod = initfunc();
 #endif
-#else
-  throw std::runtime_error(
-      "Native python does not support Python 3.11 and earlier.");
 #endif
   if (mod == nullptr) {
     Py_DECREF(name);

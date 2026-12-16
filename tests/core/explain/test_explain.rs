@@ -10,33 +10,8 @@
 
 use std::path::Path;
 
-use anyhow::Context;
+use buck2_e2e::manifold::Bucket;
 use buck2_e2e::prelude::*;
-
-/// Whether `path` exists in the `buck2_logs` Manifold bucket, as the `manifold` CLI (which buck2
-/// itself runs to download logs) reports it.
-async fn manifold_exists(path: &str) -> anyhow::Result<bool> {
-    let out = tokio::process::Command::new("manifold")
-        .args([
-            "--apikey",
-            "buck2_logs-key",
-            "exists",
-            &format!("buck2_logs/{path}"),
-        ])
-        .output()
-        .await
-        .context("Running the `manifold` CLI")?;
-    // The CLI exits with 0 for an existing path, 1 for a missing one and others for errors.
-    match out.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => anyhow::bail!(
-            "`manifold exists` failed ({}):\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        ),
-    }
-}
 
 fn output_path(tmp_path: &Path) -> String {
     tmp_path.join("index.html").to_string_lossy().into_owned()
@@ -124,7 +99,11 @@ async fn test_explain_upload(buck: &Buck) -> anyhow::Result<()> {
         .await?;
     buck.explain(&[]).env("BUCK_WRAPPER_UUID", uuid).await?;
 
-    assert!(manifold_exists(&format!("flat/{uuid}-explain.html")).await?);
+    assert!(
+        Bucket::new("buck2_logs", "buck2_logs-key")
+            .exists(&format!("flat/{uuid}-explain.html"))
+            .await?
+    );
     Ok(())
 }
 

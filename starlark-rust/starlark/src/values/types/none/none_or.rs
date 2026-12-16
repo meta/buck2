@@ -21,21 +21,22 @@ use either::Either;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::typing::Ty;
 use crate::values::AllocFrozenValue;
 use crate::values::AllocValue;
 use crate::values::FrozenHeap;
 use crate::values::Heap;
 use crate::values::UnpackValue;
-use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::none::NoneType;
 use crate::values::type_expr::StarlarkTypeExpr;
-use crate::values::type_expr::StarlarkTypeExprStable;
 
-/// Equivalent of a Rust [`Option`], where `None`
-/// is encoded as [`NoneType`](crate::values::none::NoneType).
-/// Useful for its [`UnpackValue`] instance.
+/// The conversion from a value of `None | T`, and the allocation of one: a Rust [`Option`]
+/// whose `None` is Starlark's.
+///
+/// It is not itself a type. Where a type is written, as in a
+/// [`ValueOf`] or as the item type of a container, `None | T` is `Either<NoneType, T>`. A
+/// handle of that type is read as an [`Option`] with [`ValueOf::into_option`].
 #[derive(
     Debug,
     Eq,
@@ -78,73 +79,87 @@ impl<T> NoneOr<T> {
     }
 }
 
-impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for NoneOr<T> {
-    type Get = Option<T::Get>;
-
-    fn starlark_type_repr() -> Ty {
-        Either::<NoneType, T>::starlark_type_repr()
-    }
-
-    fn get(value: Value<'v>) -> Option<Self::Get> {
-        if value.is_none() {
-            Some(None)
-        } else {
-            T::get(value).map(Some)
-        }
-    }
-}
-
-impl<'v, T: StarlarkTypeExprStable<'v>> StarlarkTypeExprStable<'v> for NoneOr<T> {}
-
 impl<'v, T: UnpackValue<'v>> UnpackValue<'v> for NoneOr<T> {
-    type Type = NoneOr<T::Type>;
+    type Type = Either<NoneType, T::Type>;
     type Error = T::Error;
 
-    fn unpack(
-        value: ValueOf<'v, Self::Type>,
-        get: Option<<T::Type as StarlarkTypeExpr<'v>>::Get>,
-    ) -> Result<Self, Self::Error> {
-        match get {
-            None => Ok(NoneOr::None),
-            Some(get) => {
-                T::unpack(ValueOf::new_unchecked(value.to_value()), get).map(NoneOr::Other)
-            }
+    #[inline]
+    fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> Result<Self, Self::Error> {
+        match read.split() {
+            Either::Left(_) => Ok(NoneOr::None),
+            Either::Right(read) => T::unpack(read).map(NoneOr::Other),
         }
     }
 }
 
-impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, NoneOr<T>> {
-    /// `None`.
+impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, Either<NoneType, T>> {
+    /// The value as a Rust [`Option`]: [`None`] if it is `None`, and otherwise the value as a
+    /// `T`.
+    ///
+    /// The value is tested for `None` and for nothing else, where [`get`](ValueOf::get) also
+    /// tests it for `T`: a value of `None | T` that is not `None` is a `T`. `None` is not
+    /// read as a `T`, also where `T` takes `None`.
     #[inline]
-    pub fn none() -> Self {
-        Self::new_unchecked(Value::new_none())
+    pub fn into_option(self) -> Option<ValueOf<'v, T>> {
+        let value = self.to_value();
+        if value.is_none() {
+            None
+        } else {
+            Some(ValueOf::new_unchecked(value))
+        }
     }
 
-    /// A value of `T`, as a value of `None | T`.
+    /// `None` for [`None`], and otherwise the value.
     #[inline]
-    pub fn some(value: ValueOf<'v, T>) -> Self {
-        Self::new_unchecked(value.to_value())
+    pub fn from_option(value: Option<ValueOf<'v, T>>) -> Self {
+        match value {
+            None => ValueOf::left(ValueOf::new_none()),
+            Some(value) => ValueOf::right(value),
+        }
     }
 }
 
 impl<'v, T: AllocValue<'v>> AllocValue<'v> for NoneOr<T> {
-    type Type = NoneOr<T::Type>;
+    type Type = Either<NoneType, T::Type>;
 
     fn alloc_value(self, heap: Heap<'v>) -> ValueOf<'v, Self::Type> {
         match self {
-            NoneOr::None => ValueOf::none(),
-            NoneOr::Other(x) => ValueOf::some(x.alloc_value(heap)),
+            NoneOr::None => ValueOf::left(NoneType.alloc_value(heap)),
+            NoneOr::Other(x) => ValueOf::right(x.alloc_value(heap)),
         }
     }
 }
 
 impl<'fv, T: AllocFrozenValue<'fv>> AllocFrozenValue<'fv> for NoneOr<T> {
-    type Type = NoneOr<T::Type>;
+    type Type = Either<NoneType, T::Type>;
 
     fn alloc_frozen_value(self, heap: FrozenHeap<'fv>) -> ValueOf<'fv, Self::Type> {
         match self {
-            NoneOr::None => ValueOf::none(),
-            NoneOr::Other(x) => ValueOf::some(x.alloc_frozen_value(heap)),
+            NoneOr::None => ValueOf::left(NoneType.alloc_frozen_value(heap)),
+            NoneOr::Other(x) => ValueOf::right(x.alloc_frozen_value(heap)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use either::Either;
+
+    use crate::values::Heap;
+    use crate::values::ValueOf;
+    use crate::values::none::NoneType;
+    use crate::values::string::StarlarkStr;
+
+    #[test]
+    fn test_handle_as_option() {
+        Heap::temp(|heap| {
+            let none = ValueOf::<Either<NoneType, StarlarkStr>>::from_option(None);
+            assert!(none.to_value().is_none());
+            assert!(none.into_option().is_none());
+
+            let some =
+                ValueOf::<Either<NoneType, StarlarkStr>>::from_option(Some(heap.alloc_str("a")));
+            assert_eq!(Some("a"), some.into_option().map(|s| s.as_str()));
+        });
     }
 }

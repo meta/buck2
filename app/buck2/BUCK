@@ -1,11 +1,10 @@
 load("@fbcode//buck2:buck_rust_binary.bzl", "buck_rust_binary")
+# @oss-disable[end= ]: load("@fbcode//buck2/facebook/aarch64_layout:defs.bzl", "buck2_bin_linker_flags")
 # @oss-disable[end= ]: load("@fbcode_macros//build_defs:platform_utils.bzl", "platform_utils")
 load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
 load(":transition.bzl", "buck2_client_transition_alias")
 
 oncall("build_infra")
-
-prelude = native
 
 # Opt-in allocation-site fragmentation profiler (facebook/mem_frag). Enable with
 # `-c buck2_dev.memfrag=true`; off by default so normal builds are unaffected.
@@ -32,7 +31,9 @@ rust_library(
                     },
                 },
             },
-            "extra_check_cfgs": ["cfg(buck2_memfrag)"],
+            "extra_check_cfgs": [
+                "cfg(buck2_memfrag)",
+            ],
         },
     },
     rustc_flags = select({
@@ -99,9 +100,7 @@ buck_rust_binary(
     name = "buck2-bin",
     srcs = ["bin/buck2.rs"],
     allow_cache_upload = True,
-    crate = "buck2",
-    crate_root = "bin/buck2.rs",
-    env = {
+    compile_env = {
         # This is only set for release builds.
         "BUCK2_RELEASE_TIMESTAMP": read_config("buck", "release_timestamp", ""),
         # This config value is set by the upload script, and controls the output of `--version`. We
@@ -111,9 +110,9 @@ buck_rust_binary(
         # This config value is set by the upload script, and controls the output of `--internal-version` on windows
         "BUCK2_WIN_INTERNAL_VERSION": read_config("buck", "win_internal_version", ""),
     },
-    # Set via -c buck2.emit_relocs=true in the deploy script to produce a
-    # binary with ELF relocations for BOLT post-link optimization.
-    linker_flags = ["-Wl,--emit-relocs"] if read_config("buck2", "emit_relocs", "") == "true" else [],
+    crate = "buck2",
+    crate_root = "bin/buck2.rs",
+    # @oss-disable[end= ]: linker_flags = buck2_bin_linker_flags(),
     # @oss-disable[end= ]: pgo = "//buck2/facebook/pgo:pgo",
     rustc_flags = (["--cfg=buck2_memfrag"] if _memfrag else [])
     + select({
@@ -180,8 +179,6 @@ buck_rust_binary(
 
 platform_utils = None # @oss-enable
 
-_dtp = platform_utils.get_cxx_platform_for_base_path(prelude.package_name()).target_platform if platform_utils else None
-
 constraint(
     name = "buck2_client_only_setting",
     default = "unspecified",
@@ -195,6 +192,6 @@ constraint(
 buck2_client_transition_alias(
     name = "buck2_client-bin",
     actual = ":buck2-bin",
-    default_target_platform = _dtp,
+    default_target_platform = platform_utils.get_cxx_platform_for_base_path(package_name()).target_platform if platform_utils else None,
     visibility = ["PUBLIC"],
 )

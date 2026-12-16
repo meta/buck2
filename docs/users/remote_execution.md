@@ -48,10 +48,14 @@ something else, this can be configured in `.buckconfig` as follows:
 digest_algorithms = BLAKE3
 ```
 
+The RE engine and its cache have to support the digest function that Buck2
+uses. Buck2 asks them which digest functions they support, and an action fails
+when it needs a server that does not list the function.
+
 ## RE platform configuration
 
 Next, your build will need an
-[execution platform](https://buck2.build/docs/concepts/glossary/#execution-platform)
+[execution platform](../concepts/glossary.md#execution-platform)
 that specifies how and where actions should be executed. For a sample platform
 definition that sets up an execution platform to utilize RE, take a look at the
 [EngFlow example](https://github.com/facebook/buck2/blob/main/examples/remote_execution/engflow/platforms/defs.bzl),
@@ -60,7 +64,7 @@ or the
 [BuildBuddy example](https://github.com/facebook/buck2/blob/main/examples/remote_execution/buildbuddy/platforms/defs.bzl).
 
 To enable remote execution, configure the following fields in
-[CommandExecutorConfig](https://buck2.build/docs/api/build/globals/#commandexecutorconfig)
+[CommandExecutorConfig](../api/build/CommandExecutorConfig.md)
 as follows:
 
 - `remote_enabled` - set to `True`.

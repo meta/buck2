@@ -140,23 +140,13 @@ pub fn typetag_trait(item: ItemTrait) -> syn::Result<TokenStream> {
 /// This generates:
 /// - `PagableTypeTag` impl for the concrete type
 /// - `inventory::submit!` to register the type with the trait-specific registration struct
-fn typetag_struct(
-    item: TokenStream,
-    self_ty: &syn::Type,
-    trait_path: &syn::Path,
-    type_ident: &str,
-) -> TokenStream {
+fn typetag_struct(item: TokenStream, self_ty: &syn::Type, trait_path: &syn::Path) -> TokenStream {
     quote! {
         #item
 
-        // Implement PagableTypeTag for the concrete type. The tag matches
-        // the `PagableStableName` scheme (`module_path` + identifier;
-        // `module_path!` expands at the definition site), so a persisted tag
-        // never depends on which registration form a type uses and never
-        // collides between same-named types in different modules.
         impl pagable::typetag::PagableTypeTag for #self_ty {
             fn pagable_type_tag_static() -> &'static str {
-                concat!(module_path!(), "::", #type_ident)
+                std::any::type_name::<Self>()
             }
         }
 
@@ -229,9 +219,6 @@ fn typetag_generic_struct(
         ));
     }
 
-    // The caller has already added the `PagableStableName` predicate to
-    // `generics`; reusing them propagates it to every generated item, which
-    // all name the monomorphization via its stable name.
     let (impl_generics, _ty_generics, where_clause) = generics.split_for_impl();
     let generic_args: Vec<_> = generics
         .params
@@ -256,7 +243,7 @@ fn typetag_generic_struct(
                         __pagable_registration_anchor::<#(#generic_args),*>
                             as extern "C" fn(),
                     );
-                    <Self as pagable::typetag::PagableStableName>::pagable_stable_name()
+                    std::any::type_name::<Self>()
                 }
                 fn pagable_serialize_body(
                     &self,
@@ -280,7 +267,7 @@ fn typetag_generic_struct(
             #[doc(hidden)]
             extern "C" fn __pagable_do_register #impl_generics () #where_clause {
                 <dyn #trait_path>::__pagable_generic_accumulator().push(pagable::typetag::TypetagRegistration {
-                    tag: <#self_ty as pagable::typetag::PagableStableName>::pagable_stable_name,
+                    tag: std::any::type_name::<#self_ty>,
                     deserialize: |deserializer| {
                         let value: #self_ty =
                             pagable::PagableDeserialize::pagable_deserialize(deserializer)?;
@@ -381,11 +368,6 @@ pub fn pagable_typetag_impl(
                     GenericParam::Lifetime(_) => {}
                 }
             }
-            generics
-                .make_where_clause()
-                .predicates
-                .push(syn::parse_quote! { #self_ty: pagable::typetag::PagableStableName });
-
             let span = type_item.span();
             let item_tokens = quote_spanned! { span => #type_item };
             return match typetag_generic_struct(item_tokens, &generics, &self_ty, &trait_path, span)
@@ -395,10 +377,9 @@ pub fn pagable_typetag_impl(
             };
         }
 
-        let type_ident = type_name.to_string();
         let self_ty: syn::Type = syn::parse_quote!(#type_name);
         let item_tokens = quote! { #type_item };
-        return typetag_struct(item_tokens, &self_ty, &trait_path, &type_ident).into();
+        return typetag_struct(item_tokens, &self_ty, &trait_path).into();
     }
 
     // Try to parse as a trait or impl block
@@ -433,17 +414,7 @@ pub fn pagable_typetag_impl(
             // Generic impl: emit a helper plus a link-section entry. The
             // trait-level registry builder runs those entries to collect the
             // monomorphized concrete registrations.
-            //
-            // The trait's `PagableTagged` supertrait obligation now includes
-            // the stable-name requirement, so add it to the user's impl
-            // rather than making every caller spell it out.
             let span = impl_item.span();
-            let mut impl_item = impl_item;
-            impl_item
-                .generics
-                .make_where_clause()
-                .predicates
-                .push(syn::parse_quote! { #self_ty: pagable::typetag::PagableStableName });
             let item_tokens = quote_spanned! { span => #impl_item };
             return match typetag_generic_struct(
                 item_tokens,
@@ -457,28 +428,8 @@ pub fn pagable_typetag_impl(
             };
         }
 
-        let type_ident = if let syn::Type::Path(type_path) = &self_ty {
-            match type_path.path.segments.last() {
-                Some(seg) => seg.ident.to_string(),
-                None => {
-                    return syn::Error::new_spanned(
-                        &self_ty,
-                        "could not extract type name for pagable_typetag",
-                    )
-                    .to_compile_error()
-                    .into();
-                }
-            }
-        } else {
-            return syn::Error::new_spanned(
-                &self_ty,
-                "pagable_typetag requires a simple type path",
-            )
-            .to_compile_error()
-            .into();
-        };
         let item_tokens = quote! { #impl_item };
-        typetag_struct(item_tokens, &self_ty, &trait_path, &type_ident).into()
+        typetag_struct(item_tokens, &self_ty, &trait_path).into()
     } else {
         syn::Error::new(
             Span::call_site(),

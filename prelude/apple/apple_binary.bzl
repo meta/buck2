@@ -49,6 +49,7 @@ load(
     "CxxSrcWithFlags",  # @unused Used as a type
     "get_srcs_with_flags",
 )
+load("@prelude//cxx:cxx_toolchain_types.bzl", "HeaderMode")
 load(
     "@prelude//cxx:cxx_transitive_diagnostics.bzl",
     "cxx_transitive_diagnostics_combine",
@@ -61,14 +62,7 @@ load(
     "xcode_data_enabled",
 )
 load("@prelude//cxx:cxx_utility.bzl", "cxx_attrs_get_allow_cache_upload")
-load(
-    "@prelude//cxx:headers.bzl",
-    "HeaderMode",
-    "cxx_attr_headers",
-    "cxx_attr_headers_list",
-    "cxx_get_regular_cxx_headers_layout",
-    "prepare_headers",
-)
+load("@prelude//cxx:headers.bzl", "cxx_attr_headers", "cxx_attr_headers_list", "cxx_get_regular_cxx_headers_layout", "prepare_headers")
 load("@prelude//cxx:index_store.bzl", "create_index_store_subtargets_and_provider")
 load(
     "@prelude//cxx:link_groups.bzl",

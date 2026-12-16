@@ -18,13 +18,13 @@
 pub(crate) mod args;
 pub(crate) mod call;
 pub(crate) mod compr;
-pub(crate) mod constants;
 pub(crate) mod def;
 pub(crate) mod def_inline;
 pub(crate) mod error;
 pub(crate) mod expr;
 pub(crate) mod expr_bool;
 pub(crate) mod known;
+pub(crate) mod known_global;
 pub(crate) mod module;
 pub(crate) mod opt_ctx;
 pub(crate) mod scope;

@@ -26,10 +26,11 @@ use std::marker::PhantomData;
 
 use allocative::Allocative;
 use dupe::Dupe;
-#[cfg(feature = "pagable")]
-use pagable::StaticValue;
+use starlark_map::Hashed;
 use starlark_syntax::codemap::Span;
 
+use crate::docs::DocType;
+use crate::environment::NativeMethod;
 use crate::typing::Ty;
 use crate::typing::TyBasic;
 use crate::typing::TypingBinOp;
@@ -39,26 +40,23 @@ use crate::typing::error::TypingError;
 use crate::typing::error::TypingNoContextError;
 use crate::typing::error::TypingNoContextOrInternalError;
 use crate::values::StarlarkType;
-use crate::values::StarlarkValue;
-use crate::values::dict::value::FrozenDict;
+use crate::values::StringValue;
+use crate::values::Value;
+use crate::values::dict::StarlarkDict;
 use crate::values::float::StarlarkFloat;
-use crate::values::list::value::FrozenList;
+use crate::values::function::NativeConstructor;
+use crate::values::int::IntView;
+use crate::values::list::StarlarkList;
 use crate::values::none::NoneType;
-use crate::values::predicate::AnyRepresentation;
-use crate::values::predicate::Membership;
-use crate::values::predicate::Memberships;
 use crate::values::predicate::Predicate;
 use crate::values::predicate::is_predicate;
-use crate::values::set::value::FrozenSet;
+use crate::values::set::StarlarkSet;
 use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::string::str_type::StarlarkStr;
 use crate::values::traits::StarlarkTypeVTable;
 use crate::values::traits::StarlarkTypeVTableGet;
-use crate::values::tuple::value::Tuple;
-use crate::values::types::bigint::StarlarkBigInt;
+use crate::values::tuple::StarlarkTuple;
 use crate::values::types::bool::value::StarlarkBool;
-use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-use crate::values::typing::type_compiled::matchers::StarlarkTypeIdMatcher;
 
 #[derive(Debug, thiserror::Error)]
 enum TyStarlarkValueError {
@@ -73,95 +71,135 @@ pub struct TyStarlarkValueVTable {
     type_name: &'static str,
     vtable: StarlarkTypeVTable,
     starlark_type_id: StarlarkTypeId,
-    /// What the vtable of a representation holds: the typechecker reads the list that the
-    /// runtime check reads.
-    memberships: &'static [Membership<AnyRepresentation>],
+    /// The type's `PREDICATES`.
+    predicates: &'static [Predicate],
+    /// The type's `starlark_type_repr`, `DOCS` and `CONSTRUCTOR`.
+    type_repr: fn() -> Ty,
+    docs: Option<&'static str>,
+    constructor: Option<NativeConstructor>,
+    /// Never called: a function whose compilation emits the program constructor that
+    /// registers this vtable for paging, see [`registry`]. Being named here is what keeps it
+    /// in a binary that has the vtable.
+    #[cfg(feature = "pagable")]
+    #[allow(dead_code)]
+    registration: extern "C" fn(),
 }
 
-// `StarlarkTypeVTable` contains function pointers which don't implement `Ord`,
-// so we derive identity from `starlark_type_id`.
-impl PartialEq for TyStarlarkValueVTable {
-    fn eq(&self, other: &Self) -> bool {
-        self.starlark_type_id == other.starlark_type_id
-    }
-}
-impl Eq for TyStarlarkValueVTable {}
-impl PartialOrd for TyStarlarkValueVTable {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for TyStarlarkValueVTable {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.starlark_type_id.cmp(&other.starlark_type_id)
-    }
-}
-
-// Declare static TyStarlarkValueVTable for pagable serialization.
-pagable::declare_static_value_type!(TyStarlarkValueVTable, TyStarlarkValueVTableStaticEntry);
-
-/// Trait linking a type to its registered `StaticValue` of
-/// `TyStarlarkValueVTable`, used for pagable round-trip by stable index.
+/// The typing vtables that are in the binary, by index: a [`TyStarlarkValue`] is paged as
+/// the index of its vtable.
 ///
-/// `#[starlark_value]` implements this automatically for:
-/// 1. plain types (e.g. `Foo`)
-/// 2. lifetime-only types (e.g. `Foo<'v>`)
-///
-/// For any other shape — type or const parameters — call
-/// [`register_ty_starlark_value!`][crate::register_ty_starlark_value]
-/// once per concrete instantiation.
-///
-/// When the `pagable` feature is disabled this is just an empty marker trait
-/// with a blanket impl.
+/// A vtable gets here by itself. There is no entry point to register it from, as there is
+/// for the vtable of a value: a vtable is made in a `const fn`, mostly in a constant. So the
+/// vtable holds the address of [`anchor`], which is never called. A vtable that is in the
+/// binary keeps the function in it, and compiling the function emits a program constructor,
+/// one per monomorphization, that pushes the vtable when the image loads.
 #[cfg(feature = "pagable")]
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` is not registered for TyVTable lookup",
-    label = "missing `starlark::register_ty_starlark_value!({Self})`",
-    note = "call `starlark::register_ty_starlark_value!({Self})` once per concrete instantiation. \
-            `#[starlark_value]` does this automatically for plain and lifetime-only types — \
-            otherwise register manually."
-)]
-pub trait HasTyVTable {
-    /// Handle to the type's `TyStarlarkValueVTable` entry, used for pagable
-    /// round-trip of [`TyStarlarkValue`] by stable index.
-    const TY_VTABLE_STATIC: StaticValue<TyStarlarkValueVTable>;
+mod registry {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+    use std::sync::Mutex;
+
+    use crate::typing::starlark_value::TyStarlarkValueVTable;
+    use crate::typing::starlark_value::TyStarlarkValueVTableGet;
+    use crate::values::StarlarkType;
+    use crate::values::starlark_type_id::StarlarkTypeId;
+
+    /// What the constructors push. [`REGISTRY`] drains it when it is first built, strictly
+    /// after constructors have run.
+    static ACCUMULATOR: Mutex<Vec<&'static TyStarlarkValueVTable>> = Mutex::new(Vec::new());
+
+    extern "C" fn register<'v, T: StarlarkType<'v>>() {
+        ACCUMULATOR
+            .lock()
+            .expect("typing vtable accumulator mutex should not be poisoned")
+            .push(&TyStarlarkValueVTableGet::<T>::VTABLE);
+    }
+
+    #[inline(never)]
+    pub(super) extern "C" fn anchor<'v, T: StarlarkType<'v>>() {
+        pagable::__pagable_emit_generic_typetag_registration!(register::<'v, T>);
+    }
+
+    struct Registry {
+        /// Index → vtable.
+        vtables: Vec<&'static TyStarlarkValueVTable>,
+        /// Type → index.
+        indices: HashMap<StarlarkTypeId, u32>,
+    }
+
+    static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
+        // One vtable per type. A type is pushed more than once: by each crate that
+        // instantiated its vtable.
+        let mut by_type: HashMap<StarlarkTypeId, &'static TyStarlarkValueVTable> = HashMap::new();
+        let pushed = std::mem::take(
+            &mut *ACCUMULATOR
+                .lock()
+                .expect("typing vtable accumulator mutex should not be poisoned"),
+        );
+        for vtable in pushed {
+            by_type.entry(vtable.starlark_type_id).or_insert(vtable);
+        }
+        // Sorted so that an index depends only on the set of types, which makes it stable
+        // across runs of the same binary.
+        let mut vtables: Vec<&'static TyStarlarkValueVTable> = by_type.into_values().collect();
+        vtables.sort_unstable_by_key(|vtable| vtable.starlark_type_id);
+        let indices = vtables
+            .iter()
+            .enumerate()
+            .map(|(index, vtable)| (vtable.starlark_type_id, index as u32))
+            .collect();
+        Registry { vtables, indices }
+    });
+
+    /// The index of the vtable's type.
+    ///
+    /// A vtable that did not register is found out here and not when the registry is built:
+    /// the registry never hears of one. The error names the type.
+    pub(super) fn index_of(vtable: &TyStarlarkValueVTable) -> anyhow::Result<u32> {
+        REGISTRY
+            .indices
+            .get(&vtable.starlark_type_id)
+            .copied()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "The typing vtable of `{}` is not registered for paging; {} are. A vtable \
+                     registers itself through a program constructor when the binary is loaded, \
+                     so this one's did not run",
+                    vtable.type_name,
+                    REGISTRY.vtables.len(),
+                )
+            })
+    }
+
+    pub(super) fn by_index(index: u32) -> anyhow::Result<&'static TyStarlarkValueVTable> {
+        REGISTRY
+            .vtables
+            .get(index as usize)
+            .copied()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No typing vtable is registered for paging at index {index}; {} are",
+                    REGISTRY.vtables.len(),
+                )
+            })
+    }
 }
-
-/// Empty marker trait when the `pagable` feature is disabled
-#[cfg(not(feature = "pagable"))]
-pub trait HasTyVTable {}
-
-#[cfg(not(feature = "pagable"))]
-impl<T: ?Sized> HasTyVTable for T {}
 
 #[doc(hidden)]
-pub struct TyStarlarkValueVTableGet<'v, T: StarlarkValue<'v>>(PhantomData<&'v T>);
+pub struct TyStarlarkValueVTableGet<'v, T: StarlarkType<'v>>(PhantomData<&'v T>);
 
-impl<'v, T: StarlarkValue<'v>> TyStarlarkValueVTableGet<'v, T> {
-    /// Everything here is the type's, so the representations of a type hold equal vtables,
-    /// but for the conversions of `memberships`, which nothing calls from here.
+impl<'v, T: StarlarkType<'v>> TyStarlarkValueVTableGet<'v, T> {
     #[doc(hidden)]
     pub const VTABLE: TyStarlarkValueVTable = TyStarlarkValueVTable {
-        type_name: <T::Type as StarlarkType<'v>>::TYPE,
-        vtable: StarlarkTypeVTableGet::<T::Type>::VTABLE,
-        starlark_type_id: StarlarkTypeId::of::<T>(),
-        memberships: Membership::in_vtable(<T::Type as Memberships<'v, T>>::MEMBERSHIPS),
-    };
-}
-
-/// Internal: inside a `const _: () = { ... };` block, emit a `VTABLE` static
-/// containing `TyStarlarkValueVTableGet::<$frozen_ty>::VTABLE` and
-/// a pagable `VTABLE_STATIC` entry pointing at it.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __declare_ty_vtable_static {
-    ($frozen_ty:ty) => {
-        static VTABLE: $crate::__derive_refs::TyStarlarkValueVTable =
-            $crate::__derive_refs::TyStarlarkValueVTableGet::<$frozen_ty>::VTABLE;
-        $crate::__derive_refs::static_value!(
-            pub VTABLE_STATIC: $crate::__derive_refs::TyStarlarkValueVTable = &VTABLE,
-            $crate::__derive_refs::TyStarlarkValueVTableStaticEntry
-        );
+        type_name: T::TYPE,
+        vtable: StarlarkTypeVTableGet::<T>::VTABLE,
+        starlark_type_id: StarlarkTypeId::of_type::<T>(),
+        predicates: T::PREDICATES,
+        type_repr: T::starlark_type_repr,
+        docs: T::DOCS,
+        constructor: T::CONSTRUCTOR,
+        #[cfg(feature = "pagable")]
+        registration: registry::anchor::<'v, T>,
     };
 }
 
@@ -180,58 +218,10 @@ macro_rules! __starlark_pagable_only {
     ($($body:tt)*) => {};
 }
 
-/// Register a `TyStarlarkValueVTable` for pagable round-trip of
-/// [`TyStarlarkValue`][crate::typing::starlark_value::TyStarlarkValue].
-///
-/// `#[starlark_value]` invokes this automatically for plain and lifetime-only
-/// types. Otherwise call it manually, once per concrete instantiation. See
-/// [`HasTyVTable`] for the full rule.
-///
-/// When the `pagable` feature is disabled this macro expands to nothing
-#[macro_export]
-macro_rules! register_ty_starlark_value {
-    // Register a type `$ty`. `$ty` can be a simple type (e.g. `NoneType`) or
-    // a lifetime-parameterized type written with `'_` (e.g.
-    // `StarlarkPromise<'_>`).
-    ($ty:ty) => {
-        $crate::__starlark_pagable_only! {
-            const _: () = {
-                $crate::__declare_ty_vtable_static!($ty);
-                impl $crate::__derive_refs::HasTyVTable for $ty {
-                    const TY_VTABLE_STATIC: $crate::__derive_refs::StaticValue<
-                        $crate::__derive_refs::TyStarlarkValueVTable,
-                    > = VTABLE_STATIC;
-                }
-            };
-        }
-    };
-    // V-parameterized unfrozen variant. `$elided_ty` supplies the VTABLE
-    // content, which is `'static` and doesn't depend on the original
-    // lifetime; `$impl_ty` is the `impl Self` type with explicit `$lt`
-    // lifetimes, needed when multi-lifetime unfrozen types (e.g.
-    // `StructGen<'v, Value<'v>>`) must tie both args to `'v`.
-    (generic = < $($lt:lifetime),* >, elided_ty = $elided_ty:ty, impl_ty = $impl_ty:ty) => {
-        $crate::__starlark_pagable_only! {
-            const _: () = {
-                $crate::__declare_ty_vtable_static!($elided_ty);
-                impl< $($lt),* > $crate::__derive_refs::HasTyVTable for $impl_ty {
-                    const TY_VTABLE_STATIC: $crate::__derive_refs::StaticValue<
-                        $crate::__derive_refs::TyStarlarkValueVTable,
-                    > = VTABLE_STATIC;
-                }
-            };
-        }
-    };
-}
-
 /// Type implementation where typing is handled by the `StarlarkValue` trait implementation.
 #[derive(Allocative, Clone, Copy, Dupe)]
 pub struct TyStarlarkValue {
     #[allocative(skip)]
-    #[cfg(feature = "pagable")]
-    vtable: StaticValue<TyStarlarkValueVTable>,
-    #[allocative(skip)]
-    #[cfg(not(feature = "pagable"))]
     vtable: &'static TyStarlarkValueVTable,
 }
 
@@ -291,7 +281,7 @@ impl pagable::PagableSerialize for TyStarlarkValue {
     ) -> pagable::Result<()> {
         #[cfg(feature = "pagable")]
         {
-            self.vtable.pagable_serialize(serializer)
+            registry::index_of(self.vtable)?.pagable_serialize(serializer)
         }
         #[cfg(not(feature = "pagable"))]
         {
@@ -307,10 +297,9 @@ impl<'de> pagable::PagableDeserialize<'de> for TyStarlarkValue {
     ) -> pagable::Result<Self> {
         #[cfg(feature = "pagable")]
         {
+            let index = u32::pagable_deserialize(deserializer)?;
             Ok(TyStarlarkValue {
-                vtable: pagable::StaticValue::<TyStarlarkValueVTable>::pagable_deserialize(
-                    deserializer,
-                )?,
+                vtable: registry::by_index(index)?,
             })
         }
         #[cfg(not(feature = "pagable"))]
@@ -322,16 +311,26 @@ impl<'de> pagable::PagableDeserialize<'de> for TyStarlarkValue {
 }
 
 impl TyStarlarkValue {
-    /// Create a type instance from a representation of the type.
-    /// When `pagable` is enabled, requires `T` to have been
-    /// registered via [`register_ty_starlark_value!`]; otherwise the bound is
-    /// trivially satisfied by the blanket impl on [`HasTyVTable`].
-    pub const fn new<'v, T: StarlarkValue<'v> + HasTyVTable>() -> TyStarlarkValue {
+    /// The Starlark type `T`.
+    pub const fn new<'v, T: StarlarkType<'v>>() -> TyStarlarkValue {
         TyStarlarkValue {
-            #[cfg(feature = "pagable")]
-            vtable: <T as HasTyVTable>::TY_VTABLE_STATIC,
-            #[cfg(not(feature = "pagable"))]
             vtable: &TyStarlarkValueVTableGet::<T>::VTABLE,
+        }
+    }
+
+    /// The type of `value`.
+    ///
+    /// Only for paging: a value's vtable says its type to the typechecker in a build that
+    /// can page.
+    pub(crate) fn of_value(value: Value<'_>) -> TyStarlarkValue {
+        #[cfg(feature = "pagable")]
+        {
+            value.vtable().typing()
+        }
+        #[cfg(not(feature = "pagable"))]
+        {
+            let _ = value;
+            unreachable!("pagable serialization requires the `pagable` feature")
         }
     }
 
@@ -344,8 +343,32 @@ impl TyStarlarkValue {
         self.vtable.type_name
     }
 
+    /// The type's name as a string value: what `type(x)` is for a value of the type.
+    pub(crate) fn type_value(self) -> StringValue<'static> {
+        (self.vtable.vtable.get_type_value_static)()
+    }
+
+    /// The type as a `Ty`, which for most types is this nominal type, and for a container
+    /// or a type that is told apart by more than its Rust type is not.
+    pub(crate) fn type_repr(self) -> Ty {
+        (self.vtable.type_repr)()
+    }
+
+    /// The documentation of the type: its methods and attributes.
+    pub(crate) fn documentation(self) -> DocType {
+        DocType::of_type(
+            self.vtable.docs,
+            self.vtable.vtable.members,
+            self.type_repr(),
+        )
+    }
+
+    pub(crate) fn constructor(self) -> Option<NativeConstructor> {
+        self.vtable.constructor
+    }
+
     pub(crate) const fn int() -> TyStarlarkValue {
-        TyStarlarkValue::new::<StarlarkBigInt>()
+        TyStarlarkValue::new::<IntView>()
     }
 
     pub(crate) const fn float() -> TyStarlarkValue {
@@ -353,7 +376,7 @@ impl TyStarlarkValue {
     }
 
     pub(crate) const fn tuple() -> TyStarlarkValue {
-        TyStarlarkValue::new::<Tuple>()
+        TyStarlarkValue::new::<StarlarkTuple>()
     }
 
     pub(crate) fn is_str(self) -> bool {
@@ -361,24 +384,31 @@ impl TyStarlarkValue {
     }
 
     pub(crate) fn is_int(self) -> bool {
-        self == TyStarlarkValue::new::<StarlarkBigInt>()
+        self == TyStarlarkValue::int()
+    }
+
+    pub(crate) fn is_bool(self) -> bool {
+        self.vtable.starlark_type_id == StarlarkTypeId::of::<StarlarkBool>()
+    }
+
+    pub(crate) fn is_none(self) -> bool {
+        self.vtable.starlark_type_id == StarlarkTypeId::of::<NoneType>()
     }
 
     pub(crate) fn is_list(self) -> bool {
-        self == TyStarlarkValue::new::<FrozenList>()
+        self == TyStarlarkValue::new::<StarlarkList>()
     }
 
     pub(crate) fn is_dict(self) -> bool {
-        self == TyStarlarkValue::new::<FrozenDict>()
+        self == TyStarlarkValue::new::<StarlarkDict>()
     }
 
     pub(crate) fn is_tuple(self) -> bool {
-        self == TyStarlarkValue::new::<Tuple>()
+        self == TyStarlarkValue::tuple()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn is_set(self) -> bool {
-        self == TyStarlarkValue::new::<FrozenSet>()
+        self == TyStarlarkValue::new::<StarlarkSet>()
     }
 
     /// Result of applying unary operator to this type.
@@ -418,14 +448,9 @@ impl TyStarlarkValue {
         }
     }
 
-    /// If this type can be slice, return the result type of slicing.
-    pub(crate) fn slice(self) -> Result<Ty, TypingNoContextError> {
-        if self.vtable.vtable.HAS_slice {
-            // All known implementations of slice return self type.
-            Ok(Ty::basic(TyBasic::StarlarkValue(self)))
-        } else {
-            Err(TypingNoContextError)
-        }
+    /// Whether a value of this type can be sliced.
+    pub(crate) fn has_slice(self) -> bool {
+        self.vtable.vtable.HAS_slice
     }
 
     pub(crate) fn is_indexable(self) -> bool {
@@ -434,25 +459,31 @@ impl TyStarlarkValue {
 
     /// The predicate types the type says it is a member of.
     pub(crate) fn implemented_predicates(self) -> Vec<Predicate> {
-        self.vtable
-            .memberships
-            .iter()
-            .map(|membership| membership.predicate())
-            .collect()
+        self.vtable.predicates.to_vec()
     }
 
     /// Whether the type says it is a member of the predicate type.
     pub(crate) fn implements(self, predicate: Predicate) -> bool {
         self.vtable
-            .memberships
+            .predicates
             .iter()
-            .any(|membership| is_predicate(membership.predicate(), predicate))
+            .any(|own| is_predicate(*own, predicate))
+    }
+
+    /// The method of the type that is called `name`.
+    pub(crate) fn method(self, name: &str) -> Option<&'static NativeMethod> {
+        self.vtable
+            .vtable
+            .members?
+            .table()
+            .get_str(Hashed::new(name))?
+            .as_method()
     }
 
     pub(crate) fn attr_from_methods(self, name: &str) -> Result<Ty, TypingNoContextError> {
-        if let Some(methods) = (self.vtable.vtable.get_methods)() {
-            if let Some(ty) = methods.get_ty(name) {
-                return Ok(ty);
+        if let Some(members) = self.vtable.vtable.members {
+            if let Some(member) = members.table().get_str(Hashed::new(name)) {
+                return Ok(member.ty());
             }
         }
         Err(TypingNoContextError)
@@ -499,28 +530,17 @@ impl TyStarlarkValue {
         Self::is_type_from_vtable(&self.vtable.vtable)
     }
 
+    /// Whether values of this type belong to user-defined types, each of which it tells by
+    /// its `type_instance_id`.
+    pub(crate) fn has_instance_ids(self) -> bool {
+        self.vtable.vtable.HAS_type_instance_id
+    }
+
     pub(crate) fn iter_item(self) -> Result<Ty, TypingNoContextError> {
         if Self::is_iterable(&self.vtable.vtable) {
             Ok(Ty::any())
         } else {
             Err(TypingNoContextError)
-        }
-    }
-
-    /// Convert to runtime type matcher.
-    pub(crate) fn matcher<T: TypeMatcherAlloc>(self, matcher: T) -> T::Result {
-        // First handle special cases that can match faster than default matcher.
-        // These are optimizations.
-        if self.vtable.starlark_type_id == StarlarkTypeId::of::<StarlarkBigInt>() {
-            matcher.int()
-        } else if self.vtable.starlark_type_id == StarlarkTypeId::of::<StarlarkBool>() {
-            matcher.bool()
-        } else if self.vtable.starlark_type_id == StarlarkTypeId::of::<NoneType>() {
-            matcher.none()
-        } else if self.vtable.starlark_type_id == StarlarkTypeId::of::<StarlarkStr>() {
-            matcher.str()
-        } else {
-            matcher.alloc(StarlarkTypeIdMatcher::new(self))
         }
     }
 }
@@ -539,10 +559,7 @@ mod tests {
     use crate as starlark;
     use crate::values::any::StarlarkAny;
     use crate::values::any_complex::StarlarkAnyComplex;
-    use crate::values::dict::value::FrozenDict;
-    use crate::values::list::value::FrozenList;
     use crate::values::none::NoneType;
-    use crate::values::tuple::value::Tuple;
     use crate::values::types::any_array::AnyArray;
 
     #[derive(Allocative, ProvidesStaticType, Debug, StarlarkPagable)]
@@ -550,9 +567,6 @@ mod tests {
 
     #[derive(Allocative, ProvidesStaticType, Debug, StarlarkPagable)]
     struct TestPayloadB;
-
-    crate::register_starlark_any_complex!(TestPayloadA);
-    crate::register_starlark_any_complex!(TestPayloadB);
 
     fn round_trip(value: TyStarlarkValue) -> TyStarlarkValue {
         let mut ser = TestingSerializer::new();
@@ -573,18 +587,18 @@ mod tests {
 
     #[test]
     fn test_round_trip_frozen_generic() {
-        // V-parameterized frozen variant.
-        let ty = TyStarlarkValue::new::<FrozenDict>();
+        // A type with two representations.
+        let ty = TyStarlarkValue::new::<StarlarkDict>();
         let restored = round_trip(ty);
         assert_eq!(ty, restored);
     }
 
     #[test]
     fn test_round_trip_live_generic_matches_frozen_canonical() {
-        // `Tuple<'static>` and `Tuple<'v>` are the same representation at two brands; they
-        // should be indistinguishable.
-        let ty_frozen = TyStarlarkValue::new::<Tuple<'static>>();
-        let ty_live = TyStarlarkValue::new::<Tuple>();
+        // `StarlarkTuple<'static>` and `StarlarkTuple<'v>` are the same type at two brands;
+        // they should be indistinguishable.
+        let ty_frozen = TyStarlarkValue::new::<StarlarkTuple<'static>>();
+        let ty_live = TyStarlarkValue::new::<StarlarkTuple>();
         assert_eq!(ty_frozen, ty_live);
         assert_eq!(round_trip(ty_frozen), ty_frozen);
         assert_eq!(round_trip(ty_live), ty_live);
@@ -595,8 +609,8 @@ mod tests {
         // Different types must produce distinct TyStarlarkValues and distinct
         // pagable indices (otherwise round-tripping would mix them up).
         let a = TyStarlarkValue::new::<NoneType>();
-        let b = TyStarlarkValue::new::<FrozenDict>();
-        let c = TyStarlarkValue::new::<FrozenList>();
+        let b = TyStarlarkValue::new::<StarlarkDict>();
+        let c = TyStarlarkValue::new::<StarlarkList>();
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(b, c);
@@ -607,9 +621,7 @@ mod tests {
 
     #[test]
     fn test_starlark_any_per_t_distinct() {
-        // `StarlarkAny<T>` uses the per-T marker trait; different T's must
-        // each get their own typing vtable entry (never collapse via the
-        // blanket `HasTyVTable for StarlarkAny<T>` impl).
+        // Different T's must each get their own typing vtable entry.
         use starlark_syntax::codemap::CodeMap;
 
         use crate::environment::Globals;
@@ -666,7 +678,7 @@ mod tests {
         // Two distinct types serialized/deserialized in one stream must each
         // round-trip to their own entry without cross-contamination.
         let none_ty = TyStarlarkValue::new::<NoneType>();
-        let tuple_ty = TyStarlarkValue::new::<Tuple<'static>>();
+        let tuple_ty = TyStarlarkValue::new::<StarlarkTuple<'static>>();
 
         let mut ser = TestingSerializer::new();
         none_ty.pagable_serialize(&mut ser).unwrap();
@@ -679,5 +691,49 @@ mod tests {
         assert_eq!(restored_none, none_ty);
         assert_eq!(restored_tuple, tuple_ty);
         assert_ne!(restored_none, restored_tuple);
+    }
+
+    /// A type whose `TyStarlarkValue` is made in a constant and nowhere else. Its block
+    /// writes `starlark_type_repr`, so `#[starlark_value]` does not write the one call of
+    /// `TyStarlarkValue::new` that runs for an ordinary type.
+    mod made_in_a_constant {
+        use allocative::Allocative;
+        use starlark_derive::NoSerialize;
+        use starlark_derive::ProvidesStaticType;
+        use starlark_derive::StarlarkPagable;
+        use starlark_derive::starlark_value;
+
+        use crate as starlark;
+        use crate::typing::Ty;
+        use crate::typing::starlark_value::TyStarlarkValue;
+        use crate::values::StarlarkValue;
+
+        #[derive(
+            Debug,
+            derive_more::Display,
+            Allocative,
+            ProvidesStaticType,
+            NoSerialize,
+            StarlarkPagable
+        )]
+        #[display("MadeInAConstant")]
+        struct MadeInAConstant;
+
+        #[starlark_value(type = "MadeInAConstant")]
+        impl<'v> StarlarkValue<'v> for MadeInAConstant {
+            fn starlark_type_repr() -> Ty {
+                Ty::any()
+            }
+        }
+
+        static MADE_IN_A_CONSTANT: TyStarlarkValue = TyStarlarkValue::new::<MadeInAConstant>();
+
+        /// The vtable is in the binary as the data of the static, and no code that runs
+        /// makes it. It is registered all the same: this is the case that a registration
+        /// from where the vtable is made, in the `const fn`, would miss.
+        #[test]
+        fn test_round_trip_type_made_only_in_a_constant() {
+            assert_eq!(super::round_trip(MADE_IN_A_CONSTANT), MADE_IN_A_CONSTANT);
+        }
     }
 }

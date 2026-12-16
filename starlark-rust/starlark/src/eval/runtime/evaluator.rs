@@ -52,6 +52,7 @@ use crate::eval::compiler::def::DefInfoValue;
 use crate::eval::runtime::before_stmt::BeforeStmt;
 use crate::eval::runtime::before_stmt::BeforeStmtFunc;
 use crate::eval::runtime::cheap_call_stack::CheapCallStack;
+use crate::eval::runtime::cheap_call_stack::FrameFunction;
 use crate::eval::runtime::frame_span::FrameSpan;
 use crate::eval::runtime::inlined_frame::InlinedFrames;
 use crate::eval::runtime::profile::bc::BcProfile;
@@ -527,7 +528,7 @@ impl<'v, 'a, 'e: 'a> Evaluator<'v, 'a, 'e> {
     #[inline(always)]
     pub(crate) fn with_call_stack<R>(
         &mut self,
-        function: Value<'v>,
+        function: FrameFunction<'v>,
         span: Option<&'v FrameSpan<'v>>,
         within: impl FnOnce(&mut Self) -> crate::Result<R>,
     ) -> crate::Result<R> {
@@ -719,17 +720,17 @@ impl<'v, 'a, 'e: 'a> Evaluator<'v, 'a, 'e> {
 
     pub(crate) fn check_return_type(&mut self, ret: Value<'v>) -> crate::Result<()> {
         let func = self.call_stack.top_nth_function(0)?;
-        if let Some(func) = func.downcast_ref::<Def>() {
+        if let Some(func) = func.value().and_then(|func| func.downcast_ref::<Def>()) {
             func.check_return_type(ret, self)
         } else {
             Err(crate::Error::new_other(EvaluatorError::TopFrameNotDef))
         }
     }
 
-    fn func_to_def_info(&self, func: Value<'v>) -> crate::Result<DefInfoValue<'v>> {
-        if let Some(func) = func.downcast_ref::<Def>() {
+    fn func_to_def_info(&self, func: FrameFunction<'v>) -> crate::Result<DefInfoValue<'v>> {
+        if let Some(func) = func.value().and_then(|func| func.downcast_ref::<Def>()) {
             Ok(func.def_info)
-        } else if func.is_none() {
+        } else if func.value().is_some_and(|func| func.is_none()) {
             // Module top-level has no Def (pushes `None` on the call stack),
             // so DefInfo comes from module_def_info, set by `eval_module`.
             self.module_def_info
@@ -749,16 +750,22 @@ impl<'v, 'a, 'e: 'a> Evaluator<'v, 'a, 'e> {
         for_debugger: bool,
     ) -> anyhow::Result<Option<FrozenModuleValue<'v>>> {
         let func = self.top_frame_maybe_for_debugger(for_debugger)?;
-        if let Some(func) = func.downcast_ref::<Def>() {
+        if let Some(func) = func.value().and_then(|func| func.downcast_ref::<Def>()) {
             Ok(func.module.load_relaxed())
         } else {
             Ok(None)
         }
     }
 
-    fn top_frame_maybe_for_debugger(&self, for_debugger: bool) -> anyhow::Result<Value<'v>> {
+    fn top_frame_maybe_for_debugger(
+        &self,
+        for_debugger: bool,
+    ) -> anyhow::Result<FrameFunction<'v>> {
         let func = self.call_stack.top_nth_function(0)?;
-        if for_debugger && func.downcast_ref::<NativeFunction>().is_some() {
+        let is_native_function = func
+            .value()
+            .is_some_and(|func| func.downcast_ref::<NativeFunction>().is_some());
+        if for_debugger && is_native_function {
             // If top frame is `breakpoint` or `debug_evaluate`, it will be skipped.
             self.call_stack.top_nth_function(1)
         } else {

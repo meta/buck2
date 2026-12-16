@@ -29,10 +29,7 @@ use serde::Serialize;
 use serde::Serializer;
 use serde::ser::SerializeMap;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::starlark_complex_value;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Freeze;
 use starlark::values::Heap;
@@ -89,21 +86,12 @@ impl StarlarkError {
 
 starlark_simple_value!(StarlarkError);
 
-starlark::methods_static!(BXL_ERROR_METHODS = error_methods);
-
+/// The error type for bxl
 #[starlark_value(type = "bxl.Error")]
 impl<'v> StarlarkValue<'v> for StarlarkError {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(BXL_ERROR_METHODS.methods())
-    }
-}
-
-/// The error type for bxl
-#[starlark_module]
-fn error_methods(builder: &mut MethodsBuilder) {
     /// The error message
     #[starlark(attribute)]
-    fn message<'v>(this: &'v StarlarkError) -> starlark::Result<String> {
+    fn message(this: &'v StarlarkError) -> starlark::Result<String> {
         Ok(format!("{:?}", this.err))
     }
 
@@ -116,7 +104,7 @@ fn error_methods(builder: &mut MethodsBuilder) {
     /// Action failure details, or `None` when this error was not caused by an action.
     /// Returns a [`bxl.ActionError`](../ActionError) with recorded action diagnostics.
     #[starlark(attribute)]
-    fn action_error<'v>(
+    fn action_error(
         this: &StarlarkError,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneOr<ValueOf<'v, StarlarkActionError>>> {
@@ -217,20 +205,11 @@ impl Serialize for StarlarkActionError {
 
 starlark_simple_value!(StarlarkActionError);
 
-starlark::methods_static!(BXL_ACTION_ERROR_METHODS = action_error_methods);
-
 #[starlark_value(type = "bxl.ActionError")]
 impl<'v> StarlarkValue<'v> for StarlarkActionError {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(BXL_ACTION_ERROR_METHODS.methods())
-    }
-}
-
-#[starlark_module]
-fn action_error_methods(builder: &mut MethodsBuilder) {
     /// The unconfigured target label, or `None` for BXL, anonymous, or unavailable owners.
     #[starlark(attribute)]
-    fn target<'v>(
+    fn target(
         this: &StarlarkActionError,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneOr<ValueOf<'v, StarlarkTargetLabel>>> {
@@ -241,7 +220,7 @@ fn action_error_methods(builder: &mut MethodsBuilder) {
 
     /// Command stdout, or `None` when command details are unavailable. Empty streams are `""`.
     #[starlark(attribute)]
-    fn stdout<'v>(this: &'v StarlarkActionError) -> starlark::Result<NoneOr<&'v str>> {
+    fn stdout(this: &'v StarlarkActionError) -> starlark::Result<NoneOr<&'v str>> {
         Ok(NoneOr::from_option(
             this.command().map(|command| command.cmd_stdout.as_str()),
         ))
@@ -249,7 +228,7 @@ fn action_error_methods(builder: &mut MethodsBuilder) {
 
     /// Command stderr, or `None` when command details are unavailable. Empty streams are `""`.
     #[starlark(attribute)]
-    fn stderr<'v>(this: &'v StarlarkActionError) -> starlark::Result<NoneOr<&'v str>> {
+    fn stderr(this: &'v StarlarkActionError) -> starlark::Result<NoneOr<&'v str>> {
         Ok(NoneOr::from_option(
             this.command().map(|command| command.cmd_stderr.as_str()),
         ))
@@ -312,31 +291,22 @@ impl<'v> Display for StarlarkResult<'v> {
 
 #[starlark_value(type = "bxl.Result")]
 impl<'v> StarlarkValue<'v> for StarlarkResult<'v> {
-    fn get_methods() -> Option<&'static Methods>
-    where
-        Self: Sized,
-    {
-        Some(BXL_RESULT_METHODS.methods())
-    }
-}
-
-starlark::methods_static!(BXL_RESULT_METHODS = result_methods);
-
-#[starlark_module]
-fn result_methods(builder: &mut MethodsBuilder) {
     /// Returns true if the result is an `Ok` value, false if it is an Error
-    fn is_ok<'v>(this: &'v StarlarkResult<'v>) -> starlark::Result<bool> {
+    #[starlark(method)]
+    fn is_ok(this: &'v StarlarkResult<'v>) -> starlark::Result<bool> {
         Ok(this.is_ok())
     }
 
     /// Unwrap the result, returning the inner value if the result is `Ok`.
     /// If the result is an `Error`, it will fail
-    fn unwrap<'v>(this: &'v StarlarkResult<'v>) -> starlark::Result<Value<'v>> {
+    #[starlark(method)]
+    fn unwrap(this: &'v StarlarkResult<'v>) -> starlark::Result<Value<'v>> {
         Ok(this.unwrap()?)
     }
 
     /// If the result is an `Ok`, return the inner value, otherwise return the default
-    fn unwrap_or<'v>(
+    #[starlark(method)]
+    fn unwrap_or(
         this: &'v StarlarkResult<'v>,
         #[starlark(require = pos)] default: Value<'v>,
     ) -> starlark::Result<Value<'v>> {
@@ -345,7 +315,8 @@ fn result_methods(builder: &mut MethodsBuilder) {
 
     /// Unwrap the error, returning the inner error if the result is `Err`.
     /// If the result is an `Ok`, it will fail
-    fn unwrap_err<'v>(
+    #[starlark(method)]
+    fn unwrap_err(
         this: &'v StarlarkResult<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkError>> {

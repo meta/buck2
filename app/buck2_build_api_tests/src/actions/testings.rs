@@ -24,7 +24,6 @@ use buck2_build_api::actions::execute::action_executor::ActionOutputs;
 use buck2_build_api::artifact_groups::ArtifactGroup;
 use buck2_build_signals::env::WaitingData;
 use buck2_core::category::Category;
-use buck2_core::category::CategoryRef;
 use buck2_execute::execute::request::CommandExecutionOutput;
 use buck2_execute::execute::request::CommandExecutionPaths;
 use buck2_execute::execute::request::CommandExecutionRequest;
@@ -131,8 +130,8 @@ impl Action for SimpleAction {
         &self.outputs.as_slice()[0]
     }
 
-    fn category(&self) -> CategoryRef<'_> {
-        self.category.as_ref()
+    fn category(&self) -> Category {
+        self.category
     }
 
     fn identifier(&self) -> Option<&str> {

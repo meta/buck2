@@ -34,7 +34,7 @@ impl From<std::convert::Infallible> for crate::Error {
     #[cold]
     #[track_caller]
     fn from(value: std::convert::Infallible) -> Self {
-        from_any_with_tag(value, crate::ErrorTag::StdInfallible)
+        match value {}
     }
 }
 

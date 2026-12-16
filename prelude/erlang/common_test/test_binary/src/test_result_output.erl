@@ -106,8 +106,8 @@ write_case(File, #{name := Name, outcome := Outcome, details := Details, std_out
     }).
 
 -spec timing(cth_tpx_test_tree:collected_method_result()) -> {integer(), integer(), non_neg_integer()}.
-timing(#{start_time := Start, end_time := End}) ->
-    {round(Start * 1000), round(End * 1000), max(0, round((End - Start) * 1000))};
+timing(#{start_time_ms := Start, end_time_ms := End}) ->
+    {Start, End, max(0, End - Start)};
 timing(_) ->
     {0, 0, 0}.
 

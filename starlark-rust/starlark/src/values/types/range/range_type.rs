@@ -28,13 +28,15 @@ use starlark_derive::starlark_value;
 use crate as starlark;
 use crate::any::ProvidesStaticType;
 use crate::starlark_simple_value;
-use crate::typing::Ty;
+use crate::values::Absent;
 use crate::values::Heap;
 use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::ValueError;
+use crate::values::ValueOf;
 use crate::values::index::convert_index;
 use crate::values::index::convert_slice_indices;
+use crate::values::none::NoneOr;
 
 /// Representation of `range()` type.
 #[derive(
@@ -150,40 +152,99 @@ impl Range {
 
 #[starlark_value(type = Range::TYPE)]
 impl<'v> StarlarkValue<'v> for Range {
-    fn to_bool(&self) -> bool {
-        self.is_non_empty()
+    /// [range](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#range
+    /// ): return a range of integers
+    ///
+    /// `range` returns a tuple of integers defined by the specified interval
+    /// and stride.
+    ///
+    /// ```python
+    /// range(stop)                             # equivalent to range(0, stop)
+    /// range(start, stop)                      # equivalent to range(start, stop, 1)
+    /// range(start, stop, step)
+    /// ```
+    ///
+    /// `range` requires between one and three integer arguments.
+    /// With one argument, `range(stop)` returns the ascending sequence of
+    /// non-negative integers less than `stop`.
+    /// With two arguments, `range(start, stop)` returns only integers not less
+    /// than `start`.
+    ///
+    /// With three arguments, `range(start, stop, step)` returns integers
+    /// formed by successively adding `step` to `start` until the value meets or
+    /// passes `stop`. A call to `range` fails if the value of `step` is
+    /// zero.
+    ///
+    /// ```
+    /// # starlark::assert::all_true(r#"
+    /// list(range(10))                         == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    /// list(range(3, 10))                      == [3, 4, 5, 6, 7, 8, 9]
+    /// list(range(3, 10, 2))                   == [3, 5, 7, 9]
+    /// list(range(10, 3, -2))                  == [10, 8, 6, 4]
+    /// # "#);
+    /// ```
+    #[starlark(constructor, speculative_exec_safe)]
+    fn range(
+        #[starlark(require = pos)] a1: i32,
+        #[starlark(require = pos, default = Absent)] a2: Option<i32>,
+        #[starlark(require = pos, default = 1)] step: i32,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<ValueOf<'v, Range>> {
+        let start = match a2 {
+            None => 0,
+            Some(_) => a1,
+        };
+        let stop = a2.unwrap_or(a1);
+        let step = match NonZeroI32::new(step) {
+            Some(step) => step,
+            None => {
+                return Err(anyhow::anyhow!(
+                    "Third argument of range (step) cannot be zero"
+                ));
+            }
+        };
+        Ok(ValueOf::alloc(heap, Range::new(start, stop, step)))
     }
 
-    fn length(&self) -> crate::Result<i32> {
-        self.len()
+    fn to_bool(this: &Self) -> bool {
+        this.is_non_empty()
     }
 
-    fn at(&self, index: i32) -> crate::Result<i32> {
-        let index = convert_index(index, self.len()?)?;
+    fn length(this: &Self) -> crate::Result<i32> {
+        this.len()
+    }
+
+    fn at(this: &Self, index: i32) -> crate::Result<i32> {
+        let index = convert_index(index, this.len()?)?;
         // The element itself fits in `i32`, but `step * index` can leave the range
         // on the way there, so compute in `i64` like `slice` and the iterator do.
-        let element = self.start as i64 + self.step.get() as i64 * index as i64;
+        let element = this.start as i64 + this.step.get() as i64 * index as i64;
         i32::try_from(element).map_err(|_| ValueError::IntegerOverflow.into())
     }
 
-    fn equals(&self, other: &Self) -> crate::Result<bool> {
-        self.equals_range(other)
+    fn equals(this: &Self, other: &Self) -> crate::Result<bool> {
+        this.equals_range(other)
     }
 
     fn slice(
-        &self,
-        start: Option<Value>,
-        stop: Option<Value>,
-        stride: Option<Value>,
-        heap: Heap<'v>,
-    ) -> crate::Result<Value<'v>> {
-        let (start, stop, step) = convert_slice_indices(self.len()?, start, stop, stride)?;
+        this: &Self,
+        start: NoneOr<i32>,
+        stop: NoneOr<i32>,
+        stride: NoneOr<i32>,
+    ) -> crate::Result<Range> {
+        let (start, stop, step) = convert_slice_indices(
+            this.len()?,
+            start.into_option(),
+            stop.into_option(),
+            stride.into_option(),
+        )?;
         // The stop index is one past the last element, so the raw endpoint can leave `i32`
         // although every element of the result is an element of `self`: compute in `i64` and
         // build an equal range that fits.
-        let self_step = i64::from(self.step.get());
-        let first = i64::from(self.start) + i64::from(start) * self_step;
-        let end = i64::from(self.start) + i64::from(stop) * self_step;
+        let self_step = i64::from(this.step.get());
+        let first = i64::from(this.start) + i64::from(start) * self_step;
+        let end = i64::from(this.start) + i64::from(stop) * self_step;
         let step = i64::from(step) * self_step;
         let len = if step > 0 {
             if end > first {
@@ -217,25 +278,29 @@ impl<'v> StarlarkValue<'v> for Range {
                 Range::new(first, stop, NonZeroI32::new(step).unwrap())
             }
         };
-        Ok(heap.alloc(range).to_value())
+        Ok(range)
     }
 
-    unsafe fn iterate(&self, me: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        Ok(me)
+    unsafe fn iterate(this: ValueOf<'v, Self>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+        Ok(this.to_value())
     }
 
-    unsafe fn iter_next(&self, index: usize, heap: Heap<'v>) -> Option<Value<'v>> {
-        let rem_range = self.rem_range_at_iter(index)?;
-
-        if !rem_range.is_non_empty() {
-            return None;
+    unsafe fn iter_next(this: &Self, index: usize, heap: Heap<'v>) -> Option<Value<'v>> {
+        // `index` is below the length, which fits `i32`, on every call that yields; anything
+        // larger is past the end. That bound keeps the `i64` product below from overflowing.
+        let index = u32::try_from(index).ok()? as i64;
+        let step = this.step.get() as i64;
+        let item = this.start as i64 + index * step;
+        let stop = this.stop as i64;
+        if (step > 0 && item < stop) || (step < 0 && item > stop) {
+            Some(heap.alloc(item as i32).to_value())
+        } else {
+            None
         }
-
-        Some(heap.alloc(rem_range.start).to_value())
     }
 
-    unsafe fn iter_size_hint(&self, index: usize) -> (usize, Option<usize>) {
-        let Some(rem_range) = self.rem_range_at_iter(index) else {
+    unsafe fn iter_size_hint(this: &Self, index: usize) -> (usize, Option<usize>) {
+        let Some(rem_range) = this.rem_range_at_iter(index) else {
             return (0, Some(0));
         };
         match rem_range.len() {
@@ -244,9 +309,9 @@ impl<'v> StarlarkValue<'v> for Range {
         }
     }
 
-    unsafe fn iter_stop(&self) {}
+    unsafe fn iter_stop(_this: &Self) {}
 
-    fn is_in(&self, other: Value) -> crate::Result<bool> {
+    fn is_in(this: &Self, other: Value) -> crate::Result<bool> {
         let other = match other.unpack_num().and_then(|n| n.as_int()) {
             Some(other) => other,
             None => {
@@ -258,28 +323,24 @@ impl<'v> StarlarkValue<'v> for Range {
                 return Ok(false);
             }
         };
-        if !self.is_non_empty() {
+        if !this.is_non_empty() {
             return Ok(false);
         }
-        if self.start == other {
+        if this.start == other {
             return Ok(true);
         }
-        if self.step.get() > 0 {
-            if other < self.start || other >= self.stop {
+        if this.step.get() > 0 {
+            if other < this.start || other >= this.stop {
                 return Ok(false);
             }
-            Ok(((other as i64 - self.start as i64) as u64).is_multiple_of(self.step.get() as u64))
+            Ok(((other as i64 - this.start as i64) as u64).is_multiple_of(this.step.get() as u64))
         } else {
-            if other > self.start || other <= self.stop {
+            if other > this.start || other <= this.stop {
                 return Ok(false);
             }
-            Ok(((self.start as i64 - other as i64) as u64)
-                .is_multiple_of((self.step.get() as i64).unsigned_abs()))
+            Ok(((this.start as i64 - other as i64) as u64)
+                .is_multiple_of((this.step.get() as i64).unsigned_abs()))
         }
-    }
-
-    fn get_type_starlark_repr() -> Ty {
-        Ty::starlark_value::<Range>()
     }
 }
 

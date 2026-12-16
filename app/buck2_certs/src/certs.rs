@@ -22,6 +22,36 @@ use rustls::ClientConfig;
 use rustls::RootCertStore;
 #[cfg(fbcode_build)]
 use rustls::client::WebPkiServerVerifier;
+#[cfg(any(
+    not(buck_build),
+    all(
+        fbcode_build,
+        any(
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            target_os = "macos",
+            target_os = "windows"
+        )
+    )
+))]
+use rustls::crypto::aws_lc_rs as crypto_provider;
+#[cfg(not(any(
+    not(buck_build),
+    all(
+        fbcode_build,
+        any(
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            target_os = "macos",
+            target_os = "windows"
+        )
+    )
+)))]
+use rustls::crypto::ring as crypto_provider;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::PrivateKeyDer;
 use rustls_pki_types::pem::PemObject;
@@ -38,9 +68,7 @@ fn setup_cryptography() -> std::result::Result<(), std::sync::Arc<rustls::crypto
     // https://fb.workplace.com/groups/rust.language/permalink/29117966747825230/
     // Note that all but the first call will fail, so we callers should only use
     // this function as early as possible in their lifetime
-    // Note that the use of 'ring' here is arbitrary and should not be
-    // taken as an intentional choice of cryptographic provider
-    rustls::crypto::ring::default_provider().install_default()
+    crypto_provider::default_provider().install_default()
 }
 
 /// Load system root certs, trying a few different methods to get a valid root
@@ -254,6 +282,42 @@ pub fn supports_vpnless() -> bool {
 
     #[cfg(not(fbcode_build))]
     return false;
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use rustls::NamedGroup;
+
+    use crate::certs::crypto_provider;
+
+    #[test]
+    fn provider_matches_build_environment() {
+        let provider = crypto_provider::default_provider();
+        let groups: Vec<NamedGroup> = provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        if cfg!(any(
+            not(buck_build),
+            all(
+                fbcode_build,
+                any(
+                    all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
+            )
+        )) {
+            assert_eq!(groups.first(), Some(&NamedGroup::X25519MLKEM768));
+        } else {
+            assert!(!groups.contains(&NamedGroup::X25519MLKEM768));
+        }
+        assert!(groups.contains(&NamedGroup::X25519));
+    }
 }
 
 #[cfg(all(test, fbcode_build))]

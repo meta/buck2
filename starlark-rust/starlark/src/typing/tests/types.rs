@@ -65,19 +65,19 @@ def test():
 }
 
 #[test]
-fn test_function_as_type_parameterize() {
+fn test_type_with_constructor_unsupported_param() {
     let a = Assert::new();
     a.fail(
         r#"
 def f(x: str[int]):
     pass
 "#,
-        "not supported",
+        "Type `str` does not support type parameters",
     );
 }
 
 #[test]
-fn test_starlark_value_as_type_unsupported_param() {
+fn test_type_without_constructor_unsupported_param() {
     let mut a = Assert::new();
     a.globals_add(register_typecheck_globals);
     a.fail(
@@ -167,6 +167,79 @@ def g():
             .iter()
             .any(|e| e.contains("Expected type `list[str]` but got `list[int]`")),
         "`ns.list[str]` should resolve to `list[str]`, got errors: {errors:?}",
+    );
+}
+
+/// A record type and an enum type are types to the typechecker, and their values are not.
+#[test]
+fn test_type_and_user_defined_types() {
+    let a = Assert::new();
+    a.pass(
+        r#"
+MyRec = record(a = int)
+MyEnum = enum("a", "b")
+
+def takes(t: type):
+    pass
+
+def test():
+    takes(MyRec)
+    takes(MyEnum)
+"#,
+    );
+    a.fail(
+        r#"
+MyRec = record(a = int)
+
+def takes(t: type):
+    pass
+
+def test(r: MyRec):
+    takes(r)
+"#,
+        "Expected type `type` but got `MyRec`",
+    );
+    a.fail(
+        r#"
+MyEnum = enum("a", "b")
+
+def takes(t: type):
+    pass
+
+def test(e: MyEnum):
+    takes(e)
+"#,
+        "Expected type `type` but got `MyEnum`",
+    );
+}
+
+/// The type of a record type or an enum type prints as the type of the type it is.
+#[test]
+fn test_type_of_a_record_type_and_an_enum_type() {
+    let a = Assert::new();
+    a.fail(
+        r#"
+MyRec = record(a = int)
+
+def takes(x: int):
+    pass
+
+def test():
+    takes(MyRec)
+"#,
+        "Expected type `int` but got `type[MyRec]`",
+    );
+    a.fail(
+        r#"
+MyEnum = enum("a", "b")
+
+def takes(x: int):
+    pass
+
+def test():
+    takes(MyEnum)
+"#,
+        "Expected type `int` but got `type[MyEnum]`",
     );
 }
 

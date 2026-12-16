@@ -55,7 +55,6 @@ use crate::collections::StarlarkHasher;
 use crate::docs::DocItem;
 use crate::docs::DocMember;
 use crate::docs::DocProperty;
-use crate::environment::Methods;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::private::Private;
@@ -65,18 +64,21 @@ use crate::typing::TypingBinOp;
 use crate::typing::TypingUnOp;
 use crate::values::FreezeDynamic;
 use crate::values::Heap;
+use crate::values::StarlarkTypeExpr;
+use crate::values::StarlarkTypeExprStable;
 use crate::values::StringValue;
 use crate::values::Trace;
 use crate::values::Value;
 use crate::values::ValueError;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::error::ControlError;
 use crate::values::function::FUNCTION_TYPE;
-use crate::values::layout::vtable::StarlarkValueRawPtr;
 use crate::values::predicate::AnyRepresentation;
 use crate::values::predicate::Membership;
 use crate::values::predicate::Memberships;
-use crate::values::typing::type_compiled::compiled::TypeCompiledDyn;
+use crate::values::predicate::Predicate;
+use crate::values::typing::TypeInstanceId;
 
 /// A trait for values which are more complex - because they are either mutable
 /// (e.g. using [`RefCell`](std::cell::RefCell)), or contain references to other values.
@@ -123,7 +125,7 @@ use crate::values::typing::type_compiled::compiled::TypeCompiledDyn;
 /// )]
 /// struct One<'v>(Value<'v>);
 ///
-/// #[starlark_value(type = "one", frozen_vtable)]
+/// #[starlark_value(type = "one", alloc = complex_and_frozen)]
 /// impl<'v> StarlarkValue<'v> for One<'v> {}
 ///
 /// impl<'v> Freeze<'v> for One<'v> {
@@ -197,7 +199,7 @@ impl<'v, V> ComplexValue<'v> for V where V: StarlarkValue<'v> + Trace<'v> + Free
 /// * A *simple* value needs neither tracing nor freezing. On a [`Heap`] that means it holds no
 ///   [`Value`]s at all and is `Send + Sync + 'static` ([`Heap::alloc_simple`]); on a
 ///   [`FrozenHeap`](crate::values::FrozenHeap) it may hold values at that heap's brand, since
-///   nothing there is ever traced or moved ([`FrozenHeap::alloc_simple`](crate::values::FrozenHeap::alloc_simple)). Freezing copies a
+///   nothing there is ever traced or moved ([`FrozenHeap::alloc_simple_typed`](crate::values::FrozenHeap::alloc_simple_typed)). Freezing copies a
 ///   simple value to the frozen heap as it is.
 /// * A *complex* value holds [`Value`]s of an unfrozen heap, or interior mutability. It
 ///   implements [`Trace`](crate::values::Trace), so the garbage collector can find what it
@@ -216,11 +218,17 @@ impl<'v, V> ComplexValue<'v> for V where V: StarlarkValue<'v> + Trace<'v> + Free
 /// representations, and each representation names the view as its
 /// [`Type`](StarlarkValue::Type).
 ///
+/// A type is a type expression: [`StarlarkTypeExpr`] is a supertrait, and its
+/// [`Get`](StarlarkTypeExpr::Get) and [`get`](StarlarkTypeExpr::get) are how a value is read
+/// as the type. `#[starlark_value]` writes that impl next to this one; a block that reads
+/// its values in a way of its own writes `type Get` and `fn get` in the block, and next to it
+/// the conversion from that `Get` to the type's handle, `ValueOf<'v, Self>`.
+///
 /// # The receiver
 ///
 /// A method that acts on a value takes it as its first parameter, which this trait declares as
-/// the type's [`Get`](Self::Get). In a block the parameter is named `this`, and its type is
-/// the author's choice among the conversions from the type that cannot fail, that is, the
+/// the type's [`Get`](StarlarkTypeExpr::Get). In a block the parameter is named `this`, and
+/// its type is the author's choice among the conversions from the type that cannot fail, that is, the
 /// [`UnpackValue`](crate::values::UnpackValue)s whose `Type` is the type and whose `Error` is
 /// uninhabited:
 ///
@@ -232,9 +240,30 @@ impl<'v, V> ComplexValue<'v> for V where V: StarlarkValue<'v> + Trace<'v> + Free
 /// | `this: ValueTyped<'v, Self>` | The value of a type with one representation, as a handle that derefs to the representation. |
 /// | `this: Self::Get` | What this trait declares, for a body that calls another method of the trait on the same value. |
 ///
-/// Nothing is checked to bind it: a method is only called for a value of its type. A block may
-/// also still write `&self`, which is the representation or, for a type with several, the
-/// view.
+/// Nothing is checked to bind it: a method is only called for a value of its type.
+///
+/// The receiver is always that parameter. A method written with `&self` does not compile:
+///
+/// ```compile_fail
+/// # use allocative::Allocative;
+/// # use derive_more::Display;
+/// # use starlark::starlark_simple_value;
+/// # use starlark::values::NoSerialize;
+/// # use starlark::values::ProvidesStaticType;
+/// # use starlark::values::StarlarkPagable;
+/// # use starlark::values::StarlarkValue;
+/// # use starlark_derive::starlark_value;
+/// # #[derive(Debug, Display, ProvidesStaticType, NoSerialize, StarlarkPagable, Allocative)]
+/// # #[display("Foo")]
+/// # struct Foo;
+/// # starlark_simple_value!(Foo);
+/// #[starlark_value(type = "foo")]
+/// impl<'v> StarlarkValue<'v> for Foo {
+///     fn to_bool(&self) -> bool {
+///         true
+///     }
+/// }
+/// ```
 ///
 /// The methods are associated functions. Rust code that has a [`Value`] calls the method of
 /// the same name on it, which dispatches here; a method cannot be called on a representation
@@ -247,7 +276,15 @@ impl<'v, V> ComplexValue<'v> for V where V: StarlarkValue<'v> + Trace<'v> + Free
 /// implementations other than the default are never run.
 #[starlark_internal_vtable]
 #[allow(non_upper_case_globals, non_snake_case)] // For generated members.
-pub trait StarlarkType<'v>: 'v + ProvidesStaticType<'v> + Debug + Display + Sized {
+pub trait StarlarkType<'v>:
+    'v
+    + StarlarkTypeExpr<'v, Get: Copy + Into<ValueOfAndGet<'v, Self>>>
+    + StarlarkTypeExprStable<'v>
+    + ProvidesStaticType<'v>
+    + Debug
+    + Display
+    + Sized
+{
     /// Return a string describing the type of self, as returned by the type()
     /// function.
     ///
@@ -267,65 +304,64 @@ pub trait StarlarkType<'v>: 'v + ProvidesStaticType<'v> + Debug + Display + Size
         panic!("This function is implemented by #[starlark_value] proc macro")
     }
 
-    /// What a value of this type is read through: `ValueTyped<'v, Self>` for a type with one
-    /// representation, the view itself for a type with several. It is a handle: it is copied
-    /// freely and converts back into the value it was read from.
+    /// The type's methods and attributes, accessible via `this_type.x`, as a `static` table.
+    /// These members have `dir`/`getattr`/`hasattr` properly implemented, so it is the
+    /// preferred way to go if possible.
     ///
-    /// This can be only implemented by the [`#[starlark_value]`](crate::values::starlark_value)
-    /// proc macro.
-    type Get: Copy + Into<Value<'v>>;
-
-    /// `value` as this type's [`Get`](Self::Get), if it is of this type.
-    ///
-    /// This can be only implemented by the [`#[starlark_value]`](crate::values::starlark_value)
-    /// proc macro.
-    #[starlark_internal_vtable(skip)]
-    fn get(value: Value<'v>) -> Option<Self::Get>;
-
-    /// The type as a user would write it in a type annotation. This often will be the same as
-    /// [`Self::TYPE`], but in some instances it might be slightly different than what is
-    /// returned by `TYPE`.
-    ///
-    /// [`#[starlark_value]`](crate::values::starlark_value) generates this, as the nominal type
-    /// of the representation, unless the block overrides it.
-    fn get_type_starlark_repr() -> Ty;
-
-    /// Get the members associated with this type, accessible via `this_type.x`.
-    /// These members will have `dir`/`getattr`/`hasattr` properly implemented,
-    /// so it is the preferred way to go if possible.
-    ///
-    /// `#[starlark_module]` creates a [`MethodsStatic`](crate::environment::MethodsStatic)
-    /// named after the initializer function. Attributes and methods can be attached
-    /// to a value with that generated static:
+    /// [`#[starlark_value]`](crate::values::starlark_value) sets it, from the functions of
+    /// the block that are marked as a method or an attribute:
     ///
     /// ```ignore
-    /// #[starlark_module]
-    /// fn foo_methods(builder: &mut MethodsBuilder) {
-    ///     #[starlark(attribute)]
-    ///     fn name<'v>(this: &'v Foo) -> starlark::Result<&'v str> {
-    ///         Ok(this.name.as_str())
-    ///     }
-    /// }
-    ///
     /// #[starlark_value(type = "foo")]
     /// impl<'v> StarlarkValue<'v> for Foo {
-    ///     fn get_methods() -> Option<&'static Methods> {
-    ///         Some(FOO_METHODS_STATICS.methods())
+    ///     /// The name.
+    ///     #[starlark(attribute)]
+    ///     fn name(this: &'v Self) -> starlark::Result<&'v str> {
+    ///         Ok(this.name.as_str())
+    ///     }
+    ///
+    ///     /// The name, `n` times.
+    ///     #[starlark(method)]
+    ///     fn repeat(this: &Self, #[starlark(default = 2)] n: u32) -> starlark::Result<String> {
+    ///         Ok(this.name.repeat(n as usize))
     ///     }
     /// }
     /// ```
     ///
-    /// The generated `FOO_METHODS_STATICS` already owns the method table; do not
-    /// also register the initializer with [`methods_static!`](crate::methods_static).
+    /// Members that are declared apart from the block are a
+    /// [`MemberTable`](crate::environment::MemberTable), which the block names with
+    /// `methods = TABLE`; a type can have both.
+    ///
+    /// The vtable holds the table, and a lookup of `x.name` reads it from there, without a
+    /// call. A type whose members are declared in crates that depend on its own names a
+    /// [`LateMemberTable`](crate::environment::LateMemberTable) the same way.
+    ///
     /// When migrating from `StarlarkAttrs`, remove field-level `#[starlark(skip)]`
     /// and `#[starlark(clone)]` attributes. Omit getters for skipped fields, and
     /// return borrowed or preallocated values instead of cloning expensive fields.
-    fn get_methods() -> Option<&'static Methods>
-    where
-        Self: Sized,
-    {
-        None
-    }
+    const MEMBERS: Option<crate::environment::MemberTableRef<Self>> = None;
+
+    /// The type's constructor, the function that `#[starlark(constructor)]` marks in the
+    /// block: what calling the type runs. [`#[starlark_value]`](crate::values::starlark_value)
+    /// sets it.
+    #[doc(hidden)]
+    const CONSTRUCTOR: Option<crate::values::function::NativeConstructor> = None;
+
+    /// The predicate types the type is a member of, in the order of the functions of the
+    /// block that are marked `#[starlark(implements = ..)]`.
+    /// [`#[starlark_value]`](crate::values::starlark_value) sets it.
+    #[doc(hidden)]
+    const PREDICATES: &'static [Predicate] = &[];
+
+    /// The type's documentation. [`#[starlark_value]`](crate::values::starlark_value) sets it
+    /// from the doc comment of the block:
+    ///
+    /// ```ignore
+    /// /// A label of a target.
+    /// #[starlark_value(type = "TargetLabel")]
+    /// impl<'v> StarlarkValue<'v> for StarlarkTargetLabel {}
+    /// ```
+    const DOCS: Option<&'static str> = None;
 
     /// Return the documentation for this value.
     ///
@@ -336,24 +372,39 @@ pub trait StarlarkType<'v>: 'v + ProvidesStaticType<'v> + Debug + Display + Size
     where
         Self: Sized,
     {
-        let ty = Self::typechecker_ty(this).unwrap_or_else(|| Self::get_type_starlark_repr());
         DocItem::Member(DocMember::Property(DocProperty {
             docs: None,
-            typ: ty,
+            typ: Self::value_ty(this),
         }))
     }
 
-    /// Type of this instance for typechecker.
-    /// Note this can be more precise than generic type.
-    fn typechecker_ty(_this: Self::Get) -> Option<Ty> {
-        // TODO(nga): replace with `Self::get_type_starlark_repr()`
-        //   when it gets implemented properly.
-        None
+    /// The type of this value: what [`Ty::of_value`] says of it.
+    ///
+    /// By default it is the type of every value of this Rust type,
+    /// [`starlark_type_repr`](StarlarkTypeExpr::starlark_type_repr). A type overrides this
+    /// where one value says more than that. There are three such cases.
+    ///
+    /// - A value that defines a signature or a type once it is evaluated: a `def`, a native
+    ///   function, a rule, a record type, an enum type, a provider's type object. Its type is
+    ///   what calling it takes and gives. The checker cannot know that from the Rust type; it
+    ///   has to read it off the value, which is why a module's globals are typed from here.
+    /// - A value of a type that such a definition made: a record is of its record type.
+    /// - A value whose type is its contents: a struct has its fields.
+    fn value_ty(_this: Self::Get) -> Ty {
+        Self::starlark_type_repr()
     }
 
     /// Evaluate this value as a type expression. Basically, `eval_type(this)`.
     #[doc(hidden)]
     fn eval_type(_this: Self::Get) -> Option<Ty> {
+        None
+    }
+
+    /// The user-defined type this value is of, for a Rust type whose values belong to types
+    /// that a Starlark program defines: a record is of its record type, an enum value of its
+    /// enum type. It is what the run-time check of such a type reads.
+    #[doc(hidden)]
+    fn type_instance_id(_this: Self::Get) -> Option<TypeInstanceId> {
         None
     }
 
@@ -375,7 +426,12 @@ pub trait StarlarkType<'v>: 'v + ProvidesStaticType<'v> + Debug + Display + Size
         // Rust won't return Err when writing to a String, so safe unwrap
         // The representation's `Display`. `Value`'s own `Display` is this behind the guard
         // against cycles, which the caller of this method already holds.
-        write!(collector, "{}", this.into().get_ref().as_display()).unwrap()
+        write!(
+            collector,
+            "{}",
+            this.into().handle().to_value().get_ref().as_display()
+        )
+        .unwrap()
     }
 
     /// Invoked to print `repr` when a cycle is the object stack is detected.
@@ -391,8 +447,8 @@ pub trait StarlarkType<'v>: 'v + ProvidesStaticType<'v> + Debug + Display + Size
     }
 
     /// String used when printing call stack. `repr(self)` by default.
-    fn name_for_call_stack(_this: Self::Get, me: Value<'v>) -> String {
-        me.to_repr()
+    fn name_for_call_stack(this: Self::Get) -> String {
+        this.into().handle().to_value().to_repr()
     }
 
     /// Convert self to a boolean, as returned by the bool() function.
@@ -479,7 +535,7 @@ pub trait StarlarkType<'v>: 'v + ProvidesStaticType<'v> + Debug + Display + Size
     ///
     /// * The operand is any [`UnpackValue`](crate::values::UnpackValue): `&Self` for a type
     ///   with one representation; for a type with several, `Self`, the view, or a reference
-    ///   the type is read through, such as [`&ListRef`](crate::values::list::ListRef); a union
+    ///   the type is read through, such as `&str`; a union
     ///   such as `Either<&Self, &str>`.
     /// * The result is `bool`, or `starlark::Result<bool>` for a body that compares the values
     ///   it contains.
@@ -518,13 +574,10 @@ pub trait StarlarkType<'v>: 'v + ProvidesStaticType<'v> + Debug + Display + Size
     /// Directly invoke a function.
     /// The number of `named` and `names` arguments are guaranteed to be equal.
     ///
-    /// # Parameters
-    ///
-    /// * `me` - `self` as the [`Value`] it is stored in, for putting on the call stack or in
-    ///   other values.
+    /// A body that puts the function itself on the call stack or into another value takes it
+    /// as a receiver that is the value: `this: ValueOf<'v, Self>`, or `ValueTyped<'v, Self>`.
     fn invoke(
         _this: Self::Get,
-        _me: Value<'v>,
         _args: &Arguments<'v, '_>,
         _eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
@@ -591,6 +644,28 @@ pub trait StarlarkType<'v>: 'v + ProvidesStaticType<'v> + Debug + Display + Size
     /// 'banana'[4::-2] == 'nnb'  # Select one element out of 2 in reverse order, starting at index 4
     /// # "#);
     /// ```
+    ///
+    /// # In a `#[starlark_value]` block
+    ///
+    /// The method is written with the three bounds it takes and what it returns, as
+    /// [`at`](Self::at) is with its index, and may leave out the heap the same way. A bound
+    /// that is left out is `None`, as `xs[1:]` is `xs[1:None]`, so the type of a bound is one
+    /// that takes `None`:
+    ///
+    /// ```ignore
+    /// fn slice(
+    ///     this: &Self,
+    ///     start: NoneOr<i32>,
+    ///     stop: NoneOr<i32>,
+    ///     stride: NoneOr<i32>,
+    /// ) -> starlark::Result<Self> {
+    ///     ..
+    /// }
+    /// ```
+    ///
+    /// [`#[starlark_value]`](crate::values::starlark_value) derives this method from it. A
+    /// value that is not of a bound's type is the error of a conversion that expected one
+    /// ("Expected `None | int`, but got ..").
     fn slice(
         _this: Self::Get,
         _start: Option<Value<'v>>,
@@ -633,7 +708,7 @@ pub trait StarlarkType<'v>: 'v + ProvidesStaticType<'v> + Debug + Display + Size
     /// So implementations of iterators may acquire mutation lock in `iterate`,
     /// assume that it is held in `iter_next`, and release it in `iter_stop`.
     /// Obviously, there are no such guarantees if these functions are called directly.
-    unsafe fn iterate(this: Self::Get, _me: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    unsafe fn iterate(this: Self::Get, heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(heap
             .alloc_tuple(&Self::iterate_collect(this, heap)?)
             .to_value())
@@ -1108,7 +1183,7 @@ pub trait StarlarkType<'v>: 'v + ProvidesStaticType<'v> + Debug + Display + Size
     }
 }
 
-/// [`FrozenHeap::alloc_simple`]: crate::values::FrozenHeap::alloc_simple
+/// [`FrozenHeap::alloc_simple_typed`]: crate::values::FrozenHeap::alloc_simple_typed
 pub trait StarlarkValue<'v>:
     'v + ProvidesStaticType<'v> + Allocative + Debug + Display + Serialize + Sized
 {
@@ -1119,7 +1194,7 @@ pub trait StarlarkValue<'v>:
     /// member of, and how a value of this representation is used as one.
     type Type: StarlarkType<'v> + Memberships<'v, Self>;
 
-    /// This value as its type's [`Get`](StarlarkType::Get): what [`get`](StarlarkType::get)
+    /// This value as its type's [`Get`](StarlarkTypeExpr::Get): what [`get`](StarlarkTypeExpr::get)
     /// gives for a value of this representation, for a caller that already knows the
     /// representation. That is the handle itself for a type with one representation, and the
     /// type's view of this representation for a type with several.
@@ -1127,7 +1202,7 @@ pub trait StarlarkValue<'v>:
     /// [`#[starlark_value]`](crate::values::starlark_value) writes this, except for a type
     /// that writes its own `Get` and for a representation whose type is not a view that
     /// `#[derive(StarlarkRepresentations)]` wrote; those write it by hand.
-    fn get_typed(this: ValueTyped<'v, Self>) -> <Self::Type as StarlarkType<'v>>::Get;
+    fn get_typed(this: ValueTyped<'v, Self>) -> <Self::Type as StarlarkTypeExpr<'v>>::Get;
 
     /// [`StarlarkType::TYPE`] of [`Type`](Self::Type), for code generic over representations.
     const TYPE: &'static str = <Self::Type as StarlarkType<'v>>::TYPE;
@@ -1135,16 +1210,6 @@ pub trait StarlarkValue<'v>:
     /// [`StarlarkType::get_type_value_static`] of [`Type`](Self::Type).
     fn get_type_value_static() -> StringValue<'static> {
         <Self::Type as StarlarkType<'v>>::get_type_value_static()
-    }
-
-    /// [`StarlarkType::get_type_starlark_repr`] of [`Type`](Self::Type).
-    fn get_type_starlark_repr() -> Ty {
-        <Self::Type as StarlarkType<'v>>::get_type_starlark_repr()
-    }
-
-    /// [`StarlarkType::get_methods`] of [`Type`](Self::Type).
-    fn get_methods() -> Option<&'static Methods> {
-        <Self::Type as StarlarkType<'v>>::get_methods()
     }
 
     /// [`StarlarkType::attr_ty`] of [`Type`](Self::Type).
@@ -1166,26 +1231,5 @@ pub trait StarlarkValue<'v>:
     #[doc(hidden)]
     fn is_special(_private: Private) -> bool {
         false
-    }
-
-    /// Whether `value` is of the type this value denotes, for the representations of `type`.
-    ///
-    /// This lives on the representation rather than on [`StarlarkType`]: it runs on every runtime
-    /// type check, and a representation of `type` is monomorphised over its matcher, so here the
-    /// matcher is called statically where the view of `type` could only call it dynamically.
-    #[doc(hidden)]
-    fn type_matches_value(&self, _value: Value<'v>, _private: Private) -> bool {
-        unreachable!("`type_matches_value` should only be called on special types")
-    }
-
-    /// This value as a compiled type, for the representations of `type`; `None` for a value of
-    /// any other type.
-    ///
-    /// This lives on the representation rather than on [`StarlarkType`]: a representation of
-    /// `type` is generic over its matcher, and only it can erase the matcher. The view of
-    /// `type` is made from a `Value` and does not know which matcher it has.
-    #[doc(hidden)]
-    fn as_type_compiled_dyn(&'v self, _private: Private) -> Option<&'v dyn TypeCompiledDyn> {
-        None
     }
 }

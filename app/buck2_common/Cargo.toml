@@ -28,6 +28,7 @@ buck2_wrapper_common.workspace = true
 bytes.workspace = true
 compact_str.workspace = true
 ctor.workspace = true
+dashmap.workspace = true
 derivative.workspace = true
 derive_more.workspace = true
 dice.workspace = true
@@ -35,6 +36,7 @@ dice_futures.workspace = true
 digest.workspace = true
 dirs.workspace = true
 dupe.workspace = true
+embed.workspace = true
 fbinit.workspace = true
 futures.workspace = true
 globset.workspace = true
@@ -68,6 +70,9 @@ variant_name.workspace = true
 assert_matches.workspace = true
 indoc.workspace = true
 test-case.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+tikv-jemalloc-ctl.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 buck2_process_kill.workspace = true

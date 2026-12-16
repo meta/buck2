@@ -84,6 +84,7 @@ pub(crate) fn to_project_json(
         queried_proc_macros: proc_macros,
         resolved_deps: target_map,
         aliases: _,
+        sysroot: _,
     } = expanded_and_resolved;
 
     let target_index = merge_unit_test_targets(target_map);
@@ -256,6 +257,7 @@ pub(crate) fn to_project_json(
             display_name: Some(info.display_name()),
             root_module,
             edition,
+            version: info.version(),
             deps,
             is_workspace_member,
             source: Some(Source {
@@ -590,6 +592,9 @@ impl Buck {
 
     pub(crate) fn resolve_sysroot_src(&self) -> Result<Option<PathBuf>, anyhow::Error> {
         let mut command = self.command(["audit", "config"]);
+        if let Some(mode) = &self.mode {
+            command.arg(mode);
+        }
         command.args(["--json", "--", "rust.sysroot_src_path"]);
         command
             .stderr(Stdio::null())
@@ -696,6 +701,10 @@ impl Buck {
         targets: &[Target],
         universe_targets: &[Target],
     ) -> anyhow::Result<FxHashMap<Target, AliasedTargetInfo>> {
+        if targets.is_empty() {
+            return Ok(FxHashMap::default());
+        }
+
         let mut alias_map = self.query_aliased_dependencies(targets, universe_targets)?;
 
         info!("resolving aliased targets");

@@ -76,6 +76,8 @@ def build_junit_test(
 ) -> ExternalRunnerTestInfo:
     java_test_toolchain = ctx.attrs._java_test_toolchain[JavaTestToolchainInfo]
     java_toolchain = ctx.attrs._java_toolchain[JavaToolchainInfo]
+    if not java_test_toolchain.generate_class_to_source_map:
+        tests_class_to_source_info = None
 
     java = ctx.attrs.java[RunInfo] if ctx.attrs.java else java_toolchain.java_for_tests
 
@@ -88,8 +90,16 @@ def build_junit_test(
     labels = ctx.attrs.labels or []
 
     packaging_deps = get_all_java_packaging_deps_tset(ctx, java_packaging_infos = [tests_java_packaging_info])
-    if "flatten_test_classpath" in labels:
-        classpath = _flat_classpath(ctx, packaging_deps, [java_test_toolchain.test_runner_library_jar], extra_classpath_entries)
+    flat_dir = None
+    flat_jar_paths = None
+    if ctx.attrs.flatten_classpath:
+        classpath, flat_dir, flat_jar_paths = _flat_classpath(
+            ctx,
+            packaging_deps,
+            [java_test_toolchain.test_runner_library_jar],
+            extra_classpath_entries,
+            need_jar_paths = tests_class_to_source_info != None,
+        )
     else:
         classpath = (
             [
@@ -114,6 +124,7 @@ def build_junit_test(
     uses_java8 = "run_with_java8" in labels
 
     relative_to = {"relative_to": ctx.label.cell_root} if run_from_cell_root else {}
+    flat_hidden_inputs = [flat_dir] + ([ctx.attrs.unbundled_resources_root] if ctx.attrs.unbundled_resources_root else []) if flat_dir != None else None
 
     if uses_java8:
         # Java 8 does not support using argfiles, and these tests can have huge classpaths so we need another
@@ -128,14 +139,23 @@ def build_junit_test(
             cmd_args(
                 classpath_args_file,
                 format = "-Dbuck.classpath_file={}",
-                hidden = classpath_args,
+                hidden = flat_hidden_inputs if flat_hidden_inputs != None else classpath_args,
             )
         )
     else:
         # Java 9+ supports argfiles, so just write the classpath to an argsfile. "FileClassPathRunner" will delegate
         # immediately to the junit test runner.
         classpath_args = cmd_args("-classpath", cmd_args(classpath, delimiter = get_path_separator_for_exec_os(ctx)), **relative_to)
-        cmd.append(at_argfile(actions = ctx.actions, name = "classpath_args_file", args = classpath_args))
+        if flat_hidden_inputs != None:
+            classpath_args_file = ctx.actions.write(
+                "classpath_args_file",
+                classpath_args,
+                with_inputs = bool(ctx.attrs.unbundled_resources_root),
+                has_content_based_path = False,
+            )
+            cmd.append(cmd_args(classpath_args_file, format = "@{}", hidden = flat_hidden_inputs))
+        else:
+            cmd.append(at_argfile(actions = ctx.actions, name = "classpath_args_file", args = classpath_args))
 
     if ctx.attrs.test_type == "junit5":
         cmd.extend(java_test_toolchain.junit5_test_runner_main_class_args)
@@ -187,6 +207,7 @@ def build_junit_test(
             java_toolchain = java_toolchain,
             relative_to = ctx.label.cell_root if run_from_cell_root else None,
             deps = [tests_class_to_source_info],
+            jar_paths = flat_jar_paths,
         )
         if run_from_cell_root:
             transitive_class_to_src_map = cmd_args(transitive_class_to_src_map, relative_to = ctx.label.cell_root)
@@ -219,11 +240,19 @@ def build_junit_test(
     return test_info
 
 def _flat_classpath(
-    ctx: AnalysisContext, packaging_deps: TransitiveSet | None, leading_entries: list[Artifact], extra_classpath_entries: list[Artifact]
-) -> list[Artifact]:
+    ctx: AnalysisContext,
+    packaging_deps: TransitiveSet | None,
+    leading_entries: list[Artifact],
+    extra_classpath_entries: list[Artifact],
+    need_jar_paths: bool = True,
+) -> (list[cmd_args], Artifact, Artifact | None):
     # Remote execution lays out an action's inputs one directory at a time, and each jar
     # brings several directories of its own. One directory of copies keeps the same jars,
-    # in the same order, behind a single directory.
+    # in the same order, behind a single directory. Entries are rendered as formatted paths
+    # under `flat` with `ignore_artifacts = True`, and `flat` is carried as a single hidden
+    # input, to avoid allocating one projected artifact per jar. The original jars are not
+    # inputs of the test, so when `need_jar_paths` is set the third value maps each original
+    # jar path to its copy, one tab-separated pair per line.
     jars = list(leading_entries)
     if packaging_deps:
         jars.extend([dep.jar for dep in packaging_deps.traverse(ordering = "bfs") if dep.jar])
@@ -232,7 +261,15 @@ def _flat_classpath(
     entries = {"{}_{}".format(i, jar.basename): jar for i, jar in enumerate(jars)}
 
     flat = ctx.actions.copied_dir("flat_classpath", entries, has_content_based_path = False)
-    return [flat.project(name) for name in entries]
+    flat_entries = [cmd_args(flat, format = "{}/" + name, ignore_artifacts = True) for name in entries]
+    jar_paths = None
+    if need_jar_paths:
+        jar_paths = ctx.actions.write(
+            "flat_classpath_jar_paths.txt",
+            [cmd_args(jar, flat_entry, delimiter = "\t") for jar, flat_entry in zip(entries.values(), flat_entries)],
+            has_content_based_path = False,
+        )
+    return flat_entries, flat, jar_paths
 
 def _get_native_libs_env(ctx: AnalysisContext) -> dict:
     if not ctx.attrs.use_cxx_libraries:
@@ -366,6 +403,7 @@ java_test = prelude_rule(
             ),
         }
         | jvm_common.test_env()
+        | jvm_common.flatten_classpath()
         | jvm_common.abi_generation_mode()
         | {
             "deps_query": attrs.option(attrs.query(), default = None),

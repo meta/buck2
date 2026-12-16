@@ -29,7 +29,6 @@ use crate::metadata::key::MetadataKeyRef;
 use crate::modifiers::CfgModifiers;
 use crate::nodes::unconfigured::TargetNodeRef;
 use crate::rule_type::RuleType;
-use crate::super_package::SuperPackage;
 
 /// Trait for configuration constructor functions.
 /// The output of invoking these functions is a PlatformInfo
@@ -124,7 +123,6 @@ pub trait CfgConstructorCalculationImpl: Send + Sync + 'static {
         &self,
         ctx: &mut DiceComputations<'_>,
         target: TargetNodeRef<'_>,
-        super_package: &SuperPackage,
         cfg: ConfigurationData,
         modifiers: CfgConstructorModifiers,
         rule_name: &RuleType,

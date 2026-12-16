@@ -147,9 +147,8 @@ impl<T: LabeledNode> Graph<T> {
     ///
     /// Resulting graph have node indices assigned non-deterministically.
     ///
-    /// With `allow_partial_graph`, a node that fails to load (or whose
-    /// children cannot be enumerated) is skipped instead of aborting and the
-    /// returned graph omits those nodes and any edges pointing at them.
+    /// With `allow_partial_graph`, unloadable nodes and edges to them are omitted.
+    /// A failed child enumeration keeps its node and the children emitted before the error.
     pub(crate) async fn build(
         nodes: &impl AsyncNodeLookup<T>,
         root: impl IntoIterator<Item = T::Key>,
@@ -166,8 +165,9 @@ impl<T: LabeledNode> Graph<T> {
 
         // Map from node to parent node.
         let mut visited: VecAsMap<Option<u32>> = VecAsMap::default();
+        let successors = &successors;
         let mut push = |queue: &mut FuturesUnordered<_>,
-                        target_ref: &T::Key,
+                        target_ref: T::Key,
                         target_index: u32,
                         parent: Option<u32>,
                         requester: Option<&T::Key>| {
@@ -177,11 +177,22 @@ impl<T: LabeledNode> Graph<T> {
 
             visited.insert(target_index, parent);
 
-            let target_ref = target_ref.clone();
             let requester = requester.cloned();
 
             queue.push(async move {
-                let result = nodes.get_from(&target_ref, requester.as_ref()).await;
+                let result = match nodes.get_from(&target_ref, requester.as_ref()).await {
+                    Ok(node) => {
+                        let mut children = Vec::new();
+                        let expansion = successors
+                            .for_each_child(&node, &mut |child: &T::Key| {
+                                children.push(child.clone());
+                                Ok(())
+                            })
+                            .await;
+                        Ok((node, children, expansion))
+                    }
+                    Err(e) => Err(e),
+                };
                 (target_index, result)
             })
         };
@@ -190,7 +201,7 @@ impl<T: LabeledNode> Graph<T> {
 
         for target in root {
             let index = graph.get_or_create_node(&target);
-            push(&mut queue, &target, index, None, None);
+            push(&mut queue, target, index, None, None);
         }
 
         // TODO(cjhopman): FuturesOrdered/Unordered interacts poorly with tokio cooperative scheduling
@@ -198,29 +209,27 @@ impl<T: LabeledNode> Graph<T> {
         // solution there exists.
         while let Some((target_index, node)) = tokio::task::unconstrained(queue.next()).await {
             let result: buck2_error::Result<_> = try {
-                let node = node?;
+                let (node, children, expansion) = node?;
 
                 graph.insert(target_index, node.clone());
 
-                successors
-                    .for_each_child(&node, &mut |child: &T::Key| {
-                        let child_index = graph.get_or_create_node(child);
-                        graph
-                            .nodes
-                            .get_mut(target_index)
-                            .unwrap()
-                            .children
-                            .push(child_index);
-                        push(
-                            &mut queue,
-                            child,
-                            child_index,
-                            Some(target_index),
-                            Some(node.node_key()),
-                        );
-                        Ok(())
-                    })
-                    .await?;
+                for child in children {
+                    let child_index = graph.get_or_create_node(&child);
+                    graph
+                        .nodes
+                        .get_mut(target_index)
+                        .unwrap()
+                        .children
+                        .push(child_index);
+                    push(
+                        &mut queue,
+                        child,
+                        child_index,
+                        Some(target_index),
+                        Some(node.node_key()),
+                    );
+                }
+                expansion?;
                 graph
                     .nodes
                     .get_mut(target_index)

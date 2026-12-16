@@ -40,8 +40,9 @@ use starlark_syntax::fast_string::CharIndex;
 use starlark_syntax::fast_string::StrIndices;
 
 use crate as starlark;
+use crate::__derive_refs::behaviour::operand_type_error;
 use crate::collections::aligned_padded_str::AlignedPaddedStr;
-use crate::environment::Methods;
+use crate::eval::Evaluator;
 use crate::private::Private;
 use crate::values::Freeze;
 use crate::values::FreezeResult;
@@ -49,13 +50,15 @@ use crate::values::Freezer;
 use crate::values::Heap;
 use crate::values::StarlarkValue;
 use crate::values::StringValue;
-use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueError;
+use crate::values::ValueOf;
+use crate::values::ValueTyped;
 use crate::values::index::apply_slice;
 use crate::values::none::NoneOr;
 use crate::values::string::interpolation;
 use crate::values::string::repr::string_repr;
+use crate::values::unpack_then;
 
 /// The result of calling `type()` on strings.
 pub const STRING_TYPE: &str = "string";
@@ -227,10 +230,38 @@ impl Display for StarlarkStr {
     }
 }
 
-starlark::methods_static!(STRING_METHODS = crate::values::types::string::methods::string_methods);
-
-#[starlark_value(type = STRING_TYPE)]
+#[starlark_value(type = STRING_TYPE, methods = crate::values::types::string::methods::STRING_METHODS)]
 impl<'v> StarlarkValue<'v> for StarlarkStr {
+    /// [str](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#str
+    /// ): formats its argument as a string.
+    ///
+    /// If x is a string, the result is x (without quotation).
+    /// All other strings, such as elements of a list of strings, are
+    /// double-quoted.
+    ///
+    /// ```
+    /// # starlark::assert::all_true(r#"
+    /// str(1)                          == '1'
+    /// str("x")                        == 'x'
+    /// str([1, "x"])                   == "[1, \"x\"]"
+    /// # "#);
+    /// ```
+    #[starlark(constructor, speculative_exec_safe)]
+    fn str(
+        #[starlark(require = pos)] a: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> anyhow::Result<StringValue<'v>> {
+        if let Some(a) = StringValue::new(a) {
+            return Ok(a);
+        }
+        let mut s = eval.string_pool.alloc();
+        a.collect_str(&mut s);
+        let r = eval.heap().alloc_str(&s);
+        eval.string_pool.release(s);
+        Ok(r)
+    }
+
     fn is_special(_: Private) -> bool
     where
         Self: Sized,
@@ -238,119 +269,138 @@ impl<'v> StarlarkValue<'v> for StarlarkStr {
         true
     }
 
-    fn get_methods() -> Option<&'static Methods> {
-        Some(STRING_METHODS.methods())
-    }
-
-    fn collect_repr(&self, buffer: &mut String) {
+    fn collect_repr(this: &Self, buffer: &mut String) {
         // String repr() is quite hot, so optimise it
-        string_repr(self, buffer)
+        string_repr(this, buffer)
     }
 
-    fn collect_str(&self, buffer: &mut String) {
-        buffer.push_str(self.as_str())
+    fn collect_str(this: &Self, buffer: &mut String) {
+        buffer.push_str(this.as_str())
     }
 
-    fn to_bool(&self) -> bool {
-        !self.is_empty()
+    fn to_bool(this: &Self) -> bool {
+        !this.is_empty()
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
         // Don't defer to str because we cache the Hash in StarlarkStr
-        hasher.write_u32(self.get_hash().get());
+        hasher.write_u32(this.get_hash().get());
     }
 
-    fn get_hash(&self, _private: Private) -> crate::Result<StarlarkHashValue> {
-        Ok(self.get_hash())
+    fn get_hash(this: &Self, _private: Private) -> crate::Result<StarlarkHashValue> {
+        Ok(this.get_hash())
     }
 
-    fn equals(&self, other: &Self) -> bool {
-        self == other
+    fn equals(this: &Self, other: &Self) -> bool {
+        this == other
     }
 
-    fn compare(&self, other: &Self) -> Ordering {
-        self.as_str().cmp(other.as_str())
+    fn compare(this: &Self, other: &Self) -> Ordering {
+        this.as_str().cmp(other.as_str())
     }
 
-    fn at(&self, index: i32) -> crate::Result<char> {
+    fn at(this: &Self, index: i32) -> crate::Result<char> {
         // This method is disturbingly hot. Use the logic from `convert_index`,
         // but modified to be UTF8 string friendly.
         if index >= 0 {
-            match fast_string::at(self, CharIndex(index as usize)) {
+            match fast_string::at(this, CharIndex(index as usize)) {
                 None => Err(ValueError::IndexOutOfBound(index).into()),
                 Some(c) => Ok(c),
             }
         } else {
-            let len_chars = fast_string::len(self);
+            let len_chars = fast_string::len(this);
             let ind = CharIndex(index.unsigned_abs() as usize); // Index from the end, minimum of 1
             if ind > len_chars {
                 Err(ValueError::IndexOutOfBound(index).into())
-            } else if len_chars.0 == self.len() {
+            } else if len_chars.0 == this.len() {
                 // We are a 7bit ASCII string, so take the fast-path
-                Ok(self.as_bytes()[(len_chars - ind).0] as char)
+                Ok(this.as_bytes()[(len_chars - ind).0] as char)
             } else {
-                Ok(fast_string::at(self, len_chars - ind).unwrap())
+                Ok(fast_string::at(this, len_chars - ind).unwrap())
             }
         }
     }
 
-    fn length(&self) -> i32 {
-        fast_string::len(self).0 as i32
+    fn length(this: &str) -> i32 {
+        fast_string::len(this).0 as i32
     }
 
-    fn is_in(&self, other: &str) -> bool {
-        fast_string::contains(self, other)
+    fn is_in(this: &str, other: &str) -> bool {
+        fast_string::contains(this, other)
     }
 
+    // In the trait's own form, and not with bounds typed `NoneOr<i32>` as the other sequences
+    // write theirs. Typed, `s[1:3]` is 18 instructions more and `s[:]` 8, with the crate as
+    // one codegen unit: all three bounds are converted before the body runs, a bound is
+    // tested for `None` before it is tested for an integer, and the body then tells again
+    // which bounds were left out. Here a bound is converted where the fast path first needs
+    // it, and one that is not an integer is looked at out of line.
     fn slice(
-        &self,
+        this: &Self,
         start: Option<Value<'v>>,
         stop: Option<Value<'v>>,
         stride: Option<Value<'v>>,
         heap: Heap<'v>,
     ) -> crate::Result<Value<'v>> {
-        let s = self;
-        if matches!(stride, Some(stride) if stride.unpack_i32() != Some(1)) {
-            // The stride case is super rare and super complex, so let's do something inefficient but safe
-            let xs = s.chars().collect::<Vec<_>>();
-            let xs = apply_slice(&xs, start, stop, stride)?;
-            return Ok(heap.alloc(xs.into_iter().collect::<String>()).to_value());
-        }
-
-        #[inline(always)]
-        fn start_stop_to_none_or(v: Option<Value>) -> crate::Result<NoneOr<i32>> {
-            match v {
-                None => Ok(NoneOr::None),
-                Some(v) => Ok(NoneOr::Other(i32::unpack_value_err(v)?)),
+        /// A bound that is not an integer: `None` is a bound that is left out, and anything
+        /// else is not a bound.
+        #[cold]
+        #[inline(never)]
+        fn none_or_not_a_bound(bound: Value) -> crate::Result<Option<i32>> {
+            if bound.is_none() {
+                Ok(None)
+            } else {
+                Err(operand_type_error::<NoneOr<i32>>(bound))
             }
         }
 
-        let (start, stop) = (start_stop_to_none_or(start)?, start_stop_to_none_or(stop)?);
+        #[inline(always)]
+        fn bound(bound: Option<Value>) -> crate::Result<Option<i32>> {
+            match bound {
+                None => Ok(None),
+                Some(bound) => unpack_then(
+                    bound,
+                    |bound: i32| Ok(Some(bound)),
+                    || none_or_not_a_bound(bound),
+                    Err,
+                ),
+            }
+        }
 
-        match fast_string::convert_str_indices(self, start.into_option(), stop.into_option()) {
+        if matches!(stride, Some(stride) if stride.unpack_i32() != Some(1)) {
+            // The stride case is super rare and super complex, so let's do something inefficient but safe
+            let xs = this.chars().collect::<Vec<_>>();
+            let xs = apply_slice(&xs, bound(start)?, bound(stop)?, bound(stride)?)?;
+            return Ok(heap.alloc(xs.into_iter().collect::<String>()).to_value());
+        }
+
+        match fast_string::convert_str_indices(this, bound(start)?, bound(stop)?) {
             Some(StrIndices { haystack, .. }) => Ok(heap.alloc_str(haystack).to_value()),
             None => Ok(heap.alloc_str("").to_value()),
         }
     }
 
-    fn add(&self, other: StringValue<'v>, heap: Heap<'v>) -> StringValue<'v> {
-        if self.is_empty() {
+    fn add(this: ValueTyped<'v, Self>, other: StringValue<'v>, heap: Heap<'v>) -> StringValue<'v> {
+        let other_str = other.as_str();
+        if this.is_empty() {
             other
+        } else if other_str.is_empty() {
+            ValueOf::from_representation(this)
         } else {
-            heap.alloc_str_concat(self, other.as_str())
+            heap.alloc_str_concat(&this, other_str)
         }
     }
 
-    fn mul(&self, times: i32) -> String {
-        self.repeated(times)
+    fn mul(this: &Self, times: i32) -> String {
+        this.repeated(times)
     }
 
-    fn rmul(&self, times: i32) -> String {
-        self.repeated(times)
+    fn rmul(this: &Self, times: i32) -> String {
+        this.repeated(times)
     }
 
-    fn percent(&self, other: Value<'v>) -> crate::Result<String> {
-        interpolation::percent(self, other)
+    fn percent(this: &Self, other: Value<'v>) -> crate::Result<String> {
+        interpolation::percent(this, other)
     }
 }
 
@@ -477,22 +527,27 @@ len("😿") == 1
     }
 
     #[test]
+    fn test_slice_bound_that_is_none() {
+        assert::all_true(
+            r#"
+"abcd"[None:2] == "ab"
+"abcd"[1:None] == "bcd"
+"abcd"[::None] == "abcd"
+"abcd"[None:None:-1] == "dcba"
+"#,
+        );
+        assert::fail(r#""abcd"["1":]"#, "Expected `None | int`, but got `string");
+    }
+
+    #[test]
     fn test_slice_string() {
         Heap::temp(|heap| {
             for example in EXAMPLES {
                 let s = heap.alloc_str(example).to_value();
                 for i in -5..=6 {
                     for j in -5..=6 {
-                        let start = if i == 6 {
-                            None
-                        } else {
-                            Some(Value::testing_new_int(i))
-                        };
-                        let stop = if j == 6 {
-                            None
-                        } else {
-                            Some(Value::testing_new_int(j))
-                        };
+                        let start = if i == 6 { None } else { Some(i) };
+                        let stop = if j == 6 { None } else { Some(j) };
                         // Compare list slicing (comparatively simple) to string slicing (complex unicode)
                         let res1 =
                             apply_slice(&example.chars().collect::<Vec<_>>(), start, stop, None)
@@ -500,7 +555,12 @@ len("😿") == 1
                                 .iter()
                                 .collect::<String>();
                         let res2 = s
-                            .slice(start, stop, None, heap)
+                            .slice(
+                                start.map(Value::testing_new_int),
+                                stop.map(Value::testing_new_int),
+                                None,
+                                heap,
+                            )
                             .unwrap()
                             .unpack_str()
                             .unwrap();
@@ -540,6 +600,20 @@ len("😿") == 1
 ("z" in "abc") == False
 "#,
         );
+    }
+
+    #[test]
+    fn test_add_empty_is_the_other_string() {
+        Heap::temp(|heap| {
+            let abc = heap.alloc_str("abc").to_value();
+            let empty = heap.alloc_str("").to_value();
+            // The method is called through the vtable: `Value::add` has its own case for two
+            // strings and does not get to it.
+            let abc_empty = abc.get_ref().add(empty, heap).unwrap().unwrap();
+            assert!(abc_empty.ptr_eq(abc));
+            let empty_abc = empty.get_ref().add(abc, heap).unwrap().unwrap();
+            assert!(empty_abc.ptr_eq(abc));
+        });
     }
 
     #[test]

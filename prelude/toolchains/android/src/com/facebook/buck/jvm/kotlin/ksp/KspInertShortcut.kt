@@ -200,8 +200,23 @@ private constructor(
       val appended = after?.removePrefix(reportBefore.orEmpty())
       val kspEntries = appended.orEmpty().lines().filter { it.isNotBlank() }
       val shortcutEntries = answer.depFile.orEmpty().lines().filter { it.isNotBlank() }
-      if (!kspEntries.containsAll(shortcutEntries)) {
-        problems.add("dependency file: the shortcut lists files KSP did not read")
+      val kspSet = kspEntries.toSet()
+      val unread = shortcutEntries.filterNot(kspSet::contains)
+      if (unread.isNotEmpty()) {
+        // Named by jar file name and entry, so that telemetry tells one cause from another.
+        val first = unread.first()
+        val named =
+            if ("!/" in first) {
+              first.substringBefore("!/").substringAfterLast('/') +
+                  "!/" +
+                  first.substringAfter("!/")
+            } else {
+              first.substringAfterLast('/')
+            }
+        problems.add(
+            "dependency file: the shortcut lists files KSP did not read " +
+                "(${unread.size} of ${shortcutEntries.size}, e.g. $named)",
+        )
       }
       depFile = "ksp ${kspEntries.size} shortcut ${shortcutEntries.size}"
     }

@@ -19,30 +19,56 @@
 
 use std::cmp;
 
-use starlark_derive::starlark_module;
+use starlark_derive::starlark_methods;
 use starlark_syntax::fast_string;
 use starlark_syntax::fast_string::StrIndices;
 use starlark_syntax::fast_string::convert_str_indices;
 
 use crate as starlark;
-use crate::environment::MethodsBuilder;
+use crate::collections::string_pool::with_scratch_string;
+use crate::environment::MemberTable;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
+use crate::values::Absent;
 use crate::values::Heap;
 use crate::values::StringValue;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::list::AllocList;
-use crate::values::list::ListType;
+use crate::values::list::StarlarkList;
 use crate::values::none::NoneOr;
+use crate::values::none::NoneType;
 use crate::values::string::StarlarkStr;
 use crate::values::string::dot_format;
-use crate::values::tuple::TupleType;
+use crate::values::tuple::StarlarkTuple;
 use crate::values::types::int::view::IntView;
 use crate::values::types::string::iter::iterate_chars;
 use crate::values::types::string::iter::iterate_codepoints;
 use crate::values::typing::iter::StarlarkIter;
+
+/// An iterator known to yield `len` more items, which lets a list of them be allocated at its
+/// final size without collecting them first.
+struct ExactLen<I> {
+    iter: I,
+    len: usize,
+}
+
+impl<I: Iterator> Iterator for ExactLen<I> {
+    type Item = I::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<I::Item> {
+        let item = self.iter.next()?;
+        self.len = self.len.saturating_sub(1);
+        Some(item)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len, Some(self.len))
+    }
+}
 
 // This does not exists in rust, split would cut the string incorrectly and
 // split_whitespace cannot take a n parameter.
@@ -102,7 +128,7 @@ fn rsplitn_whitespace(s: &str, maxsplit: usize) -> Vec<String> {
 #[derive(UnpackValue)]
 enum StringOrTuple<'v> {
     String(ValueOf<'v, StarlarkStr>),
-    Tuple(ValueOf<'v, TupleType<StarlarkStr>>),
+    Tuple(ValueOf<'v, StarlarkTuple<'v, StarlarkStr>>),
 }
 
 /// A letter with a case: upper, lower, or titlecase such as `ǅ`, which is neither but maps to
@@ -148,8 +174,8 @@ impl StripChars {
     }
 }
 
-#[starlark_module]
-pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
+#[starlark_methods]
+pub(crate) static STRING_METHODS: MemberTable<StarlarkStr> = {
     /// [string.elems](
     /// https://github.com/bazelbuild/starlark/blob/master/spec.md#string·elems
     /// ): returns an iterable of the bytes values of a string.
@@ -165,6 +191,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// list("Hello, 世界".elems()) == ["H", "e", "l", "l", "o", ",", " ", "世", "界"]
     /// # "#);
     /// ```
+    #[starlark(method)]
     fn elems<'v>(
         this: StringValue<'v>,
         heap: Heap<'v>,
@@ -184,7 +211,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "".capitalize() == ""
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn capitalize(this: &str) -> anyhow::Result<String> {
         let mut result = String::with_capacity(this.len());
         for (i, c) in this.chars().enumerate() {
@@ -215,6 +242,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// list("Hello, 世界".codepoints()) == [72, 101, 108, 108, 111, 44, 32, 19990, 30028]
     /// # "#);
     /// ```
+    #[starlark(method)]
     fn codepoints<'v>(
         this: StringValue<'v>,
         heap: Heap<'v>,
@@ -245,12 +273,12 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "hello, world!".count("o", 7, 12) == 1  # in "world"
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn count(
         this: &str,
         #[starlark(require = pos)] needle: &str,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<i32> {
         if let Some(StrIndices { haystack, .. }) =
             convert_str_indices(this, start.into_option(), end.into_option())
@@ -275,12 +303,12 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "hello".endswith("lo", 3) == True
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn endswith(
         this: &str,
         #[starlark(require = pos)] suffix: StringOrTuple,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<bool> {
         let haystack = match convert_str_indices(this, start.into_option(), end.into_option()) {
             Some(StrIndices { haystack, .. }) => haystack,
@@ -313,12 +341,12 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "bonbon".find("on", 2, 5) == -1
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn find(
         this: &str,
         #[starlark(require = pos)] needle: &str,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<i32> {
         if let Some(StrIndices { start, haystack }) =
             convert_str_indices(this, start.into_option(), end.into_option())
@@ -380,7 +408,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "Is {0!r} {0!s}?".format("heterological") == "Is \"heterological\" heterological?"
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn format<'v>(
         this: &str,
         args: &Arguments<'v, '_>,
@@ -414,12 +442,12 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "bonbon".index("on", 2, 5)    # error: not found
     /// # "#, "not found");
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn index(
         this: &str,
         #[starlark(require = pos)] needle: &str,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<i32> {
         if let Some(StrIndices { start, haystack }) =
             convert_str_indices(this, start.into_option(), end.into_option())
@@ -449,7 +477,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "Catch-22".isalnum() == False
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn isalnum(this: &str) -> anyhow::Result<bool> {
         if this.is_empty() {
             return Ok(false);
@@ -476,7 +504,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "".isalpha() == False
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn isalpha(this: &str) -> anyhow::Result<bool> {
         if this.is_empty() {
             return Ok(false);
@@ -503,7 +531,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "".isdigit() == False
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn isdigit(this: &str) -> anyhow::Result<bool> {
         if this.is_empty() {
             return Ok(false);
@@ -530,7 +558,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "123".islower() == False
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn islower(this: &str) -> anyhow::Result<bool> {
         let mut result = false;
         for c in this.chars() {
@@ -557,7 +585,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "".isspace() == False
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn isspace(this: &str) -> anyhow::Result<bool> {
         if this.is_empty() {
             return Ok(false);
@@ -586,7 +614,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "123".istitle() == False
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn istitle(this: &str) -> anyhow::Result<bool> {
         // Upper and titlecase letters may only follow uncased characters, lowercase letters only
         // cased ones, and there must be at least one cased letter.
@@ -626,7 +654,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "123".isupper() == False
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn isupper(this: &str) -> anyhow::Result<bool> {
         let mut result = false;
         for c in this.chars() {
@@ -651,7 +679,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "Hello, World!".lower() == "hello, world!"
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn lower(this: &str) -> anyhow::Result<String> {
         Ok(this.to_lowercase())
     }
@@ -673,7 +701,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "a".join("ctmrn".elems()) == "catamaran"
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn join<'v>(
         this: &str,
         #[starlark(require = pos)] to_join: ValueOf<'v, StarlarkIter<StarlarkStr>>,
@@ -684,7 +712,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
             StringValue::unpack_named_param(x, "to_join")
         }
 
-        let mut it = to_join.to_value().iterate(heap)?;
+        let mut it = to_join.iterate(heap)?;
         match it.next() {
             None => Ok(StringValue::default()),
             Some(x1) => {
@@ -707,17 +735,17 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
                             cmp::max(s1.len(), s2.len()).saturating_mul(n - 2),
                             MAX_GUESS,
                         );
-                        let mut r = String::with_capacity(
-                            s1.len() + s2.len() + this.len() * (n - 1) + guess + 20,
-                        );
-                        r.push_str(s1);
-                        r.push_str(this);
-                        r.push_str(s2);
-                        for x in it {
+                        with_scratch_string(|r| {
+                            r.reserve(s1.len() + s2.len() + this.len() * (n - 1) + guess + 20);
+                            r.push_str(s1);
                             r.push_str(this);
-                            r.push_str(as_str(x)?.as_str());
-                        }
-                        Ok(heap.alloc_str(&r))
+                            r.push_str(s2);
+                            for x in it {
+                                r.push_str(this);
+                                r.push_str(as_str(x)?.as_str());
+                            }
+                            Ok(heap.alloc_str(r))
+                        })
                     }
                 }
             }
@@ -737,10 +765,10 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "x!hello  ".lstrip("!x ") == "hello  "
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn lstrip<'v>(
         this: StringValue<'v>,
-        #[starlark(require = pos)] chars: Option<&str>,
+        #[starlark(require = pos, default = Absent)] chars: Option<&str>,
         heap: Heap<'v>,
     ) -> anyhow::Result<StringValue<'v>> {
         let res = match chars {
@@ -774,7 +802,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "one".partition("/") == ("one", "", "")
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn partition<'v>(
         this: StringValue<'v>,
         #[starlark(require = pos)] needle: StringValue<'v>,
@@ -805,54 +833,46 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// `S.replace(old, new[, count])` returns a copy of string S with all
     /// occurrences of substring `old` replaced by `new`. If the optional
     /// argument `count`, which must be an `int`, is non-negative, it
-    /// specifies a maximum number of occurrences to replace.
+    /// specifies a maximum number of occurrences to replace. A negative
+    /// `count`, which is what leaving it out is, sets no maximum.
     ///
     /// ```
     /// # starlark::assert::all_true(r#"
     /// "banana".replace("a", "o") == "bonono"
     /// "banana".replace("a", "o", 2) == "bonona"
+    /// "banana".replace("a", "o", 0) == "banana"
+    /// "banana".replace("a", "o", -2) == "bonono"
     /// "banana".replace("z", "x") == "banana"
     /// "banana".replace("", "x") == "xbxaxnxaxnxax"
     /// "banana".replace("", "x", 2) == "xbxanana"
     /// "".replace("", "x") == "x"
     /// # "# );
-    /// # starlark::assert::fail(r#"
-    /// "banana".replace("a", "o", -2)  # error: argument was negative
-    /// # "#, "argument was negative");
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn replace<'v>(
         this: StringValue<'v>,
         #[starlark(require = pos)] old: &str,
         #[starlark(require = pos)] new: &str,
-        #[starlark(require = pos)] count: Option<i32>,
+        #[starlark(require = pos, default = -1)] count: i32,
         heap: Heap<'v>,
     ) -> anyhow::Result<StringValue<'v>> {
-        match count {
-            Some(count) if count >= 0 => {
-                Ok(heap.alloc_str(&this.replacen(old, new, count as usize)))
+        if count >= 0 {
+            Ok(heap.alloc_str(&this.replacen(old, new, count as usize)))
+        } else {
+            // Optimise `replace` using the Rust standard library definition,
+            // but avoiding redundant allocation in the last step
+            let x = this.as_str();
+            let mut result = String::new();
+            let mut last_end = 0;
+            for (start, part) in x.match_indices(old) {
+                result.push_str(unsafe { x.get_unchecked(last_end..start) });
+                result.push_str(new);
+                last_end = start + part.len();
             }
-            Some(count) => Err(anyhow::anyhow!(
-                "Replace final argument was negative '{}'",
-                count
-            )),
-            None => {
-                // Optimise `replace` using the Rust standard library definition,
-                // but avoiding redundant allocation in the last step
-                let x = this.as_str();
-                let mut result = String::new();
-                let mut last_end = 0;
-                for (start, part) in x.match_indices(old) {
-                    result.push_str(unsafe { x.get_unchecked(last_end..start) });
-                    result.push_str(new);
-                    last_end = start + part.len();
-                }
-                if result.is_empty() && last_end == 0 {
-                    Ok(this)
-                } else {
-                    Ok(heap
-                        .alloc_str_concat(&result, unsafe { x.get_unchecked(last_end..x.len()) }))
-                }
+            if result.is_empty() && last_end == 0 {
+                Ok(this)
+            } else {
+                Ok(heap.alloc_str_concat(&result, unsafe { x.get_unchecked(last_end..x.len()) }))
             }
         }
     }
@@ -872,12 +892,12 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "bonbon".rfind("on", 2, 5) == -1
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn rfind(
         this: &str,
         #[starlark(require = pos)] needle: &str,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<i32> {
         if let Some(StrIndices { start, haystack }) =
             convert_str_indices(this, start.into_option(), end.into_option())
@@ -907,12 +927,12 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "bonbon".rindex("on", 2, 5) #   error: not found
     /// # "#, "not found");
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn rindex(
         this: &str,
         #[starlark(require = pos)] needle: &str,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<i32> {
         if let Some(StrIndices { start, haystack }) =
             convert_str_indices(this, start.into_option(), end.into_option())
@@ -942,7 +962,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "one".rpartition("/") == ("", "", "one")
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn rpartition<'v>(
         this: StringValue<'v>,
         #[starlark(require = pos)] needle: StringValue<'v>,
@@ -981,13 +1001,13 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "one two  three".rsplit(None, 1) == ["one two", "three"]
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn rsplit<'v>(
         this: &str,
-        #[starlark(require = pos, default = NoneOr::None)] sep: NoneOr<&str>,
-        #[starlark(require = pos, default = NoneOr::None)] maxsplit: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] sep: NoneOr<&str>,
+        #[starlark(require = pos, default = NoneType)] maxsplit: NoneOr<i32>,
         heap: Heap<'v>,
-    ) -> anyhow::Result<ValueOf<'v, ListType<StarlarkStr>>> {
+    ) -> anyhow::Result<ValueOf<'v, StarlarkList<'v, StarlarkStr>>> {
         if sep.into_option() == Some("") {
             return Err(anyhow::anyhow!(
                 "Empty separator cannot be used for splitting"
@@ -1032,10 +1052,10 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "  hello!x".rstrip(" x!") == "  hello"
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn rstrip<'v>(
         this: StringValue<'v>,
-        #[starlark(require = pos)] chars: Option<&str>,
+        #[starlark(require = pos, default = Absent)] chars: Option<&str>,
         heap: Heap<'v>,
     ) -> anyhow::Result<StringValue<'v>> {
         let res = match chars {
@@ -1084,13 +1104,13 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "banana".split("n", 1) == ["ba", "ana"]
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn split<'v>(
         this: &str,
-        #[starlark(require = pos, default = NoneOr::None)] sep: NoneOr<&str>,
-        #[starlark(require = pos, default = NoneOr::None)] maxsplit: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] sep: NoneOr<&str>,
+        #[starlark(require = pos, default = NoneType)] maxsplit: NoneOr<i32>,
         heap: Heap<'v>,
-    ) -> anyhow::Result<ValueOf<'v, ListType<StarlarkStr>>> {
+    ) -> anyhow::Result<ValueOf<'v, StarlarkList<'v, StarlarkStr>>> {
         if sep.into_option() == Some("") {
             return Err(anyhow::anyhow!(
                 "Empty separator cannot be used for splitting"
@@ -1115,14 +1135,13 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
                     // Since it is one byte, given how UTF8 works, all the resultant slices must be UTF8 too.
                     let b = sep.as_bytes()[0];
                     let count = fast_string::count_matches_byte(this, b);
-                    let mut res = Vec::with_capacity(count + 1);
-                    res.extend(
-                        this.as_bytes()
-                            .split(|x| *x == b)
+                    heap.alloc(AllocList(ExactLen {
+                        iter: this
+                            .as_bytes()
+                            .split(move |x| *x == b)
                             .map(|x| unsafe { std::str::from_utf8_unchecked(x) }),
-                    );
-                    debug_assert_eq!(res.len(), count + 1);
-                    heap.alloc(AllocList(res))
+                        len: count + 1,
+                    }))
                 } else {
                     heap.alloc(AllocList(this.split(sep)))
                 }
@@ -1150,7 +1169,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "a\nb".splitlines() == ["a", "b"]
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn splitlines<'v>(
         this: &str,
         #[starlark(require = pos, default = false)] keepends: bool,
@@ -1203,12 +1222,12 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "hello".startswith("ell", 2, 4) == False
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn startswith(
         this: &str,
         #[starlark(require = pos)] prefix: StringOrTuple,
-        #[starlark(require = pos, default = NoneOr::None)] start: NoneOr<i32>,
-        #[starlark(require = pos, default = NoneOr::None)] end: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> anyhow::Result<bool> {
         let haystack = match convert_str_indices(this, start.into_option(), end.into_option()) {
             Some(StrIndices { haystack, .. }) => haystack,
@@ -1233,10 +1252,10 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "xxhello!!".strip("x!") == "hello"
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn strip<'v>(
         this: StringValue<'v>,
-        #[starlark(require = pos)] chars: Option<&str>,
+        #[starlark(require = pos, default = Absent)] chars: Option<&str>,
         heap: Heap<'v>,
     ) -> anyhow::Result<StringValue<'v>> {
         let res = match chars {
@@ -1268,7 +1287,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "hElLo, WoRlD!".title() == "Hello, World!"
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn title(this: &str) -> anyhow::Result<String> {
         // As in `istitle`, a word starts at a cased letter that follows an uncased character.
         let mut previous_is_cased = false;
@@ -1296,7 +1315,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "Hello, World!".upper() == "HELLO, WORLD!"
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn upper(this: &str) -> anyhow::Result<String> {
         Ok(this.to_uppercase())
     }
@@ -1315,7 +1334,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "Hello".removeprefix("Hello") == ""
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn removeprefix<'v>(
         this: StringValue<'v>,
         #[starlark(require = pos)] prefix: &str,
@@ -1343,7 +1362,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
     /// "Hello".removesuffix("Hello") == ""
     /// # "#);
     /// ```
-    #[starlark(speculative_exec_safe)]
+    #[starlark(method, speculative_exec_safe)]
     fn removesuffix<'v>(
         this: StringValue<'v>,
         #[starlark(require = pos)] suffix: &str,
@@ -1356,7 +1375,7 @@ pub(crate) fn string_methods(builder: &mut MethodsBuilder) {
             Ok(this)
         }
     }
-}
+};
 
 #[cfg(test)]
 mod tests {
@@ -1365,7 +1384,6 @@ mod tests {
     #[test]
     fn test_error_codes() {
         assert::fail(r#""bonbon".index("on", 2, 5)"#, "not found in");
-        assert::fail(r#"("banana".replace("a", "o", -2))"#, "negative");
         assert::fail(r#""bonbon".rindex("on", 2, 5)"#, "not found in");
     }
 

@@ -29,7 +29,6 @@ load(
     "LibOutputStyle",
     "LinkInfo",
     "LinkInfos",
-    "LinkStyle",
     "LinkedObject",
     "MergedLinkInfo",  # @unused Used as a type
     "SharedLibLinkable",
@@ -48,6 +47,7 @@ load(
     "create_shlib",
     "merge_shared_libraries",
 )
+load("@prelude//linking:types.bzl", "LinkStyle")
 load(
     "@prelude//utils:utils.bzl",
     "from_named_set",

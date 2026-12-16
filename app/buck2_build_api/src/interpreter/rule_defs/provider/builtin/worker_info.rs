@@ -14,9 +14,11 @@ use std::sync::atomic::AtomicU64;
 
 use allocative::Allocative;
 use buck2_build_api_derive::internal_provider;
+use either::Either;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
 use starlark::eval::Evaluator;
+use starlark::values::EmptyList;
 use starlark::values::Freeze;
 use starlark::values::FreezeError;
 use starlark::values::StarlarkPagable;
@@ -24,10 +26,9 @@ use starlark::values::Trace;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::int::IntView;
-use starlark::values::list::AllocList;
-use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
 
 use crate as buck2_build_api;
@@ -48,16 +49,15 @@ use crate::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
     StarlarkPagable
 )]
 #[freeze(validator = validate_worker_info)]
-#[repr(C)]
 pub struct WorkerInfo<'v> {
     // Command to spawn a new worker
     pub exe: ValueOf<'v, StarlarkCmdArgsView<'v>>,
     /// Environment for the command that spawns the worker.
-    env: Option<ValueOf<'v, DictType<StarlarkStr, StarlarkCmdArgsLike>>>,
+    env: ValueOf<'v, Either<NoneType, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>>,
     // Maximum number of concurrent commands to execute on a worker instance without queuing
-    pub concurrency: Option<ValueOf<'v, IntView<'v>>>,
+    pub concurrency: ValueOf<'v, Either<NoneType, IntView<'v>>>,
     // Whether to always run actions using this worker via the streaming API
-    pub streaming: Option<ValueOf<'v, bool>>,
+    pub streaming: ValueOf<'v, Either<NoneType, bool>>,
     // Bazel remote persistent worker protocol capable worker
     pub supports_bazel_remote_persistent_worker_protocol: ValueOf<'v, bool>,
 
@@ -72,14 +72,19 @@ fn next_id() -> u64 {
 #[starlark_module]
 fn worker_info_creator(globals: &mut GlobalsBuilder) {
     fn WorkerInfo<'v>(
-        #[starlark(default = AllocList::EMPTY)] exe: Value<'v>,
-        #[starlark(default = NoneOr::None)] env: NoneOr<
-            ValueOf<'v, DictType<StarlarkStr, StarlarkCmdArgsLike>>,
+        #[starlark(default = EmptyList)] exe: Value<'v>,
+        #[starlark(default = NoneType)] env: ValueOf<
+            'v,
+            Either<NoneType, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] concurrency: NoneOr<
-            ValueOf<'v, IntView<'v>>,
+        #[starlark(require = named, default = NoneType)] concurrency: ValueOf<
+            'v,
+            Either<NoneType, IntView<'v>>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] streaming: NoneOr<ValueOf<'v, bool>>,
+        #[starlark(require = named, default = NoneType)] streaming: ValueOf<
+            'v,
+            Either<NoneType, bool>,
+        >,
         #[starlark(require = named, default = false)]
         supports_bazel_remote_persistent_worker_protocol: bool,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -89,10 +94,10 @@ fn worker_info_creator(globals: &mut GlobalsBuilder) {
         let id = next_id();
         Ok(heap.alloc(WorkerInfo {
             exe: ValueOf::alloc(heap, valid_exe),
-            env: env.into_option(),
+            env,
             id,
-            concurrency: concurrency.into_option(),
-            streaming: streaming.into_option(),
+            concurrency,
+            streaming,
             supports_bazel_remote_persistent_worker_protocol: heap
                 .alloc(supports_bazel_remote_persistent_worker_protocol),
         }))
@@ -105,7 +110,7 @@ impl<'v> WorkerInfo<'v> {
     }
 
     pub fn env(&self) -> buck2_error::Result<Vec<(&'v str, &'v dyn CommandLineArgLike<'v>)>> {
-        let Some(env) = self.env else {
+        let Some(env) = self.env.into_option() else {
             return Ok(Vec::new());
         };
         env.iter()
@@ -119,12 +124,13 @@ impl<'v> WorkerInfo<'v> {
     pub fn concurrency(&self) -> buck2_error::Result<Option<usize>> {
         Ok(self
             .concurrency
+            .into_option()
             .map(|v| usize::unpack_value_err(v.to_value()))
             .transpose()?)
     }
 
     pub fn streaming(&self) -> bool {
-        self.streaming.is_some_and(|v| v.get())
+        self.streaming.into_option().is_some_and(|v| v.get())
     }
 
     pub fn supports_bazel_remote_persistent_worker_protocol(&self) -> bool {

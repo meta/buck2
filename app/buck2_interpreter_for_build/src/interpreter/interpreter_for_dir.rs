@@ -21,7 +21,6 @@ use buck2_common::package_listing::listing::PackageListing;
 use buck2_core::build_file_path::BuildFilePath;
 use buck2_core::bxl::BxlFilePath;
 use buck2_core::bzl::ImportPath;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
 use buck2_core::cells::cell_path_with_allowed_relative_dir::CellPathWithAllowedRelativeDir;
 use buck2_error::BuckErrorContext;
@@ -124,10 +123,6 @@ impl ParseData {
         Ok(Self(ast, Arc::new(loads)))
     }
 
-    pub fn ast(&self) -> &AstModule {
-        &self.0
-    }
-
     pub fn imports(&self) -> &Arc<Vec<(Option<FileSpan>, OwnedStarlarkModulePath)>> {
         &self.1
     }
@@ -166,7 +161,6 @@ pub(crate) struct InterpreterForDir {
 struct InterpreterLoadResolver {
     config: Arc<InterpreterForDir>,
     loader_file_type: StarlarkFileType,
-    build_file_cell: BuildFileCell,
 }
 
 #[derive(Debug, buck2_error::Error)]
@@ -238,33 +232,7 @@ impl LoadResolver for InterpreterLoadResolver {
             }
         }
 
-        // If importing from the prelude, then do not let that inherit the configuration. This
-        // ensures that if you define a UDR outside of the prelude's cell, it gets the same prelude
-        // as using the exported rules from the prelude would. This matters notably for identity
-        // checks in t-sets, which would fail if we had > 1 copy of the prelude.
-        if let Some(prelude_import) = self.config.global_state.configuror.prelude_import() {
-            if prelude_import.is_prelude_path(&path) {
-                if path.path().extension() == Some("json") {
-                    return Ok(OwnedStarlarkModulePath::JsonFile(
-                        ImportPath::new_same_cell(path)?,
-                    ));
-                } else {
-                    return Ok(OwnedStarlarkModulePath::LoadFile(
-                        ImportPath::new_same_cell(path)?,
-                    ));
-                }
-            }
-        }
-        let import_path = ImportPath::new_for_load(
-            path,
-            self.build_file_cell,
-            self.config.global_state.bzl_eval_cell,
-        )?;
-        Ok(match import_path.path().path().extension() {
-            Some("json") => OwnedStarlarkModulePath::JsonFile(import_path),
-            Some("toml") => OwnedStarlarkModulePath::TomlFile(import_path),
-            _ => OwnedStarlarkModulePath::LoadFile(import_path),
-        })
+        Ok(OwnedStarlarkModulePath::for_import(ImportPath::new(path)?))
     }
 }
 
@@ -399,7 +367,6 @@ impl InterpreterForDir {
         InterpreterLoadResolver {
             config: self.dupe(),
             loader_file_type: current_file_path.file_type(),
-            build_file_cell: current_file_path.build_file_cell(),
         }
     }
 

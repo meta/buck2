@@ -14,7 +14,7 @@ load("@prelude//decls:toolchains_common.bzl", "toolchains_common")
 load("@prelude//linking:execution_preference.bzl", "link_execution_preference_attr")
 load("@prelude//rust:clippy_configuration.bzl", "ClippyConfiguration")
 load("@prelude//rust:link_info.bzl", "RustProcMacroPlugin")
-load("@prelude//rust:rust_toolchain.bzl", "RustArchToolchainInfo")
+load("@prelude//rust:rust_toolchain.bzl", "multi_arch_toolchain_attr")
 load("@prelude//rust:sources.bzl", "mapped_srcs_arg", "srcs_arg", "srcs_filegroup_arg")
 
 def rust_target_dep(is_binary: bool) -> Attr:
@@ -154,8 +154,7 @@ def _env_arg():
             sorted = False,
             default = {},
             doc = """
-    Set environment variables for this rule's invocations of rustc. The environment variable
-     values may include macros which are expanded.
+    Same as `compile_env`, which is preferred. Cannot be combined with `compile_env`.
 """,
         ),
     }
@@ -184,7 +183,46 @@ def _build_and_run_env_arg():
             default = {},
             doc = """
     Set environment variables for this rule's invocations of rustc *and* during execution of
-     the tests. The environment variable values may include macros which are expanded.
+     the tests. The environment variable values may include macros which are expanded. Prefer
+     `compile_env` and `run_env`, which set a variable for only one of the two. Cannot be
+     combined with `compile_env`.
+""",
+        ),
+    }
+
+def _compile_env_arg(is_test: bool):
+    if is_test:
+        doc = """
+    Set environment variables for this rule's invocations of rustc, but not during execution of
+     the tests. The environment variable values may include macros which are expanded. Cannot
+     be combined with `env`.
+"""
+    else:
+        doc = """
+    Set environment variables for this rule's invocations of rustc and rustdoc. The environment
+     variable values may include macros which are expanded. Cannot be combined with `env`.
+"""
+    return {
+        "compile_env": attrs.dict(
+            key = attrs.string(),
+            value = attrs.arg(),
+            sorted = False,
+            default = {},
+            doc = doc,
+        ),
+    }
+
+def _doc_env_arg():
+    return {
+        "doc_env": attrs.dict(
+            key = attrs.string(),
+            value = attrs.arg(),
+            sorted = False,
+            default = {},
+            doc = """
+    Set environment variables for this library's doctests, both when rustdoc compiles them and
+     when they run. The doctests also get `compile_env`, whose variables of the same name these
+     override. The environment variable values may include macros which are expanded.
 """,
         ),
     }
@@ -246,6 +284,8 @@ rust_common = struct(
     env_arg = _env_arg,
     run_env_arg = _run_env_arg,
     build_and_run_env_arg = _build_and_run_env_arg,
+    compile_env_arg = _compile_env_arg,
+    doc_env_arg = _doc_env_arg,
     mapped_srcs_arg = mapped_srcs_arg,
     named_deps_arg = _named_deps_arg,
     rust_toolchain_arg = _rust_toolchain_arg,
@@ -272,18 +312,49 @@ def rust_common_attributes(is_binary: bool):
             "coverage": attrs.bool(default = False),
             "default_platform": attrs.option(attrs.string(), default = None),
             "flagged_deps": attrs.list(attrs.tuple(rust_target_dep(is_binary), attrs.list(attrs.string())), default = []),
-            "incremental_enabled": attrs.bool(default = False),
-            "multi_arch_toolchain": attrs.option(
-                attrs.dep(providers = [RustArchToolchainInfo]),
-                default = select({
-                    "DEFAULT": None,
-                    "prelude//rust/tools:dual-arch-qualification[enabled]": "prelude//rust/tools:dual-arch-stage2-toolchain",
-                }),
+            "incremental_enabled": attrs.bool(
+                default = False,
+                doc = """
+                If `True`, the crate is compiled with the incremental compilation of `rustc`
+                (`-C incremental`). The compilation then always runs locally, and its outputs are not uploaded
+                to a cache.
+            """,
             ),
-            "resources": attrs.named_set(attrs.one_of(attrs.dep(), attrs.source()), sorted = True, default = []),
-            "rustdoc_flags": attrs.list(attrs.arg(), default = []),
+            "metadata_disambiguator": attrs.option(
+                attrs.string(),
+                default = None,
+                doc = """
+                Added to the crate's `-Cmetadata`, which is otherwise the target label alone. A target is
+                the same crate in every configuration, and one dependency graph cannot contain it in two
+                configurations. A target that is really a different crate in some configurations, and
+                needs more than one of them in one graph, sets this to a different value in each (with a
+                `select`) to make them different crates with different symbol names.
+            """,
+            ),
+            "multi_arch_toolchain": multi_arch_toolchain_attr(),
+            "resources": attrs.named_set(
+                attrs.one_of(attrs.dep(), attrs.source()),
+                sorted = True,
+                default = [],
+                doc = """
+                Files that the crate needs at runtime. Each entry is a file or a target whose output is used.
+                An executable built by `rust_binary` or `rust_test` that has resources, of its own or of the
+                libraries it depends on, gets a JSON file `<executable>.resources.json` next to it. The file
+                maps the name of each resource to its path relative to the executable. A resource is named by
+                the package path followed by its path relative to the package, or for a target by the path
+                of its output. Use a dictionary to give the part after the package path yourself.
+            """,
+            ),
+            "rustdoc_flags": attrs.list(
+                attrs.arg(),
+                default = [],
+                doc = """
+                Flags to pass to `rustdoc` for this crate, after the `rustdoc_flags` of the Rust toolchain.
+                They are used when building the documentation (the `doc` subtarget), and for a
+                `rust_library` also when running its documentation tests.
+            """,
+            ),
             "separate_debug_info": attrs.bool(default = False),
-            "use_content_based_paths": attrs.bool(default = True),
             "uses_restricted_rustc_flags": attrs.bool(default = False),
             "_exec_os_type": buck.exec_os_type_arg(),
             "_target_os_type": buck.target_os_type_arg(),

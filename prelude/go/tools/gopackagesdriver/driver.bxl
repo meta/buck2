@@ -9,17 +9,13 @@
 load("@prelude//bxl:lazy.bxl", "catch_resolve_lazy_dict", "partition_results_dict")
 load("@prelude//go:cgo_builder.bzl", "project_go_and_c_files")
 load("@prelude//go:go_list.bzl", "GoListDynamicValue", "GoListOut")
-load("@prelude//go:packages.bzl", "GoPackageInfo")
+load("@prelude//go:packages.bzl", "GoPkgDriverInfo")
 load("@prelude//go:toolchain.bzl", "GoToolchainInfo")
+load("@prelude//utils:graph_utils.bzl", "depth_first_traversal_by")
 load("@prelude//utils:utils.bzl", "flatten")
 
 def _go_kind(need_tests: bool) -> str:
     return "go_binary|go_library|go_exported_library" + ("|go_test" if need_tests else "")
-
-TargetData = record(
-    target = field(bxl.ConfiguredTargetNode),
-    go_package_info = field(GoPackageInfo),
-)
 
 LoadMode = record(
     need_name = field(bool, False),
@@ -58,49 +54,40 @@ def _driver(ctx):
     go_kind = _go_kind(ctx.cli_args.need_tests)
     go_root_targets = ctx.uquery().kind(go_kind, requested_targets)
 
-    root_queries = {
-        str(target.label): ctx.lazy.cquery().eval("kind('{}', deps({}, 2147483647, target_deps()))".format(go_kind, target.label)) for target in go_root_targets
-    }
+    root_queries = {str(target.label): ctx.lazy.configured_target_node(target, modifiers = ctx.modifiers) for target in go_root_targets}
     root_results, root_errors = partition_results_dict(catch_resolve_lazy_dict(ctx, root_queries))
     errors = [{"Errors": [PackageError(Msg = error.message)], "ID": id} for id, error in root_errors.items()]
-    all_go_targets = bxl.ctarget_set()
-    for targets in root_results.values():
-        all_go_targets += targets
 
-    # using dict to get rid of duplicated targets with different configurations
-    unique_go_targets = {_target_id(t): t.unwrap_forward() for t in all_go_targets}
+    go_root_configured_targets = [target.unwrap_forward() for target in root_results.values()]
+    root_ids = [str(target.label) for target in go_root_configured_targets] + list(root_errors.keys())
 
     analysis_results, analysis_errors = partition_results_dict(
-        catch_resolve_lazy_dict(ctx, {id: ctx.lazy.analysis(target) for id, target in unique_go_targets.items()})
+        catch_resolve_lazy_dict(ctx, {str(target.label): ctx.lazy.analysis(target) for target in go_root_configured_targets})
     )
     errors.extend([{"Errors": [PackageError(Msg = error.message)], "ID": id} for id, error in analysis_errors.items()])
 
+    package_infos = {id: result.providers()[GoPkgDriverInfo] for id, result in analysis_results.items()}
+
+    # Providers contain unhashable fields, so traverse their configured IDs.
+    def get_package_deps(id):
+        deps = {str(info.label): info for info in package_infos[id].deps.values()}
+        package_infos.update(deps)
+        return deps.keys()
+
+    depth_first_traversal_by(None, package_infos.keys(), get_package_deps)
+
     artifacts_to_ensure = []
-
-    targets_data = {}
-    import_table = {}
-    for id, analysis_result in analysis_results.items():
-        target = unique_go_targets[id]
-        go_package_info = analysis_result.providers()[GoPackageInfo]
-
-        targets_data[id] = TargetData(
-            target = target,
-            go_package_info = go_package_info,
-        )
-
-        if target.rule_type.rsplit(":", 1)[-1] == "go_library":
-            import_table[go_package_info.pkg_import_path] = _target_id(target)
-
+    for info in package_infos.values():
         if need_inputs:
-            artifacts_to_ensure.extend(go_package_info.srcs)
+            artifacts_to_ensure.extend(info.srcs)
 
         if load_mode.need_export_file:
-            artifacts_to_ensure.append(go_package_info.build_out)
+            artifacts_to_ensure.append(info.build_out)
 
         if load_mode.need_compiled_go_files:
-            artifacts_to_ensure.append(go_package_info.cgo_gen_dir)
+            artifacts_to_ensure.append(info.cgo_gen_dir)
 
-    lazies = {td.go_package_info.go_list_value: ctx.lazy.resolve_dynamic_value(td.go_package_info.go_list_value) for td in targets_data.values()}
+    lazies = {info.go_list_value: ctx.lazy.resolve_dynamic_value(info.go_list_value) for info in package_infos.values()}
     lazies |= {artifact: ctx.lazy.build_artifact(artifact) for artifact in artifacts_to_ensure}
     values, failures = partition_results_dict(catch_resolve_lazy_dict(ctx, lazies))
 
@@ -108,20 +95,19 @@ def _driver(ctx):
     ctx.output.ensure_multiple([values[a] for a in artifacts_to_ensure if a in values])
 
     packages = []
-    for td in targets_data.values():
-        info = td.go_package_info
+    for id, info in package_infos.items():
         if info.go_list_value in failures:
             go_files = [src for src in info.srcs if src.extension == ".go"]
             package = {
                 "CompiledGoFiles": go_files,
                 "Errors": [PackageError(Msg = failures[info.go_list_value].message)],
                 "GoFiles": go_files,
-                "ID": _target_id(td.target),
+                "ID": id,
                 "PkgPath": info.pkg_import_path,
             }
         else:
             go_list_out = values[info.go_list_value].providers[GoListDynamicValue].go_list_out
-            package = _make_protocol_package(load_mode, go_list_out, td, import_table, failures)
+            package = _make_protocol_package(load_mode, go_list_out, info, failures)
 
         packages.append(package)
 
@@ -133,21 +119,19 @@ def _driver(ctx):
         {
             "GoVersion": go_version.minor if go_version else 0,
             "Packages": packages + errors,
-            "Roots": [str(t.label) for t in go_root_targets],
+            "Roots": sorted(root_ids),
         },
         pretty = True,
         absolute = True,
     )
     ctx.output.print(ctx.output.ensure(output).abs_path())
 
-def _make_protocol_package(
-    load_mode: LoadMode, go_list_out: GoListOut, td: TargetData, import_table: dict[str, str], failures: dict[typing.Any, bxl.Error]
-) -> dict[str, typing.Any]:
+def _make_protocol_package(load_mode: LoadMode, go_list_out: GoListOut, info: GoPkgDriverInfo, failures: dict[typing.Any, bxl.Error]) -> dict[str, typing.Any]:
     errors = set()
-    package = {"ID": _target_id(td.target)}
+    package = {"ID": str(info.label)}
     if load_mode.need_name:
         package["Name"] = go_list_out.name
-        package["PkgPath"] = td.go_package_info.pkg_import_path
+        package["PkgPath"] = info.pkg_import_path
 
     if load_mode.need_files:
         # todo: handle invalid Go files
@@ -159,9 +143,9 @@ def _make_protocol_package(
     if load_mode.need_compiled_go_files:
         compiled_go_files = go_list_out.go_files + go_list_out.test_go_files + go_list_out.x_test_go_files
         if go_list_out.cgo_files:
-            cgo_gen_dir = td.go_package_info.cgo_gen_dir
+            cgo_gen_dir = info.cgo_gen_dir
             if cgo_gen_dir in failures:
-                errors.add(_to_protocol_error(failures[cgo_gen_dir], td.target))
+                errors.add(_to_protocol_error(failures[cgo_gen_dir], info.label))
             else:
                 cgo_tool_out = project_go_and_c_files(go_list_out.cgo_files, cgo_gen_dir)
                 # gopls needs the original CGO files to typecheck their special C imports.
@@ -171,14 +155,15 @@ def _make_protocol_package(
         package["CompiledGoFiles"] = compiled_go_files
 
     if load_mode.need_export_file:
-        export_file = td.go_package_info.build_out
+        export_file = info.build_out
         if export_file in failures:
-            errors.add(_to_protocol_error(failures[export_file], td.target))
+            errors.add(_to_protocol_error(failures[export_file], info.label))
         else:
             package["ExportFile"] = export_file
 
     if load_mode.need_imports:
-        package["Imports"] = {imp: import_table.get(imp, imp) for imp in go_list_out.imports + go_list_out.test_imports if imp != "C"}
+        deps = info.deps
+        package["Imports"] = {imp: str(deps[imp].label) if imp in deps else imp for imp in go_list_out.imports + go_list_out.test_imports if imp != "C"}
         if go_list_out.cgo_files:
             package["Imports"] |= {
                 "runtime/cgo": "runtime/cgo",
@@ -194,17 +179,14 @@ def _make_protocol_package(
 
     return package
 
-def _target_id(target: bxl.ConfiguredTargetNode) -> str:
-    return str(target.label.raw_target())
-
-def _to_protocol_error(error: bxl.Error, expected_target: bxl.ConfiguredTargetNode) -> PackageError:
+def _to_protocol_error(error: bxl.Error, expected_target: Label) -> PackageError:
     action = error.action_error
     target = action.target if action != None else None
     if target == None:
         return PackageError(Msg = error.message)
 
     output = "\n".join([stream for stream in [action.stdout, action.stderr] if stream])
-    if target != expected_target.label.raw_target():
+    if target != expected_target.raw_target():
         return PackageError(Msg = "A dependency has an error:\n{}:\n{}".format(target, output or error.root_message))
     return PackageError(Msg = output or error.message)
 

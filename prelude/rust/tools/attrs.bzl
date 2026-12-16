@@ -17,6 +17,7 @@ _internal_tool_attrs = {
     "extract_link_action": _internal_tool("prelude//rust/tools:extract_link_action"),
     "failure_filter_action": _internal_tool("prelude//rust/tools:failure_filter_action"),
     "from_any_dir": _internal_tool("prelude//rust/tools:from_any_dir"),
+    "link_stable_symbols": _internal_tool("prelude//rust/tools:link_stable_symbols"),
     "redirect_stdout": _internal_tool("prelude//rust/tools:redirect_stdout"),
     "rustc_action": _internal_tool("prelude//rust/tools:rustc_action"),
     "rustdoc_coverage": _internal_tool("prelude//rust/tools:rustdoc_coverage"),

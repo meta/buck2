@@ -31,15 +31,19 @@ use crate as starlark;
 use crate::any::ProvidesStaticType;
 use crate::docs::DocItem;
 use crate::docs::DocModule;
+use crate::eval::Arguments;
 use crate::starlark_complex_value;
 use crate::typing::Ty;
+use crate::typing::TyStructural;
+use crate::typing::function::TyCallRule;
+use crate::typing::structural::TyStructuralKind;
 use crate::util::arc_str::ArcStr;
 use crate::values::Heap;
 use crate::values::StarlarkPagable;
 use crate::values::StarlarkValue;
 use crate::values::StringValue;
 use crate::values::Value;
-use crate::values::types::namespace::typing::TyNamespace;
+use crate::values::ValueOf;
 
 #[derive(Clone, Copy, Debug, Trace, Freeze, Allocative, StarlarkPagable)]
 #[repr(C)]
@@ -94,26 +98,49 @@ impl<'v> Display for Namespace<'v> {
 
 #[starlark_value(type = "namespace")]
 impl<'v> StarlarkValue<'v> for Namespace<'v> {
-    fn collect_repr_cycle(&self, collector: &mut String) {
+    #[starlark(constructor, call_rule = TyCallRule::Namespace)]
+    fn namespace(
+        args: &Arguments<'v, '_>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, Namespace<'v>>> {
+        args.no_positional_args(heap)?;
+
+        Ok(heap.alloc(Namespace::new(
+            args.names_map()?
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        MaybeDocHiddenValue {
+                            value: v,
+                            doc_hidden: false,
+                        },
+                    )
+                })
+                .collect(),
+        )))
+    }
+
+    fn collect_repr_cycle(_this: &Self, collector: &mut String) {
         collector.push_str("namespace(...)");
     }
 
-    fn get_attr(&self, attribute: &str, _heap: Heap<'v>) -> Option<Value<'v>> {
-        self.member(Hashed::new(attribute))
+    fn get_attr(this: &Self, attribute: &str, _heap: Heap<'v>) -> Option<Value<'v>> {
+        this.member(Hashed::new(attribute))
     }
 
-    fn get_attr_hashed(&self, attribute: Hashed<&str>, _heap: Heap<'v>) -> Option<Value<'v>> {
-        self.member(attribute)
+    fn get_attr_hashed(this: &Self, attribute: Hashed<&str>, _heap: Heap<'v>) -> Option<Value<'v>> {
+        this.member(attribute)
     }
 
-    fn dir_attr(&self) -> Vec<String> {
-        self.fields.keys().map(|x| x.as_str().to_owned()).collect()
+    fn dir_attr(this: &Self) -> Vec<String> {
+        this.fields.keys().map(|x| x.as_str().to_owned()).collect()
     }
 
-    fn documentation(&self) -> DocItem {
+    fn documentation(this: &Self) -> DocItem {
         DocItem::Module(DocModule {
             docs: None,
-            members: self
+            members: this
                 .fields
                 .iter()
                 .filter(|(_, v)| !v.doc_hidden)
@@ -122,22 +149,24 @@ impl<'v> StarlarkValue<'v> for Namespace<'v> {
         })
     }
 
-    fn get_type_starlark_repr() -> Ty {
-        Ty::custom(TyNamespace {
+    fn starlark_type_repr() -> Ty {
+        Ty::structural(TyStructural {
+            kind: TyStructuralKind::Namespace,
             fields: Default::default(),
             extra: true,
         })
     }
 
-    fn typechecker_ty(&self) -> Option<Ty> {
-        Some(Ty::custom(TyNamespace {
-            fields: self
+    fn value_ty(this: &Self) -> Ty {
+        Ty::structural(TyStructural {
+            kind: TyStructuralKind::Namespace,
+            fields: this
                 .fields
                 .iter()
                 .map(|(name, value)| (ArcStr::from(name.as_str()), Ty::of_value(value.value)))
                 .collect(),
             extra: false,
-        }))
+        })
     }
 }
 

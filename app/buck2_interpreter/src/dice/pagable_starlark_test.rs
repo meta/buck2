@@ -196,7 +196,7 @@ struct ScopeRootData<'v> {
     target: Value<'v>,
 }
 
-#[starlark_value(type = "ScopeRootData", frozen_vtable)]
+#[starlark_value(type = "ScopeRootData", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for ScopeRootData<'v> {}
 
 #[derive(Clone, Dupe, Allocative)]

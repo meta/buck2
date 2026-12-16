@@ -23,7 +23,7 @@ use crate::values::FrozenHeap;
 use crate::values::Heap;
 use crate::values::Value;
 use crate::values::ValueOf;
-use crate::values::tuple::TupleType;
+use crate::values::tuple::StarlarkTuple;
 
 /// Utility to allocate a tuple.
 ///
@@ -51,7 +51,7 @@ where
     T: IntoIterator,
     T::Item: AllocValue<'v>,
 {
-    type Type = TupleType<<T::Item as AllocValue<'v>>::Type>;
+    type Type = StarlarkTuple<'v, <T::Item as AllocValue<'v>>::Type>;
 
     fn alloc_value(self, heap: Heap<'v>) -> ValueOf<'v, Self::Type> {
         heap.alloc_tuple_iter(self.0.into_iter().map(|x| heap.alloc(x)))
@@ -63,7 +63,7 @@ where
     T: IntoIterator,
     T::Item: AllocFrozenValue<'fv>,
 {
-    type Type = TupleType<<T::Item as AllocFrozenValue<'fv>>::Type>;
+    type Type = StarlarkTuple<'fv, <T::Item as AllocFrozenValue<'fv>>::Type>;
 
     fn alloc_frozen_value(self, heap: FrozenHeap<'fv>) -> ValueOf<'fv, Self::Type> {
         heap.alloc_tuple_iter(self.0.into_iter().map(|x| heap.alloc(x)))
@@ -74,7 +74,7 @@ where
 mod tests {
     use crate::values::FrozenHeap;
     use crate::values::Heap;
-    use crate::values::tuple::TupleRef;
+    use crate::values::tuple::StarlarkTuple;
     use crate::values::tuple::alloc::AllocTuple;
 
     #[test]
@@ -84,18 +84,18 @@ mod tests {
             let b = heap
                 .alloc(AllocTuple([1, 2, 3].iter().copied().filter(|_| false)))
                 .to_value();
-            assert_eq!(0, TupleRef::from_value(a).unwrap().content().len());
+            assert_eq!(0, StarlarkTuple::from_value(a).unwrap().len());
             assert!(a.ptr_eq(b));
 
             // Fixed length iterator.
             let c = heap.alloc(AllocTuple([1, 2])).to_value();
-            assert_eq!(2, TupleRef::from_value(c).unwrap().content().len());
+            assert_eq!(2, StarlarkTuple::from_value(c).unwrap().len());
 
             // Iterator of unknown length.
             let d = heap
                 .alloc(AllocTuple([1, 2, 3].iter().copied().filter(|c| *c > 1)))
                 .to_value();
-            assert_eq!(2, TupleRef::from_value(d).unwrap().content().len());
+            assert_eq!(2, StarlarkTuple::from_value(d).unwrap().len());
         });
     }
 
@@ -106,18 +106,18 @@ mod tests {
             let b = heap
                 .alloc(AllocTuple([1, 2, 3].iter().copied().filter(|_| false)))
                 .to_value();
-            assert_eq!(0, TupleRef::from_value(a).unwrap().content().len());
+            assert_eq!(0, StarlarkTuple::from_value(a).unwrap().len());
             assert!(a.ptr_eq(b));
 
             // Fixed length iterator.
             let c = heap.alloc(AllocTuple([1, 2])).to_value();
-            assert_eq!(2, TupleRef::from_value(c).unwrap().content().len());
+            assert_eq!(2, StarlarkTuple::from_value(c).unwrap().len());
 
             // Iterator of unknown length.
             let d = heap
                 .alloc(AllocTuple([1, 2, 3].iter().copied().filter(|c| *c > 1)))
                 .to_value();
-            assert_eq!(2, TupleRef::from_value(d).unwrap().content().len());
+            assert_eq!(2, StarlarkTuple::from_value(d).unwrap().len());
         });
     }
 }

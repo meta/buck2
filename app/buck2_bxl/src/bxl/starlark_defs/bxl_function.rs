@@ -42,7 +42,7 @@ use starlark::values::Trace;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 use starlark::values::typing::StarlarkCallable;
@@ -56,8 +56,8 @@ use crate::bxl::starlark_defs::cli_args::CliArgValue;
 #[starlark_module]
 pub(crate) fn register_bxl_prefixed_main_function(builder: &mut GlobalsBuilder) {
     fn bxl_main<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallable<'v>,
-        #[starlark(require = named)] cli_args: ValueOf<'v, DictType<StarlarkStr, CliArgs>>,
+        #[starlark(require = named)] r#impl: ValueOf<'v, StarlarkCallable>,
+        #[starlark(require = named)] cli_args: ValueOf<'v, StarlarkDict<'v, StarlarkStr, CliArgs>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
@@ -68,8 +68,8 @@ pub(crate) fn register_bxl_prefixed_main_function(builder: &mut GlobalsBuilder) 
 #[starlark_module]
 pub(crate) fn register_bxl_main_function(builder: &mut GlobalsBuilder) {
     fn main<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallable<'v>,
-        #[starlark(require = named)] cli_args: ValueOf<'v, DictType<StarlarkStr, CliArgs>>,
+        #[starlark(require = named)] r#impl: ValueOf<'v, StarlarkCallable>,
+        #[starlark(require = named)] cli_args: ValueOf<'v, StarlarkDict<'v, StarlarkStr, CliArgs>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
@@ -78,8 +78,8 @@ pub(crate) fn register_bxl_main_function(builder: &mut GlobalsBuilder) {
 }
 
 fn bxl_impl<'v>(
-    r#impl: StarlarkCallable<'v>,
-    cli_args: ValueOf<'v, DictType<StarlarkStr, CliArgs>>,
+    r#impl: ValueOf<'v, StarlarkCallable>,
+    cli_args: ValueOf<'v, StarlarkDict<'v, StarlarkStr, CliArgs>>,
     doc: &str,
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> starlark::Result<Value<'v>> {
@@ -167,11 +167,11 @@ pub(crate) enum BxlFunctionView<'v> {
 #[starlark_value(type = "bxl")]
 impl<'v> StarlarkType<'v> for BxlFunctionView<'v> {
     fn export_as(
-        &self,
+        this: Self,
         variable_name: &str,
         _eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<()> {
-        if let BxlFunctionView::Unfrozen(this) = self {
+        if let BxlFunctionView::Unfrozen(this) = &this {
             *this.id.borrow_mut() = Some(BxlFunctionLabel {
                 bxl_path: this.bxl_path.clone(),
                 name: variable_name.to_owned(),
@@ -230,7 +230,7 @@ pub(crate) struct FrozenBxlFunction<'v> {
 /// A bxl function kept alive by its owning frozen heap; usable across threads and awaits.
 pub(crate) type OwnedBxlFunction = OwnedFrozen<ValueTyped<'static, FrozenBxlFunction<'static>>>;
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenBxlFunction<'v> {
     type Type = BxlFunctionView<'v>;
 }

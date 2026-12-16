@@ -34,8 +34,6 @@ import org.jetbrains.kotlin.psi.KtFile
  * compilation, so listing a plugin does not enable it.
  */
 internal val ABI_RELEVANT_PLUGIN_IR_EXTENSIONS: Set<String> = setOf(
-    // DataClassGenerate replaces a data class's `Any` superclass with `DataClassSuper`.
-    "com.facebook.kotlin.compilerplugins.dataclassgenerate.DataClassGenerateIrGenerationExtension",
     // STAX Events adds `getParentEventNames` to `@Event` classes, the `EventHandler` supertype with
     // `invoke` and `traceName` overrides to `@EventHandler` classes, and the `HandlerListMapping`
     // supertype with its four overrides to `HandlerList` classes. With `SKIP_BODIES` set, which
@@ -47,6 +45,11 @@ internal val ABI_RELEVANT_PLUGIN_IR_EXTENSIONS: Set<String> = setOf(
     // `@GenerateId` classes, including classes whose annotation is meta-annotated with it
     // (`@Event`). It runs inside a `GeneratedIdSupertypeGuard`.
     GENERATED_ID_PLUGIN_IR_EXTENSION,
+    // kotlinx.serialization adds the synthetic deserialization constructor and the static
+    // `write$Self` method to `@Serializable` classes, and registers both in the class's metadata;
+    // the plugin of a module with a `@Serializable` subclass calls them. It runs only with
+    // `serializationLowering=true`, inside a `SerializationPluginGuard`.
+    SERIALIZATION_PLUGIN_IR_EXTENSION,
 )
 
 private const val STAX_EVENTS_PLUGIN_IR_EXTENSION =
@@ -61,11 +64,25 @@ internal fun abiRelevantPluginIrExtensions(
 ): List<IrGenerationExtension> {
   val extensions =
       registeredIrGenerationExtensionsCompat(project, configuration).filter {
-        it.javaClass.name in ABI_RELEVANT_PLUGIN_IR_EXTENSIONS
+        it.javaClass.name in ABI_RELEVANT_PLUGIN_IR_EXTENSIONS &&
+            (it.javaClass.name != SERIALIZATION_PLUGIN_IR_EXTENSION ||
+                configuration.get(K2JvmAbiConfigurationKeys.SERIALIZATION_LOWERING, false))
       }
   val staxEventsEnabled = extensions.any { it.javaClass.name == STAX_EVENTS_PLUGIN_IR_EXTENSION }
   return extensions.map {
-    if (it.javaClass.name == GENERATED_ID_PLUGIN_IR_EXTENSION) {
+    if (it.javaClass.name == SERIALIZATION_PLUGIN_IR_EXTENSION) {
+      SerializationPluginGuard(
+          delegate = it,
+          stubClasspathRoots =
+              configuration.jvmClasspathRoots.filter { root -> root.isStubClasspathRoot() },
+          stubSourcePaths =
+              sourceFiles
+                  .filter { file -> file.isStub() }
+                  .map { file -> file.viewProvider.virtualFile.path }
+                  .toSet(),
+          messageCollector = messageCollector,
+      )
+    } else if (it.javaClass.name == GENERATED_ID_PLUGIN_IR_EXTENSION) {
       GeneratedIdSupertypeGuard(
           delegate = it,
           stubClasspathRoots =

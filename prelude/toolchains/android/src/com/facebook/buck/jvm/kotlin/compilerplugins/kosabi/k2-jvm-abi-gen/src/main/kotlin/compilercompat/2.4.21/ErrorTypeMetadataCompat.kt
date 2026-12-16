@@ -36,7 +36,10 @@ import org.jetbrains.kotlin.fir.types.builder.buildResolvedTypeRef
 import org.jetbrains.kotlin.fir.types.constructClassLikeType
 import org.jetbrains.kotlin.fir.types.contains
 import org.jetbrains.kotlin.fir.types.typeContext
+import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.declarations.IrMetadataSourceOwner
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.visitors.acceptChildrenVoid
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
@@ -47,12 +50,27 @@ import org.jetbrains.kotlin.name.Name
  * serializer throws on them. This rewrites the error types in the declarations metadata is
  * serialized from, so codegen emits the same metadata and `ValidationStage` still reports API
  * members that reach the ABI as `error/NonExistentClass`.
+ *
+ * A [draft] ABI also rewrites the declarations that only a class scope holds, such as the members a
+ * class delegates to an interface (`class Impl(api: Api) : Api by api`), which copy the error types
+ * of the interface members.
  */
-internal fun replaceErrorTypesForMetadata(irModuleFragment: IrModuleFragment) {
+internal fun replaceErrorTypesForMetadata(irModuleFragment: IrModuleFragment, draft: Boolean) {
   for (irFile in irModuleFragment.files) {
     val firFile = (irFile.metadata as? FirMetadataSource.File)?.fir ?: continue
     val replacer = ErrorTypeReplacer(firFile.moduleData.session)
     firFile.declarations.forEach(replacer::replaceIn)
+    if (!draft) continue
+    irFile.acceptChildrenVoid(
+        object : IrElementVisitorVoidCompat() {
+          override fun visitElement(element: IrElement) {
+            ((element as? IrMetadataSourceOwner)?.metadata as? FirMetadataSource)
+                ?.fir
+                ?.let(replacer::replaceIn)
+            element.acceptChildrenVoid(this)
+          }
+        },
+    )
   }
 }
 

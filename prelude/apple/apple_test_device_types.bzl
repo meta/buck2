@@ -6,7 +6,7 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-load(":apple_sdk_metadata.bzl", "MacOSXSdkMetadata", "WatchSimulatorSdkMetadata")
+load(":apple_sdk_metadata.bzl", "MacOSXCatalystSdkMetadata", "MacOSXSdkMetadata", "WatchSimulatorSdkMetadata")
 
 apple_test_device_types = struct(
     DEFAULT = "default",
@@ -26,12 +26,13 @@ AppleTestDeviceType = enum(
     apple_test_device_types.WATCH,
 )
 
-def get_default_test_device(sdk: str, platform: str) -> AppleTestDeviceType:
+def get_default_test_device(sdk: str, platform: str | None = None) -> AppleTestDeviceType:
+    is_catalyst = "catalyst" in platform if platform != None else sdk == MacOSXCatalystSdkMetadata.name
     if sdk == MacOSXSdkMetadata.name:
         return AppleTestDeviceType("mac")
     elif sdk == WatchSimulatorSdkMetadata.name:
         return AppleTestDeviceType("watch")
-    elif "catalyst" in platform:
+    elif is_catalyst:
         return AppleTestDeviceType("catalyst")
     else:
         return AppleTestDeviceType("iphone")

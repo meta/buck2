@@ -15,12 +15,9 @@
  * limitations under the License.
  */
 
-mod fun;
-
-use std::collections::HashSet;
+pub(crate) mod fun;
 
 use proc_macro2::TokenStream;
-use quote::ToTokens;
 use quote::format_ident;
 use quote::quote;
 
@@ -32,62 +29,36 @@ use crate::module::typ::StarConst;
 use crate::module::typ::StarGenerics;
 use crate::module::typ::StarModule;
 use crate::module::typ::StarStmt;
-use crate::module::typ::StarTypeEntry;
+use crate::module::typ::StarTable;
 use crate::module::util::ident_string;
 
-/// Generate the static variable name for a StarlarkValueAsType constant.
-/// Uses uppercase to avoid `non_upper_case_globals` warnings.
-fn starlark_type_static_name(name: &str) -> syn::Ident {
-    format_ident!("__STARLARK_TYPE_{}", name.to_ascii_uppercase())
-}
-
 pub(crate) fn render(x: StarModule) -> syn::Result<TokenStream> {
-    // Generate declare_starlark_value_as_type! calls for each #[starlark_types] entry.
-    // Deduplicate by rust_type: only the first occurrence of each Rust type
-    // gets the full declaration (which includes the AsTypeStaticRegistered trait impl).
-    // Subsequent occurrences with the same Rust type use `skip_type_registration`
-    // to avoid conflicting trait implementations.
-    let mut seen_rust_types = HashSet::new();
-    let type_declarations: Vec<TokenStream> = x
-        .starlark_types
-        .iter()
-        .map(|entry| {
-            let is_first = seen_rust_types.insert(entry.rust_type.to_token_stream().to_string());
-            render_starlark_type_declaration(entry, is_first)
-        })
-        .collect();
-
-    let body = render_impl(x)?;
-
-    Ok(quote! {
-        #( #type_declarations )*
-        #body
-    })
+    render_impl(x)
 }
 
-/// Generate a `declare_starlark_value_as_type!` call for a `#[starlark_types]` entry.
-///
-/// When `register_type` is true, the full macro is used (including the
-/// `AsTypeStaticRegistered` trait impl). When false, the `skip_type_registration`
-/// variant is used to avoid duplicate trait implementations for the same Rust type.
-fn render_starlark_type_declaration(entry: &StarTypeEntry, register_type: bool) -> TokenStream {
-    let starlark_name_str = ident_string(&entry.starlark_name);
-    let static_name = starlark_type_static_name(&starlark_name_str);
-    let rust_type = &entry.rust_type;
-    match (register_type, entry.no_docs) {
-        (true, false) => quote! {
-            starlark::declare_starlark_value_as_type!(#static_name, #rust_type);
-        },
-        (true, true) => quote! {
-            starlark::declare_starlark_value_as_type!(#static_name, #rust_type, no_docs);
-        },
-        (false, false) => quote! {
-            starlark::declare_starlark_value_as_type!(#static_name, #rust_type, skip_type_registration);
-        },
-        (false, true) => quote! {
-            starlark::declare_starlark_value_as_type!(#static_name, #rust_type, skip_type_registration_no_docs);
-        },
-    }
+/// The module as a plain function that declares its functions to a `NativeConstructorSink`,
+/// with no static behind it: what `#[starlark(constructor)]` of a `#[starlark_value]` block
+/// becomes.
+pub(crate) fn render_constructor(x: StarModule) -> syn::Result<TokenStream> {
+    let StarModule {
+        mut input,
+        docstring: _,
+        stmts,
+        generics,
+    } = x;
+    let stmts: Vec<_> = stmts
+        .into_iter()
+        .map(|s| render_stmt(s, &generics))
+        .collect::<syn::Result<_>>()?;
+    input.sig.inputs = syn::parse_quote! {
+        globals_builder: &mut starlark::__derive_refs::NativeConstructorSink
+    };
+    input.block = syn::parse_quote! {
+        {
+            #( #stmts; )*
+        }
+    };
+    Ok(quote! { #input })
 }
 
 fn render_impl(x: StarModule) -> syn::Result<TokenStream> {
@@ -95,22 +66,13 @@ fn render_impl(x: StarModule) -> syn::Result<TokenStream> {
         mut input,
         docstring,
         stmts,
-        module_kind,
         generics,
-        starlark_types,
     } = x;
-    let statics_macro = format_ident!("{}", module_kind.statics_macro_name());
     let stmts: Vec<_> = stmts
         .into_iter()
         .map(|s| render_stmt(s, &generics))
         .collect::<syn::Result<_>>()?;
     let set_docstring = docstring.map(|ds| quote!(globals_builder.set_docstring(#ds);));
-
-    // Generate globals_builder.set() calls for #[starlark_types] entries
-    let type_set_stmts: Vec<syn::Stmt> = starlark_types
-        .iter()
-        .map(render_starlark_type_set)
-        .collect();
 
     let inner_fn = syn::ItemFn {
         attrs: Default::default(),
@@ -123,8 +85,7 @@ fn render_impl(x: StarModule) -> syn::Result<TokenStream> {
         block: syn::parse_quote! {
             {
                 #set_docstring
-                #( #type_set_stmts )*
-                #( #stmts )*
+                #( #stmts; )*
                 // Mute warning if stmts is empty.
                 let _ = globals_builder;
             }
@@ -139,7 +100,7 @@ fn render_impl(x: StarModule) -> syn::Result<TokenStream> {
     };
 
     Ok(quote! {
-        starlark::#statics_macro!(#statics_name = {
+        starlark::globals_static!(#statics_name = {
             #inner_fn
             build
         });
@@ -148,50 +109,80 @@ fn render_impl(x: StarModule) -> syn::Result<TokenStream> {
     })
 }
 
-fn render_stmt(x: StarStmt, generics: &StarGenerics) -> syn::Result<syn::Stmt> {
+/// The number of slots of the table of `members` members: a power of two that leaves the table
+/// at most half full, and emptier for a large table, so that the compiler finds a multiplier
+/// in a few dozen tries whatever the size.
+fn member_table_slots(members: usize) -> usize {
+    (2 * members)
+        .max(members * members / 8)
+        .max(2)
+        .next_power_of_two()
+}
+
+/// A table of members is a `static`, as it is written. What the macro adds is the number of
+/// slots, which is part of the table's type.
+pub(crate) fn render_table(x: StarTable) -> syn::Result<TokenStream> {
+    let StarTable {
+        attrs,
+        vis,
+        name,
+        mut ty,
+        members,
+    } = x;
+    let generics = StarGenerics::new(syn::Generics::default());
+    let members: Vec<syn::Expr> = members
+        .into_iter()
+        .map(|s| render_stmt(s, &generics))
+        .collect::<syn::Result<_>>()?;
+    let slots = member_table_slots(members.len());
+    // `MemberTable<T>` becomes `MemberTable<T, [Member; slots]>`.
+    if let Some(syn::PathSegment {
+        arguments: syn::PathArguments::AngleBracketed(args),
+        ..
+    }) = ty.path.segments.last_mut()
+    {
+        args.args
+            .push(syn::parse_quote! { [starlark::environment::Member; #slots] });
+    }
+
+    Ok(quote! {
+        #( #attrs )*
+        #vis static #name: #ty = starlark::environment::MemberTable::new([ #( #members ),* ]);
+    })
+}
+
+fn render_stmt(x: StarStmt, generics: &StarGenerics) -> syn::Result<syn::Expr> {
     match x {
         StarStmt::Const(x) => Ok(render_const(x)),
         StarStmt::Attr(x) => Ok(render_attr(x, generics)),
         StarStmt::Fun(x) => render_fun(x),
+        StarStmt::BuilderCall(x) => Ok(syn::Expr::MethodCall(x)),
     }
 }
 
-fn render_const(x: StarConst) -> syn::Stmt {
+fn render_const(x: StarConst) -> syn::Expr {
     let StarConst { name, ty, value } = x;
     let name_str = ident_string(&name);
     syn::parse_quote! {
-        globals_builder.set::<#ty>(#name_str, #value);
+        globals_builder.set::<#ty>(#name_str, #value)
     }
 }
 
-/// Generate a `globals_builder.set()` call for a `#[starlark_types]` entry.
-fn render_starlark_type_set(entry: &StarTypeEntry) -> syn::Stmt {
-    let starlark_name_str = ident_string(&entry.starlark_name);
-    let static_name = starlark_type_static_name(&starlark_name_str);
-    let rust_type = &entry.rust_type;
-    syn::parse_quote! {
-        globals_builder.set::<starlark::__derive_refs::StarlarkValueAsType<#rust_type>>(
-            #starlark_name_str,
-            #static_name,
-        );
-    }
-}
-
-fn render_attr(x: StarAttr, generics: &StarGenerics) -> syn::Stmt {
+/// A block with the attribute's items in it, whose value is the `Member`.
+fn render_attr(x: StarAttr, generics: &StarGenerics) -> syn::Expr {
     let StarAttr {
         name,
         this,
         heap,
         attrs,
         return_type,
-        speculative_exec_safe,
         body,
         docstring,
     } = x;
     let name_str = ident_string(&name);
     let name_inner = syn::Ident::new(&format!("{name_str}__inner"), name.span());
     let docstring: syn::Expr = match docstring {
-        Some(d) => render_some(syn::parse_quote! { #d.to_owned() }),
+        Some(d) => render_some(syn::parse_quote! { #d }),
         None => render_none(),
     };
 
@@ -231,7 +222,6 @@ fn render_attr(x: StarAttr, generics: &StarGenerics) -> syn::Stmt {
     let outer: syn::ItemFn = syn::parse_quote! {
         #[allow(non_snake_case)]
         fn #name #generic_decls(
-            _ignored: std::option::Option<starlark::values::Value<'v>>,
             #this_value: starlark::values::Value<'v>,
             heap: starlark::values::Heap<'v>,
         ) -> starlark::Result<starlark::values::Value<'v>>
@@ -247,13 +237,13 @@ fn render_attr(x: StarAttr, generics: &StarGenerics) -> syn::Stmt {
             #inner
             #outer
 
-            globals_builder.set_attribute_fn(
-                #name_str,
-                #speculative_exec_safe,
-                #docstring,
-                starlark::values::type_expr::type_repr_from_attr_impl(#name_inner #turbofish),
-                #name #turbofish
-            );
+            static __STARLARK_MEMBER: starlark::environment::NativeAttribute =
+                starlark::environment::NativeAttribute::new(
+                    #docstring,
+                    || starlark::values::type_expr::type_repr_from_attr_impl(#name_inner #turbofish),
+                    #name #turbofish,
+                );
+            starlark::environment::Member::attribute(#name_str, &__STARLARK_MEMBER)
         }
     }
 }

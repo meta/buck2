@@ -23,13 +23,22 @@ load("@prelude//android:android_toolchain.bzl", "AndroidToolchainInfo")
 load("@prelude//android:compiler_depth.bzl", "compiler_depth_subtarget")
 load("@prelude//android:configuration.bzl", "get_deps_by_platform")
 load("@prelude//android:cpu_filters.bzl", "CPU_FILTER_FOR_DEFAULT_PLATFORM", "CPU_FILTER_FOR_PRIMARY_PLATFORM")
-load("@prelude//android:dex_rules.bzl", "get_multi_dex", "get_single_primary_dex", "get_split_dex_merge_config", "merge_to_single_dex", "merge_to_split_dex")
+load(
+    "@prelude//android:dex_rules.bzl",
+    "add_desugared_library",
+    "get_multi_dex",
+    "get_single_primary_dex",
+    "get_split_dex_merge_config",
+    "merge_to_single_dex",
+    "merge_to_split_dex",
+)
 load("@prelude//android:duplicate_class_check.bzl", "check_for_duplicate_classes_for_non_pre_dexed_jars", "check_for_duplicate_classes_for_pre_dexed_libs")
 load("@prelude//android:exopackage.bzl", "get_exopackage_flags")
 load("@prelude//android:preprocess_java_classes.bzl", "get_preprocessed_java_classes")
 load("@prelude//android:util.bzl", "create_enhancement_context")
 load("@prelude//android:voltron.bzl", "get_target_to_module_mapping")
 load("@prelude//java:class_to_srcs.bzl", "JavaClassToSourceMapInfo", "merge_class_to_source_map_from_jar")
+load("@prelude//java:dex_toolchain.bzl", "DexToolchainInfo")
 load(
     "@prelude//java:java_providers.bzl",
     "JavaPackagingDep",  # @unused Used as type
@@ -251,6 +260,10 @@ def get_binary_info(ctx: AnalysisContext, use_proto_format: bool) -> AndroidBina
                 jars_to_owners.keys(),
                 is_optimized = has_proguard_config,
             )
+
+    dex_toolchain = ctx.attrs._dex_toolchain[DexToolchainInfo]
+    if dex_toolchain.desugared_library_jars:
+        dex_files_info = add_desugared_library(ctx, dex_toolchain, dex_files_info)
 
     sub_targets = sub_targets | enhancement_ctx.get_sub_targets()
     if resources_info.string_source_map:

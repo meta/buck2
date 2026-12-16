@@ -14,13 +14,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
-	"maps"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"slices"
 	"strings"
 
 	"golang.org/x/tools/go/packages"
@@ -30,8 +26,6 @@ import (
 // We declare a copy of private value that for some reason is used in gopls
 // Ideally we should not do this, but it's the only way to support cgo in gopls
 const LoadModeTypecheckCgo = packages.LoadMode(4096)
-
-const cgoGenFileNameExt = ".cgo1.go"
 
 // queryBXL is a wrapper around query that will use BXL to resolve the targets
 func queryBXL(
@@ -89,57 +83,7 @@ func queryBXL(
 		return nil, err
 	}
 
-	rewrites := make(map[string]string)
-	for _, pkg := range response.Packages {
-		pkgRewrites, err := cgoPathRewrites(pkg)
-		if err != nil {
-			return nil, err
-		}
-		for generatedFile, sourceFile := range pkgRewrites {
-			if _, ok := rewrites[generatedFile]; ok {
-				return nil, fmt.Errorf("duplicate CGo path rewrite for %q", generatedFile)
-			}
-			rewrites[generatedFile] = sourceFile
-		}
-	}
-	for generatedFile, sourceFile := range rewrites {
-		if err := fixRePath(generatedFile, sourceFile); err != nil {
-			return nil, fmt.Errorf("rewrite CGo source path for %q: %w", generatedFile, err)
-		}
-	}
-
 	return &response, nil
-}
-
-func cgoPathRewrites(pkg *packages.Package) (map[string]string, error) {
-	sourcesByBase := make(map[string]map[string]struct{})
-	for _, sourceFile := range pkg.GoFiles {
-		sourceBase := filepath.Base(sourceFile)
-		if sourcesByBase[sourceBase] == nil {
-			sourcesByBase[sourceBase] = make(map[string]struct{})
-		}
-		sourcesByBase[sourceBase][sourceFile] = struct{}{}
-	}
-
-	rewrites := make(map[string]string)
-	for _, generatedFile := range pkg.CompiledGoFiles {
-		generatedBase := filepath.Base(generatedFile)
-		if !strings.HasSuffix(generatedBase, cgoGenFileNameExt) {
-			continue
-		}
-
-		sourceBase := strings.TrimSuffix(generatedBase, cgoGenFileNameExt) + ".go"
-		matches := sourcesByBase[sourceBase]
-		if len(matches) != 1 {
-			return nil, fmt.Errorf("package %q: expected exactly one GoFiles source named %q for %q, found %d", pkg.ID, sourceBase, generatedFile, len(matches))
-		}
-		sourceFile := slices.Collect(maps.Keys(matches))[0]
-		if !filepath.IsAbs(sourceFile) {
-			return nil, fmt.Errorf("package %q: GoFiles source %q for %q is not absolute", pkg.ID, sourceFile, generatedFile)
-		}
-		rewrites[generatedFile] = sourceFile
-	}
-	return rewrites, nil
 }
 
 func buildBXLArgs(req *packages.DriverRequest, patterns []string, files []string) []string {

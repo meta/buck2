@@ -32,6 +32,7 @@ import com.facebook.buck.jvm.kotlin.ApplicabilityClasspathState;
 import com.facebook.buck.jvm.kotlin.ApplicabilityLedgerFiles;
 import com.facebook.buck.jvm.kotlin.ApplicabilityRoundMarker;
 import com.facebook.buck.jvm.kotlin.KotlinStepsBuilder;
+import com.facebook.buck.jvm.kotlin.cd.analytics.ActionHost;
 import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDAnalytics;
 import com.facebook.buck.jvm.kotlin.cd.analytics.logger.KotlinCDLogger;
 import com.facebook.buck.jvm.kotlin.cd.analytics.logger.KotlinCDLoggerAnalytics;
@@ -48,7 +49,11 @@ import com.facebook.infer.annotation.Nullsafe;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSortedSet;
+import com.google.protobuf.Descriptors.Descriptor;
+import com.google.protobuf.Descriptors.FieldDescriptor;
+import com.google.protobuf.Message;
 import com.google.protobuf.util.JsonFormat;
+import java.io.Closeable;
 import java.io.File;
 import java.io.FileReader;
 import java.io.IOException;
@@ -58,6 +63,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
@@ -83,6 +89,18 @@ public class KotlinCDCommand implements JvmCDCommand {
   private static final PathMatcher KT_PATH_MATCHER = FileExtensionMatcher.of("kt");
   private static final PathMatcher JAVA_PATH_MATCHER = FileExtensionMatcher.of("java");
 
+  static {
+    // kotlinc's embedded IntelliJ platform propagates thread contexts unless this is false, and
+    // that path needs kotlinx.coroutines.internal.intellij.IntellijCoroutines, which the compiler's
+    // runtime does not have. Every kotlincd entry point creates a command before it compiles, so
+    // this runs before kotlinc reads the property.
+    System.setProperty("ide.propagate.context", "false");
+    // Kotlin 2.5's embedded IntelliJ LowMemoryWatcherManager schedules a 15-second periodic
+    // GC-time tracker on AppScheduledExecutorService unless this period is <= 0. Disable it in
+    // kotlincd where it has no IDE consumers and only adds background thread activity.
+    System.setProperty("LowMemoryWatcherManager.REGULAR_TRACKER_UPDATE_PERIOD_MS", "0");
+  }
+
   @Option(name = "--action-id", required = true)
   protected String actionId;
 
@@ -98,6 +116,7 @@ public class KotlinCDCommand implements JvmCDCommand {
 
   @Nullable private final String buildUuid;
   private final String executionPlatform;
+  private final ActionHost actionHost;
   private final Path scratchDir;
 
   private final KotlinStepsBuilder stepsBuilder;
@@ -107,6 +126,59 @@ public class KotlinCDCommand implements JvmCDCommand {
   private final Logger logger;
   private final SkippedCompilationTracker kotlinClassesTracker;
   private final SkippedCompilationTracker jvmAbiTracker;
+  private final KotlinCDAnalytics kotlinCDAnalytics;
+
+  @Nullable private static volatile Thread commandParsingPrewarm;
+
+  /**
+   * Starts loading the protobuf and {@link JsonFormat} classes that the constructor needs to parse
+   * the command file, on a daemon thread. A one-shot entry point calls this first in {@code main},
+   * so that the work overlaps with logger setup and argument parsing. The constructor waits for the
+   * thread before it parses the command file.
+   */
+  public static void prewarmCommandParsing() {
+    Thread thread = new Thread(KotlinCDCommand::initCommandParsing, "kotlincd-prewarm");
+    thread.setDaemon(true);
+    thread.start();
+    commandParsingPrewarm = thread;
+  }
+
+  private static void initCommandParsing() {
+    try {
+      com.facebook.buck.cd.model.kotlin.BuildKotlinCommand.Builder builder =
+          com.facebook.buck.cd.model.kotlin.BuildKotlinCommand.newBuilder();
+      JsonFormat.parser().ignoringUnknownFields().merge("{}", builder);
+      initFieldAccessors(builder, new HashSet<>());
+    } catch (IOException | RuntimeException e) {
+      // The constructor parses the command file without this warm-up.
+    }
+  }
+
+  /** Initializes the reflective field accessors of each message type reachable from the builder. */
+  private static void initFieldAccessors(Message.Builder builder, Set<Descriptor> seen) {
+    Descriptor descriptor = Preconditions.checkNotNull(builder.getDescriptorForType());
+    if (!seen.add(descriptor)) {
+      return;
+    }
+    builder.getAllFields();
+    for (FieldDescriptor field : Preconditions.checkNotNull(descriptor.getFields())) {
+      if (field.getJavaType() == FieldDescriptor.JavaType.MESSAGE && !field.isMapField()) {
+        initFieldAccessors(Preconditions.checkNotNull(builder.newBuilderForField(field)), seen);
+      }
+    }
+  }
+
+  private static void awaitCommandParsingPrewarm() {
+    Thread thread = commandParsingPrewarm;
+    if (thread == null) {
+      return;
+    }
+    try {
+      thread.join();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
 
   public KotlinCDCommand(String[] args, ImmutableMap<String, String> env)
       throws CmdLineException, IOException {
@@ -120,6 +192,7 @@ public class KotlinCDCommand implements JvmCDCommand {
       throw e;
     }
     actionMetadataPath = initCurrentActionMetadataPath(env);
+    awaitCommandParsingPrewarm();
     com.facebook.buck.cd.model.kotlin.BuildKotlinCommand.Builder builder =
         com.facebook.buck.cd.model.kotlin.BuildKotlinCommand.newBuilder();
     try (Reader reader = new FileReader(commandFile.toFile())) {
@@ -145,7 +218,8 @@ public class KotlinCDCommand implements JvmCDCommand {
         buildKotlinCommand.getBaseJarCommand().getBuildCellRootPath().getPath());
     this.buildUuid = env.get("BUCK_BUILD_ID");
     this.executionPlatform = env.get("INSIDE_RE_WORKER") != null ? "remote_execution" : "local";
-    KotlinCDAnalytics kotlinCDAnalytics = initKotlinCDAnalytics();
+    this.actionHost = ActionHost.fromEnv(env);
+    this.kotlinCDAnalytics = initKotlinCDAnalytics();
     cleanupOldPostBuildOutputs();
     reclaimPreviousOutputs();
 
@@ -237,7 +311,8 @@ public class KotlinCDCommand implements JvmCDCommand {
         executionPlatform,
         numJavaFiles,
         numKotlinFiles,
-        buildKotlinCommand.getKotlinExtraParams().getShouldKotlincRunIncrementally());
+        buildKotlinCommand.getKotlinExtraParams().getShouldKotlincRunIncrementally(),
+        actionHost);
   }
 
   private static long countSourceFiles(
@@ -440,6 +515,11 @@ public class KotlinCDCommand implements JvmCDCommand {
   @Override
   public int getLoggingLevel() {
     return loggingLevel;
+  }
+
+  @Override
+  public Closeable startAction() {
+    return kotlinCDAnalytics.startAction();
   }
 
   @Override

@@ -24,6 +24,7 @@ use std::hash::Hasher;
 
 use allocative::Allocative;
 use dupe::Dupe;
+use either::Either;
 use serde::Serialize;
 use starlark_derive::StarlarkPagable;
 use starlark_derive::starlark_value;
@@ -44,7 +45,8 @@ use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueError;
 use crate::values::ValueOf;
-use crate::values::ValueTyped;
+use crate::values::ValueOfAndGet;
+use crate::values::string::repr::string_repr;
 use crate::values::types::num::typecheck::NumTy;
 use crate::values::types::num::typecheck::num_bin_op_signatures;
 use crate::values::types::num::value::NumRef;
@@ -262,8 +264,8 @@ impl<'v> UnpackValue<'v> for StarlarkFloat {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, Self>, get: ValueTyped<'v, Self>) -> Result<Self, Infallible> {
-        Ok(*get.as_ref())
+    fn unpack(read: ValueOfAndGet<'v, Self>) -> Result<Self, Infallible> {
+        Ok(*read.get().as_ref())
     }
 }
 
@@ -275,77 +277,134 @@ impl Display for StarlarkFloat {
 
 #[starlark_value(type = StarlarkFloat::TYPE)]
 impl<'v> StarlarkValue<'v> for StarlarkFloat {
-    fn equals(&self, other: Value) -> crate::Result<bool> {
-        Ok(Some(NumRef::Float(StarlarkFloat(self.0))) == other.unpack_num())
+    /// [float](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#float
+    /// ): interprets its argument as a floating-point number.
+    ///
+    /// If x is a `float`, the result is x.
+    /// if x is an `int`, the result is the nearest floating point value to x.
+    /// If x is a string, the string is interpreted as a floating-point literal.
+    /// With no arguments, `float()` returns `0.0`.
+    ///
+    /// ```
+    /// # starlark::assert::all_true(r#"
+    /// float() == 0.0
+    /// float(1) == 1.0
+    /// float('1') == 1.0
+    /// float('1.0') == 1.0
+    /// float('.25') == 0.25
+    /// float('1e2') == 100.0
+    /// float(False) == 0.0
+    /// float(True) == 1.0
+    /// # "#);
+    /// # starlark::assert::fail(r#"
+    /// float("hello")   # error: not a valid number
+    /// # "#, "not a valid number");
+    /// # starlark::assert::fail(r#"
+    /// float([])   # error
+    /// # "#, "doesn't match, expected");
+    /// ```
+    #[starlark(constructor, speculative_exec_safe)]
+    fn float(
+        #[starlark(require = pos, default = 0)] a: Either<Either<NumRef, bool>, &str>,
+    ) -> anyhow::Result<f64> {
+        match a {
+            Either::Left(Either::Left(f)) => f.as_finite_float(),
+            Either::Left(Either::Right(b)) => Ok(if b { 1.0 } else { 0.0 }),
+            Either::Right(s) => {
+                match s.parse::<f64>() {
+                    Ok(f) => {
+                        if f.is_infinite() && !s.to_lowercase().contains("inf") {
+                            // if a resulting float is infinite but the parsed string is not explicitly infinity then we should fail with an error
+                            Err(anyhow::anyhow!(
+                                "float() floating-point number too large: {}",
+                                s
+                            ))
+                        } else {
+                            Ok(f)
+                        }
+                    }
+                    Err(x) => {
+                        let mut repr = String::new();
+                        string_repr(s, &mut repr);
+                        Err(anyhow::anyhow!("{} is not a valid number: {}", repr, x,))
+                    }
+                }
+            }
+        }
     }
 
-    fn collect_repr(&self, s: &mut String) {
-        write!(s, "{}", self).unwrap()
+    fn equals(this: &Self, other: Value) -> crate::Result<bool> {
+        Ok(Some(NumRef::Float(StarlarkFloat(this.0))) == other.unpack_num())
     }
 
-    fn to_bool(&self) -> bool {
-        self.0 != 0.0
+    fn collect_repr(this: &Self, s: &mut String) {
+        write!(s, "{}", this).unwrap()
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) -> crate::Result<()> {
-        hasher.write_u64(NumRef::from(self.0).get_hash_64());
+    fn to_bool(this: &Self) -> bool {
+        this.0 != 0.0
+    }
+
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) -> crate::Result<()> {
+        hasher.write_u64(NumRef::from(this.0).get_hash_64());
         Ok(())
     }
 
-    fn get_hash(&self, _private: Private) -> crate::Result<StarlarkHashValue> {
-        Ok(NumRef::Float(*self).get_hash())
+    fn get_hash(this: &Self, _private: Private) -> crate::Result<StarlarkHashValue> {
+        Ok(NumRef::Float(*this).get_hash())
     }
 
-    fn plus(&self, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        Ok(heap.alloc(*self).to_value())
+    fn plus(this: &Self, heap: Heap<'v>) -> crate::Result<Value<'v>> {
+        Ok(heap.alloc(*this).to_value())
     }
 
-    fn minus(&self, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        Ok(heap.alloc(StarlarkFloat(-self.0)).to_value())
+    fn minus(this: &Self, heap: Heap<'v>) -> crate::Result<Value<'v>> {
+        Ok(heap.alloc(StarlarkFloat(-this.0)).to_value())
     }
 
-    fn add(&self, other: Value, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
+    fn add(this: &Self, other: Value, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
         Some(
-            (NumRef::Float(*self) + other.unpack_num()?)
+            (NumRef::Float(*this) + other.unpack_num()?)
                 .map(|x| heap.alloc(x).to_value())
                 .map_err(Into::into),
         )
     }
 
-    fn sub(&self, other: Value, heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn sub(this: &Self, other: Value, heap: Heap<'v>) -> crate::Result<Value<'v>> {
         match other.unpack_num() {
-            None => ValueError::unsupported_with(self, "-", other),
-            Some(other) => Ok(heap.alloc((NumRef::Float(*self) - other)?).to_value()),
+            None => ValueError::unsupported_with(this, "-", other),
+            Some(other) => Ok(heap.alloc((NumRef::Float(*this) - other)?).to_value()),
         }
     }
 
-    fn mul(&self, other: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
+    fn mul(this: &Self, other: Value<'v>, heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
         Some(
-            (NumRef::Float(*self) * other.unpack_num()?)
+            (NumRef::Float(*this) * other.unpack_num()?)
                 .map(|x| heap.alloc(x).to_value())
                 .map_err(Into::into),
         )
     }
 
-    fn div(&self, other: Value, heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn div(this: &Self, other: Value, heap: Heap<'v>) -> crate::Result<Value<'v>> {
         match other.unpack_num() {
-            None => ValueError::unsupported_with(self, "/", other),
-            Some(other) => Ok(heap.alloc(NumRef::Float(*self).div(other)?).to_value()),
+            None => ValueError::unsupported_with(this, "/", other),
+            Some(other) => Ok(heap.alloc(NumRef::Float(*this).div(other)?).to_value()),
         }
     }
 
-    fn percent(&self, other: Value, heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn percent(this: &Self, other: Value, heap: Heap<'v>) -> crate::Result<Value<'v>> {
         match other.unpack_num() {
-            Some(other) => Ok(heap.alloc(NumRef::Float(*self).percent(other)?).to_value()),
-            None => ValueError::unsupported_with(self, "%", other),
+            Some(other) => Ok(heap.alloc(NumRef::Float(*this).percent(other)?).to_value()),
+            None => ValueError::unsupported_with(this, "%", other),
         }
     }
 
-    fn floor_div(&self, other: Value, heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn floor_div(this: &Self, other: Value, heap: Heap<'v>) -> crate::Result<Value<'v>> {
         match other.unpack_num() {
-            None => ValueError::unsupported_with(self, "//", other),
+            None => ValueError::unsupported_with(this, "//", other),
             Some(other) => Ok(heap
-                .alloc(NumRef::Float(*self).floor_div(other)?)
+                .alloc(NumRef::Float(*this).floor_div(other)?)
                 .to_value()),
         }
     }
@@ -354,10 +413,10 @@ impl<'v> StarlarkValue<'v> for StarlarkFloat {
         num_bin_op_signatures(NumTy::Float, op)
     }
 
-    fn compare(&self, other: Value) -> crate::Result<Ordering> {
+    fn compare(this: &Self, other: Value) -> crate::Result<Ordering> {
         match other.unpack_num() {
-            None => ValueError::unsupported_with(self, "compare", other),
-            Some(other) => Ok(NumRef::Float(*self).cmp(&other)),
+            None => ValueError::unsupported_with(this, "compare", other),
+            Some(other) => Ok(NumRef::Float(*this).cmp(&other)),
         }
     }
 }

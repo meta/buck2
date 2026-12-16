@@ -1,0 +1,5 @@
+load(":rules.bzl", "ends_run_early", "slow_to_build")
+
+ends_run_early(name = "ends_run_early")
+
+slow_to_build(name = "slow_to_build")

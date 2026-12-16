@@ -23,14 +23,11 @@ use std::fmt::Debug;
 use std::fmt::Display;
 
 use allocative::Allocative;
-use pagable::StaticValue;
 use starlark_derive::NoSerialize;
 use starlark_derive::starlark_value;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::pagable::vtable_register::VtableRegistered;
-use crate::typing::starlark_value::TyStarlarkValueVTable;
 use crate::values::AllocFrozenRepresentation;
 use crate::values::AllocRepresentation;
 use crate::values::Allocator;
@@ -105,39 +102,10 @@ impl<T> Display for StarlarkAnyComplex<T> {
     }
 }
 
-/// Marker trait certifying that `T` has a registered typing vtable entry
-/// for `StarlarkAnyComplex<T>`. Implemented per-`T` by
-/// [`register_starlark_any_complex!`][crate::register_starlark_any_complex].
-///
-/// This indirection exists to work around the orphan rule: downstream
-/// crates can't `impl HasTyVTable for StarlarkAnyComplex<LocalT>` directly
-/// (both trait and outer type are foreign), but they can impl this marker on
-/// their local `T`. A blanket impl in this crate then provides `HasTyVTable`
-/// for the corresponding `StarlarkAnyComplex<T>`.
-///
-/// A `T` that lives on the frozen heap (`register_starlark_any_complex!(frozen ..)`) must also
-/// be [`StarlarkPagable`](crate::pagable::StarlarkPagable) at its brand, which the registration
-/// checks. Types that never actually round-trip can derive
-/// [`StarlarkPagablePanic`](starlark_derive::StarlarkPagablePanic) to satisfy the bound with
-/// panicking stubs.
-pub trait StarlarkAnyComplexHasTyVTable {
-    /// Typing vtable entry for `StarlarkAnyComplex<Self>`.
-    const TY_VTABLE_STATIC: StaticValue<TyStarlarkValueVTable>;
-}
-
-#[cfg(feature = "pagable")]
-impl<T> crate::typing::HasTyVTable for StarlarkAnyComplex<T>
-where
-    T: StarlarkAnyComplexHasTyVTable,
-{
-    const TY_VTABLE_STATIC: StaticValue<TyStarlarkValueVTable> =
-        <T as StarlarkAnyComplexHasTyVTable>::TY_VTABLE_STATIC;
-}
-
 #[starlark_value(type = "any_complex")]
 impl<'v, T> StarlarkValue<'v> for StarlarkAnyComplex<T>
 where
-    T: Allocative + ProvidesStaticType<'v> + 'v + StarlarkAnyComplexHasTyVTable,
+    T: Allocative + ProvidesStaticType<'v> + 'v,
     T::StaticType: Sized,
 {
 }
@@ -165,50 +133,6 @@ impl<'fv, T: crate::pagable::StarlarkDeserialize<'fv>> crate::pagable::StarlarkD
     }
 }
 
-/// Register vtables for `StarlarkAnyComplex<T>`.
-///
-/// Three forms:
-/// - `register_starlark_any_complex!(T)` — registers the typing vtable for
-///   `StarlarkAnyComplex<T>`. Use for a `T` that is never stored on a frozen heap: a `T` that
-///   freezes into another type, or one that is only ever allocated with
-///   [`Heap::alloc_complex_no_freeze`](crate::values::Heap::alloc_complex_no_freeze).
-/// - `register_starlark_any_complex!(frozen T)` — registers the typing vtable **and**
-///   the frozen-heap vtable. Use for a `T` that is stored on frozen heaps: one that is its own
-///   frozen form, or one that another type freezes into.
-/// - `register_starlark_any_complex!(T, frozen FrozenT)` — both of the above in one call, for
-///   a `T` that freezes into a different `FrozenT`. Such a `T` is allocated with
-///   [`StarlarkAnyComplex::alloc_retyped_by_freeze`].
-///
-/// ```ignore
-/// register_starlark_any_complex!(frozen Foo<'_>);
-/// register_starlark_any_complex!(Bar<'_>, frozen FrozenBar<'_>);
-/// ```
-#[macro_export]
-macro_rules! register_starlark_any_complex {
-    ($unfrozen:ty, frozen $frozen:ty) => {
-        $crate::register_starlark_any_complex!($unfrozen);
-        $crate::register_starlark_any_complex!(frozen $frozen);
-    };
-    (frozen $t:ty) => {
-        $crate::register_starlark_any_complex!($t);
-        // SAFETY: register_simple_vtable_entry! below registers the vtable.
-        unsafe impl $crate::values::any_complex::FrozenAnyComplexVtableRegistered for $t {}
-        $crate::register_simple_vtable_entry!($crate::values::any_complex::StarlarkAnyComplex<$t>);
-    };
-    ($t:ty) => {
-        const _: () = {
-            $crate::__declare_ty_vtable_static!(
-                $crate::values::any_complex::StarlarkAnyComplex<$t>
-            );
-            impl $crate::values::any_complex::StarlarkAnyComplexHasTyVTable for $t {
-                const TY_VTABLE_STATIC: pagable::StaticValue<
-                    $crate::__derive_refs::TyStarlarkValueVTable,
-                > = VTABLE_STATIC;
-            }
-        };
-    };
-}
-
 impl<T> StarlarkAnyComplex<T> {
     /// Allocate as a value that cannot be frozen, for a payload without a
     /// [`Freeze`](crate::values::Freeze) impl; freezing the module that holds it is an error.
@@ -222,8 +146,7 @@ impl<T> StarlarkAnyComplex<T> {
         Allocator::new(heap).alloc_complex_no_freeze(self)
     }
 
-    /// Allocate a payload that freezes into another payload type, as
-    /// `register_starlark_any_complex!(T, frozen FrozenT)` declares one.
+    /// Allocate a payload that freezes into another payload type.
     ///
     /// `StarlarkAnyComplex<T>` is a Starlark type of its own for each `T`, so such a value is
     /// of another type once it is frozen: the one exception to
@@ -271,20 +194,6 @@ where
     }
 }
 
-/// Marker trait for frozen types that can be wrapped in `StarlarkAnyComplex`
-/// and are registered for vtable lookup.
-///
-/// # Safety
-///
-/// Implementors must also register the vtable entry for `StarlarkAnyComplex<Self>`
-/// using [`register_simple_vtable_entry!`](macro@crate::register_simple_vtable_entry). Use the
-/// [`register_starlark_any_complex!`](macro@crate::register_starlark_any_complex)
-/// macro with the `frozen` form instead of implementing this trait manually —
-/// it handles both the trait implementation and vtable registration.
-pub unsafe trait FrozenAnyComplexVtableRegistered {}
-
-unsafe impl<T> VtableRegistered for StarlarkAnyComplex<T> where T: FrozenAnyComplexVtableRegistered {}
-
 #[cfg(test)]
 mod tests {
     use allocative::Allocative;
@@ -328,8 +237,6 @@ mod tests {
         string: StringValue<'fv>,
         other: Value<'fv>,
     }
-
-    crate::register_starlark_any_complex!(UnfrozenData<'_>, frozen FrozenData<'_>);
 
     #[test]
     fn test_any_complex() {

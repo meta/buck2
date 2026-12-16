@@ -69,7 +69,7 @@ enum InnerStarlarkPluginKind {
 #[display("{}", RefCell::borrow(_0))]
 pub struct StarlarkPluginKind(RefCell<InnerStarlarkPluginKind>);
 
-#[starlark_value(skip_vtable)]
+#[starlark_value(alloc = complex)]
 impl<'v> StarlarkValue<'v> for StarlarkPluginKind {
     type Type = StarlarkPluginKindView<'v>;
 }
@@ -129,11 +129,11 @@ pub enum StarlarkPluginKindView<'v> {
 #[starlark_value(type = "PluginKind")]
 impl<'v> StarlarkType<'v> for StarlarkPluginKindView<'v> {
     fn export_as(
-        &self,
+        this: Self,
         variable_name: &str,
         _eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<()> {
-        let StarlarkPluginKindView::Unfrozen(this) = self else {
+        let StarlarkPluginKindView::Unfrozen(this) = &this else {
             return Ok(());
         };
         let mut inner = this.0.borrow_mut();
@@ -237,7 +237,6 @@ impl<'v> StarlarkValue<'v> for AllPlugins {}
 /// # Result: Both :lib and :bin get :my_derive_impl configured for their own exec platforms
 /// ```
 #[starlark_module]
-#[starlark_types(StarlarkPluginKind as PluginKind)]
 fn register_plugins_methods(r: &mut GlobalsBuilder) {
     /// Create a new plugin kind.
     ///
@@ -278,6 +277,8 @@ fn register_plugins_methods(r: &mut GlobalsBuilder) {
     /// This value is not supported on `uses_plugins` at this time, and hence it is not useful on
     /// `pulls_plugins` either.
     const All: AllPlugins = AllPlugins;
+
+    r.type_symbol_as::<StarlarkPluginKindView>("PluginKind");
 }
 
 pub(crate) fn register_plugins(globals: &mut GlobalsBuilder) {

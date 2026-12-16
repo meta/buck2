@@ -25,7 +25,7 @@ use crate::values::FrozenHeap;
 use crate::values::Heap;
 use crate::values::UnpackValue;
 use crate::values::ValueOf;
-use crate::values::ValueTyped;
+use crate::values::ValueOfAndGet;
 use crate::values::string::str_type::StarlarkStr;
 
 impl<'fv> AllocFrozenValue<'fv> for String {
@@ -87,10 +87,7 @@ impl<'v> UnpackValue<'v> for &'v str {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(
-        _value: ValueOf<'v, StarlarkStr>,
-        get: ValueTyped<'v, StarlarkStr>,
-    ) -> Result<Self, Infallible> {
-        Ok(get.as_ref().as_str())
+    fn unpack(read: ValueOfAndGet<'v, StarlarkStr>) -> Result<Self, Infallible> {
+        Ok(read.get().as_ref().as_str())
     }
 }

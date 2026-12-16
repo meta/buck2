@@ -47,6 +47,14 @@ prelude.python_test(
 )
 
 prelude.python_test(
+    name = "test_combine_native_library_dirs",
+    srcs = ["test_combine_native_library_dirs.py"],
+    deps = [
+        "prelude//android/tools:combine_native_library_dirs_lib",
+    ],
+)
+
+prelude.python_test(
     name = "test_duplicate_class_checker",
     srcs = ["test_duplicate_class_checker.py"],
     deps = [
@@ -59,5 +67,13 @@ prelude.python_test(
     srcs = ["test_merge_sequence.py"],
     deps = [
         "prelude//android/tools:merge_sequence_lib",
+    ],
+)
+
+prelude.python_test(
+    name = "test_view_binding",
+    srcs = ["test_view_binding.py"],
+    deps = [
+        "prelude//android/tools:view_binding_lib",
     ],
 )

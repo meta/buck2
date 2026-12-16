@@ -77,7 +77,6 @@
 //! the cell alias mapping for that particular cell.
 
 pub mod alias;
-pub mod build_file_cell;
 pub mod cell_path;
 pub mod cell_path_with_allowed_relative_dir;
 pub mod cell_root_path;
@@ -288,11 +287,6 @@ impl CellResolver {
 
     pub fn root_cell(&self) -> CellName {
         self.0.root_cell
-    }
-
-    pub fn root_cell_instance(&self) -> &CellInstance {
-        self.get(self.root_cell())
-            .expect("Should have had a root cell")
     }
 
     pub fn root_cell_cell_alias_resolver(&self) -> &CellAliasResolver {

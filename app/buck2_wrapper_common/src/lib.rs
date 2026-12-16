@@ -45,9 +45,16 @@ pub use cleanall::cleanall_stale;
 pub use process::async_background_command;
 pub use process::background_command;
 pub use process::current_exe_for_exec;
+#[cfg(unix)]
+pub use process::inherit_across_exec;
 pub use process::restore_process_name_after_exec;
+pub use process::unblock_sigchld;
 
 pub const BUCK2_WRAPPER_ENV_VAR: &str = "BUCK2_WRAPPER";
+/// Set to `1` by a wrapper that maintains the per-isolation-dir rollout caches under
+/// [`SETTINGS_ROLLOUTS_DIR`]. When [`BUCK2_WRAPPER_ENV_VAR`] is set without this, the launching
+/// wrapper only refreshes [`SETTINGS_ROLLOUTS_FILENAME`].
+pub const BUCK_WRAPPER_ISOLATION_DIR_ROLLOUTS_ENV_VAR: &str = "BUCK_WRAPPER_ISOLATION_DIR_ROLLOUTS";
 /// Identifies the launching wrapper only when it matches the client's direct parent.
 pub const BUCK_WRAPPER_PID_ENV_VAR: &str = "BUCK_WRAPPER_PID";
 pub const BUCK_WRAPPER_UUID_ENV_VAR: &str = "BUCK_WRAPPER_UUID";
@@ -66,7 +73,31 @@ pub const CLEAN_STALE_HELP: &str =
     "Delete artifacts from buck-out using the configured clean-stale policy";
 pub const EXPERIMENTS_FILENAME: &str = "experiments_from_buck_start";
 pub const DOT_BUCKCONFIG_D: &str = ".buckconfig.d";
+/// The settings rollout cache the wrapper writes for Buck2 binaries that predate
+/// per-isolation-dir caches. Its rollouts never depend on the isolation dir.
 pub const SETTINGS_ROLLOUTS_FILENAME: &str = ".bucksettings.rollouts";
+
+/// The directory, under the Buck2 home dir, holding the settings rollout caches Buck2 reads
+/// with per-isolation-dir support: one file per isolation dir under `isolation-dirs/`, plus
+/// `unidaemon` for a daemon shared between isolation dirs. The subdirectory keeps an
+/// isolation dir named `unidaemon` from aliasing the shared-daemon cache.
+pub const SETTINGS_ROLLOUTS_DIR: &str = ".buck/bucksettings-rollouts";
+
+/// The file in [`SETTINGS_ROLLOUTS_DIR`] holding the rollouts that never depend on the
+/// isolation dir, read by a Buck2 that shares one daemon between isolation dirs.
+pub const UNIDAEMON_SETTINGS_ROLLOUTS_FILENAME: &str = "unidaemon";
+
+/// The settings rollout cache path, relative to the Buck2 home dir, for invocations in
+/// `isolation_dir`.
+pub fn settings_rollouts_filename(isolation_dir: &str) -> String {
+    format!("{SETTINGS_ROLLOUTS_DIR}/isolation-dirs/{isolation_dir}")
+}
+
+/// The settings rollout cache path, relative to the Buck2 home dir, for a daemon shared
+/// between isolation dirs.
+pub fn unidaemon_settings_rollouts_filename() -> String {
+    format!("{SETTINGS_ROLLOUTS_DIR}/{UNIDAEMON_SETTINGS_ROLLOUTS_FILENAME}")
+}
 
 /// Returns the home directory used for Buck2 state.
 pub fn buck2_home_dir() -> Option<PathBuf> {
@@ -154,7 +185,7 @@ impl KillallFilter {
 ///
 /// Like clap, the last occurrence wins when the flag is given both before and after the
 /// subcommand, and arguments after `--` belong to the program being run, not to buck2.
-fn parse_isolation_dir(cmd: &[String]) -> Option<String> {
+pub fn parse_isolation_dir(cmd: &[String]) -> Option<String> {
     let mut isolation_dir = None;
     let mut args = cmd.iter();
     while let Some(arg) = args.next() {
@@ -410,6 +441,23 @@ pub fn killall(who_is_asking: WhoIsAsking, filter: &KillallFilter, write: impl F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_settings_rollouts_filename() {
+        assert_eq!(
+            settings_rollouts_filename(DEFAULT_ISOLATION_DIR),
+            ".buck/bucksettings-rollouts/isolation-dirs/v2",
+            "the default isolation dir has its own cache too"
+        );
+        assert_eq!(
+            settings_rollouts_filename("custom"),
+            ".buck/bucksettings-rollouts/isolation-dirs/custom"
+        );
+        assert_eq!(
+            unidaemon_settings_rollouts_filename(),
+            ".buck/bucksettings-rollouts/unidaemon"
+        );
+    }
 
     #[test]
     fn test_parse_isolation_dir() {

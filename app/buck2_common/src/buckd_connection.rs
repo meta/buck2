@@ -17,6 +17,15 @@ use buck2_error::internal_error;
 
 pub const BUCK_AUTH_TOKEN_HEADER: &str = "x-buck-auth-token";
 
+/// Metadata on the status a daemon refuses requests with once it has begun to exit. A client uses
+/// it to tell that refusal from other failures and wait for the daemon to be gone.
+pub const BUCK_DAEMON_EXITING_HEADER: &str = "x-buck-daemon-exiting";
+
+/// Whether `status` is a daemon's refusal because it has begun to exit.
+pub fn daemon_is_exiting(status: &tonic::Status) -> bool {
+    status.metadata().contains_key(BUCK_DAEMON_EXITING_HEADER)
+}
+
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = Tier0)]
 enum ConnectionTypeError {

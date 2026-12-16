@@ -43,7 +43,7 @@ use syn::spanned::Spanned;
 ///     #[setting(
 ///         internal_default = false,
 ///         oss_default = false,
-///         overridable_in(CommandLine, LocalSettings)
+///         overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
 ///     )]
 ///     defer_field_reads: Option<bool>,
 /// }
@@ -55,9 +55,9 @@ use syn::spanned::Spanned;
 /// `#[setting(...)]` with:
 ///
 /// - `overridable_in(...)`, required: which override sources may set the
-///   key, from `CommandLine` and `LocalSettings`. The repository file and
-///   rollouts always may. `overridable_in()` makes the key an enforcement
-///   control nothing local can change.
+///   key, from `CommandLine`, `HomeLocalSettings`, and `RepoLocalSettings`.
+///   The repository file and rollouts always may. `overridable_in()` makes the
+///   key an enforcement control nothing local can change.
 /// - `internal_default = <expr>` and `oss_default = <expr>`: the values when
 ///   no layer set the key, for internal and OSS builds respectively. Fill
 ///   them out separately: the two builds migrate differently, so an internal
@@ -66,9 +66,17 @@ use syn::spanned::Spanned;
 ///   at once. A key with both defaults gets an accessor returning `T`; a key
 ///   missing either gets one returning `Option<T>`, for keys whose unset
 ///   value means "fall back to buckconfig".
+/// - `internal_e2e_test_default = <expr>` and `oss_e2e_test_default = <expr>`, both
+///   optional: the values when no layer or buckconfig fallback set the key
+///   and the command runs with `$BUCK2_TEST_E2E_DEFAULTS`, for internal and
+///   OSS builds respectively. A key without the flavor for this build keeps
+///   its usual default under the variable.
 /// - `buckconfig_fallback = "section.property"`: the buckconfig key read,
 ///   before the defaults apply, when no layer set the key, for keys whose
-///   values still live in buckconfigs. The accessor then takes a
+///   values still live in buckconfigs. Add one only when migrating a
+///   buckconfig key that already exists in use. A new setting that
+///   never lived in a buckconfig should not get a fallback. The accessor
+///   then takes a
 ///   `&mut dyn BuckconfigSource` and returns a `Result`, so every call site
 ///   says which config the fallback is read from, and dropping the fallback
 ///   later breaks exactly those call sites. `oss_buckconfig_fallback` is the
@@ -155,6 +163,8 @@ fn parse_section_args(attr: proc_macro2::TokenStream) -> syn::Result<SectionArgs
 struct SettingArgs {
     internal_default: Option<Expr>,
     oss_default: Option<Expr>,
+    internal_e2e_test_default: Option<Expr>,
+    oss_e2e_test_default: Option<Expr>,
     overridable_in: Option<Vec<Ident>>,
     accessor: Option<Ident>,
     /// `section.property`, and whether only open source builds read it.
@@ -206,15 +216,26 @@ fn parse_setting_args(attrs: &[Attribute], field: &Ident) -> syn::Result<Setting
                         input.parse::<Token![=]>()?;
                         args.oss_default = Some(input.parse()?);
                     }
+                    "internal_e2e_test_default" => {
+                        input.parse::<Token![=]>()?;
+                        args.internal_e2e_test_default = Some(input.parse()?);
+                    }
+                    "oss_e2e_test_default" => {
+                        input.parse::<Token![=]>()?;
+                        args.oss_e2e_test_default = Some(input.parse()?);
+                    }
                     "overridable_in" => {
                         let content;
                         syn::parenthesized!(content in input);
                         let sources = content.parse_terminated(Ident::parse, Token![,])?;
                         for source in &sources {
-                            if source != "CommandLine" && source != "LocalSettings" {
+                            if source != "CommandLine"
+                                && source != "HomeLocalSettings"
+                                && source != "RepoLocalSettings"
+                            {
                                 return Err(syn::Error::new(
                                     source.span(),
-                                    "expected `CommandLine` or `LocalSettings`",
+                                    "expected `CommandLine`, `HomeLocalSettings`, or `RepoLocalSettings`",
                                 ));
                             }
                         }
@@ -229,7 +250,8 @@ fn parse_setting_args(attrs: &[Attribute], field: &Ident) -> syn::Result<Setting
                             key.span(),
                             format!(
                                 "unknown setting option `{other}`; expected \
-                                `internal_default`, `oss_default`, `overridable_in`, \
+                                `internal_default`, `oss_default`, `internal_e2e_test_default`, \
+                                `oss_e2e_test_default`, `overridable_in`, \
                                 `buckconfig_fallback`, `oss_buckconfig_fallback` or `accessor`"
                             ),
                         ));
@@ -393,7 +415,13 @@ fn expand(
         };
         let internal_thunk = as_thunk(&setting.internal_default);
         let oss_thunk = as_thunk(&setting.oss_default);
-        // `value` is the `Option<T>` after the layers and the fallback.
+        let e2e_thunk = as_thunk(&setting.internal_e2e_test_default);
+        let oss_e2e_thunk = as_thunk(&setting.oss_e2e_test_default);
+        // `value` is the `Option<T>` after the layers and the fallback. Under
+        // `$BUCK2_TEST_E2E_DEFAULTS`, a declared e2e flavor takes the place of
+        // the usual default; the fallback still wins over both.
+        let e2e_internal = as_option(&setting.internal_e2e_test_default);
+        let e2e_oss = as_option(&setting.oss_e2e_test_default);
         let (returns, finish) = match (&setting.internal_default, &setting.oss_default) {
             (Some(internal), Some(oss)) => (
                 quote!(#inner),
@@ -401,7 +429,17 @@ fn expand(
                     match value {
                         ::core::option::Option::Some(value) => value,
                         ::core::option::Option::None => {
-                            if cfg!(fbcode_build) { #internal } else { #oss }
+                            if cfg!(fbcode_build) {
+                                if ::buck2_settings::e2e_test_defaults_enabled() {
+                                    #e2e_internal.unwrap_or(#internal)
+                                } else {
+                                    #internal
+                                }
+                            } else if ::buck2_settings::e2e_test_defaults_enabled() {
+                                #e2e_oss.unwrap_or(#oss)
+                            } else {
+                                #oss
+                            }
                         }
                     }
                 },
@@ -412,7 +450,15 @@ fn expand(
                 (
                     quote!(::core::option::Option<#inner>),
                     quote! {
-                        value.or_else(|| if cfg!(fbcode_build) { #internal } else { #oss })
+                        value.or_else(|| if ::buck2_settings::e2e_test_defaults_enabled() {
+                            if cfg!(fbcode_build) {
+                                #e2e_internal
+                            } else {
+                                #e2e_oss
+                            }
+                        } else {
+                            ::core::option::Option::None
+                        }).or_else(|| if cfg!(fbcode_build) { #internal } else { #oss })
                     },
                 )
             }
@@ -506,6 +552,8 @@ fn expand(
                 overridable_in: &[#(::buck2_settings::metadata::OverrideSource::#sources),*],
                 internal_default: #internal_thunk,
                 oss_default: #oss_thunk,
+                internal_e2e_test_default: #e2e_thunk,
+                oss_e2e_test_default: #oss_e2e_thunk,
                 buckconfig_fallback: #fallback_metadata,
             }
         });

@@ -16,10 +16,13 @@
 
 package com.facebook
 
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.isStub
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.pluginTriggerAnnotations
+import com.facebook.kotlin.compilerplugins.kosabi.common.stub.compat.KosabiFirAnalysisHandlerExtension
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
+import org.jetbrains.kotlin.backend.common.output.OutputFile
 import org.jetbrains.kotlin.cli.common.config.KotlinSourceRoot
 import org.jetbrains.kotlin.cli.common.config.kotlinSourceRoots
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageLocation
@@ -28,7 +31,11 @@ import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles
 import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment
 import org.jetbrains.kotlin.cli.jvm.compiler.VfsBasedProjectEnvironment
+import org.jetbrains.kotlin.cli.jvm.config.addJavaSourceRoot
+import org.jetbrains.kotlin.cli.jvm.config.addJvmClasspathRoot
+import org.jetbrains.kotlin.cli.jvm.config.javaSourceRoots
 import org.jetbrains.kotlin.cli.jvm.config.jvmClasspathRoots
+import org.jetbrains.kotlin.codegen.PackagePartRegistry
 import org.jetbrains.kotlin.com.intellij.openapi.diagnostic.Logger
 import org.jetbrains.kotlin.com.intellij.openapi.project.Project
 import org.jetbrains.kotlin.com.intellij.openapi.util.Disposer
@@ -39,17 +46,18 @@ import org.jetbrains.kotlin.com.intellij.psi.PsiManager
 import org.jetbrains.kotlin.config.CommonConfigurationKeys
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.config.JVMConfigurationKeys
+import org.jetbrains.kotlin.config.jvmDefaultMode
+import org.jetbrains.kotlin.config.languageVersionSettings
 import org.jetbrains.kotlin.config.messageCollector
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.EffectiveVisibility
 import org.jetbrains.kotlin.descriptors.Modality
 import org.jetbrains.kotlin.descriptors.Visibilities
-import org.jetbrains.kotlin.extensions.CompilerConfigurationExtension
-import org.jetbrains.kotlin.extensions.PreprocessedFileCreator
 import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.declarations.FirConstructor
 import org.jetbrains.kotlin.fir.declarations.FirEnumEntry
+import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
 import org.jetbrains.kotlin.fir.declarations.FirTypeAlias
 import org.jetbrains.kotlin.fir.declarations.impl.FirResolvedDeclarationStatusImpl
@@ -58,7 +66,6 @@ import org.jetbrains.kotlin.fir.declarations.utils.isFromLibrary
 import org.jetbrains.kotlin.fir.expressions.FirAnonymousObjectExpression
 import org.jetbrains.kotlin.fir.expressions.builder.buildLiteralExpression
 import org.jetbrains.kotlin.fir.extensions.ExperimentalTopLevelDeclarationsGenerationApi
-import org.jetbrains.kotlin.fir.extensions.FirAnalysisHandlerExtension
 import org.jetbrains.kotlin.fir.extensions.FirDeclarationGenerationExtension
 import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrar
 import org.jetbrains.kotlin.fir.extensions.FirExtensionSessionComponent
@@ -68,6 +75,7 @@ import org.jetbrains.kotlin.fir.pipeline.runResolution
 import org.jetbrains.kotlin.fir.plugin.createMemberFunction
 import org.jetbrains.kotlin.fir.plugin.createMemberProperty
 import org.jetbrains.kotlin.fir.plugin.createTopLevelClass
+import org.jetbrains.kotlin.fir.resolve.ScopeSession
 import org.jetbrains.kotlin.fir.resolve.providers.dependenciesSymbolProvider
 import org.jetbrains.kotlin.fir.resolve.providers.symbolProvider
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
@@ -84,10 +92,9 @@ import org.jetbrains.kotlin.fir.types.FirResolvedTypeRef
 import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.fir.visitors.FirDefaultVisitorVoid
 import org.jetbrains.kotlin.idea.KotlinFileType
-import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
-import org.jetbrains.kotlin.ir.util.isFileClass
 import org.jetbrains.kotlin.metadata.jvm.JvmModuleProtoBuf
+import org.jetbrains.kotlin.metadata.jvm.deserialization.PackageParts
 import org.jetbrains.kotlin.modules.Module
 import org.jetbrains.kotlin.modules.TargetId
 import org.jetbrains.kotlin.name.CallableId
@@ -96,6 +103,7 @@ import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.psi.KtAnnotationEntry
 import org.jetbrains.kotlin.psi.KtClass
+import org.jetbrains.kotlin.psi.KtClassLiteralExpression
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtTreeVisitorVoid
 import org.jetbrains.kotlin.types.ConstantValueKind
@@ -104,7 +112,7 @@ import org.jetbrains.kotlin.types.ConstantValueKind
 class K2JvmAbiFirAnalysisHandlerExtension(
     private val outputPath: String,
     preserveDeclarationOrder: Boolean = true,
-) : FirAnalysisHandlerExtension() {
+) : KosabiFirAnalysisHandlerExtension() {
 
   private val pipeline =
       AbiGenPipeline(bytecodeSanitizer = BytecodeSanitizerStage(preserveDeclarationOrder))
@@ -114,6 +122,36 @@ class K2JvmAbiFirAnalysisHandlerExtension(
    * IR conversion, each with the supertypes it lost.
    */
   private var strippedSupertypes: Map<ClassId, Set<ClassId>> = emptyMap()
+
+  private var standIns = StandInSources(emptyList())
+
+  /** The `inexactTypesFile` lines of the sessions resolved so far in this analysis. */
+  private val inexactTypes = mutableListOf<InexactType>()
+
+  /** Whether a `KOSABI_INEXACT_TYPES_FAILED` error was reported in this analysis. */
+  private var inexactTypesFailed = false
+
+  /** The stand-in files whose implicit types and bodies are not resolved yet (`lazyStandIns`). */
+  private var deferredStandIns: DeferredResolution? = null
+
+  /**
+   * The package parts that the `.kotlin_module` lists, by Kotlin package: see [ownPackageParts].
+   */
+  private var ownPackageParts: Map<String, PackageParts> = emptyMap()
+
+  /**
+   * The Java sources that a javac step of the module reads with the classes in `standInClassesDir`:
+   * the module's own Java source roots and the Java stand-ins. Empty without `standInClassesDir`.
+   */
+  private var javacReadJavaRoots: Collection<String> = emptyList()
+
+  /** [StandInSources.javaReferencedPaths] for [javacReadJavaRoots], computed once. */
+  private var javaReferencedStandInPaths: Set<String>? = null
+
+  /**
+   * Dot-separated binary names of sibling Java classes provided by [LazyJavaStandInSymbolProvider].
+   */
+  private var lazyJavaProvidedClassNames: Set<String> = emptySet()
 
   // Annotations a code-rewriting plugin is configured to read in THIS compilation:
   // allopen's explicit `annotation=` values plus its preset expansions (spring, quarkus,
@@ -132,13 +170,53 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     return true
   }
 
-  override fun doAnalysis(project: Project, configuration: CompilerConfiguration): Boolean {
+  private fun javaReferencedStandIns(analysisResults: FrontendOutputCompat): Set<String> =
+      javaReferencedStandInPaths
+          ?: standIns.javaReferencedPaths(analysisResults, javacReadJavaRoots).also {
+            javaReferencedStandInPaths = it
+          }
+
+  /**
+   * Whether an override whose return-value status depends on an unreadable member keeps the status
+   * this compile resolved (`unknownReturnValueStatus=resolved`) unless the compile sees that the
+   * hidden member's module has the checker. Without the option, `resolved` where the checker runs
+   * in every module by default, so every consumer reads the status, and `mustUse` elsewhere.
+   */
+  private fun unknownReturnValueStatusResolved(configuration: CompilerConfiguration): Boolean =
+      when (configuration.get(K2JvmAbiConfigurationKeys.UNKNOWN_RETURN_VALUE_STATUS)) {
+        "resolved" -> true
+        "mustUse" -> false
+        else -> returnValueCheckerStableCompat(configuration.languageVersionSettings)
+      }
+
+  override fun doKosabiAnalysis(project: Project?, configuration: CompilerConfiguration): Boolean {
+    val standInPaths =
+        configuration
+            .get(K2JvmAbiConfigurationKeys.STAND_IN_SOURCES)
+            ?.let(StandInSources::readPaths) ?: emptyList()
+    val rawStandInIndex =
+        configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_INDEX)?.let(StandInIndex::read)
+    val (standInJavaPaths, standInKotlinPaths) = standInPaths.partition { it.endsWith(".java") }
+    javacReadJavaRoots =
+        if (configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR) != null) {
+          configuration.javaSourceRoots + standInJavaPaths
+        } else {
+          emptyList()
+        }
+    javaReferencedStandInPaths = null
+    deferredStandIns = null
+    configuration.get(K2JvmAbiConfigurationKeys.INEXACT_TYPES_FILE)?.let(::deleteInexactTypesReport)
+    val inProcessStubsgen = InProcessStubsgen.of(configuration)
     val updatedConfiguration =
         configuration.copy().apply {
           retainOutputInMemoryCompat()
           put(JVMConfigurationKeys.OUTPUT_DIRECTORY, File(outputPath))
           put(JVMConfigurationKeys.VALIDATE_BYTECODE, true)
           put(JVMConfigurationKeys.SKIP_BODIES, true)
+          // The Kotlin compiler resolves Java sources and never emits them.
+          for (path in standInJavaPaths) addJavaSourceRoot(File(path))
+          // Empty until stubgen writes it, before anything reads the classpath.
+          inProcessStubsgen?.let { addJvmClasspathRoot(it.classesDir) }
         }
     // the disposable is responsible to dispose the project after the analysis is done
     val disposable = Disposer.newDisposable("K2KosabiSession.project")
@@ -160,25 +238,93 @@ class K2JvmAbiFirAnalysisHandlerExtension(
                   "Single module expected: ${updatedConfiguration[JVMConfigurationKeys.MODULES]}",
               )
 
-      val sourceFiles = createSourceFilesFromSourceRoots(
+      val ownSourceFiles = createSourceFilesFromSourceRoots(
           updatedConfiguration,
           projectEnvironment.project,
           configuration.kotlinSourceRoots,
       )
+      val standInFiles = createSourceFilesFromSourceRoots(
+          updatedConfiguration,
+          projectEnvironment.project,
+          standInKotlinPaths.map { KotlinSourceRoot(it, false, null) },
+      )
+      val standInIndex = rawStandInIndex?.filterAgainstOwnSources(ownSourceFiles)
+      if (inProcessStubsgen != null) {
+        // With a lazy standInIndex, transitive supertypes of siblings are loaded on demand by
+        // LazySkeletonSymbolProvider so stubsgen runs on own sources only. With eager stand-in
+        // files and no index, stand-in headers can still reference un-selected transitive
+        // supertypes, so stubsgen includes the stand-in files as before.
+        val stubInputs = if (standInIndex != null) ownSourceFiles else ownSourceFiles + standInFiles
+        val stubJavaInputs =
+            if (standInIndex != null) {
+              configuration.javaSourceRoots
+            } else {
+              configuration.javaSourceRoots + standInJavaPaths
+            }
+        val stubSources =
+            inProcessStubsgen.generate(
+                stubInputs,
+                stubJavaInputs,
+                configuration.jvmClasspathRoots,
+                configuration,
+                projectEnvironment.project,
+                standInKtFiles = if (standInIndex != null) standInFiles else emptyList(),
+                standInJavaRoots = if (standInIndex != null) standInJavaPaths else emptyList(),
+                extraExternalTypes = standInIndex?.externalTypes.orEmpty(),
+                extraDeclaredCallables = standInIndex?.declaredCallables.orEmpty(),
+                extraSourcePackages = standInIndex?.packagesAsSegments.orEmpty(),
+            )
+        ownSourceFiles +=
+            createSourceFilesFromSourceRoots(
+                updatedConfiguration,
+                projectEnvironment.project,
+                stubSources.map { KotlinSourceRoot(it.path, false, null) },
+            )
+      }
+      val standIns = StandInSources(standInFiles, ownFiles = ownSourceFiles)
+      this.standIns = standIns
+      val initialSourceFiles = ownSourceFiles + standIns.files
 
       // Run FIR frontend to analyze source files
+      inexactTypes.clear()
+      inexactTypesFailed = false
       val analysisResults = runFrontendForKosabi(
           projectEnvironment,
           updatedConfiguration,
-          sourceFiles,
+          initialSourceFiles,
           module,
+          standInIndex = standInIndex,
       )
+      val sourceFiles = ownSourceFiles + standIns.files
+      if (inexactTypesFailed) return false
+      configuration.get(K2JvmAbiConfigurationKeys.INEXACT_TYPES_FILE)?.let { report ->
+        writeInexactTypes(
+            File(report),
+            inexactTypes,
+            directoryRoots =
+                configuration.kotlinSourceRoots
+                    .map { it.path }
+                    .filter {
+                      File(it).isDirectory
+                    },
+            listedRoots =
+                configuration.get(K2JvmAbiConfigurationKeys.INEXACT_TYPES_SOURCE_ROOTS).orEmpty(),
+        )
+      }
+      // The stand-in files that the backend reads whole: those of the supertypes of the module's
+      // classes (fake overrides), and, for standInClassesDir, those that the Java sources name.
+      deferredStandIns?.let { deferred ->
+        deferred.resolve(javaReferencedStandIns(analysisResults))
+      }
 
       // A Kotlin constant reading a same-module Java constant whose value is lost here would ship
       // without its value (const val) or crash codegen (annotation argument), so report it first
       // and stop before the backend on an error.
-      val unavailableJavaConstants =
-          findUnavailableJavaConstantReads(analysisResults.outputs.map { it.session to it.fir })
+      val unavailableJavaConstants = findUnavailableJavaConstantReads(
+          analysisResults.outputs.map { output ->
+            output.session to output.fir.toList().filter { it.sourceFile?.path !in standIns.paths }
+          },
+      )
       if (
           reportUnavailableJavaConstantReads(
               unavailableJavaConstants,
@@ -192,20 +338,59 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       }
 
       // Reads the supertypes as resolution saw them, so it runs before missing ones are stripped.
+      val unknownReturnValueStatusResolved = unknownReturnValueStatusResolved(configuration)
       pipeline.returnValueStatus.repair(
           analysisResults,
           record =
-              AbiRepairPolicy.parse(
-                  configuration.get(K2JvmAbiConfigurationKeys.ABI_VALIDATION_MODE),
-              ) != AbiRepairPolicy.OFF,
+              unknownReturnValueStatusResolved ||
+                  AbiRepairPolicy.parse(
+                      configuration.get(K2JvmAbiConfigurationKeys.ABI_VALIDATION_MODE),
+                  ) != AbiRepairPolicy.OFF,
+          resolved = unknownReturnValueStatusResolved,
+          standInPaths = standIns.paths,
       )
 
       // Decide before any FIR cleanup below rewrites declarations.
+      pipeline.inlineBodies.draft = updatedConfiguration.get(K2JvmAbiConfigurationKeys.DRAFT, false)
+      pipeline.inlineBodies.unreadableShadowing =
+          updatedConfiguration
+              .get(K2JvmAbiConfigurationKeys.UNREADABLE_DECLARATIONS)
+              ?.let(::UnreadableShadowing)
+      if (
+          COMPOSABLE_INLINE_BODIES_SUPPORTED &&
+              updatedConfiguration.get(K2JvmAbiConfigurationKeys.COMPOSABLE_INLINE_BODIES) ==
+                  true &&
+              updatedConfiguration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) ==
+                  true
+      ) {
+        pipeline.inlineBodies.composableInlineBodies =
+            ComposableInlineBodies(
+                composeExtension =
+                    registeredIrGenerationExtensionsCompat(
+                        projectEnvironment.project,
+                        updatedConfiguration,
+                    )
+                        .firstOrNull { it.javaClass.name == COMPOSE_IR_GENERATION_EXTENSION },
+                nonOwnSourcePaths =
+                    sourceFiles
+                        .filter { it.isStub() }
+                        .map { it.viewProvider.virtualFile.path }
+                        .toSet() + standIns.paths,
+                stubClasspathRoots =
+                    updatedConfiguration.jvmClasspathRoots.filter { it.isStubClasspathRoot() },
+            )
+      }
       pipeline.inlineBodies.decide(
           analysisResults,
           sourceFiles,
           messageCollector,
           pluginTriggerAnnotations(updatedConfiguration),
+          updatedConfiguration.get(JVMConfigurationKeys.LAMBDAS),
+          standInPaths = standIns.paths,
+          resolveStandIn = { path -> deferredStandIns?.resolve(listOf(path)) },
+          resolveImplicitTypesReadBy = { function ->
+            deferredStandIns?.resolveImplicitTypesReadBy(function)
+          },
       )
       if (
           updatedConfiguration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) == true
@@ -254,7 +439,9 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     for (output in analysisResults.outputs) {
       val session = output.session
 
-      for (firFile in output.fir) {
+      for (firFile in output.fir.toList()) {
+        // A stand-in file that nothing needed whole is not converted to IR.
+        if (deferredStandIns?.isPending(firFile.sourceFile?.path) == true) continue
         firFile.accept(MissingTypeCollectorVisitor(session, missingTypes))
       }
     }
@@ -537,7 +724,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     for (output in analysisResults.outputs) {
       val session = output.session
 
-      for (firFile in output.fir) {
+      for (firFile in output.fir.toList()) {
         firFile.accept(
             object : FirDefaultVisitorVoid() {
               override fun visitElement(element: FirElement) {}
@@ -573,14 +760,14 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     val composeAbiEnabled =
         configuration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) == true
     val allIrExtensions = buildList {
-      // The compiler's Compose plugin infers stability before DataClassGenerate changes a data
-      // class's superclass, so the emulation reads the superclasses recorded ahead of the plugin
-      // extensions.
-      if (composeAbiEnabled) {
-        add(pipeline.composeAbi.createDeclaredSuperclassRecorder())
-      }
       // Plugin extensions run before the emulations and the sanitizer, which read the declarations
       // they add.
+      // Lowers the kept @Composable bodies with the Compose plugin, which in the full compile runs
+      // before the plugin extensions below change superclasses, and before the emulation transforms
+      // their signatures.
+      if (pipeline.inlineBodies.composableTargets.isNotEmpty()) {
+        add(pipeline.inlineBodies.createComposableLoweringExtension(configuration.messageCollector))
+      }
       addAll(
           abiRelevantPluginIrExtensions(
               project,
@@ -598,18 +785,53 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       ParcelizeAbiEmulationExtension.createIfRegistered(project, configuration)?.let { add(it) }
       // Restores kept inline bodies before the sanitizer, which leaves exactly those bodies alone.
       if (pipeline.inlineBodies.keptFirFunctions.isNotEmpty()) {
-        add(pipeline.inlineBodies.createExtension(configuration.messageCollector))
+        add(
+            pipeline.inlineBodies.createExtension(
+                configuration.messageCollector,
+                inlineDisabled = configuration.getBoolean(CommonConfigurationKeys.DISABLE_INLINE),
+            ),
+        )
       }
       add(pipeline.irSanitizer.createExtension(sourceFiles))
+      // Adds the private methods that replay the `$WhenMappings` order of a class, which the
+      // sanitizer would drop.
+      if (pipeline.inlineBodies.keptFirFunctions.isNotEmpty()) {
+        add(pipeline.inlineBodies.createWhenMappingsOrderExtension(configuration.messageCollector))
+      }
+      if (pipeline.inlineBodies.draft) add(pipeline.inlineBodies.createDraftThrowingBodyExtension())
       // The calls in the restored inline bodies and in the constructor delegations the sanitizer
       // synthesizes name the remapped Compose signatures.
       if (composeAbiEnabled) {
         add(pipeline.composeAbi.createCallSiteExtension())
       }
+      if (!standIns.isEmpty()) add(standIns.createLazyFacadeExtension())
+      if (
+          !standIns.isEmpty() &&
+              configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT) == true &&
+              !configuration.languageVersionSettings.jvmDefaultMode.isEnabled
+      ) {
+        add(standIns.createJvmDefaultExtension())
+      }
     }
 
+    // A mixed module's javac step reads the classes of the Kotlin stand-ins that its Java sources
+    // and the Java stand-ins reference (standInClassesDir).
+    // forIr reads the member scopes of the stand-in classes left out of IR, not their bodies.
+    val forIr = {
+      standIns.forIr(
+          analysisResults,
+          pipeline.inlineBodies.keptStandInPaths,
+          alsoKeptPaths =
+              if (configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR) == null) {
+                emptySet()
+              } else {
+                javaReferencedStandIns(analysisResults)
+              },
+      )
+    }
+    val irInput = deferredStandIns?.withoutWholeReads(forIr) ?: forIr()
     val (moduleFragment, components, pluginContext, irActualizedResult, _, symbolTable) =
-        analysisResults.convertToIrAndActualizeForJvmCompat(
+        irInput.convertToIrAndActualizeForJvmCompat(
             extensions,
             configuration,
             environment.diagnosticsReporter,
@@ -641,8 +863,16 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     val compilerEnvironment =
         ModuleCompilerEnvironmentCompat(projectEnvironment, cleanDiagnosticReporter)
 
-    // Phase 1: FIR pre-IR cleanup
-    pipeline.firMetadataSanitizer.cleanupFirTree(analysisResults)
+    // Phase 1: FIR pre-IR cleanup. A stand-in file that nothing needed whole is not converted.
+    pipeline.firMetadataSanitizer.cleanupFirTree(analysisResults) {
+      deferredStandIns?.isPending(it.sourceFile?.path) == true
+    }
+    deferredStandIns?.let {
+      it.resolveWholeOnRead = true
+      // A stand-in file that fir2ir reads is resolved then, after the cleanup above: clean it up
+      // as it would have been.
+      it.onResolvedWhole = pipeline.firMetadataSanitizer::sanitize
+    }
 
     // Phase 2: FIR-to-IR conversion (includes IR sanitizer as extension)
 
@@ -657,7 +887,11 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
     // Phase 3: FIR metadata post-IR cleanup
     val firSession = analysisResults.outputs.last().session
-    pipeline.firMetadataSanitizer.cleanupFirMetadataSources(irInput.irModuleFragment, firSession)
+    pipeline.firMetadataSanitizer.cleanupFirMetadataSources(
+        irInput.irModuleFragment,
+        firSession,
+        pipeline.irSanitizer.lastMustKeepPrivateClassNames,
+    )
 
     // Phase 4: Code generation
     val keptInlineBodies = pipeline.inlineBodies.restoredIrFunctions
@@ -665,51 +899,137 @@ class K2JvmAbiFirAnalysisHandlerExtension(
         if (keptInlineBodies.isEmpty()) {
           generateCodeFromIrCompat(irInput, compilerEnvironment)
         } else {
-          generateCodeFromIrWithInlineBodiesCompat(
+          // A kept body inlines the inline functions of these stand-in files.
+          val keptStandInPaths = pipeline.inlineBodies.keptStandInPaths
+          var standInNodesFailure: String? =
+              "the compiler's code generation runs without a step before it"
+          val output = generateCodeFromIrWithInlineBodiesCompat(
               irInput,
               compilerEnvironment,
               keptInlineBodies,
               messageCollector,
-          )
+          ) {
+            standInNodesFailure = StandInInlineMethodNodes.replace(it, keptStandInPaths)
+          }
+          if (keptStandInPaths.isNotEmpty()) {
+            standInNodesFailure?.let {
+              messageCollector.report(
+                  CompilerMessageSeverity.ERROR,
+                  "Kosabi inline bodies: the kept bodies that inline the inline functions of " +
+                      "stand-in sources cannot be kept: $it, so they would inline those " +
+                      "functions as generated in this compilation instead of as the dependency's " +
+                      "jar has them. Remove those stand-ins, or set abi_generation_mode = " +
+                      "\"class\".",
+              )
+            }
+          }
+          output
         }
 
     // Write bytecode from generationState.factory to disk.
     // Apply bytecode post-processing (see BytecodeSanitizerStage) in-memory before writing to
     // avoid a separate read-back pass.
-    val outputFiles =
-        result.classFileFactoryCompat.asList().map { outputFile ->
-          val originalBytes = outputFile.asByteArray()
-          val bytes =
-              if (outputFile.relativePath.endsWith(".class")) {
-                pipeline.bytecodeSanitizer.transform(originalBytes)
-              } else {
-                originalBytes
-              }
-          AbiValidationOutputFile(outputFile.relativePath, bytes)
-        }
-    val outputDir = configuration[JVMConfigurationKeys.OUTPUT_DIRECTORY]
-    if (outputDir != null) {
-      outputFiles.forEach { outputFile ->
+    // Numbering donors lowered real for their side effect; stub them now that codegen ran.
+    pipeline.bytecodeSanitizer.numberingDonors = pipeline.inlineBodies.numberingDonorMethods
+    // The classes of stand-in sources are a dependency's, not this module's ABI.
+    val (standInOutputs, ownOutputs) =
+        result.classFileFactoryCompat.asList().partition { standIns.produced(it) }
+    fun List<OutputFile>.sanitized(): List<AbiValidationOutputFile> = map { outputFile ->
+      val originalBytes = outputFile.asByteArray()
+      val bytes =
+          if (outputFile.relativePath.endsWith(".class")) {
+            pipeline.bytecodeSanitizer.transform(originalBytes)
+          } else {
+            originalBytes
+          }
+      AbiValidationOutputFile(outputFile.relativePath, bytes)
+    }
+    val outputFiles = ownOutputs.sanitized()
+    pipeline.repairLog.unstrippedContractMetadata +=
+        pipeline.bytecodeSanitizer.unstrippedContractMetadata()
+    ownPackageParts =
+        ownPackageParts(result.classFileFactoryCompat.packagePartRegistry, outputFiles)
+    val standInClassesDir = configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR)
+    // Every recorded donor must have been stubbed: an unstubbed donor ships its real body, and a
+    // kept body behind it may be misnumbered. Fail the compilation instead of shipping it.
+    for (unmatched in pipeline.bytecodeSanitizer.unmatchedDonors()) {
+      messageCollector.report(
+          CompilerMessageSeverity.ERROR,
+          "Kosabi inline bodies: the numbering donor `${unmatched.owner}.${unmatched.name}" +
+              "${unmatched.desc}` was not stubbed post-codegen: its method is missing from the " +
+              "bytecode. Remove `inline`, make the function private, or change its body; or set " +
+              "abi_generation_mode = \"class\".",
+      )
+    }
+    fun writeOutputs(outputDir: File, outputs: List<AbiValidationOutputFile>) {
+      outputs.forEach { outputFile ->
         val file = File(outputDir, outputFile.relativePath)
         file.parentFile?.mkdirs()
         file.writeBytes(outputFile.bytes)
       }
     }
+    configuration[JVMConfigurationKeys.OUTPUT_DIRECTORY]?.let { outputDir ->
+      // Code generation already wrote every class, the stand-ins' included.
+      for (output in standInOutputs) {
+        val file = File(outputDir, output.relativePath)
+        file.delete()
+        var dir = file.parentFile
+        while (dir != null && dir != outputDir && dir.list()?.isEmpty() == true) {
+          dir.delete()
+          dir = dir.parentFile
+        }
+      }
+      writeOutputs(outputDir, outputFiles)
+    }
+    standInClassesDir?.let { writeOutputs(File(it), standInOutputs.sanitized()) }
 
     // Phase 5: Validation. Needs the written output files and the classpath, so it runs after
-    // code generation rather than before it.
+    // code generation rather than before it. Only the module's own declarations are checked; the
+    // stand-in classes count as provided, as the dependency's jar provides them.
+    standIns.dropRepairsOf(pipeline.repairLog)
     pipeline.validator.validate(
         irInput.irModuleFragment,
         messageCollector,
         AbiRepairPolicy.parse(configuration.get(K2JvmAbiConfigurationKeys.ABI_VALIDATION_MODE)),
-        AbiValidationInputs(outputFiles, configuration.jvmClasspathRoots),
+        AbiValidationInputs(
+            outputFiles,
+            configuration.jvmClasspathRoots,
+            providedClassNames =
+                standInOutputs
+                    .filter { it.relativePath.endsWith(".class") }
+                    .mapTo(HashSet()) { it.relativePath.removeSuffix(".class").replace('/', '.') } +
+                    standIns.providedClassNames() +
+                    lazyJavaProvidedClassNames,
+            skippedSourcePaths = standIns.paths,
+        ),
         keptBodyStubCheck = configuration.get(K2JvmAbiConfigurationKeys.KEPT_BODY_STUB_CHECK, true),
         uncomputedApplierSeverity =
             configuration.get(K2JvmAbiConfigurationKeys.UNCOMPUTED_APPLIER_SEVERITY),
+        draft = configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false),
+        unknownReturnValueStatusResolved = unknownReturnValueStatusResolved(configuration),
+        unknownReturnValueStatusDefaulted =
+            configuration.get(K2JvmAbiConfigurationKeys.UNKNOWN_RETURN_VALUE_STATUS) == null,
     )
+    if (
+        configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false) &&
+            pipeline.validator.mentionsLiteralErrorType(outputFiles)
+    ) {
+      configuration[JVMConfigurationKeys.OUTPUT_DIRECTORY]?.let { outputDir ->
+        writeOutputs(outputDir, listOf(nonExistentClassPlaceholder()))
+      }
+    }
 
-    // Generate .kotlin_module file
-    generateKotlinModuleFile(irInput.irModuleFragment, module.getModuleName(), configuration)
+    // Generate .kotlin_module file, in place of the one the compiler wrote
+    val compilerModuleFile =
+        outputFiles
+            .map { it.relativePath }
+            .singleOrNull { it.startsWith("META-INF/") && it.endsWith(".kotlin_module") }
+    generateKotlinModuleFile(
+        irInput.irModuleFragment,
+        module.getModuleName(),
+        compilerModuleFile,
+        configuration,
+    )
 
     return result
   }
@@ -721,59 +1041,38 @@ class K2JvmAbiFirAnalysisHandlerExtension(
   private fun generateKotlinModuleFile(
       moduleFragment: IrModuleFragment,
       moduleName: String,
+      compilerModuleFile: String?,
       configuration: CompilerConfiguration,
   ) {
     val outputDir = configuration[JVMConfigurationKeys.OUTPUT_DIRECTORY] ?: return
 
     // Collect all packages that have Kotlin IR files
     val allKotlinPackages = mutableSetOf<String>()
-    // Collect package-to-file-facade mappings by scanning IR for *Kt classes
-    val packageToFileFacades = mutableMapOf<String, MutableSet<String>>()
-
-    // Iterate through all IR files to:
-    // 1. Track all packages (for files with only objects/classes)
-    // 2. Find file facade classes (classes for top-level functions)
     for (irFile in moduleFragment.files) {
-      val packageFqName = irFile.packageFqName.asString()
-      allKotlinPackages.add(packageFqName)
-
-      for (decl in irFile.declarations) {
-        if (decl is IrClass && decl.isFileClass) {
-          // File facade classes are synthetic classes generated by the compiler to hold
-          // top-level declarations. They are identified by their IrDeclarationOrigin
-          // (FILE_CLASS, SYNTHETIC_FILE_CLASS, or JVM_MULTIFILE_CLASS).
-          //
-          // Only actual file facades may be listed as package parts in the kotlin_module.
-          // Listing regular classes causes the consumer to read their Class protobuf as
-          // a Package protobuf, where field 5 (TypeParameter) is misinterpreted as
-          // TypeAlias — producing corrupt entries with no expandedType that crash with
-          // "No expandedType in ProtoBuf.TypeAlias".
-          packageToFileFacades.getOrPut(packageFqName) { mutableSetOf() }.add(decl.name.asString())
-        }
-      }
+      if (irFile.fileEntry.name in standIns.paths) continue
+      allKotlinPackages.add(irFile.packageFqName.asString())
     }
 
     // Generate .kotlin_module if there are any Kotlin packages
     // even if they don't have file facades (e.g., files with only objects/classes)
     if (allKotlinPackages.isEmpty()) return
 
-    // Build the Module protobuf
+    // Each package lists its parts in [ownPackageParts] as the compiler's module mapping writes
+    // them: a `@JvmPackageName` part outside its Kotlin package, a multifile part with its
+    // facade. Only actual file facades may be listed: a consumer reads the Class protobuf of a
+    // regular class listed here as a Package protobuf, where field 5 (TypeParameter) is misread
+    // as TypeAlias, and crashes with "No expandedType in ProtoBuf.TypeAlias".
     val moduleBuilder = JvmModuleProtoBuf.Module.newBuilder()
-
-    // Iterate over all packages (including those without file facades)
     for (packageFqName in allKotlinPackages.sorted()) {
-      val packagePartsBuilder = JvmModuleProtoBuf.PackageParts.newBuilder()
-      packagePartsBuilder.packageFqName = packageFqName
-
-      // Add file facades if this package has any
-      val fileFacades = packageToFileFacades[packageFqName]
-      if (fileFacades != null) {
-        for (fileFacade in fileFacades.sorted()) {
-          packagePartsBuilder.addShortClassName(fileFacade)
-        }
+      val parts = ownPackageParts[packageFqName]
+      if (parts != null && parts.parts.isNotEmpty()) {
+        parts.addTo(moduleBuilder)
+      } else {
+        // A package of classes only: listed without parts.
+        moduleBuilder.addPackageParts(
+            JvmModuleProtoBuf.PackageParts.newBuilder().setPackageFqName(packageFqName),
+        )
       }
-
-      moduleBuilder.addPackageParts(packagePartsBuilder.build())
     }
 
     val moduleProto = moduleBuilder.build()
@@ -791,12 +1090,19 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     moduleProto.writeTo(out)
     out.flush()
 
-    // Write to META-INF/<moduleName>.kotlin_module
-    val metaInfDir = File(outputDir, "META-INF")
-    metaInfDir.mkdirs()
-    val moduleFile = File(metaInfDir, "$moduleName.kotlin_module")
+    // Write over the compiler's own .kotlin_module, so the ABI has one, named as the compiler names
+    // it; without one, name it the way the compiler does.
+    val moduleFile = File(outputDir, compilerModuleFile ?: kotlinModuleFileName(moduleName))
+    moduleFile.parentFile.mkdirs()
     moduleFile.writeBytes(baos.toByteArray())
   }
+
+  /**
+   * `META-INF/<module name>.kotlin_module`, with the characters that are not allowed in Windows
+   * file names (and `%`) replaced by `_`, as the compiler names it.
+   */
+  private fun kotlinModuleFileName(moduleName: String): String =
+      "META-INF/" + moduleName.replace(Regex("[<>:\"/\\\\|?*%\\x00-\\x1F]"), "_") + ".kotlin_module"
 
   // get all the source files from the source roots and allows the caller to process them
   fun List<KotlinSourceRoot>.forAllFiles(
@@ -810,12 +1116,12 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
     val processedFiles = mutableSetOf<VirtualFile>()
 
-    val virtualFileCreator = PreprocessedFileCreator(project)
+    val preprocessedFile = preprocessedFileCreatorCompat(project)
 
     var pluginsConfigured = false
     fun ensurePluginsConfigured() {
       if (!pluginsConfigured) {
-        for (extension in CompilerConfigurationExtension.getInstances(project)) {
+        for (extension in compilerConfigurationExtensionsCompat(project, configuration)) {
           extension.updateFileRegistryCompat(project)
         }
         pluginsConfigured = true
@@ -861,7 +1167,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
         val virtualFile: VirtualFile? =
             localFileSystem.findFileByPath(file.absoluteFile.normalize().path)?.let {
-              virtualFileCreator.create(it)
+              preprocessedFile(it)
             }
         if (virtualFile != null) {
           val hasNotBeenProcessedBefore = processedFiles.add(virtualFile)
@@ -903,7 +1209,13 @@ class K2JvmAbiFirAnalysisHandlerExtension(
         }
       }
     }
-    return result
+    return sortedAsTheCompilerReads(
+        result,
+        configuration.getBoolean(CommonConfigurationKeys.DONT_SORT_SOURCE_FILES),
+    ) {
+      it.virtualFile.path
+    }
+        .toMutableList()
   }
 
   /**
@@ -929,9 +1241,16 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       // For @Annotation(param = VALUE), we want "VALUE", not "param = VALUE"
       // For array expressions like [A, B], extract individual elements
       annotationEntry.valueArgumentList?.arguments?.forEachIndexed { index, argument ->
-        val expressionText = argument.getArgumentExpression()?.text ?: return@forEachIndexed
+        val expression = argument.getArgumentExpression() ?: return@forEachIndexed
+        // A class literal names a class, never a constant: synthesising one for `Nested.X::class`
+        // declares a top-level class named after the qualifier.
+        if (expression is KtClassLiteralExpression) return@forEachIndexed
+        val expressionText = expression.text
         val parameterName = argument.getArgumentName()?.asName?.asString()
         fun record(text: String) {
+          // Array elements are split from the text below, so their class literals are matched by
+          // text.
+          if (text.endsWith("::class")) return
           usedConstants.add(text)
           usageSites.add(ConstUsageSite(text, annotationShortName, parameterName, index))
         }
@@ -1058,6 +1377,8 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       session: FirSession,
       state: AbiGenState,
       readPackagesFromAst: Boolean,
+      extraSourcePackages: Set<FqName> = emptySet(),
+      standInIndex: StandInIndex? = null,
   ): Map<ClassId, Set<String>> {
     val missingConstants = mutableMapOf<ClassId, MutableSet<String>>()
 
@@ -1072,7 +1393,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
               if (readPackagesFromAst) file.node
               file.packageFqName
             }
-            .toSet()
+            .toSet() + extraSourcePackages
 
     for (sourceFile in sourceFiles) {
       val usedConstants = mutableSetOf<String>()
@@ -1140,6 +1461,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
                 session,
                 sourcePackages,
                 segments.size,
+                standInIndex,
             )
             if (classId != null) {
               missingConstants.getOrPut(classId) { mutableSetOf() }.add(propertyName)
@@ -1154,6 +1476,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
                 session,
                 sourcePackages,
                 classSegments.size,
+                standInIndex,
             )
             if (classId != null) {
               missingConstants.getOrPut(classId) { mutableSetOf() }.add(importedName)
@@ -1180,6 +1503,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       session: FirSession,
       sourcePackages: Set<FqName>,
       originalImportLength: Int,
+      standInIndex: StandInIndex? = null,
   ): ClassId? {
     if (segments.size < 2) return null
 
@@ -1193,6 +1517,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     // Split 0 (root package + full nested path) finds root-packaged nested classes, and
     // no split is skipped for source packages: the dependencies provider cannot see
     // sources, so a hit always means the constant resolves from dependencies.
+    var foundQualifier: ClassId? = null
     for (splitPoint in segments.size - 1 downTo 0) {
       val packageFqName = FqName.fromSegments(segments.take(splitPoint).map { it.asString() })
       val classNameParts = segments.drop(splitPoint)
@@ -1308,7 +1633,17 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           }
         }
         // Class exists but doesn't have the property/entry - continue probing
+        if (foundQualifier == null) foundQualifier = classId
       }
+    }
+
+    // The qualifier is a class of the classpath. A constant synthesised for it would be a second,
+    // top-level declaration of that name, never the member, so nothing is synthesised. The member
+    // may still be inherited; the record lets a fleet run count these cases (T299538734).
+    foundQualifier?.let {
+      session.jvmAbiGenService.state.undeclaredConstantMembers +=
+          UndeclaredConstantMember(it.asString(), propertyName)
+      return null
     }
 
     // No class found in dependencies with the property - generate a stub using heuristic
@@ -1326,6 +1661,13 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     // For self-imports like "import test.PermissionType.Companion.CONST" with package "test",
     // packageFqName would be "test.PermissionType" which starts with source package "test".
     // This indicates the constant is defined in source code, not in dependencies.
+    if (
+        standInIndex != null &&
+            classNameParts.isNotEmpty() &&
+            ClassId(packageFqName, classNameParts.first()) in standInIndex.classifiers
+    ) {
+      return null
+    }
     if (
         sourcePackages.any { sourcePackage ->
           packageFqName == sourcePackage ||
@@ -1345,24 +1687,42 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           ClassId(packageFqName, FqName.fromSegments(classNameParts.map { it.asString() }), false)
         }
 
-    // If the class already exists in dependencies but doesn't have the property,
-    // the property might be in its Companion object. Check if a Companion exists
-    // and if so, generate the stub for the Companion class instead to avoid conflicts.
-    val existingClass = session.dependenciesSymbolProvider.getClassLikeSymbolByClassId(baseClassId)
-    if (existingClass != null) {
-      val companionClassId = baseClassId.createNestedClassId(Name.identifier("Companion"))
-      val existingCompanion =
-          session.dependenciesSymbolProvider.getClassLikeSymbolByClassId(companionClassId)
-      if (existingCompanion != null) {
-        // Companion exists but doesn't have the property - generate stub in Companion
-        return companionClassId
-      }
-      // Class exists but no Companion - can't generate stub without conflict
-      // Return null to avoid generating conflicting class
+    // The heuristic split reads the qualifier's first `originalImportLength - 1` names as the
+    // package. If those names are a class of the classpath (an imported nested class whose own
+    // name the classpath lacks), the synthesised class would put a package of that name next to
+    // the class, and kotlinc would bind the import to it. Refuse instead.
+    val classAtPackage = classNamed(packageFqName, session)
+    if (classAtPackage != null) {
+      session.jvmAbiGenService.state.refusedConstants +=
+          "Kosabi source-only ABI: the constant `${baseClassId.asSingleFqName()}.$propertyName` " +
+              "is not available: `$packageFqName` is a class on the source-only ABI classpath " +
+              "(`${classAtPackage.asString()}`), and it does not declare " +
+              "`${baseClassId.relativeClassName}`. To fix, add the target that declares " +
+              "`${baseClassId.asSingleFqName()}` to THIS target's `source_only_abi_deps`."
       return null
     }
 
     return baseClassId
+  }
+
+  /**
+   * The classpath class whose qualified name is [fqName], read under every split. Only the
+   * dependencies provider is asked: the session's provider includes this plugin's generated
+   * classes, whose set is computed on first use and must not be read before it is filled.
+   */
+  private fun classNamed(fqName: FqName, session: FirSession): ClassId? {
+    val segments = fqName.pathSegments()
+    for (splitPoint in segments.size - 1 downTo 0) {
+      val classId = ClassId(
+          FqName.fromSegments(segments.take(splitPoint).map { it.asString() }),
+          FqName.fromSegments(segments.drop(splitPoint).map { it.asString() }),
+          false,
+      )
+      if (session.dependenciesSymbolProvider.getClassLikeSymbolByClassId(classId) != null) {
+        return classId
+      }
+    }
+    return null
   }
 
   // A frontend entry point for Kosabi.
@@ -1372,6 +1732,14 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       configuration: CompilerConfiguration,
       sources: List<KtFile>,
       module: Module,
+  ): FrontendOutputCompat = runFrontendForKosabi(environment, configuration, sources, module, null)
+
+  internal fun runFrontendForKosabi(
+      environment: VfsBasedProjectEnvironment,
+      configuration: CompilerConfiguration,
+      sources: List<KtFile>,
+      module: Module,
+      standInIndex: StandInIndex? = null,
   ): FrontendOutputCompat {
     return compileSourceFilesToAnalyzedFirViaPsi(
         sources,
@@ -1380,6 +1748,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
         true,
         environment,
         configuration,
+        standInIndex = standInIndex,
     )!!
   }
 
@@ -1390,6 +1759,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       ignoreErrors: Boolean = false,
       projectEnvironment: VfsBasedProjectEnvironment,
       configuration: CompilerConfiguration,
+      standInIndex: StandInIndex? = null,
   ): FrontendOutputCompat? {
 
     val (librariesScope, providerAndScopeForIncrementalCompilation) =
@@ -1410,25 +1780,123 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
     val outputs = sessionsWithSources.map { (session, sources) ->
       val state = session.jvmAbiGenService.state
+      // [deferredStandIns] holds the deferred files of one session: with several (common and
+      // platform sources), the stand-ins are resolved eagerly.
+      val lazyStandIns =
+          configuration.get(K2JvmAbiConfigurationKeys.LAZY_STAND_INS) == true &&
+              !standIns.isEmpty() &&
+              sessionsWithSources.size == 1
+      val extraConstantPackages =
+          sources.mapNotNullTo(HashSet()) { file ->
+            if (file.viewProvider.virtualFile.path in standIns.paths) file.packageFqName else null
+          }
       val missingConstants = collectMissingConstantsFromSourceFiles(
-          sources,
+          sources.filter { it.viewProvider.virtualFile.path !in standIns.paths },
           session,
           state,
           readPackagesFromAst =
               configuration.get(K2JvmAbiConfigurationKeys.AST_PACKAGE_NAMES) != false,
+          extraSourcePackages = extraConstantPackages,
+          standInIndex = standInIndex,
       )
       state.missingConstants.putAll(missingConstants)
       // Skip checkers - ABI generation only needs resolved types, and third-party
       // plugin checkers (like Litho K2) crash on unresolved references from stubs.
-      val firFiles = session.buildFirFromKtFiles(sources)
-      // Compose ABI emulation reads composable bodies (the applier inference runs on them
-      // below), so body skipping stays off while it is enabled.
+      val firFiles = session.buildFirFromKtFiles(sources).toMutableList()
+      val defaultJvmDefault =
+          configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT)
+              ?: configuration.languageVersionSettings.jvmDefaultMode.isEnabled
+      val jvmDefaultRules =
+          configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT_PATHS).orEmpty()
+      standIns.recordJvmDefaultMode(firFiles, defaultJvmDefault, jvmDefaultRules)
+      val composeEmu =
+          configuration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) == true
       val skipNonAbiBodies =
-          configuration.get(K2JvmAbiConfigurationKeys.SKIP_NON_ABI_BODIES) != false &&
-              configuration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) != true
+          configuration.get(K2JvmAbiConfigurationKeys.SKIP_NON_ABI_BODIES) != false
+      val useLazyIndex = standInIndex != null && !standInIndex.isEmpty()
       val (scopeSession, fir) =
           if (skipNonAbiBodies) {
-            session.runResolutionSkippingNonAbiBodies(firFiles)
+            val scopeSession = ScopeSession()
+            val sessionDeferred =
+                if (lazyStandIns || useLazyIndex) {
+                  DeferredResolution(
+                      session,
+                      scopeSession,
+                      firFiles.filter { it.sourceFile?.path in standIns.paths },
+                  )
+                      .also { it.install() }
+                } else {
+                  null
+                }
+            if (sessionsWithSources.size == 1) {
+              deferredStandIns = sessionDeferred
+            }
+            val lazySkeletons =
+                if (useLazyIndex && sessionDeferred != null) {
+                  val stubSourcePaths =
+                      ktFiles
+                          .filter { it.isStub() }
+                          .mapTo(HashSet()) { it.viewProvider.virtualFile.path }
+                  LazySkeletonSymbolProvider(
+                      session = session,
+                      scopeSession = scopeSession,
+                      project = projectEnvironment.project,
+                      fileSystems = projectEnvironment.knownFileSystems,
+                      index = standInIndex!!,
+                      standIns = standIns,
+                      deferred = sessionDeferred,
+                      firFiles = firFiles,
+                      defaultJvmDefault = defaultJvmDefault,
+                      jvmDefaultRules = jvmDefaultRules,
+                      stubSourcePaths = stubSourcePaths,
+                  )
+                      .also {
+                        it.markAlreadyLoaded(standIns.paths)
+                        it.install()
+                        sessionDeferred.onLazyPhaseRequested = { file, phase ->
+                          it.advanceFileToPhase(file, phase)
+                        }
+                      }
+                } else {
+                  null
+                }
+            val result =
+                try {
+                  val resolved =
+                      session.runResolutionSkippingNonAbiBodies(
+                          firFiles,
+                          deferred = if (sessionDeferred != null) standIns.paths else emptySet(),
+                          scopeSession = scopeSession,
+                          bodyReturnTypeCalculator = sessionDeferred?.returnTypeCalculator,
+                          keepComposableBodies = composeEmu,
+                          lazySkeletons = lazySkeletons,
+                      )
+                  if (lazySkeletons != null && javacReadJavaRoots.isNotEmpty()) {
+                    val extraJava = lazySkeletons.loadForOwnJavaRoots(javacReadJavaRoots)
+                    if (extraJava.isNotEmpty()) {
+                      javacReadJavaRoots = javacReadJavaRoots + extraJava
+                    }
+                  }
+                  if (sessionsWithSources.size > 1 && sessionDeferred != null) {
+                    sessionDeferred.resolve(standIns.paths.toList())
+                  }
+                  if (lazySkeletons != null) {
+                    lazyJavaProvidedClassNames =
+                        lazyJavaProvidedClassNames + lazySkeletons.providedJavaClassNames()
+                    configuration.messageCollector.report(
+                        CompilerMessageSeverity.INFO,
+                        "KOSABI_LAZY_SKELETONS loaded=${lazySkeletons.loadedCount} " +
+                            "indexed=${lazySkeletons.indexedFileCount} " +
+                            "java_loaded=${lazySkeletons.loadedJavaCount} " +
+                            "java_indexed=${standInIndex!!.javaClassifiers.size} " +
+                            "java_hooked=${lazySkeletons.isJavaFileManagerHooked}",
+                    )
+                  }
+                  resolved
+                } finally {
+                  lazySkeletons?.close()
+                }
+            result
           } else {
             session.runResolution(firFiles)
           }
@@ -1436,21 +1904,92 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       // which the full set is known. Reporting here rather than in ValidationStage keeps the
       // signal even when a later phase fails.
       reportFabricatedConstants(state, configuration)
+      recordStubInferredTypes(session, fir, configuration)
+      reportStubbedValueClasses(session, fir, configuration)
+      if (configuration.get(K2JvmAbiConfigurationKeys.INEXACT_TYPES_FILE) != null) {
+        val found = findInexactTypes(session, fir, standIns.paths)
+        inexactTypes += found.types
+        for (failure in found.failures) {
+          configuration.messageCollector.report(CompilerMessageSeverity.ERROR, failure)
+          inexactTypesFailed = true
+        }
+      }
       moduleFrontendOutputCompat(session, scopeSession, fir)
     }
 
     return frontendOutputCompat(outputs)
   }
 
+  // Only a resolved tree shows what an inferred type read, so the stage records it here and
+  // ValidationStage reports it.
+  private fun recordStubInferredTypes(
+      session: FirSession,
+      files: List<FirFile>,
+      configuration: CompilerConfiguration,
+  ) {
+    val checkStubs = configuration.get(K2JvmAbiConfigurationKeys.STUB_INFERRED_TYPE_CHECK, false)
+    val shadowing =
+        if (configuration.get(K2JvmAbiConfigurationKeys.UNREADABLE_IMPLICIT_TYPES, false)) {
+          configuration
+              .get(K2JvmAbiConfigurationKeys.UNREADABLE_DECLARATIONS)
+              ?.let(::UnreadableShadowing)
+        } else {
+          null
+        }
+    if (!checkStubs && shadowing == null) return
+    pipeline.repairLog.stubInferredTypes +=
+        findStubInferredTypes(session, files, standIns.paths, checkStubs, shadowing)
+  }
+
+  // Unconditional once the build lists its siblings' value classes: a stub in place of a value
+  // class changes JVM names and descriptors, so no validation mode may let it through.
+  private fun reportStubbedValueClasses(
+      session: FirSession,
+      files: List<FirFile>,
+      configuration: CompilerConfiguration,
+  ) {
+    val valueClasses = configuration.get(K2JvmAbiConfigurationKeys.STUBBED_VALUE_CLASSES) ?: return
+    // Stand-in sources declare siblings' classes; nothing of theirs reaches this module's ABI.
+    val normalizedStandIns =
+        standIns.paths.mapTo(HashSet()) { java.io.File(it).absoluteFile.normalize().path }
+    val own = files.filter { f ->
+      val path = f.sourceFile?.path ?: return@filter true
+      java.io.File(path).absoluteFile.normalize().path !in normalizedStandIns
+    }
+    for (message in findStubbedValueClasses(session, own, valueClasses)) {
+      configuration.messageCollector.report(CompilerMessageSeverity.ERROR, message)
+    }
+  }
+
   private fun reportFabricatedConstants(state: AbiGenState, configuration: CompilerConfiguration) {
+    for (message in state.refusedConstants) {
+      configuration.messageCollector.report(CompilerMessageSeverity.ERROR, message)
+    }
+    pipeline.repairLog.undeclaredConstantMembers.addAll(state.undeclaredConstantMembers)
+    // INFO never fails a build under `-Werror`; the KOSABI_ prefix keeps the lines greppable.
+    for (member in state.undeclaredConstantMembers) {
+      configuration.messageCollector.report(
+          CompilerMessageSeverity.INFO,
+          "KOSABI_UNDECLARED_CONSTANT_MEMBER class=`${member.classId}` member=`${member.name}`: " +
+              "the class is on the source-only ABI classpath and declares no such property, " +
+              "field or enum entry, so no constant was synthesised.",
+      )
+    }
     if (state.fabricatedConstants.isEmpty()) return
     pipeline.repairLog.fabricatedConstants.addAll(state.fabricatedConstants)
 
     // A fabricated constant is never correct under any policy: the placeholder cannot match the
     // real declaration, so this runs unconditionally rather than behind `abiValidationMode`.
+    // A draft ABI only serves consumers' signature resolution; see `ValidationStage.validate`.
+    val severity =
+        if (configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false)) {
+          CompilerMessageSeverity.WARNING
+        } else {
+          CompilerMessageSeverity.ERROR
+        }
     for (constant in state.fabricatedConstants) {
       configuration.messageCollector.report(
-          CompilerMessageSeverity.ERROR,
+          severity,
           "Kosabi source-only ABI: the value of constant `${constant.classId}.${constant.name}` " +
               "is not available, because no target on the source-only ABI classpath declares it. " +
               "A placeholder of type `${constant.emittedType}` " +
@@ -1833,6 +2372,19 @@ enum class ConstTypeHint(
   }
 }
 
+/**
+ * [items] in the order the compiler analyzes its source files: sorted by path, whatever order the
+ * arguments list them in, unless [dontSortSourceFiles] (`-Xdont-sort-source-files`). Resolution can
+ * depend on that order: the status of an `actual` built-in class of the stdlib (`jvm/builtins`)
+ * must be resolved before a class inheriting it through a Java class is (`ListBuilder` through
+ * `java.util.AbstractList`).
+ */
+internal fun <T> sortedAsTheCompilerReads(
+    items: List<T>,
+    dontSortSourceFiles: Boolean,
+    path: (T) -> String,
+): List<T> = if (dontSortSourceFiles) items else items.sortedBy(path)
+
 internal fun constHintKey(classId: ClassId, constantName: String): String =
     "${classId.asString()}.$constantName"
 
@@ -1903,12 +2455,41 @@ class AbiGenState {
   /** Constants whose usages disagreed about the type; treated the same as having no hint. */
   val ambiguousConstantTypeHints: MutableSet<String> = mutableSetOf()
 
+  /** Errors for constants that cannot be synthesised without a wrong class name. */
+  val refusedConstants: MutableSet<String> = linkedSetOf()
+
+  /** Constants whose qualifier is a classpath class that does not declare them. */
+  val undeclaredConstantMembers: MutableSet<UndeclaredConstantMember> = linkedSetOf()
+
   /** Every constant synthesised during this compilation. See [AbiGenRepairLog]. */
   val fabricatedConstants: MutableList<FabricatedConstant> = mutableListOf()
   // Track methods from internal interfaces that need to be generated for classes
   // Key: owning class's ClassId, Value: List of interface method details
   val internalInterfaceMethods: MutableMap<ClassId, MutableList<InterfaceMethodInfo>> =
       mutableMapOf()
+}
+
+/**
+ * The package parts that the backend registered (`FileClassLowering`, for the compiler's own module
+ * mapping), restricted to the classes of [outputs]: the parts of the stand-in sources and of the
+ * classes the ABI drops are not the module's.
+ */
+private fun ownPackageParts(
+    registry: PackagePartRegistry,
+    outputs: List<AbiValidationOutputFile>,
+): Map<String, PackageParts> {
+  val classes =
+      outputs
+          .filter { it.relativePath.endsWith(".class") }
+          .mapTo(HashSet()) { it.relativePath.removeSuffix(".class") }
+  return registry.parts.values.associate { registered ->
+    registered.packageFqName to
+        PackageParts(registered.packageFqName).apply {
+          for (part in registered.parts) {
+            if (part in classes) addPart(part, registered.getMultifileFacadeName(part))
+          }
+        }
+  }
 }
 
 val FirSession.jvmAbiGenService: JvmAbiGenService by FirSession.sessionComponentAccessor()

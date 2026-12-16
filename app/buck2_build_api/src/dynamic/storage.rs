@@ -11,7 +11,9 @@
 use std::fmt::Debug;
 
 use allocative::Allocative;
+use buck2_artifact::artifact::artifact_type::Artifact;
 use buck2_artifact::artifact::build_artifact::BuildArtifact;
+use buck2_core::deferred::dynamic::DynamicLambdaResultsKey;
 use buck2_core::deferred::key::DeferredHolderKey;
 use buck2_util::late_binding::LateBinding;
 use starlark::any::AnyLifetime;
@@ -47,6 +49,20 @@ pub trait FrozenDynamicLambdaParamsStorage<'fv>:
     /// Collected rather than lazily iterated: the params borrow their heap's brand, which is
     /// `Send`/`Sync` only at `'static`, and callers hold the result across awaits.
     fn dynamic_lambda_outputs(&self) -> Vec<BuildArtifact>;
+
+    /// What lambda `key`, registered in this storage, waits for before it runs.
+    fn dynamic_lambda_inputs(
+        &self,
+        key: &DynamicLambdaResultsKey,
+    ) -> buck2_error::Result<DynamicLambdaInputs>;
+}
+
+/// What a lambda waits for before it runs.
+pub struct DynamicLambdaInputs {
+    /// The artifacts it reads, which are built first.
+    pub artifacts: Vec<Artifact>,
+    /// The lambdas whose values it reads, which run first.
+    pub value_lambdas: Vec<DynamicLambdaResultsKey>,
 }
 
 pub trait DynamicLambdaParamStorages: Send + Sync + 'static {

@@ -13,6 +13,8 @@ use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_execute_local::CommandEvent;
 use buck2_execute_local::GatherOutputStatus;
+use buck2_grpc::status_from_error;
+use buck2_grpc::take_error_tags;
 use buck2_resource_control::OrphanProcessInfo;
 use futures::stream::Stream;
 use futures::stream::StreamExt;
@@ -54,6 +56,7 @@ where
                             cpu_instructions_kernel: s.cpu_instructions_kernel,
                             userspace_events: s.userspace_events,
                             kernel_events: s.kernel_events,
+                            execution_isa: s.execution_isa,
                         }
                     }),
                 }),
@@ -87,11 +90,7 @@ where
         }
     }
 
-    fn convert_err(e: buck2_error::Error) -> tonic::Status {
-        tonic::Status::unknown(format!("{e:#}"))
-    }
-
-    s.map(|r| r.map(convert_event).map_err(convert_err))
+    s.map(|r| r.map(convert_event).map_err(|e| status_from_error(&e)))
 }
 
 pub(crate) fn decode_event_stream<S>(s: S) -> impl Stream<Item = buck2_error::Result<CommandEvent>>
@@ -129,6 +128,7 @@ where
                             cpu_instructions_kernel: s.cpu_instructions_kernel,
                             userspace_events: s.userspace_events,
                             kernel_events: s.kernel_events,
+                            execution_isa: s.execution_isa,
                         }
                     }),
                 },
@@ -154,12 +154,14 @@ where
         Ok(event)
     }
 
-    fn convert_err(e: tonic::Status) -> buck2_error::Error {
+    fn convert_err(mut e: tonic::Status) -> buck2_error::Error {
+        let tags = take_error_tags(&mut e);
         buck2_error::buck2_error!(
             buck2_error::ErrorTag::Tier0,
             "forkserver error: {}",
             e.message()
         )
+        .tag(tags)
     }
 
     s.map(|r| r.map_err(convert_err).and_then(convert_event))

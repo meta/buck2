@@ -31,6 +31,12 @@ message DaemonProcessInfo {
   // pid reuse and when it was recorded inside a pid namespace. 0 when
   // unknown (files written by older daemons).
   uint64 pid_start_time = 5;
+  // Id of the daemon this record leads to: the daemon's own, or for a tenant
+  // proxy that of the shared daemon it answers for. The daemon exports it to
+  // the commands it runs as `BUCK2_DAEMON_UUID`, so a client that cannot
+  // connect can still tell that it runs under this daemon. Empty when unknown
+  // (files written by older daemons).
+  string daemon_id = 6;
 }
 
 // Controls whether we will use a given daemon or not.
@@ -141,9 +147,22 @@ message TenantIdentity {
   string isolation = 2;
 }
 
+// What a client gives a daemon that is to write the event log of its command.
+message DaemonEventLogRequest {
+  // The command line for the log's header, without what the command keeps out
+  // of logs: as it was given, and with its argfiles expanded.
+  repeated string command_line_args = 1;
+  repeated string expanded_command_line_args = 2;
+  // Copies of the log that the daemon also writes, as `--event-log` and
+  // `--user-event-log` ask: of all of it, and of its user events. Absolute
+  // paths on the daemon's host.
+  optional string event_log_copy = 3;
+  optional string user_event_log_copy = 4;
+}
+
 message ClientContext {
   optional uint64 tenant_generation = 1001;
-  reserved 5, 21;
+  reserved 5, 21, 32;
   // `AbsNormPath`.
   string working_dir = 1;
   repeated ConfigOverride config_overrides = 3;
@@ -226,17 +245,17 @@ message ClientContext {
   // setting's defaults for this command.
   optional string invocation_settings = 29;
 
+  // Set to have the daemon write the event log of this command, where the
+  // client otherwise does. The client then writes none.
+  // `buck.data.DaemonEventLog` says where the log is.
+  DaemonEventLogRequest daemon_event_log = 33;
+
   // JSON containing only DiceBuckSettings, the per-invocation sections the
   // daemon injects into DICE. Missing overrides use the setting's defaults.
   optional string dice_settings = 30;
 
   // The client's `CODING_AGENT_METADATA`, inherited by its local tests.
   optional string coding_agent_metadata = 31;
-
-  // The command's opaque event forwarding keys, from
-  // `BUCK2_EVENT_FORWARDING_KEY` and `--event-forwarding-key`. The daemon
-  // gives them to the event forwarding helper that Buck settings name.
-  repeated string event_forwarding_keys = 32;
 }
 
 message TargetsRequest {
@@ -632,6 +651,9 @@ message TestRequest {
   // should be built instead of only test providers. When unset, this defaults
   // to the `test.build_targets` setting.
   optional bool build_run_info = 16;
+
+  // Exact, fully qualified target labels to exclude from tests.
+  repeated string excluded_targets = 17;
 }
 
 message BxlRequest {
@@ -723,6 +745,10 @@ message TestResponse {
   // errors, so keep them apart from `build_errors` rather than filtering them
   // back out downstream.
   repeated buck.data.ErrorReport test_errors = 104;
+  // The error that a run whose `executor_exit_code` is not a success is tagged
+  // and categorized by: the one for that exit code, or the one for a run that
+  // the test executor ended early. It is not shown to the user.
+  buck.data.ErrorReport executor_exit_code_error = 105;
   message TestStatuses {
     reserved 1 to 6, 16;
     CounterWithExamples passed = 10;
@@ -771,6 +797,9 @@ message UnstableCrashRequest {
     PANIC = 0;
     ABORT = 2;
     OOM = 3;
+    // Reports a failed allocation to the runtime, which aborts the daemon, as
+    // it does when the daemon is out of memory.
+    ALLOC_FAILURE = 4;
   }
   CrashType crash_type = 1;
   // Number of bytes to allocate to trigger OOM killing (only used with OOM
@@ -808,6 +837,18 @@ message CommandResult {
     GenericResponse generic_response = 100;
     NewGenericResponseMessage new_generic_response_message = 101;
   }
+
+  // How many bytes of the command's event log, compressed, the daemon had
+  // written to the log's file when it sent this result, if the daemon writes
+  // the log. The daemon first flushes the log, for up to a second. The log is
+  // not complete then: this result is not counted, and neither are the events
+  // the daemon had yet to write if it was further behind than that.
+  optional uint64 event_log_size_bytes = 102;
+
+  // The most bytes of events, as the event log encodes them, that waited at
+  // one time to be written to the command's event log, if the daemon writes
+  // the log. The daemon holds what waits in memory, without a bound.
+  optional uint64 event_log_peak_queued_bytes = 103;
 }
 
 message StdoutBytes {
@@ -937,8 +978,15 @@ message EvictTenantRequest {
 }
 
 message EvictTenantResponse {
+  // Whether there was a generation to evict; `generation` is its number.
   bool evicted = 1;
   uint64 generation = 2;
+  // For a response that waited for completion: whether the daemon had committed
+  // to exit when the eviction completed. That is final unless another eviction
+  // was still draining then; the last of them decides, and this stays false.
+  // For a response that did not wait: whether the daemon can exit, nothing
+  // being registered, though a tenant may still register before the eviction
+  // completes. With nothing evicted, whether the daemon is already exiting.
   bool shutting_down = 3;
 }
 

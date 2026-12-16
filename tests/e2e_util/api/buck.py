@@ -875,6 +875,7 @@ class Buck(Executable):
             stderr: str,
         ) -> BuckException:
             return BuckException(
+                # pyrefly: ignore [string-as-iterable]
                 cmd_to_run,
                 working_dir,
                 env,
@@ -1002,6 +1003,3 @@ class Buck(Executable):
     async def prev_daemon_stderr(self) -> str:
         daemon_dir = await self.get_daemon_dir()
         return (daemon_dir / "prev/buckd.stderr").read_text()
-
-    def get_settings_home_dir(self) -> Path:
-        return Path(self._env["BUCK2_TEST_SETTINGS_HOME_DIR"])

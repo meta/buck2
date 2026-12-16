@@ -17,6 +17,7 @@ compact_str.workspace = true
 derive_more.workspace = true
 dunce.workspace = true
 dupe.workspace = true
+embed.workspace = true
 lock_free_hashtable.workspace = true
 memchr.workspace = true
 mini_vec.workspace = true

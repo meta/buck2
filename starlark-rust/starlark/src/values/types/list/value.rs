@@ -29,19 +29,21 @@ use std::slice;
 
 use allocative::Allocative;
 use display_container::fmt_container;
+use dupe::Dupe;
 use serde::Serialize;
-use starlark_derive::StarlarkRepresentations;
 use starlark_derive::Trace;
 use starlark_derive::starlark_value;
+use starlark_syntax::convert_indices::convert_indices;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::environment::Methods;
 use crate::hint::likely;
 use crate::hint::unlikely;
 use crate::private::Private;
 use crate::static_starlark_value;
-use crate::typing::Ty;
+use crate::typing::function::TyCallRule;
+use crate::values::Absent;
+use crate::values::EmptyList;
 use crate::values::Heap;
 use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
@@ -56,8 +58,11 @@ use crate::values::comparison::equals_slice;
 use crate::values::error::ValueError;
 use crate::values::index::apply_slice;
 use crate::values::index::convert_index;
-use crate::values::list::ListRef;
-use crate::values::list::ListType;
+use crate::values::list::AllocList;
+use crate::values::list::StarlarkList;
+use crate::values::none::NoneOr;
+use crate::values::none::NoneType;
+use crate::values::typing::StarlarkIter;
 
 #[derive(Clone, Default, Trace, Debug, ProvidesStaticType, Allocative)]
 #[repr(transparent)]
@@ -90,8 +95,6 @@ impl<'v> Debug for FrozenListData<'v> {
 
 /// Runtime type of frozen list. Alias is used in `StarlarkDocs` derive.
 pub(crate) type FrozenList = ListGen<FrozenListData<'static>>;
-
-pub(crate) type List<'v> = ListGen<ListData<'v>>;
 
 static_starlark_value!(pub(crate) VALUE_EMPTY_FROZEN_LIST: FrozenList = unsafe { ListGen(FrozenListData::new(0)) });
 
@@ -139,7 +142,8 @@ impl<'v> ListData<'v> {
     }
 
     /// Return an error if there's at least one iterator over the list.
-    fn check_can_mutate(&self) -> anyhow::Result<()> {
+    #[inline]
+    pub(crate) fn check_can_mutate(&self) -> anyhow::Result<()> {
         if unlikely(self.content.get().as_ref().iter_count_is_non_zero()) {
             return Err(ValueError::MutationDuringIteration.into());
         }
@@ -367,24 +371,22 @@ pub(crate) fn display_list(xs: &[Value], f: &mut fmt::Formatter<'_>) -> fmt::Res
     fmt_container(f, "[", "]", xs.iter())
 }
 
-starlark::methods_static!(LIST_METHODS = crate::values::types::list::methods::list_methods);
-
-/// A `list` in either of its representations.
-#[derive(Debug, Clone, Copy, StarlarkRepresentations)]
-pub(crate) enum ListView<'v> {
+/// Which of its representations a list is, with the representation.
+#[derive(Debug, Clone, Copy, Dupe)]
+pub(crate) enum ListRepr<'v> {
     Frozen(ValueTyped<'v, ListGen<FrozenListData<'v>>>),
     Unfrozen(ValueTyped<'v, ListGen<ListData<'v>>>),
 }
 
 /// `$e` with `$x` bound to the representation's `ListLike`.
 macro_rules! with_list {
-    ($self:expr, |$x:ident| $e:expr) => {
-        match $self {
-            ListView::Frozen($x) => {
+    ($repr:expr, |$x:ident| $e:expr) => {
+        match $repr {
+            ListRepr::Frozen($x) => {
                 let $x = &$x.as_ref().0;
                 $e
             }
-            ListView::Unfrozen($x) => {
+            ListRepr::Unfrozen($x) => {
                 let $x = &$x.as_ref().0;
                 $e
             }
@@ -392,35 +394,100 @@ macro_rules! with_list {
     };
 }
 
-impl<'v> ListView<'v> {
-    #[inline]
-    fn content(self) -> &'v [Value<'v>] {
-        with_list!(self, |l| l.content())
+impl<'v> ListRepr<'v> {
+    /// `value` as a list, if it is one. The representation is told by whether the value is
+    /// frozen, so one representation is tested, not both in turn.
+    #[inline(always)] // A step of a conversion: see `unpack_then`.
+    pub(crate) fn of_value(value: Value<'v>) -> Option<Self> {
+        if value.is_frozen() {
+            ValueTyped::new(value).map(ListRepr::Frozen)
+        } else {
+            ValueTyped::new(value).map(ListRepr::Unfrozen)
+        }
     }
 
-    /// A list of the items `times` times over: `list * times` and `times * list`.
-    // Inlined into `mul` and `rmul`, as `Tuple::repeated` is.
-    #[inline(always)]
-    fn repeated(self, times: i32, heap: Heap<'v>) -> ValueOf<'v, ListType<Value<'v>>> {
-        let content = self.content();
-        let mut result = Vec::with_capacity(content.len() * cmp::max(0, times) as usize);
-        for _ in 0..times {
-            result.extend(content.iter());
+    #[inline]
+    pub(crate) fn to_value(self) -> Value<'v> {
+        match self {
+            ListRepr::Frozen(x) => x.to_value(),
+            ListRepr::Unfrozen(x) => x.to_value(),
         }
-        heap.alloc_list(&result)
+    }
+
+    /// The items as they are now. The slice does not follow a list that changes: what holds
+    /// it across code that can change the list reads stale items.
+    #[inline]
+    pub(crate) fn content(self) -> &'v [Value<'v>] {
+        with_list!(self, |l| l.content())
     }
 }
 
-#[starlark_value(type = ListData::TYPE)]
-impl<'v> StarlarkType<'v> for ListView<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(LIST_METHODS.methods())
+/// A list of the items of `list` `times` times over: `list * times` and `times * list`.
+// Inlined into `mul` and `rmul`, as `Tuple::repeated` is.
+#[inline(always)]
+fn repeated<'v>(
+    list: StarlarkList<'v>,
+    times: i32,
+    heap: Heap<'v>,
+) -> ValueOf<'v, StarlarkList<'v>> {
+    let content = list.content();
+    let mut result = Vec::with_capacity(content.len() * cmp::max(0, times) as usize);
+    for _ in 0..times {
+        result.extend(content.iter());
+    }
+    heap.alloc_list(&result)
+}
+
+/// The error of `index` and `remove` for an item the list does not have. Out of line, with its
+/// arguments by value: formatted in the method, the list and the item are stored for the
+/// formatter on every call.
+#[cold]
+#[inline(never)]
+fn not_found<'v>(needle: Value<'v>, list: Value<'v>, what: &str) -> starlark::Error {
+    anyhow::anyhow!("Element '{}' not found in {}'{}'", needle, what, list).into()
+}
+
+#[starlark_value(type = ListData::TYPE, type_expr = by_hand)]
+impl<'v> StarlarkType<'v> for StarlarkList<'v> {
+    /// [list](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list
+    /// ): construct a list.
+    ///
+    /// `list(x)` returns a new list containing the elements of the
+    /// iterable sequence x.
+    ///
+    /// With no argument, `list()` returns a new empty list.
+    ///
+    /// ```
+    /// # starlark::assert::all_true(r#"
+    /// list()        == []
+    /// list((1,2,3)) == [1, 2, 3]
+    /// # "#);
+    /// # starlark::assert::fail(r#"
+    /// list("strings are not iterable") # error: expected `typing.Iterable`
+    /// # "#, r#"expected `typing.Iterable`"#);
+    /// ```
+    #[starlark(
+        constructor,
+        speculative_exec_safe,
+        call_rule = TyCallRule::List,
+    )]
+    fn list(
+        #[starlark(require = pos, default = EmptyList)] a: ValueOf<'v, StarlarkIter<Value<'v>>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkList<'v>>> {
+        Ok(if let Some(xs) = StarlarkList::from_value(a.to_value()) {
+            heap.alloc_list(xs.content())
+        } else {
+            let it = a.iterate(heap)?;
+            heap.alloc(AllocList(it))
+        })
     }
 
-    fn collect_repr(&self, s: &mut String) {
+    fn collect_repr(this: Self, s: &mut String) {
         // Fast path as repr() for lists is quite hot
         s.push('[');
-        for (i, v) in self.content().iter().enumerate() {
+        for (i, v) in this.content().iter().enumerate() {
             if i != 0 {
                 s.push_str(", ");
             }
@@ -429,34 +496,39 @@ impl<'v> StarlarkType<'v> for ListView<'v> {
         s.push(']');
     }
 
-    fn collect_repr_cycle(&self, collector: &mut String) {
+    fn collect_repr_cycle(_this: Self, collector: &mut String) {
         collector.push_str("[...]");
     }
 
-    fn to_bool(&self) -> bool {
-        !self.content().is_empty()
+    fn to_bool(this: Self) -> bool {
+        !this.is_empty()
     }
 
-    fn equals(&self, other: &ListRef<'v>) -> crate::Result<bool> {
-        equals_slice(self.content(), &other.content, |x, y| x.equals(*y))
+    // The operand's items are read before the list's own, here and in `compare` and `add`: the
+    // compiler then tells the operand's representations apart once, where its type is tested,
+    // and not again after the list is read (measured: 2 instructions).
+    fn equals(this: Self, other: Self) -> crate::Result<bool> {
+        let other = other.content();
+        equals_slice(this.content(), other, |x, y| x.equals(*y))
     }
 
-    fn compare(&self, other: &ListRef<'v>) -> crate::Result<Ordering> {
-        compare_slice(self.content(), &other.content, |x, y| x.compare(*y))
+    fn compare(this: Self, other: Self) -> crate::Result<Ordering> {
+        let other = other.content();
+        compare_slice(this.content(), other, |x, y| x.compare(*y))
     }
 
-    fn at(&self, index: i32) -> crate::Result<Value<'v>> {
-        let content = self.content();
+    fn at(this: Self, index: i32) -> crate::Result<Value<'v>> {
+        let content = this.content();
         let i = convert_index(index, content.len() as i32)? as usize;
         Ok(content[i])
     }
 
-    fn length(&self) -> i32 {
-        self.content().len() as i32
+    fn length(this: Self) -> i32 {
+        this.len() as i32
     }
 
-    fn is_in(&self, other: Value<'v>) -> crate::Result<bool> {
-        for x in self.content().iter() {
+    fn is_in(this: Self, other: Value<'v>) -> crate::Result<bool> {
+        for x in this.content().iter() {
             if x.equals(other)? {
                 return Ok(true);
             }
@@ -465,59 +537,323 @@ impl<'v> StarlarkType<'v> for ListView<'v> {
     }
 
     fn slice(
-        &self,
-        start: Option<Value>,
-        stop: Option<Value>,
-        stride: Option<Value>,
+        this: Self,
+        start: NoneOr<i32>,
+        stop: NoneOr<i32>,
+        stride: NoneOr<i32>,
         heap: Heap<'v>,
-    ) -> crate::Result<Value<'v>> {
-        let xs = self.content();
-        let res = apply_slice(xs, start, stop, stride)?;
-        Ok(heap.alloc_list(&res).to_value())
+    ) -> crate::Result<ValueOf<'v, StarlarkList<'v>>> {
+        let res = apply_slice(
+            this.content(),
+            start.into_option(),
+            stop.into_option(),
+            stride.into_option(),
+        )?;
+        Ok(heap.alloc_list(&res))
     }
 
-    unsafe fn iterate(&self, me: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        unsafe { Ok(with_list!(self, |l| l.new_iter(me))) }
+    unsafe fn iterate(this: Self, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+        unsafe { Ok(with_list!(this.repr(), |l| l.new_iter(this.to_value()))) }
     }
 
-    unsafe fn iter_size_hint(&self, index: usize) -> (usize, Option<usize>) {
-        unsafe { with_list!(self, |l| l.iter_size_hint(index)) }
+    unsafe fn iter_size_hint(this: Self, index: usize) -> (usize, Option<usize>) {
+        unsafe { with_list!(this.repr(), |l| l.iter_size_hint(index)) }
     }
 
-    unsafe fn iter_next(&self, index: usize, _heap: Heap<'v>) -> Option<Value<'v>> {
-        unsafe { with_list!(self, |l| l.iter_next(index)) }
+    unsafe fn iter_next(this: Self, index: usize, _heap: Heap<'v>) -> Option<Value<'v>> {
+        unsafe { with_list!(this.repr(), |l| l.iter_next(index)) }
     }
 
-    unsafe fn iter_stop(&self) {
-        unsafe { with_list!(self, |l| l.iter_stop()) }
+    unsafe fn iter_stop(this: Self) {
+        unsafe { with_list!(this.repr(), |l| l.iter_stop()) }
     }
 
-    fn add(&self, other: &ListRef<'v>, heap: Heap<'v>) -> ValueOf<'v, ListType<Value<'v>>> {
-        heap.alloc_list_concat(self.content(), other.content())
+    fn add(this: Self, other: Self, heap: Heap<'v>) -> ValueOf<'v, StarlarkList<'v>> {
+        let other = other.content();
+        heap.alloc_list_concat(this.content(), other)
     }
 
-    fn mul(&self, times: i32, heap: Heap<'v>) -> ValueOf<'v, ListType<Value<'v>>> {
-        self.repeated(times, heap)
+    fn mul(this: Self, times: i32, heap: Heap<'v>) -> ValueOf<'v, StarlarkList<'v>> {
+        repeated(this, times, heap)
     }
 
-    fn rmul(&self, times: i32, heap: Heap<'v>) -> ValueOf<'v, ListType<Value<'v>>> {
-        self.repeated(times, heap)
+    fn rmul(this: Self, times: i32, heap: Heap<'v>) -> ValueOf<'v, StarlarkList<'v>> {
+        repeated(this, times, heap)
     }
 
-    fn set_at(&self, index: Value<'v>, alloc_value: Value<'v>) -> crate::Result<()> {
+    fn set_at(this: Self, index: Value<'v>, alloc_value: Value<'v>) -> crate::Result<()> {
         let index = i32::unpack_value_err(index)?;
-        let i = convert_index(index, self.content().len() as i32)? as usize;
-        with_list!(self, |l| l.set_at(i, alloc_value))
+        let i = convert_index(index, this.len() as i32)? as usize;
+        with_list!(this.repr(), |l| l.set_at(i, alloc_value))
     }
 
-    fn get_type_starlark_repr() -> Ty {
-        Ty::any_list()
+    /// [list.append](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·append
+    /// ): append an element to a list.
+    ///
+    /// `L.append(x)` appends `x` to the list L, and returns `None`.
+    ///
+    /// `append` fails if the list is frozen or has active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = []
+    /// x.append(1)
+    /// x.append(2)
+    /// x.append(3)
+    /// x == [1, 2, 3]
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn append(
+        this: Self,
+        #[starlark(require = pos)] el: Value<'v>,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<NoneType> {
+        let this = this.mutable()?;
+        this.push(el, heap);
+        Ok(NoneType)
+    }
+
+    /// [list.clear](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·clear
+    /// ): clear a list
+    ///
+    /// `L.clear()` removes all the elements of the list L and returns `None`.
+    /// It fails if the list is frozen or if there are active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = [1, 2, 3]
+    /// x.clear()
+    /// x == []
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn clear(this: Self) -> anyhow::Result<NoneType> {
+        let this = this.mutable()?;
+        this.clear();
+        Ok(NoneType)
+    }
+
+    /// [list.extend](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·extend
+    /// ): extend a list with another iterable's content.
+    ///
+    /// `L.extend(x)` appends the elements of `x`, which must be iterable, to
+    /// the list L, and returns `None`.
+    ///
+    /// `extend` fails if `x` is not iterable, or if the list L is frozen or has
+    /// active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = []
+    /// x.extend([1, 2, 3])
+    /// x.extend(["foo"])
+    /// x == [1, 2, 3, "foo"]
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn extend(
+        this: Self,
+        #[starlark(require = pos)] other: ValueOf<'v, StarlarkIter<Value<'v>>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<NoneType> {
+        let res = this.mutable()?;
+        if this.to_value().ptr_eq(other.to_value()) {
+            // If the types alias, we can't borrow the `other` for iteration.
+            // But we can do something smarter to double the elements
+            res.double(heap);
+        } else {
+            let it = other.iterate(heap)?;
+            res.extend(it, heap);
+        }
+        Ok(NoneType)
+    }
+
+    /// [list.index](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·index
+    /// ): get the index of an element in the list.
+    ///
+    /// `L.index(x[, start[, end]])` finds `x` within the list L and returns its
+    /// index.
+    ///
+    /// The optional `start` and `end` parameters restrict the portion of
+    /// list L that is inspected.  If provided and not `None`, they must be list
+    /// indices of type `int`. If an index is negative, `len(L)` is effectively
+    /// added to it, then if the index is outside the range `[0:len(L)]`, the
+    /// nearest value within that range is used; see [Indexing](https://github.com/bazelbuild/starlark/blob/master/spec.md#indexing).
+    ///
+    /// `index` fails if `x` is not found in L, or if `start` or `end`
+    /// is not a valid index (`int` or `None`).
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = ["b", "a", "n", "a", "n", "a"]
+    /// # (
+    /// x.index("a") == 1      # bAnana
+    /// # and
+    /// x.index("a", 2) == 3   # banAna
+    /// # and
+    /// x.index("a", -2) == 5  # bananA
+    /// # )"#);
+    /// ```
+    #[starlark(method, speculative_exec_safe)]
+    fn index(
+        this: Self,
+        #[starlark(require = pos)] needle: Value<'v>,
+        #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
+        #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
+    ) -> starlark::Result<i32> {
+        // `equals` runs no Starlark code, so the list does not change under the slice.
+        let content = this.content();
+        let (start, end) =
+            convert_indices(content.len() as i32, start.into_option(), end.into_option());
+        if let Some(haystack) = content.get(start..end) {
+            for (i, x) in haystack.iter().enumerate() {
+                if x.equals(needle)? {
+                    return Ok((i + start) as i32);
+                }
+            }
+        }
+        Err(not_found(needle, this.to_value(), ""))
+    }
+
+    /// [list.insert](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·insert
+    /// ): insert an element in a list.
+    ///
+    /// `L.insert(i, x)` inserts the value `x` in the list L at index `i`,
+    /// moving higher-numbered elements along by one.  It returns `None`.
+    ///
+    /// As usual, the index `i` must be an `int`. If its value is negative,
+    /// the length of the list is added, then its value is clamped to the
+    /// nearest value in the range `[0:len(L)]` to yield the effective index.
+    ///
+    /// `insert` fails if the list is frozen or has active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = ["b", "c", "e"]
+    /// x.insert(0, "a")
+    /// x.insert(-1, "d")
+    /// x == ["a", "b", "c", "d", "e"]
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn insert(
+        this: Self,
+        #[starlark(require = pos)] index: i32,
+        #[starlark(require = pos)] el: Value<'v>,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<NoneType> {
+        let this = this.mutable()?;
+        let index = starlark_syntax::convert_indices::convert_index(this.len() as i32, index);
+        this.insert(index, el, heap);
+        Ok(NoneType)
+    }
+
+    /// [list.pop](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·pop
+    /// ): removes and returns the last element of a list.
+    ///
+    /// `L.pop([index])` removes and returns the last element of the list L, or,
+    /// if the optional index is provided, at that index.
+    ///
+    /// `pop` fails if the index is negative or not less than the length of
+    /// the list, of if the list is frozen or has active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = [1, 2, 3]
+    /// # (
+    /// x.pop() == 3
+    /// # and
+    /// x.pop() == 2
+    /// # and
+    /// x == [1]
+    /// # )"#);
+    /// ```
+    #[starlark(method)]
+    fn pop(
+        this: Self,
+        #[starlark(require = pos, default = Absent)] index: Option<i32>,
+    ) -> anyhow::Result<Value<'v>> {
+        let this = this.mutable()?;
+        let index = match index {
+            Some(index) => index,
+            None if this.len() == 0 => {
+                return Err(anyhow::anyhow!("Cannot .pop() on an empty list"));
+            }
+            None => (this.len() as i32) - 1,
+        };
+        if index < 0 || index >= this.len() as i32 {
+            return Err(ValueError::IndexOutOfBound(index).into());
+        }
+        Ok(this.remove(index as usize))
+    }
+
+    /// [list.remove](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#list·remove
+    /// ): remove a value from a list
+    ///
+    /// `L.remove(x)` removes the first occurrence of the value `x` from the
+    /// list L, and returns `None`.
+    ///
+    /// `remove` fails if the list does not contain `x`, is frozen, or has
+    /// active iterators.
+    ///
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = [1, 2, 3, 2]
+    /// x.remove(2)
+    /// # t = (
+    /// x == [1, 3, 2]
+    /// # )
+    /// x.remove(2)
+    /// # (t and (
+    /// x == [1, 3]
+    /// # ))"#);
+    /// ```
+    ///
+    /// A subsequent call to `x.remove(2)` would yield an error because the
+    /// element won't be found.
+    ///
+    /// ```
+    /// # starlark::assert::fail(r#"
+    /// x = [1, 2, 3, 2]
+    /// x.remove(2)
+    /// x.remove(2)
+    /// x.remove(2) # error: not found
+    /// # "#, "not found");
+    /// ```
+    #[starlark(method)]
+    fn remove(
+        this: Self,
+        #[starlark(require = pos)] needle: Value<'v>,
+    ) -> starlark::Result<NoneType> {
+        // `equals` runs no Starlark code, so the list does not change under the slice.
+        let mut position = None;
+        for (i, v) in this.content().iter().enumerate() {
+            // Starlark equality can fail (e.g. on recursive values); report that rather
+            // than treating the element as unequal.
+            if v.equals(needle)? {
+                position = Some(i);
+                break;
+            }
+        }
+        let Some(position) = position else {
+            return Err(not_found(needle, this.to_value(), "list "));
+        };
+        this.mutable()?.remove(position);
+        Ok(NoneType)
     }
 }
 
 #[starlark_value]
 impl<'v> StarlarkValue<'v> for ListGen<ListData<'v>> {
-    type Type = ListView<'v>;
+    type Type = StarlarkList<'v>;
 
     fn is_special(_: Private) -> bool
     where
@@ -529,7 +865,7 @@ impl<'v> StarlarkValue<'v> for ListGen<ListData<'v>> {
 
 #[starlark_value]
 impl<'v> StarlarkValue<'v> for ListGen<FrozenListData<'v>> {
-    type Type = ListView<'v>;
+    type Type = StarlarkList<'v>;
 
     fn is_special(_: Private) -> bool
     where
@@ -630,5 +966,58 @@ def list_result():
     fn test_compare() {
         // Lexicographic comparison.
         assert::is_true("[1, 2] < [10]");
+    }
+
+    /// `L.remove(x)` compares with the fallible Starlark equality, so an element whose
+    /// comparison fails reports the error, like `index` and `in`.
+    #[test]
+    fn test_remove_equality_error() {
+        let prog = "a = []\na.append(a)\nb = []\nb.append(b)\nl = [a, b]\n";
+        assert::fail(&format!("{prog}l.remove(b)"), "Too many recursion levels");
+        assert::fail(&format!("{prog}l.index(b)"), "Too many recursion levels");
+        assert::fail(
+            "a = []\na.append(a)\nb = []\nb.append(b)\n[a].remove(b)",
+            "Too many recursion levels",
+        );
+    }
+
+    #[test]
+    fn test_error_codes() {
+        assert::fail(
+            "x = [1, 2, 3, 2]; x.remove(2); x.remove(2); x.remove(2)",
+            "not found in list",
+        );
+    }
+
+    #[test]
+    fn test_the_error_of_pop_on_an_empty_list() {
+        assert::fail("[].pop()", "Cannot .pop() on an empty list");
+        assert::fail("[1].pop(1)", "Index `1` is out of bound");
+    }
+
+    #[test]
+    fn test_index() {
+        // Should fail, but should not panic.
+        assert::fail("[True].index(True, 1, 0)", "not found");
+    }
+
+    /// The errors of `index` and `remove` print the list as `repr` does: a list that contains
+    /// itself is cut short where it comes round.
+    #[test]
+    fn test_index_error_prints_a_list_that_contains_itself() {
+        let prog = "a = []\na.append(a)\n";
+        assert::fail(&format!("{prog}a.index(1)"), "not found in '[[...]]'");
+        assert::fail(&format!("{prog}a.remove(1)"), "not found in list '[[...]]'");
+    }
+
+    #[test]
+    fn recursive_list() {
+        assert::is_true(
+            r#"
+cyclic = [1, 2, 3]
+cyclic[1] = cyclic
+len(cyclic) == 3 and len(cyclic[1]) == 3
+    "#,
+        )
     }
 }

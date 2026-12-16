@@ -8,13 +8,46 @@ keystore(
 
 android_binary(
     name = "demoapp_debug",
-    # TODO Investigate why pre-dexing is so slow
-    disable_pre_dex = True,
     keystore = ":debug",
     # NOTE: If you use `manifest` attribute, buck2 will use the manifest file as-is.
     # With `manifest_skeleton`, buck2 will merge all manifests in the graph using Manifest Merger.
     # See: https://developer.android.com/build/manage-manifests
     manifest_skeleton = "src/main/AndroidManifest.xml",
+    use_split_dex = True,
+    deps = [
+        ":res",
+        "//app/src/main/java/com/facebook/demoapp/ui:ui",
+    ],
+)
+
+# Release build: ProGuard with the Android default optimized config (shrinking, optimization,
+# obfuscation), as `minifyEnabled true` with `proguard-android-optimize.txt` in Gradle.
+android_binary(
+    name = "demoapp_release",
+    android_sdk_proguard_config = "optimized",
+    keystore = ":debug",
+    manifest_skeleton = "src/main/AndroidManifest.xml",
+    package_type = "release",
+    # ProGuard's optimizer starts a thread per CPU, and has hung on hosts with hundreds of them.
+    proguard_jvm_args = ["-Dparallel.threads=1"],
+    use_split_dex = True,
+    deps = [
+        ":res",
+        "//app/src/main/java/com/facebook/demoapp/ui:ui",
+    ],
+)
+
+# App bundle (.aab) for Google Play. bundletool requires a version code, which
+# `manifest_entries` sets here, as `versionCode` in Gradle's `defaultConfig`.
+android_bundle(
+    name = "demoapp_bundle",
+    keystore = ":debug",
+    manifest_entries = {
+        "version_code": 1,
+        "version_name": "1.0",
+    },
+    manifest_skeleton = "src/main/AndroidManifest.xml",
+    primary_dex_patterns = ["^com/facebook/demoapp/"],
     use_split_dex = True,
     deps = [
         ":res",
@@ -47,23 +80,70 @@ android_library(
     srcs = glob(["src/androidTest/**/*.kt"]),
     language = "KOTLIN",
     deps = [
-        "//app/src/main/java/com/facebook/demoapp/ui:ui",
+        "//app/libs/androidx/test/monitor:monitor",
+        "//app/libs/junit/junit:junit",
     ],
 )
 
-android_binary(
+# The test APK, as `src/androidTest` in Gradle: it holds the tests and the test
+# runner, and runs against `:demoapp_debug`, whose classes it leaves out.
+android_instrumentation_apk(
     name = "android_tests_apk",
-    disable_pre_dex = True,
+    apk = ":demoapp_debug",
+    manifest = "src/androidTest/AndroidManifest.xml",
+    deps = [
+        ":android_tests_lib",
+        "//app/libs/androidx/test/runner:runner",
+    ],
+)
+
+# `buck2 test //app:android_tests` installs both APKs on the first device or
+# emulator that `adb devices` lists and runs the tests there. To pick one, add
+# `-- --env ANDROID_SERIAL=<serial>`.
+android_instrumentation_test(
+    name = "android_tests",
+    apk = ":android_tests_apk",
+)
+
+# The app with native code: needs the Android NDK, set with `-c android.ndk_path=<NDK>`
+# or in `.buckconfig`. `cpu_filters` are the ABIs, as `abiFilters` in Gradle.
+android_binary(
+    name = "demoapp_native",
+    cpu_filters = [
+        "arm64",
+        "x86_64",
+    ],
     keystore = ":debug",
     manifest_skeleton = "src/main/AndroidManifest.xml",
     use_split_dex = True,
     deps = [
-        ":android_tests_lib",
+        ":res",
+        "//app/src/main/java/com/facebook/demoapp/nativegreeting:nativegreeting",
+        "//app/src/main/java/com/facebook/demoapp/ui:ui",
     ],
 )
 
-# TODO Fix instrumentation test
+android_library(
+    name = "native_tests_lib",
+    srcs = glob(["src/androidTestNative/**/*.kt"]),
+    language = "KOTLIN",
+    deps = [
+        "//app/libs/junit/junit:junit",
+        "//app/src/main/java/com/facebook/demoapp/nativegreeting:nativegreeting",
+    ],
+)
+
+android_instrumentation_apk(
+    name = "native_tests_apk",
+    apk = ":demoapp_native",
+    manifest = "src/androidTest/AndroidManifest.xml",
+    deps = [
+        ":native_tests_lib",
+        "//app/libs/androidx/test/runner:runner",
+    ],
+)
+
 android_instrumentation_test(
-    name = "android_tests",
-    apk = ":android_tests_apk",
+    name = "native_tests",
+    apk = ":native_tests_apk",
 )

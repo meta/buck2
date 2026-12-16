@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::slice;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use allocative::Allocative;
@@ -34,7 +35,7 @@ use buck2_build_api::interpreter::rule_defs::cmd_args::WriteToFileMacroVisitor;
 use buck2_build_api::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
 use buck2_build_signals::env::WaitingData;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::content_hash::ContentBasedPathHash;
 use buck2_error::BuckErrorOptionContext;
 use buck2_execute::artifact::fs::ExecutorFs;
@@ -49,7 +50,6 @@ use pagable::pagable_typetag;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
 use starlark::starlark_complex_value;
-use starlark::starlark_module;
 use starlark::values::Freeze;
 use starlark::values::NoSerialize;
 use starlark::values::OwnedFrozen;
@@ -58,7 +58,6 @@ use starlark::values::StarlarkValue;
 use starlark::values::Trace;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
-use starlark::values::ValueTyped;
 use starlark::values::starlark_value;
 
 use crate::actions::impls::declare_writes::declare_writes;
@@ -197,8 +196,9 @@ impl Action for WriteJsonAction {
         &self.output
     }
 
-    fn category(&self) -> CategoryRef<'_> {
-        CategoryRef::unchecked_new("write_json")
+    fn category(&self) -> Category {
+        static CATEGORY: LazyLock<Category> = LazyLock::new(|| Category::builtin("write_json"));
+        *CATEGORY
     }
 
     fn identifier(&self) -> Option<&str> {
@@ -315,8 +315,8 @@ starlark_complex_value!(pub(crate) StarlarkWriteJsonCommandLineArg);
 #[starlark_value(type = "WriteJsonCliArgs")]
 impl<'v> StarlarkValue<'v> for StarlarkWriteJsonCommandLineArg<'v> {
     #[starlark(implements = StarlarkCmdArgsLike)]
-    fn cmd_args_like(this: ValueTyped<'v, Self>) -> &'v dyn CommandLineArgLike<'v> {
-        this.as_ref()
+    fn cmd_args_like(this: &Self) -> &'v dyn CommandLineArgLike<'v> {
+        this
     }
 }
 
@@ -357,8 +357,6 @@ impl<'v> CommandLineArgLike<'v> for StarlarkWriteJsonCommandLineArg<'v> {
     }
 }
 
-#[starlark_module]
-#[starlark_types(
-    StarlarkWriteJsonCommandLineArg<'_> as WriteJsonCliArgs
-)]
-pub(crate) fn register_write_json_cli_args(globals: &mut GlobalsBuilder) {}
+pub(crate) fn register_write_json_cli_args(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkWriteJsonCommandLineArg>();
+}

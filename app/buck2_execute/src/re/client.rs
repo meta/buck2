@@ -19,6 +19,8 @@ use std::time::Instant;
 use allocative::Allocative;
 use anyhow::Context;
 use buck2_common::cas_digest::CasDigestConfig;
+#[cfg(not(fbcode_build))]
+use buck2_common::cas_digest::DigestAlgorithm;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::buck2_env;
 use buck2_core::execution_types::executor_config::MetaInternalExtraParams;
@@ -47,6 +49,7 @@ use buck2_hash::BuckMutMap;
 #[cfg(fbcode_build)]
 use buck2_re_configuration::CASdMode;
 use buck2_re_configuration::RemoteExecutionStaticMetadataImpl;
+use buck2_sketches::Sketch;
 use dupe::Dupe;
 use either::Either;
 use futures::FutureExt;
@@ -60,6 +63,10 @@ use remote_execution::ActionResultResponse;
 use remote_execution::BuckInfo;
 #[cfg(fbcode_build)]
 use remote_execution::ClientBuilderCommonMethods;
+#[cfg(not(fbcode_build))]
+use remote_execution::DigestFunction;
+#[cfg(not(fbcode_build))]
+use remote_execution::DigestFunctions;
 use remote_execution::DownloadRequest;
 use remote_execution::ExecuteRequest;
 use remote_execution::ExecuteWithProgressResponse;
@@ -94,11 +101,13 @@ use tokio::sync::Semaphore;
 
 use crate::digest::CasDigestToReExt;
 use crate::directory::ActionImmutableDirectory;
+use crate::directory::sketch_file_contents;
 use crate::execute::action_digest::ActionDigest;
 use crate::execute::blobs::ActionBlobs;
 use crate::execute::executor_stage_async;
 use crate::execute::kind::RemoteExecutionOrigin;
 use crate::execute::manager::CommandExecutionManager;
+use crate::execute::request::CommandExecutionPaths;
 use crate::knobs::ExecutorGlobalKnobs;
 use crate::materialize::materializer::Materializer;
 use crate::re::action_identity::ReActionIdentity;
@@ -237,6 +246,15 @@ async fn timed_cache_lookup<F: Future>(
     result
 }
 
+/// The sketch of its input files that an action goes to RE with, if it gets one. RE runs such an
+/// action on a host that already has most of those files, which is only worth it for actions
+/// with large inputs.
+fn affinity_sketch(knobs: &ExecutorGlobalKnobs, paths: &CommandExecutionPaths) -> Option<Sketch> {
+    let min_input_bytes = knobs.re_affinity_sketch_min_input_bytes?;
+    (paths.input_files_bytes() >= min_input_bytes)
+        .then(|| sketch_file_contents(paths.input_directory()))
+}
+
 /// The `ReSubmit` span and what it measures; see `buck2_data::ReSubmitStart` for what it covers.
 struct SubmitSpan {
     span: Span,
@@ -296,6 +314,17 @@ impl RemoteExecutionClient {
             return Err(buck2_error!(
                 buck2_error::ErrorTag::Input,
                 "Injected RE Connection error"
+            ));
+        }
+
+        // Not an RE error: `new_retry` sleeps and tries again after those, and no attempt can
+        // succeed.
+        let missing = re_config.static_metadata.missing_addresses();
+        if !missing.is_empty() {
+            return Err(buck2_error!(
+                buck2_error::ErrorTag::Input,
+                "Remote execution is not configured: `[buck2_re_client]` has no `{}`",
+                missing.join("`, `")
             ));
         }
 
@@ -1223,13 +1252,27 @@ impl RemoteExecutionClientImpl {
             };
 
             #[cfg(not(fbcode_build))]
-            let client = {
-                with_error_handler(
-                    op_name,
-                    "<none>",
-                    REClientBuilder::build_and_connect(&static_metadata.0).await,
-                )?
-            };
+            let client =
+                {
+                    let digest_functions = re_config.digest_algorithms.iter().filter_map(
+                        |algorithm| match algorithm {
+                            DigestAlgorithm::Sha1 => Some(DigestFunction::Sha1),
+                            DigestAlgorithm::Sha256 => Some(DigestFunction::Sha256),
+                            DigestAlgorithm::Blake3 => Some(DigestFunction::Blake3),
+                            // Not functions of the Remote Execution API.
+                            DigestAlgorithm::Blake3Keyed | DigestAlgorithm::Blake3KeyedTest => None,
+                        },
+                    );
+                    with_error_handler(
+                        op_name,
+                        "<none>",
+                        REClientBuilder::build_and_connect(
+                            &static_metadata.0,
+                            DigestFunctions::new(digest_functions),
+                        )
+                        .await,
+                    )?
+                };
 
             let respect_file_symlinks = {
                 #[cfg(fbcode_build)]
@@ -1359,6 +1402,7 @@ impl RemoteExecutionClientImpl {
         platform: &remote_execution::Platform,
         knobs: &ExecutorGlobalKnobs,
         persistent_worker: bool,
+        has_affinity_sketch: bool,
         submit_span: SubmitSpan,
     ) -> anyhow::Result<ExecuteResponseOrCancelled> {
         use buck2_data::ReAfterAction;
@@ -1554,6 +1598,7 @@ impl RemoteExecutionClientImpl {
             action_key: &Option<String>,
             use_case: String,
             persistent_worker: bool,
+            has_affinity_sketch: bool,
         ) -> re_stage::Stage {
             match stage {
                 Stage::QUEUED => get_queue_state(action_digest, use_case, operation_metadata),
@@ -1570,6 +1615,7 @@ impl RemoteExecutionClientImpl {
                     action_key: action_key.clone(),
                     use_case,
                     persistent_worker,
+                    has_affinity_sketch,
                 }),
                 Stage::AFTER_ACTION => {
                     re_stage::Stage::AfterActionExecution(ReAfterAction { action_digest })
@@ -1650,6 +1696,7 @@ impl RemoteExecutionClientImpl {
                     &action_key,
                     re_use_case.clone(),
                     persistent_worker,
+                    has_affinity_sketch,
                 ),
             };
             let progress_response = wait_for_response_or_stage_change(
@@ -1771,12 +1818,27 @@ impl RemoteExecutionClientImpl {
             ..use_case.metadata(Some(identity))
         };
 
+        // Sketching takes tens of milliseconds of CPU for an action with many inputs. It stays
+        // on this thread, like the other CPU work that runs on these: there are enough blocking
+        // threads that work of this kind would oversubscribe the machine from there.
+        let (affinity_sketch, affinity_sketch_version) =
+            match affinity_sketch(knobs, identity.paths) {
+                Some(sketch) => (
+                    Some(sketch.to_bytes()),
+                    Some(sketch.version().as_str().to_owned()),
+                ),
+                None => (None, None),
+            };
+        let has_affinity_sketch = affinity_sketch.is_some();
+
         let request = ExecuteRequest {
             skip_cache_lookup: self.skip_remote_cache
                 || skip_cache_read
                 || induced_cache_miss.is_some(),
             execution_policy: Some(TExecutionPolicy {
                 affinity_keys: vec![identity.affinity_key.clone()],
+                affinity_sketch,
+                affinity_sketch_version,
                 // TODO: figure out what to do with priority from `meta_internal_extra_params`
                 priority: priority
                     .or(meta_internal_extra_params.remote_execution_policy.priority)
@@ -1935,6 +1997,7 @@ impl RemoteExecutionClientImpl {
                 platform,
                 knobs,
                 worker_tool_action_digest.is_some(),
+                has_affinity_sketch,
                 submit_span,
             )
             .await,
@@ -2339,6 +2402,51 @@ mod tests {
             ends[0].free_slots_hint, 2,
             "both slots were free before waiting"
         );
+    }
+
+    #[cfg(not(fbcode_build))]
+    #[tokio::test]
+    async fn test_a_missing_address_is_not_an_re_error() -> buck2_error::Result<()> {
+        use buck2_common::fbinit::get_or_init_fbcode_globals;
+        use buck2_core::fs::project::ProjectRootTemp;
+        use buck2_re_configuration::Buck2OssReConfiguration;
+        use buck2_re_configuration::RemoteExecutionStaticMetadata;
+
+        let temp = ProjectRootTemp::new()?;
+        let address = || Some("grpc://127.0.0.1:1".to_owned());
+        for (engine_address, cas_address, missing) in [
+            (
+                None,
+                None,
+                "`engine_address`, `cas_address`, `action_cache_address`",
+            ),
+            (address(), address(), "has no `action_cache_address`"),
+        ] {
+            let config = RemoteExecutionConfig {
+                fb: get_or_init_fbcode_globals(),
+                skip_remote_cache: false,
+                connection_retries: 10,
+                static_metadata: Arc::new(RemoteExecutionStaticMetadata(Buck2OssReConfiguration {
+                    engine_address,
+                    cas_address,
+                    ..Default::default()
+                })),
+                logs_dir_path: None,
+                materialization_path_hint: temp.path().root().to_buf(),
+                is_paranoid_mode: false,
+                digest_algorithms: vec![DigestAlgorithm::Sha1],
+            };
+            let error = RemoteExecutionClient::new(&config)
+                .await
+                .err()
+                .expect("there is nothing to connect to");
+            assert!(
+                error.find_typed_context::<RemoteExecutionError>().is_none(),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains(missing), "{error:#}");
+        }
+        Ok(())
     }
 
     #[test]

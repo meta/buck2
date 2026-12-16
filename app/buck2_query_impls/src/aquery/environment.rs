@@ -39,6 +39,7 @@ use buck2_query::query::traversal::async_depth_limited_traversal;
 use dice::DiceComputations;
 
 use crate::aquery::functions::AqueryFunctions;
+use crate::aquery::functions::UNAVAILABLE_FUNCTIONS;
 use crate::aquery::mixed_graph::aquery_deps_bounded_unfiltered;
 use crate::aquery::mixed_graph::aquery_deps_unbounded_unfiltered;
 use crate::aquery::mixed_graph::aquery_rdeps_unfiltered;
@@ -91,12 +92,19 @@ impl<'c> AqueryEnvironment<'c> {
     }
 
     pub(crate) fn describe() -> QueryEnvironmentDescription {
+        let mut defaults = DefaultQueryFunctionsModule::<Self>::describe();
+        for unavailable in &UNAVAILABLE_FUNCTIONS {
+            let function = defaults
+                .functions
+                .get_mut(unavailable.0)
+                .expect("should be a default query function");
+            function.short_help = Some("Not available in aquery.".to_owned());
+            function.details = None;
+        }
+
         QueryEnvironmentDescription {
             name: "Aquery Environment".to_owned(),
-            mods: vec![
-                DefaultQueryFunctionsModule::<Self>::describe(),
-                AqueryFunctions::describe(),
-            ],
+            mods: vec![defaults, AqueryFunctions::describe()],
         }
     }
 }

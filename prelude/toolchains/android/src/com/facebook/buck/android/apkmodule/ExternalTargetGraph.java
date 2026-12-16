@@ -11,7 +11,7 @@
 package com.facebook.buck.android.apkmodule;
 
 import com.facebook.infer.annotation.Nullsafe;
-import com.google.common.collect.ImmutableMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import org.jetbrains.annotations.Nullable;
@@ -22,12 +22,12 @@ import org.jetbrains.annotations.Nullable;
  */
 @Nullsafe(Nullsafe.Mode.LOCAL)
 class ExternalTargetGraph implements TargetGraphInterface<ExternalTargetGraph.ExternalBuildTarget> {
-  private final ImmutableMap<ExternalBuildTarget, ExternalTargetNode> map;
-  private final ImmutableMap<String, ExternalBuildTarget> nameToBuildTargetMap;
+  private final Map<ExternalBuildTarget, ExternalTargetNode> map;
+  private final Map<String, ExternalBuildTarget> nameToBuildTargetMap;
 
   public ExternalTargetGraph(
-      ImmutableMap<ExternalBuildTarget, ExternalTargetNode> map,
-      ImmutableMap<String, ExternalBuildTarget> nameToBuildTargetMap) {
+      Map<ExternalBuildTarget, ExternalTargetNode> map,
+      Map<String, ExternalBuildTarget> nameToBuildTargetMap) {
     this.map = map;
     this.nameToBuildTargetMap = nameToBuildTargetMap;
   }

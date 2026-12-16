@@ -85,7 +85,7 @@ fn inspect_frame_variables<'v>(
     // But call_stack entry 0 is typically the module, and entries 1..count are functions.
     // top_nth_function(0) = call_stack[count-1] = current function.
     // For frame_index N > 0, we want top_nth_function(N).
-    let function = eval.call_stack.top_nth_function_opt(frame_index)?;
+    let function = eval.call_stack.top_nth_function_opt(frame_index)?.value()?;
     let names = to_scope_names_by_local_slot_id(function)?;
 
     let mut res = SmallMap::with_capacity(names.len());

@@ -78,7 +78,9 @@ def _set_versioned_java_srcs(**kwargs):
     if not kwargs.pop("versioned_java_srcs", False):
         return kwargs
     java_version = select({
-        "DEFAULT": native.read_config("java", "buck2_java_version", "21"),
+        # @oss-disable[end= ]: "DEFAULT": native.read_config("java", "buck2_java_version", "21"),
+        # Open source: `read_config` here reads `prelude/.buckconfig`, so read the project's value.
+        "DEFAULT": read_root_config("java", "buck2_java_version", "21"), # @oss-enable
         # @oss-disable[end= ]: "fbsource//third-party/toolchains/jdk:constraint-setting-version[11]": "11",
         # @oss-disable[end= ]: "fbsource//third-party/toolchains/jdk:constraint-setting-version[17]": "17",
         # @oss-disable[end= ]: "fbsource//third-party/toolchains/jdk:constraint-setting-version[21]": "21",
@@ -90,10 +92,11 @@ def _set_versioned_java_srcs(**kwargs):
     kwargs["srcs"] = versioned_srcs
     return kwargs
 
-def _add_kotlin_deps(**kwargs):
+def _add_kotlin_deps(bootstrap = False, **kwargs):
+    stdlib = "prelude//toolchains/android/third-party:kotlin-stdlib-bootstrap" if bootstrap else "prelude//toolchains/android/third-party:kotlin-stdlib"
     kwargs["deps"] = kwargs.pop("deps", []) + [
         "prelude//toolchains/android/third-party:kotlin-annotations",
-        "prelude//toolchains/android/third-party:kotlin-stdlib",
+        stdlib,
     ]
     return kwargs
 
@@ -102,7 +105,7 @@ def buck_kotlin_library(name, **kwargs):
     kwargs = _set_buck2_java_toolchain(**kwargs)
     kwargs = _set_buck2_kotlin_toolchain(**kwargs)
     kwargs = _set_buck2_dex_toolchain(**kwargs)
-    kwargs = _add_kotlin_deps(**kwargs)
+    kwargs = _add_kotlin_deps(bootstrap = True, **kwargs)
     return fb_native.kotlin_library(name = name, **kwargs)
 
 def buck_java_library(name, **kwargs):
@@ -113,15 +116,30 @@ def buck_java_library(name, **kwargs):
     kwargs = _set_versioned_java_srcs(**kwargs)
     return fb_native.java_library(name = name, **kwargs)
 
-def buck_java_binary(name, **kwargs):
+# `-XX:TieredStopAtLevel=1` alone lowers the default code cache from 240 MB to 48 MB, which the
+# Kotlin compiler fills on a large module and then fails with `Out of space in CodeCache`.
+SHORT_LIVED_JVM_ARGS = ["-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-XX:ReservedCodeCacheSize=240m"]
+
+def buck_java_binary(name, short_lived = False, **kwargs):
+    """java_binary wrapper for Android/JVM toolchain tools.
+
+    Set `short_lived = True` only for short-lived per-target tools invoked many times in parallel
+    (such as d8, manifest/resource/config generators, zip utilities, and one-shot compilers) so
+    serial GC and C1 avoid per-core GC and C2 threads. Leave `short_lived = False` for long-lived,
+    multi-threaded, or whole-app tools (multi-dex, APK/bundle builders, dex compression, resource
+    filters, R8/L8, installers, and persistent workers).
+    """
     kwargs = _add_labels(**kwargs)
     kwargs = _set_buck2_java_toolchain(**kwargs)
-    java_args = kwargs["java_args_for_run_info"] if "java_args_for_run_info" in kwargs else []
 
     # Directs the VM to refrain from setting the file descriptor limit to the default maximum.
     # https://stackoverflow.com/a/16535804/5208808
-    java_args += ["-XX:-MaxFDLimit", "-Xss2m"]
-    kwargs["java_args_for_run_info"] = java_args
+    default_java_args = ["-XX:-MaxFDLimit", "-Xss2m"]
+    if short_lived:
+        default_java_args = default_java_args + SHORT_LIVED_JVM_ARGS
+
+    caller_java_args = kwargs.get("java_args_for_run_info")
+    kwargs["java_args_for_run_info"] = default_java_args + caller_java_args if caller_java_args != None else default_java_args
     return fb_native.java_binary(name = name, **kwargs)
 
 def _toolchain_prebuilt_jar(name, **kwargs):
@@ -133,10 +151,17 @@ def _toolchain_prebuilt_jar(name, **kwargs):
         kwargs["_prebuilt_jar_toolchain"] = "toolchains//:prebuilt_jar_bootstrap"
     return fb_native.prebuilt_jar(name = name, **kwargs)
 
-def _oss_remote_file_with_wrapper(name, ext, url, sha1, **kwargs):
+# `sha256` and `size_bytes` let Buck2 take the file from the remote cache
+# instead of its origin: a cache keyed by SHA-256 (the open source default)
+# can't look a download up by its SHA-1, so with a SHA-1 alone every new
+# daemon fetches it from its origin, even when everything built from it is a
+# cache hit.
+def _oss_remote_file_with_wrapper(name, ext, url, sha1, sha256 = None, size_bytes = None, should_generate_snapshot = False, **kwargs):
     remote_file_target_name = name + "_" + ext
     if ext == "jar":
-        _toolchain_prebuilt_jar(name = name, binary_jar = ":" + remote_file_target_name, **kwargs)
+        _toolchain_prebuilt_jar(name = name, binary_jar = ":" + remote_file_target_name, should_generate_snapshot = should_generate_snapshot, **kwargs)
+        if should_generate_snapshot:
+            _toolchain_prebuilt_jar(name = name + "-bootstrap", binary_jar = ":" + remote_file_target_name, should_generate_snapshot = False, **kwargs)
     elif ext == "aar":
         fb_native.android_prebuilt_aar(name = name, aar = ":" + remote_file_target_name, **kwargs)
     elif ext == "exe":
@@ -146,6 +171,8 @@ def _oss_remote_file_with_wrapper(name, ext, url, sha1, **kwargs):
         name = remote_file_target_name,
         out = name + "." + ext,
         sha1 = sha1,
+        sha256 = sha256,
+        size_bytes = size_bytes,
         url = url,
         type = "executable" if ext == "exe" else "data",
     )
@@ -156,13 +183,20 @@ def _buck_remote_file_with_wrapper(
     url,
     sha1,
     # @oss-disable[end= ]: internal_alias,
+    sha256 = None,
+    size_bytes = None,
+    should_generate_snapshot = False,
     **kwargs,
 ):
     if not is_full_meta_repo():
-        return _oss_remote_file_with_wrapper(name, ext, url, sha1, **kwargs)
+        return _oss_remote_file_with_wrapper(
+            name, ext, url, sha1, sha256 = sha256, size_bytes = size_bytes, should_generate_snapshot = should_generate_snapshot, **kwargs
+        )
     # @oss-disable[end= ]: else:
         # @oss-disable: # deps are managed by Artificer internally - only relevant for OSS builds.
         # @oss-disable[end= ]: kwargs.pop("deps", None)
+        # @oss-disable[end= ]: if should_generate_snapshot:
+            # @oss-disable[end= ]: native.alias(name = name + "-bootstrap", actual = internal_alias, **kwargs)
         # @oss-disable[end= ]: return native.alias(name = name, actual = internal_alias, **kwargs)
         fail() # @oss-enable
 
@@ -171,6 +205,9 @@ def third_party_jar(
     url,
     sha1,
     # @oss-disable[end= ]: internal_alias,
+    sha256 = None,
+    size_bytes = None,
+    should_generate_snapshot = False,
     **kwargs,
 ):
     return _buck_remote_file_with_wrapper(
@@ -179,6 +216,9 @@ def third_party_jar(
         url,
         sha1,
         # @oss-disable[end= ]: internal_alias,
+        sha256 = sha256,
+        size_bytes = size_bytes,
+        should_generate_snapshot = should_generate_snapshot,
         **kwargs,
     )
 
@@ -187,6 +227,8 @@ def third_party_aar(
     url,
     sha1,
     # @oss-disable[end= ]: internal_alias,
+    sha256 = None,
+    size_bytes = None,
     **kwargs,
 ):
     return _buck_remote_file_with_wrapper(
@@ -195,6 +237,8 @@ def third_party_aar(
         url,
         sha1,
         # @oss-disable[end= ]: internal_alias,
+        sha256 = sha256,
+        size_bytes = size_bytes,
         **kwargs,
     )
 
@@ -203,6 +247,8 @@ def third_party_exe(
     url,
     sha1,
     # @oss-disable[end= ]: internal_alias,
+    sha256 = None,
+    size_bytes = None,
     **kwargs,
 ):
     return _buck_remote_file_with_wrapper(
@@ -211,6 +257,8 @@ def third_party_exe(
         url,
         sha1,
         # @oss-disable[end= ]: internal_alias,
+        sha256 = sha256,
+        size_bytes = size_bytes,
         **kwargs,
     )
 
@@ -333,10 +381,12 @@ def buck_prebuilt_artifact(
     # @oss-disable[end= ]: cas_digest,
     oss_url = None,
     oss_sha1 = None,
+    oss_sha256 = None,
+    oss_size_bytes = None,
     **kwargs,
 ):
     if (not is_full_meta_repo()) and oss_url:
-        return fb_native.remote_file(sha1 = oss_sha1, url = oss_url, **kwargs)
+        return fb_native.remote_file(sha1 = oss_sha1, sha256 = oss_sha256, size_bytes = oss_size_bytes, url = oss_url, **kwargs)
     # @oss-disable[end= ]: else:
         # @oss-disable[end= ]: return android_build_tools_cas_artifact(digest = cas_digest, **kwargs)
         fail() # @oss-enable

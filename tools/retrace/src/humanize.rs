@@ -86,6 +86,19 @@ pub fn mid_ellipsis(s: &str, max: usize) -> String {
     out
 }
 
+/// How long ago something happened, for a list a reader scans for the command they just ran:
+/// `just now`, `5 min ago`, `3 hr ago`, `2 days ago`. One unit, rounded down.
+pub fn ago(elapsed: std::time::Duration) -> String {
+    let secs = elapsed.as_secs();
+    match secs {
+        0..60 => "just now".to_owned(),
+        60..3_600 => format!("{} min ago", secs / 60),
+        3_600..86_400 => format!("{} hr ago", secs / 3_600),
+        86_400..172_800 => "1 day ago".to_owned(),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
 /// Thousands-separated integer ("599,968") — sortable on the raw value.
 pub fn count(n: u64) -> String {
     let s = n.to_string();
@@ -174,6 +187,19 @@ mod tests {
         assert_eq!(dur(f64::NAN), "n/a");
         assert_eq!(dur(999.6), "1.0 ms");
         assert_eq!(dur(-0.1), "0µs");
+    }
+
+    #[test]
+    fn ago_names_one_unit_rounded_down() {
+        let ago = |secs| super::ago(std::time::Duration::from_secs(secs));
+        assert_eq!(ago(0), "just now");
+        assert_eq!(ago(59), "just now");
+        assert_eq!(ago(60), "1 min ago");
+        assert_eq!(ago(3_599), "59 min ago");
+        assert_eq!(ago(3_600), "1 hr ago");
+        assert_eq!(ago(86_399), "23 hr ago");
+        assert_eq!(ago(86_400), "1 day ago");
+        assert_eq!(ago(172_800), "2 days ago");
     }
 
     #[test]

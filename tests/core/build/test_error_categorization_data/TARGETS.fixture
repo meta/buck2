@@ -22,12 +22,6 @@ run_action(
 )
 
 declared_cas_artifact(
-    name = "declared_file",
-    digest = "da39a3ee5e6b4b0d3255bfef95601890afd80709:0",
-    use_case = "buck2-testing",
-)
-
-declared_cas_artifact(
     name = "declared_tree",
     digest = "0424991a08d1a857d9a4ea858b2f0c9d17f41abbc927d18a8147f0d9e708a77b:77",
     is_tree = True,

@@ -16,7 +16,7 @@ use syn::Ident;
 use syn::parse_macro_input;
 use syn::spanned::Spanned;
 
-#[proc_macro_derive(StrongHash)]
+#[proc_macro_derive(StrongHash, attributes(derive_fields))]
 pub fn derive_hash(input: TokenStream) -> TokenStream {
     let mut input = parse_macro_input!(input as DeriveInput);
     let name = input.ident;
@@ -25,6 +25,10 @@ pub fn derive_hash(input: TokenStream) -> TokenStream {
         .type_params()
         .map(|p| p.ident.clone())
         .collect::<Vec<_>>();
+    let derive_fields = match derive_fields::from_attrs(&input.attrs) {
+        Ok(fields) => fields,
+        Err(e) => return e.to_compile_error().into(),
+    };
     let where_clause = input.generics.make_where_clause();
     for ty_param in ty_params {
         where_clause
@@ -32,6 +36,19 @@ pub fn derive_hash(input: TokenStream) -> TokenStream {
             .push(syn::parse_quote! { #ty_param: strong_hash::StrongHash });
     }
     let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
+    if let Some(fields) = derive_fields {
+        // The listed fields, in that order, are the value; the struct's own are not.
+        let this = quote!(self);
+        let refs = fields.0.iter().map(|f| f.access(&this));
+        return quote! {
+            impl #impl_generics strong_hash::StrongHash for #name #type_generics #where_clause {
+                fn strong_hash<H: ::std::hash::Hasher>(&self, state: &mut H) {
+                    #(strong_hash::StrongHash::strong_hash(#refs, state);)*
+                }
+            }
+        }
+        .into();
+    }
     let output = match input.data {
         syn::Data::Struct(data) => {
             let members = data.fields.members();

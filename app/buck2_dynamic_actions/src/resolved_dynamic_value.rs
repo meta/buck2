@@ -12,10 +12,7 @@ use allocative::Allocative;
 use buck2_build_api::interpreter::rule_defs::provider::collection::ProviderCollection;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::starlark_complex_value;
-use starlark::starlark_module;
 use starlark::values::Freeze;
 use starlark::values::FrozenValueTyped;
 use starlark::values::NoSerialize;
@@ -42,15 +39,6 @@ pub struct StarlarkResolvedDynamicValue<'v> {
 
 starlark_complex_value!(pub StarlarkResolvedDynamicValue);
 
-starlark::methods_static!(RESOLVED_DYNAMIC_VALUE_METHODS = resolved_dynamic_value_methods);
-
-#[starlark_value(type = "ResolvedDynamicValue")]
-impl<'v> StarlarkValue<'v> for StarlarkResolvedDynamicValue<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(RESOLVED_DYNAMIC_VALUE_METHODS.methods())
-    }
-}
-
 /// The resolved form of a `DynamicValue` containing the actual providers produced by a dynamic action.
 ///
 /// `ResolvedDynamicValue` is automatically created when a `DynamicValue` is passed to a dynamic
@@ -58,9 +46,8 @@ impl<'v> StarlarkValue<'v> for StarlarkResolvedDynamicValue<'v> {
 /// providers that were produced by the originating dynamic action through its `providers` attribute.
 ///
 /// See [`DynamicValue`](../DynamicValue) for more information
-/// ```
-#[starlark_module]
-fn resolved_dynamic_value_methods(method: &mut MethodsBuilder) {
+#[starlark_value(type = "ResolvedDynamicValue")]
+impl<'v> StarlarkValue<'v> for StarlarkResolvedDynamicValue<'v> {
     /// Get providers from the resolved dynamic value.
     ///
     /// # Example
@@ -72,15 +59,13 @@ fn resolved_dynamic_value_methods(method: &mut MethodsBuilder) {
     ///     custom_info = v.providers[MyInfo]
     /// ```
     #[starlark(attribute)]
-    fn providers<'v>(
+    fn providers(
         this: ValueTyped<'v, StarlarkResolvedDynamicValue<'v>>,
     ) -> starlark::Result<FrozenValueTyped<'v, ProviderCollection<'v>>> {
         Ok(this.as_ref().value)
     }
 }
 
-#[starlark_module]
-#[starlark_types(
-    StarlarkResolvedDynamicValue<'_> as ResolvedDynamicValue
-)]
-pub fn register_resolved_dynamic_value(globals: &mut GlobalsBuilder) {}
+pub fn register_resolved_dynamic_value(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkResolvedDynamicValue>();
+}

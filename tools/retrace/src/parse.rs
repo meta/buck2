@@ -37,6 +37,10 @@ use crate::types::*;
 /// Default input cap. Above the validated multi-GB captures while still
 /// catching an obviously wrong input; `--max-input-bytes` moves or removes it.
 pub const DEFAULT_MAX_INPUT_BYTES: u64 = 32 << 30;
+/// The bytes of one batch that each decode thread gets. Every thread's share has to fit a
+/// batch's lines, and the whole batch is read before any of it is decoded, so a larger share
+/// only holds more of the file in memory at once.
+const BATCH_BYTES_PER_THREAD: usize = 8 << 20;
 /// Guard malformed measurements once, before arithmetic and display indexing.
 /// One year for a single action is well beyond a usable build capture.
 pub const MAX_DURATION_US: i64 = 366 * 24 * 60 * 60 * 1_000_000;
@@ -52,6 +56,11 @@ pub struct LoadOpts {
     /// smallest input slice worth its own decode thread; 0 keeps the
     /// 4 MiB default. Tests lower it so a KB-scale fixture still
     /// exercises the multi-chunk decode-and-merge path.
+    ///
+    /// For an event log that is read in one pass (`loading::Input::LogInOnePass`) there is
+    /// no input to slice: this is then about how many bytes of rows a thread makes and
+    /// reads at a time, where that is less than the usual 256 KiB. A larger value is the
+    /// usual size.
     pub min_chunk_bytes: usize,
 }
 
@@ -237,6 +246,7 @@ fn merge_run_info(r: &mut RunInfo, v: &serde_json::Value, ts: i64, end: bool) {
             .and_then(|v| serde_json::from_value(v.clone()).ok());
         r.tool = s("tool");
         r.cwd = s("cwd");
+        r.recorded = crate::rerun::Recorded::read(a);
         r.git = s("git");
         r.argv = a.get("argv").map(|x| match x {
             serde_json::Value::Array(items) => items
@@ -314,10 +324,12 @@ struct ProfileRow {
     len: usize,
 }
 
+/// What [`parse_chunk`] makes of one piece of a trace's text: whole rows, in their order.
 #[derive(Default)]
-struct ChunkOut {
-    /// `name`/`dir`/`why`/`run` hold CHUNK-LOCAL table ids; `off` is
-    /// already absolute (the chunk knows its base offset).
+pub(crate) struct ChunkOut {
+    /// `name`/`dir`/`why`/`run` hold CHUNK-LOCAL table ids. `off` is counted from the
+    /// start of the file for a chunk of one, which knows where in the file it starts;
+    /// for a chunk of text that is in no file it is the row's place in that text.
     acts: Vec<Act>,
     names: Vec<String>,
     dirs: Vec<String>,
@@ -330,6 +342,125 @@ struct ChunkOut {
     rejected_fields: usize,
     min_ts: i64,
     max_end: i64,
+}
+
+impl ChunkOut {
+    /// The chunk's action rows, in the order they were read.
+    pub(crate) fn acts(&self) -> &[Act] {
+        &self.acts
+    }
+
+    /// The name of one of the chunk's own action rows.
+    pub(crate) fn name(&self, act: &Act) -> &str {
+        &self.names[act.name as usize]
+    }
+
+    /// Whether a command profile is among the chunk's rows. Such a row is read again from
+    /// the chunk's text: see [`RowsRead::take`].
+    pub(crate) fn has_profiles(&self) -> bool {
+        !self.profile_rows.is_empty() || self.profile_limit_exceeded
+    }
+
+    /// Forgets where each row was in the chunk's text, for rows whose text is not kept.
+    pub(crate) fn forget_text(&mut self) {
+        for act in &mut self.acts {
+            (act.off, act.len) = (0, 0);
+        }
+    }
+}
+
+/// The rows of a trace that were read so far, from its start, and the command profiles
+/// among them.
+#[derive(Default)]
+pub(crate) struct RowsRead {
+    chunks: Vec<ChunkOut>,
+    actions: usize,
+    profiles: Profiles,
+    profile_bytes: usize,
+    profile_count: usize,
+}
+
+impl RowsRead {
+    /// Takes the rows that follow those taken so far. `batch` is what [`parse_chunk`] made
+    /// of `data`, piece by piece in order, each piece told that `data` starts `offset`
+    /// bytes into the text. The command profiles among the rows are read from `data` here:
+    /// a chunk only says where they are.
+    pub(crate) fn take(&mut self, data: &[u8], offset: usize, batch: Vec<ChunkOut>) {
+        self.profile_count += batch.iter().map(|c| c.profile_rows.len()).sum::<usize>();
+        self.profile_bytes = self.profile_bytes.saturating_add(
+            batch
+                .iter()
+                .flat_map(|c| &c.profile_rows)
+                .map(|r| r.len)
+                .sum::<usize>(),
+        );
+        if !self.profiles.unavailable {
+            let mut batch_profiles = if self.profile_count
+                <= crate::command_profile::MAX_PROFILE_RECORDS
+                && self.profile_bytes <= 32 << 20
+            {
+                read_profiles(data, offset, &batch)
+            } else {
+                Profiles::refused("command-profile metadata exceeds reader limits; profiles are unavailable, action rows are retained".to_owned())
+            };
+            if batch_profiles.unavailable {
+                self.profiles = batch_profiles;
+            } else {
+                self.profiles.rows.append(&mut batch_profiles.rows);
+                self.profiles.warnings.append(&mut batch_profiles.warnings);
+            }
+        }
+        self.actions += batch.iter().map(|c| c.acts.len()).sum::<usize>();
+        self.chunks.extend(batch);
+    }
+
+    /// How many action rows were taken so far. The next one is this far into the trace's
+    /// action rows, which is what [`KeptRow::seq`] counts.
+    pub(crate) fn actions(&self) -> usize {
+        self.actions
+    }
+}
+
+/// Reads a piece of a trace's text that is whole rows and is in no file. Each action row's
+/// `off` is its place in `text`.
+pub(crate) fn rows_of(text: &[u8]) -> ChunkOut {
+    parse_chunk(text, 0)
+}
+
+/// An action row that is kept as text for a trace that is in no file.
+pub(crate) struct KeptRow {
+    /// The row's place among the trace's action rows, counted from its first.
+    pub(crate) seq: u32,
+    /// The row's whole line.
+    pub(crate) text: Vec<u8>,
+}
+
+/// The trace of rows that were read where they were made, and are in no file. `label`
+/// stands where the path of a trace file would, and `kept` are the only rows that can be
+/// read again later.
+pub(crate) fn trace_of_unwritten_rows(
+    label: &str,
+    rows: RowsRead,
+    kept: Vec<KeptRow>,
+    made_ms: u128,
+    check: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<Trace> {
+    let mut text = Vec::new();
+    let mut places = fxhash::FxHashMap::default();
+    for row in kept {
+        places.insert(row.seq, (text.len() as u64, row.text.len() as u32));
+        text.extend_from_slice(&row.text);
+    }
+    let source = TraceSource::kept(text);
+    let mut trace = trace_from_chunks(label, source, rows.chunks, rows.profiles, made_ms, check)?;
+    if !places.is_empty() {
+        for act in &mut trace.acts {
+            if let Some(&(off, len)) = places.get(&act.seq) {
+                (act.off, act.len) = (off, len);
+            }
+        }
+    }
+    Ok(trace)
 }
 
 fn parse_chunk(buf: &[u8], base_off: u64) -> ChunkOut {
@@ -894,18 +1025,16 @@ pub(crate) fn parse_opts_with_threads_cancellable(
     // Bound the input buffer independently of the capture's size. Parsed
     // actions survive each batch; borrowed source bytes do not. A single
     // oversized record may extend a batch, and is still checked by its reader.
-    let batch_bytes = threads.clamp(1, 16) * (32 << 20);
+    let batch_bytes = threads.clamp(1, 16) * BATCH_BYTES_PER_THREAD;
     let mut input = std::io::BufReader::with_capacity(1 << 20, source.reader());
-    let mut chunks = Vec::new();
-    let mut profiles = Profiles::default();
+    let mut rows = RowsRead::default();
     let mut offset = 0usize;
-    let mut profile_bytes = 0usize;
-    let mut profile_count = 0usize;
+    // One buffer for every batch. It grows as the first batch is read, so a two-line trace
+    // asks for no more than it holds; the batches after it are read into the same memory.
+    let mut data = Vec::new();
     loop {
         check()?;
-        // Grown as it is read: reserving the whole batch up front zero-fills up to 512 MiB
-        // on a many-core machine, even for a two-line trace.
-        let mut data = Vec::new();
+        data.clear();
         input
             .by_ref()
             .take(batch_bytes as u64)
@@ -986,31 +1115,8 @@ pub(crate) fn parse_opts_with_threads_cancellable(
                     .collect()
             })
         };
-        profile_count += batch.iter().map(|c| c.profile_rows.len()).sum::<usize>();
-        profile_bytes = profile_bytes.saturating_add(
-            batch
-                .iter()
-                .flat_map(|c| &c.profile_rows)
-                .map(|r| r.len)
-                .sum::<usize>(),
-        );
-        if !profiles.unavailable {
-            let mut batch_profiles = if profile_count <= crate::command_profile::MAX_PROFILE_RECORDS
-                && profile_bytes <= 32 << 20
-            {
-                read_profiles(&data, offset, &batch)
-            } else {
-                Profiles::refused("command-profile metadata exceeds reader limits; profiles are unavailable, action rows are retained".to_owned())
-            };
-            if batch_profiles.unavailable {
-                profiles = batch_profiles;
-            } else {
-                profiles.rows.append(&mut batch_profiles.rows);
-                profiles.warnings.append(&mut batch_profiles.warnings);
-            }
-        }
+        rows.take(&data, offset, batch);
         offset += data.len();
-        chunks.extend(batch);
         check()?;
     }
     let parse_ms = t0.elapsed().as_millis();
@@ -1018,7 +1124,27 @@ pub(crate) fn parse_opts_with_threads_cancellable(
     // joined. Lazy detail reads use TraceSource, not this temporary Vec.
     // Full parse wall time includes this release; the internal decode and
     // index stopwatches intentionally do not include its intervening cost.
+    drop(data);
+    let trace = trace_from_chunks(path, source, rows.chunks, rows.profiles, parse_ms, &check)?;
+    trace
+        .source
+        .validate()
+        .with_context(|| format!("{path} changed while parsing"))?;
+    Ok(trace)
+}
 
+/// The trace of the rows that were read: `chunks` are the rows of the file from its start to
+/// its end, each chunk as [`parse_chunk`] read it, and `profiles` the command profiles among
+/// them. This is the second half of reading a trace, whatever its rows were read from: it
+/// puts the rows in one table, gives each its lane, and says what the trace has to warn of.
+fn trace_from_chunks(
+    path: &str,
+    source: TraceSource,
+    chunks: Vec<ChunkOut>,
+    profiles: Profiles,
+    parse_ms: u128,
+    check: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<Trace> {
     // ---- order-preserving merge ----
     let t1 = Instant::now();
     let action_count: usize = chunks.iter().map(|c| c.acts.len()).sum();
@@ -1195,9 +1321,6 @@ pub(crate) fn parse_opts_with_threads_cancellable(
         }
     }
 
-    source
-        .validate()
-        .with_context(|| format!("{path} changed while parsing"))?;
     Ok(Trace {
         path: path.to_owned(),
         source,
@@ -1792,6 +1915,51 @@ mod tests {
                 parsed.validate_source().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_trace_of_several_batches_is_read_once_and_in_order() {
+        // More than two batches for one thread, and the last one short: every batch is read
+        // into the memory of the one before it.
+        let rows = 5 * BATCH_BYTES_PER_THREAD / 2 / 100;
+        let mut text = String::with_capacity(rows * 110);
+        text.push_str("[\n");
+        for row in 0..rows {
+            text.push_str(&format!(
+                "{{\"ph\":\"X\",\"name\":\"action {row:>48}\",\"ts\":{},\"dur\":1,\"args\":{{\"run\":\"r\"}}}},\n",
+                1_000_000 + row
+            ));
+        }
+        text.push_str("{}\n]\n");
+        assert!(text.len() > 2 * BATCH_BYTES_PER_THREAD);
+        let path = crate::temp_path("several-batches-trace.json");
+        std::fs::write(&path, &text).expect("should write a trace of several batches");
+        for threads in [1, 3] {
+            let trace = parse_opts_with_threads(
+                path.to_str().expect("should name the trace"),
+                &LoadOpts::default(),
+                threads,
+            )
+            .expect("should parse a trace of several batches");
+            assert_eq!(trace.acts.len(), rows, "threads {threads}");
+            assert_eq!(trace.health.dropped, 0);
+            assert_eq!(trace.span, rows as i64);
+            let mut in_file_order: Vec<&Act> = trace.acts.iter().collect();
+            in_file_order.sort_unstable_by_key(|act| act.seq);
+            for (row, act) in in_file_order.iter().enumerate() {
+                assert_eq!(act.seq as usize, row);
+                assert_eq!(act.ts, row as i64);
+                assert_eq!(
+                    trace.names[act.name as usize],
+                    format!("action {row:>48}"),
+                    "threads {threads}"
+                );
+                // the row's own bytes are where the trace says they are
+                let at = act.off as usize;
+                assert!(text[at..at + act.len as usize].contains(&format!("action {row:>48}")));
+            }
+        }
+        std::fs::remove_file(path).expect("should remove the trace of several batches");
     }
 
     #[test]

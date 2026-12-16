@@ -215,6 +215,7 @@ def build_bundle(
         jar_files_that_may_contain_resources,
     ])
 
+    fast_packaging = android_toolchain.bundle_builder_fast_packaging
     if packaging_options:
         for key, value in packaging_options.items():
             if key != "excluded_resources":
@@ -222,7 +223,16 @@ def build_bundle(
             else:
                 bundle_builder_args.add("--excluded-resources", actions.write(name_prefix + "excluded_resources.txt", value, has_content_based_path = False))
 
-    actions.run(bundle_builder_args, category = "bundle_build", identifier = output_filename)
+    threads = max(1, android_toolchain.apk_builder_compression_threads)
+    weight = 1
+    if fast_packaging and threads > 1:
+        bundle_builder_args.add([
+            "--compression-threads",
+            str(threads),
+        ])
+        weight = threads
+
+    actions.run(bundle_builder_args, category = "bundle_build", identifier = output_filename, weight = weight)
 
     return output_bundle
 

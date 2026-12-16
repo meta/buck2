@@ -26,6 +26,7 @@ enum CrashType {
     Panic,
     Abort,
     Oom,
+    AllocFailure,
 }
 
 impl CrashType {
@@ -34,6 +35,9 @@ impl CrashType {
             CrashType::Panic => buck2_cli_proto::unstable_crash_request::CrashType::Panic,
             CrashType::Abort => buck2_cli_proto::unstable_crash_request::CrashType::Abort,
             CrashType::Oom => buck2_cli_proto::unstable_crash_request::CrashType::Oom,
+            CrashType::AllocFailure => {
+                buck2_cli_proto::unstable_crash_request::CrashType::AllocFailure
+            }
         };
         crash_type as i32
     }

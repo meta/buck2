@@ -16,6 +16,7 @@ import static org.junit.Assert.fail;
 
 import com.facebook.buck.jvm.java.abi.source.FrontendOnlyJavacTask;
 import com.facebook.buck.jvm.java.abi.source.api.ErrorSuppressingDiagnosticListener;
+import com.facebook.buck.jvm.java.abi.source.api.NonAbiProcessorOutputs;
 import com.facebook.buck.jvm.java.lang.model.ElementsExtended;
 import com.facebook.buck.jvm.java.plugin.adapter.BuckJavacPlugin;
 import com.facebook.buck.jvm.java.plugin.adapter.BuckJavacTask;
@@ -50,6 +51,8 @@ import javax.lang.model.element.TypeElement;
 import javax.lang.model.util.Types;
 import javax.tools.Diagnostic;
 import javax.tools.DiagnosticListener;
+import javax.tools.FileObject;
+import javax.tools.ForwardingJavaFileManager;
 import javax.tools.JavaCompiler;
 import javax.tools.JavaFileManager;
 import javax.tools.JavaFileObject;
@@ -82,6 +85,9 @@ public class TestCompiler extends ExternalResource implements AutoCloseable {
       javaCompiler.getStandardFileManager(diagnosticCollector, null, null);
   private final List<JavaFileObject> sourceFiles = new ArrayList<>();
   private final List<String> additionalOptions = new ArrayList<>();
+  private final List<Processor> addedProcessors = new ArrayList<>();
+  private final NonAbiProcessorOutputs nonAbiProcessorOutputs = new NonAbiProcessorOutputs();
+  private boolean recordNonAbiProcessorOutputs = false;
   private String sourceLevel;
   private String targetLevel;
 
@@ -184,7 +190,38 @@ public class TestCompiler extends ExternalResource implements AutoCloseable {
   }
 
   public void setProcessors(List<Processor> processors) {
-    getJavacTask().setProcessors(processors);
+    List<Processor> allProcessors = new ArrayList<>(processors);
+    allProcessors.addAll(addedProcessors);
+    getJavacTask().setProcessors(allProcessors);
+  }
+
+  /**
+   * Runs {@code processor} in addition to the processors passed to {@link #setProcessors}. The
+   * types that a processor which does not affect the ABI generates are recorded as in a library
+   * compile, and {@link #getTypesFromNonAbiProcessors} returns them.
+   */
+  public void addProcessor(Processor processor, boolean doesNotAffectAbi) {
+    if (javacTask != null) {
+      throw new AssertionError("Can't add processors after creating the task");
+    }
+    if (doesNotAffectAbi) {
+      addedProcessors.add(nonAbiProcessorOutputs.wrap(processor));
+      recordNonAbiProcessorOutputs = true;
+    } else {
+      addedProcessors.add(processor);
+    }
+  }
+
+  public Set<String> getTypesFromNonAbiProcessors() {
+    return nonAbiProcessorOutputs.getGeneratedTypes();
+  }
+
+  /**
+   * Records types as the library compile does for a generated-source archive that only processors
+   * which do not affect the ABI produced, such as KSP output when every KSP processor is so.
+   */
+  public void recordTypesFromNonAbiGeneratedSources(Collection<String> typeNames) {
+    nonAbiProcessorOutputs.recordGeneratedTypes(typeNames);
   }
 
   public void setAllowCompilationErrors(boolean allowCompileErrors) {
@@ -252,6 +289,10 @@ public class TestCompiler extends ExternalResource implements AutoCloseable {
     return diagnosticCollector.getErrorMessages();
   }
 
+  public List<String> getNoteMessages() {
+    return diagnosticCollector.getNoteMessages();
+  }
+
   public Classes getClasses() {
     return classes;
   }
@@ -299,7 +340,9 @@ public class TestCompiler extends ExternalResource implements AutoCloseable {
           (JavacTask)
               javaCompiler.getTask(
                   null,
-                  fileManager,
+                  recordNonAbiProcessorOutputs
+                      ? new OutputRecordingFileManager(fileManager, nonAbiProcessorOutputs)
+                      : fileManager,
                   useFrontendOnlyJavacTask
                       ? errorSuppressingDiagnosticListener
                       : diagnosticCollector,
@@ -313,7 +356,7 @@ public class TestCompiler extends ExternalResource implements AutoCloseable {
       } else {
         javacTask = new BuckJavacTask(innerTask);
       }
-      javacTask.setProcessors(Collections.emptyList());
+      javacTask.setProcessors(addedProcessors);
     }
 
     return javacTask;
@@ -360,6 +403,27 @@ public class TestCompiler extends ExternalResource implements AutoCloseable {
     after();
   }
 
+  /** Reports Java outputs to {@code outputs}, as the library compile's file manager does. */
+  private static class OutputRecordingFileManager
+      extends ForwardingJavaFileManager<StandardJavaFileManager> {
+    private final NonAbiProcessorOutputs outputs;
+
+    private OutputRecordingFileManager(
+        StandardJavaFileManager fileManager, NonAbiProcessorOutputs outputs) {
+      super(fileManager);
+      this.outputs = outputs;
+    }
+
+    @Override
+    public JavaFileObject getJavaFileForOutput(
+        Location location, String className, JavaFileObject.Kind kind, FileObject sibling)
+        throws IOException {
+      JavaFileObject output = super.getJavaFileForOutput(location, className, kind, sibling);
+      outputs.onJavaFileForOutput(className, kind);
+      return output;
+    }
+  }
+
   /**
    * There's an issue with using the built in {@link javax.tools.DiagnosticCollector}. Grabbing the
    * {@link Diagnostic}s after compilation can lead to incorrect error messages. The references to
@@ -382,6 +446,13 @@ public class TestCompiler extends ExternalResource implements AutoCloseable {
     private List<String> getErrorMessages() {
       return diagnostics.stream()
           .filter(d -> d.getKind() == Diagnostic.Kind.ERROR)
+          .map(Diagnostic::toString)
+          .collect(Collectors.toList());
+    }
+
+    private List<String> getNoteMessages() {
+      return diagnostics.stream()
+          .filter(d -> d.getKind() == Diagnostic.Kind.NOTE)
           .map(Diagnostic::toString)
           .collect(Collectors.toList());
     }

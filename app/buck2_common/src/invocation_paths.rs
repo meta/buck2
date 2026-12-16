@@ -576,10 +576,18 @@ impl InvocationPaths {
         key: &DaemonCompatibilityKey,
     ) -> buck2_error::Result<AbsNormPathBuf> {
         Ok(self
+            .unidaemon_lifetime_locks_dir()?
+            .join(FileName::new(&format!("{key}.alive"))?))
+    }
+
+    /// The lifetime lock files of the namespaces daemons were started for under this home, named
+    /// by their key with [`UNIDAEMON_LIFETIME_LOCK_SUFFIX`]. They stay once their daemons have
+    /// exited.
+    pub fn unidaemon_lifetime_locks_dir(&self) -> buck2_error::Result<AbsNormPathBuf> {
+        Ok(self
             .roots
             .common_buckd_dir()?
-            .join(FileName::unchecked_new(UNIDAEMON_LOCKS_DIR))
-            .join(FileName::new(&format!("{key}.alive"))?))
+            .join(FileName::unchecked_new(UNIDAEMON_LOCKS_DIR)))
     }
 
     pub fn unidaemon_dir(&self, key: &DaemonCompatibilityKey) -> buck2_error::Result<DaemonDir> {
@@ -740,14 +748,41 @@ impl InvocationPaths {
         let key = self
             .unidaemon_key()
             .internal_error("A shared daemon serves a namespace")?;
-        Ok(self.shared_forkserver_state_root().join(key.file_name()))
+        Ok(self.namespace_state_dir(FORKSERVER_STATE, &key))
+    }
+
+    /// The state a shared daemon of namespace `key` keeps outside every tenant tree, under the
+    /// state directory of the checkout that started it: forkserver state, stash state and RE
+    /// logs. The daemon removes it as it exits normally; a client of this checkout that finds
+    /// the namespace exited removes what is left.
+    pub fn unidaemon_namespace_state_dirs(
+        &self,
+        key: &DaemonCompatibilityKey,
+    ) -> Vec<AbsNormPathBuf> {
+        [FORKSERVER_STATE, STASH_STATE, RE_LOGS_STATE]
+            .iter()
+            .map(|kind| self.namespace_state_dir(kind, key))
+            .collect()
+    }
+
+    /// Where a client sets an exited namespace's state aside before removing it, so that the
+    /// removal, which may be long, holds up neither the namespace's lock nor a command's start.
+    pub fn unidaemon_exited_state_dir(&self) -> AbsNormPathBuf {
+        self.daemon_state_dir()
+            .join(FileName::unchecked_new("exited"))
+    }
+
+    fn namespace_state_dir(&self, kind: &str, key: &DaemonCompatibilityKey) -> AbsNormPathBuf {
+        self.daemon_state_dir()
+            .join(FileName::unchecked_new(kind))
+            .join(key.file_name())
     }
 
     /// Forkserver state of the shared daemons started from this checkout, one entry per
     /// namespace.
     pub fn shared_forkserver_state_root(&self) -> AbsNormPathBuf {
         self.daemon_state_dir()
-            .join(FileName::unchecked_new("forkserver"))
+            .join(FileName::unchecked_new(FORKSERVER_STATE))
     }
 
     /// The BlobStore's stash: the local content behind the daemon's tracked digests that the
@@ -771,10 +806,7 @@ impl InvocationPaths {
         let key = self
             .unidaemon_key()
             .internal_error("A shared daemon serves a namespace")?;
-        Ok(self
-            .daemon_state_dir()
-            .join(FileName::unchecked_new("stash"))
-            .join(key.file_name()))
+        Ok(self.namespace_state_dir(STASH_STATE, &key))
     }
 
     /// Where the daemon's RE client keeps its logs, one directory per session. An unshared
@@ -792,10 +824,7 @@ impl InvocationPaths {
         let key = self
             .unidaemon_key()
             .internal_error("A shared daemon serves a namespace")?;
-        Ok(self
-            .daemon_state_dir()
-            .join(FileName::unchecked_new("re_logs"))
-            .join(key.file_name()))
+        Ok(self.namespace_state_dir(RE_LOGS_STATE, &key))
     }
 
     fn materializer_state_dir_name(&self) -> &FileName {
@@ -855,11 +884,18 @@ impl InvocationPaths {
 /// recreated on daemon start.
 pub const RESERVED_BUCK_OUT_PREFIX: &str = "._buck2";
 
+/// The kinds of state a shared daemon keeps per namespace under `daemon_state_dir`.
+const FORKSERVER_STATE: &str = "forkserver";
+const STASH_STATE: &str = "stash";
+const RE_LOGS_STATE: &str = "re_logs";
+
 /// Under the common daemon directory, the directory holding one shared-daemon namespace per
 /// compatibility key.
 pub const UNIDAEMON_NAMESPACES_DIR: &str = ".unidaemons";
 /// Beside [`UNIDAEMON_NAMESPACES_DIR`]: the lifecycle locks of the namespaces, named by their key.
 pub const UNIDAEMON_LOCKS_DIR: &str = ".unidaemon_locks";
+/// The suffix of a lifetime lock file's name, after the key.
+pub const UNIDAEMON_LIFETIME_LOCK_SUFFIX: &str = ".alive";
 
 #[cfg(test)]
 mod tests {

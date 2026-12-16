@@ -19,7 +19,6 @@ use buck2_core::buck2_env;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::fs::project::ProjectRoot;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
-use buck2_core::soft_error;
 use buck2_data::ReUploadMetrics;
 use buck2_data::timing::Micros;
 use buck2_directory::directory::directory::Directory;
@@ -34,7 +33,6 @@ use buck2_hash::BuckMutSet;
 use buck2_hash::IntentionallyStdHashMap;
 use dupe::Dupe;
 use itertools::Itertools;
-use jiff::SignedDuration;
 use remote_execution::InlinedBlobWithDigest;
 use remote_execution::NamedDigest;
 use remote_execution::TDigest;
@@ -50,7 +48,6 @@ use crate::directory::ActionImmutableDirectory;
 use crate::directory::ReDirectorySerializer;
 use crate::execute::blobs::ActionBlobs;
 use crate::materialize::materializer::ArtifactNotMaterializedReason;
-use crate::materialize::materializer::CasDownloadInfo;
 use crate::materialize::materializer::MaterializationPurpose;
 use crate::materialize::materializer::MaterializeRequest;
 use crate::materialize::materializer::Materializer;
@@ -268,11 +265,7 @@ impl Uploader {
                 "Expected a path to be found for every digest, traversal code is inconsistent. Left with {missing_digests:?}."
             );
 
-            // Get the real path of the files we are going to upload.
-            // This needs to be done because we could have A copied to B, and
-            // we are asked to upload B. But since we defer local copies until
-            // it's actually needed for a local run, B might not have been
-            // copied yet (or ever), so we should upload A directly instead.
+            // The files that are not on disk yet are materialized below.
             start = Instant::now();
             let upload_file_paths = materializer
                 .get_materialized_file_paths(upload_file_paths)
@@ -292,76 +285,6 @@ impl Uploader {
                             ..Default::default()
                         });
                     }
-                    Err(
-                        ref err @ ArtifactNotMaterializedReason::RequiresCasDownload {
-                            ref path,
-                            ref entry,
-                            ref info,
-                        },
-                    ) => {
-                        if let DirectoryEntry::Leaf(ActionDirectoryMember::File(file)) =
-                            entry.as_ref()
-                        {
-                            // NOTE: find_missing has negative caching, so when we query to know if an
-                            // artifact was uploaded, if it was the result of an action we just ran, it
-                            // won't be here. On the flip side, if a digest has been in the CAS for
-                            // a very long time, it might have expired.
-                            if file.digest.to_re() == digest {
-                                if should_error_for_missing_digest(info) {
-                                    soft_error!(
-                                        "cas_missing_fatal",
-                                        buck2_error::buck2_error!(
-                                            buck2_error::ErrorTag::Input,
-                                            "{} missing (origin: {})",
-                                            file.digest,
-                                            info.origin.as_display_for_not_found(),
-                                        ),
-                                        daemon_in_memory_state_is_corrupted: true,
-                                        action_cache_is_corrupted: info.origin.guaranteed_by_action_cache()
-                                    );
-
-                                    return Err(buck2_error::buck2_error!(
-                                        buck2_error::ErrorTag::ReCasArtifactExpired,
-                                        "Your build requires an artifact that has expired in the RE CAS \
-                                        and Buck does not have it. This likely happened because your Buck daemon \
-                                        has been online for a long time. This error is currently unrecoverable. \
-                                        To proceed, you should restart Buck using `buck2 killall`. \
-                                        Debug information: {:#}",
-                                        err
-                                    ));
-                                }
-
-                                soft_error!(
-                                    "cas_missing",
-                                    buck2_error::buck2_error!(
-                                        buck2_error::ErrorTag::Input,
-                                        "{} (expires = {}) is missing in the CAS but expected to exist as per: {:#}",
-                                        file.digest,
-                                        file.digest.expires()?,
-                                        err
-                                    )
-                                );
-
-                                // Materialize the file locally from CAS and add it to
-                                // the upload list. Silently skipping this file (the old
-                                // behavior) leaves the downstream action with incomplete
-                                // inputs, causing confusing failures. Materializing
-                                // bypasses FindMissingCache and talks directly to CAS;
-                                // if the blob truly is gone, we fail here with a clear
-                                // error rather than later with a mysterious one.
-                                artifacts_to_materialize
-                                    .push((path.clone(), ArtifactValue::file(metadata)));
-                                upload_files.push(NamedDigest {
-                                    name: fs.resolve(path).as_maybe_relativized_str()?.to_owned(),
-                                    digest,
-                                    ..Default::default()
-                                });
-                                continue;
-                            }
-                        }
-
-                        return Err(error_for_missing_file(&digest, err));
-                    }
                     Err(ArtifactNotMaterializedReason::RequiresMaterialization { path }) => {
                         upload_files.push(NamedDigest {
                             name: fs.resolve(&path).as_maybe_relativized_str()?.to_owned(),
@@ -369,13 +292,6 @@ impl Uploader {
                             ..Default::default()
                         });
                         artifacts_to_materialize.push((path, ArtifactValue::file(metadata)));
-                    }
-                    Err(
-                        ref err @ ArtifactNotMaterializedReason::DeferredMaterializerCorruption {
-                            ..
-                        },
-                    ) => {
-                        return Err(error_for_missing_file(&digest, err));
                     }
                 };
             }
@@ -543,23 +459,6 @@ buck2_util::size_assert::words_of_async_fn_future!(
     ~65
 );
 
-fn should_error_for_missing_digest(info: &CasDownloadInfo) -> bool {
-    // RE sometimes reports things that exist as missing. We don't fully understand why at this
-    // time and this is being investigated, but we know that RE normally ensures that anything it
-    // returns to us will last for another 6 hours at least. So, we silence all errors when the
-    // download info is less than 5 hours, because we know those are most likely bogus. This
-    // basically means that after 5 hours we might tell the user to restart even though they don't
-    // need to. However, the alternative is confused users who see errors after a couple days (we
-    // had 3 reports of this in a week), so for now we do accept some false positives (when RE
-    // tells us a digest doesn't exist even though it does) in order to provide better UX when we
-    // hit a true positive.
-    if let Some(age) = info.action_age() {
-        age >= SignedDuration::from_hours(5)
-    } else {
-        true
-    }
-}
-
 fn directory_to_blob<'a, D>(d: D) -> InlinedBlobWithDigest
 where
     D: ActionFingerprintedDirectoryRef<'a>,
@@ -569,20 +468,6 @@ where
         blob: ReDirectorySerializer::serialize_entries(d.entries()),
         ..Default::default()
     }
-}
-
-fn error_for_missing_file(
-    digest: &TDigest,
-    cause: &ArtifactNotMaterializedReason,
-) -> buck2_error::Error {
-    buck2_error::buck2_error!(
-        buck2_error::ErrorTag::ReInvalidGetCasResponse,
-        "Action execution requires artifact `{}` but the materializer did not return a matching \
-        file for this path. This error is unrecoverable and you should restart Buck using \
-        `buck2 killall`. We would appreciate a bug report. Debug information: {:#}",
-        digest,
-        cause,
-    )
 }
 
 /// This is used for tests. We allow an environment variable to be set to report that some digests

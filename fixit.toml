@@ -20,8 +20,8 @@ enable = [
 path = "tests/e2e/build/"
 
 # A test that skips on every run of a platform looks broken in TestX. Use
-# `@buck_test(skip_for_os=[...])` or `skip_for_materializer=[...]` instead,
-# which passes the test where it does not apply.
+# `@buck_test(skip_for_os=[...])` instead, which passes the test where it does
+# not apply.
 [[tool.fixit.overrides]]
 enable = [
     ".tests.lint_rules.no_unittest_skip",

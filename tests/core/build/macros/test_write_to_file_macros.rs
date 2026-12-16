@@ -113,12 +113,13 @@ async fn xxx(buck: &Buck, fingerprint: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[buck_test(setup_eden = true)]
+// `xxx` reads the macro files, intermediate outputs, after the build that made them.
+#[buck_test(setup_eden = true, strict_leases = false)]
 async fn test_xxx_true(buck: &Buck) -> anyhow::Result<()> {
     xxx(buck, "true").await
 }
 
-#[buck_test(setup_eden = true)]
+#[buck_test(setup_eden = true, strict_leases = false)]
 async fn test_xxx_false(buck: &Buck) -> anyhow::Result<()> {
     xxx(buck, "false").await
 }

@@ -21,8 +21,6 @@ use buck2_client_ctx::daemon::client::StdoutPartialResultHandler;
 use buck2_client_ctx::events_ctx::EventsCtx;
 use buck2_client_ctx::exit_result::ExitResult;
 use buck2_client_ctx::streaming::StreamingCommand;
-use buck2_common::argv::Argv;
-use buck2_common::argv::SanitizedArgv;
 
 use crate::debug::StarlarkDebugAttachCommand;
 use crate::lint::StarlarkLintCommand;
@@ -137,10 +135,6 @@ impl StarlarkCommand {
             StarlarkCommand::Opaque(cmd) => ctx.exec(cmd, matches, events_ctx),
             StarlarkCommand::DebugAttach(cmd) => ctx.exec(cmd, matches, events_ctx),
         }
-    }
-
-    pub fn sanitize_argv(&self, argv: Argv) -> SanitizedArgv {
-        argv.no_need_to_sanitize()
     }
 
     pub fn command_name(&self) -> &'static str {

@@ -29,7 +29,13 @@ use crate::command_profile::ObservedInterval;
 use crate::command_profile::PhaseSummary;
 use crate::command_profile::SnapshotSample;
 
-const MAX_OPEN_PHASES: usize = 131_072;
+/// The most phases followed while they are open at once. A large build has more than a
+/// hundred thousand materializations under way at a time. Memory is taken for the phases
+/// that are open, not for the limit. One open phase takes an entry of 64 bytes in a table
+/// that is up to half empty, and its label. A label is cut to `MAX_LABEL` bytes, and one
+/// that was cut holds twice that. That is about 1.2 KB a phase at the most: a log that opens
+/// as many phases as the limit and ends none takes about 1.2 GB.
+const MAX_OPEN_PHASES: usize = 1_048_576;
 const MAX_OPEN_LIFECYCLE: usize = 4_096;
 const MAX_LIFECYCLE: usize = 4_096;
 const MAX_UNION: usize = 4_096;
@@ -242,6 +248,12 @@ impl Collector {
         self.warn("A missing or invalid event timestamp was rejected; any open profile interval with that span ID was invalidated, not closed by a later end.");
     }
 
+    /// How the command ended, in the words of its recorded result, once [`Self::result`] has
+    /// been given one that says.
+    pub(super) fn result_outcome(&self) -> Option<&str> {
+        self.profile.result_outcome.as_deref()
+    }
+
     pub(super) fn result(&mut self, value: &StreamValue) {
         use buck2_cli_proto::command_result::Result;
         let StreamValue::Result(result) = value else {
@@ -332,9 +344,11 @@ impl Collector {
                     | InstantKind::TransitiveSetProjectionDef
                     | InstantKind::ActionGraphStructureDef
                     | InstantKind::ActionGraphAlias
+                    | InstantKind::ActionGraphLambdaInputs
                     | InstantKind::ActionGraphStart
                     | InstantKind::ActionGraphFooter
                     | InstantKind::ConcurrentCommands
+                    | InstantKind::VersionControlRevision
                     | InstantKind::Ignored => false,
                 },
                 _ => false,
@@ -550,9 +564,11 @@ impl Collector {
                 | InstantKind::TransitiveSetProjectionDef
                 | InstantKind::ActionGraphStructureDef
                 | InstantKind::ActionGraphAlias
+                | InstantKind::ActionGraphLambdaInputs
                 | InstantKind::ActionGraphStart
                 | InstantKind::ActionGraphFooter
                 | InstantKind::ConcurrentCommands
+                | InstantKind::VersionControlRevision
                 | InstantKind::Ignored => {}
             },
             _ => {}
@@ -906,6 +922,7 @@ fn cp_label(entry: &buck2_data::CriticalPathEntry2) -> (&'static str, String) {
                 None => String::new(),
             },
         ),
+        Some(Entry::AnalysisQuery(p)) => ("AnalysisQuery", p.query.clone()),
         Some(Entry::ActionExecution(p)) => (
             "ActionExecution",
             p.name
@@ -962,6 +979,7 @@ mod tests {
                     message: "é".repeat(20_000),
                     ..Default::default()
                 })),
+                ..Default::default()
             },
         )));
         assert_eq!(collector.profile.result_outcome.as_deref(), Some("failed"));
@@ -1005,6 +1023,7 @@ mod tests {
                     executor_exit_code: 1,
                     ..Default::default()
                 })),
+                ..Default::default()
             },
         )));
         assert_eq!(c.profile.result_outcome.as_deref(), Some("tests-failed"));
@@ -1015,6 +1034,7 @@ mod tests {
                     error_count: 2,
                     ..Default::default()
                 })),
+                ..Default::default()
             },
         )));
         assert_eq!(c.profile.result_outcome.as_deref(), Some("success"));
@@ -1194,6 +1214,10 @@ mod tests {
             Entry::Waiting(Default::default()),
             Entry::EnsureTransitiveSetProjection(Default::default()),
             Entry::PageIn(Default::default()),
+            Entry::AnalysisQuery(buck2_data::critical_path_entry2::AnalysisQuery {
+                query: "deps(:t)".to_owned(),
+                configuration: None,
+            }),
         ];
         let mut c = Collector::new(Some(1_000), "run".to_owned());
         c.event(&start(1, 1_100, Start::Command(Default::default())));
@@ -1222,9 +1246,11 @@ mod tests {
         assert_eq!(cp.backend.as_deref(), Some("longest-path-graph"));
         assert_eq!(cp.command_start_offset_us, Some(100));
         assert!(cp.approximate_alignment);
-        assert_eq!(cp.entries.len(), 14);
+        assert_eq!(cp.entries.len(), 15);
         assert_eq!(cp.entries[0].kind, "Analysis");
         assert_eq!(cp.entries[13].kind, "PageIn");
+        assert_eq!(cp.entries[14].kind, "AnalysisQuery");
+        assert_eq!(cp.entries[14].label, "deps(:t)");
         for e in &cp.entries {
             assert_eq!(
                 (
@@ -1242,7 +1268,7 @@ mod tests {
             // interval for their original execution.
             assert_eq!(cp.positioned_start_us(e), Some(223));
         }
-        assert_eq!(p.rejected_records, 14);
+        assert_eq!(p.rejected_records, 15);
         assert_eq!(p.lifecycle_open_at_eof, 1);
     }
 
@@ -1294,6 +1320,7 @@ mod tests {
                 result: Some(buck2_cli_proto::command_result::Result::InstallResponse(
                     Default::default(),
                 )),
+                ..Default::default()
             },
         )));
         assert_eq!(c.profile.result_outcome.as_deref(), Some("success"));
@@ -1302,6 +1329,7 @@ mod tests {
                 result: Some(buck2_cli_proto::command_result::Result::Error(
                     Default::default(),
                 )),
+                ..Default::default()
             },
         )));
         let p = c.finish(false).unwrap();
@@ -1489,6 +1517,33 @@ mod tests {
             "previous discarded evidence remains explicit"
         );
         assert_eq!(p.finish().retained_active_us(), Some(late + 1_765_055));
+    }
+
+    /// A large build has more than a hundred thousand materializations under way at once:
+    /// every one of them is followed.
+    #[test]
+    fn two_hundred_thousand_phases_that_are_open_at_once_are_all_followed() {
+        const OPEN: u64 = 200_000;
+        let mut c = Collector::new(Some(0), "run".to_owned());
+        for sid in 0..OPEN {
+            c.event(&start(sid, 0, Start::Analysis(Default::default())));
+        }
+        assert_eq!(c.open_counts, [0, OPEN as usize]);
+        for sid in 0..OPEN {
+            c.event(&end(sid, 10, Some(10), End::Analysis(Default::default())));
+        }
+        let p = c.finish(false).unwrap();
+        assert_eq!(p.rejected_records, 0);
+        assert_eq!(p.phases[0].count, OPEN);
+        assert_eq!(p.phases[0].rejected_intervals, 0);
+        assert_eq!(p.phases[0].open_at_eof, 0);
+        assert!(
+            !p.warnings
+                .iter()
+                .any(|said| said.contains("open-span limit")),
+            "{:?}",
+            p.warnings
+        );
     }
 
     #[test]

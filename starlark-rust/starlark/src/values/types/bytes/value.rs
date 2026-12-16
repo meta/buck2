@@ -23,20 +23,25 @@ use std::fmt::Write;
 use std::hash::Hash;
 
 use allocative::Allocative;
+use derive_more::Display;
 use serde::Serialize;
 use serde::Serializer;
+use starlark_derive::NoSerialize;
 use starlark_derive::ProvidesStaticType;
 use starlark_derive::starlark_value;
 use starlark_map::StarlarkHasher;
 
 use crate as starlark;
-use crate::environment::Methods;
 use crate::starlark_simple_value;
 use crate::values::Heap;
 use crate::values::StarlarkValue;
 use crate::values::Value;
+use crate::values::ValueOf;
 use crate::values::index::apply_slice;
 use crate::values::index::convert_index;
+use crate::values::none::NoneOr;
+use crate::values::types::int::view::IntView;
+use crate::values::typing::StarlarkIter;
 
 /// The result of calling `type()` on bytes.
 pub const BYTES_TYPE: &str = "bytes";
@@ -167,64 +172,166 @@ impl Serialize for StarlarkBytes {
     }
 }
 
-starlark::methods_static!(BYTES_METHODS = crate::values::types::bytes::methods::bytes_methods);
+#[derive(
+    Clone,
+    Debug,
+    Display,
+    NoSerialize,
+    ProvidesStaticType,
+    Allocative,
+    pagable::Pagable,
+    crate::StarlarkPagableViaPagable
+)]
+#[display("{bytes}.elems()")]
+struct BytesElems {
+    bytes: StarlarkBytes,
+}
 
+starlark_simple_value!(BytesElems);
+
+#[starlark_value(type = "bytes.elems")]
+impl<'v> StarlarkValue<'v> for BytesElems {
+    unsafe fn iterate(this: &Self, heap: Heap<'v>) -> crate::Result<Value<'v>> {
+        Ok(heap
+            .alloc_tuple_iter(
+                this.bytes
+                    .as_bytes()
+                    .iter()
+                    .map(|&b| heap.alloc(i32::from(b))),
+            )
+            .to_value())
+    }
+}
+
+/// An immutable sequence of bytes.
+///
+/// Bytes values are created with `b"..."` literals or the `bytes()` constructor.
+/// They support indexing (`b[i]` returns an `int` in 0–255), slicing
+/// (`b[i:j]` returns a `bytes`), membership (`x in b`), concatenation (`+`),
+/// repetition (`*`), and `len()`.
+///
+/// ```
+/// # starlark::assert::all_true(r#"
+/// len(b"abc") == 3
+/// b"abc"[0] == 97
+/// b"abc"[1:] == b"bc"
+/// 97 in b"abc"
+/// b"ab" + b"cd" == b"abcd"
+/// b"ab" * 2 == b"abab"
+/// # "#);
+/// ```
 #[starlark_value(type = BYTES_TYPE)]
 impl<'v> StarlarkValue<'v> for StarlarkBytes {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(BYTES_METHODS.methods())
+    /// [bytes](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#bytes
+    /// ): construct a bytes value.
+    ///
+    /// `bytes(x)` converts its argument to a `bytes` value.
+    ///
+    /// If `x` is already a `bytes` value, the result is `x`.
+    ///
+    /// If `x` is a string, its UTF-8 encoding is returned.
+    ///
+    /// If `x` is an iterable of integers (each in 0–255), the bytes are
+    /// constructed from those integer values.
+    ///
+    /// ```
+    /// # starlark::assert::all_true(r#"
+    /// bytes(b"hello") == b"hello"
+    /// bytes("hello") == b"hello"
+    /// bytes([104, 101, 108, 108, 111]) == b"hello"
+    /// # "#);
+    /// ```
+    #[starlark(constructor)]
+    fn bytes(#[starlark(require = pos)] x: Value<'v>, heap: Heap<'v>) -> anyhow::Result<Value<'v>> {
+        if StarlarkBytes::from_value(x).is_some() {
+            return Ok(x);
+        }
+        if let Some(s) = x.unpack_str() {
+            return Ok(heap.alloc(StarlarkBytes::new(s.as_bytes())).to_value());
+        }
+        // Try iterating as a sequence of ints
+        let mut result = Vec::new();
+        let iter = x.iterate(heap).map_err(|_| {
+            anyhow::anyhow!(
+                "bytes() argument must be bytes, str, or iterable of int, not '{}'",
+                x.get_type()
+            )
+        })?;
+        for v in iter {
+            match v.unpack_i32() {
+                Some(n) if n >= 0 && n <= 255 => result.push(n as u8),
+                Some(n) => {
+                    return Err(anyhow::anyhow!(
+                        "bytes() integer {} is out of range 0..=255",
+                        n
+                    ));
+                }
+                None => {
+                    return Err(anyhow::anyhow!(
+                        "bytes() iterable must contain integers, not '{}'",
+                        v.get_type()
+                    ));
+                }
+            }
+        }
+        Ok(heap.alloc(StarlarkBytes::from_vec(result)).to_value())
     }
 
     /// repr(b"...") — byte literal syntax.
-    fn collect_repr(&self, collector: &mut String) {
-        write!(collector, "{}", self).unwrap()
+    fn collect_repr(this: &Self, collector: &mut String) {
+        write!(collector, "{}", this).unwrap()
     }
 
     /// str(b"...") — UTF-8 decode, replacing invalid sequences with U+FFFD.
-    fn collect_str(&self, collector: &mut String) {
-        collector.push_str(&String::from_utf8_lossy(&self.content))
+    fn collect_str(this: &Self, collector: &mut String) {
+        collector.push_str(&String::from_utf8_lossy(&this.content))
     }
 
-    fn to_bool(&self) -> bool {
-        !self.content.is_empty()
+    fn to_bool(this: &Self) -> bool {
+        !this.content.is_empty()
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
-        self.content.hash(hasher);
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.content.hash(hasher);
     }
 
-    fn equals(&self, other: &Self) -> bool {
-        self.content == other.content
+    fn equals(this: &Self, other: &Self) -> bool {
+        this.content == other.content
     }
 
-    fn compare(&self, other: &Self) -> Ordering {
-        self.content.cmp(&other.content)
+    fn compare(this: &Self, other: &Self) -> Ordering {
+        this.content.cmp(&other.content)
     }
 
-    fn length(&self) -> i32 {
-        self.content.len() as i32
+    fn length(this: &Self) -> i32 {
+        this.content.len() as i32
     }
 
     /// `bytes[i]` returns the integer value of byte at index `i`.
-    fn at(&self, index: i32) -> crate::Result<i32> {
-        let i = convert_index(index, self.content.len() as i32)? as usize;
-        Ok(self.content[i] as i32)
+    fn at(this: &Self, index: i32) -> crate::Result<i32> {
+        let i = convert_index(index, this.content.len() as i32)? as usize;
+        Ok(this.content[i] as i32)
     }
 
     /// `bytes[i:j:k]` returns a new bytes object.
     fn slice(
-        &self,
-        start: Option<Value<'v>>,
-        stop: Option<Value<'v>>,
-        stride: Option<Value<'v>>,
-        heap: Heap<'v>,
-    ) -> crate::Result<Value<'v>> {
-        let sliced = apply_slice(&self.content, start, stop, stride)?;
-        Ok(heap.alloc(StarlarkBytes::from_vec(sliced)).to_value())
+        this: &Self,
+        start: NoneOr<i32>,
+        stop: NoneOr<i32>,
+        stride: NoneOr<i32>,
+    ) -> crate::Result<StarlarkBytes> {
+        let sliced = apply_slice(
+            &this.content,
+            start.into_option(),
+            stop.into_option(),
+            stride.into_option(),
+        )?;
+        Ok(StarlarkBytes::from_vec(sliced))
     }
 
     /// `x in bytes`: supports both int (byte value) and bytes (subsequence).
-    fn is_in(&self, other: Value<'v>) -> crate::Result<bool> {
+    fn is_in(this: &Self, other: Value<'v>) -> crate::Result<bool> {
         if let Some(n) = other.unpack_i32() {
             if n < 0 || n > 255 {
                 return Err(crate::Error::new_other(anyhow::anyhow!(
@@ -232,13 +339,13 @@ impl<'v> StarlarkValue<'v> for StarlarkBytes {
                     n
                 )));
             }
-            Ok(self.content.contains(&(n as u8)))
+            Ok(this.content.contains(&(n as u8)))
         } else if let Some(other_bytes) = StarlarkBytes::from_value(other) {
             let needle = &other_bytes.content;
             if needle.is_empty() {
                 return Ok(true);
             }
-            Ok(memchr::memmem::find(&self.content, needle).is_some())
+            Ok(memchr::memmem::find(&this.content, needle).is_some())
         } else {
             Err(crate::Error::new_other(anyhow::anyhow!(
                 "argument to 'in bytes' must be an int or bytes, not '{}'",
@@ -248,19 +355,42 @@ impl<'v> StarlarkValue<'v> for StarlarkBytes {
     }
 
     /// `bytes + bytes` — concatenation.
-    fn add(&self, other: &Self) -> StarlarkBytes {
-        let mut result = Vec::with_capacity(self.content.len() + other.content.len());
-        result.extend_from_slice(&self.content);
+    fn add(this: &Self, other: &Self) -> StarlarkBytes {
+        let mut result = Vec::with_capacity(this.content.len() + other.content.len());
+        result.extend_from_slice(&this.content);
         result.extend_from_slice(&other.content);
         StarlarkBytes::from_vec(result)
     }
 
     /// `bytes * n` — repetition.
-    fn mul(&self, times: i32) -> StarlarkBytes {
-        self.repeated(times)
+    fn mul(this: &Self, times: i32) -> StarlarkBytes {
+        this.repeated(times)
     }
 
-    fn rmul(&self, times: i32) -> StarlarkBytes {
-        self.repeated(times)
+    fn rmul(this: &Self, times: i32) -> StarlarkBytes {
+        this.repeated(times)
+    }
+
+    /// [bytes.elems](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#bytes·elems
+    /// ): returns an opaque iterable of integer byte values.
+    ///
+    /// ```
+    /// # starlark::assert::all_true(r#"
+    /// list(b"abc".elems()) == [97, 98, 99]
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn elems(
+        this: &'v StarlarkBytes,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<ValueOf<'v, StarlarkIter<IntView<'v>>>> {
+        Ok(ValueOf::new(
+            heap.alloc(BytesElems {
+                bytes: this.clone(),
+            })
+            .to_value(),
+        )
+        .expect("a `BytesElems` iterates"))
     }
 }

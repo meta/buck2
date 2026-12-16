@@ -35,17 +35,18 @@ use buck2_node::nodes::unconfigured::TargetNode;
 use dupe::Dupe;
 use either::Either;
 use futures::FutureExt;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::MemberTable;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
+use starlark::starlark_methods;
+use starlark::values::EmptyList;
 use starlark::values::Heap;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::list::AllocList;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
@@ -85,10 +86,8 @@ use crate::bxl::starlark_defs::targetset::StarlarkTargetSet;
 use crate::bxl::starlark_defs::uquery::StarlarkUQueryCtx;
 use crate::bxl::value_as_starlark_target_label::ValueAsStarlarkTargetLabel;
 
-/// The bxl context that the top level bxl implementation receives as parameter.
-/// This context contains all the core bxl functions to query, build, create actions, etc.
-#[starlark_module]
-pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
+#[starlark_methods]
+pub(crate) static BXL_CONTEXT_METHODS: MemberTable<BxlContext> = {
     /// Gets the output stream to the console via stdout. Items written to the output stream
     /// are considered to be the results of a bxl script, which will be displayed to stdout by
     /// buck2 even when the script is cached.
@@ -114,6 +113,7 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     /// Returns the absolute path to the root of the repository
     ///
     /// This function is not available on the `bxl_ctx` when called from `dynamic_output`.
+    #[starlark(method)]
     fn root<'v>(this: &'v BxlContext<'v>) -> starlark::Result<String> {
         let _root_type = this.context_type.unpack_root().map_err(|_| {
             buck2_error::Error::from(BxlContextError::Unsupported("root".to_owned()))
@@ -124,6 +124,7 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     /// Returns the absolute path to the cell of the repository
     ///
     /// This function is not available on the `bxl_ctx` when called from `dynamic_output`.
+    #[starlark(method)]
     fn cell_root<'v>(this: &'v BxlContext<'v>) -> starlark::Result<String> {
         let _root_type = this.context_type.unpack_root().map_err(|_| {
             buck2_error::Error::from(BxlContextError::Unsupported("root".to_owned()))
@@ -149,13 +150,13 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     /// This returns either a single `target_node` if the given `labels`
     /// is "singular", a dict keyed by target labels of `target_node` if the
     /// given `labels` is list-like
+    #[starlark(method)]
     fn configured_targets<'v>(
         this: &'v BxlContext<'v>,
         #[starlark(require = pos)] labels: ConfiguredTargetListExprArg<'v>,
-        #[starlark(default = ValueAsStarlarkTargetLabel::NONE)]
-        target_platform: ValueAsStarlarkTargetLabel<'v>,
-        #[starlark(require = named, default = NoneOr::None)] modifiers: NoneOr<
-            ValueOf<'v, ListType<StarlarkStr>>,
+        #[starlark(default = NoneType)] target_platform: ValueAsStarlarkTargetLabel<'v>,
+        #[starlark(require = named, default = NoneType)] modifiers: NoneOr<
+            ValueOf<'v, StarlarkList<'v, StarlarkStr>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<
@@ -216,6 +217,7 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     /// This returns either a single `UnconfiguredTargetNode` if the given `labels`
     /// is "singular", a dict keyed by target labels of `UnconfiguredTargetNode` if the
     /// given `labels` is list-like
+    #[starlark(method)]
     fn unconfigured_targets<'v>(
         this: &'v BxlContext<'v>,
         labels: TargetListExprArg<'v>,
@@ -254,6 +256,7 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     /// `providers_label` if the given `labels` argument is list-like.
     ///
     /// Note that this function does not check that this subtarget exists in the repo.
+    #[starlark(method)]
     fn unconfigured_sub_targets<'v>(
         this: &BxlContext<'v>,
         // TODO(nga): parameter should be either positional or named, not both.
@@ -299,15 +302,15 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     ///
     /// The default modifiers used to configure the target nodes are empty. If you want to use the
     /// modifiers from the cli, you can pass `ctx.modifiers` to the argument `modifiers` of this function.
+    #[starlark(method)]
     fn target_universe<'v>(
         this: ValueTyped<'v, BxlContext<'v>>,
         labels: ConfiguredTargetListExprArg<'v>,
-        #[starlark(default = ValueAsStarlarkTargetLabel::NONE)]
-        target_platform: ValueAsStarlarkTargetLabel<'v>,
+        #[starlark(default = NoneType)] target_platform: ValueAsStarlarkTargetLabel<'v>,
         #[starlark(require = named, default = false)] keep_going: bool,
-        #[starlark(require = named, default = ValueOf::empty_list())] modifiers: ValueOf<
+        #[starlark(require = named, default = EmptyList)] modifiers: ValueOf<
             'v,
-            ListType<StarlarkStr>,
+            StarlarkList<'v, StarlarkStr>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetUniverse<'v>>> {
@@ -350,6 +353,7 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     /// passed directly to query methods still fail the query. For example,
     /// `deps("//foo/...")` still fails if a package in that pattern cannot load.
     /// Use `eval("deps(//foo/...)")` to tolerate those errors.
+    #[starlark(method)]
     fn uquery<'v>(
         this: ValueTyped<'v, BxlContext<'v>>,
         #[starlark(require = named, default = false)] allow_partial_graph: bool,
@@ -366,11 +370,11 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     /// configuration used to configured any unconfigured target nodes.
     ///
     /// The `target_platform` is a target label, or a string that is a target label.
+    #[starlark(method)]
     fn cquery<'v>(
         this: ValueTyped<'v, BxlContext<'v>>,
         // TODO(nga): parameter should be either positional or named, not both.
-        #[starlark(default = ValueAsStarlarkTargetLabel::NONE)]
-        target_platform: ValueAsStarlarkTargetLabel<'v>,
+        #[starlark(default = NoneType)] target_platform: ValueAsStarlarkTargetLabel<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkCQueryCtx<'v>>> {
         let global_cfg_options = this.resolve_global_cfg_options(target_platform, vec![])?;
@@ -385,10 +389,10 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     /// configuration used to configured any unconfigured target nodes.
     ///
     /// The `target_platform` is a target label, or a string that is a target label.
+    #[starlark(method)]
     fn aquery<'v>(
         this: ValueTyped<'v, BxlContext<'v>>,
-        #[starlark(default = ValueAsStarlarkTargetLabel::NONE)]
-        target_platform: ValueAsStarlarkTargetLabel<'v>,
+        #[starlark(default = NoneType)] target_platform: ValueAsStarlarkTargetLabel<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkAQueryCtx<'v>>> {
         Ok(ValueOf::alloc(
@@ -451,17 +455,14 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     ///
     /// When called from a `dynamic_output`, `bxl_actions()` cannot be configured with a different execution
     /// platform resolution from the parent BXL.
+    #[starlark(method)]
     fn bxl_actions<'v>(
         this: &'v BxlContext<'v>,
-        #[starlark(require = named, default = NoneOr::None)] exec_deps: NoneOr<
-            ProvidersExprArg<'v>,
-        >,
-        #[starlark(require = named, default = NoneOr::None)] toolchains: NoneOr<
-            ProvidersExprArg<'v>,
-        >,
-        #[starlark(require = named, default = ValueAsStarlarkTargetLabel::NONE)]
+        #[starlark(require = named, default = NoneType)] exec_deps: NoneOr<ProvidersExprArg<'v>>,
+        #[starlark(require = named, default = NoneType)] toolchains: NoneOr<ProvidersExprArg<'v>>,
+        #[starlark(require = named, default = NoneType)]
         target_platform: ValueAsStarlarkTargetLabel<'v>,
-        #[starlark(require = named, default = NoneOr::None)] exec_compatible_with: NoneOr<
+        #[starlark(require = named, default = NoneType)] exec_compatible_with: NoneOr<
             TargetListExprArg<'v>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -591,6 +592,7 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     /// This returns either a single `analysis_result` if the given `labels` argument is "singular",
     /// or a dict keyed by sub target labels of `analysis` if the given `labels` argument
     /// is list-like
+    #[starlark(method)]
     fn analysis<'v>(
         this: &BxlContext<'v>,
         // TODO(nga): these parameters should be either position or named, not both.
@@ -660,12 +662,12 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     /// given `labels` argument is list-like.
     ///
     /// This function is not available on the `bxl_ctx` when called from `dynamic_output`.
+    #[starlark(method)]
     fn build<'v>(
         this: &'v BxlContext<'v>,
         // TODO(nga): parameter should be either positional or named, not both.
         labels: AnyProvidersExprArg<'v>,
-        #[starlark(default = ValueAsStarlarkTargetLabel::NONE)]
-        target_platform: ValueAsStarlarkTargetLabel<'v>,
+        #[starlark(default = NoneType)] target_platform: ValueAsStarlarkTargetLabel<'v>,
         #[starlark(require = named, default = "default")] materializations: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<
@@ -723,6 +725,7 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     }
 
     /// Checks if a target label exists. Target label must be a string literal, and an exact target.
+    #[starlark(method)]
     fn target_exists<'v>(
         this: &'v BxlContext<'v>,
         label: &'v str,
@@ -751,6 +754,7 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     }
 
     /// Returns the `audit_ctx` that holds all the audit functions.
+    #[starlark(method)]
     fn audit<'v>(
         this: ValueTyped<'v, BxlContext<'v>>,
         heap: Heap<'v>,
@@ -788,6 +792,7 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     ///     providers_result = ctx.resolve(actions, promise) # result is `ProviderCollection` type, which is a collection of `Provider`s
     ///     ctx.output.print(providers_result[0].my_field)
     /// ```
+    #[starlark(method)]
     fn resolve<'v>(
         this: &'v BxlContext<'v>,
         action_factory: ValueOf<'v, AnalysisActions<'v>>,
@@ -807,10 +812,14 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
     ///
     /// You may pass in an ensured artifact as a value in the metadata. The resulting output would be the ensured
     /// artifact's relative or absolute path as a string.
+    #[starlark(method)]
     fn instant_event<'v>(
         this: &'v BxlContext<'v>,
         #[starlark(require = named)] id: &str,
-        #[starlark(require = named)] metadata: ValueOf<'v, DictType<StarlarkStr, Value<'v>>>,
+        #[starlark(require = named)] metadata: ValueOf<
+            'v,
+            StarlarkDict<'v, StarlarkStr, Value<'v>>,
+        >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
         let parser = StarlarkUserEventParser {
@@ -859,4 +868,4 @@ pub(crate) fn bxl_context_methods(builder: &mut MethodsBuilder) {
             (*this.global_cfg_options().cli_modifiers).clone(),
         ))
     }
-}
+};

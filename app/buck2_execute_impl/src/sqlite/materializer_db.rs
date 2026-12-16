@@ -25,8 +25,9 @@ use buck2_hash::IntentionallyStdHashMap;
 use dupe::Dupe;
 use jiff::Timestamp;
 
-use crate::materializers::deferred::artifact_tree::ArtifactClassification;
-use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
+use crate::materializers::v2::entry::ArtifactClassification;
+use crate::materializers::v2::entry::ArtifactMetadata;
+use crate::materializers::v2::symlink_targets::LinkTypes;
 use crate::sqlite::tables::materializer_state_table::MaterializerStateSqliteTable;
 
 /// Hand-maintained schema version for the materializer state sqlite db.
@@ -34,7 +35,7 @@ use crate::sqlite::tables::materializer_state_table::MaterializerStateSqliteTabl
 /// materializer state sqlite db schema! If you forget to bump this version,
 /// then you can fix forward by bumping the `buck2.sqlite_materializer_state_version`
 /// buckconfig in the project root's .buckconfig.
-pub const MATERIALIZER_DB_SCHEMA_VERSION: u64 = 9;
+pub const MATERIALIZER_DB_SCHEMA_VERSION: u64 = 10;
 
 #[derive(Debug)]
 pub struct MaterializerStateEntry {
@@ -42,6 +43,8 @@ pub struct MaterializerStateEntry {
     pub metadata: ArtifactMetadata,
     pub last_access_time: Timestamp,
     pub classification: ArtifactClassification,
+    /// The types the root's links were made with, where its rows recorded them.
+    pub(crate) links: LinkTypes,
 }
 
 pub type MaterializerState = Vec<MaterializerStateEntry>;
@@ -214,6 +217,7 @@ mod tests {
     use rusqlite::Connection;
 
     use super::*;
+    use crate::materializers::v2::entry::DiskEntry;
 
     fn artifact_metadata_eq(a: &ArtifactMetadata, b: &ArtifactMetadata) -> bool {
         match (a, b) {
@@ -311,24 +315,28 @@ mod tests {
                 metadata: DirectoryEntry::Dir(shared_directory),
                 last_access_time: now_seconds(),
                 classification: ArtifactClassification::FinalOutput,
+                links: LinkTypes::Untyped,
             },
             MaterializerStateEntry {
                 path: ProjectRelativePath::unchecked_new("b/c").to_owned(),
                 metadata: DirectoryEntry::Leaf(file),
                 last_access_time: now_seconds(),
                 classification: ArtifactClassification::IntermediateOnly,
+                links: LinkTypes::Untyped,
             },
             MaterializerStateEntry {
                 path: ProjectRelativePath::unchecked_new("d").to_owned(),
                 metadata: DirectoryEntry::Leaf(symlink),
                 last_access_time: now_seconds(),
                 classification: ArtifactClassification::FinalOutput,
+                links: LinkTypes::Untyped,
             },
             MaterializerStateEntry {
                 path: ProjectRelativePath::unchecked_new("e").to_owned(),
                 metadata: DirectoryEntry::Leaf(external_symlink),
                 last_access_time: now_seconds(),
                 classification: ArtifactClassification::IntermediateOnly,
+                links: LinkTypes::Untyped,
             },
         ];
         let mut artifacts: BuckMutMap<_, _> =
@@ -336,9 +344,10 @@ mod tests {
 
         for (path, entry) in artifacts.iter() {
             table
-                .insert(
+                .insert_disk_entry(
                     path,
-                    &entry.metadata,
+                    &DiskEntry::from_action(&entry.metadata),
+                    &entry.links,
                     entry.last_access_time,
                     entry.classification,
                 )
@@ -430,9 +439,10 @@ mod tests {
             assert_metadata_matches(db.tables.created_by_table.read_all()?, &metadatas[0]);
 
             db.materializer_state_table()
-                .insert(
+                .insert_disk_entry(
                     &path,
-                    &artifact_metadata,
+                    &DiskEntry::from_action(&artifact_metadata),
+                    &LinkTypes::Untyped,
                     timestamp,
                     ArtifactClassification::FinalOutput,
                 )
@@ -446,7 +456,7 @@ mod tests {
             assert_matches!(
                 loaded_state,
                 Ok(v) => {
-                    assert_eq!(v, vec![MaterializerStateEntry {path: path.clone(), metadata: artifact_metadata.clone(), last_access_time: timestamp, classification: ArtifactClassification::FinalOutput}]);
+                    assert_eq!(v, vec![MaterializerStateEntry {path: path.clone(), metadata: artifact_metadata.clone(), last_access_time: timestamp, classification: ArtifactClassification::FinalOutput, links: LinkTypes::Untyped}]);
                 }
             );
             assert_metadata_matches(db.tables.created_by_table.read_all()?, &metadatas[0]);
@@ -467,9 +477,10 @@ mod tests {
             assert_metadata_matches(db.tables.created_by_table.read_all()?, &metadatas[2]);
 
             db.materializer_state_table()
-                .insert(
+                .insert_disk_entry(
                     &path,
-                    &artifact_metadata,
+                    &DiskEntry::from_action(&artifact_metadata),
+                    &LinkTypes::Untyped,
                     timestamp,
                     ArtifactClassification::IntermediateOnly,
                 )
@@ -487,7 +498,7 @@ mod tests {
             assert_matches!(
                 loaded_state,
                 Ok(v) => {
-                    assert_eq!(v, vec![MaterializerStateEntry { path, metadata: artifact_metadata, last_access_time: timestamp, classification: ArtifactClassification::IntermediateOnly }]);
+                    assert_eq!(v, vec![MaterializerStateEntry { path, metadata: artifact_metadata, last_access_time: timestamp, classification: ArtifactClassification::IntermediateOnly, links: LinkTypes::Untyped }]);
                 }
             );
             assert_metadata_matches(db.tables.created_by_table.read_all()?, &metadatas[2]);

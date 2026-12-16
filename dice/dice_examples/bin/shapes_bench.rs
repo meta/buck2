@@ -17,6 +17,8 @@
 //!   or dies at a value-equality cutoff.
 //! - `changed_to` sweep across many independent injected keys.
 //! - High-fanout invalidation of a single injected key with many dependents.
+//! - Recompute of one key whose many dependencies are all up to date already, read one after
+//!   the other or side by side: what asking for and reading a dependency costs a computation.
 //!
 //! Every scenario uses a fresh `Dice` and touches only the crate's public
 //! surface. Sizes are picked so the whole suite finishes in a few seconds.
@@ -57,6 +59,8 @@ const SWEEP_N: u32 = 500;
 const RECOMPUTE_ITERS: u32 = 20;
 const WIDE_RECOMPUTE_ITERS: u32 = 10;
 const SWEEP_ITERS: u32 = 10;
+const REREAD_N: u32 = 20_000;
+const REREAD_ITERS: u32 = 20;
 
 // -- Keys ----------------------------------------------------------------
 //
@@ -429,6 +433,75 @@ impl Key for SweepRoot {
     }
 }
 
+/// A key that reads nothing.
+#[derive(Clone, Display, Debug, Dupe, Eq, Hash, PartialEq, Allocative, Pagable)]
+#[display("Constant({})", _0)]
+#[pagable_typetag(DiceKeyDyn)]
+struct Constant(u32);
+
+#[async_trait]
+impl Key for Constant {
+    type Value = u64;
+
+    async fn compute(&self, _ctx: &mut DiceComputations, _c: &CancellationContext) -> u64 {
+        self.0 as u64
+    }
+
+    fn equality_behavior() -> EqualityBehavior<u64> {
+        EqualityBehavior::Compare(|x, y| x == y)
+    }
+
+    fn value_serialize() -> impl dice::ValueSerialize<Value = u64> {
+        NoValueSerialize::<u64>::new()
+    }
+}
+
+/// Reads `Constant(0..REREAD_N)`: one after the other, or side by side. `warm` tells apart
+/// the key that is timed from the one that brings the constants up to date ahead of it.
+#[derive(Clone, Display, Debug, Dupe, Eq, Hash, PartialEq, Allocative, Pagable)]
+#[display("Reread({}, {})", side_by_side, warm)]
+#[pagable_typetag(DiceKeyDyn)]
+struct Reread {
+    side_by_side: bool,
+    warm: bool,
+}
+
+#[async_trait]
+impl Key for Reread {
+    type Value = u64;
+
+    async fn compute(&self, ctx: &mut DiceComputations, _c: &CancellationContext) -> u64 {
+        if self.side_by_side {
+            let values = ctx
+                .compute_join(0..REREAD_N, async |ctx, i| {
+                    *ctx.compute(&Constant(i))
+                        .await
+                        .expect("benchmark keys never fail")
+                })
+                .await;
+            values.into_iter().fold(0u64, u64::wrapping_add)
+        } else {
+            let mut sum = 0u64;
+            for i in 0..REREAD_N {
+                sum = sum.wrapping_add(
+                    *ctx.compute(&Constant(i))
+                        .await
+                        .expect("benchmark keys never fail"),
+                );
+            }
+            sum
+        }
+    }
+
+    fn equality_behavior() -> EqualityBehavior<u64> {
+        EqualityBehavior::Compare(|x, y| x == y)
+    }
+
+    fn value_serialize() -> impl dice::ValueSerialize<Value = u64> {
+        NoValueSerialize::<u64>::new()
+    }
+}
+
 // -- Timing helpers ------------------------------------------------------
 
 struct Stats {
@@ -713,6 +786,46 @@ async fn bench_injected_sweep() {
     );
 }
 
+/// Times the recompute of a key whose dependencies all have their value at the version
+/// already, so that the time is that of asking for them and reading them, REREAD_N times over,
+/// and of recording that.
+async fn bench_reread(name: &str, side_by_side: bool) {
+    let (dice, root) = new_dice().await;
+    let warm = Reread {
+        side_by_side,
+        warm: true,
+    };
+    let timed = Reread {
+        side_by_side,
+        warm: false,
+    };
+
+    let mut computes = Vec::with_capacity(REREAD_ITERS as usize);
+    for _ in 0..REREAD_ITERS {
+        let mut updater = dice.updater(root);
+        updater
+            .changed(vec![warm.dupe(), timed.dupe()])
+            .expect("benchmark keys can be invalidated");
+        let ctx = updater.commit().await;
+        // Computed first, this is the one that waits for the constants.
+        ctx.compute(&warm).await.expect("benchmark keys never fail");
+        let start = Instant::now();
+        ctx.compute(&timed)
+            .await
+            .expect("benchmark keys never fail");
+        computes.push(start.elapsed());
+    }
+    let compute = stats(&mut computes);
+    eprintln!(
+        "{name:<32} {:<26} iters={:<3} phase=compute min={:>8.3} med={:>8.3} max={:>8.3} ms",
+        format!("N={REREAD_N}"),
+        compute.iters,
+        ms(compute.min),
+        ms(compute.median),
+        ms(compute.max),
+    );
+}
+
 // -- Driver --------------------------------------------------------------
 
 #[tokio::main]
@@ -731,4 +844,6 @@ async fn main() {
     bench_recompute_wide_full().await;
     bench_recompute_wide_cutoff().await;
     bench_injected_sweep().await;
+    bench_reread("reread_series", false).await;
+    bench_reread("reread_side_by_side", true).await;
 }

@@ -29,7 +29,6 @@ rust_library(
         "fbsource//third-party/rust:indoc",
         "fbsource//third-party/rust:lsp-server",
         "fbsource//third-party/rust:pretty_assertions",
-        "fbsource//third-party/rust:tempfile",
     ],
     deps = [
         "fbsource//third-party/rust:anyhow",
@@ -62,6 +61,7 @@ rust_library(
         "fbsource//third-party/rust:strum",
         "fbsource//third-party/rust:sysinfo",
         "fbsource//third-party/rust:take_mut",
+        "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:termwiz",
         "fbsource//third-party/rust:tokio",
         "fbsource//third-party/rust:tokio-stream",

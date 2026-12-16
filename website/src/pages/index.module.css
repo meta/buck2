@@ -28,6 +28,8 @@
 
 .buttons {
   display: flex;
+  flex-wrap: wrap;
+  row-gap: 0.5rem;
   align-items: center;
   justify-content: center;
 }

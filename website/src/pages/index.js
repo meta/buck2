@@ -64,7 +64,7 @@ export default function Home() {
   const {siteConfig} = useDocusaurusContext();
   return (
     <Layout
-      title="Buck2 build system website"
+      title="Buck2 build system"
       description="Buck2 is an open-source large-scale build system from Meta. The successor to Buck.">
       <HomepageHeader />
       <main>

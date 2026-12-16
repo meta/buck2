@@ -9,6 +9,7 @@
  */
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -24,13 +25,11 @@ use buck2_build_api::actions::execute::action_executor::ActionExecutionMetadata;
 use buck2_build_api::actions::execute::action_executor::ActionOutputs;
 use buck2_build_api::artifact_groups::ArtifactGroup;
 use buck2_build_signals::env::WaitingData;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::content_hash::ContentBasedPathHash;
 use buck2_error::BuckErrorOptionContext;
 use buck2_execute::artifact_utils::ArtifactValueBuilder;
 use buck2_execute::execute::command_executor::ActionExecutionTimingData;
-use buck2_execute::materialize::materializer::CopiedArtifact;
-use buck2_execute::materialize::materializer::DeclareArtifactPayload;
 use buck2_hash::BuckMutInsertionSet;
 use buck2_hash::buck_mut_insertion_set;
 use dupe::Dupe;
@@ -151,8 +150,9 @@ impl Action for CopyAction {
         self.output()
     }
 
-    fn category(&self) -> CategoryRef<'_> {
-        CategoryRef::unchecked_new("copy")
+    fn category(&self) -> Category {
+        static CATEGORY: LazyLock<Category> = LazyLock::new(|| Category::builtin("copy"));
+        *CATEGORY
     }
 
     fn identifier(&self) -> Option<&str> {
@@ -217,74 +217,34 @@ impl Action for CopyAction {
             tmp_dest
         };
 
-        // A source file's content is not known to be in the CAS. The disk-state core is declared
-        // no copy of it: the probe spares making one when the CAS has the file, and a miss comes
-        // to be as a write's does (`produce`). The deferred core is declared the copy, made when
-        // something needs the file. A build artifact's content is the materializer's already, and
-        // a symlink copies nothing; both are declared, which is nothing to the disk-state core.
-        let source_copy = match self.copy {
+        // A source file's content is not known to be in the CAS: the probe spares making a copy
+        // when the CAS has the file, and a miss comes to be as a write's does (`produce`). The
+        // content of a build artifact is the store's or the CAS's already, and a symlink copies
+        // nothing; for both the value is all there is.
+        let execution_kind = match self.copy {
             CopyMode::Copy {
                 executable_bit_override,
-            } if input.is_source() => Some(executable_bit_override),
-            _ => None,
-        };
-        let (execution_kind, declare) = match source_copy {
-            Some(executable_bit_override) if ctx.materializer().is_disk_state() => {
+            } if input.is_source() => {
                 let files = cas_probe::files_of(value.entry(), &src);
                 match cas_probe::missing(ctx, &files).await {
-                    Some((info, missing)) if missing.is_empty() => {
-                        ctx.materializer()
-                            .declare_cas_many(
-                                info,
-                                vec![DeclareArtifactPayload {
-                                    path: dest.clone(),
-                                    artifact: value.dupe(),
-                                }],
-                            )
-                            .await?;
-                        (ActionExecutionKind::Deferred, false)
-                    }
+                    Some(missing) if missing.is_empty() => ActionExecutionKind::Deferred,
                     probed => {
-                        let kind = produce::produce_copies(
+                        produce::produce_copies(
                             ctx,
                             vec![SourceCopy {
-                                src: src.clone(),
-                                dest: dest.clone(),
+                                src,
+                                dest,
                                 value: value.dupe(),
                                 executable_bit_override,
                             }],
                             probed.is_some(),
                         )
-                        .await?;
-                        (kind, false)
+                        .await?
                     }
                 }
             }
-            _ => (ActionExecutionKind::Simple, true),
+            _ => ActionExecutionKind::Simple,
         };
-        if declare {
-            ctx.materializer()
-                .declare_copy(
-                    dest.clone(),
-                    value.dupe(),
-                    // FIXME(JakobDegen): This is wrong in cases where the input artifact is a
-                    // source directory with ignored paths, as the materializer will incorrectly
-                    // assume that the source directory matches the artifact value when it
-                    // doesn't.
-                    vec![CopiedArtifact::new(
-                        src,
-                        dest,
-                        value.entry().dupe().map_dir(|d| d.as_immutable()),
-                        match self.copy {
-                            CopyMode::Copy {
-                                executable_bit_override,
-                            } => executable_bit_override,
-                            CopyMode::Symlink => None,
-                        },
-                    )],
-                )
-                .await?;
-        }
 
         Ok((
             ActionOutputs::from_single(self.output().get_path().dupe(), value),

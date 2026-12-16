@@ -15,7 +15,6 @@
  * limitations under the License.
  */
 
-use std::convert::Infallible;
 use std::marker::PhantomData;
 
 use allocative::Allocative;
@@ -35,26 +34,31 @@ use crate::values::AllocFrozenRepresentation;
 use crate::values::AllocRepresentation;
 use crate::values::Allocator;
 use crate::values::FrozenAllocator;
+use crate::values::Heap;
 use crate::values::StarlarkValue;
-use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
+use crate::values::iter::StarlarkIterator;
+use crate::values::list::StarlarkList;
+use crate::values::type_expr::Accepts;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
+use crate::values::type_expr::accepts;
+use crate::values::typing::StarlarkNever;
 
-/// `typing.Iterable[T]`: a type marker, and the check that a value is iterable.
+/// `typing.Iterable[T]`, a type expression: a value of it is a
+/// `ValueOf<'v, StarlarkIter<T>>`, which [iterates](ValueOf::iterate).
 ///
 /// The check is the one the type's matcher does: that the value iterates. What it yields is
 /// not looked at, so `T` is what the caller asserts of the items, not something verified.
 pub struct StarlarkIter<T>(PhantomData<T>);
 
-impl<'v, T: StarlarkTypeExpr<'v>> UnpackValue<'v> for StarlarkIter<T> {
-    type Type = Self;
-    type Error = Infallible;
-
-    fn unpack(_value: ValueOf<'v, Self>, _get: ValueOf<'v, Self>) -> Result<Self, Infallible> {
-        Ok(StarlarkIter(PhantomData))
+impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, StarlarkIter<T>> {
+    /// The items. They are plain values: nothing has tested that they are `T`s.
+    #[inline]
+    pub fn iterate(self, heap: Heap<'v>) -> crate::Result<StarlarkIterator<'v>> {
+        self.to_value().iterate(heap)
     }
 }
 
@@ -74,6 +78,12 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for StarlarkIter<T> {
 
 impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExprStable<'v> for StarlarkIter<T> {}
 
+/// The empty list is an iterable of anything.
+impl<'v, T: StarlarkTypeExpr<'v>> Accepts<'v, StarlarkList<'v, StarlarkNever>, accepts::Empty>
+    for StarlarkIter<T>
+{
+}
+
 #[derive(
     Debug,
     derive_more::Display,
@@ -87,7 +97,7 @@ pub(crate) struct TypingIterable;
 
 #[starlark_value(type = "typing.Iterable", alloc = by_hand)]
 impl<'v> StarlarkValue<'v> for TypingIterable {
-    fn documentation(&self) -> DocItem {
+    fn documentation(_this: &Self) -> DocItem {
         DocItem::Type(DocType {
             docs: DocString::from_docstring(
                 crate::docs::DocStringKind::Rust,
@@ -106,7 +116,7 @@ See also [`typing.Iterable` in the Python documentation][2].
         })
     }
 
-    fn eval_type(&self) -> Option<Ty> {
+    fn eval_type(_this: &Self) -> Option<Ty> {
         Some(Ty::iter(Ty::any()))
     }
 
@@ -131,6 +141,8 @@ impl<'fv> AllocFrozenRepresentation<'fv> for TypingIterable {
         ITERABLE.at()
     }
 }
+
+impl<'v, T: StarlarkTypeExpr<'v>> crate::values::type_expr::OpenArm<'v> for StarlarkIter<T> {}
 
 #[cfg(test)]
 mod tests {

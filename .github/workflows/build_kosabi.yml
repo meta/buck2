@@ -1,0 +1,123 @@
+name: Build Kosabi jars
+# Builds the Kosabi compiler plugins (stubsgen_k2 and k2-jvm-abi-gen) for each Kotlin compiler
+# below and the Kosabi Gradle plugins, and uploads them as the `kosabi` artifact, with
+# kosabi-SHA256SUMS. upload_buck2.yml and release.yml publish that artifact with each release.
+on:
+  workflow_call:
+  workflow_dispatch: # allows manual triggering, also on forks
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build_kosabi:
+    runs-on: ${{ github.repository_owner == 'meta' && '16-core-ubuntu' || 'ubuntu-latest' }}
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v6
+    - uses: ./.github/actions/setup_rust_toolchain
+    - uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: '21'
+    - uses: gradle/actions/setup-gradle@v5
+      with:
+        # The lowest Gradle that the Kosabi Gradle plugin supports.
+        gradle-version: '9.4.1'
+    - uses: ./.github/actions/build_release
+    - name: Build the Kosabi compiler plugins
+      run: |-
+        buck2="$RUNNER_TEMP/artifacts/buck2"
+        out="$RUNNER_TEMP/kosabi"
+        project="$RUNNER_TEMP/kosabi-project"
+        mkdir -p "$out" "$project/toolchains"
+        cat > "$project/.buckconfig" <<'EOF'
+        [cells]
+          root = .
+          prelude = prelude
+          toolchains = toolchains
+          none = none
+
+        [cell_aliases]
+          config = prelude
+          ovr_config = prelude
+          fbcode = none
+          fbsource = none
+          buck = none
+
+        [external_cells]
+          prelude = bundled
+
+        [parser]
+          target_platform_detector_spec = target:root//...->prelude//platforms:default \
+            target:prelude//...->prelude//platforms:default \
+            target:toolchains//...->prelude//platforms:default
+        EOF
+        printf 'load("@prelude//toolchains:demo.bzl", "system_demo_toolchains")\n\nsystem_demo_toolchains()\n' > "$project/toolchains/BUCK"
+        touch "$project/BUCK"
+        kosabi=prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/compilerplugins/kosabi
+        cd "$project"
+        # Each version needs a row in `_KOTLIN_JARS` in prelude/toolchains/android/tools/kotlin_utils.bzl.
+        for kotlin in 2.4.20 2.5.20-dev-6103; do
+          echo "::group::Kotlin $kotlin"
+          for target in stubsgen:stubsgen_k2 k2-jvm-abi-gen:k2-jvm-abi-gen; do
+            jar=$("$buck2" --client-metadata id=github_build_kosabi build -c "kotlin.kotlin_version=$kotlin" "$kosabi/$target" --show-full-output | cut -d' ' -f2)
+            name=${target#*:}
+            cp "$jar" "$out/kosabi-${name//_/-}-$kotlin.jar"
+          done
+          echo "::endgroup::"
+        done
+      shell: bash
+    - name: Build the Kosabi Gradle plugins
+      working-directory: prelude/toolchains/android/src/com/facebook/buck/jvm/kotlin/compilerplugins/kosabi/gradle
+      run: |-
+        gradle --no-daemon jar
+        cp build/libs/kosabi-gradle-plugin-*.jar "$RUNNER_TEMP/kosabi/kosabi-gradle-plugin.jar"
+        cp settings-plugin/build/libs/settings-plugin-*.jar "$RUNNER_TEMP/kosabi/kosabi-gradle-settings-plugin.jar"
+      shell: bash
+    - name: Check that the jars hold no Meta-only code
+      working-directory: ${{ runner.temp }}/kosabi
+      run: |-
+        for jar in kosabi-*.jar; do
+          if unzip -Z1 "$jar" | grep meta_only; then
+            echo "::error::$jar holds Meta-only classes"
+            exit 1
+          fi
+        done
+      shell: bash
+    - name: Check that the jars name no Meta-internal host
+      working-directory: ${{ runner.temp }}/kosabi
+      run: |-
+        hosts=(-e internalfb.com -e intern.facebook.com -e thefacebook.com -e fb.com/intern)
+        for jar in kosabi-*.jar; do
+          # Stream every entry, duplicates included, since extracting to disk keeps one copy of each name.
+          set +e
+          unzip -p "$jar" | grep -a -i -F -c "${hosts[@]}" > /dev/null
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          if [ "${codes[0]}" -ne 0 ] || [ "${codes[1]}" -gt 1 ]; then
+            echo "::error::could not scan $jar (unzip exit ${codes[0]}, grep exit ${codes[1]})"
+            exit 1
+          elif [ "${codes[1]}" -eq 0 ]; then
+            dir=$(mktemp -d)
+            unzip -q -o "$jar" -d "$dir"
+            grep -r -l -a -i -F "${hosts[@]}" "$dir" || true
+            unzip -Z1 "$jar" | sort | uniq -d | sed 's/^/duplicate entry: /'
+            echo "::error::$jar names a Meta-internal host"
+            exit 1
+          fi
+        done
+      shell: bash
+    - name: Write kosabi-SHA256SUMS
+      working-directory: ${{ runner.temp }}/kosabi
+      run: |-
+        sha256sum kosabi-*.jar > kosabi-SHA256SUMS
+        cat kosabi-SHA256SUMS
+      shell: bash
+    - uses: actions/upload-artifact@v6
+      with:
+        name: kosabi
+        path: ${{ runner.temp }}/kosabi/

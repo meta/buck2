@@ -40,6 +40,7 @@ to the files.
 """
 
 load("@prelude//cxx:archive.bzl", "archive_flags")
+load("@prelude//cxx:compiler.bzl", "get_flags_for_reproducible_build")
 load("@prelude//cxx:cxx_context.bzl", "get_cxx_toolchain_info")
 load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo")
 load("@prelude//cxx:preprocessor.bzl", "cxx_merge_cpreprocessors")
@@ -48,13 +49,13 @@ load("@prelude//decls:common.bzl", "buck")
 load("@prelude//linking:link_groups.bzl", "merge_link_group_lib_info")
 load(
     "@prelude//linking:link_info.bzl",
-    "Archive",
     "ArchiveLinkable",
     "LibOutputStyle",
     "LinkInfo",
     "LinkInfos",
     "MergedLinkInfo",
     "create_merged_link_info",
+    "new_archive",
 )
 load(
     "@prelude//linking:linkable_graph.bzl",
@@ -91,6 +92,60 @@ def lean_module_name(src: Artifact, package: str, root: str) -> str:
         fail("Lean source `{}` does not end with `.lean`".format(path))
     return path[: -len(".lean")].replace("/", ".")
 
+def _import_arts(direct: list[(str, bool, bool, bool)], modules: dict[str, LeanModule]) -> (dict[str, list[list[Artifact]]], list[typing.Any]):
+    """The import artifacts of a module of the module system, as Lean loads
+    them on the command line (`importModulesCore`, and Lake's
+    `fetchTransImportArts`): the exported `.olean` of every module reachable
+    through `public import`, all `.olean` levels for `import all`, and the IR
+    for `meta import`, transitively. Returns the `importArts` of the module's
+    `--setup` file and the transitive sets of the modules that resolve
+    through `LEAN_PATH` instead: those of libraries without `import_cutoff`
+    (the core library, third-party packages), which rarely change, and
+    modules without the module system, whose imports Lean loads at every
+    level.
+    """
+    levels = {}
+    order = []
+    fallback = {}
+    queue = [(m, a, meta) for m, a, _e, meta in reversed(direct)]
+
+    # Starlark has no `while`. The walk ends: a module is visited once and
+    # widened at most twice, and only a visit or a widening queues imports.
+    for _ in range(0x7FFFFFFF):
+        if not queue:
+            break
+        name, import_all, meta = queue.pop()
+        module = modules[name]
+        if not module.import_cutoff or not module.is_module:
+            fallback[name] = module.artifacts
+            continue
+        old = levels.get(name)
+        if old != None:
+            if (old[0] or not import_all) and (old[1] or not meta):
+                continue
+            import_all = import_all or old[0]
+            meta = meta or old[1]
+        else:
+            order.append(name)
+        levels[name] = (import_all, meta)
+        for child, child_all, child_exported, child_meta in reversed(module.imports):
+            reachable = import_all or child_exported
+            child_meta = meta or (reachable and child_meta)
+            if reachable or child_meta:
+                queue.append((child, import_all and child_all, child_meta))
+
+    arts = {}
+    for name in order:
+        module = modules[name]
+        import_all, meta = levels[name]
+        if import_all:
+            arts[name] = [[module.olean, module.olean_server, module.olean_private], [module.ir_sig, module.ir]]
+        elif meta:
+            arts[name] = [[module.olean], [module.ir_sig, module.ir]]
+        else:
+            arts[name] = [[module.olean]]
+    return arts, fallback.values()
+
 def _compile_impl(
     actions: AnalysisActions,
     label: Label,
@@ -106,9 +161,12 @@ def _compile_impl(
     c_compile: cmd_args,
     c_export_flags: list[typing.Any],
     object_extension: str,
+    import_cutoff: bool,
     archive_cmd: cmd_args,
     archiver_supports_argfiles: bool,
     archive: OutputArtifact,
+    thin: bool,
+    objects_dir: OutputArtifact,
     lean_dir: OutputArtifact,
     module_list: OutputArtifact,
 ) -> list[Provider]:
@@ -146,6 +204,7 @@ def _compile_impl(
 
     own = {}
     imports = {}
+    import_flags = {}
     is_module = {}
     for name, src, header in zip(src_names, src_files, headers):
         if header["errors"]:
@@ -157,11 +216,14 @@ def _compile_impl(
         own[name] = src
         is_module[name] = header["result"]["isModule"]
         own_imports = []
+        flags = []
         for imp in header["result"]["imports"]:
             module = imp["module"]
             if module not in own_imports:
                 own_imports.append(module)
+            flags.append((module, imp.get("importAll", False), imp.get("isExported", True), imp.get("isMeta", False)))
         imports[name] = own_imports
+        import_flags[name] = flags
 
     for name in src_names:
         for module in imports[name]:
@@ -201,6 +263,22 @@ def _compile_impl(
         import_sets = [modules[m].artifacts for m in imports[name]]
         root = cmd_args(olean, parent = depth, ignore_artifacts = True)
 
+        # With `import_cutoff`, a module of the module system gets only the
+        # levels of its imports that it can see, so a change that keeps them
+        # (a proof, a private declaration, a position) does not rerun it:
+        # Buck keys the action on those files alone.
+        if is_module[name] and import_cutoff:
+            import_arts, fallback = _import_arts(import_flags[name], modules)
+            setup = actions.write_json(
+                "setup/" + path + ".json",
+                {"dynlibs": [], "importArts": import_arts, "isModule": True, "name": name, "options": {}, "plugins": []},
+            )
+            setup_args = ["--setup", setup]
+            inputs = [f for levels in import_arts.values() for files in levels for f in files] + [s.project_as_args("artifacts") for s in fallback]
+        else:
+            setup_args = []
+            inputs = [s.project_as_args("artifacts") for s in import_sets]
+
         actions.run(
             cmd_args(
                 lean,
@@ -213,8 +291,9 @@ def _compile_impl(
                 ilean.as_output(),
                 "-c",
                 c_file.as_output(),
+                setup_args,
                 lean_flags,
-                hidden = [part.as_output() for part in parts] + [s.project_as_args("artifacts") for s in import_sets] + resources,
+                hidden = [part.as_output() for part in parts] + inputs + resources,
             ),
             env = {"LEAN_PATH": cmd_args([root] + dep_roots.values(), delimiter = lean_path_separator)},
             category = "lean",
@@ -249,16 +328,29 @@ def _compile_impl(
             ),
             object = obj,
             export_object = export_obj,
+            is_module = is_module[name],
+            olean = olean,
+            olean_server = parts[0] if parts else None,
+            olean_private = parts[1] if parts else None,
+            ir_sig = parts[2] if parts else None,
+            ir = parts[3] if parts else None,
+            imports = import_flags[name],
+            import_cutoff = import_cutoff,
         )
 
+    # A thin archive names its members by their paths relative to it, so its objects are
+    # gathered in `objects_dir`, which the consuming links take as its external objects.
+    object_paths = ["{}.{}".format(i, object_extension) for i in range(len(objects))]
+    gathered = actions.symlinked_dir(objects_dir, {path: obj for path, obj in zip(object_paths, objects)})
+    members = [cmd_args(gathered, format = "{}/" + path) for path in object_paths] if thin else objects
     if archiver_supports_argfiles:
         objects_args = at_argfile(
             actions = actions,
             name = "objects.argsfile",
-            args = cmd_args(objects, quote = "shell"),
+            args = cmd_args(members, quote = "shell"),
         )
     else:
-        objects_args = cmd_args(objects)
+        objects_args = cmd_args(members)
     actions.run(
         cmd_args(archive_cmd, archive, objects_args),
         env = {"ZERO_AR_DATE": "1"},
@@ -283,6 +375,7 @@ _compile = dynamic_actions(
         "c_export_flags": dynattrs.value(list[typing.Any]),
         "dep_values": dynattrs.list(dynattrs.dynamic_value()),
         "deps_json": dynattrs.artifact_value(),
+        "import_cutoff": dynattrs.value(bool),
         "label": dynattrs.value(Label),
         "lean": dynattrs.value(RunInfo),
         "lean_dir": dynattrs.output(),
@@ -290,10 +383,12 @@ _compile = dynamic_actions(
         "lean_path_separator": dynattrs.value(str),
         "module_list": dynattrs.output(),
         "object_extension": dynattrs.value(str),
+        "objects_dir": dynattrs.output(),
         "resources": dynattrs.value(list[Artifact]),
         "src_dirs": dynattrs.value(list[Artifact]),
         "src_files": dynattrs.value(list[Artifact]),
         "src_names": dynattrs.value(list[str]),
+        "thin": dynattrs.value(bool),
     },
 )
 
@@ -304,6 +399,7 @@ def _c_compile_cmd(ctx: AnalysisContext, cxx: CxxToolchainInfo, toolchain: LeanT
         c_compiler.compiler,
         c_compiler.preprocessor_flags,
         c_compiler.compiler_flags,
+        get_flags_for_reproducible_build(ctx.label, c_compiler.compiler_type),
         # The Apple toolchains name the target with `-target`, as the cxx
         # rules do; without it, a cross build from Linux gets Linux objects.
         get_target_sdk_version_flags(ctx),
@@ -313,7 +409,7 @@ def _c_compile_cmd(ctx: AnalysisContext, cxx: CxxToolchainInfo, toolchain: LeanT
         ctx.attrs.c_compiler_flags,
     )
 
-def _archive_cmd(cxx: CxxToolchainInfo) -> cmd_args:
+def _archive_cmd(cxx: CxxToolchainInfo, thin: bool) -> cmd_args:
     linker_info = cxx.linker_info
     cmd = cmd_args(linker_info.archiver)
     cmd.add(
@@ -322,7 +418,7 @@ def _archive_cmd(cxx: CxxToolchainInfo) -> cmd_args:
             linker_info.type,
             linker_info.use_archiver_flags,
             linker_info.archive_symbol_table,
-            False,
+            thin,
         )
     )
     if linker_info.use_archiver_flags and linker_info.archiver_flags != None:
@@ -372,6 +468,9 @@ def compile_lean_library(ctx: AnalysisContext, link_whole: bool) -> struct:
 
     lean_deps = toolchain.stdlib + ctx.attrs.deps
     archive = ctx.actions.declare_output("lib{}.{}".format(ctx.label.name, cxx.linker_info.static_library_extension), has_content_based_path = False)
+    # The toolchain's archive kind: thin archives (the Android NDK's) link through their objects.
+    thin = cxx.linker_info.archive_contents == "thin"
+    objects_dir = ctx.actions.declare_output("objects", dir = True, has_content_based_path = False)
     lean_dir = ctx.actions.declare_output("lean", dir = True, has_content_based_path = False)
     module_list = ctx.actions.declare_output("modules.txt", has_content_based_path = False)
     modules = ctx.actions.dynamic_output_new(
@@ -389,7 +488,10 @@ def compile_lean_library(ctx: AnalysisContext, link_whole: bool) -> struct:
             c_compile = _c_compile_cmd(ctx, cxx, toolchain),
             c_export_flags = toolchain.c_export_flags,
             object_extension = cxx.linker_info.object_file_extension,
-            archive_cmd = _archive_cmd(cxx),
+            import_cutoff = ctx.attrs.import_cutoff,
+            archive_cmd = _archive_cmd(cxx, thin),
+            thin = thin,
+            objects_dir = objects_dir.as_output(),
             archiver_supports_argfiles = bool(cxx.linker_info.archiver_supports_argfiles),
             archive = archive.as_output(),
             lean_dir = lean_dir.as_output(),
@@ -404,7 +506,11 @@ def compile_lean_library(ctx: AnalysisContext, link_whole: bool) -> struct:
             default = LinkInfo(
                 linkables = [
                     ArchiveLinkable(
-                        archive = Archive(artifact = archive),
+                        archive = new_archive(
+                            artifact = archive,
+                            archive_contents_type = "thin" if thin else "normal",
+                            external_objects = [objects_dir] if thin else [],
+                        ),
                         linker_type = cxx.linker_info.type,
                         link_whole = link_whole,
                     )
@@ -502,6 +608,10 @@ lean_library_attrs = {
         doc = 'Source files of the package that the modules model, for example the code that a specification is about. They make the target an owner of the files for queries: `buck2 uquery "owner(<file>)"` returns it. No action that compiles the modules reads them, so a change to one recompiles nothing. A list without files is an error, so that a `glob` that matches nothing does not pass unseen; so are the label of a target, and a file that does not exist, when the target is built. The `[covers]` sub-target is a directory of symlinks to the files.',
     ),
     "deps": attrs.list(attrs.dep(providers = [LeanLibraryInfo]), default = [], doc = "`lean_library` targets whose modules `srcs` import."),
+    "import_cutoff": attrs.bool(
+        default = False,
+        doc = "Compile each module of the module system against only the import levels it can see: the exported `.olean` of a `public import` chain, all levels for `import all`, the IR for `meta import`, passed with `lean --setup`. A change to a module that keeps its exported `.olean` (a proof, a private or unexposed body, a position) then reruns no module that imports it. Imports from libraries without the attribute, and modules without the module system, keep their full transitive files.",
+    ),
     "labels": attrs.list(attrs.string(), default = []),
     "lean_flags": attrs.list(attrs.arg(), default = [], doc = "Extra flags for `lean`, for example `-DmaxHeartbeats=0`."),
     "lean_toolchain": attrs.toolchain_dep(

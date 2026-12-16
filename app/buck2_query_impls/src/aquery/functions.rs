@@ -12,17 +12,21 @@ use std::fmt;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 
+use async_trait::async_trait;
 use buck2_build_api::actions::query::ActionQueryNode;
 use buck2_build_api::actions::query::ActionQueryNodeData;
 use buck2_query::query::syntax::simple::eval::error::QueryError;
+use buck2_query::query::syntax::simple::eval::evaluator::QueryEvaluator;
 use buck2_query::query::syntax::simple::eval::set::TargetSet;
 use buck2_query::query::syntax::simple::eval::values::QueryValue;
 use buck2_query::query::syntax::simple::functions::DefaultQueryFunctionsModule;
 use buck2_query::query::syntax::simple::functions::QueryFunctions;
+use buck2_query::query::syntax::simple::functions::helpers::QueryArgType;
 use buck2_query::query::syntax::simple::functions::helpers::QueryBinaryOp;
 use buck2_query::query::syntax::simple::functions::helpers::QueryFunction;
 use buck2_query::query_module;
 use buck2_query_parser::BinaryOp;
+use buck2_query_parser::SpannedExpr;
 use dupe::Dupe;
 
 use crate::aquery::environment::AqueryEnvironment;
@@ -43,6 +47,10 @@ pub(crate) fn aquery_functions<'a>() -> impl QueryFunctions<Env = AqueryEnvironm
         type Env = AqueryEnvironment<'a>;
 
         fn get(&self, name: &str) -> Option<&dyn QueryFunction<AqueryEnvironment<'a>>> {
+            if let Some(v) = UNAVAILABLE_FUNCTIONS.iter().find(|f| f.0 == name) {
+                return Some(v);
+            }
+
             if let Some(v) = self.extra_functions.get(name) {
                 Some(v)
             } else {
@@ -62,6 +70,47 @@ pub(crate) fn aquery_functions<'a>() -> impl QueryFunctions<Env = AqueryEnvironm
     Functions {
         defaults: DefaultQueryFunctionsModule::new(),
         extra_functions: AqueryFunctions(PhantomData),
+    }
+}
+
+pub(crate) static UNAVAILABLE_FUNCTIONS: [UnavailableFunction; 7] = [
+    UnavailableFunction("allbuildfiles"),
+    UnavailableFunction("buildfile"),
+    UnavailableFunction("inputs"),
+    UnavailableFunction("owner"),
+    UnavailableFunction("rbuildfiles"),
+    UnavailableFunction("targets_in_buildfile"),
+    UnavailableFunction("testsof"),
+];
+
+pub(crate) struct UnavailableFunction(pub(crate) &'static str);
+
+impl UnavailableFunction {
+    fn error(&self) -> QueryError {
+        QueryError::NotAvailableInContext(self.0)
+    }
+}
+
+#[async_trait]
+impl<'a> QueryFunction<AqueryEnvironment<'a>> for UnavailableFunction {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    async fn invoke(
+        &self,
+        _evaluator: &QueryEvaluator<AqueryEnvironment<'a>>,
+        _args: &[SpannedExpr<'_>],
+    ) -> Result<QueryValue<ActionQueryNode>, QueryError> {
+        Err(self.error())
+    }
+
+    fn arg_type(&self, _idx: usize) -> Result<QueryArgType, QueryError> {
+        Err(self.error())
+    }
+
+    fn arg_name(&self, _idx: usize) -> Result<&'static str, QueryError> {
+        Err(self.error())
     }
 }
 

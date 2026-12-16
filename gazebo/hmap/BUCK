@@ -14,7 +14,7 @@ rust_library(
         },
     },
     test_deps = ["fbsource//third-party/rust:tempfile"],
-    test_env = select({
+    test_run_env = select({
         "DEFAULT": {},
         "ovr_config//os:linux": {
             "HMAP_TEST_CLANG": "$(location_exec fbcode//buck2/platform/cxx/fbcode:llvm-21-bin/clang)",

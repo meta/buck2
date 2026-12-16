@@ -15,5 +15,6 @@ lean_library(
 lean_test(
     name = "spec_check",
     srcs = ["Main.lean"],
+    network_access = "none",
     deps = [":spec"],
 )

@@ -69,8 +69,7 @@ impl DaemonRouting {
         }
     }
 
-    /// Shared daemons run on Linux. They run the disk-state materializer, whatever the
-    /// materializer rollout says: the daemon decides that from the routing in its startup options.
+    /// Shared daemons run on Linux.
     fn host_supports_sharing() -> bool {
         cfg!(target_os = "linux")
     }
@@ -120,20 +119,6 @@ mod tests {
         assert_eq!(routing("[buck2]\nshare_daemon = true").unwrap(), expected);
         assert_eq!(
             routing("[buck2]\nshare_daemon = hostname:1.0").unwrap(),
-            expected
-        );
-        // The materializer rollout does not select the routing; a shared daemon runs the
-        // disk-state materializer either way.
-        assert_eq!(
-            routing("[buck2]\nshare_daemon = true\nmaterializer_v2_version = 0").unwrap(),
-            expected
-        );
-        assert_eq!(
-            routing(&format!(
-                "[buck2]\nshare_daemon = true\nmaterializer_v2_version = {}",
-                u32::MAX
-            ))
-            .unwrap(),
             expected
         );
     }

@@ -32,6 +32,10 @@ fn cache_buster() -> String {
     data_dir = "execution_platforms",
     skip_for_os = ["windows"],
     env = [("BUCK2_TEST_FAIL_RE_DOWNLOADS", "true")],
+    // Every RE download fails here, so the output has to still be where the local run put it
+    // when the build asks for it: strict leases would take it off disk, and the CAS, which the
+    // remote leg showed to hold it, could not give it back.
+    strict_leases = false,
 )]
 async fn test_paranoid_allows_fallback_after_re_failure(buck: &Buck) -> anyhow::Result<()> {
     let target = "root//executor_race_tests:slower_locally_and_works_on_both";

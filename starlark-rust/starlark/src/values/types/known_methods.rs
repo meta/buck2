@@ -15,49 +15,50 @@
  * limitations under the License.
  */
 
+use std::ptr;
 use std::sync::LazyLock;
 
 use dupe::Dupe;
 use hashbrown::HashMap;
 
-use crate::environment::Methods;
+use crate::environment::NativeMethod;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::pagable::StarlarkDeserialize;
 use crate::pagable::StarlarkDeserializeContext;
 use crate::pagable::StarlarkSerialize;
 use crate::pagable::StarlarkSerializeContext;
-use crate::values::HeapEdge;
+use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
 use crate::values::Value;
-use crate::values::ValueTyped;
 use crate::values::dict::value::FrozenDict;
-use crate::values::function::NativeMeth;
-use crate::values::function::NativeMethod;
+use crate::values::function::NativeMethFn;
+use crate::values::layout::vtable::AValueVTable;
 use crate::values::list::value::FrozenList;
 use crate::values::set::value::FrozenSet;
 use crate::values::string::StarlarkStr;
 
-/// Method and a `Methods` container which declares it.
-///
-/// The method comes from a `&'static Methods`, so it is immortal and is brought to the brand of
-/// the heap in use through [`HeapEdge::immortal`].
-#[derive(Clone, Copy, Dupe)]
+/// A method and the table that declares it.
+#[derive(Clone, Copy)]
 pub(crate) struct KnownMethod {
-    /// An object where the method is defined.
-    pub(crate) type_methods: &'static Methods,
+    /// The address of the table of the type the method is defined by. A receiver whose vtable
+    /// names the same table has this method under this name.
+    type_members: usize,
     /// The method.
-    method: ValueTyped<'static, NativeMethod<'static>>,
+    method: &'static NativeMethod,
     /// Copied here from `method` to faster invocation (one fewer deref).
-    imp: &'static NativeMeth<'static>,
+    imp: NativeMethFn,
 }
+
+// Not derived: the derive does not see through the function pointer's lifetimes.
+impl Dupe for KnownMethod {}
 
 // `type_methods` and `imp` are `'static` pointers tied to the in-process
 // known-methods table. Round-trip the method name only and re-resolve via
 // `get_known_method` on deserialize.
 impl StarlarkSerialize for KnownMethod {
     fn starlark_serialize(&self, ctx: &mut dyn StarlarkSerializeContext) -> crate::Result<()> {
-        self.method.as_ref().name.starlark_serialize(ctx)
+        self.method.name.to_owned().starlark_serialize(ctx)
     }
 }
 
@@ -75,9 +76,20 @@ impl<'fv> StarlarkDeserialize<'fv> for KnownMethod {
 }
 
 impl KnownMethod {
+    /// Whether a value with this vtable has this method under its name: whether the vtable
+    /// names the table the method was taken from. That is a comparison of pointers, where a
+    /// lookup by name would probe the table.
+    #[inline(always)]
+    pub(crate) fn is_method_of(&self, vtable: &'static AValueVTable) -> bool {
+        match vtable.members() {
+            Some(members) => ptr::from_ref(members).addr() == self.type_members,
+            None => false,
+        }
+    }
+
     #[inline]
-    pub(crate) fn to_value<'v>(&self) -> Value<'v> {
-        HeapEdge::immortal().rebrand(self.method).to_value()
+    pub(crate) fn method(&self) -> &'static NativeMethod {
+        self.method
     }
 
     #[inline]
@@ -87,8 +99,7 @@ impl KnownMethod {
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
-        let imp: &NativeMeth<'v> = HeapEdge::immortal().rebrand(self.imp);
-        imp.invoke(eval, this, args)
+        (self.imp)(eval, this, args)
     }
 }
 
@@ -101,20 +112,19 @@ impl KnownMethods {
     fn build() -> KnownMethods {
         let mut methods = HashMap::new();
 
-        fn add_methods(
-            methods: &mut HashMap<&'static str, KnownMethod>,
-            type_methods: Option<&'static Methods>,
-        ) {
-            let type_methods = type_methods.unwrap();
+        fn add<T: StarlarkValue<'static>>(methods: &mut HashMap<&'static str, KnownMethod>) {
+            let table = <T::Type as StarlarkType<'static>>::MEMBERS
+                .expect("a type with known methods has a table")
+                .table();
             let mut has_at_least_one_method = false;
-            for (name, member) in type_methods.members::<'static>() {
+            for member in table.members() {
                 // Take methods, ignore attributes.
-                if let Some(method) = ValueTyped::<NativeMethod>::new(member) {
+                if let Some(method) = member.as_method() {
                     // First wins, e. g. `list.clear` is hit, and `dict.clear` is miss.
-                    methods.entry(name).or_insert(KnownMethod {
-                        type_methods,
+                    methods.entry(member.name()).or_insert(KnownMethod {
+                        type_members: ptr::from_ref(table).addr(),
                         method,
-                        imp: &method.as_ref().function,
+                        imp: method.function,
                     });
                     has_at_least_one_method = true;
                 }
@@ -124,10 +134,10 @@ impl KnownMethods {
         }
 
         // We don't need to add all the methods, only the most common ones. This is fine.
-        add_methods(&mut methods, FrozenList::get_methods());
-        add_methods(&mut methods, FrozenDict::get_methods());
-        add_methods(&mut methods, FrozenSet::get_methods());
-        add_methods(&mut methods, StarlarkStr::get_methods());
+        add::<FrozenList>(&mut methods);
+        add::<FrozenDict>(&mut methods);
+        add::<FrozenSet>(&mut methods);
+        add::<StarlarkStr>(&mut methods);
 
         KnownMethods { methods }
     }

@@ -297,15 +297,13 @@ impl ReExecutor {
                     additional_message,
                     false,
                 )
-            } else if is_timeout_error(&response.execute_response.status)
-                && request.timeout().is_some()
+            } else if let Some(timeout) =
+                enforced_timeout(&response.execute_response.status, request.timeout())
             {
                 manager.timeout(
                     execution_kind,
                     BuckMutInsertionMap::default(),
-                    // Checked above: we fallthrough to the error path if we didn't set a timeout
-                    // and yet received one.
-                    request.timeout().unwrap(),
+                    timeout,
                     CommandStdStreams::Remote(response.std_streams(&self.re_client, digest_config)),
                     // `measure_returned_attempt` fills in the attempt's interval.
                     CommandExecutionMetadata::from_re_timing(
@@ -576,19 +574,44 @@ fn as_missing_outputs_error(err: &remote_execution::TStatus) -> Option<&str> {
     }
 }
 
-fn is_timeout_error(err: &remote_execution::TStatus) -> bool {
+/// The timeout RE enforced when it stopped the action for running too long, or `None` if the
+/// status is not an action timeout or we requested no timeout (then the status is an error).
+///
+/// RE reports a timeout the worker enforced as "Execution timed out: …", and that timeout is the
+/// one we requested. An action that outlived the platform's maximum action timeout, which caps the
+/// timeout we request, is reported as "… did not complete within max action timeout of N seconds",
+/// and the timeout enforced was the lower of the two.
+fn enforced_timeout(
+    status: &remote_execution::TStatus,
+    requested: Option<Duration>,
+) -> Option<Duration> {
     #[cfg(fbcode_build)]
     {
+        const PLATFORM_MAX_PREFIX: &str = "did not complete within max action timeout of ";
+
+        let requested = requested?;
         // Not ideal, but DEADLINE_EXCEEDED will show up if you e.g. timeout connecting to RE, so we
         // need to actually match on the message :(
-        err.code == TCode::DEADLINE_EXCEEDED && err.message.contains("Execution timed out")
+        if status.code != TCode::DEADLINE_EXCEEDED {
+            return None;
+        }
+        if status.message.contains("Execution timed out") {
+            return Some(requested);
+        }
+        let (_, after) = status.message.split_once(PLATFORM_MAX_PREFIX)?;
+        let platform_max = after
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|secs| secs.parse::<u64>().ok())
+            .map(Duration::from_secs);
+        Some(platform_max.map_or(requested, |max| max.min(requested)))
     }
 
     #[cfg(not(fbcode_build))]
     {
         // Not obvious what this looks like in the GRPC API.
-        let _ignored = err;
-        false
+        let _ignored = (status, requested);
+        None
     }
 }
 
@@ -678,6 +701,79 @@ mod tests {
             .await
             .continue_value(),
             Some(42),
+        );
+    }
+
+    #[cfg(fbcode_build)]
+    #[test]
+    fn test_enforced_timeout() {
+        let status = |code, message: &str| remote_execution::TStatus {
+            code,
+            message: message.to_owned(),
+            ..Default::default()
+        };
+        let secs = Duration::from_secs;
+        let worker = status(
+            TCode::DEADLINE_EXCEEDED,
+            "Execution timed out: Action timeout of 60s was reached",
+        );
+        let platform_max = status(
+            TCode::DEADLINE_EXCEEDED,
+            "Action execution at worker [::1]:19906 did not complete within max action timeout of 3600 seconds",
+        );
+
+        assert_eq!(
+            enforced_timeout(&worker, Some(secs(60))),
+            Some(secs(60)),
+            "the worker enforced the requested timeout"
+        );
+        assert_eq!(
+            enforced_timeout(&platform_max, Some(secs(4200))),
+            Some(secs(3600)),
+            "the platform's 3600s maximum cut short the 4200s we asked for"
+        );
+        assert_eq!(
+            enforced_timeout(&platform_max, Some(secs(600))),
+            Some(secs(600)),
+            "the platform maximum never reports more than the timeout we asked for"
+        );
+        assert_eq!(
+            enforced_timeout(
+                &status(
+                    TCode::DEADLINE_EXCEEDED,
+                    "did not complete within max action timeout of an hour",
+                ),
+                Some(secs(4200)),
+            ),
+            Some(secs(4200)),
+            "an unreadable maximum falls back to the timeout we asked for"
+        );
+        assert_eq!(
+            enforced_timeout(&platform_max, None),
+            None,
+            "without a requested timeout the status stays an error"
+        );
+        assert_eq!(
+            enforced_timeout(
+                &status(
+                    TCode::DEADLINE_EXCEEDED,
+                    "Deadline exceeded while connecting to RE"
+                ),
+                Some(secs(60)),
+            ),
+            None,
+            "a deadline on the RE call itself is not an action timeout"
+        );
+        assert_eq!(
+            enforced_timeout(
+                &status(
+                    TCode::UNAVAILABLE,
+                    "Execution timed out: Action timeout of 60s was reached"
+                ),
+                Some(secs(60)),
+            ),
+            None,
+            "only DEADLINE_EXCEEDED statuses are timeouts"
         );
     }
 }

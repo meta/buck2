@@ -6,5 +6,12 @@ buck2_core_tests(
     target_extra_attrs = {
         "test_agent_build": {"use_compiled_buck2_client_and_tpx": True},
         "test_agent_recursive_patterns": {"use_compiled_buck2_client_and_tpx": True},
+        "test_blocked_sigchld": {
+            "compatible_with": [
+                "ovr_config//os:linux",
+                "ovr_config//os:macos",
+            ],
+            "deps": ["fbsource//third-party/rust:nix"],
+        },
     },
 )

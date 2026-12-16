@@ -70,6 +70,11 @@ message KotlinExtraParams {
   // from compileTimeClasspathPaths which contains the full dep set during
   // library builds.
   repeated string applicabilityClasspath = 31;
+  // The jars that the applicabilityClasspath entries stand for, in the same
+  // order, when those entries are availability jars. The applicability plugin
+  // matches the compiler's binary class files against these. Empty when the
+  // entries are the jars themselves.
+  repeated string applicabilityClasspathOrigins = 43;
   // Records only directly-referenced classes in Kosabi source-only ABI dep
   // files, recursing into supertypes for the target's own supertype chain.
   bool shouldKosabiUseShallowClassUsage = 32;
@@ -80,6 +85,13 @@ message KotlinExtraParams {
   // `option=value` pairs passed to the K2 JVM ABI gen plugin of source-only ABI
   // actions, set by toolchain kill switches. Empty by default.
   repeated string kosabiJvmAbiGenOptions = 40;
+  // `option=value` pairs given to KSP in a source-only ABI action only, for the
+  // KSP processors the toolchain names (`source_only_abi_ksp_options`). Empty
+  // by default.
+  repeated string sourceOnlyAbiKspOptions = 41;
+  // `option=value` pairs given to KSP in a library action only, for the KSP
+  // processors the toolchain names (`library_ksp_options`). Empty by default.
+  repeated string libraryKspOptions = 42;
 
   // Turns off the K2 JVM ABI gen check that fails a source-only ABI whose kept
   // inline bodies name a class that only a Kosabi stub provides. Unset (false)

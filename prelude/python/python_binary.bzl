@@ -159,6 +159,7 @@ def python_executable(
 
     src_manifest = None
     bytecode_manifest = None
+    inplace_bytecode_manifest = None
 
     python_internal_tools = ctx.attrs._python_internal_tools[PythonInternalToolsInfo]
     for artifact in python_internal_tools.runtime_library[ArtifactGroupInfo].artifacts:
@@ -170,6 +171,8 @@ def python_executable(
         python_toolchain = ctx.attrs._python_toolchain[PythonToolchainInfo]
         if python_toolchain.pyc_compilation_enabled:
             bytecode_manifest = compile_manifests(ctx, [src_manifest])
+            if python_toolchain.checked_hash_bytecode:
+                inplace_bytecode_manifest = compile_manifests(ctx, [src_manifest], mode = "CHECKED_HASH")
 
     all_default_resources = {}
     all_standalone_resources = {}
@@ -207,6 +210,7 @@ def python_executable(
         standalone_resources = binary_standalone_resources,
         outplace_resources = binary_outplace_resources,
         bytecode = bytecode_manifest,
+        inplace_bytecode = inplace_bytecode_manifest,
         deps = python_deps,
         shared_libraries = shared_deps,
         native_deps = merge_native_deps(ctx, raw_deps, shared_deps = ctx.attrs.deps + preload_deps),
@@ -326,7 +330,7 @@ def _compute_pex_providers(
     # Only the binary's own attr enables analysis; libraries fall back to the toolchain's analyzer.
     analyzer_attr = getattr(ctx.attrs, "lazy_imports_analyzer", None)
     if analyzer_attr != None:
-        lazy_import_analysis_output = ctx.actions.declare_output("safer_lazy_imports/lazy-import-analysis.json", has_content_based_path = False)
+        lazy_import_analysis_output = ctx.actions.declare_output("safer_lazy_imports/lazy-import-analysis.msgpack", has_content_based_path = False)
         if getattr(ctx.attrs, "use_lifeguard_incremental", False):
             lazy_imports_analyzer = analyzer_attr[RunInfo]
             if library.lazy_imports_caches != None:
@@ -352,7 +356,7 @@ def _compute_pex_providers(
             )
         else:
             run_lazy_imports_analyzer(ctx, dbg_source_db.other_outputs, lazy_import_analysis_output, dbg_source_db_output)
-        extra_artifacts["safer_lazy_imports/lazy-import-analysis.json"] = lazy_import_analysis_output
+        extra_artifacts["safer_lazy_imports/lazy-import-analysis.msgpack"] = lazy_import_analysis_output
 
     extra_artifacts["sitecustomize.py"] = python_internal_tools.default_sitecustomize
 
@@ -444,7 +448,7 @@ def _compute_pex_providers(
             debuginfo_files.append((name + ".debuginfo", debuginfo))
         extensions = stripped_extensions
 
-    if late_build_info_patch != None:
+    if late_build_info_patch != None and ctx.attrs._restamp_exe_with_full_build_info:
         late_build_info_patch = _restamp_packaged_executable(ctx, shared_libs, late_build_info_patch)
 
     # Combine sources and extensions into a map of all modules.
@@ -742,6 +746,8 @@ def _restamp_executable(ctx: AnalysisContext, exe: Artifact, build_info_json: Ar
         ),
         category = "stamp_build_info",
         identifier = "restamp_python_exe",
+        local_only = True,  # Executing remotely would add a lot of writes since build info can be non-deterministic.
+        allow_cache_upload = False,
     )
     return stamped
 
@@ -1029,9 +1035,24 @@ python_binary = prelude_rule(
         | native_common.link_group_public_deps_label()
         | {
             "build_args": attrs.list(attrs.arg(), default = []),
-            "compile": attrs.option(attrs.bool(), default = None),
+            "compile": attrs.option(
+                attrs.bool(),
+                default = None,
+                doc = """
+                If `True`, the Python sources in the executable are compiled to bytecode when it is built, and
+                the bytecode files are packaged next to them. Has no effect with the `inplace` package style,
+                or with a Python toolchain that turns bytecode compilation off.
+            """,
+            ),
             "dummy_omnibus": attrs.option(attrs.dep(), default = None),
-            "extension": attrs.option(attrs.string(), default = None),
+            "extension": attrs.option(
+                attrs.string(),
+                default = None,
+                doc = """
+                The file extension of the executable, with its leading dot, for example `.par`. Defaults to the
+                extension that the Python toolchain sets.
+            """,
+            ),
             "prefer_stripped_native_objects": attrs.bool(default = False),
             "repl_main": attrs.option(attrs.string(), default = None),
             "repl_only_deps": attrs.list(attrs.dep(), default = []),

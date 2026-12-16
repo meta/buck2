@@ -11,3 +11,12 @@ prelude.python_bootstrap_binary(
     main = "typechecker.py",
     visibility = ["PUBLIC"],
 )
+
+prelude.python_test(
+    name = "test_typechecker",
+    srcs = [
+        "tests/test_typechecker.py",
+        "typechecker.py",
+    ],
+    base_module = "",
+)

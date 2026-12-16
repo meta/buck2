@@ -27,6 +27,7 @@ fbinit.workspace = true
 futures.workspace = true
 hex.workspace = true
 notify.workspace = true
+pagable.workspace = true
 regex.workspace = true
 serde.workspace = true
 tokio.workspace = true

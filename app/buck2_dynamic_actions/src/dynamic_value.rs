@@ -14,9 +14,6 @@ use allocative::Allocative;
 use buck2_build_api::dynamic_value::DynamicValue;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
@@ -36,28 +33,6 @@ pub struct StarlarkDynamicValue {
     #[starlark_pagable(pagable)]
     pub dynamic_value: DynamicValue,
 }
-
-starlark::methods_static!(DYNAMIC_VALUE_METHODS = dynamic_value_methods);
-
-#[starlark_value(type = "DynamicValue")]
-impl<'v> StarlarkValue<'v> for StarlarkDynamicValue {
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
-        self.dynamic_value.hash(hasher);
-    }
-
-    fn equals(&self, other: &Self) -> bool {
-        self.dynamic_value == other.dynamic_value
-    }
-
-    // used for docs of `DynamicValue`
-    fn get_methods() -> Option<&'static Methods> {
-        Some(DYNAMIC_VALUE_METHODS.methods())
-    }
-}
-
-#[starlark_module]
-#[starlark_types(StarlarkDynamicValue as DynamicValue)]
-pub fn register_dynamic_value(globals: &mut GlobalsBuilder) {}
 
 /// A value produced by a dynamic action that can be consumed by other dynamic actions.
 ///
@@ -99,5 +74,17 @@ pub fn register_dynamic_value(globals: &mut GlobalsBuilder) {}
 /// # Pass the DynamicValue to the consuming action
 /// ctx.actions.dynamic_output_new(_consume(v = dynamic_val, out = output.as_output()))
 /// ```
-#[starlark_module]
-fn dynamic_value_methods(builder: &mut MethodsBuilder) {}
+#[starlark_value(type = "DynamicValue")]
+impl<'v> StarlarkValue<'v> for StarlarkDynamicValue {
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.dynamic_value.hash(hasher);
+    }
+
+    fn equals(this: &Self, other: &Self) -> bool {
+        this.dynamic_value == other.dynamic_value
+    }
+}
+
+pub fn register_dynamic_value(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkDynamicValue>();
+}

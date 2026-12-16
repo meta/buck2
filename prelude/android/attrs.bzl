@@ -241,7 +241,7 @@ android_library(), android_resource(), cxx_library(), groovy_library(), java_lib
         ),
         "dex_compression": attrs.option(attrs.enum(DexStore), default = None, doc = ""),
         "disable_pre_dex": attrs.bool(default = False, doc = ""),
-        "duplicate_class_checker_enabled": attrs.bool(default = False, doc = ""),
+        "duplicate_class_checker_enabled": attrs.bool(default = True, doc = ""),
         "duplicate_resource_behavior": attrs.enum(
             DuplicateResourceBehaviour,
             default = "allow_by_default",
@@ -285,7 +285,7 @@ android_library(), android_resource(), cxx_library(), groovy_library(), java_lib
             key = attrs.string(),
             value = attrs.any(),
             default = {},
-            doc = "Insert values into the packaged AndroidManifest.xml file. Valid values are min_sdk_version, target_sdk_version, version_code, version_name, and debug_mode.",
+            doc = "Insert values into the packaged AndroidManifest.xml file. Valid values are min_sdk_version, target_sdk_version, version_code, version_name, debug_mode, namespace, and application_id. When the `manifest_skeleton` declares no `<uses-sdk>` versions, the manifest merger checks the libraries' manifests against min_sdk_version and target_sdk_version, as Gradle does with minSdk and targetSdk. namespace is the package of the merged manifest, and so of the app's R class, as Gradle's namespace is; the `manifest_skeleton` then needs no `package` attribute. application_id replaces that package as Gradle's applicationId does: the app is installed as it and `${applicationId}` in manifests becomes it, while class names in the manifest and the R class stay in the namespace.",
         ),
         "manifest_skeleton": attrs.option(
             attrs.one_of(attrs.transition_dep(cfg = cpu_transition), attrs.source()),

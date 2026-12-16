@@ -20,7 +20,7 @@ pub struct AgentInteractive {
     #[setting(
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     enabled: Option<bool>,
     /// Guards `buck2 killall`, which discards every daemon's state and can
@@ -28,7 +28,7 @@ pub struct AgentInteractive {
     #[setting(
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings),
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings),
         accessor = killall_switch
     )]
     killall_enabled: Option<bool>,
@@ -37,7 +37,7 @@ pub struct AgentInteractive {
     #[setting(
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings),
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings),
         accessor = clean_switch
     )]
     clean_enabled: Option<bool>,
@@ -46,7 +46,7 @@ pub struct AgentInteractive {
     #[setting(
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings),
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings),
         accessor = new_isolation_dir_switch
     )]
     new_isolation_dir_enabled: Option<bool>,

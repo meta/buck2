@@ -16,7 +16,7 @@
 //! justified by the recorded history, and this mode reaches states an honest environment never
 //! produces. The second is an honest environment: injected leaves, computed keys with fixed deps
 //! and a deterministic value function, driven the way dice's worker drives the core (lookup,
-//! re-establish the candidate or compute bottom-up, write). Besides soundness it checks
+//! re-establish an offered certificate or compute bottom-up, write). Besides soundness it checks
 //! from-scratch consistency (§3.4), that a write at a head attaches, and that a commit leaves
 //! keys outside the changed keys' support valid.
 //!
@@ -89,6 +89,17 @@ fn seed() -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0x5eed)
+}
+
+fn ops_count() -> usize {
+    // Interpreted, a case takes tens of seconds: keep the miri run well under its timeout.
+    if cfg!(miri) { 24 } else { 60 }
+}
+
+/// How often the full-oracle sweep runs. It is the costliest step, so run it less often when
+/// interpreted. The final sweep always runs.
+fn check_every() -> usize {
+    if cfg!(miri) { 24 } else { 8 }
 }
 
 fn injected(i: usize) -> Key {
@@ -213,6 +224,15 @@ impl Run {
         self.model.record_write(cert);
     }
 
+    /// Moves the premises of every certificate the state retains to another allocation. The
+    /// oracle is told nothing: no fact changes.
+    fn reallocate_premises(&mut self) {
+        for key in (0..KEYS).map(any_key) {
+            self.state.reallocate_premises(key, Clone::clone);
+        }
+        self.state.check_invariants();
+    }
+
     /// Soundness of one lookup against the judgment.
     fn check_lookup(&self, key: Key, v: Version) {
         if let Some(revision) = self.state.lookup(key, v).valid_revision() {
@@ -281,6 +301,7 @@ enum Op {
         branch: usize,
     },
     NewRoot,
+    ReallocatePremises,
 }
 
 fn gen_ops(rng: &mut Rng, count: usize) -> Vec<Op> {
@@ -316,11 +337,12 @@ fn gen_ops(rng: &mut Rng, count: usize) -> Vec<Op> {
                     .collect(),
                 epsilon: rng.below(4),
             },
-            72..=95 => Op::Lookup {
+            72..=93 => Op::Lookup {
                 key: rng.below(KEYS),
                 branch: rng.below(MAX_BRANCHES),
                 seq: rng.below(16),
             },
+            94..=95 => Op::ReallocatePremises,
             _ => Op::Delete {
                 branch: rng.below(MAX_BRANCHES),
             },
@@ -394,8 +416,9 @@ fn run_ops(_seed: u64, ops: &[Op]) {
                     run.new_root();
                 }
             }
+            Op::ReallocatePremises => run.reallocate_premises(),
         }
-        if i % 8 == 7 {
+        if i % check_every() == check_every() - 1 {
             run.check_everything();
         }
     }
@@ -580,21 +603,22 @@ impl Honest {
             (key.index as usize) >= INJECTED,
             "injected {key:?} is unknown at {v}"
         );
-        let (candidate, epsilon) = match self.run.state.lookup(key, v) {
-            crate::Lookup::Unknown {
-                candidate, epsilon, ..
-            } => (candidate.cloned(), epsilon),
+        let (certs, epsilon) = match self.run.state.lookup(key, v) {
+            crate::Lookup::Unknown { certs, epsilon, .. } => {
+                (certs.into_iter().cloned().collect::<Vec<_>>(), epsilon)
+            }
             crate::Lookup::Valid { .. } => unreachable!(),
         };
-        if let Some(candidate) = candidate
-            && candidate.epsilon == epsilon
-        {
-            let premises: Vec<Premise> = candidate.premises().collect();
+        for cert in certs {
+            if cert.epsilon != epsilon {
+                continue;
+            }
+            let premises: Vec<Premise> = cert.premises().collect();
             let holds = premises.iter().all(|p| self.ensure(p.key, v) == p.revision);
             if holds {
-                self.run.write(&candidate);
-                self.check_attached_if_head(key, v, candidate.revision);
-                return candidate.revision;
+                self.run.write(&cert);
+                self.check_attached_if_head(key, v, cert.revision);
+                return cert.revision;
             }
         }
         let deps = self.deps[key.index as usize].clone();
@@ -745,7 +769,7 @@ fn run_honest_ops(seed: u64, ops: &[HonestOp]) {
                 }
             }
         }
-        if i % 8 == 7 {
+        if i % check_every() == check_every() - 1 {
             honest.run.check_everything();
         }
     }
@@ -783,7 +807,7 @@ fn fuzz<O: Clone + Debug>(name: &str, generate: fn(&mut Rng, usize) -> Vec<O>, r
     for case in 0..cases() {
         let case_seed = seed.wrapping_add(case);
         let mut rng = Rng::new(case_seed);
-        let ops = generate(&mut rng, 60);
+        let ops = generate(&mut rng, ops_count());
         if fails(case_seed, &ops, run) {
             let quiet = std::panic::take_hook();
             std::panic::set_hook(Box::new(|_| {}));

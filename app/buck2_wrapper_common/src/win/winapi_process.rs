@@ -16,12 +16,16 @@ use std::time::Duration;
 use buck2_error::BuckErrorContext;
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Foundation::STILL_ACTIVE;
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::GetProcessTimes;
 use windows_sys::Win32::System::Threading::OpenProcess;
 use windows_sys::Win32::System::Threading::PROCESS_QUERY_INFORMATION;
+use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
 use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;
 use windows_sys::Win32::System::Threading::TerminateProcess;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use crate::pid::Pid;
 use crate::win::winapi_handle::WinapiHandle;
@@ -36,6 +40,12 @@ impl WinapiProcessHandle {
     /// Open a process handle to query. `None` if process doesn't exist.
     pub(crate) fn open_for_info(pid: Pid) -> Option<WinapiProcessHandle> {
         WinapiProcessHandle::open_impl(pid, PROCESS_QUERY_INFORMATION)
+    }
+
+    /// Open a process handle to ask whether the process has ended. `None` if process doesn't
+    /// exist.
+    pub(crate) fn open_for_wait(pid: Pid) -> Option<WinapiProcessHandle> {
+        WinapiProcessHandle::open_impl(pid, PROCESS_SYNCHRONIZE)
     }
 
     /// Open a process handle to terminate. `None` if process doesn't exist.
@@ -122,5 +132,18 @@ impl WinapiProcessHandle {
 
     pub(crate) fn has_exited(&self) -> buck2_error::Result<bool> {
         Ok(self.exit_code()?.is_some())
+    }
+
+    /// Whether the process has ended. Unlike its exit code, this tells a process that is running
+    /// from one that exited with the code that Windows gives for a running process. The handle
+    /// must be one to wait on.
+    pub(crate) fn has_ended(&self) -> buck2_error::Result<bool> {
+        // SAFETY: The handle is open.
+        match unsafe { WaitForSingleObject(self.handle.handle(), 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(io::Error::last_os_error())
+                .with_buck_error_context(|| format!("Failed to wait for pid {}", self.pid)),
+        }
     }
 }

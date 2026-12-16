@@ -102,3 +102,14 @@ prelude.python_test(
     },
     base_module = "",
 )
+
+prelude.python_test(
+    name = "sitecustomize_test",
+    srcs = {
+        "tests/sitecustomize_test.py": "tests/sitecustomize_test.py",
+    },
+    base_module = "",
+    resources = {
+        "tests/sitecustomize.py.src": "sitecustomize.py",
+    },
+)

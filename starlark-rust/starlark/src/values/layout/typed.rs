@@ -55,6 +55,7 @@ use crate::values::Tracer;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::layout::avalue::AValue;
 use crate::values::layout::avalue::AValueImpl;
 use crate::values::layout::heap::repr::AValueRepr;
@@ -298,7 +299,7 @@ impl<'v, T: StarlarkValue<'v>> FrozenValueTyped<'v, T> {
         value.downcast_ref_err::<T>()?;
         if !value.is_frozen() {
             return Err(crate::Error::new_value(NotFrozenError {
-                expected: T::get_type_starlark_repr(),
+                expected: T::Type::starlark_type_repr(),
                 value: value.to_string_for_type_error(),
             }));
         }
@@ -379,8 +380,8 @@ where
     type Error = Infallible;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, T>, get: ValueTyped<'v, T>) -> Result<Self, Infallible> {
-        Ok(get)
+    fn unpack(read: ValueOfAndGet<'v, T>) -> Result<Self, Infallible> {
+        Ok(read.get())
     }
 }
 

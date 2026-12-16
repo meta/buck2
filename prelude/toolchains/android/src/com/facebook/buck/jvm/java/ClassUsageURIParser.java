@@ -36,6 +36,22 @@ public class ClassUsageURIParser {
 
   private final Map<Path, Set<Path>> resultBuilder = new HashMap<>();
 
+  private final boolean keepLocalAndAnonymousClasses;
+
+  /** Creates a parser that drops local and anonymous classes, as javac's reports need. */
+  public ClassUsageURIParser() {
+    this(false);
+  }
+
+  /**
+   * @param keepLocalAndAnonymousClasses keep local and anonymous classes. A Kotlin caller copies
+   *     the anonymous objects of an inline function's body into its own bytecode, so a report that
+   *     names them on purpose must keep them.
+   */
+  public ClassUsageURIParser(boolean keepLocalAndAnonymousClasses) {
+    this.keepLocalAndAnonymousClasses = keepLocalAndAnonymousClasses;
+  }
+
   /**
    * Returns a map from JAR path on disk to .class file paths within the jar for any classes that
    * were used, and the count for how often those classes were read.
@@ -57,9 +73,9 @@ public class ClassUsageURIParser {
     String[] split = jarUriSchemeSpecificPart.split("!/");
     Preconditions.checkState(split.length == 2);
 
-    if (isLocalOrAnonymousClass(split[1])) {
-      // The compiler reads local and anonymous classes because of the naive way in which it
-      // completes the enclosing class, but changes to them can't affect compilation of dependent
+    if (!keepLocalAndAnonymousClasses && isLocalOrAnonymousClass(split[1])) {
+      // javac reads local and anonymous classes because of the naive way in which it completes
+      // the enclosing class, but changes to them can't affect compilation of dependent Java
       // classes so we don't need to consider them "used".
       return;
     }

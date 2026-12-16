@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use egui_extras::Column;
 use egui_extras::TableBuilder;
 
+use super::colors;
+use super::looks;
 use crate::analyses::Columns;
 use crate::analyses::fmt_bytes_f;
 use crate::config;
@@ -29,11 +31,174 @@ pub fn fail_color() -> egui::Color32 {
     config::ui_color(config::UI_FAILURE)
 }
 
+/// How tall a tile is: its name, and two lines under it.
+const TILE_HEIGHT: f32 = 68.0;
+
+/// What a tile is painted in: its fill, the ink of its name, and the ink of the lines under
+/// it. The fill is the same at rest, under the pointer and pressed, so that both inks stay
+/// readable on it; the outline is what changes.
+fn tile_colors(visuals: &egui::Visuals) -> (egui::Color32, egui::Color32, egui::Color32) {
+    (
+        visuals.extreme_bg_color,
+        visuals.strong_text_color(),
+        visuals.text_color(),
+    )
+}
+
+/// A large button for one of the things a page offers to begin with: its `name`, and under it
+/// up to two lines that say what it does or what it would open: what is cut off there is said
+/// in full to whoever rests the pointer on it. It is `width` wide. A screen
+/// reader, and a test, know it by its name, and have what it says as its value.
+pub fn tile(
+    ui: &mut egui::Ui,
+    name: &str,
+    says: &str,
+    enabled: bool,
+    width: f32,
+) -> egui::Response {
+    // Allocated in `ui` itself, and not in a scope of its own: in a row that wraps, a scope
+    // would wrap inside itself, and push the row past the edge of the window.
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, TILE_HEIGHT), sense);
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name);
+        info.current_text_value = Some(says.to_owned());
+        info
+    });
+    let mut cut = false;
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.visuals();
+        let (fill, name_ink, says_ink) = tile_colors(visuals);
+        let look = ui.style().interact(&response);
+        // a button at rest has no outline, and a tile is told from the page by one
+        let outline = if enabled && look.bg_stroke.width > 0.0 {
+            look.bg_stroke
+        } else {
+            visuals.widgets.noninteractive.bg_stroke
+        };
+        let mut painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        if !enabled {
+            painter.multiply_opacity(visuals.disabled_alpha());
+        }
+        painter.rect(
+            rect,
+            look.corner_radius,
+            fill,
+            outline,
+            egui::StrokeKind::Inside,
+        );
+        let inside = rect.shrink2(egui::vec2(12.0, 9.0));
+        painter.text(
+            inside.left_top(),
+            egui::Align2::LEFT_TOP,
+            name,
+            egui::FontId::proportional(14.0),
+            name_ink,
+        );
+        let mut job = egui::text::LayoutJob::simple(
+            says.to_owned(),
+            egui::FontId::proportional(11.5),
+            says_ink,
+            inside.width(),
+        );
+        // what does not fit in two lines ends in an ellipsis
+        job.wrap.max_rows = 2;
+        let galley = painter.layout_job(job);
+        cut = galley.elided;
+        painter.galley(inside.left_top() + egui::vec2(0.0, 20.0), galley, says_ink);
+    }
+    // the words that were cut off are there for whoever rests the pointer on the tile
+    let response = if cut {
+        response.on_hover_text(says)
+    } else {
+        response
+    };
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// A chip: a few words on a ground of their own, `fill`, in black or white, whichever is
+/// read more easily on it.
+pub fn chip(text: impl Into<String>, fill: egui::Color32) -> egui::RichText {
+    egui::RichText::new(text)
+        .background_color(fill)
+        .color(config::black_or_white_on(fill))
+        .size(10.0)
+}
+
+/// How wide the box of an [`info`] is before its words wrap, in points. In a window with less
+/// room than this, the box is as wide as the window.
+const INFO_WIDTH: f32 = 420.0;
+
+/// An "i" in a circle, to set after a label: a press shows `says`, what the label means, in a
+/// box that stays up until a press elsewhere. A screen reader, and a test, know it as "About"
+/// and then `about`. It is for what a reader needs once. Words that show only while the
+/// pointer rests on a label are found by chance, and get in the way of whoever knows them.
+///
+/// `about` is also what tells it from the other parts of `ui`: no two in one `ui` are about the
+/// same thing.
+pub fn info(ui: &mut egui::Ui, about: &str, says: &str) -> egui::Response {
+    let side = ui.text_style_height(&egui::TextStyle::Body);
+    let size = egui::Vec2::splat(side);
+    let (_, space) = ui.allocate_space(size);
+    let rect = ui.layout().align_size_within_rect(size, space);
+    // Known by what it is about, and not by how many parts `ui` draws before it: its box
+    // stays open while those come and go.
+    let id = ui.id().with(("info", about));
+    let response = ui.interact(space, id, egui::Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, format!("About {about}"))
+    });
+    if ui.is_rect_visible(rect) {
+        // fainter than the label it follows, until the pointer is on it
+        let ink = if response.hovered() || response.has_focus() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let painter = ui.painter();
+        painter.circle_stroke(rect.center(), side / 2.0 - 1.5, egui::Stroke::new(1.0, ink));
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "i",
+            egui::FontId::proportional(side * 0.62),
+            ink,
+        );
+    }
+    // A press in another window of the program's is not seen here. This window loses the
+    // focus by it.
+    let lost_focus = |event: &egui::Event| matches!(event, egui::Event::WindowFocused(false));
+    if ui.input(|i| i.events.iter().any(lost_focus)) {
+        egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&response));
+    }
+    egui::Popup::menu(&response)
+        // a menu's own layout stretches the words of a wrapped line to both edges
+        .layout(egui::Layout::top_down(egui::Align::Min))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            // the box is the words and a margin around them
+            let margin = egui::Frame::popup(ui.style()).total_margin().sum().x;
+            let room = ui.ctx().content_rect().width() - margin;
+            ui.set_max_width(INFO_WIDTH.min(room));
+            ui.label(says);
+        });
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Diagonal hatching over a filled rect. Callers supply an explicit legend:
 /// the counter view marks missing measurements; the observed-activity view
 /// marks a canceled state with recorded boundaries (not unmeasured time).
 pub fn hatch(p: &egui::Painter, r: egui::Rect) {
-    let stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(0x70));
+    let stroke = egui::Stroke::new(1.0, colors::HATCH);
     let mut x = r.left() - r.height();
     while x < r.right() {
         let a = egui::pos2(x.max(r.left()), r.bottom() - (r.left() - x).max(0.0));
@@ -72,7 +237,11 @@ pub fn popup(
         let v = i.viewport();
         (v.inner_rect, v.fullscreen.unwrap_or(false))
     });
-    let native = native && !root_fullscreen;
+    // A window that a program can drive draws its popups inside itself too: the program is
+    // told of what is inside the window, and of nothing else. Once no program can, they are
+    // windows of their own again.
+    let driven = super::driver::can_be_driven(ctx);
+    let native = native && !root_fullscreen && !driven;
     let gen_id = egui::Id::new(("popup_gen", key));
     let generation: u64 = ctx.data(|d| d.get_temp(gen_id).unwrap_or(0));
     let placed_id = egui::Id::new(("popup_placed", key, generation));
@@ -123,9 +292,9 @@ pub fn popup(
                 ctx.data_mut(|d| d.insert_temp(gen_id, generation + 1));
             }
             if !ctx.egui_wants_keyboard_input()
-                && ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::Escape))
+                && ctx.input(|i| super::keys::ViewAct::CloseEveryPopup.is_pressed(i))
             {
-                ctx.data_mut(|d| d.insert_temp(close_all_req_id(), true));
+                ask_close_all(ctx);
             }
         });
     } else {
@@ -139,11 +308,27 @@ pub fn popup(
             .open(open)
             .default_width(size[0])
             .vscroll(true);
-        // Keep the detail lanes, overview footer, and CP controls visible
-        // on first open in embedded/fullscreen mode as in native mode.
+        // The popups a program opens are for someone to look at: each first appears clear of
+        // the menu bar and of the one before it, as the native ones do.
+        let window = if driven {
+            let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO);
+            window.default_pos(cascade_pos(ctx, key, Some(whole)))
+        } else {
+            window
+        };
+        // Keep the detail lanes, overview footer, CP controls, a help
+        // page's first screen, the button that starts a run, the one
+        // that saves the preferences and the cascade's rows visible on
+        // first open in embedded/fullscreen mode as in native mode.
         let window = if matches!(
             key,
-            "detail" | "Build overview" | "Critical path (dependency graph)"
+            "detail"
+                | "Build overview"
+                | "Critical path (dependency graph)"
+                | "Help"
+                | super::rerun_ui::TITLE
+                | super::prefs_ui::TITLE
+                | super::cascade::TITLE
         ) {
             window.default_height(size[1])
         } else {
@@ -157,6 +342,11 @@ pub fn popup(
 /// while it is in front, so the root viewport never sees the press.
 fn close_all_req_id() -> egui::Id {
     egui::Id::new("close_all_popups")
+}
+
+/// Asks for every popup to be closed: the window does it the next time it is drawn.
+pub fn ask_close_all(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(close_all_req_id(), true));
 }
 
 /// Takes the pending "close every popup" request, if one was raised.
@@ -260,22 +450,26 @@ pub struct TRow {
     pub hover: Option<String>,
 }
 
-/// Row indices in display order. A column that has no numeric key is
-/// `NaN` in every row and sorts by its displayed text; a key that is
+/// Indices of `rows` in display order by one column, given each row's
+/// displayed text and numeric key in it. A column that has no numeric key
+/// is `NaN` in every row and sorts by its displayed text; a key that is
 /// `NaN` in only some rows has no place in that column's numeric order,
 /// so it sorts to the end. Keeping those two cases apart is what makes
 /// the comparison transitive: mixing them would let `a < b`, `b < c` and
 /// `c < a` all hold at once, which `sort_by` treats as a caller bug.
-fn row_order(rows: &[TRow], (col, desc): (u8, bool)) -> Vec<usize> {
-    let cell = |r: &TRow| r.cells.get(col as usize).cloned().unwrap_or_default();
+pub(super) fn order_by<T>(
+    rows: &[T],
+    desc: bool,
+    text: impl Fn(&T) -> &str,
+    key: impl Fn(&T) -> f64,
+) -> Vec<usize> {
     let mut order: Vec<usize> = (0..rows.len()).collect();
     order.sort_by(|&a, &b| {
         let (ra, rb) = (&rows[a], &rows[b]);
-        let ka = ra.keys.get(col as usize).copied().unwrap_or(f64::NAN);
-        let kb = rb.keys.get(col as usize).copied().unwrap_or(f64::NAN);
+        let (ka, kb) = (key(ra), key(rb));
         let o = match (ka.is_nan(), kb.is_nan()) {
             (false, false) => ka.total_cmp(&kb),
-            (true, true) => cell(ra).cmp(&cell(rb)),
+            (true, true) => text(ra).cmp(text(rb)),
             // Not reversed: unrankable rows stay at the end in both directions.
             (true, false) => return Ordering::Greater,
             (false, true) => return Ordering::Less,
@@ -283,6 +477,16 @@ fn row_order(rows: &[TRow], (col, desc): (u8, bool)) -> Vec<usize> {
         if desc { o.reverse() } else { o }
     });
     order
+}
+
+/// Row indices in display order.
+fn row_order(rows: &[TRow], (col, desc): (u8, bool)) -> Vec<usize> {
+    order_by(
+        rows,
+        desc,
+        |r| r.cells.get(col as usize).map_or("", String::as_str),
+        |r| r.keys.get(col as usize).copied().unwrap_or(f64::NAN),
+    )
 }
 
 pub fn draw_tbl(
@@ -532,9 +736,16 @@ pub fn act_table(
             });
         }
     };
+    // a failed action's name is in the failure color, as an ink on what its row is filled with
+    let failure = [
+        looks::Row::Plain,
+        looks::Row::UnderPointer,
+        looks::Row::Selected,
+    ]
+    .map(|row| (row, row.failure(ui)));
     // Both table layouts use exactly the same cell values, accessibility,
     // hover explanations and action identity. Only their geometry differs.
-    let cells = |pos: usize, clipped: bool| {
+    let cells = |pos: usize, clipped: bool, row: looks::Row| {
         let idx = items[pos];
         let a = tr.acts[idx];
         let label =
@@ -604,8 +815,10 @@ pub fn act_table(
         }
         let name = &tr.names[a.name as usize];
         let mut text = egui::RichText::new(name).monospace().size(11.0);
-        if a.flags & F_FAILED != 0 {
-            text = text.color(fail_color());
+        if a.flags & F_FAILED != 0
+            && let Some((_, failure)) = failure.iter().find(|(filled, _)| *filled == row)
+        {
+            text = text.color(*failure);
         }
         cells.push(ActionCell {
             label: if clipped {
@@ -633,6 +846,7 @@ pub fn act_table(
         let header_height = ui.text_style_height(&egui::TextStyle::Body);
         let row_height = ui.fonts_mut(|fonts| fonts.row_height(&egui::FontId::monospace(11.0)));
         let body_height = (max_height - header_height - ui.spacing().item_spacing.y).max(0.0);
+        let under_pointer = looks::RowUnderPointer::of(ui, egui::Id::new((id, "bounded")));
         let mut table = TableBuilder::new(ui)
             .id_salt((id, "bounded"))
             .striped(true)
@@ -660,7 +874,8 @@ pub fn act_table(
                     let idx = items[pos];
                     let is_selected = selected == Some(idx);
                     row.set_selected(is_selected);
-                    for cell in cells(pos, true) {
+                    let filled = looks::Row::of(is_selected, under_pointer.is(row.index()));
+                    for cell in cells(pos, true, filled) {
                         row.col(|ui| {
                             if is_selected {
                                 ui.visuals_mut().override_text_color =
@@ -670,6 +885,7 @@ pub fn act_table(
                             accept_click(idx, response);
                         });
                     }
+                    under_pointer.drew(row.index(), &row.response());
                     accept_click(idx, row.response());
                 });
             });
@@ -710,7 +926,9 @@ pub fn act_table(
                             Some(ui.visuals().selection.stroke.color);
                     }
                     let mut response: Option<egui::Response> = None;
-                    for cell in cells(pos, virtualized) {
+                    // a grid fills no row for the pointer
+                    let filled = looks::Row::of(is_selected, false);
+                    for cell in cells(pos, virtualized, filled) {
                         let cell = cell.show(ui, selected.map(|_| is_selected));
                         response = Some(match response {
                             Some(previous) => previous.union(cell),
@@ -746,6 +964,155 @@ pub fn act_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window of its own is made by [`popup`], which gives every one of them the same
+    /// title bar, the same place among the others and the same way to close.
+    #[test]
+    fn a_window_of_its_own_is_made_by_popup() {
+        /// How a window is made, or a box that lies over the window as one does.
+        const MAKES_A_WINDOW: [&str; 5] = [
+            "Window::new(",
+            "show_viewport_immediate(",
+            "show_viewport_deferred(",
+            "Area::new(",
+            "Modal::new(",
+        ];
+        /// Every place in the window's code that makes one: the file, how, how many times,
+        /// and what it is. In this file that is `popup` and the one menu; anywhere else it
+        /// is something that is no window to keep.
+        const KNOWN: &[(&str, &str, usize, &str)] = &[
+            (
+                "gui.rs",
+                "Area::new(",
+                2,
+                "The box that Find types into, which lies over the timeline while it is used, \
+                 and the message that goes away by itself. Neither has a title bar or a place \
+                 among the windows.",
+            ),
+            (
+                "gui/driver.rs",
+                "Area::new(",
+                2,
+                "The strip that says a program can drive the window, and a note that a program \
+                 leaves. Both lie over whatever the window shows, popups included, and neither \
+                 is a window: the strip stays where it is, and a press takes a note away.",
+            ),
+            (
+                "gui/open.rs",
+                "Window::new(",
+                1,
+                "The notice that a failed Open leaves over the command on screen. It is no \
+                 window to keep: it has one thing to say, and a button that takes it away.",
+            ),
+            (
+                "gui/widgets.rs",
+                "Window::new(",
+                1,
+                "`popup`, for a window that is drawn inside the main window.",
+            ),
+            (
+                "gui/widgets.rs",
+                "show_viewport_immediate(",
+                1,
+                "`popup`, for a window of its own.",
+            ),
+            (
+                "gui/widgets.rs",
+                "Area::new(",
+                1,
+                "`ctx_menu`, the menu that a right click opens where the pointer is.",
+            ),
+        ];
+        // no file is left out: this one is counted too
+        let mut found: Vec<(&str, &str, usize)> = MAKES_A_WINDOW
+            .iter()
+            .flat_map(|made| {
+                crate::gui::scanned::written_outside("", made)
+                    .into_iter()
+                    .map(|(file, times)| (file, *made, times))
+            })
+            .collect();
+        found.sort();
+        let mut known: Vec<(&str, &str, usize)> = KNOWN
+            .iter()
+            .map(|(file, made, times, _)| (*file, *made, *times))
+            .collect();
+        known.sort();
+        assert_eq!(
+            found, known,
+            "The window's code makes a window of its own here, or a box over the window, or \
+             no longer does. A window is made with `widgets::popup`, so that every window has \
+             the same title bar, opens clear of the others and closes with them. What is not \
+             such a window is listed in `KNOWN`, with what it is."
+        );
+        assert!(
+            KNOWN.iter().all(|(_, _, _, what)| !what.is_empty()),
+            "each known place says what it is"
+        );
+    }
+
+    #[test]
+    fn a_tiles_text_is_readable_on_it_in_both_themes() {
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+            let (fill, name, says) = tile_colors(&visuals);
+            assert!(
+                config::contrast(name, fill) >= 7.0,
+                "the name on a tile, dark mode {}",
+                visuals.dark_mode
+            );
+            assert!(
+                config::contrast(says, fill) >= 4.5,
+                "the lines under the name, dark mode {}: {}",
+                visuals.dark_mode,
+                config::contrast(says, fill)
+            );
+        }
+    }
+
+    /// Draws three tiles, each 200 wide, in a row that wraps, in a window 500 wide. Returns
+    /// where each tile is and whether it takes a press.
+    fn three_tiles(enabled: bool) -> Vec<(egui::Rect, bool)> {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut tiles = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for name in ["one", "two", "three"] {
+                        let tile = tile(ui, name, "what it does", enabled, 200.0);
+                        tiles.push((tile.rect, tile.sense.senses_click()));
+                    }
+                });
+            });
+        });
+        out.textures_delta.clear();
+        tiles
+    }
+
+    #[test]
+    fn tiles_in_a_row_that_wraps_stay_inside_the_window() {
+        let tiles = three_tiles(true);
+        let [(one, _), (two, _), (three, _)] = tiles[..] else {
+            panic!("three tiles: {tiles:?}");
+        };
+        assert_eq!(one.top(), two.top(), "two fit side by side");
+        assert!(three.top() >= one.bottom(), "the third starts a new row");
+        assert_eq!(three.left(), one.left(), "at the left edge");
+        assert!(
+            tiles.iter().all(|(tile, _)| tile.right() <= 500.0),
+            "{tiles:?}"
+        );
+    }
+
+    #[test]
+    fn a_tile_that_is_off_takes_no_press() {
+        assert!(three_tiles(true).iter().all(|(_, pressed)| *pressed));
+        assert!(three_tiles(false).iter().all(|(_, pressed)| !*pressed));
+    }
 
     #[test]
     fn action_start_uses_the_command_origin_not_first_action() {

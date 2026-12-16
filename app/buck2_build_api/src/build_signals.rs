@@ -20,6 +20,7 @@ use buck2_core::package::PackageLabel;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
 use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
 use buck2_events::span::SpanId;
+use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_util::late_binding::LateBinding;
 use dice::ActivationTracker;
 use dice::UserComputationData;
@@ -59,6 +60,7 @@ pub trait BuildSignals: Send + Sync + 'static {
     fn final_materialization(
         &self,
         artifact: BuildArtifact,
+        projected_path: &ForwardRelativePath,
         from_group: ArtifactGroup,
         duration: NodeDuration,
         span_id: Option<SpanId>,

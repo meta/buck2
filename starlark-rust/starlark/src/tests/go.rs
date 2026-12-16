@@ -49,7 +49,8 @@ fn test_go() {
     assert.conformance_except(
         test_case!("assign.star"),
         &[
-            "hasfields()", // Not sure what this is, but we don't support
+            // `hasfields()` is an empty struct here, and the fields of a struct cannot be set
+            "hasfields()",
         ],
     );
     // Skip benchmark.star, for benchmarking not testing
@@ -58,85 +59,64 @@ fn test_go() {
         test_case!("builtin.star"),
         &[
             "[] not in {123: \"\"}", // We disagree, see test_not_in_unhashable
-            // Set, unsupported
-            "set(",
-            "(myset)",
-            "(myset,",
-            // Has fields, unsupported
-            "hasfields()",
-            "(hf)",
-            "(hf,",
-            "(hf,",
+            // A set has more methods than `union`
+            "dir(myset)",
+            // A method prints as its name
+            "str(getattr(myset, \"union\"))",
+            // `hasfields()` is an empty struct here, and the fields of a struct cannot be set
             "hf.",
+            "asserts.true(hasattr(hf, \"x\"))",
+            "asserts.eq(getattr(hf, \"x\"), ",
             "(setfield,",
             // test_in_range
             "True in range(3)",
             "\"one\" in range(10)",
-            // We added copy, which throws off the assert
-            "dir({})[:3]",
-            "dir([])[:3]",
-            // We do not support range to `i32::MAX` on 32 bit.
-            "range(0x7fffffff)",
         ],
     ));
     assert.conformance(test_case!("control.star"));
-    assert.conformance_except(
-        &ignore_bad_lines(
-            test_case!("dict.star"),
-            &[
-                "unknown binary op: dict \\\\+ dict",   // We support {} + {}
-                "cannot insert into frozen hash table", // We don't actually have freeze
-                "cannot clear frozen hash table",
-                "asserts.eq(a, 1)", // End of the test above
-                "asserts.eq(x, {1: 2, 2: 4, 0: 2})",
-                "x9a", // Starlark spec does not allow test list in index expression
-            ],
-        ),
+    assert.conformance(&ignore_bad_lines(
+        test_case!("dict.star"),
         &[
-            "Verify position of an \"unhashable key\"", // FIXME: We should give a better error message
-            "Verify position of a \"duplicate key\"",   // FIXME: Give a better line number
-            "Verify position of an \"unhashable key\"", // FIXME: we should do better
+            // `freeze` does nothing here
+            "cannot insert into frozen hash table",
+            "cannot clear frozen hash table",
+            // We do not take an unparenthesized tuple as the index of an assignment
+            "x9a",
         ],
-    );
-    assert.conformance_except(
-        &ignore_bad_lines(
-            test_case!("set.star"),
-            &[
-                "cannot insert into frozen hash table", // We don't actually have freeze
-                "cannot clear frozen hash table",
-                "discard: cannot delete from frozen hash table",
-            ],
-        ),
-        &[],
-    );
+    ));
+    assert.conformance(&ignore_bad_lines(
+        test_case!("set.star"),
+        &[
+            // `freeze` does nothing here
+            "cannot insert into frozen hash table",
+            "cannot clear frozen hash table",
+            "discard: cannot delete from frozen hash table",
+        ],
+    ));
 
     assert.conformance(test_case!("float.star"));
     assert.conformance(&ignore_bad_lines(
         test_case!("function.star"),
         &[
-            "eq(str",             // We render function names differently
-            "frozen list",        // Our freeze does nothing
-            "called recursively", // We allow recursion
-            "hf",                 // We don't support hasfield
+            "frozen list", // `freeze` does nothing here
+            // `hasfields()` is an empty struct here, and the fields of a struct cannot be set
+            "hf",
         ],
     ));
     // Skip int.star, a lot of bit mask stuff, floats and int's outside our range
     // Skip list.star, our strings disagree about whether they are lists of codepoints or lists of 1-char strings
-    assert.conformance_except(
-        &ignore_bad_lines(
-            test_case!("misc.star"),
-            &[
-                "'<built-in function freeze>'", // Different display of functions
-            ],
-        ),
+    assert.conformance(&ignore_bad_lines(
+        test_case!("misc.star"),
         &[
-            "cyclic data structures", // We overflow on some of these
+            "'<built-in function freeze>'", // Different display of functions
+            // A value is equal to itself without being looked into
+            "lambda: cyclic == cyclic",
+            "cyclic5 == cyclic5",
         ],
-    );
+    ));
     // Skip module.star, we don't support modules
     // Skip paths.star, a path support library, not tests
     // Skip recursion.star, we don't support `while` loops, which is what this mostly tests
-    // Skip set.star, we don't support set
     // Skip string.star, our String's are fundamentally different
     assert.conformance(&ignore_bad_lines(
         test_case!("tuple.star"),

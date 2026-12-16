@@ -14,9 +14,8 @@ use std::fmt::Debug;
 use buck2_core::bxl::BxlFilePath;
 use buck2_core::bzl::ImportPath;
 use buck2_core::cells::CellResolver;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
-use buck2_core::package::PackageLabel;
+use buck2_core::cells::name::CellName;
 use buck2_core::pattern::pattern::InferTargetNames;
 use buck2_interpreter::build_context::STARLARK_PATH_FROM_BUILD_CONTEXT;
 use buck2_interpreter::file_type::StarlarkFileType;
@@ -49,8 +48,6 @@ enum BuildContextError {
     NotPackageFile(String, StarlarkFileType),
     #[error("Expecting package file context, but current file context is {0:?}")]
     NotPackageFileNoFunction(StarlarkFileType),
-    #[error("Package can only be fetched from a build file")]
-    PackageOnlyFromBuildFile,
     #[error(
         "Base path is only defined for build file or PACKAGE file; current file context is {0:?}"
     )]
@@ -152,11 +149,8 @@ impl PerFileTypeContext {
 /// their implementation.
 #[derive(ProvidesStaticType, Debug)]
 pub struct BuildContext<'a> {
-    /// Names the cell that the module is evaluated for, which under `BzlEvalCell::Loader`
-    /// is not the cell that a `bzl` file is in: if `cell1//BUCK` loads `cell2//defs.bzl`,
-    /// the name is `cell1` while the top level of `cell2//defs.bzl` runs.
-    ///
-    /// The alias resolver is always the one of the cell that the module is in.
+    /// The cell that the module being evaluated is in. A function that the module loaded from
+    /// another cell and calls sees this cell too.
     pub cell_info: &'a InterpreterCellInfo,
 
     /// The buckconfig of the cell that `cell_info` names, and of the root cell.
@@ -210,19 +204,12 @@ impl<'a> BuildContext<'a> {
         self.cell_info
     }
 
-    pub fn build_file_cell(&self) -> BuildFileCell {
+    pub fn cell_name(&self) -> CellName {
         self.cell_info.name()
     }
 
     pub fn cell_resolver(&self) -> &CellResolver {
         self.cell_info.cell_resolver()
-    }
-
-    pub fn require_package(&self) -> buck2_error::Result<PackageLabel> {
-        match &self.additional {
-            PerFileTypeContext::Build(module) => Ok(module.buildfile_path().package()),
-            _ => Err(BuildContextError::PackageOnlyFromBuildFile.into()),
-        }
     }
 
     pub fn starlark_path(&self) -> StarlarkPath<'_> {

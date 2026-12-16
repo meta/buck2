@@ -35,6 +35,8 @@ use buck2_interpreter::paths::package::PackageFilePath;
 use buck2_node::nodes::eval_result::EvaluationResult;
 use buck2_node::nodes::frontend::TargetGraphCalculation;
 use buck2_node::nodes::unconfigured::TargetNode;
+use buck2_node::package_values_calculation::PACKAGE_VALUES_CALCULATION;
+use buck2_node::package_values_calculation::PackageValues;
 use buck2_server_ctx::ctx::ServerCommandContextTrait;
 use dice::CancellationContext;
 use dice::DiceComputations;
@@ -269,6 +271,7 @@ impl PreparePackageResult {
         &mut self,
         eval_result: Arc<EvaluationResult>,
         targets: Vec<TargetNode>,
+        package_values: Option<&PackageValues>,
         error: Option<buck2_error::Error>,
         formatter: &dyn TargetFormatter,
         imports_flag: bool,
@@ -311,7 +314,7 @@ impl PreparePackageResult {
                     node: node.as_ref(),
                     target_hash: fast_hash
                         .map(|fast| TargetHashes::compute_immediate_one(node, fast)),
-                    super_package: eval_result.super_package(),
+                    package_values,
                 },
                 &mut self.stdout,
             )
@@ -340,17 +343,30 @@ async fn process_package(
     imported: Arc<Mutex<BuckMutInsertionSet<ImportPath>>>,
 ) -> PreparePackageResult {
     let mut result = PreparePackageResult::from_package(package.dupe());
-    let targets = {
+    let load = DiceComputations::declare_closure(async |ctx| {
         // This bit of code is the heavy CPU stuff, so guard it with the threads
         let _permit = threads.acquire().await.unwrap();
         load_targets(ctx, cancellation, package.dupe(), spec, cached, keep_going).await
+    });
+    let loaded = if formatter.prints_package_values() {
+        let package_values = DiceComputations::declare_closure(async |ctx| {
+            PACKAGE_VALUES_CALCULATION
+                .get()?
+                .package_values(ctx, package.dupe())
+                .await
+        });
+        let (targets, package_values) = ctx.compute2(load, package_values).await;
+        (targets, package_values.map(Some))
+    } else {
+        (load(ctx).await, Ok(None))
     };
 
-    match targets {
-        Ok((eval_result, targets, err)) => {
+    match loaded {
+        (Ok((eval_result, targets, err)), Ok(package_values)) => {
             result.append_successful_targets(
                 eval_result,
                 targets,
+                package_values.as_ref(),
                 err,
                 formatter.as_ref(),
                 imports_flag,
@@ -358,7 +374,7 @@ async fn process_package(
                 imported,
             );
         }
-        Err(err) => {
+        (Err(err), _) | (Ok(_), Err(err)) => {
             result.record_error(&err, formatter.as_ref());
         }
     }

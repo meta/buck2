@@ -19,3 +19,5 @@ write_package_value(
         "value": 42,
     },
 )
+
+write_package_value("test.native", struct(name = "kept", values = (1, 2)))

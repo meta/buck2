@@ -120,6 +120,42 @@ async fn test_unconfigured_target_hashing(buck: &Buck) -> anyhow::Result<()> {
 }
 
 #[buck_test]
+async fn test_batched_hashes_match_serial_hashes(buck: &Buck) -> anyhow::Result<()> {
+    let buildfile: String = (0..257)
+        .map(|i| format!("stub(name = \"target_{i:03}\", srcs = [\"foo.txt\"])\n"))
+        .collect();
+    std::fs::write(buck.cwd().join("TARGETS.fixture"), buildfile)?;
+    let targets: Vec<_> = (0..257).map(|i| format!(":target_{i:03}")).collect();
+
+    for hash_flag in ["--show-unconfigured-target-hash", "--show-target-hash"] {
+        let flags = [
+            hash_flag,
+            "--target-hash-recursive=false",
+            "--json",
+            r"--output-attribute=^(name|buck\.target_hash)$",
+        ];
+        let batched = buck.targets(&[flags.as_slice(), &["//:"]].concat()).await?;
+        let batched: Vec<Value> = serde_json::from_str(&batched.stdout)?;
+        assert_eq!(batched.len(), targets.len());
+        assert!(
+            batched
+                .iter()
+                .all(|row| row["buck.target_hash"].is_string())
+        );
+
+        let mut serial = Vec::new();
+        for chunk in targets.chunks(256) {
+            let mut args = flags.to_vec();
+            args.extend(chunk.iter().map(String::as_str));
+            let output = buck.targets(&args).await?;
+            serial.extend(serde_json::from_str::<Vec<Value>>(&output.stdout)?);
+        }
+        assert_eq!(batched, serial, "{hash_flag}");
+    }
+    Ok(())
+}
+
+#[buck_test]
 async fn test_cfg_modifiers_change_target_hash(buck: &Buck) -> anyhow::Result<()> {
     let result = buck
         .targets(&[

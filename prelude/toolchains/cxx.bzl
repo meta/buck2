@@ -8,6 +8,8 @@
 
 load(
     "@prelude//cxx:cxx_toolchain_types.bzl",
+    "AsCompilerInfo",
+    "AsmCompilerInfo",
     "BinaryUtilitiesInfo",
     "CCompilerInfo",
     "CvtresCompilerInfo",
@@ -16,6 +18,7 @@ load(
     "CxxPlatformInfo",
     "CxxToolchainInfo",
     "DepTrackingMode",
+    "HeaderMode",
     "LinkerInfo",
     "LinkerType",
     "PicBehavior",
@@ -23,11 +26,10 @@ load(
     "RuntimeDependencyHandling",
     "ShlibInterfacesMode",
 )
-load("@prelude//cxx:headers.bzl", "HeaderMode")
 load("@prelude//cxx:linker.bzl", "is_pdb_generated")
 load("@prelude//decls:common.bzl", "buck")
-load("@prelude//linking:link_info.bzl", "LinkOrdering", "LinkStyle")
-load("@prelude//linking:lto.bzl", "LtoMode")
+load("@prelude//linking:link_info.bzl", "LinkOrdering")
+load("@prelude//linking:types.bzl", "LinkStyle", "LtoMode")
 load("@prelude//os_lookup:defs.bzl", "Os", "OsLookup")
 
 CxxToolsInfo = provider(
@@ -135,12 +137,13 @@ def _cxx_toolchain_from_cxx_tools_info(ctx: AnalysisContext, cxx_tools_info: Cxx
     if hasattr(ctx.attrs, "supports_two_phase_compilation"):
         supports_two_phase_compilation = ctx.attrs.supports_two_phase_compilation
 
-    if cxx_tools_info.compiler_type == "clang" or cxx_tools_info.compiler_type == "clang_cl" or cxx_tools_info.compiler_type == "clang_windows":
-        cpp_dep_tracking_mode = DepTrackingMode("show_headers")
-    elif cxx_tools_info.compiler_type == "windows":
-        cpp_dep_tracking_mode = DepTrackingMode("show_includes")
-    elif cxx_tools_info.compiler_type == "gcc":
+    if cxx_tools_info.compiler_type in ("clang", "gcc"):
         cpp_dep_tracking_mode = DepTrackingMode("makefile")
+    elif cxx_tools_info.compiler_type == "clang_windows":
+        cpp_dep_tracking_mode = DepTrackingMode("show_headers")
+    elif cxx_tools_info.compiler_type == "windows" or cxx_tools_info.compiler_type == "clang_cl":
+        # clang-cl ignores `-H`, but supports `/showIncludes`.
+        cpp_dep_tracking_mode = DepTrackingMode("show_includes")
     else:
         cpp_dep_tracking_mode = DepTrackingMode("none")
 
@@ -181,11 +184,11 @@ def _cxx_toolchain_from_cxx_tools_info(ctx: AnalysisContext, cxx_tools_info: Cxx
             ),
             bolt_enabled = False,
             binary_utilities_info = BinaryUtilitiesInfo(
-                nm = RunInfo(args = ["nm"]),
-                objcopy = RunInfo(args = ["objcopy"]),
-                objdump = RunInfo(args = ["objdump"]),
-                ranlib = RunInfo(args = ["ranlib"]),
-                strip = RunInfo(args = ["strip"]),
+                nm = _binary_utility(ctx, "nm"),
+                objcopy = _binary_utility(ctx, "objcopy"),
+                objdump = _binary_utility(ctx, "objdump"),
+                ranlib = _binary_utility(ctx, "ranlib"),
+                strip = _binary_utility(ctx, "strip"),
                 dwp = None,
             ),
             cxx_compiler_info = CxxCompilerInfo(
@@ -203,12 +206,12 @@ def _cxx_toolchain_from_cxx_tools_info(ctx: AnalysisContext, cxx_tools_info: Cxx
                 compiler_type = cxx_tools_info.compiler_type,
                 supports_content_based_paths = ctx.attrs.supports_content_based_paths,
             ),
-            as_compiler_info = CCompilerInfo(
+            as_compiler_info = AsCompilerInfo(
                 compiler = _run_info(cxx_tools_info.compiler),
                 compiler_type = cxx_tools_info.compiler_type,
                 supports_content_based_paths = ctx.attrs.supports_content_based_paths,
             ),
-            asm_compiler_info = CCompilerInfo(
+            asm_compiler_info = AsmCompilerInfo(
                 compiler = _run_info(cxx_tools_info.asm_compiler),
                 compiler_type = cxx_tools_info.asm_compiler_type,
             ),
@@ -234,6 +237,9 @@ def _cxx_toolchain_from_cxx_tools_info(ctx: AnalysisContext, cxx_tools_info: Cxx
         CxxPlatformInfo(name = target_name),
     ]
 
+def _binary_utility(ctx: AnalysisContext, name: str) -> RunInfo:
+    return RunInfo(args = [getattr(ctx.attrs, name, None) or name])
+
 def _run_info(args):
     return None if args == None else RunInfo(args = [args])
 
@@ -254,9 +260,14 @@ system_cxx_toolchain = rule(
         "link_ordering": attrs.option(attrs.enum(LinkOrdering.values()), default = None),
         "link_style": attrs.string(default = "shared"),
         "linker": attrs.option(attrs.string(), default = None),
+        "nm": attrs.option(attrs.string(), default = None),
+        "objcopy": attrs.option(attrs.string(), default = None),
+        "objdump": attrs.option(attrs.string(), default = None),
         "post_link_flags": attrs.list(attrs.arg(), default = []),
+        "ranlib": attrs.option(attrs.string(), default = None),
         "rc_compiler": attrs.option(attrs.string(), default = None),
         "rc_flags": attrs.list(attrs.arg(), default = []),
+        "strip": attrs.option(attrs.string(), default = None),
         "supports_content_based_paths": attrs.bool(default = False),
         "_cxx_tools_info": attrs.exec_dep(
             providers = [CxxToolsInfo],

@@ -51,7 +51,6 @@ use crate::environment::slots::MutableSlots;
 use crate::errors::did_you_mean::did_you_mean;
 use crate::eval::ProfileData;
 use crate::eval::runtime::profile::heap::RetainedHeapProfileMode;
-use crate::register_starlark_any_complex;
 use crate::singleton_heap_name;
 use crate::values::FreezeResult;
 use crate::values::FrozenHeap;
@@ -149,8 +148,6 @@ pub(crate) struct FrozenModuleData<'v> {
 }
 
 assert_eq_size!(FrozenModuleData<'static>, [usize; 9]);
-
-register_starlark_any_complex!(frozen FrozenModuleData<'_>);
 
 /// The module environment a program is evaluated in: its variables, and the heaps its values
 /// live on. The [module documentation](crate::environment) describes how variables are resolved.
@@ -736,7 +733,7 @@ mod tests {
     use crate::values::Value;
     use crate::values::layout::heap::name::StarlarkTestHeapName;
     use crate::values::list::AllocList;
-    use crate::values::list::ListRef;
+    use crate::values::list::StarlarkList;
     use crate::values::starlark_value;
 
     #[test]
@@ -794,7 +791,7 @@ x = f(1)
         );
         assert_eq!(
             0,
-            ListRef::from_value(module.get("BAR").unwrap().as_ref().value())
+            StarlarkList::from_value(module.get("BAR").unwrap().as_ref().value())
                 .unwrap()
                 .len()
         );
@@ -807,7 +804,7 @@ x = f(1)
     }
 
     fn assert_list_of_string(list: Value, expected: &str) {
-        let list = ListRef::from_value(list).unwrap();
+        let list = StarlarkList::from_value(list).unwrap();
         assert_eq!(list.content()[0].unpack_str(), Some(expected));
     }
 

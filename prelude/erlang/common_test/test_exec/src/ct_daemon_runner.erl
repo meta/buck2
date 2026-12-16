@@ -189,6 +189,7 @@ discover_test(RegEx, _State) when erlang:is_list(RegEx) ->
                     {error, {invalid_regex, ErrSpec}}
             end
     end;
+% eqwalizer:ignore T301419764: defensive code
 discover_test(_, _) ->
     {error, invalid_regex}.
 

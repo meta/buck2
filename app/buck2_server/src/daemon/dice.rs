@@ -270,8 +270,10 @@ impl TenantDiceProvider {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     use buck2_build_api::actions::artifact::get_artifact_fs::GetArtifactFs;
     use buck2_build_api::configure_dice::DiceEngineConfigurationInputs;
@@ -295,9 +297,13 @@ mod tests {
     use buck2_core::fs::project::ProjectRootTemp;
     use buck2_core::fs::project_rel_path::ProjectRelativePath;
     use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
+    use buck2_events::dispatch::EventDispatcher;
+    use buck2_file_watcher::dep_files::DepFileCache;
     use derive_more::Display;
     use dice::DiceComputations;
     use dice::EqualityBehavior;
+    use dice::EvictionPolicy;
+    use dice::EvictionStrategy;
     use dice::InjectedKey;
     use dice::Key;
     use dice::NoValueSerialize;
@@ -305,6 +311,8 @@ mod tests {
     use dice_futures::cancellation::CancellationContext;
     use pagable::Pagable;
     use pagable::pagable_typetag;
+    use pagable::storage::handle::PagableStorageHandle;
+    use pagable::storage::traits::PageOutRoot;
 
     use super::*;
 
@@ -563,6 +571,8 @@ mod tests {
             eviction_policy: Default::default(),
             defer_field_reads: false,
             key_read_ahead: false,
+            projection_fingerprints: false,
+            compact_retained_memory: false,
         })
         .unwrap()
     }
@@ -611,6 +621,205 @@ mod tests {
                 .send(true)
                 .expect("remaining engine should retain its pressure subscription");
             drop(second);
+        }
+        Ok(())
+    }
+
+    /// A dep-file cache that counts its evictions, and how often a page-out asked it for the
+    /// entries to write.
+    #[derive(Allocative, Default)]
+    struct CountingDepFiles {
+        #[allocative(skip)]
+        evictions: AtomicUsize,
+        #[allocative(skip)]
+        page_outs: AtomicUsize,
+    }
+
+    impl DepFileCache for CountingDepFiles {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn clear(&self) {}
+
+        fn clear_non_local(&self) {}
+
+        fn evict(&self) -> u64 {
+            self.evictions.fetch_add(1, Ordering::Relaxed);
+            1
+        }
+
+        fn entry_count(&self) -> u64 {
+            0
+        }
+
+        fn entries_to_page_out(
+            &self,
+            _storage: &PagableStorageHandle,
+        ) -> Vec<Box<dyn PageOutRoot>> {
+            self.page_outs.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
+        }
+
+        fn input_directories_in_memory(&self) -> u64 {
+            0
+        }
+    }
+
+    /// As `configuration`, with pagable storage at `path`: an engine without storage has no
+    /// eviction policy.
+    fn paging_configuration(
+        path: &Path,
+        eviction_policy: EvictionPolicy,
+    ) -> DiceEngineConfiguration {
+        DiceEngineConfiguration::resolve(DiceEngineConfigurationInputs {
+            dice_state_path: Some(path),
+            pagable_storage_backend: Default::default(),
+            page_out_policy: Default::default(),
+            eviction_policy,
+            defer_field_reads: false,
+            key_read_ahead: false,
+            projection_fingerprints: false,
+            compact_retained_memory: false,
+        })
+        .unwrap()
+    }
+
+    /// Each tenant has a dep-file cache of its own, on an engine of its own or on the shared one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn memory_pressure_evicts_the_dep_files_of_every_tenant() -> buck2_error::Result<()> {
+        for sharing in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let shared_path = directory.path().join("shared");
+            let provider = TenantDiceProvider::new(sharing, shared_path.clone());
+            let (pressure, _) = watch::channel(false);
+            let mut tenants = Vec::new();
+            for tenant in 0..2 {
+                let path = if sharing {
+                    shared_path.clone()
+                } else {
+                    directory.path().join(format!("tenant-{tenant}"))
+                };
+                let (manager, _, gate) = provider
+                    .create_with_lifetime_guard(
+                        paging_configuration(&path, EvictionPolicy::default()),
+                        DiceData::new(),
+                        None,
+                        Some(pressure.subscribe()),
+                    )
+                    .await?;
+                let cache = Arc::new(CountingDepFiles::default());
+                let dep_files: Arc<dyn DepFileCache> = cache.clone();
+                gate.add_dep_files(&dep_files);
+                tenants.push((manager, cache, dep_files));
+            }
+            let evictions = || {
+                let counts = tenants
+                    .iter()
+                    .map(|(_, cache, _)| cache.evictions.load(Ordering::Relaxed));
+                counts.collect::<Vec<_>>()
+            };
+
+            pressure.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while evictions().contains(&0) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the onset should have evicted from every tenant's dep-file cache");
+            assert_eq!(evictions(), [1, 1], "sharing: {sharing}");
+        }
+        Ok(())
+    }
+
+    /// A page-out and an eviction of a shared engine cover the values of every tenant on it, and
+    /// so the dep-file cache of every tenant, whichever tenant's command asks for them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paging_a_shared_engine_evicts_the_dep_files_of_every_tenant() -> buck2_error::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("shared");
+        let provider = TenantDiceProvider::new(true, path.clone());
+        let on_idle = EvictionPolicy::OnIdle(EvictionStrategy::Default);
+        let mut tenants = Vec::new();
+        for _ in 0..2 {
+            let (manager, _, gate) = provider
+                .create_with_lifetime_guard(
+                    paging_configuration(&path, on_idle),
+                    DiceData::new(),
+                    None,
+                    None,
+                )
+                .await?;
+            let cache = Arc::new(CountingDepFiles::default());
+            let dep_files: Arc<dyn DepFileCache> = cache.clone();
+            gate.add_dep_files(&dep_files);
+            tenants.push((manager, gate, cache, dep_files));
+        }
+        let evictions = || {
+            let counts = tenants
+                .iter()
+                .map(|(_, _, cache, _)| cache.evictions.load(Ordering::Relaxed));
+            counts.collect::<Vec<_>>()
+        };
+        // Asked for by the first tenant.
+        let (manager, gate, _, _) = &tenants[0];
+        let dice = manager.unsafe_dice();
+
+        crate::paging::evict_backed_measured(dice, gate).await;
+        assert_eq!(evictions(), [1, 1]);
+
+        let (paged_out, _) =
+            crate::paging::page_out_measured(dice, gate, || false, &EventDispatcher::null()).await;
+        paged_out?;
+        assert_eq!(evictions(), [2, 2]);
+        let page_outs = tenants
+            .iter()
+            .map(|(_, _, cache, _)| cache.page_outs.load(Ordering::Relaxed));
+        assert_eq!(
+            page_outs.collect::<Vec<_>>(),
+            [1, 1],
+            "the page-out writes the entries of every tenant"
+        );
+        Ok(())
+    }
+
+    /// An onset evicts from the dep-file caches where it evicts backed values of the graph.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn memory_pressure_evicts_dep_files_under_the_policies_that_evict_at_its_onset()
+    -> buck2_error::Result<()> {
+        let on_memory_pressure = EvictionPolicy::OnMemoryPressure;
+        for (policy, evicts) in [
+            (Some(on_memory_pressure(EvictionStrategy::Default)), true),
+            (Some(on_memory_pressure(EvictionStrategy::Lru)), true),
+            (
+                Some(EvictionPolicy::OnIdle(EvictionStrategy::Default)),
+                false,
+            ),
+            (Some(EvictionPolicy::OnIdle(EvictionStrategy::Lru)), false),
+            // No pagable storage, and so no policy.
+            (None, false),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let configuration = match policy {
+                Some(policy) => paging_configuration(&directory.path().join("storage"), policy),
+                None => configuration(),
+            };
+            let provider = TenantDiceProvider::new(false, PathBuf::from("unused"));
+            let (manager, _, gate) = provider
+                .create_with_lifetime_guard(configuration, DiceData::new(), None, None)
+                .await?;
+            let cache = Arc::new(CountingDepFiles::default());
+            let dep_files: Arc<dyn DepFileCache> = cache.clone();
+            gate.add_dep_files(&dep_files);
+
+            crate::paging::evict_at_memory_pressure_onset(manager.unsafe_dice(), &gate).await;
+            assert_eq!(
+                cache.evictions.load(Ordering::Relaxed),
+                usize::from(evicts),
+                "{policy:?}"
+            );
         }
         Ok(())
     }
@@ -708,6 +917,8 @@ mod tests {
             eviction_policy: Default::default(),
             defer_field_reads: false,
             key_read_ahead: false,
+            projection_fingerprints: false,
+            compact_retained_memory: false,
         })?;
         let (manager, _) = provider.create(configuration, DiceData::new()).await?;
         assert!(path.is_dir());

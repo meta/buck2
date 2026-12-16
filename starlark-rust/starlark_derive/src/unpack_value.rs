@@ -18,7 +18,6 @@
 use syn::spanned::Spanned;
 
 use crate::union_input::UnionInput;
-use crate::union_input::union_type;
 use crate::v_lifetime::find_v_lifetime;
 
 pub(crate) fn derive_unpack_value(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
@@ -29,15 +28,15 @@ pub(crate) fn derive_unpack_value(input: proc_macro::TokenStream) -> proc_macro:
     }
 }
 
-/// A union of its variants' type expressions: `StarlarkTypeExpr` (the enum is its own `Get`),
-/// `StarlarkTypeExprStable` when every variant's is, and the infallible `UnpackValue` that
-/// binds a parameter of the union type.
+/// A conversion from the union of the types its variants convert from: `UnpackValue` with
+/// `Type` the union, and nothing else. The enum is what a value of the union is used as, and is
+/// not itself a type.
 fn derive_unpack_value_impl(input: syn::DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let span = input.ident.span();
 
     let input = UnionInput::parse(input, "UnpackValue")?;
 
-    let ident = input.ident;
+    let ident = &input.ident;
     let lifetime = find_v_lifetime(&input.generics)?;
 
     let (_impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
@@ -51,86 +50,106 @@ fn derive_unpack_value_impl(input: syn::DeriveInput) -> syn::Result<proc_macro2:
 
     let (impl_generics, _type_generics, _where_clause) = generics.split_for_impl();
 
-    let branches: Vec<syn::ExprIf> = input
+    // `Either<A, Either<B, C>>` of what `part` gives for each variant.
+    fn nest(parts: &[syn::Type], empty: syn::Type) -> syn::Type {
+        match parts.split_first() {
+            None => empty,
+            Some((first, [])) => first.clone(),
+            Some((first, rest)) => {
+                let rest = nest(rest, empty);
+                syn::parse_quote! { either::Either<#first, #rest> }
+            }
+        }
+    }
+    let types: Vec<syn::Type> = input
         .enum_variants
         .iter()
-        .map(|(n, t)| {
-            let variant = match n {
-                Some(variant) => quote::quote! {::#variant},
-                None => quote::quote! {},
+        .map(|(_, t)| {
+            syn::parse_quote_spanned! { t.span() => <#t as starlark::values::UnpackValue<'v>>::Type }
+        })
+        .collect();
+    let errors: Vec<syn::Type> = input
+        .enum_variants
+        .iter()
+        .map(|(_, t)| {
+            syn::parse_quote_spanned! { t.span() => <#t as starlark::values::UnpackValue<'v>>::Error }
+        })
+        .collect();
+    let union_type = nest(
+        &types,
+        syn::parse_quote! { starlark::values::typing::StarlarkNever },
+    );
+    let error_type = nest(&errors, syn::parse_quote! { std::convert::Infallible });
+
+    // The enum converts as the `Either`s of its variants' conversions do, nested as the union
+    // is, and names what they give: variant `i` of `n` is `Right` `i` times and then `Left`, the
+    // last without the `Left`.
+    let n = input.enum_variants.len();
+    let conversions: Vec<syn::Type> = input.enum_variants.iter().map(|(_, t)| t.clone()).collect();
+    let arms: Vec<proc_macro2::TokenStream> = input
+        .enum_variants
+        .iter()
+        .enumerate()
+        .map(|(i, (name, t))| {
+            let variant = match name {
+                Some(variant) => quote::quote! { #ident::#variant },
+                None => quote::quote! { #ident },
             };
-            syn::parse_quote_spanned! { t.span() =>
-                if let Some(x) = <#t as starlark::values::type_expr::UnionPayload<'v>>::from_value(value) {
-                    return std::option::Option::Some(#ident #variant(x));
-                }
+            let mut converted = if i + 1 == n {
+                quote::quote! { x }
+            } else {
+                quote::quote! { either::Either::Left(x) }
+            };
+            for _ in 0..i {
+                converted = quote::quote! { either::Either::Right(#converted) };
+            }
+            quote::quote_spanned! { t.span() =>
+                std::result::Result::Ok(#converted) => std::result::Result::Ok(#variant(x)),
             }
         })
-        .collect::<Vec<_>>();
-
-    let variant_types: Vec<&syn::Type> = input.enum_variants.iter().map(|(_, t)| t).collect();
-    // The union of the variants' type expressions, for the `Ty`.
-    let union_expr = union_type(&UnionInput {
-        ident: ident.clone(),
-        generics: input.generics.clone(),
-        enum_variants: input
-            .enum_variants
-            .iter()
-            .map(|(n, t)| {
-                let expr: syn::Type = syn::parse_quote_spanned! { t.span() =>
-                    <#t as starlark::values::type_expr::UnionPayload<'v>>::Expr
-                };
-                (n.clone(), expr)
-            })
-            .collect(),
-    })?;
-
-    let expr_impl: syn::ItemImpl = syn::parse_quote_spanned! { span =>
-        impl #impl_generics starlark::values::StarlarkTypeExpr<'v> for #ident #type_generics #where_clause {
-            fn starlark_type_repr() -> starlark::typing::Ty {
-                <#union_expr as starlark::values::StarlarkTypeExpr<'v>>::starlark_type_repr()
-            }
-
-            type Get = Self;
-
-            fn get(value: starlark::values::Value<'v>) -> std::option::Option<Self> {
-                #(#branches)*
-                let _unused_when_enum_is_empty = value;
-                std::option::Option::None
+        .collect();
+    let body = if n == 0 {
+        quote::quote! { match read.get() {} }
+    } else {
+        let conversion = nest(&conversions, syn::parse_quote! { std::convert::Infallible });
+        quote::quote! {
+            match <#conversion as starlark::values::UnpackValue<'v>>::unpack(read) {
+                #(#arms)*
+                std::result::Result::Err(e) => std::result::Result::Err(e),
             }
         }
     };
-    // Stable iff every variant is; the bounds decide per instantiation.
-    let stable_impl: syn::ItemImpl = syn::parse_quote_spanned! { span =>
-        impl #impl_generics starlark::values::StarlarkTypeExprStable<'v> for #ident #type_generics
-        where
-            #(<#variant_types as starlark::values::type_expr::UnionPayload<'v>>::Expr: starlark::values::StarlarkTypeExprStable<'v>,)*
-        {
-        }
-    };
-    // A union is its own handle, so it is a payload of an enclosing union as itself.
-    let payload_impl: syn::ItemImpl = syn::parse_quote_spanned! { span =>
-        impl #impl_generics starlark::values::type_expr::UnionPayload<'v> for #ident #type_generics #where_clause {
-            type Expr = Self;
 
-            #[inline]
-            fn from_value(value: starlark::values::Value<'v>) -> std::option::Option<Self> {
-                <Self as starlark::values::StarlarkTypeExpr<'v>>::get(value)
+    Ok(quote::quote_spanned! { span =>
+        // No two arms of the union have one key, and at most one arm is open, the last:
+        // `starlark::values::type_expr::DistinctArms` and `OpenArmLast`.
+        const _: () = {
+            #[allow(dead_code)]
+            fn arms_have_distinct_keys #impl_generics () #where_clause {
+                starlark::values::type_expr::union_arms_have_distinct_keys::<
+                    <#ident #type_generics as starlark::values::UnpackValue<'v>>::Type,
+                    _,
+                >();
+                starlark::values::type_expr::union_has_its_open_arm_last::<
+                    <#ident #type_generics as starlark::values::UnpackValue<'v>>::Type,
+                    _,
+                >();
             }
-        }
-    };
-    let trait_impl: syn::ItemImpl = syn::parse_quote_spanned! { span =>
+        };
+
         impl #impl_generics starlark::values::UnpackValue<'v> for #ident #type_generics #where_clause {
-            type Type = Self;
-            type Error = std::convert::Infallible;
+            type Type = #union_type;
+            type Error = #error_type;
 
-            #[inline]
+            // The error of a variant that always converts has no values, and the arm that
+            // passes it on is then unreachable.
+            #[allow(unreachable_code)]
+            #[inline(always)]
             fn unpack(
-                _value: starlark::values::ValueOf<'v, Self>,
-                get: Self,
+                read: starlark::values::ValueOfAndGet<'v, Self::Type>,
             ) -> std::result::Result<Self, Self::Error> {
-                std::result::Result::Ok(get)
+                #body
             }
         }
-    };
-    Ok(quote::quote_spanned! { span => #expr_impl #stable_impl #payload_impl #trait_impl })
+    })
 }

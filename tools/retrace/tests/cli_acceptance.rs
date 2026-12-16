@@ -190,6 +190,7 @@ fn help_prints_to_stdout_and_succeeds() {
         assert!(text.contains(heading), "--help has {heading}");
     }
     assert!(text.contains("--cascade-steps=<N>") && text.contains("cp-cascade"));
+    assert!(text.contains("-V, --version"));
     assert!(
         !text.contains('\x1b'),
         "no styling when stdout is not a terminal"
@@ -205,6 +206,35 @@ fn help_prints_to_stdout_and_succeeds() {
     );
 }
 
+/// `--version` says which build the program is. A build that was given no revision is known
+/// by the first digits of the SHA-1 of the file that holds its code.
+#[test]
+fn version_says_which_build_the_program_is() {
+    let long = run(&["--version"]);
+    assert_eq!(long.status.code(), Some(0), "{}", stderr(&long));
+    let said = stdout(&long);
+    let build = said
+        .trim_end()
+        .strip_prefix("retrace ")
+        .unwrap_or_else(|| panic!("--version should start with the program's name: {said}"));
+    assert!(!build.is_empty(), "{said}");
+    if let Some(digits) = build.strip_prefix("build ") {
+        // The file that holds retrace's code is the program file, or the shared library a
+        // build keeps the code in. This test is built against the same library, so in such a
+        // build it is known by the same file.
+        let of_the_program =
+            retrace::build_id::digits_of(std::fs::File::open(bin()).unwrap()).unwrap();
+        let of_a_shared_library = retrace::build_id::identify();
+        assert!(
+            digits == of_the_program || format!("build {digits}") == of_a_shared_library,
+            "{said} should be known by the program file ({of_the_program}) or by the library \
+             this test shares with it ({of_a_shared_library})"
+        );
+    }
+    assert_eq!(stdout(&run(&["-V"])), said, "-V is the short form");
+    assert!(stderr(&long).is_empty(), "{}", stderr(&long));
+}
+
 #[test]
 fn usage_and_unknown_topic_refuse_with_2() {
     let o = run(&[]);
@@ -213,6 +243,11 @@ fn usage_and_unknown_topic_refuse_with_2() {
         stderr(&o).contains("Usage: retrace"),
         "a usage error shows the summary"
     );
+    // a bare run opens the window only for someone at a terminal, so a
+    // script with a display to hand still gets the usage error
+    let o = run_env(&[], &[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-0")]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("Usage: retrace"));
 
     let f = fixture("smoke-trace.json");
     let o = run(&[&f, "--json=nope"]);
@@ -380,9 +415,18 @@ fn cp_cascade_json_recomputes_the_chain_and_honors_the_step_limit() {
     assert_eq!(d["final_cp_us"], 0);
     assert_eq!(d["total_saved_us"], 1300);
     assert_eq!(d["rows"][0], one["cp_cascade"]["data"]["rows"][0]);
-    let excessive = run(&[&f, "--json=cp-cascade", "--cascade-steps=21"]);
+    // unasked, the experiment is twenty removals long; asked, it is up to a thousand
+    let unasked = run(&[&f, "--json=cp-cascade", "--compact"]);
+    assert_eq!(unasked.status.code(), Some(0), "{}", stderr(&unasked));
+    let unasked: serde_json::Value = serde_json::from_str(&stdout(&unasked)).unwrap();
+    assert_eq!(unasked["cp_cascade"]["data"]["step_limit"], 20);
+    let longer = run(&[&f, "--json=cp-cascade", "--cascade-steps=1000", "--compact"]);
+    assert_eq!(longer.status.code(), Some(0), "{}", stderr(&longer));
+    let longer: serde_json::Value = serde_json::from_str(&stdout(&longer)).unwrap();
+    assert_eq!(longer["cp_cascade"]["data"]["step_limit"], 1000);
+    let excessive = run(&[&f, "--json=cp-cascade", "--cascade-steps=1001"]);
     assert_eq!(excessive.status.code(), Some(2));
-    assert!(stderr(&excessive).contains("--cascade-steps wants an integer from 1 to 20"));
+    assert!(stderr(&excessive).contains("--cascade-steps wants an integer from 1 to 1000"));
 }
 
 #[test]
@@ -533,6 +577,70 @@ fn corrupt_graph_explicit_refuses_and_discovered_degrades() {
         "{}",
         stderr(&o)
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn the_graph_beside_a_trace_speaks_once_the_trace_is_read_and_not_before() {
+    // The two files are read at the same time. What the graph's read has to say still comes
+    // after the trace is settled, and not at all where the trace is refused.
+    let dir = std::env::temp_dir().join(format!("retrace-accept-pair-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let torn_graph = format!(
+        "{}{{\"t\":\"torn",
+        std::fs::read_to_string(fixture("smoke-graph.jsonl")).unwrap()
+    );
+    let notice = "skipped 1 line(s) that are not JSON (0 inside the file, 1 in a torn tail)";
+
+    let t = dir.join("good-trace.json");
+    std::fs::copy(fixture("smoke-trace.json"), &t).unwrap();
+    std::fs::write(dir.join("good-graph.json"), &torn_graph).unwrap();
+    for mode in ["--summary", "--stats", "--json=overview"] {
+        let o = run(&[t.to_str().unwrap(), mode]);
+        assert_eq!(o.status.code(), Some(0), "{mode}: {}", stderr(&o));
+        assert_eq!(
+            stderr(&o).matches(notice).count(),
+            1,
+            "{mode}: {}",
+            stderr(&o)
+        );
+    }
+    let o = run(&[t.to_str().unwrap(), "--summary"]);
+    assert!(
+        stdout(&o).contains("4 nodes (1 joins) | 4 edges"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(stdout(&o).contains("1 torn line(s)"), "{}", stdout(&o));
+
+    // a graph where the trace should be: refused, with not a word about the graph beside it
+    let t = dir.join("bad-trace.json");
+    std::fs::write(&t, &torn_graph).unwrap();
+    std::fs::write(dir.join("bad-graph.json"), &torn_graph).unwrap();
+    let o = run(&[t.to_str().unwrap(), "--summary"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("--graph="), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("skipped"), "{}", stderr(&o));
+    assert_eq!(stderr(&o).lines().count(), 1, "{}", stderr(&o));
+
+    // several runs and no selection: refused once the trace is read, graph unheard
+    let t = dir.join("runs-trace.json");
+    std::fs::write(
+        &t,
+        concat!(
+            "[\n",
+            r#"{"ph":"X","name":"a","ts":0,"dur":1,"args":{"run":"r1"}},"#,
+            "\n",
+            r#"{"ph":"X","name":"b","ts":1,"dur":1,"args":{"run":"r2"}}"#,
+            "\n]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("runs-graph.json"), &torn_graph).unwrap();
+    let o = run(&[t.to_str().unwrap(), "--summary"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("--run="), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("skipped"), "{}", stderr(&o));
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -789,7 +897,7 @@ fn an_explicit_graph_for_another_run_exits_2_and_a_discovered_one_is_dropped_wit
     ]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(
-        stderr(&o).contains("ignoring the graph beside this trace"),
+        stderr(&o).contains("warning: ignoring the graph beside this trace: "),
         "{}",
         stderr(&o)
     );
@@ -921,6 +1029,101 @@ fn viewing_a_log_defaults_its_artifacts_to_the_cache_dir_not_cwd() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// Opening a command into the local cache is when the cache is brought back under its limit:
+/// the least recently used commands go, the one just opened stays, and stdout stays clean.
+#[test]
+fn opening_a_log_into_the_cache_trims_the_cache_to_its_limit() {
+    let d = ingest_dir("cachelimit");
+    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
+    let cache = d.join("xdg-cache");
+    let dir = cache.join("retrace");
+    std::fs::create_dir_all(&dir).unwrap();
+    // two commands opened before: a big one a month ago, and a small one an hour ago
+    let old = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+    let recent = "9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94";
+    for (id, bytes, age) in [(old, 2 << 20, 30 * 24 * 3600), (recent, 1 << 10, 3600)] {
+        let trace = dir.join(format!("{id}-trace.json"));
+        std::fs::write(&trace, vec![b' '; bytes]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&trace)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
+            .unwrap();
+    }
+    let config = d.join("config.toml");
+    let open = |max_gb: &str| {
+        std::fs::write(&config, format!("[cache]\nmax_gb = {max_gb}\n")).unwrap();
+        run_env(
+            &[&log.display().to_string(), "--json=critical-path"],
+            &[
+                ("XDG_CACHE_HOME", &cache.display().to_string()),
+                ("RETRACE_CONFIG", &config.display().to_string()),
+            ],
+        )
+    };
+    let cached = |id: &str| dir.join(format!("{id}-trace.json")).exists();
+
+    // with no limit nothing goes, whatever the cache holds
+    let o = open("0");
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    assert!(cached(old) && cached(recent));
+    assert!(
+        dir.join(format!("{}-view.lock", retrace::ingest::testlog::RUN_ID))
+            .exists(),
+        "opening a command into the cache should take a hold on it"
+    );
+    assert!(
+        !stderr(&o).contains("local cache:"),
+        "stderr: {}",
+        stderr(&o)
+    );
+
+    // a limit of about 1 MiB, which the month-old command alone is over
+    let o = open("0.001");
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    assert!(!cached(old), "the least recently used command should go");
+    assert!(
+        cached(recent),
+        "a command that fits under the limit should stay"
+    );
+    assert!(
+        cached(retrace::ingest::testlog::RUN_ID),
+        "the command just opened should stay"
+    );
+    assert!(
+        stderr(&o).contains(
+            "local cache: removed 1 command (2.0 MiB) to stay under 1.0 MiB, least recently used \
+             first"
+        ),
+        "stderr: {}",
+        stderr(&o)
+    );
+    // the report of it went to stderr: stdout is still nothing but the JSON asked for
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert!(v["critical_path"]["status"].is_string());
+
+    // a trace of the cache that is opened by a relative path is held like any other
+    let lock = dir.join(format!("{}-view.lock", retrace::ingest::testlog::RUN_ID));
+    std::fs::remove_file(&lock).unwrap();
+    let relative = format!("./{}-trace.json", retrace::ingest::testlog::RUN_ID);
+    // Buck may supply a path to the binary that is relative to the checkout: resolve it before
+    // the child is started somewhere else.
+    let output = Command::new(std::fs::canonicalize(bin()).unwrap())
+        .current_dir(&dir)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("RETRACE_CONFIG", &config)
+        .args([relative.as_str(), "--json=critical-path"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        lock.exists(),
+        "opening a trace of the cache by a relative path should take a hold on its command"
+    );
+    std::fs::remove_dir_all(&d).ok();
+}
+
 #[test]
 fn a_log_positional_ingests_then_analyzes_with_clean_stdout() {
     let d = ingest_dir("route");
@@ -937,6 +1140,52 @@ fn a_log_positional_ingests_then_analyzes_with_clean_stdout() {
     let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
     assert!(v["critical_path"]["status"].is_string());
     assert!(stderr(&o).contains("actions ("), "stderr: {}", stderr(&o));
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn json_says_which_conversion_it_is_of_by_the_stamp_in_the_traces_header() {
+    let d = ingest_dir("stamp-in-json");
+    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
+    let log_arg = log.display().to_string();
+    let capture_of = |out: &str, more: &[&str]| {
+        let out_dir = d.join(out);
+        let out_flag = format!("--out={}", out_dir.display());
+        let mut args = vec![&*log_arg, "--json=overview", &*out_flag];
+        args.extend_from_slice(more);
+        let o = run(&args);
+        assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+        let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+        let capture = v["trace"]["capture"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no stamp in {}", v["trace"]))
+            .to_owned();
+        // It is the one the converted trace carries.
+        let trace = std::fs::read_to_string(
+            out_dir.join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID)),
+        )
+        .unwrap();
+        let header = trace.lines().nth(1).unwrap();
+        assert!(
+            header.contains(&format!("\"capture\":\"{capture}\"")),
+            "{header}"
+        );
+        capture
+    };
+    let first = capture_of("first", &[]);
+    assert!(
+        first.starts_with("retrace-v2-") && first.len() == 75,
+        "{first}"
+    );
+    assert_eq!(capture_of("again", &[]), first, "the same log again");
+    assert_ne!(capture_of("phases", &["--phases"]), first);
+
+    // A trace that carries no stamp says so.
+    let o = run(&[&retrace::testdata("smoke-trace.json"), "--json=overview"]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert!(v["trace"]["capture"].is_null(), "{}", v["trace"]);
+    assert!(v["trace"].as_object().unwrap().contains_key("capture"));
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -1157,7 +1406,7 @@ fn last_and_command_id_resolve_a_local_log_from_inside_the_checkout() {
     use retrace::ingest::testlog::command_only_log;
 
     let dir = ingest_dir("local-resolution");
-    std::fs::write(dir.join(".buckconfig"), "[project]\n").unwrap();
+    retrace::ingest::testlog::checkout(&dir);
     let logs = dir.join("buck-out/v2/log");
     std::fs::create_dir_all(&logs).unwrap();
     let source = command_only_log(&dir, CommandOnlyResult::Success, true);
@@ -1165,6 +1414,9 @@ fn last_and_command_id_resolve_a_local_log_from_inside_the_checkout() {
     std::fs::rename(source, log).unwrap();
     let cwd = dir.join("nested/working-directory");
     std::fs::create_dir_all(&cwd).unwrap();
+    // `nested` is a cell of the checkout: it has a `.buckconfig` of its own, and the logs
+    // are not under it.
+    std::fs::write(dir.join("nested/.buckconfig"), "[project]\n").unwrap();
     // Buck may supply a checkout-relative artifact path. Resolve it before
     // changing the child's working directory to the fixture checkout.
     let executable = std::fs::canonicalize(bin()).unwrap();
@@ -1283,4 +1535,687 @@ fn a_closed_stdout_exits_successfully_without_panicking() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(!stderr(&output).contains("panicked"));
+}
+
+/// `retrace ctl` end to end, against a window that answers by rote: the binary finds the
+/// window's socket, asks what its command line says, prints the answer, and exits by it.
+/// What is not done is said in one way, whether the window says so or `retrace ctl` finds
+/// it itself: `not done:` on standard output, or the JSON of such an answer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn ctl_asks_the_window_and_exits_by_what_it_answered() {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    use retrace::drive;
+    use retrace::drive::Reply;
+    use retrace::drive::Request;
+
+    // Short on purpose: the path of a socket has to fit in about a hundred bytes.
+    let dir = std::env::temp_dir().join(format!("rc-{}-ctl", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let refused = drive::Refused(drive::Outside::Copy).to_string();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let heard = asked.clone();
+    let would_not = refused.clone();
+    // Three pixels by two: red, green, blue over white, gray, black.
+    #[rustfmt::skip]
+    let picture = retrace::picture::Picture::new(3, 2, vec![
+        255, 0, 0,       0, 255, 0,       0, 0, 255,
+        255, 255, 255,   128, 128, 128,   0, 0, 0,
+    ])
+    .unwrap();
+    let shown = picture.clone();
+    let listening = drive::socket::listen_in(&dir, move |request, _| {
+        let shots = heard
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|earlier| **earlier == Request::Shot)
+            .count();
+        heard.lock().unwrap().push(request.clone());
+        match request {
+            // the fifth time and the sixth, as a window that has no picture to give answers
+            Request::Shot if shots == 4 || shots == 5 => Reply::failed("the window is covered"),
+            // then twice as a window that would not do something on the way
+            Request::Shot if shots >= 6 => Reply {
+                refused: vec![would_not.clone()],
+                ..drive::Shot::reply(&shown)
+            },
+            Request::Shot => drive::Shot::reply(&shown),
+            Request::Hello => Reply::with(serde_json::json!({
+                "program": "retrace",
+                "protocol": drive::PROTOCOL,
+                "pid": std::process::id(),
+                "title": "retrace: a window by rote",
+            })),
+            Request::Look { .. } => Reply::with(serde_json::json!({
+                "windows": [{
+                    "title": "retrace: a window by rote",
+                    "main": true,
+                    "size": [800.0, 600.0],
+                    "parts": [{
+                        "ref": 4,
+                        "depth": 0,
+                        "role": "button",
+                        "text": "Critical path",
+                        "rect": [10.0, 20.0, 80.0, 18.0],
+                        "pressable": true,
+                    }],
+                }],
+                "left_out": 0,
+            })),
+            Request::Click { target, .. } if target.text.as_deref() == Some("Copy command") => {
+                Reply {
+                    refused: vec![would_not.clone()],
+                    ..Reply::said("pressed button \u{201c}Copy command\u{201d}")
+                }
+            }
+            Request::Click { .. } => Reply::said("pressed button \u{201c}Critical path\u{201d}"),
+            Request::Select { action } => Reply::failed(format!(
+                "no action has \u{201c}{action}\u{201d} in its name"
+            )),
+            Request::State => Reply::with(serde_json::json!({ "showing": "nothing" })),
+            _ => Reply::done(),
+        }
+    })
+    .unwrap();
+    let ctl = |args: &[&str]| {
+        let args = [&["ctl"], args].concat();
+        run_env(
+            &args,
+            &[(drive::socket::DIRECTORY_VARIABLE, dir.to_str().unwrap())],
+        )
+    };
+    let last_asked = || asked.lock().unwrap().last().cloned().unwrap();
+    let pid = std::process::id();
+
+    let listed = ctl(&["windows"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    assert_eq!(
+        stdout(&listed),
+        format!("{pid}  retrace: a window by rote\n")
+    );
+
+    let pressed = ctl(&["click", "Critical path"]);
+    assert_eq!(pressed.status.code(), Some(0), "{}", stderr(&pressed));
+    assert_eq!(
+        stdout(&pressed),
+        "pressed button \u{201c}Critical path\u{201d}\n"
+    );
+    assert_eq!(
+        last_asked(),
+        Request::Click {
+            target: drive::Target::from_word("Critical path").unwrap(),
+            how: drive::Press::Part,
+        }
+    );
+
+    // Done, and the window would not do something on the way: that has an exit code of its own.
+    let copied = ctl(&["click", "--in=Details", "Copy command"]);
+    assert_eq!(copied.status.code(), Some(3), "{}", stderr(&copied));
+    assert_eq!(
+        stdout(&copied),
+        format!("pressed button \u{201c}Copy command\u{201d}\nrefused: {refused}\n")
+    );
+    assert!(matches!(
+        last_asked(),
+        Request::Click { target, .. } if target.within.as_deref() == Some("Details")
+    ));
+
+    let selected = ctl(&["select", "clang"]);
+    assert_eq!(selected.status.code(), Some(1));
+    assert_eq!(
+        stdout(&selected),
+        "not done: no action has \u{201c}clang\u{201d} in its name\n"
+    );
+
+    let looked = ctl(&["look"]);
+    assert_eq!(looked.status.code(), Some(0), "{}", stderr(&looked));
+    let outline = stdout(&looked);
+    assert!(
+        outline.contains("@4 button \u{201c}Critical path\u{201d}"),
+        "{outline}"
+    );
+
+    // The answer as it came, for a program to read.
+    let state = ctl(&["--json", "state"]);
+    assert_eq!(state.status.code(), Some(0));
+    let reply: Reply = serde_json::from_str(stdout(&state).trim()).unwrap();
+    assert_eq!(reply.result["showing"], "nothing");
+
+    // A window is named by its process. The only one there is needs no naming.
+    let named = ctl(&[&format!("--window={pid}"), "state"]);
+    assert_eq!(named.status.code(), Some(0), "{}", stderr(&named));
+    let no_such = "no window of process 1 can be driven: 'retrace ctl windows' lists the ones \
+                   that can";
+    let other = ctl(&["--window=1", "state"]);
+    assert_eq!(other.status.code(), Some(1));
+    assert_eq!(stdout(&other), format!("not done: {no_such}\n"));
+    let other = ctl(&["--json", "--window=1", "state"]);
+    assert_eq!(other.status.code(), Some(1));
+    let reply: Reply = serde_json::from_str(stdout(&other).trim()).unwrap();
+    assert_eq!(reply, Reply::failed(no_such));
+
+    // Two windows, and none is named. The second listens and never answers: it is a window
+    // all the same.
+    let silent_socket = dir.join(format!("{}.sock", u32::MAX));
+    let silent = std::os::unix::net::UnixListener::bind(&silent_socket).unwrap();
+    let several = ctl(&["state"]);
+    assert_eq!(several.status.code(), Some(1));
+    assert_eq!(
+        stdout(&several),
+        format!(
+            "not done: 2 windows can be driven: name one with --window=PID\n  \
+             {pid}  retrace: a window by rote\n  \
+             {}  (does not answer: it is busy, or it is stopped)\n",
+            u32::MAX
+        )
+    );
+    drop(silent);
+    std::fs::remove_file(&silent_socket).unwrap();
+
+    // What follows `ctl` is for the window, whatever it looks like to retrace itself.
+    let typed = ctl(&["type", "--", "--help"]);
+    assert_eq!(typed.status.code(), Some(0), "{}", stderr(&typed));
+    assert!(matches!(last_asked(), Request::Type { text, .. } if text == "--help"));
+
+    // A file is named from where the program runs: the window is told where that is.
+    let trace = fixture("smoke-trace.json");
+    let (folder, name) = trace.rsplit_once('/').unwrap();
+    let opened = Command::new(std::path::absolute(bin()).unwrap())
+        .args(["ctl", "open", name])
+        .env(drive::socket::DIRECTORY_VARIABLE, &dir)
+        .current_dir(folder)
+        .output()
+        .expect("binary runs");
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    match last_asked() {
+        Request::Open { what } => {
+            assert!(std::path::Path::new(&what).is_absolute(), "{what}");
+            assert!(what.ends_with(name), "{what}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // What names no file is passed on as it is: a Command ID, say.
+    ctl(&["open", "0f0e0d0c-0b0a-4000-8000-00000000000a"]);
+    assert_eq!(
+        last_asked(),
+        Request::Open {
+            what: "0f0e0d0c-0b0a-4000-8000-00000000000a".to_owned()
+        }
+    );
+
+    // A picture of the window: the window hands it over, and this program writes the file.
+    let out = std::env::temp_dir().join(format!("rc-{pid}-shot"));
+    drop(std::fs::remove_dir_all(&out));
+    std::fs::create_dir(&out).unwrap();
+    let file = out.join("window.png");
+    let shot = ctl(&["shot", file.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(0), "{}", stderr(&shot));
+    assert_eq!(
+        stdout(&shot),
+        format!("wrote {}: a picture of the window, 3x2\n", file.display())
+    );
+    assert_eq!(last_asked(), Request::Shot);
+    assert_eq!(std::fs::read(&file).unwrap(), picture.png());
+
+    let other_file = out.join("again.png");
+    let shot = ctl(&["--json", "shot", other_file.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(0), "{}", stderr(&shot));
+    let said: serde_json::Value = serde_json::from_str(stdout(&shot).trim()).unwrap();
+    assert_eq!(
+        said,
+        serde_json::json!({
+            "ok": true,
+            "result": { "file": other_file, "width": 3, "height": 2 },
+        })
+    );
+    assert_eq!(std::fs::read(&other_file).unwrap(), picture.png());
+
+    // A file that cannot be written is said, with its name, as what is not done is said.
+    let nowhere = out.join("no-such-folder").join("window.png");
+    let not_written = format!(
+        "the picture was not written to {}: ",
+        nowhere.to_str().unwrap()
+    );
+    let shot = ctl(&["shot", nowhere.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(1));
+    assert!(
+        stdout(&shot).starts_with(&format!("not done: {not_written}")),
+        "{}",
+        stdout(&shot)
+    );
+    let shot = ctl(&["--json", "shot", nowhere.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(1));
+    let reply: Reply = serde_json::from_str(stdout(&shot).trim()).unwrap();
+    assert!(!reply.ok);
+    let why = reply.error.as_deref().unwrap_or_default();
+    assert!(why.starts_with(&not_written), "{why}");
+
+    // A window that gives no picture: said as the window said it, and no file is written.
+    let none = out.join("none.png");
+    let shot = ctl(&["shot", none.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(1));
+    assert_eq!(stdout(&shot), "not done: the window is covered\n");
+    assert!(!none.exists());
+    // For a program to read, it is the answer as it came, as for any other request.
+    let shot = ctl(&["--json", "shot", none.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(1));
+    let reply: Reply = serde_json::from_str(stdout(&shot).trim()).unwrap();
+    assert_eq!(reply, Reply::failed("the window is covered"));
+    assert!(!none.exists());
+
+    // A picture, and the window would not do something on the way: what was refused is
+    // said, and the exit code is that of any other request that was done so.
+    //
+    // The picture takes the place of the file that was there. It is written beside it and
+    // moved over it, not written into it: under a second name of its own, the file that was
+    // there is as it was. Nothing is left beside the files.
+    std::fs::write(&file, "what was there").unwrap();
+    let second_name = out.join("before.png");
+    std::fs::hard_link(&file, &second_name).unwrap();
+    let shot = ctl(&["shot", file.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(3), "{}", stderr(&shot));
+    assert_eq!(
+        stdout(&shot),
+        format!(
+            "wrote {}: a picture of the window, 3x2\nrefused: {refused}\n",
+            file.display()
+        )
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), picture.png());
+    assert_eq!(std::fs::read(&second_name).unwrap(), b"what was there");
+    let shot = ctl(&["--json", "shot", other_file.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(3), "{}", stderr(&shot));
+    let said: serde_json::Value = serde_json::from_str(stdout(&shot).trim()).unwrap();
+    assert_eq!(
+        said,
+        serde_json::json!({
+            "ok": true,
+            "result": { "file": other_file, "width": 3, "height": 2 },
+            "refused": [refused],
+        })
+    );
+    let mut written: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    written.sort();
+    assert_eq!(written, ["again.png", "before.png", "window.png"]);
+    drop(std::fs::remove_dir_all(&out));
+
+    let unknown = ctl(&["frobnicate"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(
+        stderr(&unknown).contains("frobnicate is not a command of retrace ctl")
+            && stderr(&unknown).contains(drive::CTL_USAGE),
+        "{}",
+        stderr(&unknown)
+    );
+
+    // An option that is not one is a mistake, with or without a command: it is said, and no
+    // manual is printed.
+    let mistyped = ctl(&["--jsno"]);
+    assert_eq!(mistyped.status.code(), Some(2));
+    assert_eq!(stdout(&mistyped), "");
+    assert!(
+        stderr(&mistyped).contains("--jsno is not an option of retrace ctl")
+            && stderr(&mistyped).contains(drive::CTL_USAGE),
+        "{}",
+        stderr(&mistyped)
+    );
+
+    // The manual needs no window.
+    let before = asked.lock().unwrap().len();
+    for args in [&["help"][..], &[]] {
+        let manual = ctl(args);
+        assert_eq!(manual.status.code(), Some(0));
+        assert_eq!(stdout(&manual), drive::MANUAL);
+    }
+    assert_eq!(asked.lock().unwrap().len(), before);
+
+    // With no window to ask, it says where it looked for one, and how to start one.
+    drop(listening);
+    let no_window = drive::no_window(&dir);
+    assert!(
+        no_window.ends_with("Start one with: retrace --control [LOG | COMMAND ID]")
+            && no_window.contains(dir.to_str().unwrap()),
+        "{no_window}"
+    );
+    let nobody = ctl(&["state"]);
+    assert_eq!(nobody.status.code(), Some(1));
+    assert_eq!(stdout(&nobody), format!("not done: {no_window}\n"));
+    let nobody = ctl(&["--json", "shot", "window.png"]);
+    assert_eq!(nobody.status.code(), Some(1));
+    let reply: Reply = serde_json::from_str(stdout(&nobody).trim()).unwrap();
+    assert_eq!(reply, Reply::failed(no_window.as_str()));
+    // A list of no windows is a list: nothing is listed, and why is said beside it.
+    let listed = ctl(&["windows"]);
+    assert_eq!(listed.status.code(), Some(0));
+    assert_eq!(stdout(&listed), "");
+    assert!(stderr(&listed).contains(&no_window), "{}", stderr(&listed));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--control` is for the window: with an output that opens none, it is a mistake.
+#[test]
+fn control_is_refused_where_no_window_opens() {
+    let trace = fixture("smoke-trace.json");
+    let output = run(&[&trace, "--control", "--summary"]);
+    assert_eq!(output.status.code(), Some(2));
+    // where no window can be driven at all, that is what it says
+    let why = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        "--control is for the window"
+    } else {
+        "a window can be driven on Linux and macOS only"
+    };
+    assert!(stderr(&output).contains(why), "{}", stderr(&output));
+    let help = stdout(&run(&["--help"]));
+    assert!(help.contains("--control") && help.contains("retrace ctl help"));
+}
+
+/// Runs the binary with a cache and a settings file of its own under `dir`, so that no run
+/// can reach the cache or the settings of whoever runs the tests, whatever its arguments.
+fn run_apart(dir: &std::path::Path, args: &[&str]) -> Output {
+    let settings = dir.join("settings-of-the-test.toml");
+    std::fs::write(&settings, "").unwrap();
+    run_env(
+        args,
+        &[
+            (
+                "XDG_CACHE_HOME",
+                &dir.join("xdg-cache").display().to_string(),
+            ),
+            ("RETRACE_CONFIG", &settings.display().to_string()),
+        ],
+    )
+}
+
+/// What a run printed, with what may differ between a build read in one pass and one read
+/// by way of converted files put aside: the names of the files or of the log, how long
+/// things took, and the lines that speak of the conversion itself.
+fn build_printed(o: &Output, places: &[String]) -> (Option<i32>, String, String) {
+    let plain = |text: String| {
+        let text = places.iter().fold(text, |text, place| {
+            // also as JSON writes it, with each `\` of a Windows path doubled
+            let quoted = format!("{place:?}");
+            text.replace(&quoted[1..quoted.len() - 1], "<the build>")
+                .replace(place, "<the build>")
+        });
+        text.lines()
+            .filter(|line| {
+                !line.starts_with("retrace: converting ")
+                    && !line.starts_with("retrace: reading the event log in one pass")
+                    && !line.contains("recorded command/output evidence")
+            })
+            .map(|line| {
+                // the summary's `load 0.05s`, `stitch 0.03s` and `chain  0.00s`
+                line.split(" | ")
+                    .map(|part| {
+                        let timed = ["load ", "stitch ", "chain "].iter().any(|what| {
+                            part.strip_prefix(what)
+                                .and_then(|rest| rest.trim_start().strip_suffix('s'))
+                                .is_some_and(|number| number.parse::<f64>().is_ok())
+                        });
+                        if timed { "<a time>" } else { part }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let out = stdout(o);
+    let out = match serde_json::from_str::<serde_json::Value>(&out) {
+        Ok(mut json) => {
+            json["health"]["data"]["parse_ms"].take();
+            json["health"]["data"]["index_ms"].take();
+            serde_json::to_string_pretty(&json).unwrap()
+        }
+        Err(_) => out,
+    };
+    (o.status.code(), plain(out), plain(stderr(o)))
+}
+
+#[test]
+fn no_cache_prints_what_the_converted_files_print_and_writes_nothing() {
+    use retrace::ingest::testlog;
+    let d = ingest_dir("no-cache-equal");
+    let room = |name: &str| {
+        let room = d.join(name);
+        std::fs::create_dir_all(&room).unwrap();
+        room
+    };
+    // a plain build, one of cache hits, one whose log is torn, one with no graph recorded,
+    // and a command that ran no action, with its phases and without
+    let logs = [
+        testlog::demo_log(&room("plain"), Some(1), true, true),
+        testlog::cache_hit_log(&room("cache-hits")),
+        testlog::torn_log_with_start_stamp(&room("torn"), 1),
+        testlog::demo_log(&room("no-graph"), None, false, true),
+        testlog::command_only_log(&room("command"), testlog::CommandOnlyResult::Success, true),
+        testlog::command_only_log(&room("failed"), testlog::CommandOnlyResult::Error, false),
+    ];
+    for log in &logs {
+        let room = log.parent().unwrap();
+        let log_arg = log.display().to_string();
+        let out = room.join("converted");
+        let out_flag = format!("--out={}", out.display());
+        // the cache is this test's own, and --no-cache has to leave it alone
+        std::fs::write(room.join("settings-of-the-test.toml"), "").unwrap();
+        let before: Vec<_> = std::fs::read_dir(room)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        for mode in [
+            &["--summary"][..],
+            &["--stats"],
+            &["--json", "--compact"],
+            &["--json=overview,critical-path", "--phases"],
+        ] {
+            let mut args = vec![log_arg.as_str(), "--no-cache"];
+            args.extend_from_slice(mode);
+            let once = run_apart(room, &args);
+            assert!(
+                stderr(&once).starts_with("retrace: reading the event log in one pass"),
+                "{}",
+                stderr(&once)
+            );
+            let after: Vec<_> = std::fs::read_dir(room)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            assert_eq!(
+                after, before,
+                "{log_arg} {mode:?}: --no-cache wrote something"
+            );
+
+            let mut args = vec![log_arg.as_str(), out_flag.as_str()];
+            args.extend_from_slice(mode);
+            let cached = run_apart(room, &args);
+            let mut places: Vec<String> = std::fs::read_dir(&out)
+                .unwrap()
+                .map(|e| e.unwrap().path().display().to_string())
+                .collect();
+            places.sort_by_key(|place| std::cmp::Reverse(place.len()));
+            places.push(log_arg.clone());
+            let (once, cached) = (
+                build_printed(&once, &places),
+                build_printed(&cached, &places),
+            );
+            assert_eq!(once.0, Some(0), "{log_arg} {mode:?}: {}", once.2);
+            assert!(once.1.len() > 40, "{log_arg} {mode:?} printed: {}", once.1);
+            assert_eq!(once, cached, "{log_arg} {mode:?}");
+            std::fs::remove_dir_all(&out).unwrap();
+        }
+    }
+
+    // A log that cannot be converted is refused with the same words and the same exit code.
+    let only_started = room("only-started");
+    let id = testlog::RUN_ID;
+    let log = only_started.join(format!("20261120-090000_build_{id}_events.pb"));
+    let start = testlog::Start {
+        args: &["buck2", "build", "//demo:lib"],
+        working_dir: "/repo",
+        at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        user: None,
+    };
+    testlog::invocation_only_log(&log, id, &start);
+    let log_arg = log.display().to_string();
+    let out = only_started.join("converted");
+    let out_flag = format!("--out={}", out.display());
+    let places = [
+        out.join(format!("{id}-trace.json")).display().to_string(),
+        log_arg.clone(),
+    ];
+    let once = run_apart(&only_started, &[&log_arg, "--summary", "--no-cache"]);
+    let cached = run_apart(&only_started, &[&log_arg, "--summary", &out_flag]);
+    let (once, cached) = (
+        build_printed(&once, &places),
+        build_printed(&cached, &places),
+    );
+    assert_eq!(once.0, Some(2), "{}", once.2);
+    assert!(
+        once.2.contains("<the build>: no completed actions"),
+        "{}",
+        once.2
+    );
+    assert_eq!(once, cached);
+
+    // A limit on the input that the log is under and its converted trace is over refuses
+    // the build both ways.
+    let over = room("over-the-limit");
+    let log = testlog::many_actions_log(&over);
+    let log_arg = log.display().to_string();
+    let out_flag = format!("--out={}", over.join("converted").display());
+    let limit = std::fs::metadata(&log).unwrap().len() + 1;
+    let limit_flag = format!("--max-input-bytes={limit}");
+    for (way, said) in [
+        (
+            "--no-cache",
+            format!(": the trace is over the {limit} byte input cap"),
+        ),
+        (
+            out_flag.as_str(),
+            format!("bytes, over the {limit} byte input cap"),
+        ),
+    ] {
+        let o = run_apart(&over, &[&log_arg, "--summary", &limit_flag, way]);
+        assert_eq!(o.status.code(), Some(2), "{way}: {}", stderr(&o));
+        assert!(stderr(&o).contains(&said), "{way}: {}", stderr(&o));
+        assert_eq!(stdout(&o), "", "{way}");
+        // and without the limit, the same build is read
+        let o = run_apart(&over, &[&log_arg, "--summary", way]);
+        assert_eq!(o.status.code(), Some(0), "{way}: {}", stderr(&o));
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn no_cache_prints_the_stamp_and_the_action_that_a_conversion_does() {
+    let d = ingest_dir("no-cache-stamp");
+    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
+    let log_arg = log.display().to_string();
+    let out_flag = format!("--out={}", d.join("converted").display());
+    let json = |args: &[&str]| {
+        let o = run_apart(&d, args);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {}", stderr(&o));
+        serde_json::from_str::<serde_json::Value>(&stdout(&o)).unwrap()
+    };
+    // the stamp is of the log and of how it is converted, so it is the same one
+    let cached = json(&[&log_arg, "--json=overview", &out_flag]);
+    let once = json(&[&log_arg, "--json=overview", "--no-cache"]);
+    let stamp = once["trace"]["capture"].as_str().unwrap();
+    assert!(stamp.starts_with("retrace-v2-"), "{stamp}");
+    assert_eq!(once["trace"]["capture"], cached["trace"]["capture"]);
+    let with_phases = json(&[&log_arg, "--json=overview", "--no-cache", "--phases"]);
+    assert_ne!(with_phases["trace"]["capture"], once["trace"]["capture"]);
+    // what stands for a path is the log, as it was named
+    assert_eq!(once["trace"]["path"], log_arg.as_str());
+    assert_eq!(once["trace"]["graph"]["path"], log_arg.as_str());
+
+    // one action's detail, asked for by its name
+    let name = cached["trace"]["path"].as_str().unwrap();
+    let trace = std::fs::read_to_string(name).unwrap();
+    let row: serde_json::Value = trace
+        .lines()
+        .filter_map(|line| serde_json::from_str(line.trim_end_matches(',')).ok())
+        .find(|row: &serde_json::Value| row["ph"] == "X" && row["cat"] != "phase")
+        .expect("the trace has an action");
+    let action = format!("--action={}", row["name"].as_str().unwrap());
+    let cached = json(&[&log_arg, "--json=action-detail", &action, &out_flag]);
+    let once = json(&[&log_arg, "--json=action-detail", &action, "--no-cache"]);
+    assert_eq!(once["action_detail"]["status"], "available", "{once}");
+    assert_eq!(once["action_detail"], cached["action_detail"]);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn no_cache_refuses_what_it_cannot_do_and_says_why() {
+    let d = ingest_dir("no-cache-refused");
+    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
+    let log_arg = log.display().to_string();
+    let out_flag = format!("--out={}", d.join("converted").display());
+    let graph_flag = format!("--graph={}", fixture("smoke-graph.json"));
+    let trace = fixture("smoke-trace.json");
+    // made before the listing, so that the two listings can be held equal
+    run_apart(&d, &["--version"]);
+    let before: Vec<_> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    for (args, why) in [
+        (
+            &[trace.as_str(), "--summary", "--no-cache"][..],
+            "--no-cache applies to event logs and Command IDs; a trace file is read as it is",
+        ),
+        (
+            &[&log_arg, "--no-cache"],
+            "--no-cache needs --json, --stats or --summary; the window opens converted files",
+        ),
+        (
+            &[&log_arg, "--summary", "--no-cache", &out_flag],
+            "--no-cache writes no files, so --out has nothing to name; choose one of them",
+        ),
+        (
+            &[&log_arg, "--summary", "--no-cache", &graph_flag],
+            "--no-cache takes the dependency graph from the event log; --graph names a file to read instead",
+        ),
+        (
+            &[
+                &log_arg,
+                "--json=action-detail",
+                "--action=action:0",
+                "--no-cache",
+            ],
+            "--no-cache finds an action by its exact name (--action=<name>); action:N is a row number in a converted trace",
+        ),
+        (
+            &["ingest", &log_arg, "--no-cache"],
+            "unknown option --no-cache (see 'retrace --help')",
+        ),
+    ] {
+        let o = run_apart(&d, args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+        assert_eq!(stderr(&o).trim_end(), format!("retrace: {why}"), "{args:?}");
+        assert_eq!(stdout(&o), "", "{args:?}");
+    }
+    let after: Vec<_> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(after, before, "a refusal converts nothing");
+
+    // every one of them is in --help
+    let help = stdout(&run_apart(&d, &["--help"]));
+    let said = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        said.contains("Not with a trace JSON, --out, --graph or --action=action:N"),
+        "{said}"
+    );
+    assert!(said.contains("For --json, --stats and --summary"), "{said}");
+    std::fs::remove_dir_all(&d).ok();
 }

@@ -8,6 +8,8 @@
  * above-listed licenses.
  */
 
+use std::collections::VecDeque;
+
 use async_trait::async_trait;
 use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
@@ -158,35 +160,61 @@ pub async fn async_depth_limited_traversal<
     max_depth: u32,
     allow_partial_graph: bool,
 ) -> buck2_error::Result<()> {
+    const MAX_IN_FLIGHT: usize = 256;
     let mut visited: BuckMutMap<_, _> = BuckMutMap::default();
+    let successors = &successors;
     let mut push =
-        |queue: &mut FuturesOrdered<_>, target: &T::Key, parent: Option<T::Key>, depth: u32| {
-            if visited.contains_key(target) {
+        |pending: &mut VecDeque<_>, target: T::Key, parent: Option<&T::Key>, depth: u32| {
+            if visited.contains_key(&target) {
                 return;
             }
-            visited.insert(target.clone(), parent.clone());
-            let target = target.clone();
-            queue.push_back(async move {
-                let result = nodes.get_from(&target, parent.as_ref()).await;
-                (target, depth, result)
-            })
+            visited.insert(target.clone(), parent.cloned());
+            pending.push_back((target, parent.cloned(), depth));
         };
 
+    let mut pending = VecDeque::new();
     let mut queue = FuturesOrdered::new();
 
     for target in root {
-        push(&mut queue, target, None, 0);
+        push(&mut pending, target.clone(), None, 0);
     }
 
-    // TODO(cjhopman): FuturesOrdered/Unordered interacts poorly with tokio cooperative scheduling
-    // (see https://github.com/rust-lang/futures-rs/issues/2053). Clean this up once a good
-    // solution there exists.
-    while let Some((target, depth, node)) = tokio::task::unconstrained(queue.next()).await {
+    // Bound the expansions buffered behind a slow node while retaining breadth-first order.
+    loop {
+        while queue.len() < MAX_IN_FLIGHT
+            && let Some((target, parent, depth)) = pending.pop_front()
+        {
+            queue.push_back(async move {
+                let result = match nodes.get_from(&target, parent.as_ref()).await {
+                    Ok(node) => {
+                        let mut children = Vec::new();
+                        let expansion = if depth < max_depth {
+                            successors
+                                .for_each_child(&node, &mut |child: &T::Key| {
+                                    children.push(child.clone());
+                                    Ok(())
+                                })
+                                .await
+                        } else {
+                            Ok(())
+                        };
+                        Ok((node, children, expansion))
+                    }
+                    Err(e) => Err(e),
+                };
+                (target, depth, result)
+            });
+        }
+
+        // See https://github.com/rust-lang/futures-rs/issues/2053.
+        let Some((target, depth, node)) = tokio::task::unconstrained(queue.next()).await else {
+            break;
+        };
         // `allow_partial_graph` only skips graph load / enumeration errors: a node that does not
-        // load is dropped, and a node whose children cannot be enumerated is kept without them,
-        // as `Graph::build` does. A `visit` error is the caller's own error and always
+        // load is dropped; a failed child enumeration keeps its node and any children already
+        // emitted, as `Graph::build` does. A `visit` error is the caller's own error and always
         // propagates.
-        let node = match node {
+        let (node, children, expansion) = match node {
             Ok(node) => node,
             Err(mut e) => {
                 if allow_partial_graph {
@@ -206,13 +234,10 @@ pub async fn async_depth_limited_traversal<
 
         if depth != max_depth {
             let depth = depth + 1;
-            let children = successors
-                .for_each_child(&node, &mut |child: &T::Key| {
-                    push(&mut queue, child, Some(target.clone()), depth);
-                    Ok(())
-                })
-                .await;
-            if let Err(mut e) = children {
+            for child in children {
+                push(&mut pending, child, Some(&target), depth);
+            }
+            if let Err(mut e) = expansion {
                 if allow_partial_graph {
                     tracing::trace!(
                         "query allow-partial-graph: skipping children of `{target}` due to error: {e:#}"
@@ -319,6 +344,7 @@ mod tests {
             F: FnMut(&str, &Self::Attr<'_>) -> Result<(), E>,
         >(
             &self,
+            _filter: &dyn Fn(&str) -> bool,
             _func: F,
         ) -> Result<(), E> {
             unimplemented!()
@@ -336,6 +362,7 @@ mod tests {
             F: FnMut(&str, &Self::Attr<'_>) -> Result<(), E>,
         >(
             &self,
+            _filter: &dyn Fn(&str) -> bool,
             _func: F,
         ) -> Result<(), E> {
             unimplemented!()
@@ -367,10 +394,10 @@ mod tests {
             unimplemented!()
         }
 
-        fn inputs_for_each<E: From<buck2_error::Error>, F: FnMut(CellPath) -> Result<(), E>>(
+        fn inputs_for_each<F: FnMut(CellPath) -> buck2_error::Result<()>>(
             &self,
             _func: F,
-        ) -> Result<(), E> {
+        ) -> buck2_error::Result<()> {
             unimplemented!()
         }
 
@@ -459,6 +486,102 @@ mod tests {
             );
         }
         Ok(Graph(map))
+    }
+
+    #[tokio::test]
+    async fn independent_child_enumerations_overlap() -> buck2_error::Result<()> {
+        struct Visitor(tokio::sync::Barrier);
+        impl AsyncChildVisitor<Node> for Visitor {
+            async fn for_each_child(
+                &self,
+                node: &Node,
+                mut children: impl ChildVisitor<Node>,
+            ) -> buck2_error::Result<()> {
+                if node.0 == Ref(0) || node.0 == Ref(1) {
+                    self.0.wait().await;
+                }
+                for child in &node.1 {
+                    children.visit(child)?;
+                }
+                Ok(())
+            }
+        }
+        let graph = make_graph(&[(0, &[2]), (1, &[3]), (2, &[]), (3, &[])])?;
+        for bounded in [false, true] {
+            let visitor = Visitor(tokio::sync::Barrier::new(2));
+            let mut visited = Vec::new();
+            let lookup = graph.async_node_lookup();
+            let roots = [Ref(0), Ref(1)];
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let visit = |node: Node| {
+                    visited.push(node.0);
+                    Ok(())
+                };
+                if bounded {
+                    async_depth_limited_traversal(&lookup, &roots, visitor, visit, 1, false).await
+                } else {
+                    async_depth_first_postorder_traversal(&lookup, &roots, visitor, visit, false)
+                        .await
+                }
+            })
+            .await
+            .expect("independent expansions must make progress together")?;
+            visited.sort_by_key(|label| label.0);
+            assert_eq!(vec![Ref(0), Ref(1), Ref(2), Ref(3)], visited);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_enumeration_keeps_emitted_children() -> buck2_error::Result<()> {
+        struct Visitor;
+        impl AsyncChildVisitor<Node> for Visitor {
+            async fn for_each_child(
+                &self,
+                node: &Node,
+                mut children: impl ChildVisitor<Node>,
+            ) -> buck2_error::Result<()> {
+                for child in &node.1 {
+                    children.visit(child)?;
+                }
+                if node.0 == Ref(0) {
+                    return Err(buck2_error::buck2_error!(
+                        buck2_error::ErrorTag::Input,
+                        "enumeration failed after child"
+                    ));
+                }
+                Ok(())
+            }
+        }
+        let graph = make_graph(&[(0, &[1]), (1, &[])])?;
+        for bounded in [false, true] {
+            for partial in [false, true] {
+                let mut visited = Vec::new();
+                let visit = |node: Node| {
+                    visited.push(node.0);
+                    Ok(())
+                };
+                let lookup = graph.async_node_lookup();
+                let roots = [Ref(0)];
+                let result = if bounded {
+                    async_depth_limited_traversal(&lookup, &roots, Visitor, visit, 1, partial).await
+                } else {
+                    async_depth_first_postorder_traversal(&lookup, &roots, Visitor, visit, partial)
+                        .await
+                };
+                if partial {
+                    result?;
+                    visited.sort_by_key(|label| label.0);
+                    assert_eq!(vec![Ref(0), Ref(1)], visited);
+                } else {
+                    assert!(
+                        format!("{:#}", result.unwrap_err())
+                            .contains("enumeration failed after child")
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

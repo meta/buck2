@@ -22,7 +22,8 @@ use crate::buckconfig::BuckconfigSource;
 #[serde(rename_all = "snake_case")]
 pub enum OverrideSource {
     CommandLine,
-    LocalSettings,
+    HomeLocalSettings,
+    RepoLocalSettings,
 }
 
 /// Classifies a setting's source for policy validation.
@@ -79,12 +80,23 @@ pub struct SettingKeyMetadata {
     pub internal_default: fn() -> Option<Value>,
     /// The same for open source builds.
     pub oss_default: fn() -> Option<Value>,
+    /// The value an unset key takes under `$BUCK2_TEST_E2E_DEFAULTS` in
+    /// Meta-internal builds, as JSON. `None` keeps the usual default.
+    pub internal_e2e_test_default: fn() -> Option<Value>,
+    /// The same for open source builds under `$BUCK2_TEST_E2E_DEFAULTS`.
+    pub oss_e2e_test_default: fn() -> Option<Value>,
     /// Read, before the defaults apply, when no layer set the key.
     pub buckconfig_fallback: Option<BuckconfigFallback>,
 }
 
 impl SettingKeyMetadata {
     pub(super) fn allows_source(&self, source: SettingSource) -> bool {
+        // Open source builds have no rollouts, so enforcement through
+        // `overridable_in()` would leave keys settable only via the repo
+        // file. Everything is overrideable there.
+        if cfg!(not(fbcode_build)) {
+            return true;
+        }
         match source {
             SettingSource::Base | SettingSource::Rollout => true,
             SettingSource::Override(source) => self.overridable_in.contains(&source),
@@ -115,6 +127,8 @@ impl SettingKeyMetadata {
             overridable_in,
             internal_default: unset,
             oss_default: unset,
+            internal_e2e_test_default: unset,
+            oss_e2e_test_default: unset,
             buckconfig_fallback: None,
         }
     }

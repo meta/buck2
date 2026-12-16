@@ -20,10 +20,6 @@ const ERROR_INTERNAL_ERROR: i32 = 1359;
 const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
 const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
 
-// https://github.com/apple/darwin-xnu/blob/main/bsd/sys/errno.h#L200
-// "Stale NFS file handle (os error 70)"
-const ERROR_STALE_NFS_HANDLE: i32 = 70;
-
 pub(crate) fn io_error_kind_to_error_tag(kind: io::ErrorKind) -> ErrorTag {
     match kind {
         io::ErrorKind::NotFound => ErrorTag::IoNotFound,
@@ -33,8 +29,11 @@ pub(crate) fn io_error_kind_to_error_tag(kind: io::ErrorKind) -> ErrorTag {
         io::ErrorKind::ExecutableFileBusy => ErrorTag::IoExecutableFileBusy,
         io::ErrorKind::BrokenPipe => ErrorTag::IoBrokenPipe,
         io::ErrorKind::StorageFull => ErrorTag::IoStorageFull,
+        // The user's quota on the filesystem is used up, whether or not the disk itself is full.
+        io::ErrorKind::QuotaExceeded => ErrorTag::IoStorageFull,
         io::ErrorKind::ConnectionAborted => ErrorTag::IoConnectionAborted,
         io::ErrorKind::ReadOnlyFilesystem => ErrorTag::IoReadOnlyFilesystem,
+        io::ErrorKind::StaleNetworkFileHandle => ErrorTag::IoStaleNfsHandle,
         _ => ErrorTag::IoSystem,
     }
 }
@@ -63,11 +62,6 @@ fn raw_os_error_tag(code: i32) -> Option<ErrorTag> {
             ERROR_NO_SYSTEM_RESOURCES => Some(ErrorTag::IoWindowsNoSystemResources),
             _ => None,
         }
-    } else if cfg!(target_os = "macos") {
-        match code {
-            ERROR_STALE_NFS_HANDLE => Some(ErrorTag::IoStaleNfsHandle),
-            _ => None,
-        }
     } else {
         None
     }
@@ -94,5 +88,27 @@ impl From<io::Error> for crate::Error {
     fn from(value: std::io::Error) -> Self {
         let error_tag = io_error_kind_tag(&value);
         crate::conversion::from_any_with_tag(value, error_tag)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::Tier;
+
+    #[test]
+    fn test_disk_quota_exceeded_is_storage_full() {
+        let err: crate::Error = io::Error::from_raw_os_error(libc::EDQUOT).into();
+        let err = err.tag([ErrorTag::DaemonConnect]);
+        assert_eq!(err.category_key(), "IO_STORAGE_FULL");
+        assert_eq!(err.get_tier(), Some(Tier::Environment));
+    }
+
+    #[test]
+    fn test_stale_file_handle_is_stale_nfs_handle() {
+        let err: crate::Error = io::Error::from_raw_os_error(libc::ESTALE).into();
+        let err = err.tag([ErrorTag::DaemonConnect]);
+        assert_eq!(err.category_key(), "IO_STALE_NFS_HANDLE");
+        assert_eq!(err.get_tier(), Some(Tier::Environment));
     }
 }

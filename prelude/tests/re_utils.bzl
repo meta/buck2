@@ -7,6 +7,7 @@
 # above-listed licenses.
 
 load("@prelude//tests:remote_test_execution_toolchain.bzl", "RemoteTestExecutionToolchainInfo")
+load("@prelude//utils:buckconfig.bzl", "read_string")
 load("@prelude//utils:expect.bzl", "expect_non_none")
 load("@prelude//utils:type_defs.bzl", "type_utils")
 
@@ -31,15 +32,14 @@ RemoteTestExecutorConfig = record(
 )
 
 _FORCE_RUN_AS_BUNDLE = read_root_config("tpx", "force_run_as_bundle", "False")
+_DISABLE_RE_TESTS = read_string("fbcode", "disable_re_tests", "", root_cell = True)
 
 def _force_local_re_tests() -> bool:
     # Must agree with the `read_bool` of this key in
     # `tools/build_defs/fb_native_wrapper.bzl`, which strips `remote_execution` off
     # test targets: when the two disagree a target keeps its RE props but loses its
-    # executor, or vice versa. `read_bool` itself is not reusable here because its
-    # `read_config` binding is unavailable during analysis, so mirror its coercion —
-    # including rejecting values it cannot coerce rather than guessing.
-    value = read_root_config("fbcode", "disable_re_tests", "")
+    # executor, or vice versa.
+    value = _DISABLE_RE_TESTS
 
     # An empty value means "unset", so that a later config can clear an earlier one.
     if value == "":
@@ -185,6 +185,7 @@ def _get_re_executors(
     local_listing_enabled = re_props_copy.pop("local_listing_enabled", None)
     if re_props_copy.pop("disable_local_listing", False):
         local_listing_enabled = False
+    listing_network_access = re_props_copy.pop("listing_network_access", None)
     re_resource_units = re_props_copy.pop("resource_units", None)
     re_listing_resource_units = re_props_copy.pop("listing_resource_units", re_resource_units)
     re_dynamic_image = re_props_copy.pop("remote_execution_dynamic_image", None)
@@ -217,7 +218,7 @@ def _get_re_executors(
     )
 
     listing_executor = default_executor
-    if listing_capabilities != None or local_listing_enabled != None:
+    if listing_capabilities != None or local_listing_enabled != None or listing_network_access != None:
         listing_executor = CommandExecutorConfig(
             local_enabled = local_listing_enabled if local_listing_enabled != None else local_enabled,
             remote_enabled = remote_enabled,
@@ -228,7 +229,7 @@ def _get_re_executors(
             remote_execution_resource_units = re_listing_resource_units,
             remote_execution_dynamic_image = re_dynamic_image,
             meta_internal_extra_params = meta_internal_extra_params,
-            network_access = network_access,
+            network_access = listing_network_access if listing_network_access != None else network_access,
         )
     return RemoteTestExecutorConfig(
         default_executor = default_executor,

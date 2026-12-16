@@ -1,0 +1,26 @@
+oncall("build_infra")
+
+android_library(
+    name = "parcelize",
+    srcs = glob(["src/main/kotlin/**/*.kt"]),
+    # As `id("kotlin-parcelize")` in Gradle.
+    kotlin_compiler_plugins = {
+        "//libs/org/jetbrains/kotlin/kotlin-parcelize-compiler:kotlin-parcelize-compiler": {},
+    },
+    language = "KOTLIN",
+    visibility = ["PUBLIC"],
+    deps = ["//libs/org/jetbrains/kotlin/kotlin-parcelize-runtime:kotlin-parcelize-runtime"],
+)
+
+robolectric_test(
+    name = "tests",
+    srcs = glob(["src/test/kotlin/**/*.kt"]),
+    language = "KOTLIN",
+    manifest = "//testing:TestAndroidManifest.xml",
+    robolectric_runtime_dependencies = ["//libs/org/robolectric/android-all-instrumented:android-all-instrumented"],
+    deps = [
+        ":parcelize",
+        "//libs/junit/junit:junit",
+        "//libs/org/robolectric/robolectric:robolectric",
+    ],
+)

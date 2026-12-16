@@ -23,8 +23,6 @@ use buck2_fs::fs_util;
 use buck2_hash::BuckMutInsertionMap;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
@@ -57,56 +55,6 @@ impl StarlarkArtifactValue {
     /// Create a new artifact value. Must be materialised to disk before calling this function.
     pub fn new(artifact: Artifact, path: ProjectRelativePathBuf, fs: ProjectRoot) -> Self {
         Self { artifact, path, fs }
-    }
-}
-
-starlark::methods_static!(ARTIFACT_VALUE_METHODS = artifact_value_methods);
-
-#[starlark_value(type = "ArtifactValue")]
-impl<'v> StarlarkValue<'v> for StarlarkArtifactValue {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(ARTIFACT_VALUE_METHODS.methods())
-    }
-}
-
-#[derive(Debug, buck2_error::Error)]
-#[buck2(tag = Input)]
-enum JsonError {
-    #[error("JSON number is outside the bounds that Starlark supports, `{0}`")]
-    NumberOutOfBounds(String),
-}
-
-fn json_convert<'v>(v: serde_json::Value, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
-    match v {
-        serde_json::Value::Null => Ok(Value::new_none()),
-        serde_json::Value::Bool(x) => Ok(Value::new_bool(x)),
-        serde_json::Value::Number(x) => {
-            if let Some(x) = x.as_i64().and_then(|x| i32::try_from(x).ok()) {
-                Ok(heap.alloc(x).to_value())
-            } else if let Some(x) = x.as_f64() {
-                Ok(heap.alloc(x).to_value())
-            } else {
-                Err(buck2_error::Error::from(JsonError::NumberOutOfBounds(x.to_string())).into())
-            }
-        }
-        serde_json::Value::String(x) => Ok(heap.alloc(x).to_value()),
-        serde_json::Value::Array(xs) => Ok(heap
-            .alloc(AllocList(
-                xs.into_iter()
-                    .map(|v| json_convert(v, heap))
-                    .collect::<Result<Vec<_>, _>>()?,
-            ))
-            .to_value()),
-        serde_json::Value::Object(mp) => {
-            let mut res = BuckMutInsertionMap::with_capacity(mp.len());
-            for (k, v) in mp.into_iter() {
-                res.insert_hashed(
-                    heap.alloc(k).to_value().get_hashed()?,
-                    json_convert(v, heap)?,
-                );
-            }
-            Ok(heap.alloc(AllocDict(res)).to_value())
-        }
     }
 }
 
@@ -170,9 +118,10 @@ fn json_convert<'v>(v: serde_json::Value, heap: Heap<'v>) -> starlark::Result<Va
 ///
 ///     return errors
 /// ```
-#[starlark_module]
-fn artifact_value_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "ArtifactValue")]
+impl<'v> StarlarkValue<'v> for StarlarkArtifactValue {
     /// Reads the entire contents of the artifact as a string.
+    #[starlark(method)]
     fn read_string(this: &StarlarkArtifactValue) -> starlark::Result<String> {
         let path = this.fs.resolve(&this.path);
         let contents = fs_util::read_to_string(path)
@@ -183,7 +132,8 @@ fn artifact_value_methods(builder: &mut MethodsBuilder) {
     }
 
     /// Reads and parses the artifact as JSON
-    fn read_json<'v>(this: &StarlarkArtifactValue, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+    #[starlark(method)]
+    fn read_json(this: &StarlarkArtifactValue, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
         let path = this.fs.resolve(&this.path);
         let file = fs_util::open_file(&path)
             // input path from starlark
@@ -196,9 +146,50 @@ fn artifact_value_methods(builder: &mut MethodsBuilder) {
     }
 }
 
-#[starlark_module]
-#[starlark_types(StarlarkArtifactValue as ArtifactValue)]
-pub(crate) fn register_artifact_value(globals: &mut GlobalsBuilder) {}
+#[derive(Debug, buck2_error::Error)]
+#[buck2(tag = Input)]
+enum JsonError {
+    #[error("JSON number is outside the bounds that Starlark supports, `{0}`")]
+    NumberOutOfBounds(String),
+}
+
+fn json_convert<'v>(v: serde_json::Value, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+    match v {
+        serde_json::Value::Null => Ok(Value::new_none()),
+        serde_json::Value::Bool(x) => Ok(Value::new_bool(x)),
+        serde_json::Value::Number(x) => {
+            if let Some(x) = x.as_i64().and_then(|x| i32::try_from(x).ok()) {
+                Ok(heap.alloc(x).to_value())
+            } else if let Some(x) = x.as_f64() {
+                Ok(heap.alloc(x).to_value())
+            } else {
+                Err(buck2_error::Error::from(JsonError::NumberOutOfBounds(x.to_string())).into())
+            }
+        }
+        serde_json::Value::String(x) => Ok(heap.alloc(x).to_value()),
+        serde_json::Value::Array(xs) => Ok(heap
+            .alloc(AllocList(
+                xs.into_iter()
+                    .map(|v| json_convert(v, heap))
+                    .collect::<Result<Vec<_>, _>>()?,
+            ))
+            .to_value()),
+        serde_json::Value::Object(mp) => {
+            let mut res = BuckMutInsertionMap::with_capacity(mp.len());
+            for (k, v) in mp.into_iter() {
+                res.insert_hashed(
+                    heap.alloc(k).to_value().get_hashed()?,
+                    json_convert(v, heap)?,
+                );
+            }
+            Ok(heap.alloc(AllocDict(res)).to_value())
+        }
+    }
+}
+
+pub(crate) fn register_artifact_value(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkArtifactValue>();
+}
 
 #[cfg(test)]
 mod tests {

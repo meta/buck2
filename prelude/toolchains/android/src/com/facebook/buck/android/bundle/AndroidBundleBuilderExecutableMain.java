@@ -37,6 +37,8 @@ import org.kohsuke.args4j.Option;
 /** Main entry point for building an Android bundle. */
 @Nullsafe(Nullsafe.Mode.LOCAL)
 public class AndroidBundleBuilderExecutableMain {
+  private static final int MAX_COMPRESSION_THREADS = 16;
+
   @Option(name = "--output-bundle", required = true)
   private String outputBundle;
 
@@ -79,6 +81,11 @@ public class AndroidBundleBuilderExecutableMain {
   @Nullable
   private String excludedResourcesList = null;
 
+  @Option(
+      name = "--compression-threads",
+      usage = "Threads that deflate final AAB entries (<=1 uses single-threaded bundletool)")
+  private int compressionThreads = 0;
+
   public static void main(String[] args) throws IOException {
     AndroidBundleBuilderExecutableMain main = new AndroidBundleBuilderExecutableMain();
     CmdLineParser parser = new CmdLineParser(main);
@@ -94,6 +101,12 @@ public class AndroidBundleBuilderExecutableMain {
   }
 
   private void run() throws IOException {
+    if (compressionThreads < 0 || compressionThreads > MAX_COMPRESSION_THREADS) {
+      throw new IllegalArgumentException(
+          String.format(
+              "--compression-threads must be between 0 and %d, but was %d",
+              MAX_COMPRESSION_THREADS, compressionThreads));
+    }
     ImmutableMap<Path, String> rootModuleAssetDirectories =
         Files.readAllLines(Paths.get(rootModuleAssetDirectoriesList)).stream()
             .map(Paths::get)
@@ -119,8 +132,6 @@ public class AndroidBundleBuilderExecutableMain {
             ? ImmutableSet.of()
             : ImmutableSet.copyOf(Files.readAllLines(Paths.get(excludedResourcesList)));
 
-    ImmutableList.Builder<Path> modulePaths = ImmutableList.builder();
-
     String scratchPath = System.getenv("BUCK_SCRATCH_PATH");
     if (scratchPath == null || scratchPath.isEmpty()) {
       throw new IllegalStateException(
@@ -128,6 +139,28 @@ public class AndroidBundleBuilderExecutableMain {
     }
     Path scratchDir = Paths.get(scratchPath);
     Path tempDir = Files.createTempDirectory(scratchDir, "bundleTempDir");
+    try {
+      runInTempDir(
+          tempDir,
+          rootModuleAssetDirectories,
+          nativeLibraryDirectories,
+          zipFiles,
+          jarFilesThatMayContainResources,
+          excludedResources);
+    } finally {
+      deleteRecursivelyBestEffort(tempDir);
+    }
+  }
+
+  private void runInTempDir(
+      Path tempDir,
+      ImmutableMap<Path, String> rootModuleAssetDirectories,
+      ImmutableSet<Path> nativeLibraryDirectories,
+      ImmutableSet<Path> zipFiles,
+      ImmutableSet<Path> jarFilesThatMayContainResources,
+      ImmutableSet<String> excludedResources)
+      throws IOException {
+    ImmutableList.Builder<Path> modulePaths = ImmutableList.builder();
     Path rootModuleZip = tempDir.resolve("base.zip");
     modulePaths.add(rootModuleZip);
     Path fakeResourcesApk = Files.createFile(tempDir.resolve("fake.txt"));
@@ -260,18 +293,47 @@ public class AndroidBundleBuilderExecutableMain {
     }
 
     Path outputPath = Paths.get(outputBundle);
-    BuildBundleCommand.Builder bundleBuilder =
-        BuildBundleCommand.builder()
-            .setOutputPath(outputPath)
-            .setOverwriteOutput(true)
-            .setModulesPaths(modulePaths.build());
-
-    if (pathToBundleConfigFile != null) {
-      bundleBuilder.setBundleConfig(Paths.get(pathToBundleConfigFile));
+    if (compressionThreads > 1) {
+      Path uncompressedBundle = tempDir.resolve("uncompressed.aab");
+      BuildBundleCommand.Builder bundleBuilder =
+          BuildBundleCommand.builder()
+              .setOutputPath(uncompressedBundle)
+              .setOverwriteOutput(true)
+              .setModulesPaths(modulePaths.build());
+      bundleBuilder = Objects.requireNonNull(bundleBuilder.setUncompressedBundle(true));
+      if (pathToBundleConfigFile != null) {
+        bundleBuilder.setBundleConfig(Paths.get(pathToBundleConfigFile));
+      }
+      bundleBuilder.build().execute();
+      BundleZipRecompressor.compress(uncompressedBundle, outputPath, compressionThreads);
+    } else {
+      BuildBundleCommand.Builder bundleBuilder =
+          BuildBundleCommand.builder()
+              .setOutputPath(outputPath)
+              .setOverwriteOutput(true)
+              .setModulesPaths(modulePaths.build());
+      if (pathToBundleConfigFile != null) {
+        bundleBuilder.setBundleConfig(Paths.get(pathToBundleConfigFile));
+      }
+      bundleBuilder.build().execute();
     }
-    bundleBuilder.build().execute();
-
     ZipScrubber.scrubZip(outputPath);
+  }
+
+  private static void deleteRecursivelyBestEffort(Path dir) {
+    try (java.util.stream.Stream<Path> walk = Files.walk(dir)) {
+      walk.sorted(java.util.Comparator.reverseOrder())
+          .forEach(
+              p -> {
+                try {
+                  Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                  // Best-effort cleanup of scratch directory.
+                }
+              });
+    } catch (IOException ignored) {
+      // Best-effort cleanup of scratch directory.
+    }
   }
 
   private static class ThrowingDuplicateFileListener

@@ -18,7 +18,6 @@ use buck2_build_api::actions::registry::ActionsRegistry;
 use buck2_build_api::analysis::registry::AnalysisValueFetcher;
 use buck2_build_api::artifact_groups::ArtifactGroup;
 use buck2_core::category::Category;
-use buck2_core::category::CategoryRef;
 use buck2_core::configuration::data::ConfigurationData;
 use buck2_core::configuration::pair::ConfigurationNoExec;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
@@ -179,7 +178,7 @@ fn register_actions() -> buck2_error::Result<()> {
         let unregistered_action = SimpleUnregisteredAction::new(
             inputs,
             vec![],
-            CategoryRef::new("fake_action").unwrap().to_owned(),
+            Category::new("fake_action").unwrap(),
             None,
         );
 
@@ -236,7 +235,7 @@ fn finalizing_actions() -> buck2_error::Result<()> {
         let unregistered_action = SimpleUnregisteredAction::new(
             inputs,
             vec![],
-            CategoryRef::new("fake_action").unwrap().to_owned(),
+            Category::new("fake_action").unwrap(),
             None,
         );
         let holder_key = DeferredHolderKey::Base(base.dupe());
@@ -306,7 +305,7 @@ fn category_identifier_test(
         let unregistered_action = SimpleUnregisteredAction::new(
             buck_mut_insertion_set![],
             vec![],
-            Category::new((*category).to_owned()).unwrap(),
+            Category::new(category).unwrap(),
             identifier.map(|i| i.to_owned()),
         );
 

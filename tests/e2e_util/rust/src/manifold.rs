@@ -14,10 +14,13 @@
 //! `$(exe_target fbcode//manifold/clients/cli:manifold)`: the par on Linux and macOS, and
 //! `python.exe <par>` on Windows, where a par is not an executable.
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Output;
 
 use anyhow::Context;
+use buck2_certs::certs::find_internal_cert;
+use tokio::process::Command;
 
 use crate::buck::Buck;
 
@@ -48,22 +51,25 @@ impl Bucket {
 
     /// Runs `manifold --apikey <apikey> <command> <bucket>/<path>`, echoing its output to stderr.
     pub async fn run(&self, command: &str, path: &str) -> anyhow::Result<Output> {
+        self.run_to(command, path, None).await
+    }
+
+    /// Runs `manifold --apikey <apikey> <command> <bucket>/<path> [<to>]`, echoing its output
+    /// to stderr.
+    async fn run_to(&self, command: &str, path: &str, to: Option<&Path>) -> anyhow::Result<Output> {
         let cli = std::env::var("MANIFOLD_CLI")
             .context("`MANIFOLD_CLI` is not set; the test's `BUCK` sets it")?;
-        let mut cli = cli.split_whitespace();
-        let program = cli
-            .next()
-            .context("`MANIFOLD_CLI` is empty; the test's `BUCK` sets it")?;
-        let mut process = tokio::process::Command::new(std::path::absolute(program)?);
-        for arg in cli {
-            process.arg(std::path::absolute(arg)?);
-        }
+        let cert = find_internal_cert();
+        let mut process = cli_command(&cli, cert.as_deref())?;
         process.args([
             "--apikey",
             &self.apikey,
             command,
             &format!("{}/{path}", self.name),
         ]);
+        if let Some(to) = to {
+            process.arg(to);
+        }
         if Path::new(SSL_CERT_FILE).exists() {
             process.env("SSL_CERT_FILE", SSL_CERT_FILE);
         }
@@ -90,6 +96,18 @@ impl Bucket {
         }
     }
 
+    /// Downloads `path` in the bucket to the file `to`.
+    pub async fn download(&self, path: &str, to: &Path) -> anyhow::Result<()> {
+        let output = self.run_to("get", path, Some(to)).await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "`manifold get {}/{path}` failed: {}",
+            self.name,
+            output.status
+        );
+        Ok(())
+    }
+
     /// The size of `path` in the bucket, as the CLI prints it.
     pub async fn file_size(&self, path: &str) -> anyhow::Result<String> {
         let output = self.run("getFileSize", path).await?;
@@ -100,5 +118,43 @@ impl Bucket {
             output.status
         );
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+}
+
+fn cli_command(cli: &str, client_cert: Option<&OsStr>) -> anyhow::Result<Command> {
+    let mut cli = cli.split_whitespace();
+    let program = cli
+        .next()
+        .context("`MANIFOLD_CLI` is empty; the test's `BUCK` sets it")?;
+    let mut process = Command::new(std::path::absolute(program)?);
+    for arg in cli {
+        process.arg(std::path::absolute(arg)?);
+    }
+    if let Some(cert) = client_cert {
+        process.arg("--cert").arg(cert);
+    }
+    Ok(process)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passes_client_cert_as_one_argument() -> anyhow::Result<()> {
+        let cert = OsStr::new("test fixtures/client.pem");
+        let command = cli_command("manifold", Some(cert))?;
+        assert_eq!(
+            command.as_std().get_args().collect::<Vec<_>>(),
+            [OsStr::new("--cert"), cert],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_default_behavior_without_a_discovered_cert() -> anyhow::Result<()> {
+        let command = cli_command("manifold", None)?;
+        assert_eq!(command.as_std().get_args().count(), 0);
+        Ok(())
     }
 }

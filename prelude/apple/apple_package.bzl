@@ -91,6 +91,11 @@ def _get_ipa_contents(ctx: AnalysisContext) -> Artifact:
         fail("Expect exactly one output for .ipa package")
     return default_outputs[0]
 
+def _use_parallel_ipa_packaging(ctx: AnalysisContext) -> bool:
+    if ctx.attrs.parallel_ipa_packaging != None:
+        return ctx.attrs.parallel_ipa_packaging
+    return ctx.attrs._parallel_ipa_packaging
+
 def _get_default_package_cmd(ctx: AnalysisContext, unprocessed_ipa_contents: Artifact, output: OutputArtifact) -> cmd_args:
     apple_tools = ctx.attrs._apple_tools[AppleToolsInfo]
     process_ipa_cmd = cmd_args([
@@ -102,6 +107,8 @@ def _get_default_package_cmd(ctx: AnalysisContext, unprocessed_ipa_contents: Art
         "--compression-level",
         _compression_level_arg(IpaCompressionLevel(ctx.attrs._ipa_compression_level)),
     ])
+    if _use_parallel_ipa_packaging(ctx):
+        process_ipa_cmd.add("--parallel")
 
     return process_ipa_cmd
 

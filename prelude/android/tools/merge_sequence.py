@@ -304,7 +304,7 @@ class FinalLibGraph:
         self, names: dict[FinalLibKey, str]
     ) -> dict[str, list[str]]:
         return {
-            names[k]: list(node.entry_point_targets) for k, node in self.graph.items()
+            names[k]: sorted(node.entry_point_targets) for k, node in self.graph.items()
         }
 
     def assign_names(
@@ -586,7 +586,7 @@ def get_native_linkables_by_merge_sequence(  # noqa: C901
 
             this_node_data = NodeData(
                 base_library_name=base_library_name,
-                could_be_root_for=list(group_roots.get(target, set())),
+                could_be_root_for=sorted(group_roots.get(target, set())),
                 module=module,
                 merge_group=current_merge_group,
                 final_lib_key=FinalLibKey(
@@ -785,7 +785,7 @@ def main() -> int:  # noqa: C901
 
             def set_default(obj: object) -> object:
                 if isinstance(obj, frozenset):
-                    return list(obj)
+                    return sorted(obj)
                 raise TypeError
 
             with open(

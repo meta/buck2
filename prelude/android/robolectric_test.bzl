@@ -23,6 +23,7 @@ load("@prelude//java:java_test.bzl", "build_junit_test")
 load("@prelude//java:java_toolchain.bzl", "JavaToolchainInfo")
 load("@prelude//jvm:attrs.bzl", "jvm_common")
 load("@prelude//test:inject_test_run_info.bzl", "inject_test_run_info")
+load("@prelude//utils:argfile.bzl", "argfile")
 load("@prelude//utils:expect.bzl", "expect")
 load(":attrs.bzl", "JvmLanguage", "android_common")
 
@@ -93,12 +94,11 @@ def robolectric_test_impl(ctx: AnalysisContext) -> list[Provider]:
     )
     test_config_properties_jar = ctx.actions.declare_output("test_config_properties.jar", has_content_based_path = False)
     jar_cmd = cmd_args([
-        ctx.attrs._java_toolchain[JavaToolchainInfo].jar,
-        "-cfM",  # -c: create new archive, -f: specify the file name, -M: do not create a manifest
+        ctx.attrs._java_toolchain[JavaToolchainInfo].jar_builder,
+        "--entries-to-jar",
+        argfile(actions = ctx.actions, name = "test_config_properties_jar_entries.txt", args = [test_config_symlinked_dir]),
+        "--output",
         test_config_properties_jar.as_output(),
-        "-C",
-        test_config_symlinked_dir,
-        ".",
     ])
     ctx.actions.run(jar_cmd, category = "test_config_properties_jar_cmd")
     extra_cmds.append(cmd_args(hidden = [resources_info.primary_resources_apk, resources_info.manifest] + ([resource_source_map] if resource_source_map else [])))
@@ -244,6 +244,7 @@ robolectric_test = prelude_rule(
         | jvm_common.plugins()
         | jvm_common.kotlin_compiler_plugins()
         | jvm_common.classic_java_content_based_paths()
+        | jvm_common.flatten_classpath()
         | re_test_common.test_args()
         | test_common.attributes()
         | buck.licenses_arg()

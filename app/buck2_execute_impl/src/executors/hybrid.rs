@@ -22,6 +22,7 @@ use buck2_core::execution_types::executor_config::HybridExecutionLevel;
 use buck2_core::warn_user_or_panic;
 use buck2_data::SchedulingMode;
 use buck2_error::BuckErrorOptionContext;
+use buck2_error::ErrorTag;
 use buck2_events::dispatch::EventDispatcher;
 use buck2_execute::execute::claim::Claim;
 use buck2_execute::execute::claim::ClaimManager;
@@ -73,11 +74,13 @@ where
         claim_manager: Box<dyn ClaimManager>,
         events: EventDispatcher,
         liveliness_observer: Arc<dyn LivelinessObserver>,
+        command_liveliness_observer: Arc<dyn LivelinessObserver>,
         cancellations: &CancellationContext,
         waiting_data: WaitingData,
     ) -> CommandExecutionResult {
         let local_manager =
-            CommandExecutionManager::new(claim_manager, events, liveliness_observer, waiting_data);
+            CommandExecutionManager::new(claim_manager, events, liveliness_observer, waiting_data)
+                .with_command_liveliness_observer(command_liveliness_observer);
         self.local
             .exec_cmd(command, local_manager, cancellations)
             .await
@@ -173,6 +176,9 @@ where
                     .dupe()
                     .and(local_execution_liveliness_observer.dupe()),
             ),
+            // The claim guard above is restored when RE fails after claiming, so the local leg
+            // must not treat it as the command ending: only the command's own liveliness does.
+            manager.inner.command_liveliness_observer.dupe(),
             cancellations,
             manager.inner.waiting_data.clone(),
         );
@@ -263,6 +269,13 @@ where
                         typ: CommandExecutionErrorType::StorageResourceExhausted,
                         ..
                     } => ignore_fallback_tracker,
+                    // The server cannot run any action of this build, which running them all
+                    // locally would hide.
+                    CommandExecutionStatus::Error { error, .. }
+                        if error.has_tag(ErrorTag::ReUnsupportedDigestFunction) =>
+                    {
+                        false
+                    }
                     // Errors are infra errors and are always retried because that is the point of
                     // falling back.
                     CommandExecutionStatus::Error { .. } => {

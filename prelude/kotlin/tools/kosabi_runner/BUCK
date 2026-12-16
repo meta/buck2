@@ -1,0 +1,22 @@
+load("@prelude//utils:source_listing.bzl", "source_listing")
+
+oncall("build_infra")
+
+source_listing()
+
+prelude = native
+
+prelude.python_bootstrap_binary(
+    name = "kosabi_runner",
+    main = "kosabi_runner.py",
+    visibility = ["PUBLIC"],
+)
+
+prelude.python_test(
+    name = "test_kosabi_runner",
+    srcs = [
+        "kosabi_runner.py",
+        "kosabi_runner_test.py",
+    ],
+    base_module = "",
+)

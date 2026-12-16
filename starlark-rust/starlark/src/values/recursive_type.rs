@@ -34,9 +34,11 @@ use std::hash::Hasher;
 use pagable::StaticValue;
 
 use crate::typing::Ty;
+use crate::typing::TyBasic;
 use crate::typing::recursive::TyRecursive;
 use crate::values::StarlarkTypeExpr;
 use crate::values::Value;
+use crate::values::ValueOfAndGet;
 
 /// A recursive type as data: what its declaration says, for the typechecker, the runtime
 /// matcher and the documentation. There is one per recursive type, and it is compared by name.
@@ -131,12 +133,27 @@ impl Ord for RecursiveTypeInfo {
 pub trait StarlarkRecursiveType: for<'v> StarlarkTypeExpr<'v> + 'static {
     /// The type as data.
     const RECURSIVE_TYPE: RecursiveType;
+
+    /// The expression that the name stands for. The type's `get` is this expression's, which
+    /// [`ValueOfAndGet::unfold`] goes by.
+    type Unfolded<'v>: StarlarkTypeExpr<'v, Get = <Self as StarlarkTypeExpr<'v>>::Get>;
+}
+
+impl<'v, T: StarlarkRecursiveType> ValueOfAndGet<'v, T> {
+    /// This value and its read as those of the expression that the type stands for: a value of a
+    /// recursive type is read as its expression reads it. For an expression that is a union,
+    /// [`split`](ValueOfAndGet::split) then gives the side that the value is.
+    #[inline(always)]
+    pub fn unfold(self) -> ValueOfAndGet<'v, T::Unfolded<'v>> {
+        // `starlark_recursive_type!` writes the type's `get` as its expression's.
+        ValueOfAndGet::new_unchecked(self.handle().to_value(), self.get())
+    }
 }
 
 /// The `Ty` of the recursive type `T`: a named type, which the typechecker unfolds to its
 /// expression where it compares it with another type.
 pub fn recursive_ty<T: StarlarkRecursiveType>() -> Ty {
-    Ty::custom(TyRecursive::new(T::RECURSIVE_TYPE))
+    Ty::basic(TyBasic::Recursive(TyRecursive::new(T::RECURSIVE_TYPE)))
 }
 
 /// Declares a [recursive type](crate::values::recursive_type): a name for a type expression
@@ -147,7 +164,7 @@ pub fn recursive_ty<T: StarlarkRecursiveType>() -> Ty {
 ///     /// What `cmd_args` takes: a value that can be put on a command line, or a list of these.
 ///     pub StarlarkCmdArgsInput<'v>;
 ///     name "CmdArgsInput";
-///     is Either<StarlarkCmdArgsLike, ListType<StarlarkCmdArgsInput>>;
+///     is Either<StarlarkList<'v, StarlarkCmdArgsInput>, StarlarkCmdArgsLike>;
 /// }
 /// ```
 ///
@@ -160,7 +177,8 @@ pub fn recursive_ty<T: StarlarkRecursiveType>() -> Ty {
 /// - `name` is the name of the type in Starlark: what a signature and an error message print,
 ///   and the name to set the global under.
 /// - `is` is the type expression the name stands for, written with the marker where it mentions
-///   the type.
+///   the type. A union keeps the rules of one, which is why the list comes before the
+///   predicate type above: [`OpenArmLast`](crate::values::type_expr::OpenArmLast).
 ///
 /// # What the type is
 ///
@@ -174,7 +192,9 @@ pub fn recursive_ty<T: StarlarkRecursiveType>() -> Ty {
 /// expression asks the marker again for what a container holds. On a value that contains
 /// itself the check does not return and overflows the stack. The type is as
 /// [stable](crate::values::StarlarkTypeExprStable) as its expression, so one that looks into a
-/// list is not, and a `ValueOf` of it is read with `try_get`. Nothing is a member of a
+/// list is not, and a `ValueOf` of it is read with `try_get`. A conversion from the type gets
+/// to the expression's parts with
+/// [`ValueOfAndGet::unfold`](crate::values::ValueOfAndGet::unfold). Nothing is a member of a
 /// recursive type; a type whose members say so themselves is a
 /// [predicate type](crate::values::predicate).
 ///
@@ -191,13 +211,14 @@ pub fn recursive_ty<T: StarlarkRecursiveType>() -> Ty {
 ///
 /// # Where the expression may mention the name
 ///
-/// Only under a container: `ListType`, `DictType`, `SetType`, `TupleType`. A mention anywhere
-/// else, as in `Either<Foo, Name>` or `NoneOr<Name>`, would make the type contain itself, and
-/// it does not compile: the marker's `Get` is the expression's, which would contain itself as
-/// well.
+/// Only under a container: `StarlarkList`, `StarlarkTuple`, `StarlarkDict`, `StarlarkSet`. A
+/// mention anywhere else, as in `Either<Foo, Name>` or `NoneOr<Name>`, would make the type
+/// contain itself, and it does not compile: the marker's `Get` is the expression's, which
+/// would contain itself as well.
 ///
-/// The declaration gives the marker a function `global()`, the value that stands for the type
-/// in Starlark, to set in a `GlobalsBuilder` under the name.
+/// The declaration gives the type a symbol:
+/// [`GlobalsBuilder::type_symbol`](crate::environment::GlobalsBuilder::type_symbol) sets the
+/// global that names it in Starlark.
 #[macro_export]
 macro_rules! starlark_recursive_type {
     (
@@ -208,6 +229,39 @@ macro_rules! starlark_recursive_type {
     ) => {
         $(#[doc = $docs])*
         $vis struct $marker;
+
+        const _: () = {
+            #[allow(dead_code, clippy::extra_unused_lifetimes)]
+            fn expression_keeps_the_rules_of_a_union<$lt>() {
+                $crate::values::type_expr::union_arms_have_distinct_keys::<$unfolded, _>();
+                $crate::values::type_expr::union_has_its_open_arm_last::<$unfolded, _>();
+            }
+        };
+
+        // The arms of the type are those of its expression.
+        impl<$lt, K, P> $crate::values::type_expr::HasArm<$lt, K, $crate::values::type_expr::arms::Unfolded<P>> for $marker
+        where
+            $unfolded: $crate::values::type_expr::HasArm<$lt, K, P>,
+        {
+        }
+
+        impl<$lt, U, P> $crate::values::type_expr::DistinctArms<$lt, U, $crate::values::type_expr::arms::Unfolded<P>> for $marker
+        where
+            $unfolded: $crate::values::type_expr::DistinctArms<$lt, U, P>,
+        {
+        }
+
+        impl<$lt, P> $crate::values::type_expr::KeyedArms<$lt, $crate::values::type_expr::arms::Unfolded<P>> for $marker
+        where
+            $unfolded: $crate::values::type_expr::KeyedArms<$lt, P>,
+        {
+        }
+
+        impl<$lt, P> $crate::values::type_expr::OpenArmLast<$lt, $crate::values::type_expr::arms::Unfolded<P>> for $marker
+        where
+            $unfolded: $crate::values::type_expr::OpenArmLast<$lt, P>,
+        {
+        }
 
         impl<$lt> $crate::values::StarlarkTypeExpr<$lt> for $marker {
             type Get = <$unfolded as $crate::values::StarlarkTypeExpr<$lt>>::Get;
@@ -222,6 +276,13 @@ macro_rules! starlark_recursive_type {
             }
         }
 
+        // The type takes what its expression takes.
+        impl<$lt, D, P> $crate::values::type_expr::Accepts<$lt, D, $crate::values::type_expr::accepts::Unfolded<P>> for $marker
+        where
+            $unfolded: $crate::values::type_expr::Accepts<$lt, D, P>,
+        {
+        }
+
         // SAFETY: the marker has no lifetime.
         unsafe impl<$lt> $crate::any::ProvidesStaticType<$lt> for $marker {
             type StaticType = $marker;
@@ -232,13 +293,28 @@ macro_rules! starlark_recursive_type {
         }
 
         impl $crate::values::recursive_type::StarlarkRecursiveType for $marker {
+            type Unfolded<$lt> = $unfolded;
+
             const RECURSIVE_TYPE: $crate::values::recursive_type::RecursiveType = {
+                // Functions with the marker's lifetime, which the expression may name.
+                fn matches<$lt>(value: $crate::values::Value<$lt>) -> bool {
+                    <$marker as $crate::values::StarlarkTypeExpr<$lt>>::get(value).is_some()
+                }
+                // `expect` would be unfulfilled in other crates, where clippy does not look
+                // into this macro.
+                #[allow(
+                    clippy::extra_unused_lifetimes,
+                    reason = "only the body names the lifetime"
+                )]
+                fn unfolded<$lt>() -> $crate::typing::Ty {
+                    <$unfolded as $crate::values::StarlarkTypeExpr<$lt>>::starlark_type_repr()
+                }
                 $crate::__derive_refs::static_value!(
                     RECURSIVE_TYPE: $crate::values::recursive_type::RecursiveTypeInfo = &$crate::values::recursive_type::RecursiveTypeInfo::new(
                         $name,
                         ::std::concat!($($docs, "\n"),*),
-                        |value| <$marker as $crate::values::StarlarkTypeExpr>::get(value).is_some(),
-                        || <$unfolded as $crate::values::StarlarkTypeExpr>::starlark_type_repr(),
+                        matches,
+                        unfolded,
                     ),
                     $crate::values::recursive_type::RecursiveTypeInfoStaticEntry
                 );
@@ -246,15 +322,11 @@ macro_rules! starlark_recursive_type {
             };
         }
 
-        const _: () = {
-            $crate::declare_starlark_value_as_type!(TYPE, $marker, new_recursive);
-
-            impl $marker {
-                /// The value that stands for this type in Starlark.
-                $vis fn global() -> $crate::values::starlark_value_as_type::StarlarkValueAsType<$marker> {
-                    TYPE
-                }
-            }
-        };
+        impl $crate::environment::HasTypeSymbol for $marker {
+            const TYPE_SYMBOL: $crate::environment::TypeSymbol =
+                $crate::environment::TypeSymbol::recursive(
+                    <$marker as $crate::values::recursive_type::StarlarkRecursiveType>::RECURSIVE_TYPE,
+                );
+        }
     };
 }

@@ -719,6 +719,7 @@ impl TryFrom<buck2_test_proto::ExecuteRequest2> for ExecuteRequest2 {
             executor_override,
             required_local_resources,
             disable_test_execution_caching,
+            local_priority,
         } = s;
 
         let test_executable = test_executable
@@ -751,6 +752,7 @@ impl TryFrom<buck2_test_proto::ExecuteRequest2> for ExecuteRequest2 {
             executor_override,
             required_local_resources,
             disable_test_execution_caching,
+            local_priority,
         })
     }
 }
@@ -780,6 +782,7 @@ impl TryInto<buck2_test_proto::ExecuteRequest2> for ExecuteRequest2 {
                 .map(|r| r.into())
                 .collect::<Vec<_>>(),
             disable_test_execution_caching: self.disable_test_execution_caching,
+            local_priority: self.local_priority,
         })
     }
 }
@@ -1315,6 +1318,7 @@ mod tests {
             }),
             required_local_resources: RequiredLocalResources { resources: vec![] },
             disable_test_execution_caching: true,
+            local_priority: Some(7),
         };
         assert_roundtrips::<buck2_test_proto::ExecuteRequest2, ExecuteRequest2>(&request);
     }

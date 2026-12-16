@@ -25,7 +25,7 @@ pub struct AgentConfigChange {
     #[setting(
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     enabled: Option<bool>,
 }

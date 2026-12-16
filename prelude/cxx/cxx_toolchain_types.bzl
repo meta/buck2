@@ -14,6 +14,7 @@ load(
     "is_valid_apple_platform_name",
 )
 load("@prelude//cxx:debug.bzl", "SplitDebugMode")
+load("@prelude//linking:types.bzl", "LinkStyle", "LtoMode")
 load("@prelude//target_stats:target_stats_tools.bzl", "TargetStatsToolsInfo")
 
 # The named execution group that carries C/C++ compile actions onto an
@@ -45,68 +46,70 @@ ShlibInterfacesMode = enum(
 LinkerInfo = provider(
     # @unsorted-dict-items
     fields = {
-        "archiver": provider_field(typing.Any, default = None),
-        "archiver_flags": provider_field(typing.Any, default = None),
+        "archiver": provider_field(RunInfo | None, default = None),
+        "archiver_flags": provider_field(CmdArgsInput | None, default = None),
         "archiver_reads_inputs": provider_field(bool, default = True),
-        "archiver_supports_argfiles": provider_field(typing.Any, default = None),
-        "archiver_type": provider_field(typing.Any, default = None),
-        "archive_contents": provider_field(typing.Any, default = "normal"),
-        "archive_objects_locally": provider_field(typing.Any, default = None),
+        "archiver_supports_argfiles": provider_field(bool | None, default = None),
+        "archiver_type": provider_field(str | None, default = None),
+        "archive_contents": provider_field(str | None, default = "normal"),
+        "archive_objects_locally": provider_field(bool | None, default = None),
         "archive_symbol_table": provider_field(bool, default = True),
         # "archiver_platform",
         # "" on Unix, "exe" on Windows
-        "binary_extension": provider_field(typing.Any, default = None),  # str
-        "dist_thin_lto_codegen_flags": provider_field([cmd_args, None], default = None),
+        "binary_extension": provider_field(str | None, default = None),
+        "dist_thin_lto_codegen_flags": provider_field(cmd_args | None, default = None),
         "extra_outputs": provider_field(list[str], default = []),
-        "generate_linker_maps": provider_field(typing.Any, default = None),  # bool
-        "generate_gc_sections": provider_field(typing.Any, default = None),  # bool
+        "generate_linker_maps": provider_field(bool | None, default = None),
+        "generate_gc_sections": provider_field(bool | None, default = None),
         # Whether to run native links locally.  We support this for fbcode platforms
         # to avoid issues with C++ static links (see comment in
         # `platform/cxx_toolchains.bzl` for details).
-        "link_binaries_locally": provider_field(typing.Any, default = None),
+        "link_binaries_locally": provider_field(bool | None, default = None),
         # Whether to run native shared library links locally. For certain use cases
         # (e.g., large Apple frameworks), it's more efficient to link locally due
         # GiBs of object files (which can also lead to RE errors/timesouts etc).
-        "link_libraries_locally": provider_field(typing.Any, default = None),
-        "link_style": provider_field(typing.Any, default = None),  # LinkStyle
-        "link_weight": provider_field(int, default = 1),  # int
-        "link_ordering": provider_field(typing.Any, default = None),  # LinkOrdering
-        "linker": provider_field(typing.Any, default = None),
-        "linker_flags": provider_field(typing.Any, default = None),
-        "executable_linker_flags": provider_field(typing.Any, default = []),
-        "binary_linker_flags": provider_field(typing.Any, default = []),
+        "link_libraries_locally": provider_field(bool | None, default = None),
+        "link_style": provider_field(LinkStyle | None, default = None),
+        "link_weight": provider_field(int, default = 1),
+        "link_ordering": provider_field(str | None, default = None),
+        "linker": provider_field(RunInfo | None, default = None),
+        "linker_flags": provider_field(CmdArgsInput | None, default = None),
+        "executable_linker_flags": provider_field(list[CmdArgsLike], default = []),
+        "binary_linker_flags": provider_field(list[CmdArgsLike], default = []),
         "link_metadata_flag": provider_field(str | None, default = None),
-        "lto_mode": provider_field(typing.Any, default = None),
-        "mk_shlib_intf": provider_field(typing.Any, default = None),
+        "lto_mode": provider_field(LtoMode | None, default = None),
+        "mk_shlib_intf": provider_field(Dependency | None, default = None),
         # "o" on Unix, "obj" on Windows
-        "object_file_extension": provider_field(typing.Any, default = None),  # str
-        "post_linker_flags": provider_field(typing.Any, default = None),
+        "object_file_extension": provider_field(str | None, default = None),
+        "post_linker_flags": provider_field(CmdArgsInput | None, default = None),
         # `LinkInfo`s (list[LinkInfo]) of the runtime libraries the toolchain provides.
         "runtime_library_files": provider_field(list[typing.Any], default = []),
         "sanitizer_runtime_enabled": provider_field(bool, default = False),
         "sanitizer_runtime_files": provider_field(list[Artifact], default = []),
         "shlib_interfaces": provider_field(ShlibInterfacesMode),
-        "shared_dep_runtime_ld_flags": provider_field(typing.Any, default = None),
+        "shared_dep_runtime_ld_flags": provider_field(list[CmdArgsLike] | None, default = None),
         # "lib" on Linux/Mac/Android, "" on Windows.
-        "shared_library_name_default_prefix": provider_field(typing.Any, default = None),  # str
+        "shared_library_name_default_prefix": provider_field(str | None, default = None),
         # "{}.so" on Linux, "{}.dylib" on Mac, "{}.dll" on Windows
-        "shared_library_name_format": provider_field(typing.Any, default = None),  # str
-        "shared_library_versioned_name_format": provider_field(typing.Any, default = None),  # str
-        "static_dep_runtime_ld_flags": provider_field(typing.Any, default = None),
+        "shared_library_name_format": provider_field(str | None, default = None),
+        "shared_library_versioned_name_format": provider_field(str | None, default = None),
+        "static_dep_runtime_ld_flags": provider_field(list[CmdArgsLike] | None, default = None),
         # "a" on Unix, "lib" on Windows
-        "static_library_extension": provider_field(typing.Any, default = None),  # str
-        "static_pic_dep_runtime_ld_flags": provider_field(typing.Any, default = None),
-        "requires_archives": provider_field(typing.Any, default = None),
-        "requires_objects": provider_field(typing.Any, default = None),
-        "supports_distributed_thinlto": provider_field(typing.Any, default = None),
-        "independent_shlib_interface_linker_flags": provider_field(typing.Any, default = None),
+        "static_library_extension": provider_field(str | None, default = None),
+        "static_pic_dep_runtime_ld_flags": provider_field(list[CmdArgsLike] | None, default = None),
+        "requires_archives": provider_field(bool | None, default = None),
+        "requires_objects": provider_field(bool | None, default = None),
+        "supports_distributed_thinlto": provider_field(bool | None, default = None),
+        # Whether GNU-style compiler drivers accept `-pie` and `-no-pie`.
+        "supports_pie_linker_flags": provider_field(bool, default = True),
+        "independent_shlib_interface_linker_flags": provider_field(list[CmdArgsLike] | None, default = None),
         "thin_lto_double_codegen_enabled": provider_field(bool, default = False),
         "type": LinkerType,
-        "use_archiver_flags": provider_field(typing.Any, default = None),
-        "force_full_hybrid_if_capable": provider_field(typing.Any, default = None),
-        "is_pdb_generated": provider_field(typing.Any, default = None),  # bool
+        "use_archiver_flags": provider_field(bool | None, default = None),
+        "force_full_hybrid_if_capable": provider_field(bool | None, default = None),
+        "is_pdb_generated": provider_field(bool | None, default = None),
         # Flags to use to "sandbox" exported library linker flags.
-        "push_pop_state_flags": provider_field(typing.Any, default = None),
+        "push_pop_state_flags": provider_field(tuple[list[CmdArgsLike], list[CmdArgsLike]] | None, default = None),
         "supports_content_based_paths_for_archiving": provider_field(bool, default = False),
         "incremental_linking": provider_field(str, default = "disabled"),
         "supports_shared_libraries": provider_field(bool, default = True),
@@ -115,25 +118,57 @@ LinkerInfo = provider(
 
 BinaryUtilitiesInfo = provider(
     fields = {
-        "bolt": provider_field(typing.Any, default = None),
+        "bolt": provider_field(RunInfo | None, default = None),
         "custom_tools": provider_field(dict[str, RunInfo], default = {}),
-        "dwp": provider_field(typing.Any, default = None),
-        "elf_stamp": provider_field([RunInfo, None], default = None),
-        "nm": provider_field(typing.Any, default = None),
-        "objcopy": provider_field(typing.Any, default = None),
-        "objdump": provider_field(typing.Any, default = None),
-        "ranlib": provider_field(typing.Any, default = None),
-        "strip": provider_field(typing.Any, default = None),
+        "dwp": provider_field(RunInfo | None, default = None),
+        "elf_stamp": provider_field(RunInfo | None, default = None),
+        "nm": provider_field(RunInfo | None, default = None),
+        "objcopy": provider_field(RunInfo | None, default = None),
+        "objdump": provider_field(RunInfo | None, default = None),
+        "ranlib": provider_field(RunInfo | None, default = None),
+        "strip": provider_field(RunInfo | None, default = None),
     }
 )
 
 StripFlagsInfo = provider(
     # @unsorted-dict-items
     fields = {
-        "strip_debug_flags": provider_field(typing.Any, default = None),  # [["str"], None]
-        "strip_non_global_flags": provider_field(typing.Any, default = None),  # [["str"], None]
-        "strip_all_flags": provider_field(typing.Any, default = None),  # [["str"], None]
+        "strip_debug_flags": provider_field(CmdArgsInput | None, default = None),
+        "strip_non_global_flags": provider_field(CmdArgsInput | None, default = None),
+        "strip_all_flags": provider_field(CmdArgsInput | None, default = None),
     },
+)
+
+# Modes supporting implementing the `raw_headers` parameter of C++ rules using
+# symlink trees and/or header maps through `headers`.
+RawHeadersAsHeadersMode = enum(
+    "enabled",
+    "disabled",
+)
+
+# Modes supporting implementing the `headers` parameter of C++ rules using raw
+# headers instead of e.g. symlink trees.
+HeadersAsRawHeadersMode = enum(
+    # Require that all headers be implemented as raw headers, failing if this
+    # is not possible.
+    "required",
+    # Attempt to implement headers via raw headers, falling to header maps or
+    # symlink tress when raw headers cannot be used (e.g. rule contains a
+    # generated header or remaps a header to an incompatible location in the
+    # header namespace).
+    "preferred",
+    "disabled",
+)
+
+HeaderMode = enum(
+    # Creates the header map that references the headers directly in the source
+    # tree.
+    "header_map_only",
+    # Creates the tree of symbolic links of headers.
+    "symlink_tree_only",
+    # Creates the tree of symbolic links of headers and creates the header map
+    # that references the symbolic links to the headers.
+    "symlink_tree_with_header_map",
 )
 
 DepTrackingMode = enum(
@@ -160,32 +195,32 @@ DepTrackingMode = enum(
 
 # In cxx_library, we support a bunch of different types of files (ex. cuda),
 # the toolchain for these follow this common pattern.
-_compiler_fields = [
-    "compiler",
-    "compiler_type",
-    "compiler_flags",
+_compiler_fields = {
+    # Controls cache upload for object files
+    "allow_cache_upload": provider_field(bool | None, default = None),
     # An optional argsfile that contains the preprocessor flags and the compiler flags.
-    "argsfile",  # `cmd_args | None`
-    # An optional argsfile that contains the preprocessor flags and the compiler flags,
-    # formatted for xcode.
-    "argsfile_xcode",  # `cmd_args | None`
+    "argsfile": provider_field(cmd_args | None, default = None),
     # An optional copy of `argsfile` filtered for C++20 module precompilation,
     # as an `argsfile_with_artifacts()` value.
-    "argsfile_precompile",  # `cmd_args | None`
-    "preprocessor",
-    "preprocessor_type",
-    "preprocessor_flags",
-    # Controls cache upload for object files
-    "allow_cache_upload",
-    "supports_two_phase_compilation",
-    "compiler_with_wrapper",
-    "supports_content_based_paths",
-]
+    "argsfile_precompile": provider_field(cmd_args | None, default = None),
+    # An optional argsfile that contains the preprocessor flags and the compiler flags,
+    # formatted for xcode.
+    "argsfile_xcode": provider_field(cmd_args | None, default = None),
+    "compiler": provider_field(RunInfo | None, default = None),
+    "compiler_flags": provider_field(CmdArgsInput | None, default = None),
+    "compiler_type": provider_field(str | None, default = None),
+    "compiler_with_wrapper": provider_field(RunInfo | None, default = None),
+    "preprocessor": provider_field(RunInfo | None, default = None),
+    "preprocessor_flags": provider_field(CmdArgsInput | None, default = None),
+    "preprocessor_type": provider_field(str | None, default = None),
+    "supports_content_based_paths": provider_field(bool | None, default = None),
+    "supports_two_phase_compilation": provider_field(bool | None, default = None),
+}
 
 AsCompilerInfo = provider(fields = _compiler_fields)
 AsmCompilerInfo = provider(fields = _compiler_fields)
 CCompilerInfo = provider(fields = _compiler_fields)
-CudaCompilerInfo = provider(fields = _compiler_fields + ["compiler_for_dryrun"])
+CudaCompilerInfo = provider(fields = _compiler_fields | {"compiler_for_dryrun": provider_field(RunInfo | None, default = None)})
 CvtresCompilerInfo = provider(fields = _compiler_fields)
 CxxCompilerInfo = provider(fields = _compiler_fields)
 HipCompilerInfo = provider(fields = _compiler_fields)
@@ -193,9 +228,26 @@ ObjcCompilerInfo = provider(fields = _compiler_fields)
 ObjcxxCompilerInfo = provider(fields = _compiler_fields)
 RcCompilerInfo = provider(fields = _compiler_fields)
 
+AnyCompilerInfo = (
+    AsCompilerInfo
+    | AsmCompilerInfo
+    | CCompilerInfo
+    | CudaCompilerInfo
+    | CvtresCompilerInfo
+    | CxxCompilerInfo
+    | HipCompilerInfo
+    | ObjcCompilerInfo
+    | ObjcxxCompilerInfo
+    | RcCompilerInfo
+)
+
 def compiler_info_with_argsfiles(
-    compiler_info: typing.Any, ctor: typing.Callable, argsfile: cmd_args, argsfile_xcode: cmd_args, argsfile_precompile: cmd_args | None = None
-) -> typing.Any:
+    compiler_info: AnyCompilerInfo,
+    ctor: typing.Callable,
+    argsfile: cmd_args,
+    argsfile_xcode: cmd_args,
+    argsfile_precompile: cmd_args | None = None,
+) -> AnyCompilerInfo:
     fields = {k: getattr(compiler_info, k) for k in _compiler_fields}
     fields["argsfile"] = argsfile
     fields["argsfile_xcode"] = argsfile_xcode
@@ -286,69 +338,69 @@ CxxToolchainInfo = provider(
         # Upload remote dep-file cache entries for compile actions that declare
         # dep files (and look them up on a regular action-cache miss).
         "allow_dep_file_cache_upload": provider_field(bool, default = False),
-        "as_compiler_info": provider_field(typing.Any, default = None),
-        "asm_compiler_info": provider_field(typing.Any, default = None),
-        "binary_utilities_info": provider_field(typing.Any, default = None),
-        "bolt_enabled": provider_field(typing.Any, default = None),
-        "c_compiler_info": provider_field(typing.Any, default = None),
+        "as_compiler_info": provider_field(AsCompilerInfo | None, default = None),
+        "asm_compiler_info": provider_field(AsmCompilerInfo | None, default = None),
+        "binary_utilities_info": provider_field(BinaryUtilitiesInfo | None, default = None),
+        "bolt_enabled": provider_field(bool | None, default = None),
+        "c_compiler_info": provider_field(CCompilerInfo | None, default = None),
         # Maps cell names to their repo-relative path prefix. Used by coverage
         # prefix maps to translate cell-relative paths to repo-relative paths.
         # e.g. {"fbcode": "fbcode"} means cell "fbcode" maps to the "fbcode/"
         # subdirectory. Cells not in the map are assumed to be the repo root.
         "cell_to_path_prefix_map": provider_field(dict[str, str], default = {}),
-        "clang_llvm_statistics": provider_field(typing.Any, default = None),
-        "clang_remarks": provider_field(typing.Any, default = None),
+        "clang_llvm_statistics": provider_field(bool | None, default = None),
+        "clang_remarks": provider_field(str | None, default = None),
         # Produce a time profiler JSON report by calling clang with `-ftime-trace`.
         "clang_trace": provider_field(bool, default = False),
-        "compiler_flavor_flags": provider_field(typing.Any, default = {}),
+        "compiler_flavor_flags": provider_field(dict[str, list[str]], default = {}),
         # Per-language compile-flavor flags: flavor -> `lang_compiler` key
         # (e.g. "c_cpp_output") -> flags. Unlike `compiler_flavor_flags`,
         # these apply only to matching languages.
-        "compiler_flavor_lang_compiler_flags": provider_field(typing.Any, default = {}),
-        "cpp_dep_tracking_mode": provider_field(typing.Any, default = None),
-        "cuda_compiler_info": provider_field(typing.Any, default = None),
-        "cuda_dep_tracking_mode": provider_field(typing.Any, default = None),
-        "cvtres_compiler_info": provider_field(typing.Any, default = None),
-        "cxx_compiler_info": provider_field(typing.Any, default = None),
-        "cxx_error_handler": provider_field(typing.Any, default = None),
+        "compiler_flavor_lang_compiler_flags": provider_field(dict[str, dict[str, list[str]]], default = {}),
+        "cpp_dep_tracking_mode": provider_field(DepTrackingMode | None, default = None),
+        "cuda_compiler_info": provider_field(CudaCompilerInfo | None, default = None),
+        "cuda_dep_tracking_mode": provider_field(DepTrackingMode | None, default = None),
+        "cvtres_compiler_info": provider_field(CvtresCompilerInfo | None, default = None),
+        "cxx_compiler_info": provider_field(CxxCompilerInfo | None, default = None),
+        "cxx_error_handler": provider_field(typing.Callable[[ActionErrorCtx], list[ActionSubError]] | None, default = None),
         "default_deps": provider_field(list[Dependency], default = []),
-        "dumpbin_toolchain_path": provider_field(typing.Any, default = None),
-        "gcno_files": provider_field(typing.Any, default = None),
-        "header_mode": provider_field(typing.Any, default = None),
-        "headers_as_raw_headers_mode": provider_field(typing.Any, default = None),
-        "hip_compiler_info": provider_field(typing.Any, default = None),
+        "dumpbin_toolchain_path": provider_field(Artifact | None, default = None),
+        "gcno_files": provider_field(bool | str | None, default = None),
+        "header_mode": provider_field(HeaderMode | None, default = None),
+        "headers_as_raw_headers_mode": provider_field(HeadersAsRawHeadersMode | None, default = None),
+        "hip_compiler_info": provider_field(HipCompilerInfo | None, default = None),
         # See prelude/cxx/hip_debug_extract.bzl. `hip_debug_extract` is the
         # wrapper RunInfo (None on unsupported ROCm).
-        "hip_debug_extract": provider_field([RunInfo, None], default = None),
+        "hip_debug_extract": provider_field(RunInfo | None, default = None),
         "hip_device_debug_extract": provider_field(bool, default = False),
         "hip_gpu_archs": provider_field(list[str], default = []),
         "internal_tools": provider_field(CxxInternalTools),
-        "libclang": provider_field(typing.Any, default = None),
-        "linker_info": provider_field(typing.Any, default = None),
-        "lipo": provider_field([RunInfo, None], default = None),
-        "llvm_cgdata": provider_field([RunInfo, None], default = None),
-        "llvm_link": provider_field(typing.Any, default = None),
+        "libclang": provider_field(Dependency | None, default = None),
+        "linker_info": provider_field(LinkerInfo | None, default = None),
+        "lipo": provider_field(RunInfo | None, default = None),
+        "llvm_cgdata": provider_field(RunInfo | None, default = None),
+        "llvm_link": provider_field(RunInfo | None, default = None),
         # Whether a top-level binary's unpacked external debug info (e.g.
         # split-dwarf .dwo files) is materialized as part of building it, via
         # DefaultInfo.other_outputs. When False, it can still be materialized
         # explicitly via the `[debuginfo]` sub-target.
         "materialize_external_debug_info": provider_field(bool, default = True),
-        "minimum_os_version": provider_field([str, None], default = None),
-        "objc_compiler_info": provider_field([ObjcCompilerInfo, None], default = None),
-        "objcxx_compiler_info": provider_field([ObjcxxCompilerInfo, None], default = None),
-        "object_format": provider_field(typing.Any, default = None),
-        "pass_plugin": provider_field([Artifact, None], default = None),
-        "pic_behavior": provider_field(typing.Any, default = None),
-        "raw_headers_as_headers_mode": provider_field(typing.Any, default = None),
-        "rc_compiler_info": provider_field(typing.Any, default = None),
+        "minimum_os_version": provider_field(str | None, default = None),
+        "objc_compiler_info": provider_field(ObjcCompilerInfo | None, default = None),
+        "objcxx_compiler_info": provider_field(ObjcxxCompilerInfo | None, default = None),
+        "object_format": provider_field(CxxObjectFormat | None, default = None),
+        "pass_plugin": provider_field(Artifact | None, default = None),
+        "pic_behavior": provider_field(PicBehavior | None, default = None),
+        "raw_headers_as_headers_mode": provider_field(RawHeadersAsHeadersMode | None, default = None),
+        "rc_compiler_info": provider_field(RcCompilerInfo | None, default = None),
         "remap_cwd": provider_field(bool, default = False),
         "runtime_dependency_handling": provider_field(RuntimeDependencyHandling),
-        "split_debug_mode": provider_field(typing.Any, default = None),
-        "strip_flags_info": provider_field(typing.Any, default = None),
-        "supported_compile_flavors": provider_field(typing.Any, default = []),
-        "target_stats_tools": provider_field([TargetStatsToolsInfo, None], default = None),
-        "use_dep_files": provider_field(typing.Any, default = None),
-        "use_distributed_thinlto": provider_field(typing.Any, default = None),
+        "split_debug_mode": provider_field(SplitDebugMode | None, default = None),
+        "strip_flags_info": provider_field(StripFlagsInfo | None, default = None),
+        "supported_compile_flavors": provider_field(list[str], default = []),
+        "target_stats_tools": provider_field(TargetStatsToolsInfo | None, default = None),
+        "use_dep_files": provider_field(bool | None, default = None),
+        "use_distributed_thinlto": provider_field(bool | None, default = None),
     },
 )
 
@@ -356,13 +408,13 @@ CxxToolchainInfo = provider(
 CxxPlatformInfo = provider(
     # @unsorted-dict-items
     fields = {
-        "name": provider_field(typing.Any, default = None),
+        "name": provider_field(str | None, default = None),
         # List of aliases used to resolve platform_deps
-        "deps_aliases": provider_field(typing.Any, default = None),
+        "deps_aliases": provider_field(list[str] | None, default = None),
     },
 )
 
-def _validate_linker_info(info: LinkerInfo):
+def _validate_linker_info(info: LinkerInfo) -> None:
     if info.requires_archives and info.requires_objects:
         fail("only one of `requires_archives` and `requires_objects` can be enabled")
 
@@ -370,59 +422,59 @@ def is_bitcode_format(format: CxxObjectFormat) -> bool:
     return format in [CxxObjectFormat("bitcode"), CxxObjectFormat("embedded-bitcode")]
 
 def cxx_toolchain_infos(
-    platform_name,
-    c_compiler_info,
-    cxx_compiler_info,
-    linker_info,
-    binary_utilities_info,
-    header_mode,
+    platform_name: str | None,
+    c_compiler_info: CCompilerInfo,
+    cxx_compiler_info: CxxCompilerInfo,
+    linker_info: LinkerInfo,
+    binary_utilities_info: BinaryUtilitiesInfo,
+    header_mode: HeaderMode | None,
     internal_tools: CxxInternalTools,
-    headers_as_raw_headers_mode = None,
-    raw_headers_as_headers_mode = None,
-    asm_compiler_info = None,
-    as_compiler_info = None,
-    hip_compiler_info = None,
-    hip_debug_extract = None,
-    hip_device_debug_extract = False,
-    hip_gpu_archs = [],
-    cuda_compiler_info = None,
-    cvtres_compiler_info = None,
-    rc_compiler_info = None,
-    object_format = CxxObjectFormat("native"),
-    use_distributed_thinlto = False,
-    use_dep_files = False,
-    allow_dep_file_cache_upload = False,
-    clang_remarks = None,
-    clang_llvm_statistics = False,
-    gcno_files = None,
-    clang_trace = False,
-    cpp_dep_tracking_mode = DepTrackingMode("none"),
-    cuda_dep_tracking_mode = DepTrackingMode("none"),
-    strip_flags_info = None,
-    split_debug_mode = SplitDebugMode("none"),
-    materialize_external_debug_info = True,
-    bolt_enabled = False,
-    cell_to_path_prefix_map = {},
-    llvm_cgdata = None,
-    llvm_link = None,
-    platform_deps_aliases = [],
-    pic_behavior = PicBehavior("supported"),
-    dumpbin_toolchain_path = None,
-    minimum_os_version = None,
-    libclang = None,
-    lipo = None,
-    remap_cwd = False,
-    compiler_flavor_flags = {},
-    compiler_flavor_lang_compiler_flags = {},
-    supported_compile_flavors = ["pic"],
-    objc_compiler_info = None,
-    objcxx_compiler_info = None,
-    cxx_error_handler = None,
-    pass_plugin = None,
-    default_deps = [],
-    runtime_dependency_handling = RuntimeDependencyHandling("no_symlink"),
-    target_stats_tools = None,
-):
+    headers_as_raw_headers_mode: HeadersAsRawHeadersMode | None = None,
+    raw_headers_as_headers_mode: RawHeadersAsHeadersMode | None = None,
+    asm_compiler_info: AsmCompilerInfo | None = None,
+    as_compiler_info: AsCompilerInfo | None = None,
+    hip_compiler_info: HipCompilerInfo | None = None,
+    hip_debug_extract: RunInfo | None = None,
+    hip_device_debug_extract: bool = False,
+    hip_gpu_archs: list[str] = [],
+    cuda_compiler_info: CudaCompilerInfo | None = None,
+    cvtres_compiler_info: CvtresCompilerInfo | None = None,
+    rc_compiler_info: RcCompilerInfo | None = None,
+    object_format: CxxObjectFormat | None = CxxObjectFormat("native"),
+    use_distributed_thinlto: bool | None = False,
+    use_dep_files: bool | None = False,
+    allow_dep_file_cache_upload: bool = False,
+    clang_remarks: str | None = None,
+    clang_llvm_statistics: bool | None = False,
+    gcno_files: bool | str | None = None,
+    clang_trace: bool = False,
+    cpp_dep_tracking_mode: DepTrackingMode | None = DepTrackingMode("none"),
+    cuda_dep_tracking_mode: DepTrackingMode | None = DepTrackingMode("none"),
+    strip_flags_info: StripFlagsInfo | None = None,
+    split_debug_mode: SplitDebugMode | None = SplitDebugMode("none"),
+    materialize_external_debug_info: bool = True,
+    bolt_enabled: bool | None = False,
+    cell_to_path_prefix_map: dict[str, str] = {},
+    llvm_cgdata: RunInfo | None = None,
+    llvm_link: RunInfo | None = None,
+    platform_deps_aliases: list[str] | None = [],
+    pic_behavior: PicBehavior | None = PicBehavior("supported"),
+    dumpbin_toolchain_path: Artifact | None = None,
+    minimum_os_version: str | None = None,
+    libclang: Dependency | None = None,
+    lipo: RunInfo | None = None,
+    remap_cwd: bool = False,
+    compiler_flavor_flags: dict[str, list[str]] = {},
+    compiler_flavor_lang_compiler_flags: dict[str, dict[str, list[str]]] = {},
+    supported_compile_flavors: list[str] = ["pic"],
+    objc_compiler_info: ObjcCompilerInfo | None = None,
+    objcxx_compiler_info: ObjcxxCompilerInfo | None = None,
+    cxx_error_handler: typing.Callable[[ActionErrorCtx], list[ActionSubError]] | None = None,
+    pass_plugin: Artifact | None = None,
+    default_deps: list[Dependency] = [],
+    runtime_dependency_handling: RuntimeDependencyHandling = RuntimeDependencyHandling("no_symlink"),
+    target_stats_tools: TargetStatsToolsInfo | None = None,
+) -> list[Provider]:
     """
     Creates the collection of cxx-toolchain Infos for a cxx toolchain.
 
@@ -446,7 +498,7 @@ def cxx_toolchain_infos(
         binary_utilities_info = binary_utilities_info,
         # Normalize at this funnel: every Starlark toolchain constructor goes
         # through here, so bolt_enabled must imply a configured BOLT tool.
-        bolt_enabled = bolt_enabled and binary_utilities_info != None and binary_utilities_info.bolt != None,
+        bolt_enabled = bolt_enabled and binary_utilities_info.bolt != None,
         cell_to_path_prefix_map = cell_to_path_prefix_map,
         c_compiler_info = c_compiler_info,
         clang_remarks = clang_remarks,
@@ -496,7 +548,7 @@ def cxx_toolchain_infos(
     )
 
     ldflags_shared_extra, ldflags_static_extra = None, None
-    if linker_info.type == LinkerType("darwin") and is_valid_apple_platform_name(platform_name):
+    if linker_info.type == LinkerType("darwin") and platform_name != None and is_valid_apple_platform_name(platform_name):
         # These flags are used in `cxx_genrule()`, using the toolchain's target sdk version is
         # the best we can do, as there's no target sdk on the rule itself.
         #
@@ -540,8 +592,8 @@ def cxx_toolchain_infos(
     placeholders_info = TemplatePlaceholderInfo(unkeyed_variables = unkeyed_variables)
     return [toolchain_info, placeholders_info, CxxPlatformInfo(name = platform_name, deps_aliases = platform_deps_aliases)]
 
-def _shell_quote(xs, extra = None):
-    return cmd_args(xs, extra or [], quote = "shell")
+def _shell_quote(xs: CmdArgsInput | None, extra: CmdArgsInput | None = None) -> cmd_args:
+    return cmd_args(xs or [], extra or [], quote = "shell")
 
 # export these things under a single "cxx" struct
 cxx = struct(

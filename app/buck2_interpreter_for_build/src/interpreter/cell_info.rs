@@ -11,19 +11,19 @@
 use allocative::Allocative;
 use buck2_core::cells::CellAliasResolver;
 use buck2_core::cells::CellResolver;
-use buck2_core::cells::build_file_cell::BuildFileCell;
+use buck2_core::cells::name::CellName;
 use pagable::Pagable;
 
 #[derive(Clone, Debug, Allocative, Pagable)]
 pub struct InterpreterCellInfo {
-    cell_name: BuildFileCell,
+    cell_name: CellName,
     cell_resolver: CellResolver,
     cell_alias_resolver: CellAliasResolver,
 }
 
 impl InterpreterCellInfo {
     pub(crate) fn new(
-        cell_name: BuildFileCell,
+        cell_name: CellName,
         cell_resolver: CellResolver,
         cell_alias_resolver: CellAliasResolver,
     ) -> buck2_error::Result<Self> {
@@ -34,7 +34,7 @@ impl InterpreterCellInfo {
         })
     }
 
-    pub(crate) fn name(&self) -> BuildFileCell {
+    pub(crate) fn name(&self) -> CellName {
         self.cell_name
     }
 

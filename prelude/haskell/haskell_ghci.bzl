@@ -36,15 +36,7 @@ load(
 )
 load("@prelude//haskell:util.bzl", "attr_deps", "get_artifact_suffix")
 load("@prelude//linking:execution_preference.bzl", "LinkExecutionPreference")
-load(
-    "@prelude//linking:link_info.bzl",
-    "LinkArgs",
-    "LinkInfo",
-    "LinkStyle",
-    "get_lib_output_style",
-    "set_linkable_link_whole",
-    "to_link_strategy",
-)
+load("@prelude//linking:link_info.bzl", "LinkArgs", "LinkInfo", "get_lib_output_style", "set_linkable_link_whole", "to_link_strategy")
 load(
     "@prelude//linking:linkable_graph.bzl",
     "LinkableGraph",
@@ -60,7 +52,7 @@ load(
     "traverse_shared_library_info",
     "with_unique_str_sonames",
 )
-load("@prelude//linking:types.bzl", "Linkage")
+load("@prelude//linking:types.bzl", "LinkStyle", "Linkage")
 load(
     "@prelude//utils:graph_utils.bzl",
     "depth_first_traversal",

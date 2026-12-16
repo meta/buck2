@@ -13,10 +13,7 @@ load("@prelude//decls:re_test_common.bzl", "re_test_common")
 load("@prelude//decls:test_common.bzl", "test_common")
 load("@prelude//decls:toolchains_common.bzl", "toolchains_common")
 load("@prelude//go/transitions:defs.bzl", "build_tags_attr", "cgo_enabled_attr", "coverage_mode_attr", "go_test_transition")
-load(
-    "@prelude//linking:link_info.bzl",
-    "LinkStyle",
-)
+load("@prelude//linking:types.bzl", "LinkStyle")
 load("@prelude//test:inject_test_run_info.bzl", "inject_test_run_info")
 load(
     "@prelude//tests:re_utils.bzl",

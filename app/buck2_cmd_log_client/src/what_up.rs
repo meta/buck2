@@ -197,8 +197,5 @@ fn should_stop_reading(
     first: SystemTime,
 ) -> Result<bool, SystemTimeError> {
     let elapsed = event.duration_since(first)?;
-    if elapsed > after {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(elapsed > after)
 }

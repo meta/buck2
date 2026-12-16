@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use std::borrow::Borrow;
 use std::sync::Arc;
 
 use allocative::Allocative;
@@ -20,6 +21,7 @@ use buck2_core::cells::cell_path::CellPath;
 use buck2_core::cells::paths::CellRelativePath;
 use buck2_core::configuration::compatibility::MaybeCompatible;
 use buck2_core::global_cfg_options::GlobalCfgOptions;
+use buck2_core::package::PackageLabel;
 use buck2_core::pattern::pattern::ParsedPattern;
 use buck2_core::pattern::pattern_type::TargetPatternExtra;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
@@ -28,10 +30,14 @@ use buck2_dynamic_actions::deferred::resolve_dynamic_value;
 use buck2_dynamic_actions::resolved_dynamic_value::StarlarkResolvedDynamicValue;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_interpreter::types::package_path::StarlarkPackagePath;
+use buck2_interpreter_for_build::interpreter::package_file_calculation::EvalPackageFile;
+use buck2_interpreter_for_build::super_package::package_value::OwnedFrozenStarlarkPackageValue;
 use buck2_node::load_patterns::MissingTargetBehavior;
-use buck2_node::load_patterns::load_patterns;
+use buck2_node::load_patterns::load_patterns_with_filter;
+use buck2_node::metadata::key::MetadataKey;
 use buck2_node::nodes::frontend::TargetGraphCalculation;
 use buck2_node::nodes::unconfigured::TargetNode;
+use buck2_node::nodes::unconfigured::TargetNodeRef;
 use buck2_query::query::syntax::simple::eval::set::TargetSet;
 use cquery::LazyCqueryOperation;
 use cquery::LazyCqueryResult;
@@ -42,10 +48,7 @@ use dupe::Dupe;
 use either::Either;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -61,6 +64,7 @@ use crate::bxl::starlark_defs::analysis_result::StarlarkAnalysisResult;
 use crate::bxl::starlark_defs::artifacts::LazyBuildArtifact;
 use crate::bxl::starlark_defs::context::BxlContextCoreData;
 use crate::bxl::starlark_defs::eval_extra::BxlEvalExtra;
+use crate::bxl::starlark_defs::functions::read_package_value_impl;
 use crate::bxl::starlark_defs::lazy_ctx::operation::uquery::LazyUqueryOperation;
 use crate::bxl::starlark_defs::lazy_ctx::operation::uquery::LazyUqueryResult;
 use crate::bxl::starlark_defs::nodes::unconfigured::StarlarkTargetNode;
@@ -74,15 +78,23 @@ use crate::bxl::starlark_defs::targetset::StarlarkTargetSet;
 pub(crate) mod cquery;
 pub(crate) mod uquery;
 
+mod node_filter;
+
+use node_filter::NodeFilter;
+
 #[derive(Derivative, Debug, Allocative)]
 enum LazyOperation {
+    ReadPackageValue(PackageLabel, MetadataKey),
     Analysis(ConfiguredProvidersLabel),
     ConfiguredTargetNode {
         arg: OwnedConfiguredTargetNodeArg,
         global_cfg_options: buck2_error::Result<GlobalCfgOptions>,
     },
     UnconfiguredTargetNode(OwnedTargetNodeArg),
-    UnconfiguredTargetNodeKeepGoing(String),
+    UnconfiguredTargetNodeKeepGoing {
+        pattern: String,
+        filter: Option<String>,
+    },
     Uquery {
         op: LazyUqueryOperation,
         allow_partial_graph: bool,
@@ -96,6 +108,7 @@ enum LazyOperation {
 }
 
 enum LazyResult {
+    PackageValue(Option<OwnedFrozenStarlarkPackageValue>),
     Analysis(StarlarkAnalysisResult),
     ConfiguredTargetNode(SingleOrCompatibleConfiguredTargets),
     UnconfiguredTargetNode(Either<StarlarkTargetNode, StarlarkTargetSet<TargetNode>>),
@@ -121,6 +134,9 @@ impl LazyResult {
         bxl_eval_extra: &BxlEvalExtra,
     ) -> buck2_error::Result<Value<'v>> {
         match self {
+            LazyResult::PackageValue(value) => {
+                Ok(value.map_or_else(Value::new_none, |value| value.add_to_heap(heap)))
+            }
             LazyResult::Analysis(analysis_res) => Ok(heap.alloc(analysis_res).to_value()),
             LazyResult::ConfiguredTargetNode(res) => res.into_value(heap, bxl_eval_extra),
             LazyResult::UnconfiguredTargetNode(node) => Ok(match node {
@@ -185,6 +201,9 @@ impl LazyOperation {
         core_data: &BxlContextCoreData,
     ) -> buck2_error::Result<LazyResult> {
         match self {
+            LazyOperation::ReadPackageValue(package, key) => Ok(LazyResult::PackageValue(
+                read_package_value_impl(dice, package.dupe(), key.borrow()).await?,
+            )),
             LazyOperation::Analysis(label) => {
                 Ok(LazyResult::Analysis(analysis(dice, label).await?))
             }
@@ -202,7 +221,7 @@ impl LazyOperation {
                 let node = expr.to_unconfigured_target_node(core_data, dice).await?;
                 Ok(LazyResult::UnconfiguredTargetNode(node))
             }
-            LazyOperation::UnconfiguredTargetNodeKeepGoing(pattern) => {
+            LazyOperation::UnconfiguredTargetNodeKeepGoing { pattern, filter } => {
                 // Parse the target pattern
                 let parsed_pattern = ParsedPattern::<TargetPatternExtra>::parse_relaxed(
                     core_data.target_alias_resolver(),
@@ -211,6 +230,16 @@ impl LazyOperation {
                     core_data.cell_resolver(),
                     core_data.cell_alias_resolver(),
                 )?;
+
+                let matches = filter
+                    .as_deref()
+                    .map(NodeFilter::parse)
+                    .transpose()?
+                    .filter(|filter| !filter.is_empty());
+                let keep_node = |node: TargetNodeRef<'_>| match &matches {
+                    Some(matches) => matches.matches(node),
+                    None => Ok(true),
+                };
 
                 let mut success_targets = TargetSet::new();
                 let mut error_packages = BuckMutInsertionMap::new();
@@ -222,7 +251,9 @@ impl LazyOperation {
                         let node = dice.get_target_node(&label).await;
                         match node {
                             Ok(node) => {
-                                success_targets.insert(node);
+                                if keep_node(node.as_ref())? {
+                                    success_targets.insert(node);
+                                }
                             }
                             Err(e) => {
                                 error_packages.insert(
@@ -233,8 +264,22 @@ impl LazyOperation {
                         }
                     }
                     pattern => {
-                        let loaded_patterns =
-                            load_patterns(dice, vec![pattern], MissingTargetBehavior::Fail).await?;
+                        if let ParsedPattern::Recursive(path) = &pattern
+                            && path.path().is_empty()
+                            && matches.is_some()
+                        {
+                            // Descendant BUCK evaluations all need the inherited root PACKAGE.
+                            // Resolve it before starting the full-cell directory walk.
+                            let root_package = PackageLabel::from_cell_path(*path)?;
+                            drop(dice.eval_package_file(root_package).await);
+                        }
+                        let loaded_patterns = load_patterns_with_filter(
+                            dice,
+                            vec![pattern],
+                            MissingTargetBehavior::Fail,
+                            matches.is_some().then_some(&keep_node),
+                        )
+                        .await?;
                         for (package, targets) in loaded_patterns.into_iter() {
                             match targets {
                                 Ok(package_targets) => {
@@ -318,6 +363,12 @@ pub(crate) struct StarlarkLazy {
 starlark_simple_value!(StarlarkLazy);
 
 impl StarlarkLazy {
+    pub(crate) fn new_read_package_value(package: PackageLabel, key: MetadataKey) -> Self {
+        Self {
+            lazy: Arc::new(LazyOperation::ReadPackageValue(package, key)),
+        }
+    }
+
     pub(crate) fn new_analysis(label: ConfiguredProvidersLabel) -> Self {
         Self {
             lazy: Arc::new(LazyOperation::Analysis(label)),
@@ -342,9 +393,12 @@ impl StarlarkLazy {
         }
     }
 
-    pub(crate) fn new_unconfigured_target_node_keep_going(pattern: String) -> Self {
+    pub(crate) fn new_unconfigured_target_node_keep_going(
+        pattern: String,
+        filter: Option<String>,
+    ) -> Self {
         Self {
-            lazy: Arc::new(LazyOperation::UnconfiguredTargetNodeKeepGoing(pattern)),
+            lazy: Arc::new(LazyOperation::UnconfiguredTargetNodeKeepGoing { pattern, filter }),
         }
     }
 
@@ -390,31 +444,9 @@ impl StarlarkLazy {
     }
 }
 
-starlark::methods_static!(LAZY_OPERATION_METHODS = lazy_operation_methods);
-
+/// bxl.Lazy can be resolved to the actual result. The computation only happens when called `.resolve()` or `.catch().resolve()`.
 #[starlark_value(type = "bxl.Lazy")]
 impl<'v> StarlarkValue<'v> for StarlarkLazy {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(LAZY_OPERATION_METHODS.methods())
-    }
-}
-
-async fn analysis(
-    dice: &mut DiceComputations<'_>,
-    label: &ConfiguredProvidersLabel,
-) -> buck2_error::Result<StarlarkAnalysisResult> {
-    let maybe_result = dice.get_analysis_result(label.target()).await.ok()?;
-    match maybe_result {
-        MaybeCompatible::Incompatible(reason) => Err(reason.to_err()),
-        MaybeCompatible::Compatible(result) => {
-            Ok(StarlarkAnalysisResult::new(result.lookup(label)?))
-        }
-    }
-}
-
-/// bxl.Lazy can be resolved to the actual result. The computation only happens when called `.resolve()` or `.catch().resolve()`.
-#[starlark_module]
-fn lazy_operation_methods(builder: &mut MethodsBuilder) {
     /// Resolve the operation to the final result.
     /// When called via `.catch().resolve()`, the error will be caught and returned as a [`bxl.Result`](../Result).
     /// Otherwise, it will return the raw type without catching the error.
@@ -425,7 +457,8 @@ fn lazy_operation_methods(builder: &mut MethodsBuilder) {
     ///     target = ctx.configured_targets("cell//path/to:target")
     ///     analysis_result = ctx.lazy.analysis(target).resolve()
     /// ```
-    fn resolve<'v>(
+    #[starlark(method)]
+    fn resolve(
         this: &StarlarkLazy,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
@@ -447,11 +480,22 @@ fn lazy_operation_methods(builder: &mut MethodsBuilder) {
     ///     target = ctx.configured_targets("cell//path/to:target")
     ///     analysis_result = ctx.lazy.analysis(target).catch().resolve()
     /// ```
-    fn catch<'v>(
-        this: &StarlarkLazy,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
+    #[starlark(method)]
+    fn catch(this: &StarlarkLazy, heap: Heap<'v>) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
         let lazy = Arc::new(LazyOperation::Catch(this.lazy.dupe()));
         Ok(ValueOf::alloc(heap, StarlarkLazy { lazy }))
+    }
+}
+
+async fn analysis(
+    dice: &mut DiceComputations<'_>,
+    label: &ConfiguredProvidersLabel,
+) -> buck2_error::Result<StarlarkAnalysisResult> {
+    let maybe_result = dice.get_analysis_result(label.target()).await.ok()?;
+    match maybe_result {
+        MaybeCompatible::Incompatible(reason) => Err(reason.to_err()),
+        MaybeCompatible::Compatible(result) => {
+            Ok(StarlarkAnalysisResult::new(result.lookup(label)?))
+        }
     }
 }

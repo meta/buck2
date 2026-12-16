@@ -58,12 +58,14 @@ use starlark::values::Trace;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::dict::DictType;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::dict::StarlarkDict;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
+use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 use starlark::values::structs::Struct;
-use starlark::values::typing::StarlarkCallableChecked;
+use starlark::values::typing::StarlarkCallable;
 use starlark::values::typing::StarlarkCallableParamSpec;
 
 #[derive(Debug, buck2_error::Error)]
@@ -162,11 +164,11 @@ pub(crate) enum TransitionView<'v> {
 #[starlark_value(type = "Transition")]
 impl<'v> StarlarkType<'v> for TransitionView<'v> {
     fn export_as(
-        &self,
+        this: Self,
         variable_name: &str,
         _eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<()> {
-        let TransitionView::Unfrozen(this) = self else {
+        let TransitionView::Unfrozen(this) = &this else {
             return Ok(());
         };
         let mut id = this.id.borrow_mut();
@@ -194,7 +196,7 @@ impl<'v> StarlarkValue<'v> for Transition<'v> {
     type Type = TransitionView<'v>;
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenTransition<'v> {
     type Type = TransitionView<'v>;
 }
@@ -271,7 +273,7 @@ pub(crate) static IMPL_ATTRS_PARAM: ParamNameAndType = ParamNameAndType {
 };
 
 pub(crate) type ImplSingleReturnTy<'v> = PlatformInfo<'v>;
-type ImplSplitReturnTy<'v> = DictType<StarlarkStr, PlatformInfo<'v>>;
+type ImplSplitReturnTy<'v> = StarlarkDict<'v, StarlarkStr, PlatformInfo<'v>>;
 
 struct TransitionImplParams;
 
@@ -331,16 +333,21 @@ fn validate_transition_impl(
 #[starlark_module]
 fn register_transition_function(builder: &mut GlobalsBuilder) {
     fn transition<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallableChecked<
+        #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            TransitionImplParams,
-            Either<ImplSingleReturnTy<'static>, ImplSplitReturnTy<'static>>,
+            StarlarkCallable<
+                TransitionImplParams,
+                Either<ImplSingleReturnTy<'static>, ImplSplitReturnTy<'static>>,
+            >,
         >,
-        #[starlark(require = named)] refs: ValueOf<'v, DictType<StarlarkStr, StarlarkStr>>,
-        #[starlark(require = named)] attrs: Option<ValueOf<'v, ListOrTupleType<StarlarkStr>>>,
+        #[starlark(require = named)] refs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>,
+        #[starlark(require = named, default = NoneType)] attrs: NoneOr<
+            ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>,
+        >,
         #[starlark(require = named, default = false)] split: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, TransitionView<'v>>> {
+        r#impl.check_signature()?;
         let implementation = r#impl.to_value();
 
         let refs = refs
@@ -359,7 +366,10 @@ fn register_transition_function(builder: &mut GlobalsBuilder) {
             .ok_or(buck2_error::Error::from(TransitionError::OnlyBzl))?
             .clone();
 
-        let attrs = attrs.map(|a| a.try_to_vec::<StringValue>()).transpose()?;
+        let attrs = attrs
+            .into_option()
+            .map(|a| a.try_to_vec::<StringValue>())
+            .transpose()?;
         if let Some(attrs) = &attrs {
             let attrs_set: BuckMutSet<StringValue> = attrs.iter().copied().collect();
             if attrs_set.len() != attrs.len() {

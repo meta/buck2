@@ -21,6 +21,16 @@ use crate::attrs::coerced::AttrView;
 use crate::attrs::inspect_options::AttrInspectOptions;
 use crate::nodes::unconfigured::TargetNode;
 use crate::nodes::unconfigured::TargetNodeData;
+use crate::nodes::unconfigured::TargetNodeRef;
+
+impl<'a> TargetNodeRef<'a> {
+    /// Gets a user-defined or special attribute with query defaults.
+    pub fn query_attr(self, key: &str) -> Option<AttrView<'a>> {
+        self.attr_or_none(key, AttrInspectOptions::All)
+            .map(|attr| AttrView::Normal(attr.value))
+            .or_else(|| self.special_attr_or_none(key).map(AttrView::Special))
+    }
+}
 
 impl LabeledNode for TargetNode {
     type Key = TargetLabel;
@@ -80,9 +90,10 @@ impl QueryTarget for TargetNode {
         F: FnMut(&str, &Self::Attr<'_>) -> Result<(), E>,
     >(
         &self,
+        filter: &dyn Fn(&str) -> bool,
         mut func: F,
     ) -> Result<(), E> {
-        for (name, attr) in TargetNode::special_attrs(self) {
+        for (name, attr) in self.as_ref().filter_special_attrs(filter) {
             func(name, &AttrView::Special(attr))?;
         }
         Ok(())
@@ -93,10 +104,13 @@ impl QueryTarget for TargetNode {
         F: FnMut(&str, &Self::Attr<'_>) -> Result<(), E>,
     >(
         &self,
+        filter: &dyn Fn(&str) -> bool,
         mut func: F,
     ) -> Result<(), E> {
         for a in self.attrs(AttrInspectOptions::All) {
-            func(a.name, &AttrView::Normal(a.value))?;
+            if filter(a.name) {
+                func(a.name, &AttrView::Normal(a.value))?;
+            }
         }
         Ok(())
     }
@@ -130,19 +144,13 @@ impl QueryTarget for TargetNode {
         key: &str,
         mut func: F,
     ) -> buck2_error::Result<R> {
-        Ok(match self.attr_or_none(key, AttrInspectOptions::All) {
-            Some(attr) => func(Some(&AttrView::Normal(attr.value))),
-            None => match self.special_attr_or_none(key) {
-                Some(special) => func(Some(&AttrView::Special(special))),
-                None => func(None),
-            },
-        })
+        Ok(func(self.as_ref().query_attr(key).as_ref()))
     }
 
-    fn inputs_for_each<E: From<buck2_error::Error>, F: FnMut(CellPath) -> Result<(), E>>(
+    fn inputs_for_each<F: FnMut(CellPath) -> buck2_error::Result<()>>(
         &self,
         mut func: F,
-    ) -> Result<(), E> {
+    ) -> buck2_error::Result<()> {
         for input in self.inputs() {
             func(input)?;
         }

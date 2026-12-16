@@ -7,6 +7,12 @@ source_listing()
 prelude = native  # Avoid warnings and auto-formatters
 
 prelude.python_bootstrap_binary(
+    name = "check_sdk_files",
+    main = "check_sdk_files.py",
+    visibility = ["PUBLIC"],
+)
+
+prelude.python_bootstrap_binary(
     name = "duplicate_class_checker",
     main = "duplicate_class_checker.py",
     visibility = ["PUBLIC"],
@@ -72,6 +78,12 @@ prelude.python_bootstrap_binary(
     visibility = ["PUBLIC"],
 )
 
+prelude.python_library(
+    name = "combine_native_library_dirs_lib",
+    srcs = ["combine_native_library_dirs.py"],
+    visibility = ["PUBLIC"],
+)
+
 prelude.python_bootstrap_binary(
     name = "filter_prebuilt_native_library_dir",
     main = "filter_prebuilt_native_library_dir.py",
@@ -113,6 +125,18 @@ prelude.zip_file(
 )
 
 prelude.python_bootstrap_binary(
+    name = "view_binding",
+    main = "view_binding.py",
+    visibility = ["PUBLIC"],
+)
+
+prelude.python_library(
+    name = "view_binding_lib",
+    srcs = ["view_binding.py"],
+    visibility = ["PUBLIC"],
+)
+
+prelude.python_bootstrap_binary(
     name = "create_jdk_system_image",
     main = "create_jdk_system_image.py",
     visibility = ["PUBLIC"],
@@ -146,6 +170,7 @@ prelude.python_library(
         "native_libs_as_assets_metadata.py",
         "sort_pre_dexed_files.py",
         "unpack_aar.py",
+        "view_binding.py",
     ],
     typing = True,
 )

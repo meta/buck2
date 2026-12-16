@@ -14,7 +14,11 @@ load(
     "ExopackageNativeInfo",
     "PrebuiltNativeLibraryDir",  # @unused Used as a type
 )
-load("@prelude//android:android_toolchain.bzl", "AndroidToolchainInfo")
+load(
+    "@prelude//android:android_toolchain.bzl",
+    "AndroidToolchainInfo",
+    "NativeLibraryLinkExtras",  # @unused Used as a type
+)
 load("@prelude//android:cpu_filters.bzl", "CPU_FILTER_FOR_PRIMARY_PLATFORM", "CPU_FILTER_TO_ABI_DIRECTORY")
 load(
     "@prelude//android:native_build_commands.bzl",
@@ -29,11 +33,11 @@ load(
     "parse_prebuilt_native_library_symbols",
     "prebuilt_native_library_symbols",
 )
-load("@prelude//android:relinker_linker_outputs.bzl", "get_extra_relinker_args")
+load("@prelude//android:relinker_linker_outputs.bzl", "get_extra_relinker_args", "preinline_ir_relink_args")
 load("@prelude//android:util.bzl", "EnhancementContext", "merge_extra_linker_args", "merge_linker_args_for_platform")
 load("@prelude//android:voltron.bzl", "ROOT_MODULE", "all_targets_in_root_module", "get_apk_module_graph_info", "is_root_module")
 # @oss-disable[end= ]: load(
-    # @oss-disable[end= ]: "@prelude//android/meta_only:gatorade.bzl",
+    # @oss-disable[end= ]: "@prelude//android/meta_only:gatorade_hook.bzl",
     # @oss-disable[end= ]: "add_gatorade_relinker_args",
     # @oss-disable[end= ]: "early_gatorade_libraries",
     # @oss-disable[end= ]: "gatorade_allows_shlib_interfaces",
@@ -418,7 +422,7 @@ def get_android_binary_native_library_info(
     #  - early runs at analysis scope: early_gatorade_libraries fills this {relpath: artifact} map,
     #    and early_gatorade_products is built from it below.
     #  - middle reuses middle_gatorade_products, declared below and materialized inside the dynamic
-    #    lambda when the middle phase runs.
+    #    lambda when the middle phase or monogatorade runs.
     #  - late runs inside the nested Gatorade dynamics, so its dir is declared here, appended to
     #    dynamic_outputs, and bound inside (empty when the phase is off).
     early_gatorade_product_mapping = {}
@@ -430,14 +434,20 @@ def get_android_binary_native_library_info(
     # links its native libraries itself only when it merges them, so without
     # merging it relinks the libraries that need the extras, alone, and those
     # that depend on them, and packages the others as they are.
+    merges_native_libraries = bool(native_library_merge_sequence or native_library_merge_map)
     native_library_link_extras_func = ctx.attrs._android_toolchain[AndroidToolchainInfo].native_library_link_extras
     precomputed_nodes_by_platform = {}
     native_library_link_extras = {}
-    if native_library_link_extras_func != None:
+    if native_library_link_extras_func != None and (included_shared_lib_targets or merges_native_libraries):
         precomputed_nodes_by_platform = _linkable_nodes_by_platform(ctx, deps_by_platform)
         native_library_link_extras = native_library_link_extras_func(ctx, java_packaging_deps, deps_by_platform, precomputed_nodes_by_platform)
+        if not merges_native_libraries and (shared_libraries_to_exclude or apk_under_test_shared_libraries):
+            native_library_link_extras = _filter_link_extras_for_included_shared_libs(
+                native_library_link_extras,
+                original_shared_libs_by_platform,
+                precomputed_nodes_by_platform,
+            )
     uses_link_extras = len(native_library_link_extras) > 0
-    merges_native_libraries = bool(native_library_merge_sequence or native_library_merge_map)
     if uses_link_extras and not native_library_merge_sequence and not native_library_merge_map:
         native_library_merge_map = {}
 
@@ -467,7 +477,9 @@ def get_android_binary_native_library_info(
                 prebuilt_dir_symbols_by_platform[platform] = symbols
 
     middle_gatorade_products = None
-    if enable_relinker and has_native_merging and "middle" in getattr(ctx.attrs, "gatorade_phases", []):
+    writes_middle_gatorade_products = "middle" in getattr(ctx.attrs, "gatorade_phases", [])
+    # @oss-disable[end= ]: writes_middle_gatorade_products = writes_middle_gatorade_products or is_monogatorade_enabled(ctx)
+    if enable_relinker and has_native_merging and writes_middle_gatorade_products:
         middle_gatorade_products = ctx.actions.declare_output(
             "middle_gatorade_products",
             dir = True,
@@ -577,6 +589,14 @@ def get_android_binary_native_library_info(
     monogatorade_products = None
     monogatorade_step_commands = {}
     monogatorade_plans = {}
+
+    # What the rule knows that the whole-app step may read, so that a new
+    # input of the step needs no change here.
+    # @oss-disable[end= ]: monogatorade_rule_inputs = struct(
+        # @oss-disable[end= ]: android_packageable_info = android_packageable_info,
+        # @oss-disable[end= ]: enhance_ctx = enhance_ctx,
+        # @oss-disable[end= ]: java_packaging_deps = java_packaging_deps,
+    # @oss-disable[end= ]: )
     if native_library_merge_sequence:
         native_library_merge_input_file = ctx.actions.write_json(
             "mergemap.input",
@@ -610,6 +630,7 @@ def get_android_binary_native_library_info(
                 # @oss-disable[end= ]: prebuilt_dir_symbols_by_platform,
                 # @oss-disable[end= ]: monogatorade_step_commands,
                 # @oss-disable[end= ]: plans_by_platform = monogatorade_plans,
+                # @oss-disable[end= ]: rule_inputs = monogatorade_rule_inputs,
             # @oss-disable[end= ]: )
         elif not "early" in getattr(ctx.attrs, "gatorade_phases", []):
             mergemap_cmd = cmd_args(ctx.attrs._android_toolchain[AndroidToolchainInfo].mergemap_tool)
@@ -691,6 +712,7 @@ def get_android_binary_native_library_info(
             # @oss-disable[end= ]: prebuilt_dir_symbols_by_platform,
             # @oss-disable[end= ]: monogatorade_step_commands,
             # @oss-disable[end= ]: plans_by_platform = monogatorade_plans,
+            # @oss-disable[end= ]: rule_inputs = monogatorade_rule_inputs,
         # @oss-disable[end= ]: )
 
     mergemap_gencode_jar = None
@@ -1300,8 +1322,8 @@ def get_android_binary_native_library_info(
     # TARGET[<phase>] Gatorade-phase product sub-targets: building one runs that phase and outputs
     # the artifacts its gatorade invocation(s) produce (a symlinked_dir, like [native_libs]). Early's
     # products were collected at analysis scope; middle/late were bound inside the dynamic lambda.
-    # middle_gatorade_products is only declared when the middle phase runs, so otherwise the
-    # sub-target resolves to an empty dir.
+    # middle_gatorade_products is only declared when the middle phase or monogatorade runs, so
+    # otherwise the sub-target resolves to an empty dir.
     early_gatorade_products = ctx.actions.symlinked_dir("early_gatorade_products", early_gatorade_product_mapping, has_content_based_path = False)
     gatorade_phase_products = {
         "early_gatorade": early_gatorade_products,
@@ -1399,9 +1421,11 @@ _NativeLibSubtargetArtifacts = record(
     unrelinked = Artifact | None,
     linker_command = Artifact | None,
     linker_argsfile = Artifact | None,
-    # Pre-inline module IR (.ll) emitted by the relink when the `preinline-ir`
-    # extra relinker output is enabled; a comment-only `.ll` otherwise. Surfaced
-    # as the `[preinline_ir]` sub-target so tooling (evt) can fetch it.
+    # Pre-inline module IR (.ll) of the relink: written by the relink itself
+    # when the `preinline-ir` extra relinker output is enabled, else by a
+    # second link of the same inputs that runs only when requested. A
+    # comment-only `.ll` for a library that does not ship as relinked.
+    # Surfaced as the `[preinline_ir]` sub-target so tooling (evt) can fetch it.
     preinline_ir = Artifact | None,
 )
 
@@ -1700,7 +1724,7 @@ def _link_library_subtargets(
                         # placeholder that is not IR at all.
                         ctx.actions.write(
                             outputs[lib_outputs.preinline_ir],
-                            "; no pre-inline IR for {}: the `preinline_ir` relinker output was not enabled for this library (constraint off, or soname absent from `gator.preinline_ir_sonames`)".format(
+                            "; no pre-inline IR for {}: the library that ships is not the output of a relink, or the `preinline_ir` modifier is on and `gator.preinline_ir_sonames` does not name it".format(
                                 soname
                             ),
                         )
@@ -2412,6 +2436,39 @@ def _linkable_nodes_by_platform(ctx: AnalysisContext, deps_by_platform: dict[str
         nodes_by_platform[platform] = get_linkable_graph_node_map_func(create_linkable_graph(ctx, deps = deps))()
     return nodes_by_platform
 
+def _filter_link_extras_for_included_shared_libs(
+    native_library_link_extras: dict[str, NativeLibraryLinkExtras],
+    original_shared_libs_by_platform: dict[str, dict[str, SharedLibrary]],
+    nodes_by_platform: dict[str, dict[Label, LinkableNode]],
+) -> dict[str, NativeLibraryLinkExtras]:
+    filtered = {}
+    for platform, link_extras in native_library_link_extras.items():
+        if not link_extras.libraries:
+            continue
+        nodes = nodes_by_platform.get(platform, {})
+        frontier = [lib.label for lib in original_shared_libs_by_platform.get(platform, {}).values() if lib.label in nodes]
+        visited = {label: None for label in frontier}
+        matched = False
+        for _ in range(len(nodes)):
+            if not frontier:
+                break
+            next_frontier = []
+            for label in frontier:
+                if label in link_extras.libraries:
+                    matched = True
+                    break
+                node = nodes[label]
+                for dep in node.deps + node.exported_deps:
+                    if dep not in visited and dep in nodes:
+                        visited[dep] = None
+                        next_frontier.append(dep)
+            if matched:
+                break
+            frontier = next_frontier
+        if matched:
+            filtered[platform] = link_extras
+    return filtered
+
 def _merge_map_from_regexes(native_library_merge_map: dict, linkable_nodes_by_platform: dict[str, dict[Label, LinkableNode]]) -> dict[str, dict[str, str]]:
     # Each target whose raw label one of a library's patterns matches merges
     # into that library, the first library in the map winning.
@@ -3081,14 +3138,20 @@ def _bolt_libraries(
     bolted_libraries_by_platform = {}
     pre_bolt_libraries_by_platform = {}
 
+    for key in bolt_args:
+        scope, colon, _ = key.partition(":")
+        if colon and scope not in CPU_FILTER_TO_ABI_DIRECTORY:
+            fail("native_library_bolt_args key `{}` names an unknown platform `{}`".format(key, scope))
+
     for platform, shared_libraries in libraries_by_platform.items():
         cxx_toolchain = ctx.attrs._cxx_toolchain[platform][CxxToolchainInfo]
         bolted_libraries = bolted_libraries_by_platform.setdefault(platform, {})
         pre_bolt_libraries = pre_bolt_libraries_by_platform.setdefault(platform, {})
+        platform_bolt_args = merge_linker_args_for_platform(bolt_args, platform)
 
         for soname, _ in shared_libraries.items():
             original_shared_library = shared_libraries[soname]
-            if not soname in bolt_args:
+            if not soname in platform_bolt_args:
                 bolted_libraries[soname] = original_shared_library
                 continue
 
@@ -3128,7 +3191,7 @@ def _bolt_libraries(
                 cxx_toolchain = cxx_toolchain,
                 prebolt_lib = original_shared_library,
                 output_path = output_path,
-                bolt_args = bolt_args[soname],
+                bolt_args = platform_bolt_args[soname],
                 native_cmd_entries = native_cmd_entries,
                 platform = platform,
             )
@@ -3256,21 +3319,22 @@ def relink_libraries(
                 [LinkArgs(flags = [cmd_args(relinker_version_script, format = "-Wl,--version-script={}")])]
             )
 
-            extra_args = {} # @oss-enable
-            # @oss-disable[end= ]: extra_args = add_gatorade_relinker_args(ctx, cxx_toolchain, output_path, soname, platform)
-            relinker_output_args = get_extra_relinker_args(ctx, output_path, soname)
-            extra_args = merge_extra_linker_args([extra_args, relinker_output_args])
-            shared_lib = create_shared_lib(
+            relink_extra_args = partial(_relink_extra_args, ctx, cxx_toolchain, soname, platform)
+            link = partial(
+                create_shared_lib,
                 ctx,
-                output_path = output_path,
                 soname = soname,
                 link_args = relinker_link_args,
                 cxx_toolchain = cxx_toolchain,
                 shared_lib_deps = original_shared_library.shlib_deps,
                 label = original_shared_library.label,
                 can_be_asset = original_shared_library.can_be_asset,
-                **extra_args,
             )
+            extra_args = merge_extra_linker_args([
+                relink_extra_args(output_path),
+                preinline_ir_relink_args(ctx, output_path, relink_extra_args, link),
+            ])
+            shared_lib = link(output_path = output_path, **extra_args)
             needed_symbols_from_this = extract_undefined_symbols(ctx, cxx_toolchain, shared_lib.lib.output)
             unioned_needed_symbols_file = ctx.actions.declare_output(output_path + ".all_needed_symbols", has_content_based_path = False)
             union_needed_symbols(ctx.actions, unioned_needed_symbols_file, needed_symbols_for_this + [needed_symbols_from_this])
@@ -3280,6 +3344,17 @@ def relink_libraries(
             record_link_command(native_cmd_entries, "relink", platform, soname, shared_lib.lib)
 
     return relinked_libraries_by_platform
+
+def _relink_extra_args(
+    ctx: AnalysisContext,
+    cxx_toolchain: CxxToolchainInfo,
+    soname: str,
+    platform: str,
+    output_path: str,
+) -> dict[str, typing.Any]:
+    gatorade_args = {} # @oss-enable
+    # @oss-disable[end= ]: gatorade_args = add_gatorade_relinker_args(ctx, cxx_toolchain, output_path, soname, platform)
+    return merge_extra_linker_args([gatorade_args, get_extra_relinker_args(ctx, output_path, soname)])
 
 def _relink_for_native_libs(
     ctx: AnalysisContext,

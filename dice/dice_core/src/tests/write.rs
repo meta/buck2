@@ -126,14 +126,14 @@ fn an_attached_key_is_not_replaced_by_a_write() {
     assert_eq!(s.valid_at(k(1), v(root, 2)), Some(r(1)));
 }
 
-/// Re-issuing the candidate after an injected premise returned to its recorded revision
+/// Re-issuing the certificate after an injected premise returned to its recorded revision
 /// re-attaches without a recompute (§9.4 of the design notes, ABA).
 #[test]
 fn a_revalidated_certificate_reattaches() {
     let (mut s, root, c) = leaf_and_dependent();
     s.assert_at(root, k(0), r(2));
     let v4 = s.assert_at(root, k(0), r(1));
-    assert_eq!(s.candidate_at(k(1), v4), Some(c.revision));
+    assert_eq!(s.certs_at(k(1), v4), [c.revision]);
     assert_eq!(s.write_checked(&c).installed, vec![root]);
     assert_eq!(s.valid_at(k(1), v4), Some(r(1)));
     assert_eq!(s.rdeps(root, k(0)), &[k(1)]);
@@ -220,7 +220,7 @@ fn a_write_over_a_closed_premise_does_not_reattach_the_chain() {
 }
 
 /// A recompute at the head displaces a closed claim over an older version, and a transaction
-/// still at that version is left Unknown, with the head's certificate as its only candidate. Its
+/// still at that version is left Unknown, with the head's certificate the only one offered. Its
 /// own re-issue of the older certificate reaches no further than the head's claim and is not
 /// installed. This is the precision given up for one claim per slot.
 #[test]
@@ -230,7 +230,7 @@ fn a_write_at_the_head_displaces_a_closed_claim_over_an_older_version() {
     let c2 = cert(k(1), r(2), &[(k(0), r(2))], EpsilonToken::INITIAL);
     assert_eq!(s.write_checked(&c2).installed, vec![root]);
     assert!(s.is_unknown_at(k(1), v(root, 2)));
-    assert_eq!(s.candidate_at(k(1), v(root, 2)), Some(r(2)));
+    assert_eq!(s.certs_at(k(1), v(root, 2)), [r(2)]);
     assert!(!s.write_checked(&c1).installed_anywhere());
     assert!(s.is_unknown_at(k(1), v(root, 2)));
     assert_eq!(s.valid_at(k(1), v(root, 3)), Some(r(2)));

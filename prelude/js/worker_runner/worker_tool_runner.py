@@ -116,7 +116,15 @@ def _create_handshake_data(message_id) -> Dict[str, Any]:
     }
 
 
-def _perform_handshake(worker, message_id):
+def _read_worker_stderr(worker, worker_stderr_path) -> str:
+    worker.wait()
+    with open(
+        worker_stderr_path, "r", encoding=ENCODING, errors="replace"
+    ) as stderr_file:
+        return stderr_file.read()
+
+
+def _perform_handshake(worker, message_id, worker_stderr_path):
     handshake_data = _create_handshake_data(message_id)
     handshake_data_string = json.dumps(handshake_data).rstrip()
     _write_to_stream(
@@ -130,7 +138,7 @@ def _perform_handshake(worker, message_id):
             + "' failed for worker '"
             + json.dumps(worker.args).rstrip()
             + "' with stderr: '"
-            + _read_from_stream(worker.stderr)
+            + _read_worker_stderr(worker, worker_stderr_path)
             + "'"
         )
     assert START_HANDSHAKE_PREFIX == handshake_reply[0]
@@ -166,11 +174,11 @@ def _send_command(command, worker):
     )
 
 
-def _receive_command_reply(worker, message_id) -> int:
+def _receive_command_reply(worker, message_id, worker_stderr_path) -> int:
     reply = _read_from_stream(worker.stdout)
     if not reply:
         raise RuntimeError(
-            f"Failed to receive reply from worker opened with args: {worker.args}\nstderr:\n{worker.stderr.read()}"
+            f"Failed to receive reply from worker opened with args: {worker.args}\nstderr:\n{_read_worker_stderr(worker, worker_stderr_path)}"
         )
     assert START_MESSAGE_PREFIX == reply[0]
     reply_data = json.loads(reply[1:])
@@ -437,19 +445,24 @@ def main():
         # It's important to use os.path.normpath() instead of pathlib.Path.resolve()
         # because we don't want to resolve symlinks.
         worker_tool = os.path.normpath(os.path.join(os.getcwd(), worker_tool))
-        with subprocess.Popen(
-            [worker_tool] + worker_tool_args,
-            env=envs,
-            stdout=subprocess.PIPE,
-            stdin=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        ) as worker:
+        # A file, not a pipe: nothing reads the worker's stderr while it runs.
+        worker_stderr_path = os.path.join(tmp_dir, "worker.stderr")
+        with (
+            open(worker_stderr_path, "w", encoding=ENCODING) as worker_stderr,
+            subprocess.Popen(
+                [worker_tool] + worker_tool_args,
+                env=envs,
+                stdout=subprocess.PIPE,
+                stdin=subprocess.PIPE,
+                stderr=worker_stderr,
+            ) as worker,
+        ):
             exit_code = None
             failed_job_command = None
             try:
                 job_command = None
                 message_id = 0
-                _perform_handshake(worker, message_id)
+                _perform_handshake(worker, message_id, worker_stderr_path)
 
                 for command_args_file in command_args_files:
                     message_id += 1
@@ -457,7 +470,9 @@ def main():
                         command_args_file, message_id, tmp_dir
                     )
                     _send_command(job_command, worker)
-                    command_exit_code = _receive_command_reply(worker, message_id)
+                    command_exit_code = _receive_command_reply(
+                        worker, message_id, worker_stderr_path
+                    )
                     # The first failure decides the outcome of the whole batch.
                     if not exit_code:
                         exit_code = command_exit_code

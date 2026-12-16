@@ -140,7 +140,6 @@ wrong_self_convention = { level = "allow", priority = -2 }
 bare_trait_objects = { level = "warn", priority = -2 }
 dangling_pointers_from_temporaries = { level = "deny", priority = -2 }
 dead_code = { level = "warn" }
-dependency_on_unit_never_type_fallback = { level = "deny", priority = -2 }
 ellipsis_inclusive_range_patterns = { level = "warn", priority = -2 }
 incomplete_features = { level = "deny", priority = -2 }
 let_underscore_drop = { level = "warn" }

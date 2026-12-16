@@ -18,6 +18,7 @@ load(
     "CxxObjectFormat",
     "CxxPlatformInfo",
     "CxxToolchainInfo",
+    "HeaderMode",
     "LinkerInfo",
     "LinkerType",
     "ObjcCompilerInfo",
@@ -29,17 +30,12 @@ load(
 )
 load("@prelude//cxx:cxx_utility.bzl", "cxx_toolchain_allow_cache_upload_args")
 load("@prelude//cxx:debug.bzl", "SplitDebugMode")
-load("@prelude//cxx:headers.bzl", "HeaderMode")
 load("@prelude//cxx:linker.bzl", "is_pdb_generated")
-load(
-    "@prelude//linking:link_info.bzl",
-    "LinkStyle",
-)
-load("@prelude//linking:lto.bzl", "LtoMode")
 load(
     "@prelude//linking:shared_libraries.bzl",
     "SharedLibraryInfo",
 )
+load("@prelude//linking:types.bzl", "LinkStyle", "LtoMode")
 load("@prelude//user:rule_spec.bzl", "RuleRegistrationSpec")
 load("@prelude//utils:pick.bzl", _pick = "pick", _pick_and_add = "pick_and_add", _pick_bin = "pick_bin", _pick_dep = "pick_dep", _pick_raw = "pick_raw")
 load("@prelude//utils:utils.bzl", "flatten", "map_val", "value_or")
@@ -187,6 +183,7 @@ def _cxx_toolchain_override(ctx):
         requires_objects = base_linker_info.requires_objects,
         runtime_library_files = base_linker_info.runtime_library_files,
         supports_distributed_thinlto = base_linker_info.supports_distributed_thinlto,
+        supports_pie_linker_flags = base_linker_info.supports_pie_linker_flags,
         independent_shlib_interface_linker_flags = base_linker_info.independent_shlib_interface_linker_flags,
         sanitizer_runtime_enabled = value_or(ctx.attrs.sanitizer_runtime_enabled, base_linker_info.sanitizer_runtime_enabled),
         sanitizer_runtime_files = value_or(sanitizer_runtime_files, base_linker_info.sanitizer_runtime_files),
@@ -269,7 +266,7 @@ def _cxx_toolchain_override(ctx):
         clang_trace = base_toolchain.clang_trace,
         object_format = CxxObjectFormat(ctx.attrs.object_format) if ctx.attrs.object_format != None else base_toolchain.object_format,
         strip_flags_info = strip_flags_info,
-        pic_behavior = PicBehavior(ctx.attrs.pic_behavior) if ctx.attrs.pic_behavior != None else base_toolchain.pic_behavior.value,
+        pic_behavior = PicBehavior(ctx.attrs.pic_behavior) if ctx.attrs.pic_behavior != None else base_toolchain.pic_behavior,
         materialize_external_debug_info = base_toolchain.materialize_external_debug_info,
         split_debug_mode = SplitDebugMode(value_or(ctx.attrs.split_debug_mode, base_toolchain.split_debug_mode.value)),
         minimum_os_version = value_or(ctx.attrs.minimum_os_version, base_toolchain.minimum_os_version),

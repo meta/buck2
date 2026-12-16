@@ -20,10 +20,8 @@ use derive_more::Display;
 use dupe::Dupe;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
+use starlark::values::EmptyList;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
@@ -31,8 +29,9 @@ use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::dict::AllocDict;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 
@@ -59,30 +58,12 @@ pub(crate) struct StarlarkAuditCtx<'v> {
     working_dir: ProjectRelativePathBuf,
 }
 
-starlark::methods_static!(AUDIT_METHODS = audit_methods);
-
-#[starlark_value(type = "bxl.AuditContext", no_freeze)]
-impl<'v> StarlarkValue<'v> for StarlarkAuditCtx<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(AUDIT_METHODS.methods())
-    }
-}
-
-impl<'v> StarlarkAuditCtx<'v> {
-    pub(crate) fn new(
-        ctx: ValueTyped<'v, BxlContext<'v>>,
-        working_dir: ProjectRelativePathBuf,
-    ) -> buck2_error::Result<Self> {
-        Ok(Self { ctx, working_dir })
-    }
-}
-
 /// The context for performing `audit` operations in bxl. The functions offered on this ctx are
 /// the same behaviour as the audit functions available within audit command.
 ///
 /// An instance may be obtained with [`bxl.Context.audit()`](../Context/#contextaudit).
-#[starlark_module]
-fn audit_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.AuditContext", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkAuditCtx<'v> {
     /// Returns either:
     ///  - The `action` which created the buck-out path, if exists.
     ///  - The `unconfigured_target_label` constructed from the buck-out path, if the configuration hashes do not match.
@@ -98,12 +79,12 @@ fn audit_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.audit().output("buck-out/v2/art/fbcode/some_cfg_hash/path/to/__target__/artifact", target_platform)
     ///     ctx.output.print(result)
     /// ```
-    fn output<'v>(
+    #[starlark(method)]
+    fn output(
         this: &StarlarkAuditCtx<'v>,
         // TODO(nga): parameters should be either positional or named, not both.
         output_path: &'v str,
-        #[starlark(default = ValueAsStarlarkTargetLabel::NONE)]
-        target_platform: ValueAsStarlarkTargetLabel<'v>,
+        #[starlark(default = NoneType)] target_platform: ValueAsStarlarkTargetLabel<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<
         // TODO(nga): used precise type.
@@ -166,12 +147,13 @@ fn audit_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.audit().cell(aliases = True)
     ///     ctx.output.print(result)
     /// ```
-    fn cell<'v>(
+    #[starlark(method)]
+    fn cell(
         this: &StarlarkAuditCtx<'v>,
         // TODO(nga): parameters should be either positional or named, not both.
-        #[starlark(default = ValueOf::empty_list())] aliases_to_resolve: ValueOf<
+        #[starlark(default = EmptyList)] aliases_to_resolve: ValueOf<
             'v,
-            ListOrTupleType<StarlarkStr>,
+            StarlarkListOrTuple<'v, StarlarkStr>,
         >,
         #[starlark(require = named, default = false)] aliases: bool,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -198,5 +180,14 @@ fn audit_methods(builder: &mut MethodsBuilder) {
                 .boxed_local()
             })
         })?)
+    }
+}
+
+impl<'v> StarlarkAuditCtx<'v> {
+    pub(crate) fn new(
+        ctx: ValueTyped<'v, BxlContext<'v>>,
+        working_dir: ProjectRelativePathBuf,
+    ) -> buck2_error::Result<Self> {
+        Ok(Self { ctx, working_dir })
     }
 }

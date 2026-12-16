@@ -18,13 +18,11 @@ use buck2_util::late_binding::LateBinding;
 use buck2_util::time_span::TimeSpan;
 use dice::DiceComputations;
 use dice_futures::cancellation::CancellationContext;
-use dupe::Dupe;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 
 use crate::nodes::eval_result::EvaluationResult;
 use crate::nodes::unconfigured::TargetNode;
-use crate::super_package::SuperPackage;
 
 #[async_trait]
 pub trait TargetGraphCalculationImpl: Send + Sync + 'static {
@@ -83,12 +81,6 @@ pub trait TargetGraphCalculation<'d> {
         &'a mut self,
         target: &'a TargetLabel,
     ) -> BoxFuture<'a, buck2_error::Result<TargetNode>>;
-
-    /// For a TargetLabel, returns the TargetNode and its SuperPackage from PACKAGE files.
-    fn get_target_node_with_super_package<'a>(
-        &'a mut self,
-        target: &'a TargetLabel,
-    ) -> BoxFuture<'a, buck2_error::Result<(TargetNode, SuperPackage)>>;
 }
 
 #[async_trait]
@@ -124,15 +116,6 @@ impl<'d> TargetGraphCalculation<'d> for DiceComputations<'d> {
         &'a mut self,
         target: &'a TargetLabel,
     ) -> BoxFuture<'a, buck2_error::Result<TargetNode>> {
-        self.get_target_node_with_super_package(target)
-            .map(|r| r.map(|(node, _)| node))
-            .boxed()
-    }
-
-    fn get_target_node_with_super_package<'a>(
-        &'a mut self,
-        target: &'a TargetLabel,
-    ) -> BoxFuture<'a, buck2_error::Result<(TargetNode, SuperPackage)>> {
         TARGET_GRAPH_CALCULATION_IMPL
             .get()
             .unwrap()
@@ -145,10 +128,7 @@ impl<'d> TargetGraphCalculation<'d> for DiceComputations<'d> {
                         target
                     )
                 })?;
-                buck2_error::Ok((
-                    res.resolve_target(target.name())?.to_owned(),
-                    res.super_package().dupe(),
-                ))
+                buck2_error::Ok(res.resolve_target(target.name())?.to_owned())
             })
             .boxed()
     }

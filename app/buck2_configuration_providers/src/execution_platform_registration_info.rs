@@ -24,8 +24,8 @@ use starlark::values::StringValue;
 use starlark::values::Trace;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::list::ListType;
-use starlark::values::none::NoneOr;
+use starlark::values::list::StarlarkList;
+use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
 
 use crate::execution_platform_info::ExecutionPlatformInfo;
@@ -50,10 +50,9 @@ enum ExecutionPlatformRegistrationTypeError {
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub struct ExecutionPlatformRegistrationInfo<'v> {
     /// The list of execution platforms that are available for the build.
-    platforms: ValueOf<'v, ListType<ExecutionPlatformInfo<'v>>>,
+    platforms: ValueOf<'v, StarlarkList<'v, ExecutionPlatformInfo<'v>>>,
     /// Specifies the behavior when no compatible execution platform is found from the `platforms` list.
     /// Can be one of:
     /// - `None` or `"use_unspecified"`: Proceed with an unspecified execution platform.
@@ -61,14 +60,12 @@ pub struct ExecutionPlatformRegistrationInfo<'v> {
     /// - `"error"`: Fail the build with an error message indicating no compatible platform was found.
     /// - An `ExecutionPlatformInfo`: Use this specific platform as a fallback when no other
     ///   platform from the `platforms` list matches.
-    fallback: Option<ValueOf<'v, Either<StarlarkStr, ExecutionPlatformInfo<'v>>>>,
+    fallback: ValueOf<'v, Either<NoneType, Either<StarlarkStr, ExecutionPlatformInfo<'v>>>>,
     /// Optional marker constraint that identifies platforms as execution platforms.
     /// If set, every execution platform in `platforms` will be marked with this constraint,
     /// allowing to distinguish execution platforms from target platforms.
-    exec_marker_constraint: Option<StringValue<'v>>,
+    exec_marker_constraint: ValueOf<'v, Either<NoneType, StarlarkStr>>,
 }
-
-type Fallback<'v> = ValueOf<'v, Either<StarlarkStr, ExecutionPlatformInfo<'v>>>;
 
 impl<'v> ExecutionPlatformRegistrationInfo<'v> {
     pub fn platforms(&self) -> buck2_error::Result<Vec<ValueTyped<'v, ExecutionPlatformInfo<'v>>>> {
@@ -76,7 +73,7 @@ impl<'v> ExecutionPlatformRegistrationInfo<'v> {
     }
 
     pub fn fallback(&self) -> buck2_error::Result<ExecutionPlatformFallback> {
-        match self.fallback.map(|f| f.split()).transpose()? {
+        match self.fallback.into_option().map(|f| f.split()).transpose()? {
             None => Ok(ExecutionPlatformFallback::UseUnspecifiedExec),
             Some(Either::Left(word)) => fallback_from_str(word),
             Some(Either::Right(platform)) => Ok(ExecutionPlatformFallback::Platform(
@@ -86,7 +83,9 @@ impl<'v> ExecutionPlatformRegistrationInfo<'v> {
     }
 
     pub fn exec_marker_constraint(&self) -> Option<&'v str> {
-        self.exec_marker_constraint.map(|s| s.as_str())
+        self.exec_marker_constraint
+            .into_option()
+            .map(|s| s.as_str())
     }
 }
 
@@ -105,21 +104,27 @@ fn fallback_from_str(word: StringValue) -> buck2_error::Result<ExecutionPlatform
 #[starlark_module]
 fn info_creator(globals: &mut GlobalsBuilder) {
     fn ExecutionPlatformRegistrationInfo<'v>(
-        #[starlark(require = named)] platforms: ValueOf<'v, ListType<ExecutionPlatformInfo<'v>>>,
-        #[starlark(require = named, default = NoneOr::None)] fallback: NoneOr<Fallback<'v>>,
-        #[starlark(require = named, default = NoneOr::None)] exec_marker_constraint: NoneOr<
-            StringValue<'v>,
+        #[starlark(require = named)] platforms: ValueOf<
+            'v,
+            StarlarkList<'v, ExecutionPlatformInfo<'v>>,
+        >,
+        #[starlark(require = named, default = NoneType)] fallback: ValueOf<
+            'v,
+            Either<NoneType, Either<StarlarkStr, ExecutionPlatformInfo<'v>>>,
+        >,
+        #[starlark(require = named, default = NoneType)] exec_marker_constraint: ValueOf<
+            'v,
+            Either<NoneType, StarlarkStr>,
         >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, ExecutionPlatformRegistrationInfo<'v>>> {
-        let fallback = fallback.into_option();
-        if let Some(Either::Left(word)) = fallback.map(|f| f.split()).transpose()? {
+        if let Some(Either::Left(word)) = fallback.into_option().map(|f| f.split()).transpose()? {
             fallback_from_str(word)?;
         }
         Ok(heap.alloc(ExecutionPlatformRegistrationInfo {
             platforms,
             fallback,
-            exec_marker_constraint: exec_marker_constraint.into_option(),
+            exec_marker_constraint,
         }))
     }
 }

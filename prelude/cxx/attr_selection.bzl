@@ -6,7 +6,10 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-def cxx_by_language_ext(x: dict[typing.Any, typing.Any], ext: str) -> list[typing.Any]:
+def cxx_by_language_ext(
+    x: dict[str, list[str | ResolvedStringWithMacros]],
+    ext: str,
+) -> list[str | ResolvedStringWithMacros]:
     # lang_preprocessor_flags is indexed by c/cxx
     # lang_compiler_flags is indexed by c_cpp_output/cxx_cpp_output
     # so write a function that can do either

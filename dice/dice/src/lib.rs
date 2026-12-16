@@ -12,7 +12,10 @@
 // `DiceComputations::compute_many` has a comment documenting how to remove this should it be
 // needed.
 #![feature(async_fn_traits)]
+#![feature(offset_of_slice)]
 #![feature(unboxed_closures)]
+// For telling a `Result` from every other value that a key computes.
+#![feature(min_specialization)]
 
 //! The dynamic incremental caching computation engine that powers buckv2.
 //!
@@ -266,6 +269,8 @@ pub use crate::storage::EvictionPolicy;
 pub use crate::storage::EvictionStrategy;
 pub use crate::storage::PagableStorageBackend;
 pub use crate::storage::PageOutPolicy;
+pub use crate::storage::PageOutTimes;
+pub use crate::storage::ReallocationScope;
 pub use crate::storage::ReclaimOptions;
 pub use crate::value::DiceValueDyn;
 pub use crate::versions::VersionNumber;

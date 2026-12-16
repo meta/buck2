@@ -29,3 +29,14 @@ os_lookup(
     }),
     visibility = ["PUBLIC"],
 )
+
+# Hard-coded Linux lookup with no config selects, for exec tools of
+# construction toolchains whose exec platform is unspecified: the select
+# keys above cannot be configured in that configuration.
+os_lookup(
+    name = "os_lookup_linux_neutral",
+    cpu = None,
+    os = "linux",
+    script = "sh",
+    visibility = ["PUBLIC"],
+)

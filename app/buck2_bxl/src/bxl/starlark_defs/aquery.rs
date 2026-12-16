@@ -18,27 +18,28 @@ use buck2_core::configuration::compatibility::IncompatiblePlatformReason;
 use buck2_core::global_cfg_options::GlobalCfgOptions;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
 use buck2_node::nodes::configured::ConfiguredTargetNode;
+use buck2_node::nodes::unconfigured::TargetNode;
 use buck2_query::query::syntax::simple::eval::set::TargetSet;
 use buck2_query::query::syntax::simple::functions::helpers::CapturedExpr;
 use derivative::Derivative;
 use derive_more::Display;
 use dice::DiceComputations;
 use dupe::Dupe;
+use either::Either;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
+use starlark::values::TypeOf;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 
 use crate::bxl::starlark_defs::context::BxlContext;
@@ -46,10 +47,10 @@ use crate::bxl::starlark_defs::context::ErrorPrinter;
 use crate::bxl::starlark_defs::nodes::action::StarlarkAction;
 use crate::bxl::starlark_defs::nodes::action::StarlarkActionQueryNode;
 use crate::bxl::starlark_defs::providers_expr::AnyProvidersExprArg;
+use crate::bxl::starlark_defs::providers_expr::AnyProvidersLabelArg;
+use crate::bxl::starlark_defs::providers_expr::AnyProvidersLabelListArg;
 use crate::bxl::starlark_defs::providers_expr::ProvidersExpr;
 use crate::bxl::starlark_defs::query_util::parse_query_evaluation_result;
-use crate::bxl::starlark_defs::target_list_expr::ConfiguredTargetListExprArg;
-use crate::bxl::starlark_defs::target_list_expr::TargetListExpr;
 use crate::bxl::starlark_defs::targetset::StarlarkTargetSet;
 use crate::bxl::starlark_defs::uquery::UnpackUnconfiguredQueryArgs;
 use crate::bxl::value_as_starlark_target_label::ValueAsStarlarkTargetLabel;
@@ -73,113 +74,6 @@ pub(crate) struct StarlarkAQueryCtx<'v> {
     global_cfg_options_override: GlobalCfgOptions,
 }
 
-starlark::methods_static!(AQUERY_METHODS = aquery_methods);
-
-#[starlark_value(type = "bxl.AqueryContext", no_freeze)]
-impl<'v> StarlarkValue<'v> for StarlarkAQueryCtx<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(AQUERY_METHODS.methods())
-    }
-}
-
-impl<'v> StarlarkAQueryCtx<'v> {
-    pub(crate) fn new(
-        ctx: ValueTyped<'v, BxlContext<'v>>,
-        global_target_platform: ValueAsStarlarkTargetLabel<'v>,
-    ) -> buck2_error::Result<StarlarkAQueryCtx<'v>> {
-        let global_cfg_options = ctx.resolve_global_cfg_options(global_target_platform, vec![])?;
-
-        Ok(Self {
-            ctx,
-            global_cfg_options_override: global_cfg_options,
-        })
-    }
-}
-
-pub(crate) async fn get_aquery_env(
-    ctx: &BxlContext<'_>,
-    global_cfg_options_override: &GlobalCfgOptions,
-) -> buck2_error::Result<Box<dyn BxlAqueryFunctions>> {
-    (NEW_BXL_AQUERY_FUNCTIONS.get()?)(
-        global_cfg_options_override.clone(),
-        ctx.project_root().dupe(),
-        ctx.cell_name(),
-        ctx.cell_resolver().dupe(),
-    )
-    .await
-}
-
-#[derive(UnpackValue)]
-enum UnpackActionNodes<'v> {
-    ActionQueryNodes(ValueOf<'v, ListType<StarlarkActionQueryNode>>),
-    ActionQueryNodesSet(ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>),
-    ConfiguredProviders(AnyProvidersExprArg<'v>),
-    ConfiguredTargets(ConfiguredTargetListExprArg<'v>),
-    StarlarkActions(ValueOf<'v, ListType<StarlarkAction>>),
-}
-
-// Aquery operates on `ActionQueryNode`s. Under the hood, the target set of action query nodes is obtained
-// by running analysis on a configured providers label. We can accept either a `TargetExpr`, `ProvidersExpr`,
-// or a `TargetSet<ActionQueryNode>` (which would have been produced from a previous aquery). For `TargetExpr`
-// and `ProvidersExpr`, we need to pass the aquery delegate a list of configured providers labels, and it will
-// run analysis on them to construct the `ActionQueryNode`s.
-async fn unpack_action_nodes<'v>(
-    this: &StarlarkAQueryCtx<'v>,
-    dice: &mut DiceComputations<'_>,
-    expr: UnpackActionNodes<'v>,
-) -> buck2_error::Result<TargetSet<ActionQueryNode>> {
-    let aquery_env = get_aquery_env(&this.ctx, &this.global_cfg_options_override).await?;
-    let providers = match expr {
-        UnpackActionNodes::ActionQueryNodes(action_nodes) => {
-            return action_nodes
-                .try_items::<StarlarkActionQueryNode>()
-                .map(|v| buck2_error::Ok(v?.0))
-                .collect();
-        }
-        UnpackActionNodes::ActionQueryNodesSet(action_nodes) => return Ok(action_nodes.0.clone()),
-        UnpackActionNodes::StarlarkActions(actions) => {
-            let action_keys: Vec<ActionKey> = actions
-                .try_items::<StarlarkAction>()
-                .map(|starlark_action| buck2_error::Ok(starlark_action?.0.key().dupe()))
-                .collect::<buck2_error::Result<_>>()?;
-
-            return aquery_env.get_action_nodes(dice, action_keys).await;
-        }
-        UnpackActionNodes::ConfiguredProviders(arg) => {
-            ProvidersExpr::<ConfiguredProvidersLabel>::unpack(
-                arg,
-                &this.global_cfg_options_override,
-                &this.ctx,
-                dice,
-            )
-            .await?
-            .labels()
-            .cloned()
-            .collect()
-        }
-        UnpackActionNodes::ConfiguredTargets(arg) => {
-            TargetListExpr::<ConfiguredTargetNode>::unpack_opt(
-                arg,
-                &this.global_cfg_options_override,
-                &this.ctx,
-                dice,
-                false,
-            )
-            .await?
-            .as_provider_labels()
-        }
-    };
-
-    let (incompatible_targets, result) = aquery_env.get_target_set(dice, providers).await?;
-
-    if !incompatible_targets.is_empty() {
-        this.ctx.print_to_error_stream(
-            IncompatiblePlatformReason::skipping_message_for_multiple(incompatible_targets.iter()),
-        )?;
-    }
-
-    Ok(result)
-}
 /// The context for performing `aquery` operations in bxl. The functions offered on this ctx are
 /// the same behaviour as the query functions available within aquery command.
 ///
@@ -192,15 +86,16 @@ async fn unpack_action_nodes<'v>(
 /// - Target expressions (configured targets/providers)
 /// - Existing action query nodes or target sets
 /// - `bxl.Action` objects (obtained from `ctx.audit().output()`)
-#[starlark_module]
-fn aquery_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.AqueryContext", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkAQueryCtx<'v> {
     /// The deps query for finding the transitive closure of dependencies.
-    fn deps<'v>(
+    #[starlark(method)]
+    fn deps(
         this: &StarlarkAQueryCtx<'v>,
         // TODO(nga): parameters should be either positional or named, not both.
         universe: UnpackActionNodes<'v>,
-        #[starlark(default = NoneOr::None)] depth: NoneOr<i32>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] depth: NoneOr<i32>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
         let set = this
@@ -240,7 +135,8 @@ fn aquery_methods(builder: &mut MethodsBuilder) {
     ///
     /// This operation only makes sense on a target literal (it is a simple passthrough when passed
     /// an action).
-    fn all_actions<'v>(
+    #[starlark(method)]
+    fn all_actions(
         this: &StarlarkAQueryCtx<'v>,
         // TODO(nga): parameters should be either positional or named, not both.
         targets: UnpackActionNodes<'v>,
@@ -269,7 +165,8 @@ fn aquery_methods(builder: &mut MethodsBuilder) {
     ///
     /// This operation only makes sense on a target literal (it does nothing if passed something
     /// else).
-    fn all_outputs<'v>(
+    #[starlark(method)]
+    fn all_outputs(
         this: &StarlarkAQueryCtx<'v>,
         // TODO(nga): parameters should be either positional or named, not both.
         targets: UnpackActionNodes<'v>,
@@ -295,7 +192,8 @@ fn aquery_methods(builder: &mut MethodsBuilder) {
     }
 
     /// The attrfilter query for rule attribute filtering.
-    fn attrfilter<'v>(
+    #[starlark(method)]
+    fn attrfilter(
         this: &StarlarkAQueryCtx<'v>,
         // TODO(nga): parameters should be either positional or named, not both.
         attr: &str,
@@ -328,10 +226,11 @@ fn aquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.aquery().eval(":foo")
     ///     ctx.output.print(result)
     /// ```
-    fn eval<'v>(
+    #[starlark(method)]
+    fn eval(
         this: &StarlarkAQueryCtx<'v>,
         query: &'v str,
-        #[starlark(default = NoneOr::None)] query_args: NoneOr<UnpackUnconfiguredQueryArgs<'v>>,
+        #[starlark(default = NoneType)] query_args: NoneOr<UnpackUnconfiguredQueryArgs<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let query_args = match query_args {
@@ -362,4 +261,121 @@ fn aquery_methods(builder: &mut MethodsBuilder) {
             })
         })?)
     }
+}
+
+impl<'v> StarlarkAQueryCtx<'v> {
+    pub(crate) fn new(
+        ctx: ValueTyped<'v, BxlContext<'v>>,
+        global_target_platform: ValueAsStarlarkTargetLabel<'v>,
+    ) -> buck2_error::Result<StarlarkAQueryCtx<'v>> {
+        let global_cfg_options = ctx.resolve_global_cfg_options(global_target_platform, vec![])?;
+
+        Ok(Self {
+            ctx,
+            global_cfg_options_override: global_cfg_options,
+        })
+    }
+}
+
+pub(crate) async fn get_aquery_env(
+    ctx: &BxlContext<'_>,
+    global_cfg_options_override: &GlobalCfgOptions,
+) -> buck2_error::Result<Box<dyn BxlAqueryFunctions>> {
+    (NEW_BXL_AQUERY_FUNCTIONS.get()?)(
+        global_cfg_options_override.clone(),
+        ctx.project_root().dupe(),
+        ctx.cell_name(),
+        ctx.cell_resolver().dupe(),
+    )
+    .await
+}
+
+#[derive(Debug, buck2_error::Error)]
+#[buck2(tag = Input)]
+enum AqueryArgError {
+    #[error(
+        "A list given to an aquery function holds action query nodes, or actions, or targets and providers, and this one holds more than one of these kinds: `{0}`"
+    )]
+    ListOfSeveralKinds(String),
+}
+
+/// What a list given to an aquery function holds. A list holds one of the three kinds
+/// throughout, which the type cannot say: `unpack_action_nodes` asks.
+type ActionNodesItem<'v> =
+    Either<StarlarkActionQueryNode, Either<StarlarkAction, TypeOf<'v, AnyProvidersLabelArg<'v>>>>;
+
+#[derive(UnpackValue)]
+enum UnpackActionNodes<'v> {
+    ActionQueryNodesSet(ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>),
+    List(ValueOf<'v, StarlarkList<'v, ActionNodesItem<'v>>>),
+    Providers(AnyProvidersLabelArg<'v>),
+    TargetSet(ValueOf<'v, StarlarkTargetSet<TargetNode>>),
+    ConfiguredTargetSet(ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>),
+}
+
+// Aquery operates on `ActionQueryNode`s. Under the hood, the target set of action query nodes is obtained
+// by running analysis on a configured providers label. We can accept either a `TargetExpr`, `ProvidersExpr`,
+// or a `TargetSet<ActionQueryNode>` (which would have been produced from a previous aquery). For `TargetExpr`
+// and `ProvidersExpr`, we need to pass the aquery delegate a list of configured providers labels, and it will
+// run analysis on them to construct the `ActionQueryNode`s.
+async fn unpack_action_nodes<'v>(
+    this: &StarlarkAQueryCtx<'v>,
+    dice: &mut DiceComputations<'_>,
+    expr: UnpackActionNodes<'v>,
+) -> buck2_error::Result<TargetSet<ActionQueryNode>> {
+    let aquery_env = get_aquery_env(&this.ctx, &this.global_cfg_options_override).await?;
+    let providers_expr = match expr {
+        UnpackActionNodes::ActionQueryNodesSet(action_nodes) => return Ok(action_nodes.0.clone()),
+        UnpackActionNodes::List(list) => {
+            // Which kind the list holds is asked in this order, so that an empty list is a
+            // list of action query nodes.
+            let value = list.to_value();
+            if let Some(action_nodes) = ValueOf::<StarlarkList<StarlarkActionQueryNode>>::new(value)
+            {
+                return action_nodes
+                    .try_items::<StarlarkActionQueryNode>()
+                    .map(|v| buck2_error::Ok(v?.0))
+                    .collect();
+            }
+            if let Some(actions) = ValueOf::<StarlarkList<StarlarkAction>>::new(value) {
+                let action_keys: Vec<ActionKey> = actions
+                    .try_items::<StarlarkAction>()
+                    .map(|starlark_action| buck2_error::Ok(starlark_action?.0.key().dupe()))
+                    .collect::<buck2_error::Result<_>>()?;
+
+                return aquery_env.get_action_nodes(dice, action_keys).await;
+            }
+            match ValueOf::new(value) {
+                Some(labels) => AnyProvidersExprArg::List(AnyProvidersLabelListArg::List(labels)),
+                None => return Err(AqueryArgError::ListOfSeveralKinds(value.to_repr()).into()),
+            }
+        }
+        UnpackActionNodes::Providers(arg) => AnyProvidersExprArg::One(arg),
+        UnpackActionNodes::TargetSet(set) => {
+            AnyProvidersExprArg::List(AnyProvidersLabelListArg::StarlarkTargetSet(set))
+        }
+        UnpackActionNodes::ConfiguredTargetSet(set) => {
+            AnyProvidersExprArg::List(AnyProvidersLabelListArg::StarlarkConfiguredTargetSet(set))
+        }
+    };
+    let providers = ProvidersExpr::<ConfiguredProvidersLabel>::unpack(
+        providers_expr,
+        &this.global_cfg_options_override,
+        &this.ctx,
+        dice,
+    )
+    .await?
+    .labels()
+    .cloned()
+    .collect();
+
+    let (incompatible_targets, result) = aquery_env.get_target_set(dice, providers).await?;
+
+    if !incompatible_targets.is_empty() {
+        this.ctx.print_to_error_stream(
+            IncompatiblePlatformReason::skipping_message_for_multiple(incompatible_targets.iter()),
+        )?;
+    }
+
+    Ok(result)
 }

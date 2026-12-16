@@ -14,6 +14,8 @@ import com.facebook.buck.core.util.log.Logger;
 import com.facebook.buck.jvm.cd.CompilerDaemonLoggerUtil;
 import com.facebook.buck.jvm.cd.CompilerDaemonRunner;
 import com.facebook.buck.jvm.cd.ErrorInterceptor;
+import com.facebook.buck.jvm.kotlin.cd.analytics.WorkerKind;
+import com.facebook.buck.jvm.kotlin.cd.analytics.WorkerWarmth;
 import com.facebook.infer.annotation.Nullsafe;
 import com.google.common.collect.ImmutableMap;
 import java.io.IOException;
@@ -31,9 +33,16 @@ public class KotlinCDMain {
   /** Main entrypoint of KotlinCD worker tool. */
   public static void main(String[] args) throws IOException {
     try {
-      CompilerDaemonLoggerUtil.setDefaultLogger("kotlincd_worker", LOG_PATH);
+      WorkerWarmth.CURRENT.mainStarted(WorkerKind.ONESHOT);
+      KotlinCDCommand.prewarmCommandParsing();
+      ImmutableMap<String, String> env = ImmutableMap.copyOf(System.getenv());
+      // Nothing collects a log file from a Remote Execution sandbox.
+      if (!env.containsKey("INSIDE_RE_WORKER")) {
+        CompilerDaemonLoggerUtil.setDefaultLogger("kotlincd_worker", LOG_PATH);
+      }
       CompilerDaemonLoggerUtil.setConsoleHandlerLogLevelTo(Level.WARNING);
-      KotlinCDCommand command = new KotlinCDCommand(args, ImmutableMap.copyOf(System.getenv()));
+      KotlinCDCommand command = new KotlinCDCommand(args, env);
+      WorkerWarmth.CURRENT.requestParsed();
       Logger logger = Logger.get(KotlinCDMain.class.getName());
       logger.info(String.format("Starting KotlinCDWorkerTool %s", command));
       System.setErr(new ErrorInterceptor());

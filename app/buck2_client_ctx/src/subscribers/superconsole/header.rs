@@ -79,7 +79,7 @@ impl<'s> HeaderData<'s> {
         let spans = observer.spans();
         let pending = pending_estimate(spans.roots(), observer.dice_state());
         let finished = spans.roots_completed() as u64;
-        let remaining = spans.iter_roots().len() as u64 + pending;
+        let remaining = spans.roots_ongoing() as u64 + pending;
 
         HeaderData {
             header,
@@ -706,6 +706,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         }
     }
 
@@ -919,6 +920,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
         let output = SimpleHeader::new_for_data(HeaderData {
             header: "test",
@@ -952,6 +954,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
         let output = SimpleHeader::new_for_data(HeaderData {
             header: "test",
@@ -986,6 +989,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
         let output = SimpleHeader::new_for_data(HeaderData {
             header: "test",
@@ -1021,6 +1025,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
         let output = SimpleHeader::new_for_data(HeaderData {
             header: "test",

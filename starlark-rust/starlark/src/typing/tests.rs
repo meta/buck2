@@ -51,7 +51,7 @@ use crate::values::Heap;
 use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::ValueOf;
-use crate::values::dict::DictType;
+use crate::values::dict::StarlarkDict;
 use crate::values::layout::heap::name::StarlarkTestHeapName;
 use crate::values::none::NoneType;
 use crate::values::string::StarlarkStr;
@@ -74,7 +74,7 @@ struct TypeCheck {
     loads: HashMap<String, (Interface, FrozenModule)>,
 }
 
-/// A simple custom type for testing `StarlarkValueAsType` parameterization errors.
+/// A simple custom type for testing the error of a type object that is given type parameters.
 #[derive(
     derive_more::Display,
     Debug,
@@ -103,79 +103,79 @@ struct EveryOperator;
 
 #[starlark_value(type = "every_operator")]
 impl<'v> StarlarkValue<'v> for EveryOperator {
-    fn add(&self, other: Value<'v>, _heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
+    fn add(_this: &Self, other: Value<'v>, _heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
         Some(Ok(other))
     }
 
-    fn radd(&self, other: Value<'v>, _heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
+    fn radd(_this: &Self, other: Value<'v>, _heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
         Some(Ok(other))
     }
 
-    fn mul(&self, other: Value<'v>, _heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
+    fn mul(_this: &Self, other: Value<'v>, _heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
         Some(Ok(other))
     }
 
-    fn rmul(&self, other: Value<'v>, _heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
+    fn rmul(_this: &Self, other: Value<'v>, _heap: Heap<'v>) -> Option<crate::Result<Value<'v>>> {
         Some(Ok(other))
     }
 
-    fn sub(&self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn sub(_this: &Self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(other)
     }
 
-    fn div(&self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn div(_this: &Self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(other)
     }
 
-    fn percent(&self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn percent(_this: &Self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(other)
     }
 
-    fn floor_div(&self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn floor_div(_this: &Self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(other)
     }
 
-    fn bit_and(&self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn bit_and(_this: &Self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(other)
     }
 
-    fn bit_or(&self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn bit_or(_this: &Self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(other)
     }
 
-    fn bit_xor(&self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn bit_xor(_this: &Self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(other)
     }
 
-    fn left_shift(&self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn left_shift(_this: &Self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(other)
     }
 
-    fn right_shift(&self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn right_shift(_this: &Self, other: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(other)
     }
 
-    fn plus(&self, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn plus(_this: &Self, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(Value::new_none())
     }
 
-    fn minus(&self, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn minus(_this: &Self, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(Value::new_none())
     }
 
-    fn bit_not(&self, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn bit_not(_this: &Self, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(Value::new_none())
     }
 
-    fn compare(&self, _other: Value<'v>) -> crate::Result<Ordering> {
+    fn compare(_this: &Self, _other: Value<'v>) -> crate::Result<Ordering> {
         Ok(Ordering::Equal)
     }
 
-    fn is_in(&self, _other: Value<'v>) -> crate::Result<bool> {
+    fn is_in(_this: &Self, _other: Value<'v>) -> crate::Result<bool> {
         Ok(true)
     }
 
-    fn at(&self, index: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn at(_this: &Self, index: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(index)
     }
 }
@@ -228,7 +228,7 @@ impl<'v> StarlarkValue<'v> for WithSignatures {
         }
     }
 
-    fn at(&self, index: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
+    fn at(_this: &Self, index: Value<'v>, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
         Ok(index)
     }
 
@@ -264,11 +264,6 @@ impl StarlarkCallableParamSpec for NamedXy {
 }
 
 #[starlark_module]
-#[starlark_types(
-    MyCustomType as MyCustomType,
-    EveryOperator as EveryOperator,
-    WithSignatures as WithSignatures
-)]
 fn register_typecheck_globals(globals: &mut GlobalsBuilder) {
     fn accepts_iterable<'v>(
         #[starlark(require = pos)] xs: ValueOf<'v, StarlarkIter<Value<'v>>>,
@@ -278,18 +273,22 @@ fn register_typecheck_globals(globals: &mut GlobalsBuilder) {
     }
 
     fn accepts_typed_kwargs<'v>(
-        #[starlark(kwargs)] x: ValueOf<'v, DictType<StarlarkStr, IntView<'v>>>,
+        #[starlark(kwargs)] x: ValueOf<'v, StarlarkDict<'v, StarlarkStr, IntView<'v>>>,
     ) -> anyhow::Result<NoneType> {
         let _ignore = x;
         Ok(NoneType)
     }
 
     fn accepts_callable_named_xy<'v>(
-        #[starlark(require = pos)] f: StarlarkCallable<'v, NamedXy, NoneType>,
+        #[starlark(require = pos)] f: ValueOf<'v, StarlarkCallable<NamedXy, NoneType>>,
     ) -> anyhow::Result<NoneType> {
         let _ignore = f;
         Ok(NoneType)
     }
+
+    globals.type_symbol_as::<MyCustomType>("MyCustomType");
+    globals.type_symbol_as::<EveryOperator>("EveryOperator");
+    globals.type_symbol_as::<WithSignatures>("WithSignatures");
 }
 
 impl TypeCheck {
@@ -783,6 +782,7 @@ def bad(s: str, b: bytes, r: range, t: tuple[int, ...], i: int):
     {s: i}[i]
     i in [s]
     i in {s: i}
+    set([s])[s]
 "#,
         );
 }

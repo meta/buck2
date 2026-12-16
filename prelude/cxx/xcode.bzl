@@ -16,7 +16,12 @@ load(
 )
 load("@prelude//ide_integrations/xcode:data.bzl", "XcodeDataInfoKeys")
 
-def cxx_populate_xcode_attributes(ctx, srcs: list[CxxSrcWithFlags], argsfiles: dict[str, CompileArgsfile], product_name: str) -> dict[str, typing.Any]:
+def cxx_populate_xcode_attributes(
+    ctx: AnalysisContext,
+    srcs: list[CxxSrcWithFlags],
+    argsfiles: dict[str, CompileArgsfile],
+    product_name: str,
+) -> dict[str, typing.Any]:
     converted_srcs = {}
     for src in srcs:
         file_properties = _get_artifact_owner(src.file)
@@ -41,7 +46,7 @@ def cxx_populate_xcode_attributes(ctx, srcs: list[CxxSrcWithFlags], argsfiles: d
 
     return data
 
-def _get_artifacts_with_owners(files: typing.Any) -> dict[Artifact, dict[str, Label]]:
+def _get_artifacts_with_owners(files: dict[str, Artifact] | list[Artifact]) -> dict[Artifact, dict[str, Label]]:
     if type(files) == "dict":
         return {artifact: _get_artifact_owner(artifact) for _, artifact in files.items()}
     else:

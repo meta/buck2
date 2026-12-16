@@ -17,9 +17,15 @@ import com.facebook.kotlin.compilerplugins.kosabi.common.stub.model.KStub
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util.PlainKTBuiltInTypes
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util.PlainKTJavaTypeAlias
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util.PlainKTStdlibTypes
+import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtFile
+import org.jetbrains.kotlin.psi.KtSuperTypeList
 import org.jetbrains.kotlin.psi.KtUserType
+import org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType
+import org.jetbrains.kotlin.psi.psiUtil.containingClassOrObject
 import org.jetbrains.kotlin.psi.psiUtil.getChildOfType
+import org.jetbrains.kotlin.psi.psiUtil.getStrictParentOfType
+import org.jetbrains.kotlin.psi.psiUtil.parents
 
 // Generate stubs for all unknown classes that are not declared from the module, nor from imported
 // or class paths
@@ -44,7 +50,9 @@ class SamePackageClassStubsGenerator : StubsGenerator {
     allKnownSymbols.addAll(sdkInternalTypes)
     // `java.lang` default imports: the static list and the classpath's `java.lang` types. The
     // applicability checks read the same set (JavaLangDefaultImports).
-    allKnownSymbols.addAll(JavaLangDefaultImports.knownNames(context.externalTypeReferences))
+    allKnownSymbols.addAll(
+        JavaLangDefaultImports.knownNames(context.classpathExternalTypeReferences),
+    )
 
     // Imported types and declared types. Other classpath types (android.*, javax.*, ...) need
     // explicit imports and are not included here, so their simple names do not hide same-package
@@ -60,13 +68,45 @@ class SamePackageClassStubsGenerator : StubsGenerator {
         context.fullQualifierTypes.filter {
           it.pkg.isEmpty() && it.member == null && it.names.size > 1
         }
+    // A nested name (`Event` of `Message.Event`) resolves by its simple name only inside its outer,
+    // inside subclasses of its outer, and through an import of the name or of its outer's members
+    // (`import sse.Message.*`); spelling `Message.Event` does not make a plain `Event` resolve.
+    // Known in every file, the name would hide a same-named type of another package, which then
+    // gets no stub. So a nested name counts only in the file that declares it, in files that
+    // star-import its outer's members, and in the files that spell its qualifier; a use in a
+    // subclass of its outer is judged by [InheritedNestedClassifiers].
+    val outersByNestedName: Map<String, Set<String>> =
+        buildMap<String, MutableSet<String>> {
+          for (type in context.declaredTypes + context.fullQualifierTypes) {
+            type.names.zipWithNext { outer, nested -> getOrPut(nested) { mutableSetOf() } += outer }
+          }
+        }
+    val qualifiedNestedNamesByFile: Map<KtFile, Set<String>> =
+        context.fullQualifierTypesByFile.mapValues { (_, qualifiers) ->
+          qualifiers.flatMapTo(mutableSetOf()) { it.names.drop(1) }
+        }
+    val nestedNamesDeclaredIn = mutableMapOf<KtFile, Set<String>>()
+    fun nestedNameResolvesIn(file: KtFile, name: String): Boolean {
+      val outers = outersByNestedName[name] ?: return false
+      val declared =
+          nestedNamesDeclaredIn.getOrPut(file) {
+            file
+                .collectDescendantsOfType<KtClassOrObject>()
+                .filter { it.containingClassOrObject != null }
+                .mapNotNullTo(mutableSetOf()) { it.name }
+          }
+      if (name in declared) return true
+      // A use inside a subclass of the outer is [InheritedNestedClassifiers]' to judge: it resolves
+      // the supertype as kotlinc does.
+      return file.importDirectives.any { directive ->
+        directive.isAllUnder && directive.importedFqName?.shortName()?.asString() in outers
+      }
+    }
     allKnownSymbols.addAll(
-        (context.declaredTypes +
-                generatedTypesInModulePackage +
-                (context.fullQualifierTypes - nestedSamePackageQualifiers.toSet()))
-            .flatMap { it.segments + it.names },
+        (context.declaredTypes + (context.fullQualifierTypes - nestedSamePackageQualifiers.toSet()))
+            .flatMap { it.pkg + it.names.take(1) + listOfNotNull(it.member) },
     )
-    allKnownSymbols.addAll(nestedSamePackageQualifiers.flatMap { it.names.drop(1) })
+    allKnownSymbols.addAll(generatedTypesInModulePackage.flatMap { it.segments + it.names })
 
     // Alias & type parameter names
     allKnownSymbols.addAll(context.typeAliasSymbol + context.importAlias + context.parameterNames)
@@ -84,11 +124,20 @@ class SamePackageClassStubsGenerator : StubsGenerator {
     val importedSymbols = context.importedTypes.flatMapTo(mutableSetOf()) { it.segments + it.names }
     fun isKnownIn(file: KtFile, name: String): Boolean =
         name in allKnownSymbols ||
+            name in qualifiedNestedNamesByFile[file].orEmpty() ||
+            nestedNameResolvesIn(file, name) ||
             (name in importedSymbols && name !in context.aliasHiddenNamesByFile[file].orEmpty())
+
+    // A classpath that carries the platform's own classes (android.jar) answers for its JDK
+    // packages; the compiler's JDK can have classes that the target platform lacks.
+    val classpathHasPlatform by lazy {
+      context.kotlinClasspathDeclarations.isProvided(listOf("java", "lang"), "Object")
+    }
 
     // A stub belongs to the package of the file that uses the type: the module's files can span
     // packages (examples, generated sources), and the first file's package is the wrong owner for
     // any other file's same-package usages.
+    val inheritedNested = InheritedNestedClassifiers(context)
     val maybeUnknownByPkg: Map<String, Set<String>> =
         context.usedUserTypes
             .groupBy { it.containingKtFile }
@@ -97,10 +146,16 @@ class SamePackageClassStubsGenerator : StubsGenerator {
               val pkg = pkgSegments.joinToString(".")
               pkg to
                   usages
+                      .filter { userType ->
+                        val name = userType.referencedName
+                        name != null && name.first().isUpperCase() && !isKnownIn(file, name)
+                      }
+                      // Inside a class whose supertype declares a nested classifier of that name,
+                      // the simple name resolves to it before any same-package class. Checked
+                      // last: it reads classpath supertypes, and most usages are known names.
+                      .filterNot { userType -> inheritedNested.provides(userType) }
                       .mapNotNull { userType -> userType.referencedName }
                       .toSet()
-                      .filterNot { name -> isKnownIn(file, name) }
-                      .filter { it -> it.first().isUpperCase() }
                       .filterNot { name ->
                         // A stub shadows the real type (same FQN, sources win), so the ABI
                         // compiles against the stub: an open stub where the real type is final
@@ -116,6 +171,23 @@ class SamePackageClassStubsGenerator : StubsGenerator {
                         // typealias: the ABI then names the stub where kotlinc writes the
                         // expanded type.
                         context.kotlinClasspathDeclarations.isProvided(pkgSegments, name)
+                      }
+                      .filterNot { name ->
+                        // A star import of a classpath or JDK package (`import java.util.*`)
+                        // provides the name. A same-package stub would win over the star import,
+                        // so the ABI would name the stub where kotlinc writes the imported type.
+                        file.importDirectives.any { directive ->
+                          directive.isAllUnder &&
+                              directive.importedFqName?.let { fqName ->
+                                val starPkg = fqName.pathSegments().map { it.asString() }
+                                val starCandidate =
+                                    FullTypeQualifier(starPkg + name).outerClassOnlyQualifier()
+                                context.kotlinClasspathDeclarations.isProvided(starPkg, name) ||
+                                    (starCandidate != null &&
+                                        context.externalTypeReferences.contains(starCandidate)) ||
+                                    (!classpathHasPlatform && isJdkClass(starPkg, name))
+                              } == true
+                        }
                       }
                       .toSet()
             }
@@ -153,5 +225,99 @@ class SamePackageClassStubsGenerator : StubsGenerator {
             }
           }
     }
+  }
+}
+
+// The JDK is not on the stubsgen classpath of a JVM compilation (kotlinc reads it from the JDK
+// home), so when the classpath has no platform classes its classes are looked up in the compiler's
+// own JDK. The platform class loader sees the JDK modules only, not the compiler's classpath.
+internal fun isJdkClass(pkgSegments: List<String>, name: String): Boolean =
+    pkgSegments.isNotEmpty() &&
+        ClassLoader.getPlatformClassLoader()
+            .getResource(pkgSegments.joinToString("/") + "/" + name + ".class") != null
+
+/**
+ * The nested classifiers that a usage reaches by simple name through the supertypes of the classes
+ * around it (`ExtensionRegistrarContext` in a subclass of `FirExtensionRegistrar`). A supertype is
+ * looked up among the classes of the module's sources and stand-ins, then on the classpath; one
+ * found nowhere (a stub) contributes nothing.
+ */
+private class InheritedNestedClassifiers(private val context: GenerationContext) {
+  private val classesByFqName: Map<String, KtClassOrObject> by lazy {
+    val index = mutableMapOf<String, KtClassOrObject>()
+    fun add(declarations: List<*>) {
+      declarations.filterIsInstance<KtClassOrObject>().forEach { cls ->
+        cls.fqName?.asString()?.let { index.putIfAbsent(it, cls) }
+        add(cls.declarations)
+      }
+    }
+    context.projectFiles.forEach { add(it.declarations) }
+    index
+  }
+  private val namesByClass = mutableMapOf<KtClassOrObject, Set<String>>()
+
+  fun provides(userType: KtUserType): Boolean {
+    if (userType.qualifier != null) return false
+    val name = userType.referencedName ?: return false
+    return userType.parents.filterIsInstance<KtClassOrObject>().any { owner ->
+      // A supertype list does not see the nested classifiers of the supertypes it declares.
+      userType.getStrictParentOfType<KtSuperTypeList>()?.parent != owner &&
+          name in inheritedNames(owner)
+    }
+  }
+
+  private fun inheritedNames(cls: KtClassOrObject): Set<String> =
+      namesByClass[cls]
+          ?: run {
+            namesByClass[cls] = emptySet() // a supertype cycle contributes nothing
+            val names = mutableSetOf<String>()
+            for (entry in cls.superTypeListEntries) {
+              val superType = entry.typeReference?.typeElement as? KtUserType ?: continue
+              // The first candidate that a module source or the classpath declares is the one
+              // kotlinc resolves: an explicit import of a classpath class wins over a same-package
+              // source class.
+              for (candidate in candidatesOf(superType, cls.containingKtFile)) {
+                val source = classesByFqName[candidate]
+                if (source != null) {
+                  source.declarations.filterIsInstance<KtClassOrObject>().mapNotNullTo(names) {
+                    it.name
+                  }
+                  names += inheritedNames(source)
+                  break
+                }
+                val binary =
+                    context.kotlinClasspathDeclarations
+                        .binaryNamesOfOneName(candidate)
+                        .firstOrNull()
+                if (binary != null) {
+                  names += context.kotlinClasspathDeclarations.inheritedNestedNamesOf(binary)
+                  break
+                }
+              }
+            }
+            names.also { namesByClass[cls] = it }
+          }
+
+  /** The qualified names that a written supertype may denote, in Kotlin's lookup order. */
+  private fun candidatesOf(type: KtUserType, file: KtFile): List<String> {
+    val segments = generateSequence(type) { it.qualifier }.mapNotNull { it.referencedName }.toList()
+    val first = segments.last()
+    val rest = segments.dropLast(1).reversed()
+    fun withRest(head: String) = (listOf(head) + rest).joinToString(".")
+    val imports = file.importDirectives
+    val explicit = imports.mapNotNull { directive ->
+      val fqName = directive.importedFqName ?: return@mapNotNull null
+      if (directive.isAllUnder) return@mapNotNull null
+      val bound = directive.aliasName ?: fqName.shortName().asString()
+      if (bound == first) withRest(fqName.asString()) else null
+    }
+    val pkg = file.packageFqName.asString()
+    val samePackage = withRest(if (pkg.isEmpty()) first else "$pkg.$first")
+    val star =
+        imports
+            .filter { it.isAllUnder }
+            .mapNotNull { it.importedFqName?.asString() }
+            .map { withRest("$it.$first") }
+    return explicit + samePackage + star + withRest(first)
   }
 }

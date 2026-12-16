@@ -658,6 +658,30 @@ class DexUnitPackingTest(unittest.TestCase):
             encoded[_UNIT_CLASS_NAMES_START:], ["a/Foo.class", "z/one.class"]
         )
 
+    def test_coalesces_nonempty_units_once_per_library_per_shard(self) -> None:
+        result = _sort(
+            {
+                "empty": _unit_filter_info([_unit([], weight_estimate=2000)]),
+                "lib": _unit_filter_info(
+                    [
+                        _unit(["a/First.class"], weight_estimate=600),
+                        _unit(["a/Second.class"], weight_estimate=400),
+                        _unit(["a/Third.class"], weight_estimate=700),
+                        _unit(["a/Fourth.class"], weight_estimate=300),
+                    ]
+                ),
+            },
+            {"empty": "//app:empty", "lib": "//app:lib"},
+            weight_limit=1000,
+        )
+        self.assertEqual(
+            result["dex"]["secondary_groups"],
+            [
+                [{"id": "lib", "class_names": ["a/First.class", "a/Second.class"]}],
+                [{"id": "lib", "class_names": ["a/Third.class", "a/Fourth.class"]}],
+            ],
+        )
+
     def test_context_and_multiple_companions_survive_weight_splitting(self) -> None:
         companions = ["a/Context.class", "z/one.class", "z/two.class", "z/three.class"]
         units = [

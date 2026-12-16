@@ -22,10 +22,19 @@ import org.jspecify.annotations.Nullable;
 public class FakeJavac implements ResolvedJavac {
   private final int exitCode;
   private final String stdErr;
+  private final boolean foundNoSourceFiles;
 
   public FakeJavac(int exitCode, String stdErr) {
+    this(exitCode, stdErr, false);
+  }
+
+  /**
+   * @param foundNoSourceFiles whether a successful build ends with javac's "no source files"
+   */
+  public FakeJavac(int exitCode, String stdErr, boolean foundNoSourceFiles) {
     this.exitCode = exitCode;
     this.stdErr = stdErr;
+    this.foundNoSourceFiles = foundNoSourceFiles;
   }
 
   @Override
@@ -49,20 +58,29 @@ public class FakeJavac implements ResolvedJavac {
     return new ResolvedJavac.Invocation() {
       @Override
       public int buildSourceOnlyAbiJar(boolean isMixedModule) {
-        throw new UnsupportedOperationException();
+        return build();
       }
 
       @Override
       public int buildSourceAbiJar() {
-        throw new UnsupportedOperationException();
+        return build();
       }
 
       @Override
       public int buildClasses() {
+        return build();
+      }
+
+      private int build() {
         if (exitCode != 0) {
           context.getStdErr().print(stdErr);
         }
         return exitCode;
+      }
+
+      @Override
+      public boolean foundNoSourceFiles() {
+        return exitCode == 0 && foundNoSourceFiles;
       }
 
       @Override

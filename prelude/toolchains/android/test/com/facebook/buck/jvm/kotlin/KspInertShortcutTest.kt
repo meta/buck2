@@ -311,6 +311,28 @@ class KspInertShortcutTest {
   }
 
   @Test
+  fun `a dependency-file mismatch names the entries KSP did not read`() {
+    val shortcut = KspInertShortcut.find(loaderWith(properties("shadow")), listOf(provider))!!
+    val dirs = outputDirs()
+    val report = File(dirs.classes.parentFile, "report.txt").apply { writeText("before\n") }
+    report.appendText("jar:file:///out/a.jar!/x/A.class\njar:file:///out/b.jar!/x/B.class\n")
+    val answer =
+        KspInertShortcut.Answer(
+            null,
+            emptyMap(),
+            "jar:file:///out/a.jar!/x/A.class\njar:file:///out/b.jar!/x/B\$C.class\n",
+        )
+
+    val comparison = shortcut.compare(answer, dirs, report, "before\n")
+
+    assertEquals(
+        "dependency file: the shortcut lists files KSP did not read (1 of 2, e.g. b.jar!/x/B\$C.class)",
+        comparison.mismatch,
+    )
+    assertEquals("ksp 2 shortcut 2", comparison.depFile)
+  }
+
+  @Test
   fun `skip writes each answer key to the output directory compare reads it from`() {
     val shortcut =
         KspInertShortcut.find(

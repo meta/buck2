@@ -65,6 +65,9 @@ that can normally be determined only by looking at dependencies.
 - **Use when**: You want maximum build performance and can meet the requirements
   (see below)
 
+For Kotlin, Kosabi generates source-only ABI JARs; see
+[Source-only ABIs](../kotlin/overview.md#source-only-abis) for its requirements.
+
 ## Requirements for Source-Only ABI Generation
 
 Buck2 generates source-only ABI JARs using only the text of the source code for
@@ -163,11 +166,14 @@ Set the default ABI generation mode in `.buckconfig`:
     abi_generation_mode = source_only
 ```
 
-Possible values: `class`, `source`, `source_only`
+Possible values: `class`, `source`, `source_only`, `none`. With the prelude's
+demo toolchains (`system_demo_toolchains`), the default is `class`.
 
 ### Per-Rule Configuration
 
-Override the global setting for a specific rule:
+Override the global setting for a specific rule. A rule can only choose a mode
+that comes before the global one in the order `none`, `class`, `source`,
+`source_only`; a later mode resolves to the global one.
 
 ```python
 java_library(

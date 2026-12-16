@@ -10,8 +10,6 @@
 
 use std::fmt;
 use std::fmt::Display;
-use std::marker::PhantomData;
-use std::sync::Arc;
 
 use allocative::Allocative;
 use pagable::Pagable;
@@ -52,24 +50,6 @@ pub struct ProviderId {
 impl Display for ProviderId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.name)
-    }
-}
-
-pub struct ProviderIdWithType<T> {
-    id: Arc<ProviderId>,
-    t: PhantomData<T>,
-}
-
-impl<T> ProviderIdWithType<T> {
-    pub fn id(&self) -> &Arc<ProviderId> {
-        &self.id
-    }
-
-    pub fn new(path: Option<CellPath>, name: String) -> Self {
-        Self {
-            id: Arc::new(ProviderId { path, name }),
-            t: Default::default(),
-        }
     }
 }
 

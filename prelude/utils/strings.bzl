@@ -6,7 +6,7 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-def strip_prefix(prefix: str, s: str) -> [str, None]:
+def strip_prefix(prefix: str, s: str) -> str | None:
     """
     If the string `s` starts with `prefix`, return the result of stripping the
     latter from the former.  Return `None` otherwise.

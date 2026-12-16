@@ -1,0 +1,45 @@
+oncall("build_infra")
+
+keystore(
+    name = "debug",
+    properties = "debug.keystore.properties",
+    store = "debug.keystore",
+)
+
+_DEPS = [
+    "//app/src/main/kotlin/com/example/frameworks/app:app",
+]
+
+android_binary(
+    name = "app_debug",
+    keystore = ":debug",
+    manifest_skeleton = "AndroidManifest.xml",
+    min_sdk_version = 24,
+    use_split_dex = True,
+    deps = _DEPS,
+)
+
+# Shrunk with ProGuard, as `minifyEnabled true` in Gradle: the frameworks' keep rules must survive.
+android_binary(
+    name = "app_release",
+    android_sdk_proguard_config = "optimized",
+    keystore = ":debug",
+    manifest_skeleton = "AndroidManifest.xml",
+    min_sdk_version = 24,
+    package_type = "release",
+    # ProGuard's optimizer starts a thread per CPU, and has hung on hosts with hundreds of them.
+    proguard_jvm_args = ["-Dparallel.threads=1"],
+    use_split_dex = True,
+    deps = _DEPS,
+)
+
+# Core library desugaring (`//desugaring`): each APK's last dex is the desugared library, which the
+# app's dexes call.
+sh_test(
+    name = "desugaring_test",
+    args = [
+        "$(location :app_debug)",
+        "$(location :app_release)",
+    ],
+    test = "desugaring_test.sh",
+)

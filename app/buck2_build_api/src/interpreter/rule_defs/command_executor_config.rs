@@ -40,6 +40,7 @@ use buck2_hash::BuckFixedSortedMap;
 use derive_more::Display;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
+use starlark::values::EmptyList;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -47,10 +48,8 @@ use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
-use starlark::values::dict::DictRef;
-use starlark::values::dict::DictType;
-use starlark::values::list::ListRef;
-use starlark::values::list::ListType;
+use starlark::values::dict::StarlarkDict;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
@@ -114,40 +113,7 @@ pub struct StarlarkCommandExecutorConfig(
 starlark_simple_value!(StarlarkCommandExecutorConfig);
 
 #[starlark_value(type = "CommandExecutorConfig")]
-impl<'v> StarlarkValue<'v> for StarlarkCommandExecutorConfig {}
-
-fn parse_remote_execution_properties(
-    value: Value,
-) -> buck2_error::Result<Option<RePlatformFields>> {
-    if value.is_none() {
-        return Ok(None);
-    }
-
-    let properties = DictRef::from_value(value.to_value()).ok_or_else(|| {
-        buck2_error::Error::from(CommandExecutorConfigErrors::RePropertiesNotADict(
-            value.to_repr(),
-            value.get_type().to_owned(),
-        ))
-    })?;
-
-    Ok(Some(RePlatformFields {
-        properties: Arc::new(
-            properties
-                .iter()
-                .map(|(name, value)| {
-                    let values = ListRef::from_value(value).map_or_else(
-                        || vec![value.to_str()],
-                        |values| values.iter().map(Value::to_str).collect(),
-                    );
-                    (name.to_str(), values)
-                })
-                .collect(),
-        ),
-    }))
-}
-
-#[starlark_module]
-pub fn register_command_executor_config(builder: &mut GlobalsBuilder) {
+impl<'v> StarlarkValue<'v> for StarlarkCommandExecutorConfig {
     /// Contains configurations for how actions should be executed
     ///
     /// * `local_enabled` : Whether to use local execution for this execution platform.
@@ -195,23 +161,21 @@ pub fn register_command_executor_config(builder: &mut GlobalsBuilder) {
     /// * `priority`: The priority for remote execution requests. The exact interpretation is up
     ///   to the RE server. See the Bazel Remote Execution API for recommended interpretation:
     ///   https://github.com/bazelbuild/remote-apis/blob/main/build/bazel/remote/execution/v2/remote_execution.proto#L1499
-    #[starlark(as_type = StarlarkCommandExecutorConfig)]
-    fn CommandExecutorConfig<'v>(
+    #[starlark(constructor)]
+    fn CommandExecutorConfig(
         #[starlark(require = named)] local_enabled: bool,
         #[starlark(require = named)] remote_enabled: bool,
-        #[starlark(default = NoneOr::None, require = named)] remote_cache_enabled: NoneOr<bool>,
+        #[starlark(default = NoneType, require = named)] remote_cache_enabled: NoneOr<bool>,
         #[starlark(default = false, require = named)] remote_dep_file_cache_enabled: bool,
         #[starlark(default = NoneType, require = named)] remote_execution_properties: Value<'v>,
-        #[starlark(default = NoneOr::None, require = named)] remote_execution_action_key: NoneOr<
+        #[starlark(default = NoneType, require = named)] remote_execution_action_key: NoneOr<
             &'v str,
         >,
-        #[starlark(default = NoneOr::None, require = named)]
+        #[starlark(default = NoneType, require = named)]
         remote_execution_max_input_files_mebibytes: NoneOr<i32>,
-        #[starlark(default = NoneOr::None, require = named)]
+        #[starlark(default = NoneType, require = named)]
         remote_execution_queue_time_threshold_s: NoneOr<u64>,
-        #[starlark(default = NoneOr::None, require = named)] remote_execution_use_case: NoneOr<
-            &'v str,
-        >,
+        #[starlark(default = NoneType, require = named)] remote_execution_use_case: NoneOr<&'v str>,
         #[starlark(default = false, require = named)] use_limited_hybrid: bool,
         #[starlark(default = false, require = named)] allow_limited_hybrid_fallbacks: bool,
         #[starlark(default = false, require = named)] allow_hybrid_fallbacks_on_failure: bool,
@@ -219,31 +183,28 @@ pub fn register_command_executor_config(builder: &mut GlobalsBuilder) {
         #[starlark(default = false, require = named)] use_persistent_workers: bool,
         #[starlark(default = false, require = named)] use_bazel_protocol_remote_persistent_workers: bool,
         #[starlark(default = false, require = named)] allow_cache_uploads: bool,
-        #[starlark(default = NoneOr::None, require = named)] max_cache_upload_mebibytes: NoneOr<
-            i32,
-        >,
+        #[starlark(default = NoneType, require = named)] max_cache_upload_mebibytes: NoneOr<i32>,
         #[starlark(default = false, require = named)] experimental_low_pass_filter: bool,
-        #[starlark(default = NoneOr::None, require = named)] remote_output_paths: NoneOr<&str>,
-        #[starlark(default = NoneOr::None, require = named)] network_access: NoneOr<&str>,
-        #[starlark(default = NoneOr::None, require = named)]
-        remote_execution_resource_units: NoneOr<i64>,
-        #[starlark(default = ValueOf::empty_list(), require = named)]
-        remote_execution_dependencies: ValueOf<
+        #[starlark(default = NoneType, require = named)] remote_output_paths: NoneOr<&str>,
+        #[starlark(default = NoneType, require = named)] network_access: NoneOr<&str>,
+        #[starlark(default = NoneType, require = named)] remote_execution_resource_units: NoneOr<
+            i64,
+        >,
+        #[starlark(default = EmptyList, require = named)] remote_execution_dependencies: ValueOf<
             'v,
-            ListType<DictType<StarlarkStr, StarlarkStr>>,
+            StarlarkList<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>,
         >,
-        #[starlark(default = ValueOf::empty_list(), require = named)]
-        remote_execution_gang_workers: ValueOf<
+        #[starlark(default = EmptyList, require = named)] remote_execution_gang_workers: ValueOf<
             'v,
-            ListType<DictType<StarlarkStr, StarlarkStr>>,
+            StarlarkList<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>,
         >,
-        #[starlark(default = NoneOr::None, require = named)] remote_execution_dynamic_image: NoneOr<
-            DictRef<'v>,
+        #[starlark(default = NoneType, require = named)] remote_execution_dynamic_image: NoneOr<
+            StarlarkDict<'v>,
         >,
-        #[starlark(default = NoneOr::None, require = named)] meta_internal_extra_params: NoneOr<
-            DictRef<'v>,
+        #[starlark(default = NoneType, require = named)] meta_internal_extra_params: NoneOr<
+            StarlarkDict<'v>,
         >,
-        #[starlark(default = NoneOr::None, require = named)] priority: NoneOr<i32>,
+        #[starlark(default = NoneType, require = named)] priority: NoneOr<i32>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkCommandExecutorConfig>> {
         let command_executor_config = {
@@ -459,8 +420,42 @@ pub fn register_command_executor_config(builder: &mut GlobalsBuilder) {
     }
 }
 
+fn parse_remote_execution_properties(
+    value: Value,
+) -> buck2_error::Result<Option<RePlatformFields>> {
+    if value.is_none() {
+        return Ok(None);
+    }
+
+    let properties = StarlarkDict::from_value(value.to_value()).ok_or_else(|| {
+        buck2_error::Error::from(CommandExecutorConfigErrors::RePropertiesNotADict(
+            value.to_repr(),
+            value.get_type().to_owned(),
+        ))
+    })?;
+
+    Ok(Some(RePlatformFields {
+        properties: Arc::new(
+            properties
+                .entries()
+                .map(|(name, value)| {
+                    let values = StarlarkList::from_value(value).map_or_else(
+                        || vec![value.to_str()],
+                        |values| values.values().map(Value::to_str).collect(),
+                    );
+                    (name.to_str(), values)
+                })
+                .collect(),
+        ),
+    }))
+}
+
+pub fn register_command_executor_config(builder: &mut GlobalsBuilder) {
+    builder.type_symbol::<StarlarkCommandExecutorConfig>();
+}
+
 pub fn parse_custom_re_image(
-    image: Option<DictRef<'_>>,
+    image: Option<StarlarkDict<'_>>,
 ) -> buck2_error::Result<Option<Box<RemoteExecutorCustomImage>>> {
     let Some(dict) = image else {
         return Ok(None);
@@ -469,14 +464,17 @@ pub fn parse_custom_re_image(
     fn list_ref<'v>(
         field_name: &'static str,
         value: Value<'v>,
-    ) -> buck2_error::Result<&'v ListRef<'v>> {
-        match ListRef::from_value(value) {
+    ) -> buck2_error::Result<StarlarkList<'v>> {
+        match StarlarkList::from_value(value) {
             Some(list_ref) => Ok(list_ref),
             None => Err(CommandExecutorConfigErrors::InvalidField(field_name).into()),
         }
     }
 
-    fn get_value<'v>(dict_ref: &DictRef<'v>, name: &'static str) -> buck2_error::Result<Value<'v>> {
+    fn get_value<'v>(
+        dict_ref: StarlarkDict<'v>,
+        name: &'static str,
+    ) -> buck2_error::Result<Value<'v>> {
         if let Some(value) = dict_ref.get_str(name) {
             if value.is_none() {
                 Err(CommandExecutorConfigErrors::InvalidField(name).into())
@@ -488,16 +486,19 @@ pub fn parse_custom_re_image(
         }
     }
 
-    fn get_string<'v>(dict_ref: &DictRef<'v>, name: &'static str) -> buck2_error::Result<String> {
+    fn get_string<'v>(
+        dict_ref: StarlarkDict<'v>,
+        name: &'static str,
+    ) -> buck2_error::Result<String> {
         let value = get_value(dict_ref, name)?;
         Ok(value.to_str())
     }
 
-    let identifier_value = get_value(&dict, "identifier")?;
-    let identifier = if let Some(identifier_dict) = DictRef::from_value(identifier_value) {
+    let identifier_value = get_value(dict, "identifier")?;
+    let identifier = if let Some(identifier_dict) = StarlarkDict::from_value(identifier_value) {
         ImagePackageIdentifier {
-            name: get_string(&identifier_dict, "name")?,
-            uuid: get_string(&identifier_dict, "uuid")?,
+            name: get_string(identifier_dict, "name")?,
+            uuid: get_string(identifier_dict, "uuid")?,
         }
     } else {
         let identifier = identifier_value.to_str();
@@ -514,10 +515,10 @@ pub fn parse_custom_re_image(
         }
     };
 
-    let mount_globs_value = get_value(&dict, "drop_host_mount_globs")?;
+    let mount_globs_value = get_value(dict, "drop_host_mount_globs")?;
     let mount_globs = list_ref("drop_host_mount_globs", mount_globs_value)?;
     let mut drop_host_mount_globs = vec![];
-    for item in mount_globs.iter() {
+    for item in mount_globs.values() {
         drop_host_mount_globs.push(item.to_str());
     }
 
@@ -533,7 +534,7 @@ fn parse_remote_execution_policy(
     match policy {
         None => Ok(RemoteExecutionPolicy::default()),
         Some(policy) => {
-            let re_policy_dict = DictRef::from_value(policy.to_value()).ok_or_else(|| {
+            let re_policy_dict = StarlarkDict::from_value(policy.to_value()).ok_or_else(|| {
                 buck2_error::Error::from(CommandExecutorConfigErrors::RePolicyNotADict(
                     policy.to_value().to_repr(),
                     policy.to_value().get_type().to_owned(),
@@ -589,7 +590,7 @@ fn parse_remote_execution_caf_fbpkgs(
         None => Ok(vec![]),
         Some(caf_fbpkgs) => {
             let re_caf_fbpkgs_list =
-                ListRef::from_value(caf_fbpkgs.to_value()).ok_or_else(|| {
+                StarlarkList::from_value(caf_fbpkgs.to_value()).ok_or_else(|| {
                     buck2_error::Error::from(CommandExecutorConfigErrors::ReCafFbpkgsNotAList(
                         caf_fbpkgs.to_value().to_repr(),
                         caf_fbpkgs.to_value().get_type().to_owned(),
@@ -597,8 +598,8 @@ fn parse_remote_execution_caf_fbpkgs(
                 })?;
 
             Ok(re_caf_fbpkgs_list
-                .iter()
-                .map(|caf_fbpkg| match DictRef::from_value(caf_fbpkg) {
+                .values()
+                .map(|caf_fbpkg| match StarlarkDict::from_value(caf_fbpkg) {
                     Some(dict_ref) => {
                         let name = dict_ref
                             .get_str("name")
@@ -633,7 +634,7 @@ fn parse_remote_execution_caf_fbpkgs(
 }
 
 pub fn parse_meta_internal_extra_params<'v>(
-    params: Option<DictRef<'v>>,
+    params: Option<StarlarkDict<'v>>,
 ) -> buck2_error::Result<Arc<MetaInternalExtraParams>> {
     let Some(params) = params else {
         return Ok(MetaInternalExtraParams::default_arc());
@@ -641,7 +642,7 @@ pub fn parse_meta_internal_extra_params<'v>(
 
     let gang = params
         .get_str("remote_execution_gang")
-        .and_then(DictRef::from_value)
+        .and_then(StarlarkDict::from_value)
         .map(|dict| parse_remote_execution_gang(Some(dict)))
         .transpose()?
         .flatten();
@@ -675,7 +676,7 @@ pub fn parse_meta_internal_extra_params<'v>(
     }
 }
 fn parse_remote_execution_gang<'v>(
-    gang: Option<DictRef<'v>>,
+    gang: Option<StarlarkDict<'v>>,
 ) -> buck2_error::Result<Option<ReGang>> {
     let Some(gang) = gang else {
         return Ok(None);
@@ -685,7 +686,7 @@ fn parse_remote_execution_gang<'v>(
     let capabilities_value = gang
         .get_str("capabilities")
         .ok_or(CommandExecutorConfigErrors::MissingField("capabilities"))?;
-    let capabilities_dict = DictRef::from_value(capabilities_value).ok_or_else(|| {
+    let capabilities_dict = StarlarkDict::from_value(capabilities_value).ok_or_else(|| {
         buck2_error::Error::from(CommandExecutorConfigErrors::ReGangCapabilitiesNotADict(
             capabilities_value.to_repr(),
             capabilities_value.get_type().to_owned(),
@@ -693,7 +694,7 @@ fn parse_remote_execution_gang<'v>(
     })?;
 
     let capabilities: BuckFixedSortedMap<String, String> = capabilities_dict
-        .iter()
+        .entries()
         .map(|(k, v)| (k.to_str(), v.to_str()))
         .collect();
 
@@ -803,14 +804,14 @@ mod tests {
     {
         Heap::temp(|heap| {
             let params = heap.alloc(AllocDict([("cancel_on_client_disconnect", true)]));
-            let params = parse_meta_internal_extra_params(Some(params.dict()))?;
+            let params = parse_meta_internal_extra_params(Some(params.dict().untyped()))?;
             assert!(params.cancel_on_client_disconnect);
 
             let params = heap.alloc(AllocDict([(
                 "allow_unsandboxed_action_cache_uploads",
                 true,
             )]));
-            let params = parse_meta_internal_extra_params(Some(params.dict()))?;
+            let params = parse_meta_internal_extra_params(Some(params.dict().untyped()))?;
             assert!(!params.cancel_on_client_disconnect, "defaults to false");
             Ok(())
         })
@@ -826,7 +827,7 @@ mod tests {
                 "remote_execution_caf_fbpkgs",
                 heap.alloc(AllocList([fbpkg])),
             )]));
-            let params = parse_meta_internal_extra_params(Some(params.dict()))?;
+            let params = parse_meta_internal_extra_params(Some(params.dict().untyped()))?;
             Ok(params
                 .remote_execution_caf_fbpkgs
                 .iter()

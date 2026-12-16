@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 use std::slice;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use allocative::Allocative;
@@ -38,7 +39,7 @@ use buck2_build_api::interpreter::rule_defs::cmd_args::InputProperties;
 use buck2_build_signals::env::WaitingData;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::buck2_env;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::content_hash::ContentBasedPathHash;
 use buck2_core::soft_error;
 use buck2_error::BuckErrorOptionContext;
@@ -295,16 +296,12 @@ impl WriteAction {
         };
         if let Some(cached) = cache.lookup(ctx, &key).await {
             let value = cached.value(self.inner.is_executable);
-            write_cache::declare(ctx, &self.output, value.dupe(), cached.info).await?;
             return Ok((value, ActionExecutionKind::Deferred));
         }
         let request = self.write_request(ctx)?;
         if populate {
             match cache.populate(ctx, &key, &request).await {
-                Ok((value, info)) => {
-                    write_cache::declare(ctx, &self.output, value.dupe(), info).await?;
-                    return Ok((value, ActionExecutionKind::Deferred));
-                }
+                Ok(value) => return Ok((value, ActionExecutionKind::Deferred)),
                 Err(e) => {
                     WriteActionCacheStats::bump(&WRITE_ACTION_CACHE_STATS.populate_failures);
                     // Producing the write anyway is the right fallback, but a cache that
@@ -316,7 +313,7 @@ impl WriteAction {
                 }
             }
         }
-        write_cache::declare_miss(ctx, request).await
+        write_cache::produce_miss(ctx, request).await
     }
 
     /// Declares the output as it would be declared without the cache, and checks the content
@@ -405,8 +402,9 @@ impl Action for WriteAction {
         &self.output
     }
 
-    fn category(&self) -> CategoryRef<'_> {
-        CategoryRef::unchecked_new("write")
+    fn category(&self) -> Category {
+        static CATEGORY: LazyLock<Category> = LazyLock::new(|| Category::builtin("write"));
+        *CATEGORY
     }
 
     fn identifier(&self) -> Option<&str> {

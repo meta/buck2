@@ -10,6 +10,7 @@
 -record(test_info, {
     dependencies :: [file:filename()],
     test_suite :: binary(),
+    suite_source_path :: binary() | undefined,
     config_files :: [file:filename_all()],
     providers :: [{atom(), [term()]}],
     ct_opts :: [term()],

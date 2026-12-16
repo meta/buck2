@@ -15,6 +15,7 @@ use buck2_build_api_derive::internal_provider;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
 use starlark::eval::Evaluator;
+use starlark::values::EmptyList;
 use starlark::values::Freeze;
 use starlark::values::OwnedFrozen;
 use starlark::values::StarlarkPagable;
@@ -80,7 +81,6 @@ use crate::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
     Allocative,
     StarlarkPagable
 )]
-#[repr(transparent)]
 pub struct RunInfo<'v> {
     /// The command to run.
     args: ValueOf<'v, StarlarkCmdArgsView<'v>>,
@@ -93,8 +93,7 @@ pub type OwnedRunInfo = OwnedFrozen<ValueTyped<'static, RunInfo<'static>>>;
 fn run_info_creator(globals: &mut GlobalsBuilder) {
     fn RunInfo<'v>(
         // TODO(nga): make the argument either named or positional.
-        #[starlark(default = StarlarkCommandLineValueUnpack::List(ValueOf::empty_list()))]
-        args: StarlarkCommandLineValueUnpack<'v>,
+        #[starlark(default = EmptyList)] args: StarlarkCommandLineValueUnpack<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, RunInfo<'v>>> {
         let heap = eval.heap();

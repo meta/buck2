@@ -11,19 +11,31 @@ load(
     "@prelude//cxx:cxx_toolchain_types.bzl",
     "CxxToolchainInfo",
     "LinkerType",
+    "MultiArchFatCompile",
 )
 
-def _strip_debug_info(actions: AnalysisActions, cxx_toolchain: CxxToolchainInfo, out: str, obj: Artifact, has_content_based_path: bool) -> Artifact:
+def _strip_debug_info(
+    actions: AnalysisActions,
+    cxx_toolchain: CxxToolchainInfo,
+    out: str,
+    obj: Artifact,
+    has_content_based_path: bool,
+    group_toolchain_info: [CxxToolchainInfo, None] = None,
+) -> Artifact:
     """
     Strip debug information from an object.
     """
-    strip = cxx_toolchain.binary_utilities_info.strip
+    # Debug sections are removed the same way regardless of the host
+    # running the strip tool, and `llvm-strip` handles any target arch.
+    # With a group toolchain, use its fat strip and run on the fat group.
+    strip_toolchain = group_toolchain_info if group_toolchain_info != None else cxx_toolchain
+    strip = strip_toolchain.binary_utilities_info.strip
     output = actions.declare_output("__stripped__", out, has_content_based_path = has_content_based_path)
-    if cxx_toolchain.linker_info.type == LinkerType("gnu"):
+    if strip_toolchain.linker_info.type == LinkerType("gnu"):
         cmd = cmd_args([strip, "--strip-debug", "--strip-unneeded", "-o", output.as_output(), obj])
     else:
         cmd = cmd_args([strip, "-S", "-o", output.as_output(), obj])
-    actions.run(cmd, category = "strip_debug", identifier = out)
+    actions.run(cmd, category = "strip_debug", identifier = out, exec_group = MultiArchFatCompile if group_toolchain_info != None else None)
     return output
 
 _InterfaceInfo = provider(
@@ -64,6 +76,7 @@ def strip_debug_info(
     cxx_toolchain: Dependency | None = None,
     anonymous: bool = False,
     has_content_based_path: bool = False,
+    group_toolchain_info: CxxToolchainInfo | None = None,
 ) -> Artifact:
     if anonymous:
         strip_debug_info = actions.anon_target(
@@ -87,6 +100,7 @@ def strip_debug_info(
             out = out,
             obj = obj,
             has_content_based_path = has_content_based_path,
+            group_toolchain_info = group_toolchain_info,
         )
 
 def strip_object(
@@ -132,7 +146,10 @@ def strip_debug_with_gnu_debuglink(ctx: AnalysisContext, name: str, obj: Artifac
     Split a binary into a separate debuginfo binary and a stripped binary with a .gnu_debuglink reference.
     Pseudo-probe sections go into the debuginfo binary only.
     """
-    objcopy = get_cxx_toolchain_info(ctx).binary_utilities_info.objcopy
+    group_dep = getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None)
+    group_toolchain_info = group_dep[CxxToolchainInfo] if group_dep != None else None
+    strip_toolchain = group_toolchain_info if group_toolchain_info != None else get_cxx_toolchain_info(ctx)
+    objcopy = strip_toolchain.binary_utilities_info.objcopy
 
     # We flatten the directory structure because .gnu_debuglink doesn't understand directories and we
     # need to avoid name conflicts between different inputs
@@ -152,6 +169,12 @@ def strip_debug_with_gnu_debuglink(ctx: AnalysisContext, name: str, obj: Artifac
         obj,
         binary_output.as_output(),
     )
-    ctx.actions.run(cmd, category = "strip_debug", identifier = name, local_only = get_cxx_toolchain_info(ctx).linker_info.link_binaries_locally)
+    ctx.actions.run(
+        cmd,
+        category = "strip_debug",
+        identifier = name,
+        local_only = get_cxx_toolchain_info(ctx).linker_info.link_binaries_locally,
+        exec_group = MultiArchFatCompile if group_toolchain_info != None else None,
+    )
 
     return binary_output, debuginfo_output

@@ -56,6 +56,70 @@ public class JavaInMemoryFileManagerTest {
   }
 
   @Test
+  public void classOutputListingHonorsKindsAndPackageBoundaries() throws Exception {
+    for (String packageName : List.of("", "named")) {
+      String prefix = packageName.isEmpty() ? "" : packageName + ".";
+      JavaFileObject clazz =
+          inMemoryFileManager.getJavaFileForOutput(
+              StandardLocation.CLASS_OUTPUT, prefix + "Generated", JavaFileObject.Kind.CLASS, null);
+      inMemoryFileManager.getJavaFileForOutput(
+          StandardLocation.CLASS_OUTPUT, prefix + "child.Nested", JavaFileObject.Kind.CLASS, null);
+      inMemoryFileManager.getFileForOutput(
+          StandardLocation.CLASS_OUTPUT, packageName, "metadata.txt", null);
+      Iterator<JavaFileObject> files =
+          inMemoryFileManager
+              .list(
+                  StandardLocation.CLASS_OUTPUT,
+                  packageName,
+                  Collections.singleton(JavaFileObject.Kind.CLASS),
+                  false)
+              .iterator();
+      assertEquals(clazz, files.next());
+      assertFalse(files.hasNext());
+    }
+  }
+
+  @Test
+  public void recursiveClassOutputListingHonorsKindsAndPackageBoundaries() throws Exception {
+    JavaFileObject clazz =
+        inMemoryFileManager.getJavaFileForOutput(
+            StandardLocation.CLASS_OUTPUT, "named.Generated", JavaFileObject.Kind.CLASS, null);
+    JavaFileObject nested =
+        inMemoryFileManager.getJavaFileForOutput(
+            StandardLocation.CLASS_OUTPUT, "named.child.Nested", JavaFileObject.Kind.CLASS, null);
+    inMemoryFileManager.getJavaFileForOutput(
+        StandardLocation.CLASS_OUTPUT, "namedSibling.Unrelated", JavaFileObject.Kind.CLASS, null);
+    inMemoryFileManager.getFileForOutput(
+        StandardLocation.CLASS_OUTPUT, "named", "metadata.txt", null);
+
+    assertThat(
+        inMemoryFileManager.list(
+            StandardLocation.CLASS_OUTPUT,
+            "named",
+            Collections.singleton(JavaFileObject.Kind.CLASS),
+            true),
+        Matchers.containsInAnyOrder(clazz, nested));
+  }
+
+  @Test
+  public void classOutputListingWithNoKindsIsEmpty() throws Exception {
+    inMemoryFileManager.getJavaFileForOutput(
+        StandardLocation.CLASS_OUTPUT, "named.Generated", JavaFileObject.Kind.CLASS, null);
+    inMemoryFileManager.getJavaFileForOutput(
+        StandardLocation.CLASS_OUTPUT, "named.child.Nested", JavaFileObject.Kind.CLASS, null);
+    inMemoryFileManager.getFileForOutput(
+        StandardLocation.CLASS_OUTPUT, "named", "metadata.txt", null);
+
+    for (boolean recurse : new boolean[] {false, true}) {
+      assertFalse(
+          inMemoryFileManager
+              .list(StandardLocation.CLASS_OUTPUT, "named", Collections.emptySet(), recurse)
+              .iterator()
+              .hasNext());
+    }
+  }
+
+  @Test
   public void testJavaFileName() throws Exception {
     JavaFileObject fileObject =
         inMemoryFileManager.getJavaFileForOutput(

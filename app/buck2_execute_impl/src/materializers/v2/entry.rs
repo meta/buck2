@@ -27,6 +27,7 @@ use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_directory::directory::entry::DirectoryEntry;
 use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::directory::ActionDirectoryBuilder;
+use buck2_execute::directory::ActionDirectoryEntry;
 use buck2_execute::directory::ActionDirectoryMember;
 use buck2_execute::directory::ActionSharedDirectory;
 use buck2_execute::directory::INTERNER;
@@ -37,7 +38,36 @@ use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use dupe::Dupe;
 use mini_vec::MiniBoxSlice;
 
-use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
+#[derive(Allocative, Clone, Copy, Debug, Dupe, Eq, PartialEq)]
+pub enum ArtifactClassification {
+    FinalOutput,
+    IntermediateOnly,
+}
+
+/// Metadata used to identify an artifact entry and stored for every materialized artifact.
+pub type ArtifactMetadata = ActionDirectoryEntry<ActionSharedDirectory>;
+
+pub(crate) fn artifact_metadata_matches_entry(
+    metadata: &ArtifactMetadata,
+    entry: &ArtifactMetadata,
+) -> bool {
+    match (metadata, entry) {
+        (DirectoryEntry::Dir(d1), DirectoryEntry::Dir(d2)) => d1.fingerprint() == d2.fingerprint(),
+        (DirectoryEntry::Leaf(l1), DirectoryEntry::Leaf(l2)) => {
+            // In Windows, the 'executable bit' absence can cause Buck2 to re-download identical artifacts.
+            // To avoid this, we exclude the executable bit from the comparison.
+            if cfg!(windows) {
+                if let (ActionDirectoryMember::File(meta1), ActionDirectoryMember::File(meta2)) =
+                    (l1, l2)
+                {
+                    return meta1.digest == meta2.digest;
+                }
+            }
+            l1 == l2
+        }
+        _ => false,
+    }
+}
 
 /// A tracked root's content, or what a tracked directory holds at a path inside it.
 #[derive(Clone, Dupe, Debug, Allocative)]
@@ -173,6 +203,15 @@ impl DiskEntry {
         }
     }
 
+    /// Whether this entry is, or contains, a relative symlink.
+    pub(crate) fn has_symlinks(&self) -> bool {
+        match self {
+            Self::Symlink(_) => true,
+            Self::File(_) | Self::ExternalSymlink(_) => false,
+            Self::Dir(dir) => dir.entries.iter().any(|(_, entry)| entry.has_symlinks()),
+        }
+    }
+
     /// What the entry holds at `path`: itself for the empty path, nothing for a path through a
     /// leaf.
     pub(crate) fn find(&self, path: &ForwardRelativePath) -> Option<DiskEntry> {
@@ -276,7 +315,7 @@ impl DiskDirectory {
 }
 
 /// On Windows the executable bit is not kept on disk, so a difference in it is no difference in
-/// content, as the deferred core treats it.
+/// content.
 fn executable_agrees(a: bool, b: bool) -> bool {
     a == b || cfg!(windows)
 }

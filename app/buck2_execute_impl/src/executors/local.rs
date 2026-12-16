@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use std::any::Any;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::ops::ControlFlow;
@@ -65,10 +66,9 @@ use buck2_execute::execute::request::CommandExecutionOutputRef;
 use buck2_execute::execute::request::CommandExecutionRequest;
 use buck2_execute::execute::request::ExecutorPreference;
 use buck2_execute::execute::request::NetworkAccess;
+use buck2_execute::execute::result::CommandCancellationReason;
 use buck2_execute::execute::result::CommandExecutionMetadata;
 use buck2_execute::execute::result::CommandExecutionResult;
-use buck2_execute::execute::result::ContentBasedOutputsAt;
-use buck2_execute::execute::result::HeldOutputs;
 use buck2_execute::incremental_state::IncrementalRecord;
 use buck2_execute::incremental_state::IncrementalStore;
 use buck2_execute::incremental_state::RecordedOutput;
@@ -115,8 +115,8 @@ use host_sharing::host_sharing::HostSharingGuard;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::info;
 
-use crate::executors::worker::WorkerHandle;
 use crate::executors::worker::WorkerPool;
+use crate::executors::worker::WorkerRequest;
 use crate::sqlite::incremental_state_db::IncrementalDbState;
 
 #[derive(Debug, buck2_error::Error)]
@@ -311,11 +311,12 @@ impl LocalExecutor {
         liveliness_observer: impl LivelinessObserver + 'static,
         scratch_path: &ScratchPath,
         args: &[String],
-        worker: Option<&WorkerHandle>,
+        worker: Option<WorkerRequest>,
         env: &[(&str, StrOrOsStr<'_>)],
         cgroup: Option<CgroupPathBuf>,
         freeze_rx: impl ActionFreezeEventReceiver,
         network_access: Option<NetworkAccess>,
+        held: Arc<dyn Any + Send + Sync>,
     ) -> Result<
         (
             TimeSpan,
@@ -361,7 +362,7 @@ impl LocalExecutor {
                     })
                     .collect();
 
-                let stage = match worker {
+                let stage = match &worker {
                     None => buck2_data::LocalExecute {
                         command: Some(buck2_data::LocalCommand {
                             action_digest: action_digest.to_string(),
@@ -394,7 +395,13 @@ impl LocalExecutor {
                         .map(|(k, v)| (OsString::from(k), v.to_owned()))
                         .collect();
                     Ok(worker
-                        .exec_cmd(request.args(), env, request.timeout(), &liveliness_observer)
+                        .exec_cmd(
+                            request.args(),
+                            env,
+                            request.timeout(),
+                            &liveliness_observer,
+                            held,
+                        )
                         .await)
                 } else {
                     self.exec(
@@ -438,9 +445,10 @@ impl LocalExecutor {
         liveliness_observer: impl LivelinessObserver + 'static,
         scratch_path: &ScratchPath,
         args: &[String],
-        worker: Option<&WorkerHandle>,
+        worker: Option<WorkerRequest>,
         env: &[(&str, StrOrOsStr<'_>)],
         network_access: Option<NetworkAccess>,
+        held: &Arc<dyn Any + Send + Sync>,
     ) -> Result<
         (
             TimeSpan,
@@ -450,6 +458,7 @@ impl LocalExecutor {
         ),
         CommandExecutionResult,
     > {
+        let mut worker = worker;
         let (cgroup_session, mut start_future) =
             if worker.is_some() || request.skip_resource_control() {
                 (None, None)
@@ -525,11 +534,14 @@ impl LocalExecutor {
                     liveliness_observer,
                     scratch_path,
                     args,
-                    worker,
+                    // A worker's command has no cgroup session to be killed and retried
+                    // under, so its request is made once.
+                    worker.take(),
                     env,
                     cgroup_session.as_ref().map(|s| s.path.clone()),
                     freeze_rx,
                     network_access,
+                    held.dupe(),
                 )
                 .await;
 
@@ -577,6 +589,24 @@ impl LocalExecutor {
             return manager.error("no_args", LocalExecutionError::NoArgs);
         }
 
+        // Cancel-before-materialization: a supersede that landed while this action was queued
+        // must not pay for input fetch. Skip materialization entirely when the command's own
+        // liveliness has already ended (see `superseded_before_materialization`); the timing
+        // below carries zero materialization cost.
+        if superseded_before_materialization(&manager.inner.command_liveliness_observer).await {
+            return manager.cancel(
+                CommandExecutionKind::Local {
+                    digest: action_digest.dupe(),
+                    command: args.to_vec(),
+                    env: request.env().clone(),
+                    working_directory: request.working_directory().to_owned(),
+                    environment_rule: request.local_environment_rule(),
+                },
+                CommandCancellationReason::NotSpecified,
+                CommandExecutionMetadata::empty(TimeSpan::start_now().end_now()),
+            );
+        }
+
         manager.start_waiting_category(WaitingCategory::MaterializingInputs);
         let executor_stage_result = executor_stage_async(
             buck2_data::LocalStage {
@@ -604,6 +634,7 @@ impl LocalExecutor {
                     digest_config,
                     self.invocation_re_use_case,
                     output_paths(&self.artifact_fs, request)?,
+                    MaterializationPurpose::IntermediateOnly,
                 )
                 .await?;
 
@@ -622,26 +653,24 @@ impl LocalExecutor {
         // this function; its hold on the outputs lasts as long.
         let MaterializedInputPaths {
             scratch: scratch_path,
-            lease: _inputs_lease,
+            lease: inputs_lease,
             outputs: outputs_lease,
             ..
         } = materialized_inputs;
         // An action with neither outputs nor a scratch path has nothing to report under it.
-        let outputs_lease = outputs_lease.unwrap_or_else(WriteLease::noop);
-        // Set once the run's outputs have been collected: the leases `publish` returned over
-        // them, none under the disk-state core, which join the outputs lease for the result's
-        // readers.
-        let mut published = None;
+        let outputs_lease = Arc::new(outputs_lease.unwrap_or_else(WriteLease::empty));
+        // This call holds the leases to its end, and so does a worker's request, which may still
+        // be running the command after this call has returned.
+        let held: Arc<dyn Any + Send + Sync> = Arc::new((inputs_lease, outputs_lease.dupe()));
+        // Set once the run's outputs have been reported, from when on the lease over them is the
+        // result's readers'.
+        let mut reported = false;
 
         let mut result = async {
             manager.start_waiting_category(WaitingCategory::Unknown);
 
             // TODO: Release here.
             let manager = manager.claim().boxed().await;
-
-            if let Err(e) = self.materializer.start_writing(&outputs_lease).await {
-                return manager.error("start_writing_failed", e);
-            }
 
             if let Some(incremental) = incremental {
                 let start = Instant::now();
@@ -742,7 +771,7 @@ impl LocalExecutor {
                 .boxed()
                 .await?;
 
-            let execution_kind = match worker {
+            let execution_kind = match &worker {
                 None => CommandExecutionKind::Local {
                     digest: action_digest.dupe(),
                     command: args.to_vec(),
@@ -767,9 +796,10 @@ impl LocalExecutor {
                     liveliness_observer,
                     &scratch_path,
                     args,
-                    worker.as_deref(),
+                    worker,
                     &env,
                     network_access,
+                    &held,
                 )
                 .await
             {
@@ -818,9 +848,9 @@ impl LocalExecutor {
                         .finalize_outputs(request, digest_config, &outputs_lease)
                         .await
                     {
-                        Ok((output_values, hashing_time, leases)) => {
-                            published = Some(leases);
-                            (output_values, hashing_time)
+                        Ok(finalized) => {
+                            reported = true;
+                            finalized
                         }
                         Err(e) => {
                             return manager.error("calculate_output_values_failed", e);
@@ -834,6 +864,11 @@ impl LocalExecutor {
                             userspace_events: s.userspace_events,
                             kernel_events: s.kernel_events,
                             memory_peak: None,
+                            execution_isa: s
+                                .execution_isa
+                                .as_deref()
+                                .and_then(buck2_data::ExecutionIsa::from_arch)
+                                .map(|isa| isa as i32),
                         });
 
                     if let Some(memory_peak) =
@@ -925,9 +960,9 @@ impl LocalExecutor {
                         .finalize_outputs(request, digest_config, &outputs_lease)
                         .await
                     {
-                        Ok((output_values, hashing_time, leases)) => {
-                            published = Some(leases);
-                            (output_values, hashing_time)
+                        Ok(finalized) => {
+                            reported = true;
+                            finalized
                         }
                         Err(e) => {
                             return manager.error("calculate_output_values_failed", e);
@@ -950,12 +985,8 @@ impl LocalExecutor {
             }
         }
         .await;
-        if let Some(mut published) = published {
-            published.push(outputs_lease.into_read_lease());
-            result.held_outputs = Some(HeldOutputs {
-                lease: ReadLease::join(published),
-                content_based_at: self.content_based_outputs_at(),
-            });
+        if reported {
+            result.held_outputs = Some(ReadLease::new(outputs_lease));
         }
 
         result
@@ -970,7 +1001,6 @@ impl LocalExecutor {
     ) -> buck2_error::Result<(
         BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>,
         HashingInfo,
-        Vec<ReadLease>,
     )> {
         executor_stage_async(
             buck2_data::LocalStage {
@@ -990,7 +1020,6 @@ impl LocalExecutor {
     ) -> buck2_error::Result<(
         BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>,
         HashingInfo,
-        Vec<ReadLease>,
     )> {
         let mut builder = inputs_directory(request.inputs(), digest_config, &self.artifact_fs)?;
 
@@ -1023,7 +1052,6 @@ impl LocalExecutor {
         }
 
         let mut to_declare = vec![];
-        let mut to_publish = vec![];
         let mut mapped_outputs = BuckMutInsertionMap::with_capacity(entries.len());
 
         // Test outputs are reported like build outputs: the test orchestrator asks the
@@ -1032,40 +1060,20 @@ impl LocalExecutor {
             let value = extract_artifact_value(&builder, &output_path, digest_config)?;
             if let Some(value) = value {
                 // A content-based output is produced at a placeholder path, since its real path
-                // is only known once the content is hashed. The placeholder is scratch shared by
-                // every configuration of this action, which `HostSharingRequirements` keeps from
-                // running at once; this run still holds that permit. The deferred core's
-                // consumers copy from the declared path, and the permit is all that keeps the
-                // next configuration out of the placeholder, so there the output moves to its
-                // content path now. The disk-state core's consumers find content by digest, so
-                // there it is reported where it is, and the lease the result carries keeps the
-                // next configuration out until the result's readers are done.
-                if output.as_ref().has_content_based_path()
-                    && self.content_based_outputs_at() == ContentBasedOutputsAt::ContentPath
-                {
-                    let content_path = output
-                        .as_ref()
-                        .resolve(&self.artifact_fs, Some(&value.content_based_path_hash()))?
-                        .into_path();
-                    to_publish.push((output_path, content_path, value.dupe()));
-                } else {
-                    to_declare.push(DeclareArtifactPayload {
-                        path: output_path,
-                        artifact: value.dupe(),
-                    });
-                }
-
+                // is only known once the content is hashed, and is reported where it is: its
+                // consumers find the content by digest. The placeholder is shared by every
+                // configuration of this action, and the lease the result carries keeps the next
+                // configuration out until the result's readers are done.
+                to_declare.push(DeclareArtifactPayload {
+                    path: output_path,
+                    artifact: value.dupe(),
+                });
                 mapped_outputs.insert(output, value);
             }
         }
 
         self.materializer
             .declare_existing(outputs_lease, to_declare)
-            .await?;
-        let published =
-            buck2_util::future::try_join_all(to_publish.into_iter().map(|(src, dest, value)| {
-                self.materializer.publish(outputs_lease, src, dest, value)
-            }))
             .await?;
 
         Ok((
@@ -1074,17 +1082,7 @@ impl LocalExecutor {
                 hashing_duration: total_hashing_time,
                 hashed_artifacts_count: total_hashed_outputs,
             },
-            published,
         ))
-    }
-
-    /// Where this executor leaves a content-based output once it has hashed it.
-    fn content_based_outputs_at(&self) -> ContentBasedOutputsAt {
-        if self.materializer.is_disk_state() {
-            ContentBasedOutputsAt::WrittenPath
-        } else {
-            ContentBasedOutputsAt::ContentPath
-        }
     }
 
     async fn acquire_worker_permit(
@@ -1119,7 +1117,7 @@ impl LocalExecutor {
         _dispatcher: EventDispatcher,
     ) -> ControlFlow<
         CommandExecutionResult,
-        (Option<Arc<WorkerHandle>>, CommandExecutionManagerWithClaim),
+        (Option<WorkerRequest>, CommandExecutionManagerWithClaim),
     > {
         ControlFlow::Continue((None, manager))
     }
@@ -1132,68 +1130,76 @@ impl LocalExecutor {
         dispatcher: EventDispatcher,
     ) -> ControlFlow<
         CommandExecutionResult,
-        (Option<Arc<WorkerHandle>>, CommandExecutionManagerWithClaim),
+        (Option<WorkerRequest>, CommandExecutionManagerWithClaim),
     > {
         if let (Some(worker_spec), Some(worker_pool), ForkserverAccess::Client(_)) =
             (request.worker(), self.worker_pool.dupe(), &self.forkserver)
         {
-            let env = worker_spec
-                .env
-                .iter()
-                .map(|(k, v)| (OsString::from(k), OsString::from(v)));
-            let (new_worker, worker_fut) = worker_pool.get_or_create_worker(
-                worker_spec,
-                env,
-                &self.root,
-                self.forkserver.dupe(),
-                dispatcher,
-            );
+            // A request on the worker may pass its timeout between the pool handing the worker
+            // out and this action taking it for its own request. The worker is then to be
+            // killed, and the pool starts another.
+            loop {
+                let env = worker_spec
+                    .env
+                    .iter()
+                    .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+                let (new_worker, worker_fut) = worker_pool.get_or_create_worker(
+                    worker_spec,
+                    env,
+                    &self.root,
+                    self.forkserver.dupe(),
+                    dispatcher.dupe(),
+                );
 
-            if let Some(Ok(worker)) = worker_fut.peek() {
-                return ControlFlow::Continue((Some(worker.clone()), manager));
-            }
-
-            // Might make more sense for the stage to always be `WorkerWait` and for `WorkerInit` to be a separate, top level event
-            let stage = if new_worker {
-                buck2_data::LocalStage {
-                    stage: Some(
-                        buck2_data::WorkerInit {
-                            command: Some(buck2_data::WorkerInitCommand {
-                                argv: worker_spec.exe.clone(),
-                                env: worker_spec
-                                    .env
-                                    .iter()
-                                    .map(|(k, v)| buck2_data::EnvironmentEntry {
-                                        key: k.to_owned(),
-                                        value: v.to_owned(),
-                                    })
-                                    .collect(),
-                            }),
+                let worker = if let Some(Ok(worker)) = worker_fut.peek() {
+                    worker.dupe()
+                } else {
+                    // Might make more sense for the stage to always be `WorkerWait` and for `WorkerInit` to be a separate, top level event
+                    let stage = if new_worker {
+                        buck2_data::LocalStage {
+                            stage: Some(
+                                buck2_data::WorkerInit {
+                                    command: Some(buck2_data::WorkerInitCommand {
+                                        argv: worker_spec.exe.clone(),
+                                        env: worker_spec
+                                            .env
+                                            .iter()
+                                            .map(|(k, v)| buck2_data::EnvironmentEntry {
+                                                key: k.to_owned(),
+                                                value: v.to_owned(),
+                                            })
+                                            .collect(),
+                                    }),
+                                }
+                                .into(),
+                            ),
                         }
-                        .into(),
-                    ),
-                }
-            } else {
-                buck2_data::LocalStage {
-                    stage: Some(buck2_data::WorkerWait {}.into()),
-                }
-            };
-
-            match executor_stage_async(stage, worker_fut).await {
-                Ok(worker) => ControlFlow::Continue((Some(worker), manager)),
-                Err(e) => {
-                    let res = {
-                        let (manager, _missing_materialized_inputs) = check_inputs(
-                            manager,
-                            &self.artifact_fs,
-                            self.blocking_executor.as_ref(),
-                            request,
-                        )
-                        .await?;
-
-                        e.to_command_execution_result(request, manager)
+                    } else {
+                        buck2_data::LocalStage {
+                            stage: Some(buck2_data::WorkerWait {}.into()),
+                        }
                     };
-                    ControlFlow::Break(res)
+
+                    match executor_stage_async(stage, worker_fut).await {
+                        Ok(worker) => worker,
+                        Err(e) => {
+                            let res = {
+                                let (manager, _missing_materialized_inputs) = check_inputs(
+                                    manager,
+                                    &self.artifact_fs,
+                                    self.blocking_executor.as_ref(),
+                                    request,
+                                )
+                                .await?;
+
+                                e.to_command_execution_result(request, manager)
+                            };
+                            return ControlFlow::Break(res);
+                        }
+                    }
+                };
+                if let Some(worker_request) = worker.begin_request() {
+                    return ControlFlow::Continue((Some(worker_request), manager));
                 }
             }
         } else {
@@ -1219,7 +1225,8 @@ impl LocalExecutor {
             Some(IncrementalRecord::Outputs(recorded)) => recorded,
         };
         let mut outputs = Vec::new();
-        // The recorded outputs, each with where the run that made the record left it.
+        // The recorded outputs, each with the index of its output and its path, which is where
+        // the run that made the record left it.
         let mut left: Vec<(usize, &RecordedOutput, ProjectRelativePathBuf)> = Vec::new();
         for output in request.outputs() {
             let path = output
@@ -1235,15 +1242,7 @@ impl LocalExecutor {
                 continue;
             };
             if let Some(recorded) = recorded.get(artifact.path()) {
-                let left_at = if artifact.is_content_based_path()
-                    && self.content_based_outputs_at() == ContentBasedOutputsAt::ContentPath
-                {
-                    self.artifact_fs
-                        .resolve_build(artifact, Some(&recorded.content_based_path_hash()?))?
-                } else {
-                    path.clone()
-                };
-                left.push((outputs.len(), recorded, left_at));
+                left.push((outputs.len(), recorded, path.clone()));
             }
             outputs.push(IncrementalOutput {
                 path,
@@ -1260,10 +1259,8 @@ impl LocalExecutor {
         else {
             return Ok(IncrementalStart::Clean);
         };
-        for ((index, _, left_at), value) in left.into_iter().zip(values) {
-            let output = &mut outputs[index];
-            let from = (left_at != output.path).then_some(left_at);
-            output.recorded = Some((value, from));
+        for ((index, _, _), value) in left.into_iter().zip(values) {
+            outputs[index].recorded = Some(value);
         }
         Ok(IncrementalStart::Outputs(outputs))
     }
@@ -1291,17 +1288,16 @@ impl LocalExecutor {
         let mut unrecorded = Vec::new();
         for output in outputs {
             match output.recorded {
-                Some((value, from)) => recorded.push((output.path, value, from)),
+                Some(value) => recorded.push((output.path, value)),
                 None => unrecorded.push(output.path),
             }
         }
-        let filled = fill_each(recorded, |(path, value, from)| async move {
+        let filled = fill_each(recorded, |(path, value)| async move {
             self.materializer
                 .fill(
                     lease,
                     path.clone(),
                     value,
-                    from,
                     self.invocation_re_use_case,
                     cancellations,
                 )
@@ -1323,7 +1319,7 @@ impl LocalExecutor {
         // The run writes its previous outputs in place, which the store may hold by hardlink
         // and the core may have made read-only.
         self.materializer
-            .make_outputs_writable(output_paths(&self.artifact_fs, request)?)
+            .make_outputs_writable(lease, output_paths(&self.artifact_fs, request)?)
             .await
     }
 
@@ -1346,6 +1342,17 @@ impl LocalExecutor {
             .await
             .buck_error_context("Failed to cleanup output directory")
     }
+}
+
+/// Whether a queued action was superseded before it fetched its inputs: its command's own
+/// liveliness ended (a superseded test session, or one past `--overall-timeout`; test executions
+/// run under a never-cancelled context, so liveliness is how a supersede reaches them). A hybrid
+/// local leg's claim guard is deliberately not part of this: the remote leg restores it when it
+/// fails after claiming, and the local leg then has to run as the fallback.
+async fn superseded_before_materialization(
+    command_liveliness: &Arc<dyn LivelinessObserver>,
+) -> bool {
+    !command_liveliness.is_alive().await
 }
 
 /// Fills every output at once, as input materialization fetches its roots, and answers with
@@ -1379,9 +1386,8 @@ enum IncrementalStart {
 /// One output path of an incremental action and what its record has for it.
 struct IncrementalOutput {
     path: ProjectRelativePathBuf,
-    /// The recorded value and, for a content-based output, the content path it was left at;
-    /// `None` for an output the record lacks.
-    recorded: Option<(ArtifactValue, Option<ProjectRelativePathBuf>)>,
+    /// The recorded value; `None` for an output the record lacks.
+    recorded: Option<ArtifactValue>,
 }
 
 #[async_trait]
@@ -1444,8 +1450,10 @@ impl PreparedCommandExecutor for LocalExecutor {
             buck2_data::LocalStage {
                 stage: Some(buck2_data::LocalQueued {}.into()),
             },
-            self.host_sharing_broker
-                .acquire(request.host_sharing_requirements()),
+            self.host_sharing_broker.acquire_with_priority(
+                request.host_sharing_requirements(),
+                request.local_priority(),
+            ),
         )
         .await;
         manager.start_waiting_category(WaitingCategory::Unknown);
@@ -1521,10 +1529,10 @@ pub async fn materialize_inputs(
     digest_config: DigestConfig,
     re_use_case: RemoteExecutorUseCase,
     mut outputs: Vec<ProjectRelativePathBuf>,
+    purpose: MaterializationPurpose,
 ) -> buck2_error::Result<MaterializedInputPaths> {
     let mut artifacts = vec![];
     let mut scratch = ScratchPath(None);
-    let mut configuration_path_to_content_based_path_symlinks = vec![];
 
     for input in request.inputs().iter().chain(
         request
@@ -1558,8 +1566,6 @@ pub async fn materialize_inputs(
                                     &configuration_hash_path,
                                 )?;
                                 let symlink_value = builder.build(&configuration_hash_path)?;
-                                configuration_path_to_content_based_path_symlinks
-                                    .push((configuration_hash_path.clone(), symlink_value.dupe()));
                                 artifacts.push((configuration_hash_path, symlink_value));
                             }
                         } else {
@@ -1598,22 +1604,12 @@ pub async fn materialize_inputs(
         }
     }
 
-    // No producer declares these symlinks, so the consumer does, as it always has. A
-    // materializer that takes the requested values as the truth about disk ignores this
-    // declaration and creates the symlink from the pair in the request instead.
-    buck2_util::future::try_join_all(
-        configuration_path_to_content_based_path_symlinks
-            .into_iter()
-            .map(|(path, value)| materializer.declare_copy(path, value, vec![])),
-    )
-    .await?;
-
     let paths = artifacts.iter().map(|(path, _)| path.clone()).collect();
     let response = materializer
         .materialize(MaterializeRequest {
             artifacts,
             outputs,
-            purpose: MaterializationPurpose::IntermediateOnly,
+            purpose,
             re_use_case,
         })
         .await?;
@@ -1946,6 +1942,7 @@ mod tests {
     use std::cell::Cell;
     use std::str;
 
+    use buck2_common::liveliness_observer::LivelinessGuard;
     use buck2_common::liveliness_observer::NoopLivelinessObserver;
     use buck2_core::cells::CellResolver;
     use buck2_core::cells::cell_root_path::CellRootPathBuf;
@@ -1960,7 +1957,7 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::*;
-    use crate::materializers::deferred::NoDiskDeferredMaterializer;
+    use crate::materializers::v2::core::DiskStateMaterializer;
 
     fn artifact_fs(project_fs: ProjectRoot) -> ArtifactFs {
         ArtifactFs::new(
@@ -1980,9 +1977,7 @@ mod tests {
 
         let executor = LocalExecutor::new(
             artifact_fs,
-            Arc::new(NoDiskDeferredMaterializer::testing_new_no_disk(
-                project_fs.dupe(),
-            )?),
+            Arc::new(DiskStateMaterializer::testing_new(project_fs.dupe())?),
             Arc::new(IncrementalDbState::db_disabled()),
             Arc::new(DummyBlockingExecutor {
                 fs: project_fs.dupe(),
@@ -2161,5 +2156,47 @@ mod tests {
 
         gate.let_through(2);
         assert!(fills.await.is_err());
+    }
+
+    /// A hybrid local leg's manager liveliness is the command's own ANDed with the remote leg's
+    /// claim guard (hybrid.rs `local_exec_cmd`). RE cancels that guard when it claims and restores
+    /// it when it fails after claiming, so the leg must not be read as superseded while RE holds
+    /// its claim: only the command's own liveliness counts.
+    #[tokio::test]
+    async fn test_hybrid_claim_guard_is_not_a_supersede() {
+        let (command, _command_guard) = LivelinessGuard::create();
+        let (claim, claim_guard) = LivelinessGuard::create();
+        let leg: Arc<dyn LivelinessObserver> = Arc::new(command.dupe().and(claim));
+
+        let claimed = claim_guard.cancel();
+        assert!(
+            !leg.is_alive().await,
+            "the leg's liveliness reads ended while RE holds its claim"
+        );
+        assert!(
+            !superseded_before_materialization(&command).await,
+            "RE's claim alone must not cancel the local leg before materialization"
+        );
+
+        let _released = claimed.restore().expect("RE released its claim");
+        assert!(
+            leg.is_alive().await,
+            "the leg's liveliness is back once RE fails after claiming"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_superseded_when_command_liveliness_ends() {
+        let (command, command_guard) = LivelinessGuard::create();
+        assert!(
+            !superseded_before_materialization(&command).await,
+            "a live command is not superseded"
+        );
+
+        drop(command_guard);
+        assert!(
+            superseded_before_materialization(&command).await,
+            "a command whose own liveliness ended (a superseded test session) is superseded"
+        );
     }
 }

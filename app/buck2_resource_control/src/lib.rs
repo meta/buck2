@@ -87,6 +87,7 @@ pub mod memory_tracker {
     use allocative::Allocative;
     use buck2_common::init::ResourceControlConfig;
     use buck2_events::daemon_id::DaemonId;
+    use buck2_events::dispatch::EventDispatcher;
 
     use crate::buck_cgroup_tree::BuckCgroupTree;
 
@@ -100,6 +101,19 @@ pub mod memory_tracker {
         pub fn memory_pressure(&self) -> tokio::sync::watch::Receiver<bool> {
             tokio::sync::watch::Sender::new(false).subscribe()
         }
+
+        /// Nothing to report: this tracker never samples.
+        pub async fn report_daemon_shutdown(&self) {}
+
+        /// Never read: this platform reports no memory pressure.
+        pub async fn memory_pressure_60s_avg(&self) -> Option<f64> {
+            None
+        }
+
+        /// Never read: this platform does not track the memory of actions.
+        pub async fn actions_memory_percent(&self) -> Option<f64> {
+            None
+        }
     }
 
     pub type MemoryTrackerHandle = Arc<MemoryTracker>;
@@ -108,6 +122,7 @@ pub mod memory_tracker {
         _cgroup_tree: Option<BuckCgroupTree>,
         _resource_control_config: &ResourceControlConfig,
         _daemon_id: &DaemonId,
+        _daemon_dispatcher: EventDispatcher,
     ) -> buck2_error::Result<Option<MemoryTrackerHandle>> {
         Ok(None)
     }

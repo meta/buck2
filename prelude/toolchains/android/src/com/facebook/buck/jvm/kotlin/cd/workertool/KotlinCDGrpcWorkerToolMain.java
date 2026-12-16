@@ -13,6 +13,8 @@ package com.facebook.buck.jvm.kotlin.cd.workertool;
 import com.facebook.buck.core.util.log.Logger;
 import com.facebook.buck.jvm.cd.CompilerDaemonLoggerUtil;
 import com.facebook.buck.jvm.cd.workertool.grpc.WorkerGrpcServer;
+import com.facebook.buck.jvm.kotlin.cd.analytics.WorkerKind;
+import com.facebook.buck.jvm.kotlin.cd.analytics.WorkerWarmth;
 import com.facebook.infer.annotation.Nullsafe;
 import java.io.IOException;
 
@@ -26,6 +28,7 @@ public class KotlinCDGrpcWorkerToolMain {
   private static final String LOG_PATH = "buck-out/v2/kotlincd";
 
   public static void main(String[] args) throws IOException {
+    WorkerWarmth.CURRENT.mainStarted(WorkerKind.LOCAL_GRPC);
     CompilerDaemonLoggerUtil.setDefaultLogger("kotlincd_grpc_worker", LOG_PATH);
     Logger logger = Logger.get(KotlinCDGrpcWorkerToolMain.class.getName());
     logger.info("Starting KotlinCD Worker GRPC Server");

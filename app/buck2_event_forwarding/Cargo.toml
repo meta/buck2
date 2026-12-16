@@ -20,6 +20,7 @@ buck2_wrapper_common.workspace = true
 dupe.workspace = true
 futures.workspace = true
 parking_lot.workspace = true
+prost.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
@@ -27,7 +28,6 @@ tracing.workspace = true
 buck2_core.workspace = true
 buck2_data.workspace = true
 buck2_settings.workspace = true
-prost.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 

@@ -35,7 +35,6 @@
 //! ```
 
 pub(crate) mod alloc;
-pub(crate) mod structs;
 pub(crate) mod unordered_hasher;
 pub(crate) mod value;
 

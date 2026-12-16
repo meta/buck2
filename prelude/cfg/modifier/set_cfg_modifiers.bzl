@@ -60,7 +60,10 @@ def _get_package_path() -> str:
     Ex. `foo//bar/PACKAGE`
     """
 
-    return "{}//{}/PACKAGE".format(get_cell_name(), get_base_path())
+    base_path = get_base_path()
+    if base_path:
+        return "{}//{}/PACKAGE".format(get_cell_name(), base_path)
+    return "{}//PACKAGE".format(get_cell_name())
 
 def _is_buck_tree_file(path: str) -> bool:
     return path.endswith(("/PACKAGE", "/BUCK_TREE")) or path in ("PACKAGE", "BUCK_TREE")

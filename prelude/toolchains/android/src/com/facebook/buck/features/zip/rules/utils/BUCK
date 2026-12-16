@@ -23,6 +23,7 @@ buck_java_library(
 buck_java_binary(
     name = "zip_binary",
     main_class = "com.facebook.buck.features.zip.rules.utils.ZipMain",
+    short_lived = True,
     visibility = ["PUBLIC"],
     deps = [
         ":utils",

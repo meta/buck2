@@ -13,6 +13,7 @@ load(
 )
 load("@prelude//linking:types.bzl", "Linkage")
 load(":groups_types.bzl", "Group", "GroupFilterInfo", "Traversal")
+load(":transformation_spec.bzl", "TransformationKind")
 
 # What a project generator needs to reproduce the link, carried by an entry
 # when xcode data is enabled (`cxx.enable_xcode_data`).
@@ -101,8 +102,13 @@ def link_group_inlined_map_attr(root_attr):
                 ),
             ),
             # attributes
+            # Scripts named after a compilation flavor must use explicit source labels.
             attrs.option(
-                attrs.dict(key = attrs.string(), value = attrs.one_of(attrs.source(), attrs.any()), sorted = False),
+                attrs.dict(
+                    key = attrs.string(),
+                    value = attrs.one_of(attrs.enum(TransformationKind.values()), attrs.source(), attrs.any()),
+                    sorted = False,
+                ),
             ),
         ),
     )

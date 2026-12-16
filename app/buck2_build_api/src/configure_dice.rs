@@ -20,6 +20,7 @@ use buck2_common::io::IoProvider;
 use buck2_common::legacy_configs::configs::LegacyBuckConfig;
 use buck2_common::legacy_configs::dice::SetLegacyConfigs;
 use buck2_common::legacy_configs::key::BuckconfigKeyRef;
+use buck2_common::memory::ThreadCacheDisabled;
 use buck2_common::tenting::SetTentingAclProvider;
 use buck2_common::tenting::TentingAclProvider;
 use buck2_core::rollout_percentage::RolloutPercentage;
@@ -41,6 +42,7 @@ use dice::PageOutPolicy;
 use starlark::pagable::DeferredFieldReadsEnabled;
 
 use crate::actions::execute::dice_data::SetInvalidationTrackingConfig;
+use crate::artifact_groups::ProjectionFingerprintsEnabled;
 use crate::build::detailed_aggregated_metrics::dice::SetDetailedAggregatedMetricsHandle;
 use crate::build::detailed_aggregated_metrics::events::DetailedAggregatedMetricsHandle;
 
@@ -57,6 +59,8 @@ pub struct DiceEngineConfiguration {
     eviction_policy: EvictionPolicy,
     defer_field_reads: bool,
     key_read_ahead: bool,
+    projection_fingerprints: bool,
+    compact_retained_memory: bool,
 }
 
 /// Inputs used to resolve the settings shared by every root in an engine.
@@ -68,6 +72,10 @@ pub struct DiceEngineConfigurationInputs<'a> {
     pub defer_field_reads: bool,
     /// `hydration.key_read_ahead`.
     pub key_read_ahead: bool,
+    /// `hydration.projection_fingerprints`.
+    pub projection_fingerprints: bool,
+    /// `hydration.compact_retained_memory`.
+    pub compact_retained_memory: bool,
 }
 
 impl DiceEngineConfiguration {
@@ -80,13 +88,16 @@ impl DiceEngineConfiguration {
             eviction_policy,
             defer_field_reads,
             key_read_ahead,
+            projection_fingerprints,
+            compact_retained_memory,
         } = inputs;
         let dice_state_path = match std::env::var_os("BUCK2_DICE_DB_PATH") {
             Some(path) => Some(PathBuf::from(path)),
             None => dice_state_path.map(Path::to_path_buf),
         };
-        // Backend overrides, deferred reads and key read-ahead apply only when paging is
-        // enabled.
+        // Backend overrides, deferred reads, key read-ahead and projection fingerprints apply
+        // only when paging is enabled.
+        let projection_fingerprints = projection_fingerprints && dice_state_path.is_some();
         let (pagable_storage_backend, defer_field_reads, key_read_ahead) =
             if dice_state_path.is_some() {
                 (
@@ -114,10 +125,12 @@ impl DiceEngineConfiguration {
             } else {
                 EvictionPolicy::default()
             },
+            compact_retained_memory: dice_state_path.is_some() && compact_retained_memory,
             dice_state_path,
             pagable_storage_backend,
             defer_field_reads,
             key_read_ahead,
+            projection_fingerprints,
         })
     }
 
@@ -147,10 +160,17 @@ impl DiceEngineConfiguration {
             })?;
             storage.set_page_out_policy(self.page_out_policy);
             storage.set_eviction_policy(self.eviction_policy);
+            storage.set_compact_retained_memory(self.compact_retained_memory);
+            storage.set_reallocation_scope(|| Box::new(ThreadCacheDisabled::enter()));
             if self.defer_field_reads {
                 storage
                     .storage_context()
                     .get_or_init(|| DeferredFieldReadsEnabled);
+            }
+            if self.projection_fingerprints {
+                storage
+                    .storage_context()
+                    .get_or_init(|| ProjectionFingerprintsEnabled);
             }
             dice.set_pagable_storage(storage);
         }
@@ -233,6 +253,8 @@ pub async fn configure_dice_for_buck(
     defer_field_reads: bool,
     // Whether the paging store reads its key files ahead (`hydration.key_read_ahead`).
     key_read_ahead: bool,
+    // Whether a page-out fingerprints projection values (`hydration.projection_fingerprints`).
+    projection_fingerprints: bool,
 ) -> buck2_error::Result<(Arc<Dice>, BranchId)> {
     let engine_config = DiceEngineConfiguration::resolve(DiceEngineConfigurationInputs {
         dice_state_path,
@@ -241,6 +263,8 @@ pub async fn configure_dice_for_buck(
         eviction_policy,
         defer_field_reads,
         key_read_ahead,
+        projection_fingerprints,
+        compact_retained_memory: buck_settings.hydration.compact_retained_memory(),
     })?;
 
     let data = configure_dice_data_for_buck(DiceRootConfiguration {
@@ -278,6 +302,8 @@ mod tests {
             eviction_policy: EvictionPolicy::default(),
             defer_field_reads: false,
             key_read_ahead: false,
+            projection_fingerprints: false,
+            compact_retained_memory: false,
         }
     }
 
@@ -338,6 +364,8 @@ mod tests {
                 eviction_policy: EvictionPolicy::default(),
                 defer_field_reads: false,
                 key_read_ahead: true,
+                projection_fingerprints: true,
+                compact_retained_memory: false,
             })
         };
         assert!(resolve(Some(Path::new("dice-state")))?.key_read_ahead);

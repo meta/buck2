@@ -357,6 +357,49 @@ async fn run(
     ))
 }
 
+#[buck_test(skip_for_os = ["darwin", "windows"])]
+#[ignore = "Ancestry inference requires a Meta internal build"] // @oss-enable
+async fn test_agentcloud_node_uses_launcher_client_id(buck: &mut Buck) -> anyhow::Result<()> {
+    let record_path = buck.cwd().join("record.json");
+    let packaged = buck.cwd().join("agentcloud-node-bin");
+    let standalone = buck.cwd().join("agentcloud_node");
+    let updater = buck.cwd().join("agentcloud-node");
+    for exe in [&packaged, &standalone, &updater] {
+        std::fs::copy("/bin/sh", exe)?;
+    }
+
+    std::fs::write(buck.cwd().join("tool.sh"), "\"$@\"\nexit $?\n")?;
+    let script = ["/bin/sh".to_owned(), "tool.sh".to_owned()];
+    let direct: &[String] = &[];
+    for (exe, metadata, prefix, expected) in [
+        (&packaged, "", direct, false),
+        (&packaged, "id=agentcloud", direct, true),
+        (&standalone, "id=other,id=agentcloud", direct, true),
+        (&standalone, "id=agentcloud,id=other", direct, false),
+        (&standalone, "id=agentcloud,id=", direct, false),
+        (&packaged, "id= agentcloud ", direct, false),
+        (&packaged, "id=agentcloud", script.as_slice(), false),
+        (&updater, "id=agentcloud", direct, false),
+    ] {
+        buck.set_env("BUCK2_CLIENT_METADATA", metadata);
+        // A CLI client ID contributes to logging but cannot identify the launcher.
+        let (code, stderr, record) = run(
+            buck,
+            exe,
+            &record_path,
+            prefix,
+            &["--client-metadata", "id=agentcloud"],
+        )
+        .await?;
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_eq!(
+            record["agent_inferred_direct_call"], expected,
+            "{exe:?} {metadata:?} {prefix:?}"
+        );
+    }
+    Ok(())
+}
+
 // Ancestry inference is enabled only on Linux.
 #[buck_test(skip_for_os = ["darwin", "windows"])]
 #[ignore = "Ancestry inference requires a Meta internal build"] // @oss-enable

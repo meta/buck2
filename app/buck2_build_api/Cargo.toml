@@ -58,7 +58,6 @@ regex.workspace = true
 remote_execution.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-setsketch.workspace = true
 smallvec.workspace = true
 starlark.workspace = true
 starlark_map.workspace = true

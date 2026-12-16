@@ -20,14 +20,14 @@ class NoUnittestSkip(LintRule):
     """Flags `unittest`'s skip decorators, `skipTest()` and `SkipTest` in e2e tests.
 
     TestX reports a test that skips on every run of a platform as broken.
-    `buck_test(skip_for_os=..., skip_for_materializer=...)` passes the test
-    where it does not apply instead.
+    `buck_test(skip_for_os=...)` passes the test where it does not apply
+    instead.
     """
 
     ONCALL = "build_infra"
     MESSAGE = (
-        "Do not skip e2e tests; use `@buck_test(skip_for_os=[...])` or "
-        "`skip_for_materializer=[...]`, which passes the test where it does not apply."
+        "Do not skip e2e tests; use `@buck_test(skip_for_os=[...])`, which passes the "
+        "test where it does not apply."
     )
 
     VALID = [

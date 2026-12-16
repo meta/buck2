@@ -185,6 +185,7 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // Environment errors
         ErrorTag::NoValidCerts => rank!(environment),
         ErrorTag::CertExpired => rank!(environment),
+        ErrorTag::CertUnknownIssuer => rank!(environment),
         ErrorTag::ServerSigterm => rank!(environment),
         ErrorTag::IoMaterializerFileBusy => rank!(environment),
         ErrorTag::IoEdenDaemonRestarted => rank!(environment),
@@ -197,6 +198,9 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::ServerTransportError => rank!(environment),
         ErrorTag::ServerMemoryPressure => rank!(environment),
         ErrorTag::DaemonOomKilled => rank!(environment)
+            .exit_code(ExitCode::FatalOom)
+            .root_cause(),
+        ErrorTag::ServerAllocationFailed => rank!(environment)
             .exit_code(ExitCode::FatalOom)
             .root_cause(),
         // Note: This is only true internally due to buckwrapper
@@ -214,6 +218,8 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // Http 4xx errors could be either systemic problems or caused by user input.
         // Treat them as environment errors for alerting and SLIs, but input errors so that they aren't ignored by CI.
         ErrorTag::HttpClient => rank!(environment).exit_code(ExitCode::UserError),
+        // The host cannot reach the server: its network, DNS, proxy or trusted certificates.
+        ErrorTag::HttpConnection => rank!(environment),
         // Mostly caused by network related operation being too slow/timeout.
         ErrorTag::IoEdenNetworkCurlTimedout => rank!(environment),
         ErrorTag::IoWindowsSharingViolation => rank!(environment),
@@ -223,6 +229,10 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::IoWindowsNoSystemResources => rank!(environment),
         ErrorTag::RePermissionDenied => rank!(environment),
         ErrorTag::ReUserBadCerts => rank!(environment),
+        // Typically the RE scheduler rejecting an action it has no workers or quota for.
+        ErrorTag::ReInvalidArgument => rank!(environment),
+        // Typically an RE service has no hosts to route to, or it reset the connection.
+        ErrorTag::ReUnavailable => rank!(environment),
         ErrorTag::EPerm => rank!(environment),
         ErrorTag::IoPermissionDenied => rank!(environment),
         ErrorTag::IoStorageFull => rank!(environment).root_cause(),
@@ -240,10 +250,12 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::IoStaleNfsHandle => rank!(environment),
         ErrorTag::InvalidBuckOut => rank!(environment),
         ErrorTag::BuckdExeDeleted => rank!(environment),
+        ErrorTag::ForkserverStateDeleted => rank!(environment),
         ErrorTag::MissingProjectRoot => rank!(environment),
         ErrorTag::MissingHomeDir => rank!(environment),
         // Typically a checkout replaced the directory the daemon was started in.
         ErrorTag::DaemonStaleWorkingDir => rank!(environment),
+        ErrorTag::DaemonRestartMemoryPressure => rank!(environment),
         ErrorTag::ActionOom => rank!(environment).root_cause(),
         ErrorTag::DotslashError => rank!(environment),
         ErrorTag::SaplingNotFound => rank!(environment),
@@ -276,12 +288,12 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::BuckdInfoParseError => rank!(tier0),
         ErrorTag::MissingCommandResult => rank!(tier0),
         ErrorTag::DaemonWontDieFromKill => rank!(tier0),
+        ErrorTag::IsolationDirDeleted => rank!(tier0),
         ErrorTag::GrpcResponseMessageTooLarge => rank!(tier0),
         ErrorTag::ReClientCrash => rank!(tier0),
         ErrorTag::ReUnknownTcode => rank!(tier0),
         ErrorTag::ReCancelled => rank!(tier0),
         ErrorTag::ReUnknown => rank!(tier0),
-        ErrorTag::ReInvalidArgument => rank!(tier0),
         // This must outrank ReNotFound, which is otherwise always an infra error.
         ErrorTag::DeclaredArtifactNotFound => rank!(input),
         ErrorTag::ReNotFound => rank!(tier0),
@@ -290,7 +302,6 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::ReOutOfRange => rank!(tier0),
         ErrorTag::ReUnimplemented => rank!(tier0),
         ErrorTag::ReInternal => rank!(tier0),
-        ErrorTag::ReUnavailable => rank!(tier0),
         ErrorTag::ReDataLoss => rank!(tier0),
         ErrorTag::ReUnauthenticated => rank!(tier0),
         ErrorTag::ReCasArtifactWrongNumberOfInputs => rank!(tier0),
@@ -458,6 +469,8 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::Environment => rank!(environment).hidden(),
         ErrorTag::Tier0 => rank!(tier0).hidden(),
         // Daemon disconnected with nothing in stderr, likely SIGKILLed.
+        // How a daemon was lost, which says less than any tag about why.
+        ErrorTag::ServerSigkill => rank!(environment),
         ErrorTag::DaemonDisconnect => rank!(environment),
         // Could not determine the BuckVersion
         ErrorTag::BuckVersionError => rank!(tier0),
@@ -473,6 +486,8 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // about that didn't work
         ErrorTag::InterruptedByDaemonShutdown => rank!(input),
         ErrorTag::DaemonInactivityTimeout => rank!(input),
+        // The action or test ran `buck2` where the daemon running it is out of reach.
+        ErrorTag::DaemonUnreachableFromNestedClient => rank!(input),
         ErrorTag::DaemonIsBusy => rank!(input).exit_code(ExitCode::DaemonIsBusy),
         ErrorTag::DaemonPreempted => rank!(input).exit_code(ExitCode::DaemonPreempted),
         ErrorTag::ConfigureAttr => rank!(input),
@@ -519,6 +534,7 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // The action kept taking down the RE worker running it; the platform
         // attributes that to the action.
         ErrorTag::ReActionLostWorkers => rank!(input),
+        ErrorTag::ReUnsupportedDigestFunction => rank!(input),
         // Test runner hit fatal errors during test execution
         ErrorTag::TestFatal => rank!(input),
 
@@ -664,7 +680,39 @@ mod tests {
         assert_eq!(
             Some(ErrorTag::ServerPanicked),
             best_tag([ErrorTag::ServerPanicked, ErrorTag::WatchmanTimeout])
-        )
+        );
+        for explained in [ErrorTag::ServerMemoryPressure, ErrorTag::ServerPanicked] {
+            assert_eq!(
+                Some(explained),
+                best_tag([ErrorTag::ServerSigkill, explained])
+            );
+        }
+        assert_eq!(
+            Some(ErrorTag::ServerSigkill),
+            best_tag([ErrorTag::ServerSigkill, ErrorTag::DaemonDisconnect])
+        );
+        for how_it_died in [ErrorTag::ServerSigabrt, ErrorTag::DaemonDisconnect] {
+            assert_eq!(
+                Some(ErrorTag::ServerAllocationFailed),
+                best_tag([how_it_died, ErrorTag::ServerAllocationFailed])
+            );
+        }
+        assert_eq!(
+            Some(ErrorTag::DaemonOomKilled),
+            best_tag([ErrorTag::ServerAllocationFailed, ErrorTag::DaemonOomKilled])
+        );
+    }
+
+    #[test]
+    fn test_daemon_out_of_memory_exit_code() {
+        for tag in [ErrorTag::DaemonOomKilled, ErrorTag::ServerAllocationFailed] {
+            assert_eq!(error_tag_category(tag), Some(Tier::Environment));
+            assert_eq!(
+                tag.exit_code().exit_code(),
+                ExitCode::FatalOom.exit_code(),
+                "Callers tell a daemon that ran out of memory by this exit code"
+            );
+        }
     }
 
     #[test]

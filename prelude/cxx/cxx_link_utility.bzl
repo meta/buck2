@@ -26,13 +26,13 @@ load(
     "unpack_link_args_excluding_object_files_and_lazy_archives",
     "unpack_link_args_object_files_and_lazy_archives_only",
 )
-load("@prelude//linking:lto.bzl", "LtoMode")
 load(
     "@prelude//linking:shared_libraries.bzl",
     "SharedLibrary",  # @unused Used as a type
     "create_shlib_dwp_tree",
     "create_shlib_symlink_tree",
 )
+load("@prelude//linking:types.bzl", "LtoMode")
 load("@prelude//utils:arglike.bzl", "ArgLike")  # @unused Used as a type
 load(
     "@prelude//utils:utils.bzl",

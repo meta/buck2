@@ -31,8 +31,12 @@ public class JavaCDMain {
   /** Main entrypoint of JavaCD worker tool. */
   public static void main(String[] args) throws IOException {
     try {
-      JavaCDCommand command = new JavaCDCommand(args, ImmutableMap.copyOf(System.getenv()));
-      CompilerDaemonLoggerUtil.setDefaultLogger("javacd_worker", LOG_PATH);
+      ImmutableMap<String, String> env = ImmutableMap.copyOf(System.getenv());
+      JavaCDCommand command = new JavaCDCommand(args, env);
+      // Nothing collects a log file from a Remote Execution sandbox.
+      if (!env.containsKey("INSIDE_RE_WORKER")) {
+        CompilerDaemonLoggerUtil.setDefaultLogger("javacd_worker", LOG_PATH);
+      }
       CompilerDaemonLoggerUtil.setConsoleHandlerLogLevelTo(Level.WARNING);
       Logger logger = Logger.get(JavaCDMain.class.getName());
       System.setErr(new ErrorInterceptor());

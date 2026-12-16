@@ -12,6 +12,7 @@ use std::borrow::Cow;
 
 use allocative::Allocative;
 use buck2_hash::BuckFixedSortedMap;
+use pagable::Pagable;
 
 use crate::interpreter::rule_defs::cmd_args::CommandLineSink;
 
@@ -23,7 +24,7 @@ pub struct ExpandedCommandLine {
 }
 
 /// The digest of an ExpandedCommandLine.
-#[derive(Eq, PartialEq, Debug, Allocative)]
+#[derive(Eq, PartialEq, Debug, Allocative, Pagable)]
 pub struct ExpandedCommandLineDigest(
     // This is OK to skip because hash is stored inline.
     #[allocative(skip)] blake3::Hash,

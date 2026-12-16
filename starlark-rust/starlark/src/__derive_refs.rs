@@ -41,33 +41,15 @@ pub mod parse_args;
 pub mod representations;
 pub mod sig;
 
-// Re-exports for the methods_static!/globals_static! macros.
+// Re-exports for the globals_static! macro.
 pub use representations::ViewOfRepresentations;
 
 pub use crate::environment::GlobalsStatic;
-pub use crate::environment::MethodsStatic;
-// Re-export for const_frozen_string!, static_starlark_value!, and
-// declare_starlark_value_as_type! macro registry.
+// Re-export for the const_frozen_string! and static_starlark_value! macro registry.
 pub use crate::pagable::StaticHeapEntry;
 pub use crate::pagable::StaticValueEntry;
 // Re-exports for error types.
 pub use crate::pagable::error::PagableError;
-// Re-exports for vtable registration macro.
-pub use crate::pagable::vtable_register::VtableRegistered;
-#[cfg(feature = "pagable")]
-pub use crate::pagable::vtable_registry::DeserTypeId;
-#[cfg(feature = "pagable")]
-pub use crate::pagable::vtable_registry::VTableRegistryEntry;
-// Re-exports for TyStarlarkValue registration macro.
-pub use crate::typing::starlark_value::HasTyVTable;
-pub use crate::typing::starlark_value::TyStarlarkValueVTable;
-pub use crate::typing::starlark_value::TyStarlarkValueVTableGet;
-pub use crate::typing::starlark_value::TyStarlarkValueVTableStaticEntry;
-pub use crate::values::layout::avalues::array::AValueAnyArray;
-pub use crate::values::layout::avalues::simple::AValueFrozen;
-pub use crate::values::layout::vtable::AValueVTable;
+pub use crate::values::function::NativeConstructor;
+pub use crate::values::function::NativeConstructorSink;
 pub use crate::values::types::none::NoneType;
-// Re-export for declare_starlark_value_as_type! and #[starlark_types] proc macro output.
-pub use crate::values::types::starlark_value_as_type::StarlarkValueAsType;
-// Re-export for TypeMatcher pagable typetag registration macro.
-pub use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;

@@ -11,6 +11,8 @@
 //! This module defines the API between validators and Buck2 by specifying
 //! the schema for a JSON file that represents the result of a validator run.
 
+use buck2_error::ErrorTag;
+use buck2_error::conversion::from_any_with_tag;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -44,7 +46,7 @@ enum ValidationApiError {
     #[error("Validation result should contain valid JSON.")]
     InvalidJson {
         #[source]
-        error: serde_json::Error,
+        error: buck2_error::Error,
     },
     #[error("Incompatible version of validation result `{0}`, expected `{1}`.")]
     IncompatibleVersion(i64, i32),
@@ -58,7 +60,10 @@ enum ValidationApiError {
 pub(crate) fn parse_validation_result(content: &str) -> buck2_error::Result<ValidationResult> {
     let json: Value = match serde_json::from_str(content) {
         Ok(x) => x,
-        Err(error) => return Err((ValidationApiError::InvalidJson { error }).into()),
+        Err(error) => {
+            let error = from_any_with_tag(error, ErrorTag::Input);
+            return Err((ValidationApiError::InvalidJson { error }).into());
+        }
     };
     // Checked before the schema, so that a file written for another version is reported as such
     // whatever its layout is. An absent or ill-typed version fails the schema check below.
@@ -75,6 +80,8 @@ pub(crate) fn parse_validation_result(content: &str) -> buck2_error::Result<Vali
 
 #[cfg(test)]
 mod tests {
+    use buck2_error::Tier;
+
     use super::*;
 
     #[test]
@@ -90,6 +97,14 @@ mod tests {
                 .to_string()
                 .contains("Validation result should contain valid JSON.")
         )
+    }
+
+    #[test]
+    fn test_parse_truncated_json_is_input_error() {
+        for content in ["", r#"{"version": 1"#] {
+            let error = parse_validation_result(content).expect_err("Expected parsing to fail");
+            assert_eq!(error.get_tier(), Some(Tier::Input), "content: `{content}`");
+        }
     }
 
     #[test]

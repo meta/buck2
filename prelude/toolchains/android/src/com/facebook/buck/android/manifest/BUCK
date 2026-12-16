@@ -30,6 +30,7 @@ buck_java_binary(
     name = "generate_manifest_binary",
     blocklist = SIGNED_JAR_BLOCKLIST,
     main_class = "com.facebook.buck.android.manifest.GenerateManifestExecutableMain",
+    short_lived = True,
     visibility = ["PUBLIC"],
     deps = [
         ":manifest",
@@ -40,6 +41,7 @@ buck_java_binary(
     name = "replace_application_id_placeholders_binary",
     blocklist = SIGNED_JAR_BLOCKLIST,
     main_class = "com.facebook.buck.android.manifest.ReplaceApplicationIdPlaceholdersExecutableMain",
+    short_lived = True,
     visibility = ["PUBLIC"],
     deps = [
         ":manifest",

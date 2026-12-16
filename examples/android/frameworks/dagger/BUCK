@@ -1,0 +1,30 @@
+oncall("build_infra")
+
+# Dagger's KSP processor, as `ksp("com.google.dagger:dagger-compiler")` in Gradle.
+java_annotation_processor(
+    name = "dagger-compiler",
+    processor_class = "KSP:dagger.internal.codegen.KspComponentProcessor$Provider",
+    deps = ["//libs/com/google/dagger/dagger-compiler:dagger-compiler"],
+)
+
+kotlin_library(
+    name = "dagger",
+    srcs = glob(["src/main/kotlin/**/*.kt"]),
+    plugins = [":dagger-compiler"],
+    visibility = ["PUBLIC"],
+    deps = ["//libs/com/google/dagger/dagger:dagger"],
+)
+
+robolectric_test(
+    name = "tests",
+    srcs = glob(["src/test/kotlin/**/*.kt"]),
+    language = "KOTLIN",
+    manifest = "//testing:TestAndroidManifest.xml",
+    robolectric_runtime_dependencies = ["//libs/org/robolectric/android-all-instrumented:android-all-instrumented"],
+    deps = [
+        ":dagger",
+        "//libs/com/google/dagger/dagger:dagger",
+        "//libs/junit/junit:junit",
+        "//libs/org/robolectric/robolectric:robolectric",
+    ],
+)

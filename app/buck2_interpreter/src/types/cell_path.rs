@@ -20,9 +20,6 @@ use serde::Serializer;
 use starlark::any::ProvidesStaticType;
 use starlark::collections::StarlarkHasher;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::StarlarkPagable;
@@ -52,35 +49,27 @@ impl Serialize for StarlarkCellPath {
     }
 }
 
-starlark::methods_static!(CELL_PATH_METHODS = cell_path_methods);
-
-#[starlark_value(type = "CellPath")]
-impl<'v> StarlarkValue<'v> for StarlarkCellPath {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(CELL_PATH_METHODS.methods())
-    }
-
-    fn equals(&self, other: &Self) -> bool {
-        other.0 == self.0
-    }
-
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
-        self.0.hash(hasher);
-    }
-}
-
 /// A [cell](../../../concepts/key_concepts/#cells) and path relative to the cell.
 ///
 /// `CellPath`s are seen in labels like [`TargetLabel`](../TargetLabel) and
 /// [`ProvidersLabel`](../ProvidersLabel).
-#[starlark_module]
-fn cell_path_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "CellPath")]
+impl<'v> StarlarkValue<'v> for StarlarkCellPath {
+    fn equals(this: &Self, other: &Self) -> bool {
+        other.0 == this.0
+    }
+
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.0.hash(hasher);
+    }
+
     /// Create a new `CellPath` by joining a path to this path.
     ///
     /// The path components are
     /// [normalized](https://docs.rs/relative-path/1.9.3/relative_path/struct.RelativePath.html#method.normalize),
     /// e.g. `puppy/../doggy` will become `doggy`.
-    fn add<'v>(
+    #[starlark(method)]
+    fn add(
         this: &StarlarkCellPath,
         arg: &str,
         heap: Heap<'v>,
@@ -96,6 +85,6 @@ fn cell_path_methods(builder: &mut MethodsBuilder) {
     }
 }
 
-#[starlark_module]
-#[starlark_types(StarlarkCellPath as CellPath)]
-pub fn register_cell_path(globals: &mut GlobalsBuilder) {}
+pub fn register_cell_path(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkCellPath>();
+}

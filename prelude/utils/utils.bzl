@@ -20,7 +20,7 @@ def as_output(artifact: Artifact | OutputArtifact) -> OutputArtifact:
     else:
         return artifact.as_output()
 
-def value_or(x: [None, typing.Any], default: typing.Any) -> typing.Any:
+def value_or(x: typing.Any | None, default: typing.Any) -> typing.Any:
     return default if x == None else x
 
 def values_or(*xs: typing.Any | None) -> typing.Any | None:
@@ -37,7 +37,7 @@ def flatten(xss: list[list[typing.Any]]) -> list[typing.Any]:
 def flatten_dict(xss: list[dict[typing.Any, typing.Any]]) -> dict[typing.Any, typing.Any]:
     return {k: v for xs in xss for k, v in xs.items()}
 
-def from_named_set(srcs: [dict[str, Artifact | Dependency], list[Artifact | Dependency]]) -> dict[str, Artifact | Dependency]:
+def from_named_set(srcs: dict[str, Artifact | Dependency] | list[Artifact | Dependency]) -> dict[str, Artifact | Dependency]:
     """
     Normalize parameters of optionally named sources to a dictionary mapping
     names to sources, deriving the name from the short path when it's not
@@ -77,13 +77,13 @@ def map_idx(key: typing.Any, vals: list[typing.Any]) -> list[typing.Any]:
 def filter_and_map_idx(key: typing.Any, vals: list[typing.Any]) -> list[typing.Any]:
     return [x[key] for x in vals if key in x]
 
-def idx(x: [typing.Any, None], key: typing.Any) -> [typing.Any, None]:
+def idx(x: typing.Any | None, key: typing.Any) -> typing.Any | None:
     return x[key] if x != None else None
 
 def dedupe_by_value(vals: list[typing.Any]) -> list[typing.Any]:
     return list(set(vals))
 
-def map_val(func: typing.Callable[[typing.Any], typing.Any], val: [typing.Any, None]) -> [typing.Any, None]:
+def map_val(func: typing.Callable[[typing.Any], typing.Any], val: typing.Any | None) -> typing.Any | None:
     """
     If `val` if `None`, return `None`, else apply `func` to `val` and return the
     result.

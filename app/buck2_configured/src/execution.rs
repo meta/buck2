@@ -667,15 +667,12 @@ impl Key for ExecDepCfgKey {
         ctx: &mut DiceComputations,
         _cancellation: &CancellationContext,
     ) -> Self::Value {
-        let (node, super_package) = ctx
-            .get_target_node_with_super_package(&self.exec_dep)
-            .await?;
+        let node = ctx.get_target_node(&self.exec_dep).await?;
         CFG_CONSTRUCTOR_CALCULATION_IMPL
             .get()?
             .eval_cfg_constructor(
                 ctx,
                 node.as_ref(),
-                &super_package,
                 self.execution_platform_cfg.dupe(),
                 CfgConstructorModifiers::ExecPlatform,
                 node.rule_type(),

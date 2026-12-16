@@ -26,11 +26,13 @@ use crate::core::versions::IdleStatus;
 use crate::core::versions::VersionTracker;
 use crate::core::versions::introspection::VersionIntrospectable;
 use crate::dice::PagableNodeCounts;
+use crate::dice::PageOutCancel;
 use crate::epoch::cache::SharedCache;
 use crate::epoch::task::dice::DiceTask;
 use crate::key::DiceKey;
 use crate::key_index::AccessCutoff;
 use crate::metrics::AllocWindow;
+use crate::metrics::EvictedValues;
 use crate::metrics::Metrics;
 use crate::metrics::PagingMemoryMetrics;
 use crate::storage::EvictionPolicy;
@@ -195,23 +197,28 @@ impl ActorState {
         self.graph.backed_snapshot()
     }
 
+    pub(super) fn reallocate_dep_lists(&mut self, cancelled: PageOutCancel) -> u64 {
+        self.graph.reallocate_dep_lists(cancelled)
+    }
+
     pub(super) fn evict_backed(
         &mut self,
         keys: &[DiceKey],
         residency_cutoff: u64,
         access_cutoff: Option<&AccessCutoff>,
-    ) -> u64 {
+    ) -> EvictedValues {
         let window = AllocWindow::open();
-        let evicted_value_count =
-            self.graph
-                .evict_backed_if_unused(keys, residency_cutoff, access_cutoff);
+        let evicted = self
+            .graph
+            .evict_backed_if_unused(keys, residency_cutoff, access_cutoff);
         let net_freed_bytes = window.net_freed();
         if let Some(metrics) = &self.paging_memory {
-            metrics.record_nodes_paged_out(evicted_value_count);
+            metrics.record_nodes_paged_out(evicted.values);
             metrics.record_offloaded(net_freed_bytes);
-            metrics.record_evicted(evicted_value_count, net_freed_bytes);
+            metrics.record_evicted_values(evicted);
+            metrics.record_evicted_bytes(evicted, net_freed_bytes);
         }
-        evicted_value_count
+        evicted
     }
 
     /// Mark values that page-out considered but could not serialize, so they are

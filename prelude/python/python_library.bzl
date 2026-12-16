@@ -131,6 +131,7 @@ def create_python_library_info(
     par_style: str | None = None,
     package_style: str | None = None,
     lazy_imports_cache: [Artifact, None] = None,
+    inplace_bytecode: [ManifestInfo, None] = None,
 ):
     """
     Create a `PythonLibraryInfo` for a set of sources and deps
@@ -157,6 +158,7 @@ def create_python_library_info(
         standalone_resources = standalone_resources,
         outplace_resources = outplace_resources,
         bytecode = bytecode,
+        inplace_bytecode = inplace_bytecode,
         extensions = extensions,
     )
 
@@ -341,6 +343,19 @@ def _src_types(srcs: dict[str, Artifact], type_stubs: dict[str, Artifact]) -> di
 
     return src_types
 
+def _has_lifeguard_sources(srcs: dict[str, typing.Any]) -> bool:
+    # Mirrors Lifeguard's `resolve_source_map`: the backing file's extension makes it a
+    # `.py` or a `.pyi`, the destination names the module, and only the `.pyi` of a
+    # thrift-py3 `.types` module counts. Without either the cache is always empty.
+    for dest, src in srcs.items():
+        if src.extension == ".py":
+            return True
+        if src.extension == ".pyi":
+            module = dest.removesuffix(".pyi").removesuffix(".py").removesuffix("/__init__")
+            if module.endswith("/types"):
+                return True
+    return False
+
 def python_library_impl(ctx: AnalysisContext) -> list[Provider]:
     # Versioned params should be intercepted and converted away via the stub.
     expect(not ctx.attrs.versioned_srcs)
@@ -372,8 +387,11 @@ def python_library_impl(ctx: AnalysisContext) -> list[Provider]:
 
     # Compile bytecode.
     bytecode = None
+    inplace_bytecode = None
     if src_manifest != None and python_toolchain.pyc_compilation_enabled:
         bytecode = compile_manifests(ctx, [src_manifest])
+        if python_toolchain.checked_hash_bytecode:
+            inplace_bytecode = compile_manifests(ctx, [src_manifest], mode = "CHECKED_HASH")
         sub_targets["compile"] = [DefaultInfo(default_output = bytecode.artifacts[0][0])]
         sub_targets["src-manifest"] = [DefaultInfo(default_output = src_manifest.manifest, other_outputs = [a for a, _ in src_manifest.artifacts])]
 
@@ -393,8 +411,8 @@ def python_library_impl(ctx: AnalysisContext) -> list[Provider]:
 
     lazy_imports_analyzer = get_lazy_imports_analyzer(ctx)
     lazy_imports_cache_output = None
-    if lazy_imports_analyzer != None:
-        # Declared for every library; the action only runs when an incrementally analyzed binary reads it.
+    if lazy_imports_analyzer != None and _has_lifeguard_sources(qualified_srcs):
+        # The action only runs when an incrementally analyzed binary reads the cache.
         lazy_imports_cache_output = ctx.actions.declare_output("safer_lazy_imports/library-cache.bin")
 
     library_info = create_python_library_info(
@@ -406,6 +424,7 @@ def python_library_impl(ctx: AnalysisContext) -> list[Provider]:
         standalone_resources = standalone_resource_manifest,
         outplace_resources = outplace_resource_manifest,
         bytecode = bytecode,
+        inplace_bytecode = inplace_bytecode,
         deps = deps,
         shared_libraries = shared_libraries,
         native_deps = native_deps,
@@ -615,7 +634,15 @@ python_library = prelude_rule(
                  from the Python standard library.
             """,
             ),
-            "type_stubs": attrs.named_set(attrs.source(), sorted = True, default = []),
+            "type_stubs": attrs.named_set(
+                attrs.source(),
+                sorted = True,
+                default = [],
+                doc = """
+                Type stub files (`.pyi`) for the modules of this library. For type checking, a stub replaces the
+                `.py` source that it is named after. Stubs are not packaged into executables.
+            """,
+            ),
             "use_lifeguard_incremental": attrs.bool(default = False),
             "versioned_resources": attrs.option(attrs.versioned(attrs.named_set(attrs.source(), sorted = True)), default = None),
             "versioned_srcs": attrs.option(attrs.versioned(attrs.named_set(attrs.source(), sorted = True)), default = None),

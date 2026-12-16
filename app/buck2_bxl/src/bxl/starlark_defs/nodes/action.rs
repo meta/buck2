@@ -26,9 +26,6 @@ use derive_more::Display;
 use dupe::Dupe;
 use serde::Serialize;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -37,7 +34,7 @@ use starlark::values::StringValue;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
-use starlark::values::ValueTyped;
+use starlark::values::ValueOfAndGet;
 use starlark::values::list::AllocList;
 use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
@@ -59,27 +56,9 @@ pub(crate) struct StarlarkAction(pub(crate) Arc<RegisteredAction>);
 
 starlark_simple_value!(StarlarkAction);
 
-starlark::methods_static!(BXL_ACTION_METHODS = action_methods);
-
+/// Methods for an action obtained from [`bxl.AuditContext.output()`](../AuditContext#output).
 #[starlark_value(type = "bxl.Action")]
 impl<'v> StarlarkValue<'v> for StarlarkAction {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(BXL_ACTION_METHODS.methods())
-    }
-}
-
-impl<'v> UnpackValue<'v> for StarlarkAction {
-    type Type = Self;
-    type Error = Infallible;
-
-    fn unpack(_value: ValueOf<'v, Self>, get: ValueTyped<'v, Self>) -> Result<Self, Infallible> {
-        Ok(Self(get.as_ref().0.dupe()))
-    }
-}
-
-/// Methods for an action obtained from [`bxl.AuditContext.output()`](../AuditContext#output).
-#[starlark_module]
-fn action_methods(builder: &mut MethodsBuilder) {
     /// Gets the owning configured target label for an action.
     ///
     /// Sample usage:
@@ -88,7 +67,8 @@ fn action_methods(builder: &mut MethodsBuilder) {
     ///     action = ctx.audit().output("buck-out/path/to/__target__/artifact", "your_target_platform")
     ///     ctx.output.print(action.owner())
     /// ```
-    fn owner<'v>(
+    #[starlark(method)]
+    fn owner(
         this: StarlarkAction,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkConfiguredTargetLabel>> {
@@ -106,7 +86,8 @@ fn action_methods(builder: &mut MethodsBuilder) {
     }
 
     /// Gets the artifacts built by this action.
-    fn outputs<'v>(
+    #[starlark(method)]
+    fn outputs(
         this: StarlarkAction,
         heap: Heap<'v>,
     ) -> starlark::Result<AllocList<Vec<ValueOf<'v, StarlarkArtifactView<'v>>>>> {
@@ -118,6 +99,15 @@ fn action_methods(builder: &mut MethodsBuilder) {
                 .map(|a| ValueOf::alloc(heap, StarlarkArtifact::new(Artifact::from(a.dupe()))))
                 .collect(),
         ))
+    }
+}
+
+impl<'v> UnpackValue<'v> for StarlarkAction {
+    type Type = Self;
+    type Error = Infallible;
+
+    fn unpack(read: ValueOfAndGet<'v, Self>) -> Result<Self, Infallible> {
+        Ok(Self(read.get().as_ref().0.dupe()))
     }
 }
 
@@ -134,32 +124,14 @@ pub(crate) struct StarlarkActionQueryNode(pub(crate) ActionQueryNode);
 
 starlark_simple_value!(StarlarkActionQueryNode);
 
-starlark::methods_static!(ACTION_QUERY_NODE_VALUE_METHODS = action_query_node_value_methods);
-
+/// Methods for action query node.
 #[starlark_value(type = "bxl.ActionQueryNode")]
 impl<'v> StarlarkValue<'v> for StarlarkActionQueryNode {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(ACTION_QUERY_NODE_VALUE_METHODS.methods())
-    }
-}
-
-impl<'v> UnpackValue<'v> for StarlarkActionQueryNode {
-    type Type = Self;
-    type Error = Infallible;
-
-    fn unpack(_value: ValueOf<'v, Self>, get: ValueTyped<'v, Self>) -> Result<Self, Infallible> {
-        Ok(Self(get.as_ref().0.dupe()))
-    }
-}
-
-/// Methods for action query node.
-#[starlark_module]
-fn action_query_node_value_methods(builder: &mut MethodsBuilder) {
     /// Gets the attributes from the action query node. Returns a struct.
     #[starlark(attribute)]
-    fn attrs<'v>(this: StarlarkActionQueryNode, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+    fn attrs(this: StarlarkActionQueryNode, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
         let mut result = Vec::new();
-        this.0.attrs_for_each(|k, v| {
+        this.0.attrs_for_each(&|_| true, |k, v| {
             result.push((
                 k.to_owned(),
                 heap.alloc(StarlarkActionAttr(v.to_owned())).to_value(),
@@ -171,7 +143,8 @@ fn action_query_node_value_methods(builder: &mut MethodsBuilder) {
     }
 
     /// Gets optional action from the action query target node.
-    fn action<'v>(
+    #[starlark(method)]
+    fn action(
         this: &StarlarkActionQueryNode,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneOr<ValueOf<'v, StarlarkAction>>> {
@@ -183,7 +156,8 @@ fn action_query_node_value_methods(builder: &mut MethodsBuilder) {
     }
 
     /// Gets optional analysis from the action query target node.
-    fn analysis<'v>(
+    #[starlark(method)]
+    fn analysis(
         this: &StarlarkActionQueryNode,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneOr<ValueOf<'v, StarlarkAnalysisResult>>> {
@@ -203,6 +177,15 @@ fn action_query_node_value_methods(builder: &mut MethodsBuilder) {
     }
 }
 
+impl<'v> UnpackValue<'v> for StarlarkActionQueryNode {
+    type Type = Self;
+    type Error = Infallible;
+
+    fn unpack(read: ValueOfAndGet<'v, Self>) -> Result<Self, Infallible> {
+        Ok(Self(read.get().as_ref().0.dupe()))
+    }
+}
+
 #[derive(
     Debug,
     ProvidesStaticType,
@@ -218,21 +201,13 @@ pub(crate) struct StarlarkActionAttr(pub(crate) OwnedActionAttr);
 
 starlark_simple_value!(StarlarkActionAttr);
 
-starlark::methods_static!(ACTION_ATTR_METHODS = action_attr_methods);
-
-/// Action attr from an action query node.
+// Action attr from an action query node.
+/// Methods on action query node's attributes.
 #[starlark_value(type = "bxl.ActionAttr")]
 impl<'v> StarlarkValue<'v> for StarlarkActionAttr {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(ACTION_ATTR_METHODS.methods())
-    }
-}
-
-/// Methods on action query node's attributes.
-#[starlark_module]
-fn action_attr_methods(builder: &mut MethodsBuilder) {
     /// Returns the value of this attribute.
-    fn value<'v>(this: &StarlarkActionAttr, heap: Heap<'v>) -> starlark::Result<StringValue<'v>> {
+    #[starlark(method)]
+    fn value(this: &StarlarkActionAttr, heap: Heap<'v>) -> starlark::Result<StringValue<'v>> {
         Ok(heap.alloc(&this.0.0))
     }
 }

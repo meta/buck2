@@ -22,6 +22,7 @@ load(
     "KeystoreInfo",
 )
 load("@prelude//android:android_toolchain.bzl", "AndroidToolchainInfo")
+load("@prelude//android:cpu_filters.bzl", "CPU_FILTER_FOR_PRIMARY_PLATFORM")
 load("@prelude//android:util.bzl", "package_validators_decorator")
 load("@prelude//java/utils:java_more_utils.bzl", "get_path_separator_for_exec_os")
 load("@prelude//target_stats:target_stats.bzl", "target_stats_aggregate_providers_and_subtargets")
@@ -56,6 +57,7 @@ def android_apk_impl(ctx: AnalysisContext) -> list[Provider]:
         packaging_options = ctx.attrs.packaging_options,
         # Exclude BUCK_BUILD_ID from assets/BuildInfo.json for release builds.
         include_build_info_file = ctx.attrs.include_build_info_file and ctx.attrs.package_type != "release",
+        is_release = ctx.attrs.package_type == "release",
     )
 
     # With a deferred relink, the apk this rule outputs is built from the relinked libraries, and
@@ -119,9 +121,19 @@ def android_apk_impl(ctx: AnalysisContext) -> list[Provider]:
     )
     sub_targets.update(target_stats_subtargets)
 
+    no_dx_targets = set([target.label.raw_target() for target in ctx.attrs.no_dx])
+
     def apk_info(apk):
         return AndroidApkInfo(
             apk = apk,
+            compilation_deps = android_binary_info.deps_by_platform[android_binary_info.primary_platform],
+            native_compilation_deps = [
+                dep
+                for platform, deps in android_binary_info.deps_by_platform.items()
+                for dep in deps
+                if platform != CPU_FILTER_FOR_PRIMARY_PLATFORM or not ctx.attrs.cpu_filters or platform in ctx.attrs.cpu_filters
+            ],
+            compilation_jars = [dep.jar for dep in java_packaging_deps if dep.jar and dep.dex and dep.dex.dex.owner.raw_target() not in no_dx_targets],
             manifest = resources_info.manifest,
             materialized_artifacts = android_binary_info.materialized_artifacts,
             unstripped_shared_libraries = native_library_info.unstripped_shared_libraries,
@@ -214,6 +226,7 @@ def build_apk(
     validation_deps_outputs: [list[Artifact], None] = None,
     packaging_options: dict | None = None,
     include_build_info_file: bool = False,
+    is_release: bool = False,
     # Prefixes the files declared besides the apk, so one analysis can build two apks.
     name_prefix: str = "",
 ) -> Artifact:
@@ -291,20 +304,27 @@ def build_apk(
             else:
                 fail("Only 'excluded_resources' and 'uncompressed_files' are supported in packaging_options right now!")
 
-    weight = 1
-    if android_toolchain.apk_builder_fast_packaging:
-        apk_builder_args.add(
-            "--fast-packaging",
-            "--compression-threads",
-            str(android_toolchain.apk_builder_compression_threads),
-        )
+    compression_threads = max(1, android_toolchain.apk_builder_compression_threads)
+    apk_builder_args.add(
+        "--compression-threads",
+        str(compression_threads),
+    )
+    v1_signing_policy = android_toolchain.apk_v1_signing_policy
+    if v1_signing_policy not in ("always", "min-sdk", "min-sdk-non-release", "never"):
+        fail("Invalid apk_v1_signing_policy: {}".format(v1_signing_policy))
+    if v1_signing_policy == "min-sdk-non-release":
+        v1_signing_policy = "always" if is_release else "min-sdk"
+    if v1_signing_policy != "always":
+        apk_builder_args.add("--v1-signing-policy", v1_signing_policy)
 
-        # The deflate threads run on as many cores when the action runs locally.
-        weight = android_toolchain.apk_builder_compression_threads
-    if android_toolchain.apk_v1_signing_policy != "always":
-        apk_builder_args.add("--v1-signing-policy", android_toolchain.apk_v1_signing_policy)
-
-    actions.run(apk_builder_args, category = "apk_build", identifier = output_filename, allow_cache_upload = True, weight = weight)
+    # The deflate threads run on as many cores when the action runs locally.
+    actions.run(
+        apk_builder_args,
+        category = "apk_build",
+        identifier = output_filename,
+        allow_cache_upload = True,
+        weight = compression_threads,
+    )
 
     return output_apk
 

@@ -33,6 +33,7 @@ load(
     "SharedLibrary",
 )
 load("@prelude//linking:types.bzl", "LinkPreference")
+load("@prelude//utils:buckconfig.bzl", "read_string")
 load(":argsfiles.bzl", "CompileArgsfiles")
 load(
     ":compile_types.bzl",
@@ -65,6 +66,8 @@ load(
     "cxx_populate_xcode_attributes",
 )
 
+_XCODE_DATA_ENABLED = read_string("cxx", "enable_xcode_data", "false", root_cell = True).lower() == "true"
+
 CxxLibraryInfo = provider(
     fields = dict(
         target = provider_field(Label),
@@ -91,7 +94,7 @@ CxxRuleSubTargetParams = record(
 
 def xcode_data_enabled() -> bool:
     # Project generators must manually enable xcode data because it measurably increases memory usage.
-    return read_root_config("cxx", "enable_xcode_data", "false").lower() == "true"
+    return _XCODE_DATA_ENABLED
 
 # Parameters to control which providers to define when processing Cxx rules.
 # By default, generates all providers.
@@ -165,6 +168,8 @@ CxxRuleConstructorParams = record(
     # Additional information used to preprocess every unit of translation in the rule.
     extra_preprocessors = field(list[CPreprocessor], []),
     extra_preprocessors_info = field(list[CPreprocessorInfo], []),
+    # Private preprocessor inputs not exposed through the test-private provider or header-map subtarget.
+    extra_owner_preprocessors = field(list[CPreprocessor], []),
     # Additional preprocessor info to export to other rules.
     extra_exported_preprocessors = field(list[CPreprocessor], []),
     # Additional information used to link every object produced by the rule,

@@ -12,6 +12,7 @@ load(
     "JavaClassToSourceMapInfo",  # @unused Used as a type
     "create_class_to_source_map_from_jar",
     "create_class_to_source_map_info",
+    "create_sources_jar",
     "maybe_create_class_to_source_map_debuginfo",
 )
 load(
@@ -161,6 +162,7 @@ def get_class_to_source_map_info(
     class_to_srcs = None
     mapping_debuginfo = None
     sources_jar = None
+    sources_map = None
     if outputs != None:
         name = ctx.label.name
         java_toolchain = ctx.attrs._java_toolchain[JavaToolchainInfo]
@@ -170,22 +172,35 @@ def get_class_to_source_map_info(
             name = name + ".debuginfo.json",
             srcs = ctx.attrs.srcs,
         )
-        class_to_srcs, sources_jar = create_class_to_source_map_from_jar(
+        use_standalone_sources_jar = generate_sources_jar and java_toolchain.gen_sources_jar != None
+        class_to_srcs, legacy_sources_jar = create_class_to_source_map_from_jar(
             actions = ctx.actions,
             java_toolchain = java_toolchain,
             name = name + ".class_to_srcs.json",
             jar = outputs.classpath_entry.full_library,
             srcs = ctx.attrs.srcs,
             owner_target = str(ctx.label.raw_target()),
-            sources_jar_name = "{}-sources.jar".format(name) if generate_sources_jar else None,
+            sources_jar_name = "{}-sources.jar".format(name) if (generate_sources_jar and not use_standalone_sources_jar) else None,
             debuginfo = mapping_debuginfo,
             compiler_map = outputs.compiler_class_to_source_map,
         )
+        if use_standalone_sources_jar:
+            sources_jar, sources_map = create_sources_jar(
+                actions = ctx.actions,
+                java_toolchain = java_toolchain,
+                name = "{}-sources.jar".format(name),
+                srcs = ctx.attrs.srcs,
+                source_map_name = "{}.sources_map.json".format(name),
+            )
+        else:
+            sources_jar = legacy_sources_jar
         sub_targets["class-to-srcs"] = [DefaultInfo(default_output = class_to_srcs)]
         if outputs.compiler_class_to_source_map != None:
             sub_targets["compiler-class-to-srcs"] = [DefaultInfo(default_output = outputs.compiler_class_to_source_map)]
         if sources_jar:
             sub_targets["sources.jar"] = [DefaultInfo(default_output = sources_jar)]
+        if sources_map:
+            sub_targets["sources-map"] = [DefaultInfo(default_output = sources_map)]
 
     # Include class_to_src_map_deps for classmap collection. These are deps that
     # only contribute to the class-to-source map (for debugging) but not to compilation.

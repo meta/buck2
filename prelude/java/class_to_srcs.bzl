@@ -99,6 +99,24 @@ def create_class_to_source_map_from_jar(
     actions.run(cmd, category = "class_to_srcs_map_from_compiler" if compiler_map != None else "class_to_srcs_map")
     return (output, sources_jar)
 
+def create_sources_jar(
+    actions: AnalysisActions,
+    name: str,
+    java_toolchain: JavaToolchainInfo,
+    srcs: list[Artifact],
+    source_map_name: str | None = None,
+) -> (Artifact, Artifact | None):
+    output = actions.declare_output(name, has_content_based_path = True)
+    cmd = cmd_args(java_toolchain.gen_sources_jar[RunInfo])
+    cmd.add("-o", output.as_output())
+    source_map = None
+    if source_map_name:
+        source_map = actions.declare_output(source_map_name, has_content_based_path = True)
+        cmd.add("--source-map", source_map.as_output())
+    cmd.add(at_argfile(actions = actions, name = "sources_jar_argsfile.txt", args = srcs, has_content_based_path = True))
+    actions.run(cmd, category = "gen_sources_jar")
+    return (output, source_map)
+
 def maybe_create_class_to_source_map_debuginfo(actions: AnalysisActions, name: str, java_toolchain: JavaToolchainInfo, srcs: list[Artifact]) -> Artifact | None:
     # Only generate debuginfo if the debug info tool is available.
     if java_toolchain.gen_class_to_source_map_debuginfo == None:
@@ -113,7 +131,12 @@ def maybe_create_class_to_source_map_debuginfo(actions: AnalysisActions, name: s
     return output
 
 def merge_class_to_source_map_from_jar(
-    actions: AnalysisActions, name: str, java_toolchain: JavaToolchainInfo, relative_to: [CellRoot, None], deps: list[JavaClassToSourceMapInfo]
+    actions: AnalysisActions,
+    name: str,
+    java_toolchain: JavaToolchainInfo,
+    relative_to: [CellRoot, None],
+    deps: list[JavaClassToSourceMapInfo],
+    jar_paths: Artifact | None = None,
 ) -> Artifact:
     output = actions.declare_output(name, has_content_based_path = True)
 
@@ -130,6 +153,7 @@ def merge_class_to_source_map_from_jar(
         cmd_args(output.as_output(), format = "--output={}"),
         cmd_args(relative_to, format = "--relative-to={}") if relative_to != None else [],
         ["--mappings", mappings_file],
+        ["--jar-paths", jar_paths] if jar_paths != None else [],
         hidden = class_to_source_files,
     )
     actions.run(cmd, category = "merge_class_to_srcs_map")

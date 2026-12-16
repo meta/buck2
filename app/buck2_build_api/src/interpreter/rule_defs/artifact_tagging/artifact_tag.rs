@@ -23,8 +23,6 @@ use pagable::Pagable;
 use starlark::any::ProvidesStaticType;
 use starlark::collections::StarlarkHasher;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -104,31 +102,22 @@ impl fmt::Display for ArtifactTag {
 
 starlark_simple_value!(ArtifactTag);
 
-starlark::methods_static!(ARTIFACT_TAG_METHODS = artifact_tag_methods);
-
-#[starlark_value(type = "ArtifactTag")]
-impl<'v> StarlarkValue<'v> for ArtifactTag {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(ARTIFACT_TAG_METHODS.methods())
-    }
-
-    fn equals(&self, other: &Self) -> bool {
-        self == other
-    }
-
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
-        Hash::hash(self, hasher);
-    }
-}
-
 /// An `ArtifactTag` is used to associate inputs and outputs in an action.
 /// Tags are typically used with dependency files (dep files) to track which inputs are actually used
 /// during action execution, enabling more accurate incremental builds.
 ///
 /// For complete documentation including examples and the full workflow, see
-/// [`ctx.actions.artifact_tag()`](../AnalysisActions#analysisactionsartifact_tag).
-#[starlark_module]
-fn artifact_tag_methods(_: &mut MethodsBuilder) {
+/// [Dep Files](https://buck2.build/docs/rule_authors/dep_files/).
+#[starlark_value(type = "ArtifactTag")]
+impl<'v> StarlarkValue<'v> for ArtifactTag {
+    fn equals(this: &Self, other: &Self) -> bool {
+        this == other
+    }
+
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        Hash::hash(this, hasher);
+    }
+
     /// Tag both input and output artifacts with this tag.
     ///
     /// When artifacts are tagged, artifact visitors (like those used during action execution)
@@ -137,12 +126,14 @@ fn artifact_tag_methods(_: &mut MethodsBuilder) {
     ///
     /// Args:
     ///     inner: The artifact(s) or command line arguments. Can be a single artifact,
-    ///            a list of artifacts, or cmd_args containing artifacts.
+    ///            a list of artifacts, or cmd_args containing artifacts. A list is not
+    ///            command-line-like: wrap it in `cmd_args` to use the result in a command line.
     ///
     /// Returns:
     ///     The tagged value. If `inner` is command-line-like, returns a tagged command line;
     ///     otherwise returns a tagged value.
-    fn tag_artifacts<'v>(
+    #[starlark(method)]
+    fn tag_artifacts(
         this: &ArtifactTag,
         inner: Value<'v>,
         heap: Heap<'v>,
@@ -167,12 +158,14 @@ fn artifact_tag_methods(_: &mut MethodsBuilder) {
     ///
     /// Args:
     ///     inner: The artifact(s) or command line arguments. Can be a single artifact,
-    ///            a list of artifacts, or cmd_args containing artifacts.
+    ///            a list of artifacts, or cmd_args containing artifacts. A list is not
+    ///            command-line-like: wrap it in `cmd_args` to use the result in a command line.
     ///
     /// Returns:
     ///     The tagged value with tags applied only to inputs. If `inner` is command-line-like,
     ///     returns a tagged command line; otherwise returns a tagged value.
-    fn tag_inputs<'v>(
+    #[starlark(method)]
+    fn tag_inputs(
         this: &ArtifactTag,
         inner: Value<'v>,
         heap: Heap<'v>,
@@ -191,9 +184,9 @@ fn artifact_tag_methods(_: &mut MethodsBuilder) {
     }
 }
 
-#[starlark_module]
-#[starlark_types(ArtifactTag as ArtifactTag)]
-pub(crate) fn register_artifact_tag(globals: &mut GlobalsBuilder) {}
+pub(crate) fn register_artifact_tag(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<ArtifactTag>();
+}
 
 #[cfg(test)]
 mod tests {

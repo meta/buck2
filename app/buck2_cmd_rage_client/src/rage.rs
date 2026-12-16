@@ -20,8 +20,6 @@ use buck2_client_ctx::daemon::client::connect::BuckdProcessInfo;
 use buck2_client_ctx::exit_result::ExitResult;
 use buck2_client_ctx::thread_dump::thread_dump_command;
 use buck2_client_ctx::upload_re_logs::upload_re_logs;
-use buck2_common::argv::Argv;
-use buck2_common::argv::SanitizedArgv;
 use buck2_common::manifold::Bucket;
 use buck2_common::manifold::ManifoldClient;
 use buck2_data::InstantEvent;
@@ -389,10 +387,6 @@ impl RageCommand {
     {
         let timeout = Duration::from_secs(self.timeout);
         RageSection::get_skippable(title, timeout, command)
-    }
-
-    pub fn sanitize_argv(&self, argv: Argv) -> SanitizedArgv {
-        argv.no_need_to_sanitize()
     }
 }
 

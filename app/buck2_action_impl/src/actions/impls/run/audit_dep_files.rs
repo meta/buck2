@@ -52,6 +52,7 @@ async fn audit_dep_files(
     );
 
     let state = get_dep_files(ctx.per_transaction_data().get_dep_file_cache(), &key)
+        .await?
         .with_internal_error(|| format!("Failed to find dep files for key `{key}`"))?;
 
     let declared_dep_files = match state.declared_dep_files() {
@@ -68,7 +69,6 @@ async fn audit_dep_files(
     let result = state.result();
     let re_use_case = invocation_re_use_case(&ctx.ctx());
     let dep_files = read_dep_files(
-        state.has_signatures(),
         declared_dep_files,
         result,
         artifact_fs,

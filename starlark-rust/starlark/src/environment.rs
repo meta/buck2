@@ -82,14 +82,14 @@
 //! A slot that has not been assigned is empty, which is how a use before assignment is caught.
 
 mod globals;
-mod methods;
+mod members;
 mod module_dump;
 mod modules;
 pub(crate) mod names;
 pub(crate) mod slots;
 
 pub use globals::*;
-pub use methods::*;
+pub use members::*;
 pub use modules::*;
 use thiserror::Error;
 

@@ -74,6 +74,9 @@ enum ErrorTag {
   // Server error (5xx).
   HTTP_SERVER = 302;
   HTTP_SERVICE_UNAVAILABLE = 3503;
+  // No connection to the server or proxy could be established: name lookup,
+  // TCP connect, proxy tunnel or TLS handshake failed.
+  HTTP_CONNECTION = 303;
   // gRPC protocol error between client and server from the client side.
   // - Protocol error (e.g. malformed frame, or too large frame)
   // - Transport error (e.g. connection closed)
@@ -93,6 +96,8 @@ enum ErrorTag {
   DAEMON_REDIRECT = 505;
   // The buck2 daemon's executable has been deleted from disk.
   BUCKD_EXE_DELETED = 506;
+  // The forkserver's state directory was deleted while the daemon was running.
+  FORKSERVER_STATE_DELETED = 524;
   DAEMON_STARTUP_FAILED = 507;
   EXIT_STATUS = 517;
   EXIT_STATUS_UNKNOWN = 519;
@@ -101,6 +106,9 @@ enum ErrorTag {
   // and killed it.
   DAEMON_LAUNCH_TIMEOUT = 522;
   DAEMON_NESTED_CONSTRAINTS_MISMATCH = 509;
+  // A client started by an action or test of a daemon could not reach that
+  // daemon, and left it running.
+  DAEMON_UNREACHABLE_FROM_NESTED_CLIENT = 527;
   DAEMON_CONSTRAINTS_WRONG_AFTER_START = 510;
   DAEMON_DIR_CLEANUP_FAILED = 511;
   DAEMON_KILL_FAILED = 512;
@@ -115,6 +123,12 @@ enum ErrorTag {
   // The daemon's working directory was replaced underneath it, so the daemon
   // needs restarting
   DAEMON_STALE_WORKING_DIR = 521;
+  // The daemon's working directory, its isolation dir unless the daemon is
+  // shared, was deleted underneath it, so the daemon needs restarting
+  ISOLATION_DIR_DELETED = 525;
+  // The daemon restarted because it was under sustained memory pressure. The
+  // commands the restart interrupted fail with this error.
+  DAEMON_RESTART_MEMORY_PRESSURE = 526;
   // Too large gRPC message.
   GRPC_RESPONSE_MESSAGE_TOO_LARGE = 6;
   // `visibility`, `within_view`.
@@ -134,6 +148,10 @@ enum ErrorTag {
   // Server received SIGBUS for an address in its own executable's loaded
   // segments
   SERVER_SIGBUS_EXECUTABLE = 405;
+  // Server was killed with SIGKILL
+  SERVER_SIGKILL = 406;
+  // Server aborted because a memory allocation failed
+  SERVER_ALLOCATION_FAILED = 407;
   // Server disconnect with no error but memory pressure was detected.
   SERVER_MEMORY_PRESSURE = 401;
   DAEMON_OOM_KILLED = 404;
@@ -322,6 +340,9 @@ enum ErrorTag {
   RE_USER_QUOTA = 1341;
   RE_USER_BAD_CERTS = 1342;
   RE_ACTION_LOST_WORKERS = 1343;
+  // A server does not have the digest function that the build computes digests
+  // with.
+  RE_UNSUPPORTED_DIGEST_FUNCTION = 1344;
 
   // Dice Errors
   // Value: https://fburl.com/code/5dxzaw41
@@ -447,6 +468,9 @@ enum ErrorTag {
   // No valid internal or VPNless certs could be found
   NO_VALID_CERTS = 25;
   CERT_EXPIRED = 22001;
+  // A server presented a certificate that no root certificate trusted on this
+  // host has issued.
+  CERT_UNKNOWN_ISSUER = 22002;
 
   // Causes external to buck2, not specific to any one subsystem. Pair these
   // with a tag identifying the subsystem that hit them.

@@ -9,7 +9,6 @@
  */
 
 use allocative::Allocative;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
 use buck2_core::cells::name::CellName;
 use buck2_fs::paths::file_name::FileName;
@@ -77,10 +76,6 @@ impl PackageFilePath {
         self.path.cell()
     }
 
-    pub fn build_file_cell(&self) -> BuildFileCell {
-        BuildFileCell::new(self.cell())
-    }
-
     /// Directory containing this `PACKAGE` file.
     pub fn dir(&self) -> CellPath {
         self.path
@@ -90,9 +85,5 @@ impl PackageFilePath {
 
     pub fn path(&self) -> &CellPath {
         &self.path
-    }
-
-    pub fn file_name(&self) -> &FileName {
-        self.path.path().file_name().unwrap()
     }
 }

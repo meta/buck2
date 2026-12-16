@@ -126,7 +126,8 @@ impl SettingsReport {
         for layer in &self.layers {
             let (kind, path) = match &layer.origin {
                 SettingOrigin::Repository(path) => ("repository", Some(path)),
-                SettingOrigin::Local(path) => ("local", Some(path)),
+                SettingOrigin::HomeLocal(path) => ("home local", Some(path)),
+                SettingOrigin::RepoLocal(path) => ("repo local", Some(path)),
                 SettingOrigin::Rollout(path) => ("rollouts", Some(path)),
                 SettingOrigin::CommandLine => ("--setting", None),
                 // Not a layer.
@@ -176,7 +177,12 @@ impl SettingsReport {
             for (setting, assignment) in section.settings.iter().zip(&assignments) {
                 let origin = match &setting.origin {
                     Some(SettingOrigin::Repository(_)) => "repository".to_owned(),
-                    Some(SettingOrigin::Local(path)) => format!("local {}", path.display()),
+                    Some(SettingOrigin::HomeLocal(path)) => {
+                        format!("home local {}", path.display())
+                    }
+                    Some(SettingOrigin::RepoLocal(path)) => {
+                        format!("repo local {}", path.display())
+                    }
                     Some(SettingOrigin::Rollout(_)) => "rollouts".to_owned(),
                     Some(SettingOrigin::CommandLine) => "--setting".to_owned(),
                     Some(SettingOrigin::Buckconfig(key)) => format!("buckconfig {key}"),
@@ -193,7 +199,8 @@ impl SettingsReport {
                         .iter()
                         .map(|source| match source {
                             OverrideSource::CommandLine => "--setting",
-                            OverrideSource::LocalSettings => "local files",
+                            OverrideSource::HomeLocalSettings => "home local file",
+                            OverrideSource::RepoLocalSettings => "repo local file",
                         })
                         .collect();
                     let policy = if policy.is_empty() {
@@ -246,6 +253,7 @@ mod tests {
 
     use super::*;
     use crate::buckconfig::NoBuckconfig;
+    use crate::parser::default_isolation_dir;
     use crate::parser::resolve_settings_with_home;
 
     fn resolve(repo_settings: &str, flag: &str) -> buck2_error::Result<ResolvedSettings> {
@@ -257,7 +265,7 @@ mod tests {
         resolve_settings_with_home(
             repo.path().root().as_abs_path(),
             Some(home.path().root().as_abs_path()),
-            None,
+            Some(default_isolation_dir()),
             &[flag],
         )
     }
@@ -278,15 +286,18 @@ mod tests {
     #[test]
     fn report_names_origins() -> buck2_error::Result<()> {
         let resolved = resolve(
-            "[analysis]\nrecord_requested_anon_targets = false\n",
+            "[hydration]\npage_out_min_free_disk_gb = 50\n",
             "[agent_materialization]\nenabled = true",
         )?;
         let report = SettingsReport::new(&resolved, &mut NoBuckconfig)?;
 
         assert!(report.hash.starts_with("buck2settings-"));
-        let anon = find(&report, "analysis", "record_requested_anon_targets");
-        assert_eq!(anon.value, Value::Bool(false));
-        assert!(matches!(anon.origin, Some(SettingOrigin::Repository(_))));
+        let free_disk = find(&report, "hydration", "page_out_min_free_disk_gb");
+        assert_eq!(free_disk.value, Value::from(50));
+        assert!(matches!(
+            free_disk.origin,
+            Some(SettingOrigin::Repository(_))
+        ));
         let enabled = find(&report, "agent_materialization", "enabled");
         assert_eq!(enabled.value, Value::Bool(true));
         assert_eq!(enabled.origin, Some(SettingOrigin::CommandLine));
@@ -296,10 +307,7 @@ mod tests {
         assert_eq!(defer.internal_default, Some(Value::Bool(true)));
 
         let text = report.render(true);
-        assert!(
-            text.contains("record_requested_anon_targets = false"),
-            "{text}"
-        );
+        assert!(text.contains("page_out_min_free_disk_gb = 50"), "{text}");
         assert!(text.contains("(repository)"), "{text}");
         assert!(text.contains("enabled = true"), "{text}");
         assert!(text.contains("(--setting)"), "{text}");

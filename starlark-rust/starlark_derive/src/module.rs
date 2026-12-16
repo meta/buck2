@@ -17,7 +17,7 @@
 
 pub(crate) mod param_spec;
 pub(crate) mod parse;
-mod render;
+pub(crate) mod render;
 pub(crate) mod simple_param;
 mod typ;
 pub(crate) mod util;
@@ -25,6 +25,29 @@ pub(crate) mod util;
 use proc_macro::TokenStream;
 use syn::ItemFn;
 use syn::parse_macro_input;
+
+pub(crate) fn starlark_methods(attr: TokenStream, input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as syn::ItemStatic);
+
+    fn starlark_methods_impl(
+        attr: TokenStream,
+        input: syn::ItemStatic,
+    ) -> syn::Result<TokenStream> {
+        if !attr.is_empty() {
+            return Err(syn::Error::new_spanned(
+                proc_macro2::TokenStream::from(attr),
+                "`#[starlark_methods]` takes no arguments",
+            ));
+        }
+        let x = parse::parse_table(input)?;
+        Ok(render::render_table(x)?.into())
+    }
+
+    match starlark_methods_impl(attr, input) {
+        Ok(x) => x,
+        Err(e) => e.to_compile_error().into(),
+    }
+}
 
 pub(crate) fn starlark_module(attr: TokenStream, input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as ItemFn);

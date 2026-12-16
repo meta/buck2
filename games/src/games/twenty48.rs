@@ -104,9 +104,9 @@ impl Game {
 
     fn spawn_tile(&mut self) {
         let mut empty = Vec::new();
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                if self.board[y][x] == 0 {
+        for (y, row) in self.board.iter().enumerate() {
+            for (x, &tile) in row.iter().enumerate() {
+                if tile == 0 {
                     empty.push((x, y));
                 }
             }

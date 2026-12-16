@@ -18,7 +18,9 @@ path = "snapshots/tests/gui_snapshots.rs"
 [dependencies]
 allocative.workspace = true
 anyhow.workspace = true
+blake3.workspace = true
 buck2_cli_proto.workspace = true
+buck2_common.workspace = true
 buck2_data.workspace = true
 buck2_error.workspace = true
 buck2_event_log.workspace = true
@@ -37,6 +39,7 @@ rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
 

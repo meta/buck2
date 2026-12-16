@@ -24,9 +24,10 @@ use crate as starlark;
 use crate::collections::SmallMap;
 use crate::environment::GlobalsBuilder;
 use crate::eval::Evaluator;
+use crate::values::Absent;
 use crate::values::Value;
 use crate::values::ValueOf;
-use crate::values::dict::DictType;
+use crate::values::dict::StarlarkDict;
 use crate::values::record::field::Field;
 use crate::values::record::record_type::RecordType;
 use crate::values::string::StarlarkStr;
@@ -65,7 +66,7 @@ pub(crate) fn register_record(builder: &mut GlobalsBuilder) {
     ///
     /// Records are stored deduplicating their field names, making them more memory efficient than dictionaries.
     fn record<'v>(
-        #[starlark(kwargs)] kwargs: ValueOf<'v, DictType<StarlarkStr, Value<'v>>>,
+        #[starlark(kwargs)] kwargs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, Value<'v>>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<ValueOf<'v, RecordTypeView<'v>>> {
         // Every Value must either be a field or a value (the type)
@@ -95,7 +96,7 @@ pub(crate) fn register_record(builder: &mut GlobalsBuilder) {
     /// ```
     fn field<'v>(
         #[starlark(require = pos)] typ: Value<'v>,
-        default: Option<Value<'v>>,
+        #[starlark(default = Absent)] default: Option<Value<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, Field<'v>>> {
         // We compile the type even if we don't have a default to raise the error sooner

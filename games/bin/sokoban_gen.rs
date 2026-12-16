@@ -242,13 +242,13 @@ impl Grid {
         let goal_set: HashSet<_> = goals.iter().copied().collect();
         let box_set: HashSet<_> = boxes.iter().copied().collect();
         let mut lines = Vec::new();
-        for y in 0..self.height {
+        for (y, row) in self.cells.iter().enumerate().take(self.height) {
             let mut line = String::new();
-            for x in 0..self.width {
+            for (x, &wall) in row.iter().enumerate().take(self.width) {
                 let is_goal = goal_set.contains(&(x, y));
                 let is_box = box_set.contains(&(x, y));
                 let is_player = (x, y) == player;
-                let ch = if self.cells[y][x] {
+                let ch = if wall {
                     '#'
                 } else if is_player && is_goal {
                     '+'

@@ -9,13 +9,20 @@
  */
 
 use std::array;
+use std::cell::Cell;
+use std::marker::PhantomData;
 use std::num::NonZeroU32;
+use std::ops::Deref;
+use std::sync::Arc as StdArc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use allocative::Allocative;
+use allocative::Visitor;
+use arc_swap::ArcSwap;
+use arc_swap::Guard;
 use dupe::Dupe;
 use lock_free_hashtable::raw::LockFreeRawTable;
 use lock_free_vec::LockFreeVec;
@@ -33,43 +40,83 @@ use crate::storage::DiceStorage;
 const KEY_BY_INDEX_BUCKETS: usize =
     lock_free_vec::buckets_for_max_capacity(DiceKeyIndex::MAX_INDEX_IN_SHARD as usize + 1);
 
+type KeysByIndex = LockFreeVec<DiceKeyErased, KEY_BY_INDEX_BUCKETS>;
+
+/// A key in the index, for a short look at it. The index keeps the key's allocation only until
+/// [`DiceKeyIndex::reallocate`] moves the key, and a `KeyRef` keeps it for as long as the
+/// `KeyRef` lives. It is not `Send`, so that none is held across an await: whoever needs the
+/// key for longer takes a reference of their own, with `dupe`.
+pub(crate) struct KeyRef {
+    keys: Guard<StdArc<KeysByIndex>>,
+    index: usize,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Deref for KeyRef {
+    type Target = DiceKeyErased;
+
+    fn deref(&self) -> &DiceKeyErased {
+        self.keys
+            .get(self.index)
+            .expect("checked by `DiceKeyIndex::get`")
+    }
+}
+
+fn visit_keys<'a, 'b: 'a>(keys: &ArcSwap<KeysByIndex>, visitor: &'a mut Visitor<'b>) {
+    keys.load_full().visit(visitor)
+}
+
 /// We bound each shard to only store up to u32 size entry. Together with `SHARDS`s shards, this
 /// is capable to ~4 billion keys. After which point, it is probably too large for DICE to
 /// store in memory anyways.
 #[derive(Allocative, Default)]
 struct Shard {
     table: LockFreeRawTable<NonZeroU32>,
-    key_by_index: LockFreeVec<DiceKeyErased, KEY_BY_INDEX_BUCKETS>,
-    /// Mutex is used for updates. Lookups do not need to acquire the lock.
-    mutex: Mutex<()>,
+    /// Replaced as a whole by [`Shard::reallocate`]. The vector that replaces one has an equal
+    /// key at each of its indices, so whichever a reader loaded answers the same.
+    #[allocative(visit = visit_keys)]
+    key_by_index: ArcSwap<KeysByIndex>,
+    /// Held for updates; lookups do not acquire it. Counts the leading keys that
+    /// [`Shard::reallocate`] has moved.
+    mutex: Mutex<usize>,
 }
 
 impl Shard {
     fn get(&self, key: DiceKeyErasedRef, hash: u64) -> Option<u32> {
-        self.table
-            .lookup(hash, |k| {
-                self.key_by_index
-                    .get(k.get() as usize - 1)
-                    .expect("no key in index indicates a bug in the underlying data structures")
-                    .as_ref()
-                    == key
-            })
-            .map(|k| k.get() - 1)
+        loop {
+            let keys = self.key_by_index.load();
+            // Set on meeting an index inserted after `keys` were replaced.
+            let newer_index = Cell::new(false);
+            let found = self
+                .table
+                .lookup(hash, |k| match keys.get(k.get() as usize - 1) {
+                    Some(indexed) => indexed.as_ref() == key,
+                    None => {
+                        newer_index.set(true);
+                        false
+                    }
+                });
+            if found.is_some() || !newer_index.get() {
+                return found.map(|k| k.get() - 1);
+            }
+        }
     }
 
     fn insert_unique_unchecked(
         &self,
-        _lock: &MutexGuard<()>,
+        _lock: &MutexGuard<usize>,
         key: DiceKeyErased,
         hash: u64,
     ) -> u32 {
+        // Not replaced while the lock is held.
+        let keys = self.key_by_index.load();
         assert!(
-            self.key_by_index.len() < DiceKeyIndex::MAX_INDEX_IN_SHARD as usize,
+            keys.len() < DiceKeyIndex::MAX_INDEX_IN_SHARD as usize,
             "too many dice keys"
         );
-        let index = self.key_by_index.len() as u32;
+        let index = keys.len() as u32;
         let off_by_one = NonZeroU32::new(index + 1).unwrap();
-        self.key_by_index.push_at(index as usize, key).ok().unwrap();
+        keys.push_at(index as usize, key).ok().unwrap();
         self.table.insert(
             hash,
             off_by_one,
@@ -78,9 +125,34 @@ impl Shard {
                 // which currently does not exist in `LockFreeRawTable`.
                 k1 == k2
             },
-            |k| self.key_by_index.get(k.get() as usize - 1).unwrap().hash(),
+            |k| keys.get(k.get() as usize - 1).unwrap().hash(),
         );
         index
+    }
+
+    /// Moves the keys not moved before; returns how many.
+    fn reallocate(&self) -> u64 {
+        let mut moved = self.mutex.lock();
+        let old = self.key_by_index.load_full();
+        let len = old.len();
+        if *moved == len {
+            return 0;
+        }
+        let new = KeysByIndex::new();
+        for (index, key) in old.iter().enumerate() {
+            let key = if index < *moved {
+                key.dupe()
+            } else {
+                key.reallocated()
+            };
+            new.push_at(index, key).ok().unwrap();
+        }
+        let newly_moved = (len - *moved) as u64;
+        *moved = len;
+        self.key_by_index.store(StdArc::new(new));
+        // Before `old` goes, which may free every key it refers to.
+        drop(moved);
+        newly_moved
     }
 }
 
@@ -167,7 +239,7 @@ impl DiceKeyIndex {
             // to record demand immediately, without acquiring this shard's writer lock.
             if let Some(accesses) = &self.accesses {
                 accesses.shards[shard_index as usize]
-                    .push_at(shard.key_by_index.len(), AtomicU32::new(0))
+                    .push_at(shard.key_by_index.load().len(), AtomicU32::new(0))
                     .ok()
                     .unwrap();
             }
@@ -184,12 +256,33 @@ impl DiceKeyIndex {
         self.index(CowDiceKeyHashed::key(key))
     }
 
-    pub(crate) fn get(&self, key: DiceKey) -> &DiceKeyErased {
+    pub(crate) fn get(&self, key: DiceKey) -> KeyRef {
         let unpack = DiceKeyUnpacked::unpack(key);
-        self.shards[unpack.shard_index as usize]
-            .key_by_index
-            .get(unpack.index_in_shard as usize)
-            .unwrap()
+        let keys = self.shards[unpack.shard_index as usize].key_by_index.load();
+        let index = unpack.index_in_shard as usize;
+        assert!(keys.get(index).is_some(), "{key:?} is not in the index");
+        KeyRef {
+            keys,
+            index,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Moves every key indexed since the last call to a new allocation, and drops the index's
+    /// reference to the old one. A key is allocated by the computation that first requests it,
+    /// among the values computations produce, where it keeps the allocator from returning the
+    /// memory of those values once they are evicted; the new keys are allocated together by
+    /// the calling thread. Stops between shards once `cancelled`, leaving the rest for the
+    /// next call. Returns the number of keys moved.
+    pub(crate) fn reallocate(&self, cancelled: impl Fn() -> bool) -> u64 {
+        let mut moved = 0;
+        for shard in &self.shards {
+            if cancelled() {
+                break;
+            }
+            moved += shard.reallocate();
+        }
+        moved
     }
 }
 
@@ -345,7 +438,7 @@ mod introspect {
             let mut ret = HashMap::default();
 
             for (shard_index, shard) in self.shards.iter().enumerate() {
-                for (index_in_shard, key) in shard.key_by_index.iter().enumerate() {
+                for (index_in_shard, key) in shard.key_by_index.load().iter().enumerate() {
                     ret.insert(
                         DiceKeyUnpacked {
                             shard_index: shard_index as u32,
@@ -386,8 +479,11 @@ impl DiceKeyUnpacked {
 #[cfg(test)]
 mod tests {
     use std::cmp;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::Ordering;
+    use std::thread;
 
     use allocative::Allocative;
     use async_trait::async_trait;
@@ -407,6 +503,33 @@ mod tests {
     use crate::key_index::AccessTracker;
     use crate::key_index::DiceKeyIndex;
     use crate::key_index::DiceKeyUnpacked;
+
+    #[derive(
+        Hash, Clone, Copy, Dupe, Eq, PartialEq, Allocative, Display, Debug, Pagable
+    )]
+    #[pagable_typetag(DiceKeyDyn)]
+    struct TestKey(u64);
+
+    #[async_trait]
+    impl Key for TestKey {
+        type Value = ();
+
+        async fn compute(
+            &self,
+            _ctx: &mut DiceComputations,
+            _cancellations: &CancellationContext,
+        ) -> Self::Value {
+            unimplemented!("not needed")
+        }
+
+        fn equality_behavior() -> crate::EqualityBehavior<Self::Value> {
+            crate::EqualityBehavior::Compare(|_x, _y| unimplemented!("not needed"))
+        }
+
+        fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+            NoValueSerialize::<Self::Value>::new()
+        }
+    }
 
     #[test]
     fn age_buckets_preserve_recent_order_and_cover_the_batch_range() {
@@ -459,33 +582,6 @@ mod tests {
 
     #[test]
     fn test() {
-        #[derive(
-            Hash, Clone, Copy, Dupe, Eq, PartialEq, Allocative, Display, Debug, Pagable
-        )]
-        #[pagable_typetag(DiceKeyDyn)]
-        struct TestKey(u64);
-
-        #[async_trait]
-        impl Key for TestKey {
-            type Value = ();
-
-            async fn compute(
-                &self,
-                _ctx: &mut DiceComputations,
-                _cancellations: &CancellationContext,
-            ) -> Self::Value {
-                unimplemented!("not needed")
-            }
-
-            fn equality_behavior() -> crate::EqualityBehavior<Self::Value> {
-                crate::EqualityBehavior::Compare(|_x, _y| unimplemented!("not needed"))
-            }
-
-            fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
-                NoValueSerialize::<Self::Value>::new()
-            }
-        }
-
         let key_index = DiceKeyIndex::default();
         let mut max_index = 0;
 
@@ -546,6 +642,82 @@ mod tests {
             seen_shards.iter().min().unwrap(),
             seen_shards.iter().max().unwrap(),
             max_index,
+        );
+    }
+    #[test]
+    fn reallocating_moves_each_key_once_and_keeps_its_index() {
+        let typed = |key_index: &DiceKeyIndex, key| {
+            key_index.get(key).dupe().downcast::<TestKey>().unwrap()
+        };
+
+        let key_index = DiceKeyIndex::default();
+        let keys: Vec<_> = (0..1000).map(|i| key_index.index_key(TestKey(i))).collect();
+        let originals: Vec<_> = keys.iter().map(|key| typed(&key_index, *key)).collect();
+
+        assert_eq!(key_index.reallocate(|| true), 0, "cancelled before any");
+        assert_eq!(key_index.reallocate(|| false), 1000);
+        let moved: Vec<_> = keys.iter().map(|key| typed(&key_index, *key)).collect();
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(moved[i].0, i as u64);
+            assert!(!Arc::ptr_eq(&moved[i], &originals[i]));
+            assert_eq!(
+                Arc::strong_count(&originals[i]),
+                1,
+                "the index no longer refers to the original"
+            );
+            assert_eq!(key_index.index_key(TestKey(i as u64)), *key);
+        }
+
+        let newer = key_index.index_key(TestKey(1000));
+        let newer_original = typed(&key_index, newer);
+        assert_eq!(
+            key_index.reallocate(|| false),
+            1,
+            "only the key indexed since"
+        );
+        assert!(!Arc::ptr_eq(&typed(&key_index, newer), &newer_original));
+        for (i, key) in keys.iter().enumerate() {
+            assert!(Arc::ptr_eq(&typed(&key_index, *key), &moved[i]));
+        }
+    }
+
+    #[test]
+    fn lookups_and_inserts_race_reallocation() {
+        const WORKERS: u64 = 4;
+        const KEYS: u64 = 20_000;
+
+        let key_index = DiceKeyIndex::default();
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let workers: Vec<_> = (1..=WORKERS)
+                .map(|worker| {
+                    let key_index = &key_index;
+                    scope.spawn(move || {
+                        // A key of the worker's own, then one every worker indexes.
+                        for value in (0..KEYS).flat_map(|i| [worker * KEYS + i, i]) {
+                            let key = key_index.index_key(TestKey(value));
+                            assert_eq!(key_index.index_key(TestKey(value)), key);
+                            let read = key_index.get(key).as_any().downcast_ref().copied();
+                            assert_eq!(read, Some(TestKey(value)));
+                        }
+                    })
+                })
+                .collect();
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    key_index.reallocate(|| false);
+                }
+            });
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+
+        assert_eq!(
+            key_index.introspect().len() as u64,
+            (WORKERS + 1) * KEYS,
+            "each key is indexed once"
         );
     }
 }

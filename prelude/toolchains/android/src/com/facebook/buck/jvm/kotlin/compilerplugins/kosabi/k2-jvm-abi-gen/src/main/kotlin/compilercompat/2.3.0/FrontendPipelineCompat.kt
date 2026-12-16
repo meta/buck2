@@ -16,16 +16,20 @@
 
 package com.facebook
 
+import org.jetbrains.kotlin.backend.jvm.createJvmFileFacadeClass
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.cli.jvm.compiler.VfsBasedProjectEnvironment
 import org.jetbrains.kotlin.cli.jvm.compiler.createContextForIncrementalCompilation
 import org.jetbrains.kotlin.cli.jvm.compiler.createLibraryListForJvm
 import org.jetbrains.kotlin.cli.pipeline.jvm.JvmFrontendPipelinePhase
 import org.jetbrains.kotlin.com.intellij.openapi.project.Project
+import org.jetbrains.kotlin.com.intellij.openapi.vfs.VirtualFile
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.descriptors.SourceElement
 import org.jetbrains.kotlin.diagnostics.DiagnosticReporterFactory
 import org.jetbrains.kotlin.diagnostics.impl.BaseDiagnosticsCollector
 import org.jetbrains.kotlin.extensions.CompilerConfigurationExtension
+import org.jetbrains.kotlin.extensions.PreprocessedFileCreator
 import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirNamedFunction
@@ -35,6 +39,8 @@ import org.jetbrains.kotlin.fir.resolve.ScopeSession
 import org.jetbrains.kotlin.fir.session.IncrementalCompilationContext
 import org.jetbrains.kotlin.fir.session.environment.AbstractProjectFileSearchScope
 import org.jetbrains.kotlin.fir.visitors.FirDefaultVisitorVoid
+import org.jetbrains.kotlin.ir.declarations.IrClass
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.resolve.multiplatform.hmppModuleName
@@ -150,3 +156,22 @@ fun prepareLibrariesScopeAndIncrementalContextCompat(
   context?.precompiledBinariesFileScope?.let { librariesScope -= it }
   return librariesScope to context
 }
+
+/** The configuration extensions of [project]; Kotlin 2.5.20 reads them from the configuration. */
+fun compilerConfigurationExtensionsCompat(
+    project: Project,
+    configuration: CompilerConfiguration,
+): List<CompilerConfigurationExtension> = CompilerConfigurationExtension.getInstances(project)
+
+/** Maps a source file to the file the compiler reads; Kotlin 2.5.20 removed this preprocessing. */
+fun preprocessedFileCreatorCompat(project: Project): (VirtualFile) -> VirtualFile {
+  val creator = PreprocessedFileCreator(project)
+  return { creator.create(it) }
+}
+
+/** Kotlin 2.4 dropped the `deserializeIr` parameter; stand-in facades never deserialize IR. */
+fun createJvmFileFacadeClassCompat(
+    origin: IrDeclarationOrigin,
+    name: Name,
+    source: SourceElement,
+): IrClass = createJvmFileFacadeClass(origin, name, source, deserializeIr = { false })

@@ -79,19 +79,22 @@ async fn test_hash_all_commands_key_change(buck: &Buck) -> anyhow::Result<()> {
     .await?;
     expect_exec_count(buck, 1).await?;
 
-    // Again expecting a rebuild as the action once again doesn't match, but
-    // while is mismatches with the 2nd action (which had a differet key),
-    // it does match the 1st action (which had the same key). Since the 2nd
-    // action clobbered the output, however, this *must* re-run.
-    buck.build(&[
-        "//:test",
-        "-c",
-        "test.param=123",
-        "-c",
-        "test.category=cat1",
-    ])
-    .await?;
-    expect_exec_count(buck, 1).await?;
+    // Not expecting a rebuild this time: the action mismatches with the 2nd action (which had a
+    // different key), but it matches the 1st action (which had the same key). The 2nd action
+    // clobbered the output, so the 1st action's content has to be put back at the path.
+    let res = buck
+        .build(&[
+            "//:test",
+            "-c",
+            "test.param=123",
+            "-c",
+            "test.category=cat1",
+        ])
+        .await?;
+    expect_exec_count(buck, 0).await?;
+
+    let output = res.build_report()?.output_for_target("//:test")?;
+    assert_eq!(std::fs::read_to_string(output)?.trim_end(), "123");
     Ok(())
 }
 

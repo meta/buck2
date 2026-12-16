@@ -27,6 +27,9 @@ class KotlinCDLoggingContext(
   /** Wall-clock duration of the step, in milliseconds; null when the step does not time itself. */
   var durationMs: Long? = null
 
+  /** True only when the step is known to have succeeded. */
+  var successful: Boolean = false
+
   private val _extras: MutableMap<String, MutableList<String>> = mutableMapOf()
   val extras: Map<String, List<String>>
     get() = _extras

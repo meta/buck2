@@ -40,13 +40,17 @@ use crate::core::versions::IdleStatus;
 use crate::core::versions::introspection::VersionIntrospectable;
 use crate::deps::graph::SeriesParallelDeps;
 use crate::dice::PagableNodeCounts;
+use crate::dice::PageOutCancel;
 use crate::epoch::evaluator::VersionState;
 use crate::epoch::task::dice::DiceTask;
 use crate::key::DiceKey;
 use crate::key_index::AccessCutoff;
+use crate::key_index::DiceKeyIndex;
+use crate::metrics::EvictedValues;
 use crate::metrics::Metrics;
 use crate::storage::EvictionPolicy;
 use crate::storage::PagingSetup;
+use crate::storage::ReallocationScope;
 use crate::updater::ActiveTransactionGuard;
 use crate::updater::ChangeType;
 use crate::value::DiceValidValue;
@@ -401,18 +405,34 @@ impl CoreStateHandle {
     }
 
     /// Evict values backed no later than `residency_cutoff`, protecting keys demanded since
-    /// `access_cutoff` when present. Returns the number of resident graph values evicted,
-    /// including multiple retained revisions of a key.
+    /// `access_cutoff` when present. Returns the resident graph values evicted, including
+    /// multiple retained revisions of a key.
     pub(crate) fn evict_backed_batch(
         &self,
         keys: Vec<DiceKey>,
         residency_cutoff: u64,
         access_cutoff: Option<AccessCutoff>,
-    ) -> impl Future<Output = u64> + use<> {
+    ) -> impl Future<Output = EvictedValues> + use<> {
         self.call(move |resp| StateRequest::EvictBacked {
             keys,
             residency_cutoff,
             access_cutoff,
+            resp,
+        })
+    }
+
+    /// Moves the dep lists of the keys certified over a new one since the last call to new
+    /// allocations, and then the keys `key_index` has indexed since, on the core thread.
+    pub(crate) fn reallocate(
+        &self,
+        key_index: std::sync::Arc<DiceKeyIndex>,
+        cancelled: PageOutCancel,
+        scope: Option<ReallocationScope>,
+    ) -> impl Future<Output = Reallocated> + use<> {
+        self.call(move |resp| StateRequest::Reallocate {
+            key_index,
+            cancelled,
+            scope,
             resp,
         })
     }
@@ -548,6 +568,14 @@ impl<T: Send + 'static> Responder<T> {
     }
 }
 
+/// What a [`StateRequest::Reallocate`] moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reallocated {
+    /// How many claims got a new certificate when the dep lists of their keys moved.
+    pub(crate) dep_list_claims: u64,
+    pub(crate) keys: u64,
+}
+
 /// Core state is accessed via message passing to a single threaded processor
 pub(super) enum StateRequest {
     /// Commits the changes at the branch's head. The new VersionNumber that should be used is
@@ -653,7 +681,16 @@ pub(super) enum StateRequest {
         keys: Vec<DiceKey>,
         residency_cutoff: u64,
         access_cutoff: Option<AccessCutoff>,
-        resp: Responder<u64>,
+        resp: Responder<EvictedValues>,
+    },
+    /// Move the dep lists of the keys certified over a new one since the last such request,
+    /// and the keys indexed since, to new allocations.
+    Reallocate {
+        key_index: std::sync::Arc<DiceKeyIndex>,
+        cancelled: PageOutCancel,
+        /// Held on the core thread while it moves them.
+        scope: Option<ReallocationScope>,
+        resp: Responder<Reallocated>,
     },
     /// Mark nodes that page-out could not serialize.
     MarkNonPageable {

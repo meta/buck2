@@ -12,6 +12,7 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::sync::Arc as StdArc;
 use std::time::Duration;
+use std::time::Instant;
 
 use allocative::Allocative;
 use dice_core::BranchId;
@@ -19,6 +20,7 @@ use dice_core::Version;
 use dupe::Dupe;
 use pagable::StorageContext;
 use pagable::storage::handle::PagableStorageHandle;
+use pagable::storage::traits::PageOutRoot;
 use parking_lot::RwLock;
 
 use crate::DiceTransactionUpdater;
@@ -28,6 +30,7 @@ use crate::api::data::DiceData;
 use crate::api::user_data::UserComputationData;
 use crate::arc::Arc;
 use crate::core::state::CoreStateHandle;
+use crate::core::state::Reallocated;
 use crate::core::state::init_state;
 use crate::introspection::graph::GraphIntrospectable;
 use crate::key::DiceKey;
@@ -38,13 +41,16 @@ use crate::metrics::PageInKeyTypeMetrics;
 use crate::metrics::PagingMemorySnapshot;
 use crate::storage::DiceStorage;
 use crate::storage::EvictionPolicy;
+use crate::storage::PageOutTimes;
+use crate::storage::ReallocationScope;
 use crate::storage::ReclaimOptions;
 use crate::updater::TransactionUpdater;
 
 /// Cancellation check for [`Dice::page_out_cancellable`]: returns `true` when the
-/// in-progress page-out should stop promptly. Polled per key, so it must be cheap
-/// and lock-free. A capture-free `fn`, so it needs no allocation and is `Copy`ed
-/// into each page-out worker.
+/// in-progress page-out should stop promptly. Polled before each row the page-out
+/// writes, so it must be cheap and lock-free, and once it returns `true` it must
+/// keep returning `true` until the page-out returns. A capture-free `fn`, so it
+/// needs no allocation and is `Copy`ed into each page-out worker.
 pub type PageOutCancel = fn() -> bool;
 
 /// How soon after a version's computations stop making progress they are first checked for
@@ -58,7 +64,7 @@ pub(crate) const DEFAULT_CYCLE_CHECK_INTERVAL: Duration = Duration::from_secs(1)
 /// transaction runs on a branch its caller was handed.
 #[derive(Allocative)]
 pub struct Dice {
-    pub(crate) key_index: DiceKeyIndex,
+    pub(crate) key_index: StdArc<DiceKeyIndex>,
     pub(crate) state_handle: CoreStateHandle,
     pub(crate) global_data: StdArc<DiceData>,
     branch_data: StdArc<RwLock<HashMap<BranchId, StdArc<DiceData>>>>,
@@ -163,7 +169,7 @@ impl Dice {
         let global_data = StdArc::new(global_data);
 
         StdArc::new(Dice {
-            key_index: DiceKeyIndex::for_storage(pagable_storage.as_ref()),
+            key_index: StdArc::new(DiceKeyIndex::for_storage(pagable_storage.as_ref())),
             state_handle,
             global_data,
             branch_data: StdArc::new(RwLock::new(HashMap::default())),
@@ -347,6 +353,13 @@ impl Dice {
             .and_then(|storage| storage.on_disk_size_bytes())
     }
 
+    /// How many reads of the fields that paged-in values keep in storage have failed so far.
+    pub(crate) fn failed_deferred_reads(&self) -> u64 {
+        self.pagable_storage
+            .as_ref()
+            .map_or(0, DiceStorage::failed_deferred_reads)
+    }
+
     /// Storage-owned context used by serializer-specific paging telemetry.
     #[doc(hidden)]
     pub fn pagable_storage_context(&self) -> Option<&StorageContext> {
@@ -484,21 +497,29 @@ impl Dice {
     /// No-op if `DiceStorage` was not configured on the builder.
     pub async fn page_out(self: &StdArc<Self>) -> anyhow::Result<()> {
         // Never cancelled.
-        self.page_out_cancellable(|| false).await
+        self.page_out_cancellable(|| false, Vec::new()).await?;
+        Ok(())
     }
 
     /// Like [`Dice::page_out`], but stops promptly once `cancelled` returns true
-    /// (checked per key), leaving a partially paged-out graph (a valid state —
+    /// (checked before each row it writes), leaving a partially paged-out graph (a valid state —
     /// paged-out values hydrate back on demand). Used by automatic idle page-out
     /// so it can yield promptly when a new command starts.
     ///
-    /// Returns no count. Evictions are applied asynchronously on the state
-    /// thread and are not all done when this returns, so read
+    /// Returns when the steps of the page-out ended, and no count. Evictions are applied
+    /// asynchronously on the state thread and are not all done when this returns, so read
     /// [`Dice::paged_out_node_total`] once the queue has drained instead.
+    ///
+    /// `roots` are values that are not the graph's, for this page-out to write with it: each
+    /// as a row of its own, sharing with the graph's values the rows of what they hold in
+    /// common. A root is told its row's key once the row has committed. One that is not
+    /// written, because the page-out was cancelled or failed first or because there is no
+    /// storage, is dropped untold.
     pub async fn page_out_cancellable(
         self: &StdArc<Self>,
         cancelled: PageOutCancel,
-    ) -> anyhow::Result<()> {
+        roots: Vec<Box<dyn PageOutRoot>>,
+    ) -> anyhow::Result<PageOutTimes> {
         if !self.no_computation_running().await {
             // A command can race in and start computing even after the caller
             // waited for idle — `wait_for_idle` is not a lasting guarantee. On the
@@ -507,18 +528,24 @@ impl Dice {
             // aren't cancelled, something called this while a computation runs, which
             // risks paging out a value that's being recomputed — surface it.
             if cancelled() {
-                return Ok(());
+                return Ok(PageOutTimes::default());
             }
             return Err(anyhow::anyhow!(
                 "Dice::page_out called while a computation is running"
             ));
         }
         let Some(storage) = self.pagable_storage.as_ref() else {
-            return Ok(());
+            return Ok(PageOutTimes::default());
         };
+        // Before any value is written: the writing takes far longer and is what a command
+        // cancels, and a value it wrote can be evicted whether or not it finished.
+        if storage.compacts_retained_memory() && !cancelled() {
+            self.reallocate(cancelled, storage.reallocation_scope())
+                .await;
+        }
         let keys = self.state_handle.keys_to_page_out().await;
         storage
-            .page_out(keys, &self.key_index, &self.state_handle, cancelled)
+            .page_out(keys, &self.key_index, &self.state_handle, cancelled, roots)
             .await
     }
 
@@ -573,6 +600,50 @@ impl Dice {
             }
             None => 0,
         }
+    }
+
+    /// Moves the dependency lists of the keys computed since the last call, and the keys
+    /// indexed since, to new allocations. A computation allocates a list, and the key it
+    /// first requests, among the values it produces, so once those values are evicted the two
+    /// keep the allocator from returning their memory; the copies are allocated together on
+    /// the core thread, apart from any value. A page-out does this first where the engine
+    /// [compacts](Self::compacts_retained_memory), so that they are out of the way of whatever
+    /// evicts the values it then writes.
+    ///
+    /// The core thread serves nothing else until this returns, which once `cancelled` is at
+    /// the next key's lists, or the next shard of keys; what was not reached is left for the
+    /// next call. Safe alongside computations: one that still holds an original list writes
+    /// an equal certificate. Where that write replaces a claim, the original list is the
+    /// state's again, and stays where it is until the key is computed over other
+    /// dependencies. A key that something else refers to, such as a value that names it,
+    /// keeps its old allocation for as long as that does.
+    pub(crate) async fn reallocate(
+        &self,
+        cancelled: PageOutCancel,
+        scope: Option<ReallocationScope>,
+    ) -> Reallocated {
+        let start = Instant::now();
+        let reallocated = self
+            .state_handle
+            .reallocate(self.key_index.dupe(), cancelled, scope)
+            .await;
+        tracing::info!(
+            dep_list_claims = reallocated.dep_list_claims,
+            keys = reallocated.keys,
+            reallocate_us = (Instant::now() - start).as_micros() as u64,
+            "Reallocated DICE dependency lists and keys",
+        );
+        reallocated
+    }
+
+    /// Whether the engine is set to move what stays in memory out of the way of what an
+    /// eviction frees (`hydration.compact_retained_memory`), so that the allocator can return
+    /// the freed memory. A page-out then does that for what the engine holds, and whatever
+    /// evicts the engine's values asks this before it does the same for what it holds itself.
+    pub fn compacts_retained_memory(&self) -> bool {
+        self.pagable_storage
+            .as_ref()
+            .is_some_and(DiceStorage::compacts_retained_memory)
     }
 
     /// Page in (rehydrate) all paged-out values from the
@@ -662,6 +733,10 @@ pub struct StorageIoSnapshot {
     pub bytes_out: u64,
     pub data_keys_in: u64,
     pub bytes_in: u64,
+    /// Of `data_keys_out`, the rows written for values that the page-out writing them did
+    /// not go on to page out, because it was cancelled or failed first. The next page-out
+    /// of such a value serializes them again, and writes those that had not committed.
+    pub data_keys_discarded: u64,
 }
 
 impl StorageIoSnapshot {
@@ -673,6 +748,9 @@ impl StorageIoSnapshot {
             bytes_out: self.bytes_out.saturating_sub(earlier.bytes_out),
             data_keys_in: self.data_keys_in.saturating_sub(earlier.data_keys_in),
             bytes_in: self.bytes_in.saturating_sub(earlier.bytes_in),
+            data_keys_discarded: self
+                .data_keys_discarded
+                .saturating_sub(earlier.data_keys_discarded),
         }
     }
 }

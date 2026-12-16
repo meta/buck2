@@ -19,10 +19,7 @@ use buck2_common::file_ops::metadata::Symlink;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
-use buck2_directory::directory::directory_iterator::DirectoryIterator;
-use buck2_directory::directory::directory_iterator::DirectoryIteratorPathStack;
 use buck2_directory::directory::entry::DirectoryEntry;
-use buck2_directory::directory::walk::unordered_entry_walk;
 use buck2_error::BuckErrorContext;
 use buck2_error::conversion::from_any_with_tag;
 use buck2_error::conversion::rusqlite::Buck2ErrorAsRusqliteError;
@@ -31,8 +28,8 @@ use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::directory::ActionDirectoryBuilder;
 use buck2_execute::directory::ActionDirectoryEntry;
 use buck2_execute::directory::ActionDirectoryMember;
-use buck2_execute::directory::ActionSharedDirectory;
 use buck2_execute::directory::INTERNER;
+use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutMap;
 use itertools::Itertools;
@@ -52,9 +49,10 @@ use crate::materializers::artifact_type::ARTIFACT_TYPE_EXTERNAL_SYMLINK;
 use crate::materializers::artifact_type::ARTIFACT_TYPE_FILE;
 use crate::materializers::artifact_type::ARTIFACT_TYPE_SYMLINK;
 use crate::materializers::artifact_type::ArtifactType;
-use crate::materializers::deferred::artifact_tree::ArtifactClassification;
-use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
+use crate::materializers::v2::entry::ArtifactClassification;
 use crate::materializers::v2::entry::DiskEntry;
+use crate::materializers::v2::symlink_targets::LinkType;
+use crate::materializers::v2::symlink_targets::LinkTypes;
 use crate::sqlite::materializer_db::MaterializerState;
 use crate::sqlite::materializer_db::MaterializerStateEntry;
 
@@ -132,6 +130,8 @@ struct SqliteEntry<'a> {
     entry_hash_kind: Option<u8>,
     file_is_executable: Option<bool>,
     symlink_target: Option<Cow<'a, str>>,
+    /// For a symlink made with a type, whether it is a directory link.
+    directory_link: Option<bool>,
     /// Only present for entries which represent an actual artifact.
     last_access_time: Option<i64>,
     /// Path of the directory artifact which this entry belongs to.
@@ -149,6 +149,7 @@ impl<'a> SqliteEntry<'a> {
         entry_hash_kind: Option<u8>,
         file_is_executable: Option<bool>,
         symlink_target: Option<String>,
+        directory_link: Option<bool>,
         last_access_time: Option<i64>,
         parent_path: Option<String>,
         classification: Option<ArtifactClassification>,
@@ -161,6 +162,7 @@ impl<'a> SqliteEntry<'a> {
             entry_hash_kind,
             file_is_executable,
             symlink_target: symlink_target.map(Cow::Owned),
+            directory_link,
             last_access_time,
             parent_path: parent_path.map(Cow::Owned),
             classification,
@@ -168,53 +170,25 @@ impl<'a> SqliteEntry<'a> {
     }
 }
 
-fn digest_parts(digest: &TrackedFileDigest) -> (u64, &[u8], u8) {
-    (
-        digest.size(),
-        digest.raw_digest().as_bytes(),
-        digest.raw_digest().algorithm() as _,
-    )
-}
-
-fn convert_artifact_metadata_to_sqlite_entries<'a>(
-    path: &'a ProjectRelativePath,
-    metadata: &'a ArtifactMetadata,
-    timestamp: &'_ Timestamp,
-    classification: ArtifactClassification,
-) -> Vec<SqliteEntry<'a>> {
-    let last_access_time = timestamp.as_second();
-    match metadata {
-        DirectoryEntry::Dir(action_shared_directory) => {
-            convert_action_shared_directory_to_sqlite_entries(
-                path,
-                action_shared_directory,
-                last_access_time,
-                classification,
-            )
-        }
-        DirectoryEntry::Leaf(action_directory_member) => {
-            vec![convert_action_directory_member_to_sqlite_entry(
-                Cow::Borrowed(path.as_str()),
-                action_directory_member,
-                Some(last_access_time),
-                None,
-                Some(classification),
-            )]
-        }
-    }
-}
-
-/// The rows for a root the disk-state core tracks: the same rows as for an `ArtifactMetadata`,
-/// from the tree's own entry type.
+/// The rows for a tracked root: one for the root and one for each entry under it, with the
+/// types its links were made with.
 fn convert_disk_entry_to_sqlite_entries<'a>(
     path: &'a ProjectRelativePath,
     entry: &'a DiskEntry,
+    links: &LinkTypes,
     timestamp: &'_ Timestamp,
     classification: ArtifactClassification,
 ) -> Vec<SqliteEntry<'a>> {
+    let link_types = links.by_link();
+    let directory_link = |at: &ForwardRelativePath| {
+        link_types
+            .get(at)
+            .map(|link_type| *link_type == LinkType::Directory)
+    };
     let mut result = vec![convert_disk_entry_to_sqlite_entry(
         Cow::Borrowed(path.as_str()),
         entry,
+        directory_link(ForwardRelativePath::empty()),
         Some(timestamp.as_second()),
         None,
         Some(classification),
@@ -228,6 +202,7 @@ fn convert_disk_entry_to_sqlite_entries<'a>(
                         .into_string(),
                 ),
                 entry,
+                directory_link(entry_path),
                 None,
                 Some(Cow::Borrowed(path.as_str())),
                 None,
@@ -237,9 +212,11 @@ fn convert_disk_entry_to_sqlite_entries<'a>(
     result
 }
 
+/// `directory_link` says of `entry`, were it a symlink, whether it is a directory link.
 fn convert_disk_entry_to_sqlite_entry<'a>(
     path: Cow<'a, str>,
     entry: &'a DiskEntry,
+    directory_link: Option<bool>,
     last_access_time: Option<i64>,
     parent_path: Option<Cow<'a, str>>,
     classification: Option<ArtifactClassification>,
@@ -286,114 +263,10 @@ fn convert_disk_entry_to_sqlite_entry<'a>(
         entry_hash_kind,
         file_is_executable,
         symlink_target,
+        directory_link: directory_link.filter(|_| artifact_type == ArtifactType::Symlink),
         last_access_time,
         parent_path,
         classification,
-    }
-}
-
-fn convert_action_shared_directory_to_sqlite_entries<'a>(
-    path: &'a ProjectRelativePath,
-    action_shared_directory: &'a ActionSharedDirectory,
-    last_access_time: i64,
-    classification: ArtifactClassification,
-) -> Vec<SqliteEntry<'a>> {
-    let artifact_path = Cow::Borrowed(path.as_str());
-    let mut result = vec![SqliteEntry {
-        path: artifact_path.clone(),
-        artifact_type: ArtifactType::Directory,
-        entry_size: None,
-        entry_hash: None,
-        entry_hash_kind: None,
-        file_is_executable: None,
-        symlink_target: None,
-        last_access_time: Some(last_access_time),
-        parent_path: None,
-        classification: Some(classification),
-    }];
-    // Now create and entry for each transitive member of this directory
-    let mut walk = unordered_entry_walk(DirectoryEntry::Dir(action_shared_directory));
-    while let Some((entry_path, entry)) = walk.next() {
-        let parent_path = Some(artifact_path.clone());
-        let project_relative_entry_path = {
-            let mut res = path.to_owned();
-            res.push(entry_path.get());
-            Cow::Owned(res.into_forward_relative_path_buf().into_string())
-        };
-        result.push(match entry {
-            DirectoryEntry::Dir(_) => SqliteEntry {
-                path: project_relative_entry_path,
-                artifact_type: ArtifactType::Directory,
-                entry_size: None,
-                entry_hash: None,
-                entry_hash_kind: None,
-                file_is_executable: None,
-                symlink_target: None,
-                last_access_time: None,
-                parent_path,
-                classification: None,
-            },
-            DirectoryEntry::Leaf(action_directory_member) => {
-                convert_action_directory_member_to_sqlite_entry(
-                    project_relative_entry_path,
-                    action_directory_member,
-                    None,
-                    parent_path,
-                    None,
-                )
-            }
-        });
-    }
-    result
-}
-
-fn convert_action_directory_member_to_sqlite_entry<'a>(
-    path: Cow<'a, str>,
-    action_directory_member: &'a ActionDirectoryMember,
-    last_access_time: Option<i64>,
-    parent_path: Option<Cow<'a, str>>,
-    classification: Option<ArtifactClassification>,
-) -> SqliteEntry<'a> {
-    match action_directory_member {
-        ActionDirectoryMember::File(file_metadata) => {
-            let (entry_size, entry_hash, entry_hash_kind) = digest_parts(&file_metadata.digest);
-            SqliteEntry {
-                path,
-                artifact_type: ArtifactType::File,
-                entry_size: Some(entry_size),
-                entry_hash: Some(Cow::Borrowed(entry_hash)),
-                entry_hash_kind: Some(entry_hash_kind),
-                file_is_executable: Some(file_metadata.is_executable),
-                symlink_target: None,
-                last_access_time,
-                parent_path,
-                classification,
-            }
-        }
-        ActionDirectoryMember::Symlink(symlink) => SqliteEntry {
-            path,
-            artifact_type: ArtifactType::Symlink,
-            entry_size: None,
-            entry_hash: None,
-            entry_hash_kind: None,
-            file_is_executable: None,
-            symlink_target: Some(Cow::Borrowed(symlink.target().as_str())),
-            last_access_time,
-            parent_path,
-            classification,
-        },
-        ActionDirectoryMember::ExternalSymlink(external_symlink) => SqliteEntry {
-            path,
-            artifact_type: ArtifactType::ExternalSymlink,
-            entry_size: None,
-            entry_hash: None,
-            entry_hash_kind: None,
-            file_is_executable: None,
-            symlink_target: Some(Cow::Borrowed(external_symlink.target_str())),
-            last_access_time,
-            parent_path,
-            classification,
-        },
     }
 }
 
@@ -405,16 +278,21 @@ fn convert_sqlite_entries_to_materializer_state(
     struct DirectoryData<'a> {
         timestamp: Option<Timestamp>,
         classification: Option<ArtifactClassification>,
-        children: Vec<SqliteEntry<'a>>,
+        children: Vec<&'a SqliteEntry<'a>>,
     }
 
     let mut directories: BuckMutMap<ProjectRelativePathBuf, DirectoryData> = BuckMutMap::default();
 
     let mut results = Vec::new();
 
+    // The rows are only borrowed, so that they are all dropped together, after the state is
+    // built of copies of what it keeps of them. A row's strings are allocated next to those
+    // of the rows around it. A string moved into the state would stay there, among strings
+    // that are dropped, and keep the allocator from returning their memory.
+    //
     // On a first pass convert entries representing actual artifacts
     // and collect information about each "full"-representation directory.
-    for entry in entries {
+    for entry in &entries {
         let path = ProjectRelativePathBuf::unchecked_new(entry.path.clone().into_owned());
         if let Some(parent_artifact_path) = entry.parent_path.clone() {
             // Represents a part of directory artifact
@@ -466,6 +344,7 @@ fn convert_sqlite_entries_to_materializer_state(
         },
     ) in directories
     {
+        let mut link_types = BuckMutMap::default();
         let dir = {
             let mut builder = ActionDirectoryBuilder::empty_non_exhaustive();
             for child in children {
@@ -474,6 +353,12 @@ fn convert_sqlite_entries_to_materializer_state(
                     let child_path = ProjectRelativePath::unchecked_new(&child_path);
                     child_path.strip_prefix(&path)?
                 };
+                if let Some(directory_link) = child.directory_link {
+                    link_types.insert(
+                        parent_dir_rel_path.to_buf(),
+                        recorded_link_type(directory_link),
+                    );
+                }
                 if child.artifact_type == ArtifactType::Directory {
                     builder.mkdir(parent_dir_rel_path)?;
                 } else {
@@ -494,11 +379,14 @@ fn convert_sqlite_entries_to_materializer_state(
         };
         let classification =
             classification.ok_or(MaterializerStateTableError::ArtifactClassificationMissing)?;
+        let metadata = ActionDirectoryEntry::Dir(dir);
+        let links = LinkTypes::from_recorded(&metadata, |at| link_types.get(at).copied());
         results.push(MaterializerStateEntry {
             path,
-            metadata: ActionDirectoryEntry::Dir(dir),
+            metadata,
             last_access_time,
             classification,
+            links,
         })
     }
 
@@ -506,7 +394,7 @@ fn convert_sqlite_entries_to_materializer_state(
 }
 
 fn convert_non_directory_sqlite_entry_to_materializer_state_entry(
-    sqlite_entry: SqliteEntry,
+    sqlite_entry: &SqliteEntry,
     last_access_time: Timestamp,
     digest_config: DigestConfig,
 ) -> buck2_error::Result<MaterializerStateEntry> {
@@ -514,14 +402,27 @@ fn convert_non_directory_sqlite_entry_to_materializer_state_entry(
     let classification = sqlite_entry
         .classification
         .ok_or(MaterializerStateTableError::ArtifactClassificationMissing)?;
+    let link_type = sqlite_entry.directory_link.map(recorded_link_type);
     let member =
         convert_non_directory_sqlite_entry_to_action_directory_member(sqlite_entry, digest_config)?;
+    let metadata = DirectoryEntry::Leaf(member);
+    let links = LinkTypes::from_recorded(&metadata, |_| link_type);
     Ok(MaterializerStateEntry {
         path,
-        metadata: DirectoryEntry::Leaf(member),
+        metadata,
         last_access_time,
         classification,
+        links,
     })
+}
+
+/// The type of a link whose row records `directory_link`.
+fn recorded_link_type(directory_link: bool) -> LinkType {
+    if directory_link {
+        LinkType::Directory
+    } else {
+        LinkType::File
+    }
 }
 
 fn digest(
@@ -558,7 +459,7 @@ fn digest(
 }
 
 fn convert_non_directory_sqlite_entry_to_action_directory_member(
-    sqlite_entry: SqliteEntry,
+    sqlite_entry: &SqliteEntry,
     digest_config: DigestConfig,
 ) -> buck2_error::Result<ActionDirectoryMember> {
     Ok(match sqlite_entry.artifact_type {
@@ -584,11 +485,12 @@ fn convert_non_directory_sqlite_entry_to_action_directory_member(
             let symlink = Symlink::new(
                 sqlite_entry
                     .symlink_target
+                    .as_deref()
                     .ok_or(MaterializerStateTableError::ExpectedFieldIsMissing {
                         field: "symlink_target",
                         artifact_type: sqlite_entry.artifact_type,
                     })?
-                    .into_owned()
+                    .to_owned()
                     .into(),
             );
             ActionDirectoryMember::Symlink(Arc::new(symlink))
@@ -597,11 +499,12 @@ fn convert_non_directory_sqlite_entry_to_action_directory_member(
             let external_symlink = ExternalSymlink::new(
                 sqlite_entry
                     .symlink_target
+                    .as_deref()
                     .ok_or(MaterializerStateTableError::ExpectedFieldIsMissing {
                         field: "symlink_target",
                         artifact_type: sqlite_entry.artifact_type,
                     })?
-                    .into_owned()
+                    .to_owned()
                     .into(),
                 ForwardRelativePathBuf::default(),
             )?;
@@ -629,6 +532,7 @@ impl MaterializerStateSqliteTable {
                 entry_hash_kind         INTEGER NULL DEFAULT NULL,
                 file_is_executable      INTEGER NULL DEFAULT NULL,
                 symlink_target          TEXT NULL DEFAULT NULL,
+                directory_link          INTEGER NULL DEFAULT NULL CHECK(directory_link IN (0, 1)),
                 last_access_time        INTEGER NULL DEFAULT NULL,
                 parent_path             TEXT NULL DEFAULT NULL,
                 classification          INTEGER NULL DEFAULT NULL CHECK(classification IN (0, 1))
@@ -658,27 +562,17 @@ impl MaterializerStateSqliteTable {
         Ok(())
     }
 
-    pub(crate) fn insert(
-        &self,
-        path: &ProjectRelativePath,
-        metadata: &ArtifactMetadata,
-        timestamp: Timestamp,
-        classification: ArtifactClassification,
-    ) -> buck2_error::Result<()> {
-        let entries =
-            convert_artifact_metadata_to_sqlite_entries(path, metadata, &timestamp, classification);
-        self.insert_rows(path, entries)
-    }
-
-    /// As [`insert`](Self::insert), for a root the disk-state core tracks.
+    /// Records the root at `path`, its links of types `links`.
     pub(crate) fn insert_disk_entry(
         &self,
         path: &ProjectRelativePath,
         entry: &DiskEntry,
+        links: &LinkTypes,
         timestamp: Timestamp,
         classification: ArtifactClassification,
     ) -> buck2_error::Result<()> {
-        let entries = convert_disk_entry_to_sqlite_entries(path, entry, &timestamp, classification);
+        let entries =
+            convert_disk_entry_to_sqlite_entries(path, entry, links, &timestamp, classification);
         self.insert_rows(path, entries)
     }
 
@@ -689,7 +583,7 @@ impl MaterializerStateSqliteTable {
     ) -> buck2_error::Result<()> {
         static SQL: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "INSERT INTO {STATE_TABLE_NAME} (path, artifact_type, digest_size, entry_hash, entry_hash_kind, file_is_executable, symlink_target, last_access_time, parent_path, classification) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+                "INSERT INTO {STATE_TABLE_NAME} (path, artifact_type, digest_size, entry_hash, entry_hash_kind, file_is_executable, symlink_target, directory_link, last_access_time, parent_path, classification) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
             )
         });
         let mut conn = self.connection.lock();
@@ -706,6 +600,7 @@ impl MaterializerStateSqliteTable {
                     entry.entry_hash_kind,
                     entry.file_is_executable,
                     entry.symlink_target,
+                    entry.directory_link,
                     entry.last_access_time,
                     entry.parent_path,
                     entry.classification,
@@ -743,32 +638,6 @@ impl MaterializerStateSqliteTable {
         Ok(())
     }
 
-    pub(crate) fn update_classifications(
-        &self,
-        paths: &[ProjectRelativePathBuf],
-        classification: ArtifactClassification,
-    ) -> buck2_error::Result<()> {
-        let mut conn = self.connection.lock();
-        let tx = conn.transaction()?;
-        for chunk in paths.chunks(100) {
-            let sql = format!(
-                "UPDATE {STATE_TABLE_NAME} SET classification = {} WHERE path IN ({}) AND parent_path IS NULL",
-                classification.sqlite_value(),
-                itertools::repeat_n("?", chunk.len()).join(","),
-            );
-            tracing::trace!(sql = %sql, chunk = ?chunk, "updating classifications");
-            tx.execute(
-                &sql,
-                rusqlite::params_from_iter(chunk.iter().map(|path| path.as_str())),
-            )
-            .with_buck_error_context(|| {
-                format!("updating classifications in sqlite table {STATE_TABLE_NAME}")
-            })?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     pub(crate) fn read_materializer_state(
         &self,
         digest_config: DigestConfig,
@@ -782,7 +651,7 @@ impl MaterializerStateSqliteTable {
     fn read_all_entries(&self) -> buck2_error::Result<Vec<SqliteEntry<'_>>> {
         static SQL: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "SELECT path, artifact_type, digest_size, entry_hash, entry_hash_kind, file_is_executable, symlink_target, last_access_time, parent_path, classification FROM {STATE_TABLE_NAME}",
+                "SELECT path, artifact_type, digest_size, entry_hash, entry_hash_kind, file_is_executable, symlink_target, directory_link, last_access_time, parent_path, classification FROM {STATE_TABLE_NAME}",
             )
         });
         tracing::trace!(sql = %*SQL, "reading all from table");
@@ -800,6 +669,7 @@ impl MaterializerStateSqliteTable {
                 row.get(7)?,
                 row.get(8)?,
                 row.get(9)?,
+                row.get(10)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()
@@ -883,8 +753,10 @@ mod tests {
     use buck2_directory::directory::dashmap_directory_interner::DashMapDirectoryInterner;
     use buck2_execute::directory::new_symlink;
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+    use dupe::Dupe;
 
     use super::*;
+    use crate::materializers::v2::entry::ArtifactMetadata;
 
     fn artifact_metadata_eq(a: &ArtifactMetadata, b: &ArtifactMetadata) -> bool {
         match (a, b) {
@@ -951,9 +823,11 @@ mod tests {
         };
 
         let classification = ArtifactClassification::FinalOutput;
-        let entries = convert_artifact_metadata_to_sqlite_entries(
+        let entry = DiskEntry::from_action(&metadata);
+        let entries = convert_disk_entry_to_sqlite_entries(
             path,
-            &metadata,
+            &entry,
+            &LinkTypes::Untyped,
             &last_access_time,
             classification,
         );
@@ -968,12 +842,14 @@ mod tests {
             metadata: result_metadata,
             last_access_time: result_last_access_time,
             classification: result_classification,
+            links: result_links,
         } = state.pop().unwrap();
 
         assert_eq!(path, result_path);
         assert!(artifact_metadata_eq(&metadata, &result_metadata));
         assert_eq!(last_access_time, result_last_access_time);
         assert_eq!(classification, result_classification);
+        assert_eq!(result_links, LinkTypes::Untyped);
     }
 
     #[test]
@@ -989,9 +865,11 @@ mod tests {
         let last_access_time = Timestamp::UNIX_EPOCH;
 
         let classification = ArtifactClassification::IntermediateOnly;
-        let entries = convert_artifact_metadata_to_sqlite_entries(
+        let entry = DiskEntry::from_action(&metadata);
+        let entries = convert_disk_entry_to_sqlite_entries(
             path,
-            &metadata,
+            &entry,
+            &LinkTypes::Untyped,
             &last_access_time,
             classification,
         );
@@ -1006,12 +884,14 @@ mod tests {
             metadata: result_metadata,
             last_access_time: result_last_access_time,
             classification: result_classification,
+            links: result_links,
         } = state.pop().unwrap();
 
         assert_eq!(path, result_path);
         assert!(artifact_metadata_eq(&metadata, &result_metadata));
         assert_eq!(last_access_time, result_last_access_time);
         assert_eq!(classification, result_classification);
+        assert_eq!(result_links, LinkTypes::Untyped);
     }
 
     #[test]
@@ -1028,9 +908,11 @@ mod tests {
         let last_access_time = Timestamp::UNIX_EPOCH;
 
         let classification = ArtifactClassification::FinalOutput;
-        let entries = convert_artifact_metadata_to_sqlite_entries(
+        let entry = DiskEntry::from_action(&metadata);
+        let entries = convert_disk_entry_to_sqlite_entries(
             path,
-            &metadata,
+            &entry,
+            &LinkTypes::Untyped,
             &last_access_time,
             classification,
         );
@@ -1045,12 +927,14 @@ mod tests {
             metadata: result_metadata,
             last_access_time: result_last_access_time,
             classification: result_classification,
+            links: result_links,
         } = state.pop().unwrap();
 
         assert_eq!(path, result_path);
         assert!(artifact_metadata_eq(&metadata, &result_metadata));
         assert_eq!(last_access_time, result_last_access_time);
         assert_eq!(classification, result_classification);
+        assert_eq!(result_links, LinkTypes::Untyped);
     }
 
     #[test]
@@ -1073,9 +957,11 @@ mod tests {
         let last_access_time = Timestamp::UNIX_EPOCH;
 
         let classification = ArtifactClassification::IntermediateOnly;
-        let entries = convert_artifact_metadata_to_sqlite_entries(
+        let entry = DiskEntry::from_action(&metadata);
+        let entries = convert_disk_entry_to_sqlite_entries(
             path,
-            &metadata,
+            &entry,
+            &LinkTypes::Untyped,
             &last_access_time,
             classification,
         );
@@ -1090,12 +976,99 @@ mod tests {
             metadata: result_metadata,
             last_access_time: result_last_access_time,
             classification: result_classification,
+            links: result_links,
         } = state.pop().unwrap();
 
         assert_eq!(path, result_path);
         assert!(artifact_metadata_eq(&metadata, &result_metadata));
         assert_eq!(last_access_time, result_last_access_time);
         assert_eq!(classification, result_classification);
+        assert_eq!(result_links, LinkTypes::Untyped);
+    }
+
+    /// A root's link types come back from its rows as they went in, links made as the disk had
+    /// their targets included, unless no link of the root had a type when written.
+    #[test]
+    fn test_link_types_come_back_from_the_rows() -> buck2_error::Result<()> {
+        let digest_config = DigestConfig::testing_default();
+        let table =
+            MaterializerStateSqliteTable::new(Arc::new(Mutex::new(Connection::open_in_memory()?)));
+        table.create_table()?;
+
+        let mut builder = ActionDirectoryBuilder::empty_exhaustive();
+        for (p, target) in [
+            ("a/dir_link", "../out"),
+            ("a/file_link", "../f"),
+            ("top", "a"),
+        ] {
+            builder.insert(
+                ForwardRelativePath::unchecked_new(p),
+                DirectoryEntry::Leaf(new_symlink(target)?),
+            )?;
+        }
+        builder.mark_uniformly_exhaustive();
+        let dir: ArtifactMetadata = DirectoryEntry::Dir(
+            builder
+                .fingerprint(digest_config.as_directory_serializer())
+                .shared(&*INTERNER),
+        );
+        let link: ArtifactMetadata = DirectoryEntry::Leaf(new_symlink("x")?);
+        // Typed links in walk order, as a plan gives them.
+        let typed = |links: &[(&str, LinkType)]| {
+            LinkTypes::Typed(
+                links
+                    .iter()
+                    .map(|(link, link_type)| {
+                        (
+                            ForwardRelativePathBuf::unchecked_new((*link).to_owned()),
+                            *link_type,
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        // `top` is made as the disk has its target.
+        let partly_typed = typed(&[
+            ("a/dir_link", LinkType::Directory),
+            ("a/file_link", LinkType::File),
+        ]);
+        let roots = [
+            ("typed", dir.clone(), partly_typed.dupe(), partly_typed),
+            ("untyped", dir, LinkTypes::Untyped, LinkTypes::Untyped),
+            (
+                "dir_link",
+                link.clone(),
+                typed(&[("", LinkType::Directory)]),
+                typed(&[("", LinkType::Directory)]),
+            ),
+            (
+                "file_link",
+                link.clone(),
+                typed(&[("", LinkType::File)]),
+                typed(&[("", LinkType::File)]),
+            ),
+            // Its rows are those of a link without a type.
+            ("disk_link", link, typed(&[]), LinkTypes::Untyped),
+        ];
+        for (p, entry, links, _) in &roots {
+            table.insert_disk_entry(
+                ProjectRelativePath::unchecked_new(p),
+                &DiskEntry::from_action(entry),
+                links,
+                Timestamp::UNIX_EPOCH,
+                ArtifactClassification::IntermediateOnly,
+            )?;
+        }
+
+        let state = table.read_materializer_state(digest_config)?;
+        for (p, _, _, links) in &roots {
+            let entry = state
+                .iter()
+                .find(|entry| entry.path.as_str() == *p)
+                .expect("every root comes back");
+            assert_eq!(&entry.links, links, "`{p}`");
+        }
+        Ok(())
     }
 
     #[test]

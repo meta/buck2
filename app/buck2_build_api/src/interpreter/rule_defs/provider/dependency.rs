@@ -22,10 +22,7 @@ use buck2_interpreter::types::provider::callable::ProviderCallableLike;
 use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::starlark_complex_value;
-use starlark::typing::Ty;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -109,38 +106,6 @@ impl<'v> Dependency<'v> {
     }
 }
 
-starlark::methods_static!(DEPENDENCY_METHODS = dependency_methods);
-
-#[starlark_value(type = "Dependency")]
-impl<'v> StarlarkValue<'v> for Dependency<'v> {
-    fn get_type_starlark_repr() -> Ty {
-        Ty::starlark_value::<Dependency>()
-    }
-
-    fn get_methods() -> Option<&'static Methods> {
-        Some(DEPENDENCY_METHODS.methods())
-    }
-
-    fn at(&self, index: &'v dyn ProviderCallableLike) -> starlark::Result<Value<'v>> {
-        self.collection()
-            .require(index)
-            .with_buck_error_context(|| format!("Error accessing dependencies of `{}`", self.label))
-            .map_err(Into::into)
-    }
-
-    fn is_in(&self, other: &'v dyn ProviderCallableLike) -> starlark::Result<bool> {
-        Ok(self.collection().has(other)?)
-    }
-
-    fn equals(&self, other: &Self) -> bool {
-        self.label().inner() == other.label().inner()
-    }
-
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
-        self.label().inner().hash(hasher);
-    }
-}
-
 /// Represents a dependency in a build rule. When you declare a dependency attribute using
 /// `attrs.dep()` in your rule definition, accessing that attribute gives you a Dependency object
 /// that provides access to the dependency's providers and metadata.
@@ -173,11 +138,30 @@ impl<'v> StarlarkValue<'v> for Dependency<'v> {
 ///         # Get the label
 ///         dep_target = dep.label.raw_target()
 /// ```
-#[starlark_module]
-fn dependency_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "Dependency")]
+impl<'v> StarlarkValue<'v> for Dependency<'v> {
+    fn at(this: &Self, index: &'v dyn ProviderCallableLike) -> starlark::Result<Value<'v>> {
+        this.collection()
+            .require(index)
+            .with_buck_error_context(|| format!("Error accessing dependencies of `{}`", this.label))
+            .map_err(Into::into)
+    }
+
+    fn is_in(this: &Self, other: &'v dyn ProviderCallableLike) -> starlark::Result<bool> {
+        Ok(this.collection().has(other)?)
+    }
+
+    fn equals(this: &Self, other: &Self) -> bool {
+        this.label().inner() == other.label().inner()
+    }
+
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.label().inner().hash(hasher);
+    }
+
     /// The label of this dependency.
     #[starlark(attribute)]
-    fn label<'v>(
+    fn label(
         this: &Dependency<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkConfiguredProvidersLabel>> {
         Ok(this.label)
@@ -186,7 +170,7 @@ fn dependency_methods(builder: &mut MethodsBuilder) {
     /// Returns a list of all providers available from this dependency.
     // TODO(nga): should return provider collection.
     #[starlark(attribute)]
-    fn providers<'v>(this: &Dependency<'v>) -> starlark::Result<AllocList<Vec<Value<'v>>>> {
+    fn providers(this: &Dependency<'v>) -> starlark::Result<AllocList<Vec<Value<'v>>>> {
         Ok(AllocList(
             this.collection()
                 .iter_providers()
@@ -211,7 +195,8 @@ fn dependency_methods(builder: &mut MethodsBuilder) {
     ///         # that require a Dependency object
     ///         ctx.actions.anon_target(my_rule, {"dep": shared_dep})
     /// ```
-    fn sub_target<'v>(
+    #[starlark(method)]
+    fn sub_target(
         this: &Dependency<'v>,
         #[starlark(require = pos)] subtarget: &str,
         heap: Heap<'v>,
@@ -253,7 +238,8 @@ fn dependency_methods(builder: &mut MethodsBuilder) {
     ///         # Compare with indexing (raises error if absent):
     ///         # foo_info = dep[FooInfo]  # Errors if FooInfo not provided
     /// ```
-    fn get<'v>(
+    #[starlark(method)]
+    fn get(
         this: &Dependency<'v>,
         index: &'v dyn ProviderCallableLike,
     ) -> starlark::Result<NoneOr<ValueOf<'v, StarlarkProvider>>> {
@@ -263,8 +249,6 @@ fn dependency_methods(builder: &mut MethodsBuilder) {
     }
 }
 
-#[starlark_module]
-#[starlark_types(
-    Dependency<'static> as Dependency
-)]
-pub(crate) fn register_dependency(globals: &mut GlobalsBuilder) {}
+pub(crate) fn register_dependency(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<Dependency>();
+}

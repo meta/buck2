@@ -25,7 +25,6 @@ use crate as starlark;
 use crate::any::ProvidesStaticType;
 use crate::eval::runtime::heap_file_span::HeapFileSpan;
 use crate::eval::runtime::inlined_frame::InlinedFrames;
-use crate::register_starlark_any_complex;
 use crate::values::HeapEdge;
 
 /// Span of the call frame (including inlined call frames), at the brand of the frozen heap that
@@ -50,8 +49,6 @@ pub(crate) struct FrameSpan<'f> {
     /// Parent frames.
     pub(crate) inlined_frames: InlinedFrames<'f>,
 }
-
-register_starlark_any_complex!(frozen FrameSpan<'_>);
 
 impl<'f> FrameSpan<'f> {
     pub(crate) const fn new(span: HeapFileSpan<'f>) -> FrameSpan<'f> {

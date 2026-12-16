@@ -1,4 +1,4 @@
 load(":defs.bzl", "short_test", "test")
 
-test(name = "long_running_target")
+test(name = "long_running_target", port = read_config("test", "port", "0"))
 short_test(name = "short_running_target")

@@ -1,5 +1,6 @@
 [cells]
   root = .
+  nested = nested_cell
   nano_prelude = nano_prelude
 
 [cell_aliases]

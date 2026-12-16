@@ -41,7 +41,7 @@ pub mod testing {
             let c = BuildContext::from_context(eval)?;
             let target = match ParsedPattern::<ProvidersPatternExtra>::parse_precise(
                 s,
-                c.cell_info().name().name(),
+                c.cell_info().name(),
                 c.cell_info().cell_resolver(),
                 c.cell_info().cell_alias_resolver(),
             )? {
@@ -70,7 +70,7 @@ pub mod testing {
             let c = BuildContext::from_context(eval)?;
             let target = match ParsedPattern::<TargetPatternExtra>::parse_precise(
                 s,
-                c.cell_info().name().name(),
+                c.cell_info().name(),
                 c.cell_info().cell_resolver(),
                 c.cell_info().cell_alias_resolver(),
             )? {

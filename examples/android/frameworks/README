@@ -1,0 +1,48 @@
+# Buck2 Android frameworks example
+
+The annotation processors and compiler plugins Android apps use most, each in
+its own package with a Robolectric test, built with the prelude's Android
+toolchains:
+
+| Package           | Framework                                   | Mechanism                       |
+|-------------------|---------------------------------------------|---------------------------------|
+| `room`            | Room                                        | KSP                             |
+| `moshi`           | Moshi codegen                               | KSP                             |
+| `dagger`          | Dagger                                      | KSP                             |
+| `hilt`            | Hilt                                        | KSP                             |
+| `kapt`            | Dagger                                      | kapt                            |
+| `javaprocessors`  | Dagger, AutoValue                           | Java annotation processors      |
+| `serialization`   | kotlinx.serialization                       | Kotlin compiler plugin          |
+| `parcelize`       | Parcelize                                   | Kotlin compiler plugin          |
+| `viewbinding`     | View binding                                | `android_resource` sub-target   |
+| `desugaring`      | `java.time` below API 26                    | Core library desugaring         |
+| `app`             | all of them in one APK, debug and release   | `android_binary`, ProGuard      |
+
+A processor is a `java_annotation_processor`: its `processor_class` names the
+Java processor class, or `KSP:<SymbolProcessorProvider>` for a KSP processor. A
+library takes it in `plugins`. Compiler plugins go in `kotlin_compiler_plugins`.
+Jetpack Compose is in `../demoapp`.
+
+Without the Hilt Gradle plugin's bytecode rewrite, the application and the
+activities name their generated base classes:
+`@HiltAndroidApp(Application::class) class App : Hilt_App()`.
+
+## Requirements
+
+- buck2: https://buck2.build/docs/getting_started/install/
+- A JDK. With JDK 17, add `-c java.buck2_java_version=17` to each command.
+- The Android SDK, with build tools 35.0.0 and the `android-35` platform, at
+  `/opt/android_sdk` or `-c android.sdk_path=<SDK>`.
+
+## Commands
+
+    buck2 test //...                  # every framework's Robolectric test
+    buck2 build //app:app_debug       # debug APK
+    buck2 build //app:app_release     # release APK, shrunk with ProGuard
+
+## Dependencies
+
+`libs/external_deps.txt` lists the Maven coordinates. To change them, edit it and
+regenerate the BUCK files under `libs/`:
+
+    python3 ../../../tools/maven_to_buck/maven_to_buck.py libs/external_deps.txt --out libs --package //libs --prune

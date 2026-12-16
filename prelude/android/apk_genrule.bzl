@@ -235,6 +235,9 @@ def apk_genrule_impl(ctx: AnalysisContext) -> list[Provider]:
         apk_providers = [
             AndroidApkInfo(
                 apk = output_apk,
+                compilation_deps = ctx.attrs.apk[AndroidApkInfo].compilation_deps if ctx.attrs.apk else None,
+                native_compilation_deps = ctx.attrs.apk[AndroidApkInfo].native_compilation_deps if ctx.attrs.apk else None,
+                compilation_jars = ctx.attrs.apk[AndroidApkInfo].compilation_jars if ctx.attrs.apk else None,
                 manifest = input_manifest,
                 materialized_artifacts = input_materialized_artifacts,
                 unstripped_shared_libraries = input_unstripped_shared_libraries,

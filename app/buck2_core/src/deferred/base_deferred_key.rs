@@ -23,6 +23,7 @@ use buck2_data::action_key_owner::BaseDeferredKeyProto;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_util::size_assert;
+use buck2_util::strong_hasher::StrongHash128;
 use cmp_any::PartialEqAny;
 use dupe::Dupe;
 use pagable::Pagable;
@@ -44,7 +45,7 @@ pub trait BaseDeferredKeyDyn:
 {
     fn eq_token(&self) -> PartialEqAny<'_>;
     fn hash(&self) -> u64;
-    fn strong_hash(&self) -> u64;
+    fn strong_hash(&self) -> StrongHash128;
     fn make_hashed_path(
         &self,
         base: &ProjectRelativePath,

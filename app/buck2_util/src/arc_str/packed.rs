@@ -13,173 +13,187 @@ use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::marker::PhantomData;
+use std::mem;
 use std::ops::Deref;
 use std::ops::Range;
 
 use allocative::Allocative;
 use dupe::Dupe;
+use embed::DynSlice;
+use embed::Embed;
+use embed::Emplace;
+use embed::ThinArc;
+use embed::embed;
+use embed::pagable::ErasedThinArc;
+use embed::pagable::PagableEmbedDeserialize;
+use embed::pagable::ThinArcPagable;
 use pagable::Pagable;
+use pagable::PagableDeserialize;
+use pagable::PagableDeserializer;
+use pagable::PagableSerialize;
+use pagable::PagableSerializer;
 use serde::Serialize;
 use strong_hash::StrongHash;
 
-use crate::arc_str::ThinArcSlice;
-use crate::arc_str::ThinArcStr;
 use crate::arc_str::string_like::StringInside;
 
-/// A sorted, immutable, refcount-shared list of `(string, tag)` pairs.
+/// The allocation behind a [`PackedStringSlice`]: every entry's tag, then every entry's string.
 ///
-/// Two thin allocations: one for the concatenated string bytes, one for the
-/// per-entry metadata. Stack size is two thin pointers (16 bytes on 64-bit).
-///
-/// Designed as a memory-compact replacement for `Arc<[(SomeString, Tag)]>` /
-/// `SortedSet<ArcS<...>>` when entries are short and the collection is
-/// constructed once.
-///
-/// `T` is the typed view of each string entry (defaulting to `str`). All
-/// strings stored in the slice must be valid `T`s; this is enforced at the
-/// builder API except for the `_str_unchecked` escape hatches.
-#[derive(Pagable)]
-#[pagable(bound = "")]
-pub struct PackedStringSlice<T: ?Sized + StringInside = str, Tag: PackedTag = ()> {
-    bytes: ThinArcStr,
-    meta: ThinArcSlice<Entry<Tag>>,
-    _phantom: PhantomData<*const T>,
+/// The bounds are on the struct so that its allocations carry paging hooks, which the erased
+/// handles of [`PackedStr`] need.
+#[embed(derive(Debug, PartialEq, Eq, Hash, Allocative, Pagable))]
+struct PackedStrings<T: ?Sized + PackedString, Tag: PackedTag> {
+    tags: [Tag],
+    strings: DynSlice<T>,
 }
 
-impl<T: ?Sized + StringInside, Tag: PackedTag> Clone for PackedStringSlice<T, Tag> {
-    fn clone(&self) -> Self {
-        Self {
-            bytes: self.bytes.clone(),
-            meta: self.meta.clone(),
-            _phantom: PhantomData,
+impl<T: ?Sized + PackedString, Tag: PackedTag> PackedStrings<T, Tag> {
+    /// The tag of entry `i`. A zero-sized tag is stored as nothing (an embedded slice has no
+    /// length of its own, so a slice of them can only be empty) and is made back up here.
+    #[inline]
+    fn tag_at(&self, i: usize) -> Tag {
+        if mem::size_of::<Tag>() == 0 {
+            assert!(i < self.strings().len(), "index out of bounds");
+            // SAFETY: a zero-sized `Copy` type has no bytes, so this is a copy of the value that
+            // was pushed for this entry, whatever bit pattern one asks for.
+            unsafe { mem::zeroed() }
+        } else {
+            self.tags()[i]
         }
     }
 }
 
-impl<T: ?Sized + StringInside, Tag: PackedTag> Dupe for PackedStringSlice<T, Tag> {}
+/// A sorted, immutable, refcount-shared list of `(string, tag)` pairs.
+///
+/// One allocation holding the tags and then the strings end to end, behind a one-word handle; an
+/// empty slice holds nothing at all. A memory-compact replacement for `Arc<[(SomeString, Tag)]>`
+/// / `SortedSet<ArcS<...>>` when entries are short and the collection is constructed once.
+///
+/// `T` is the typed view of each string entry (defaulting to `str`). All strings stored in the
+/// slice must be valid `T`s; this is enforced at the builder API except for the `_unchecked`
+/// escape hatches. A zero-sized `Tag` (the default) is stored as nothing at all.
+///
+/// A sorted string set that is part of a larger embedded value is a `DynSlice<T>` searched
+/// with [`sorted_prefix_range`], with [`PackedStr::from_within`] for long-lived handles to its
+/// entries.
+#[derive(Allocative, Pagable)]
+#[allocative(bound = "")]
+#[pagable(bound = "")]
+pub struct PackedStringSlice<T: ?Sized + PackedString = str, Tag: PackedTag = ()> {
+    /// The allocation's handle: slices sharing one page out once and page back in sharing it.
+    inner: Option<ThinArc<PackedStrings<T, Tag>>>,
+}
 
-impl<T: ?Sized + StringInside, Tag: PackedTag> Allocative for PackedStringSlice<T, Tag> {
-    fn visit<'b, 'a: 'b>(&self, visitor: &'b mut allocative::Visitor<'a>) {
-        let mut visitor = visitor.enter_self_sized::<Self>();
-        visitor.visit_field(allocative::Key::new("bytes"), &self.bytes);
-        visitor.visit_field(allocative::Key::new("meta"), &self.meta);
-        visitor.exit();
+impl<T: ?Sized + PackedString, Tag: PackedTag> Clone for PackedStringSlice<T, Tag> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 }
 
-// SAFETY: `T` is only used as a phantom marker — the actual storage is
-// already-`Send`/`Sync` `ThinArcStr`/`ThinArcSlice`. The `T`-cast on `Deref`
-// is layout-only and introduces no shared mutable state.
-unsafe impl<T: ?Sized + StringInside + Send + Sync, Tag: PackedTag + Send> Send
-    for PackedStringSlice<T, Tag>
-{
-}
-unsafe impl<T: ?Sized + StringInside + Send + Sync, Tag: PackedTag + Sync> Sync
-    for PackedStringSlice<T, Tag>
-{
-}
-
-#[derive(Copy, Clone, Dupe, Allocative, Pagable, Debug)]
-struct Entry<Tag: PackedTag> {
-    /// Exclusive end offset into `bytes` for this entry. The start offset is
-    /// the previous entry's `end` (or 0 for entry 0).
-    end: u32,
-    tag: Tag,
-}
+impl<T: ?Sized + PackedString, Tag: PackedTag> Dupe for PackedStringSlice<T, Tag> {}
 
 /// Trait alias for the bounds [`PackedStringSlice`] requires of its tag type.
-/// Implemented automatically for any `Copy + Allocative + Pagable` type.
-pub trait PackedTag: Copy + Allocative + Pagable + 'static {}
-impl<T: Copy + Allocative + Pagable + 'static> PackedTag for T {}
+/// Implemented automatically for any `Copy + Allocative + Pagable` type that can be shared
+/// between threads.
+pub trait PackedTag: Copy + Allocative + Pagable + Send + Sync + 'static {}
+impl<T: Copy + Allocative + Pagable + Send + Sync + 'static> PackedTag for T {}
 
-impl<Tag: PackedTag + PartialEq> PartialEq for Entry<Tag> {
+/// Trait alias for the bounds [`PackedStringSlice`] requires of its string type: a string
+/// newtype that pages, so that the slice's one allocation pages by identity.
+pub trait PackedString:
+    StringInside
+    + Embed
+    + Allocative
+    + PagableSerialize
+    + for<'de> PagableEmbedDeserialize<'de>
+    + Send
+    + Sync
+    + 'static
+{
+}
+impl<
+    T: ?Sized
+        + StringInside
+        + Embed
+        + Allocative
+        + PagableSerialize
+        + for<'de> PagableEmbedDeserialize<'de>
+        + Send
+        + Sync
+        + 'static,
+> PackedString for T
+{
+}
+
+impl<T: ?Sized + PackedString + Eq, Tag: PackedTag + Eq> PartialEq for PackedStringSlice<T, Tag> {
     fn eq(&self, other: &Self) -> bool {
-        self.end == other.end && self.tag == other.tag
+        self.inner == other.inner
     }
 }
 
-impl<Tag: PackedTag + Eq> Eq for Entry<Tag> {}
+impl<T: ?Sized + PackedString + Eq, Tag: PackedTag + Eq> Eq for PackedStringSlice<T, Tag> {}
 
-impl<Tag: PackedTag + Hash> Hash for Entry<Tag> {
+impl<T: ?Sized + PackedString + Hash, Tag: PackedTag + Hash> Hash for PackedStringSlice<T, Tag> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.end.hash(state);
-        self.tag.hash(state);
+        self.inner.hash(state);
     }
 }
 
-impl<T: ?Sized + StringInside, Tag: PackedTag + PartialEq> PartialEq for PackedStringSlice<T, Tag> {
-    fn eq(&self, other: &Self) -> bool {
-        self.bytes == other.bytes && self.meta == other.meta
-    }
-}
-
-impl<T: ?Sized + StringInside, Tag: PackedTag + Eq> Eq for PackedStringSlice<T, Tag> {}
-
-impl<T: ?Sized + StringInside, Tag: PackedTag + Hash> Hash for PackedStringSlice<T, Tag> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.bytes.hash(state);
-        self.meta.hash(state);
-    }
-}
-
-impl<T: ?Sized + StringInside + fmt::Debug, Tag: PackedTag + fmt::Debug> fmt::Debug
+impl<T: ?Sized + PackedString + fmt::Debug, Tag: PackedTag + fmt::Debug> fmt::Debug
     for PackedStringSlice<T, Tag>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list()
-            .entries((0..self.len()).map(|i| (self.get(i), self.get_tag(i))))
-            .finish()
+        f.debug_list().entries(self.iter_with_tag()).finish()
     }
 }
 
-impl<T: ?Sized + StringInside, Tag: PackedTag> Default for PackedStringSlice<T, Tag> {
+impl<T: ?Sized + PackedString, Tag: PackedTag> Default for PackedStringSlice<T, Tag> {
     fn default() -> Self {
         Self::empty()
     }
 }
 
-impl<T: ?Sized + StringInside, Tag: PackedTag> PackedStringSlice<T, Tag> {
+impl<T: ?Sized + PackedString, Tag: PackedTag> PackedStringSlice<T, Tag> {
     pub fn empty() -> Self {
-        Self {
-            bytes: ThinArcStr::default(),
-            meta: ThinArcSlice::empty(),
-            _phantom: PhantomData,
-        }
+        Self { inner: None }
+    }
+
+    #[inline]
+    fn inner(&self) -> &PackedStrings<T, Tag> {
+        self.inner.as_ref().expect("index out of bounds")
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.meta.len()
+        self.inner.as_ref().map_or(0, |p| p.strings().len())
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.meta.is_empty()
-    }
-
-    #[inline]
-    fn entry_range(&self, i: usize) -> Range<u32> {
-        let end = self.meta[i].end;
-        let start = if i == 0 { 0 } else { self.meta[i - 1].end };
-        start..end
+        self.len() == 0
     }
 
     #[inline]
     pub fn get(&self, i: usize) -> &T {
-        let r = self.entry_range(i);
-        T::from_str(&self.bytes[r.start as usize..r.end as usize])
+        &self.inner().strings()[i]
     }
 
     #[inline]
     pub fn get_tag(&self, i: usize) -> Tag {
-        self.meta[i].tag
+        self.inner().tag_at(i)
     }
 
     /// Iterate `(value, tag)` pairs, in sorted order.
     pub fn iter_with_tag(
         &self,
     ) -> impl DoubleEndedIterator<Item = (&T, Tag)> + ExactSizeIterator + '_ {
-        (0..self.len()).map(|i| (self.get(i), self.get_tag(i)))
+        let p = self.inner.as_deref();
+        (0..self.len()).map(move |i| {
+            let p = p.expect("non-empty");
+            (&p.strings()[i], p.tag_at(i))
+        })
     }
 
     /// Iterate just the typed values, in sorted order.
@@ -190,17 +204,12 @@ impl<T: ?Sized + StringInside, Tag: PackedTag> PackedStringSlice<T, Tag> {
     /// Binary search for `key`. Entries must be sorted (which is guaranteed by
     /// construction via [`PackedStringSliceBuilder::sort_and_build`]).
     pub fn binary_search(&self, key: &T) -> Result<usize, usize> {
-        let mut lo = 0usize;
-        let mut hi = self.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match T::as_str(self.get(mid)).cmp(T::as_str(key)) {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Ok(mid),
-            }
+        match &self.inner {
+            None => Err(0),
+            Some(p) => p
+                .strings()
+                .binary_search_by(|x| T::as_str(x).cmp(T::as_str(key))),
         }
-        Err(lo)
     }
 
     pub fn contains(&self, key: &T) -> bool {
@@ -214,66 +223,56 @@ impl<T: ?Sized + StringInside, Tag: PackedTag> PackedStringSlice<T, Tag> {
 
     /// Range of indices whose string starts with `prefix`. Empty range if no
     /// entries match. Entries must be sorted.
-    ///
-    /// Takes a raw `&str` because a prefix is not necessarily itself a valid
-    /// `T` (e.g. `"src/"` is a prefix into a `PackageRelativePath` but is not
-    /// itself one).
     pub fn prefix_range(&self, prefix: &str) -> Range<usize> {
-        // First index where `x >= prefix`. Any prefix-match also satisfies
-        // `x >= prefix`, so the lower bound of the prefix run is here too.
-        let lower = self.partition_point(|x| x < prefix);
-        // First index where `x` neither matches the prefix nor is less than
-        // it — i.e., the first entry after the prefix run.
-        let upper = self.partition_point(|x| x < prefix || x.starts_with(prefix));
-        lower..upper
-    }
-
-    fn partition_point(&self, pred: impl Fn(&str) -> bool) -> usize {
-        let mut lo = 0usize;
-        let mut hi = self.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if pred(T::as_str(self.get(mid))) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
+        match &self.inner {
+            None => 0..0,
+            Some(p) => sorted_prefix_range(p.strings(), prefix),
         }
-        lo
     }
 
     /// Construct a long-lived [`PackedStr<T>`] view of entry `i`. The handle
-    /// shares the bytes buffer with this slice; cloning the handle bumps the
+    /// shares the allocation with this slice; cloning the handle bumps the
     /// shared refcount only.
     pub fn get_handle(&self, i: usize) -> PackedStr<T> {
-        let r = self.entry_range(i);
-        PackedStr {
-            bytes: self.bytes.dupe(),
-            start: r.start,
-            end: r.end,
-            _phantom: PhantomData,
-        }
+        let p = self.inner.as_ref().expect("index out of bounds");
+        PackedStr::from_within(p, &p.strings()[i])
     }
 }
 
-/// Long-lived view of a single string within a [`PackedStringSlice`]'s shared
-/// bytes buffer. Stack size is one thin pointer + two `u32`s = 16 bytes on
-/// 64-bit (matches `ArcS<T>`).
+/// The indices of the entries of `sorted`, which must be sorted by string content, that start
+/// with `prefix`; an empty range if none do.
 ///
-/// Cloning is a single refcount bump on the shared buffer; no per-string
+/// Takes a raw `&str` because a prefix is not necessarily itself a valid `T` (e.g. `"src/"` is
+/// a prefix into a `PackageRelativePath` but is not itself one).
+pub fn sorted_prefix_range<T: ?Sized + StringInside + Embed>(
+    sorted: &DynSlice<T>,
+    prefix: &str,
+) -> Range<usize> {
+    let lower = sorted.partition_point(|x| T::as_str(x) < prefix);
+    let upper = sorted.partition_point(|x| {
+        let x = T::as_str(x);
+        x < prefix || x.starts_with(prefix)
+    });
+    lower..upper
+}
+
+/// Long-lived view of a single string inside an embedded value: an entry of a
+/// [`PackedStringSlice`], or any `T` reachable from a [`ThinArc`]. Stack size is one thin
+/// pointer + two `u32`s = 16 bytes on 64-bit (matches `ArcS<T>`).
+///
+/// Cloning is a single refcount bump on the shared allocation; no per-string
 /// allocation. As a tradeoff, any live `PackedStr` keeps the entire originating
-/// bytes buffer alive.
-#[derive(Allocative, Pagable)]
+/// allocation alive.
+#[derive(Allocative)]
 #[allocative(bound = "")]
-#[pagable(bound = "")]
 pub struct PackedStr<T: ?Sized + StringInside = str> {
-    bytes: ThinArcStr,
+    owner: ErasedThinArc,
     start: u32,
     end: u32,
     _phantom: PhantomData<*const T>,
 }
 
-// SAFETY: Same reasoning as `ArcS<T>`. The contained `ThinArcStr` is
+// SAFETY: Same reasoning as `ArcS<T>`. The contained `ErasedThinArc` is
 // `Send`/`Sync` and the `T`-cast on `Deref` is layout-only (no shared mutable
 // state introduced).
 unsafe impl<T: ?Sized + StringInside + Send + Sync> Send for PackedStr<T> {}
@@ -282,7 +281,7 @@ unsafe impl<T: ?Sized + StringInside + Send + Sync> Sync for PackedStr<T> {}
 impl<T: ?Sized + StringInside> Clone for PackedStr<T> {
     fn clone(&self) -> Self {
         Self {
-            bytes: self.bytes.dupe(),
+            owner: self.owner.dupe(),
             start: self.start,
             end: self.end,
             _phantom: PhantomData,
@@ -295,20 +294,81 @@ impl<T: ?Sized + StringInside> Dupe for PackedStr<T> {}
 impl<T: ?Sized + StringInside> PackedStr<T> {
     #[inline]
     pub fn as_str(&self) -> &str {
-        &self.bytes[self.start as usize..self.end as usize]
+        // SAFETY: `start..end` is a `str` of the owner's value, which is immutable.
+        unsafe {
+            let bytes = self
+                .owner
+                .bytes(self.start as usize, (self.end - self.start) as usize);
+            std::str::from_utf8_unchecked(bytes)
+        }
     }
 
-    /// Construct a standalone handle whose bytes buffer holds only this
-    /// string. Useful when there is no enclosing [`PackedStringSlice`] to
-    /// share a buffer with.
+    /// Construct a standalone handle whose allocation holds only this
+    /// string. Useful when there is no enclosing value to share an allocation with.
     pub fn new(s: &T) -> Self {
         let s = T::as_str(s);
+        let owned: ThinArc<str> = ThinArc::new(s);
         Self {
-            bytes: ThinArcStr::from(s),
+            owner: ThinArc::erase_pagable(owned),
             start: 0,
-            end: s.len() as u32,
+            end: u32::try_from(s.len()).expect("a `ThinArc` value is under 4 GiB"),
             _phantom: PhantomData,
         }
+    }
+
+    /// A handle to `s`, which must be part of the value `owner` holds.
+    pub fn from_within<O: ?Sized + ThinArcPagable>(owner: &ThinArc<O>, s: &T) -> Self {
+        let s = T::as_str(s);
+        let start = ThinArc::offset_of(owner, s.as_ptr()).expect("string is not inside the value");
+        let end = start + s.len();
+        assert!(
+            end <= mem::size_of_val::<O>(owner),
+            "string is not inside the value"
+        );
+        Self {
+            owner: ThinArc::erase_pagable(owner.dupe()),
+            start: u32::try_from(start).expect("a `ThinArc` value is under 4 GiB"),
+            end: u32::try_from(end).expect("a `ThinArc` value is under 4 GiB"),
+            _phantom: PhantomData,
+        }
+    }
+}
+
+/// The owner's handle and the range within it: a handle pages back in as a handle into the
+/// same allocation as every other handle to it.
+impl<T: ?Sized + StringInside> PagableSerialize for PackedStr<T> {
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
+        self.owner.pagable_serialize(serializer)?;
+        self.start.pagable_serialize(serializer)?;
+        self.end.pagable_serialize(serializer)
+    }
+}
+
+impl<'de, T: ?Sized + StringInside> PagableDeserialize<'de> for PackedStr<T> {
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> pagable::Result<Self> {
+        let owner = ErasedThinArc::pagable_deserialize(deserializer)?;
+        let start = u32::pagable_deserialize(deserializer)?;
+        let end = u32::pagable_deserialize(deserializer)?;
+        // `as_str` trusts the range, so check it against the owner once here.
+        let in_bounds = start <= end && end as usize <= owner.payload_size();
+        if !in_bounds {
+            return Err(pagable::anyhow!(
+                "`PackedStr` range {start}..{end} is outside its owner's {} bytes",
+                owner.payload_size()
+            ));
+        }
+        // SAFETY: in bounds; a `str`'s bytes are initialized and immutable, and the check
+        // below rejects a range that does not hold one.
+        let bytes = unsafe { owner.bytes(start as usize, (end - start) as usize) };
+        std::str::from_utf8(bytes)?;
+        Ok(Self {
+            owner,
+            start,
+            end,
+            _phantom: PhantomData,
+        })
     }
 }
 
@@ -390,19 +450,19 @@ impl<T: ?Sized + StringInside + fmt::Debug> fmt::Debug for PackedStr<T> {
 
 /// Builder for [`PackedStringSlice`]. Accepts any number of `(value, tag)`
 /// entries and produces a single `PackedStringSlice` at the end. `build_*`
-/// performs one bytes allocation and one metadata allocation total.
-pub struct PackedStringSliceBuilder<T: ?Sized + StringInside = str, Tag: PackedTag = ()> {
+/// performs one allocation total.
+pub struct PackedStringSliceBuilder<T: ?Sized + PackedString = str, Tag: PackedTag = ()> {
     entries: Vec<(String, Tag)>,
     _phantom: PhantomData<*const T>,
 }
 
-impl<T: ?Sized + StringInside, Tag: PackedTag> Default for PackedStringSliceBuilder<T, Tag> {
+impl<T: ?Sized + PackedString, Tag: PackedTag> Default for PackedStringSliceBuilder<T, Tag> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: ?Sized + StringInside, Tag: PackedTag> PackedStringSliceBuilder<T, Tag> {
+impl<T: ?Sized + PackedString, Tag: PackedTag> PackedStringSliceBuilder<T, Tag> {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
@@ -435,45 +495,46 @@ impl<T: ?Sized + StringInside, Tag: PackedTag> PackedStringSliceBuilder<T, Tag> 
         self.entries.is_empty()
     }
 
-    pub fn sort_and_build(mut self) -> PackedStringSlice<T, Tag> {
+    pub fn sort_and_build(mut self) -> PackedStringSlice<T, Tag>
+    where
+        for<'a> &'a T: Emplace<T>,
+    {
         self.entries.sort_by(|(a, _), (b, _)| a.cmp(b));
         self.build_assumed_sorted()
     }
 
     /// Caller asserts the entries are already sorted by string content.
-    pub fn build_sorted(self) -> PackedStringSlice<T, Tag> {
+    pub fn build_sorted(self) -> PackedStringSlice<T, Tag>
+    where
+        for<'a> &'a T: Emplace<T>,
+    {
         debug_assert!(self.entries.windows(2).all(|w| w[0].0 <= w[1].0));
         self.build_assumed_sorted()
     }
 
-    fn build_assumed_sorted(self) -> PackedStringSlice<T, Tag> {
+    fn build_assumed_sorted(self) -> PackedStringSlice<T, Tag>
+    where
+        for<'a> &'a T: Emplace<T>,
+    {
         if self.entries.is_empty() {
             return PackedStringSlice::empty();
         }
-        let total_bytes: usize = self.entries.iter().map(|(s, _)| s.len()).sum();
-        // Offsets are `u32`, which keeps `Entry` and `PackedStr` small. `ThinArcStr` has the
-        // same bound and panics past it; checking here keeps the casts below honest.
-        assert!(
-            u32::try_from(total_bytes).is_ok(),
-            "{total_bytes} bytes of strings in one PackedStringSlice; offsets are u32"
-        );
-        let mut bytes = String::with_capacity(total_bytes);
-        let meta: Vec<Entry<Tag>> = self
-            .entries
-            .into_iter()
-            .map(|(s, tag)| {
-                bytes.push_str(&s);
-                Entry {
-                    end: bytes.len() as u32,
-                    tag,
-                }
-            })
-            .collect();
-        PackedStringSlice {
-            bytes: ThinArcStr::from(bytes),
-            meta: ThinArcSlice::from_iter(meta),
-            _phantom: PhantomData,
+        // A non-empty slice of zero-sized elements cannot be embedded; `tag_at` makes them back up.
+        let tags = if mem::size_of::<Tag>() == 0 {
+            Vec::new()
+        } else {
+            self.entries.iter().map(|(_, tag)| *tag).collect()
+        };
+        let inner: ThinArc<PackedStrings<T, Tag>> = PackedStringsBuilder {
+            tags,
+            strings: self
+                .entries
+                .iter()
+                .map(|(s, _)| T::from_str(s))
+                .collect::<Vec<&T>>(),
         }
+        .into_thin_arc();
+        PackedStringSlice { inner: Some(inner) }
     }
 }
 
@@ -570,6 +631,42 @@ mod tests {
         assert_eq!("cc", h2.as_str());
     }
 
+    /// A slice and handles into it page out as one allocation and page back in sharing one.
+    ///
+    /// A handle finds its owner's deserializer through program constructors, which Miri does not
+    /// run.
+    #[cfg(not(miri))]
+    #[test]
+    fn test_handles_page_into_their_slice() {
+        use pagable::testing::TestingDeserializer;
+        use pagable::testing::TestingSerializer;
+
+        let s = build(&[("aaa", 1), ("bbbbbb", 2)]);
+        let h0: PackedStr = s.get_handle(0);
+        let h1: PackedStr = s.get_handle(1);
+        let mut serializer = TestingSerializer::new();
+        h1.pagable_serialize(&mut serializer).unwrap();
+        s.pagable_serialize(&mut serializer).unwrap();
+        h0.pagable_serialize(&mut serializer).unwrap();
+        let bytes = serializer.finish();
+        let mut deserializer = TestingDeserializer::new(&bytes);
+        let r1 = PackedStr::<str>::pagable_deserialize(&mut deserializer).unwrap();
+        let rs = PackedStringSlice::<str, u8>::pagable_deserialize(&mut deserializer).unwrap();
+        let r0 = PackedStr::<str>::pagable_deserialize(&mut deserializer).unwrap();
+        drop(deserializer);
+
+        assert_eq!("aaa", r0.as_str());
+        assert_eq!("bbbbbb", r1.as_str());
+        assert_eq!(
+            vec![("aaa", 1), ("bbbbbb", 2)],
+            rs.iter_with_tag().collect::<Vec<_>>()
+        );
+        let owner = rs.inner.as_ref().unwrap();
+        assert_eq!(r0.owner.payload(), ThinArc::as_ptr(owner).cast::<u8>());
+        assert_eq!(r1.owner.payload(), ThinArc::as_ptr(owner).cast::<u8>());
+        assert_eq!(ThinArc::strong_count(owner), 3);
+    }
+
     #[test]
     fn test_handle_clone_is_cheap() {
         let s = build(&[("hello", 0)]);
@@ -598,10 +695,8 @@ mod tests {
 
     #[test]
     fn test_unit_tag_is_compact() {
-        // Sanity check: with `Tag = ()`, each Entry costs 4 bytes.
-        assert_eq!(4, std::mem::size_of::<Entry<()>>());
-        // And the slice itself is 16 bytes (two thin pointers).
-        assert_eq!(16, std::mem::size_of::<PackedStringSlice<str, ()>>());
+        // The slice itself is one thin pointer.
+        assert_eq!(8, std::mem::size_of::<PackedStringSlice<str, ()>>());
     }
 
     #[test]

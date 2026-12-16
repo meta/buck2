@@ -19,7 +19,7 @@ pub struct ActionCache {
         buckconfig_fallback = "buck2.default_allow_cache_upload",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     default_allow_upload: Option<bool>,
 }

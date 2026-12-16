@@ -41,6 +41,15 @@ use superconsole::Stdin;
 // fbcode likes to set its own allocator in fbcode.default_allocator
 // So when we set our own allocator, buck build buck2 or buck2 build buck2 often breaks.
 // Making jemalloc the default only when we do a cargo build.
+//
+// A musl build links libc statically, and jemalloc's `malloc` takes the place of libc's only if
+// the linker reads jemalloc before the first `-lc`; otherwise the link fails with `multiple
+// definition of realloc`. The `termios` crate puts a `-lc` among the crates. A crate comes after
+// the crates that depend on it, and rustc today puts the crates this file names last first. So
+// on musl:
+// - `tikv_jemallocator` must not be named above this point, not even in a `use`;
+// - no other crate may use jemalloc, which is why `buck2_common` leaves `tikv-jemalloc-ctl`
+//   unused there.
 #[global_allocator]
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
@@ -48,6 +57,52 @@ use superconsole::Stdin;
     not(buck2_memfrag)
 ))]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// A C string pointer jemalloc can read as its `const char *malloc_conf`.
+#[cfg(any(
+    all(target_os = "linux", buck_build),
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        not(buck_build),
+        not(buck2_memfrag)
+    )
+))]
+#[repr(transparent)]
+struct MallocConf(*const std::ffi::c_char);
+
+// SAFETY: the pointer refers to a `'static` C string literal, which is never written.
+#[cfg(any(
+    all(target_os = "linux", buck_build),
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        not(buck_build),
+        not(buck2_memfrag)
+    )
+))]
+unsafe impl Sync for MallocConf {}
+
+/// Default jemalloc options, read when the allocator starts. jemalloc reads the string compiled
+/// into it, then this symbol, then `MALLOC_CONF` (`_RJEM_MALLOC_CONF` on macOS in a cargo
+/// build), each overriding the one before, so the environment still overrides this.
+///
+/// Cargo builds: jemalloc defaults to four arenas per CPU, each holding on to its own freed
+/// pages. On a 174-core machine that left the daemon at 2.7 GiB RSS after a build whose live
+/// heap was 0.3 GiB; with 16 arenas it held 0.5 GiB, and the build took as long.
+///
+/// fbcode builds on Linux: the string is empty, so jemalloc runs on the options compiled into
+/// it, and the symbol is where an option would go.
+#[cfg(any(
+    all(target_os = "linux", buck_build),
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        not(buck_build),
+        not(buck2_memfrag)
+    )
+))]
+#[cfg_attr(target_os = "linux", unsafe(export_name = "malloc_conf"))]
+#[cfg_attr(target_os = "macos", unsafe(export_name = "_rjem_malloc_conf"))]
+static MALLOC_CONF: MallocConf =
+    MallocConf(if cfg!(buck_build) { c"" } else { c"narenas:16" }.as_ptr());
 #[global_allocator]
 #[cfg(all(target_os = "windows", not(buck2_memfrag)))]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -155,6 +210,7 @@ fn exec_with_logging(
 // will start up their own tokio runtime.
 fn main() -> ! {
     buck2_wrapper_common::restore_process_name_after_exec();
+    buck2_wrapper_common::unblock_sigchld();
 
     // Enable sampling early so the side table exists before the daemon forks
     // (fork copies the heap). The dump watcher is started later, post-fork, in

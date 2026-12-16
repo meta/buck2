@@ -40,13 +40,6 @@ def get_swift_pcm_anon_targets(ctx: AnalysisContext, uncompiled_deps: list[Depen
         if SwiftPCMUncompiledInfo not in uncompiled_dep:
             continue
 
-        # T209485965: workaround for depagg to avoid duplicate clang modules
-        # when traversing deps through the base target and [headers] subtarget.
-        # By always requesting the [headers] subtarget we should use the same
-        # anon actions for both paths.
-        if "headers" in uncompiled_dep[DefaultInfo].sub_targets:
-            uncompiled_dep = uncompiled_dep.sub_target("headers")
-
         deps.append(
             (
                 _swift_pcm_compilation,
@@ -95,6 +88,7 @@ def _swift_pcm_compilation_impl(ctx: AnalysisContext) -> [Promise, list[Provider
                 WrappedSwiftPCMCompiledInfo(
                     clang_deps = pcm_deps_tset,
                     clang_debug_info = extract_and_merge_clang_debug_infos(ctx, compiled_pcm_deps_providers),
+                    dep_label = ctx.attrs.dep.label,
                 ),
                 WrappedSdkCompiledModuleInfo(
                     clang_deps = sdk_deps_tset,
@@ -135,6 +129,7 @@ def _swift_pcm_compilation_impl(ctx: AnalysisContext) -> [Promise, list[Provider
             WrappedSwiftPCMCompiledInfo(
                 clang_deps = ctx.actions.tset(SwiftCompiledModuleTset, value = pcm_info, children = [pcm_deps_tset]),
                 clang_debug_info = extract_and_merge_clang_debug_infos(ctx, compiled_pcm_deps_providers, debug_artifacts),
+                dep_label = ctx.attrs.dep.label,
             ),
             WrappedSdkCompiledModuleInfo(
                 clang_deps = sdk_deps_tset,
@@ -276,6 +271,22 @@ def compile_framework_pcm(
         cmd_args(),
     )
 
+def _exported_pcm_dep_providers(compiled_deps_providers: list, exported_deps: list[Dependency]) -> list:
+    pcm_providers_by_label = {}
+    sdk_providers = []
+    for providers in compiled_deps_providers:
+        if WrappedSwiftPCMCompiledInfo in providers:
+            pcm_providers_by_label[providers[WrappedSwiftPCMCompiledInfo].dep_label] = providers
+        elif WrappedSdkCompiledModuleInfo in providers:
+            # SDK providers from dependency PCMs are kept only with their owning dep.
+            sdk_providers.append(providers)
+
+    exported_providers = []
+    for dep in exported_deps:
+        if SwiftPCMUncompiledInfo in dep:
+            exported_providers.append(pcm_providers_by_label[dep.label])
+    return exported_providers + sdk_providers
+
 def compile_underlying_pcm(
     ctx: AnalysisContext,
     module_name: str,
@@ -289,7 +300,7 @@ def compile_underlying_pcm(
         "swift_underlying_pcm_compile",
         module_name,
         uncompiled_pcm_info,
-        compiled_pcm_deps_providers,
+        _exported_pcm_dep_providers(compiled_pcm_deps_providers, uncompiled_pcm_info.exported_deps),
         swift_cxx_args,
         framework_search_path_flags,
     )

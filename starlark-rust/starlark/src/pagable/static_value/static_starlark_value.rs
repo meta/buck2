@@ -22,9 +22,8 @@
 ///
 /// # Safety
 ///
-/// This trait should only be implemented by the `static_starlark_value!` macro
-/// (or related macros like `static_type_compiled!`), which ensures the type is
-/// properly registered for pagable serialization. Manual implementations may
+/// This trait should only be implemented by the `static_starlark_value!` macro,
+/// which ensures the type is properly registered for pagable serialization. Manual implementations may
 /// lead to missing registrations or inconsistent behavior.
 pub unsafe trait StaticValueRegistered {}
 

@@ -10,9 +10,6 @@
 
 use allocative::Allocative;
 use buck2_node::visibility::VisibilityIntersectionLayer;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -36,12 +33,14 @@ use starlark::values::starlark_value;
 #[display("bxl.VisibilityIntersectionLayer({})", _0.to_json())]
 pub(crate) struct StarlarkVisibilityIntersectionLayer(pub(crate) VisibilityIntersectionLayer);
 
-#[starlark_module]
-fn visibility_intersection_layer_methods(builder: &mut MethodsBuilder) {
+starlark_simple_value!(StarlarkVisibilityIntersectionLayer);
+
+#[starlark_value(type = "bxl.VisibilityIntersectionLayer")]
+impl<'v> StarlarkValue<'v> for StarlarkVisibilityIntersectionLayer {
     /// The layer's `package(visibility=...)` patterns, in the same shape as
     /// `bxl.read_package_visibility`.
     #[starlark(attribute)]
-    fn patterns<'v>(
+    fn patterns(
         this: &StarlarkVisibilityIntersectionLayer,
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
@@ -60,18 +59,5 @@ fn visibility_intersection_layer_methods(builder: &mut MethodsBuilder) {
                 .map(ToString::to_string)
                 .collect(),
         ))
-    }
-}
-
-starlark_simple_value!(StarlarkVisibilityIntersectionLayer);
-
-starlark::methods_static!(
-    VISIBILITY_INTERSECTION_LAYER_METHODS = visibility_intersection_layer_methods
-);
-
-#[starlark_value(type = "bxl.VisibilityIntersectionLayer")]
-impl<'v> StarlarkValue<'v> for StarlarkVisibilityIntersectionLayer {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(VISIBILITY_INTERSECTION_LAYER_METHODS.methods())
     }
 }

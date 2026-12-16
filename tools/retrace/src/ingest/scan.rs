@@ -18,22 +18,26 @@
 //! `ActionGraphStart.schema` as soon as the build command starts
 //! and `ActionGraphFooter.schema` in the end-of-build footer, so
 //! even a log truncated short of the footer names its encoding.  This
-//! reader speaks schema 1: integer-id tset projections, and reused
+//! reader speaks schemas 1 and 2: integer-id tset projections, and reused
 //! structure recorded only where an action that ran lies below it. The
 //! rest of the reused graph is named without its inputs, which makes the
-//! capture scoped to what the actions that ran depend on. It refuses any
-//! other declared schema by name — never a shape heuristic — and checks
+//! capture scoped to what the actions that ran depend on. Schema 2 has
+//! what the lambdas of a dynamic output read in `ActionGraphLambdaInputs`
+//! events; schema 1 does not record it. It
+//! refuses any other declared schema by name — never a shape heuristic — and checks
 //! that start and footer declarations agree.  A log with neither
 //! declaration was written without dep capture; absence downgrades
 //! completeness (dangling refs stop being proof of corruption) but is not
 //! a refusal.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::ops::RangeInclusive;
 
 use buck2_event_log::read::EventLogPathBuf;
 use buck2_event_log::stream_value::StreamValue;
 use futures::StreamExt as _;
+use fxhash::FxHashMap;
+use fxhash::FxHashSet;
 
 use super::compact::InstantKind;
 use super::compact::instant_kind;
@@ -44,19 +48,21 @@ use crate::types::CaptureState;
 use crate::types::CaptureStatus;
 use crate::types::Finality;
 
-/// The one action-graph encoding this reader speaks; compare against
+/// The action-graph encodings this reader speaks; compare against
 /// `ActionGraphStart.schema` / `ActionGraphFooter.schema`.
-pub const SUPPORTED_CAPTURE_SCHEMA: u32 = 1;
+pub const SUPPORTED_CAPTURE_SCHEMAS: RangeInclusive<u32> = 1..=2;
 
 fn schema_mismatch(declared: u32) -> anyhow::Error {
     anyhow::anyhow!(
-        "this log declares action-graph schema {declared} and this retrace reads schema \
-         {SUPPORTED_CAPTURE_SCHEMA}; use a retrace built alongside the buck2 that wrote the log"
+        "this log declares action-graph schema {declared} and this retrace reads schemas {} to \
+         {}; use a retrace built alongside the buck2 that wrote the log",
+        SUPPORTED_CAPTURE_SCHEMAS.start(),
+        SUPPORTED_CAPTURE_SCHEMAS.end()
     )
 }
 
 fn check_capture_schema(schema: u32) -> anyhow::Result<()> {
-    if schema != SUPPORTED_CAPTURE_SCHEMA {
+    if !SUPPORTED_CAPTURE_SCHEMAS.contains(&schema) {
         return Err(schema_mismatch(schema));
     }
     Ok(())
@@ -143,8 +149,7 @@ pub struct LastCmd {
 /// One finished ActionExecution span, PROJECTED at scan time to
 /// exactly what the emitters read.  Holding the intact prost payloads
 /// instead cost ~8x the wire size in allocator shape alone — 11.2 GiB
-/// on a 767k-action capture whose start+end payloads total 1.4 GB
-/// (coord L-122 §B.3).
+/// on a 767k-action capture whose start+end payloads total 1.4 GB.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct ActionRec {
     pub sid: u64,
@@ -323,13 +328,6 @@ pub struct SnapRec {
 /// chunks and DICE re-emissions carrying the same id.
 #[derive(Default)]
 pub struct TsetDef {
-    /// The wire `display_key` is not kept in any form: it is a
-    /// truncated rendering that distinct projections can share
-    /// (`data.proto`: "Display only, never a join key"), so nothing
-    /// downstream may derive identity from it, and on a mobile capture
-    /// the strings run to kilobytes apiece.  The integer id is the
-    /// identity, in the graph as on the wire.
-    ///
     /// Reused producers by key digest, held as their per-command ids
     /// until `resolve_reused_ids`, as in [`ActionRec::dep_action_keys`].
     pub own_keys: Vec<u128>,
@@ -384,36 +382,94 @@ impl FileWatcherSummary {
     }
 }
 
+/// The commit a command ran at, as its log says it. The commit and whether anything was left
+/// uncommitted come in events of their own, in either order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Checkout {
+    /// The commit's hash where the checkout is a Sapling or Mercurial one.
+    pub hg: Option<String>,
+    /// The commit's hash where the checkout is a git one.
+    pub git: Option<String>,
+    /// Whether files were changed and not committed. `None` when the log does not say.
+    pub local_changes: Option<bool>,
+}
+
+impl Checkout {
+    fn take_in(&mut self, said: &mut buck2_data::VersionControlRevision) {
+        if let Some(hg) = said.hg_revision.take() {
+            self.hg = Some(hg);
+        }
+        if let Some(git) = said.git_revision.take() {
+            self.git = Some(git);
+        }
+        if let Some(changes) = said.has_local_changes {
+            self.local_changes = Some(changes);
+        }
+    }
+
+    /// The kind of checkout and the commit, when the log names one.
+    pub fn commit(&self) -> Option<(&'static str, &str)> {
+        match (&self.hg, &self.git) {
+            (Some(hg), _) if !hg.is_empty() => Some(("hg", hg)),
+            (_, Some(git)) if !git.is_empty() => Some(("git", git)),
+            _ => None,
+        }
+    }
+}
+
+/// The most characters of who ran a command that are kept.
+const MAX_USER: usize = 64;
+
+/// Who ran a command, where the log gives a name that can be shown as it is: reports print it
+/// on a line of its own, so it is kept only when it is short and holds no control character.
+fn named(user: &str) -> Option<String> {
+    let shown_as_it_is =
+        !user.is_empty() && user.chars().count() <= MAX_USER && !user.chars().any(char::is_control);
+    shown_as_it_is.then(|| user.to_owned())
+}
+
 /// Everything one scan of the log yields.
 pub struct Scan {
     pub trace_id: String,
     pub start_time_us: i64,
     pub working_dir: String,
+    /// Who ran the command, where the log says: buck2 records it as the command starts.
+    pub user: Option<String>,
+    /// The command line with its argument files read into it, where the log has that.
     pub argv: Vec<String>,
-    pub actions: Vec<ActionRec>,
+    /// The command line as it was typed.
+    pub typed_argv: Vec<String>,
+    pub checkout: Checkout,
+    /// Each on its own, so that the table of them never has to be copied to grow, and so
+    /// that one can be freed while the others are still in use.
+    pub actions: Vec<Box<ActionRec>>,
     /// The distinct values of the two strings every action repeats;
     /// [`ActionRec::cfg`] and [`ActionRec::category`] index into these.
     /// A real capture has tens of each against millions of actions.
     pub cfg_names: Vec<String>,
     pub category_names: Vec<String>,
-    pub stages: HashMap<u64, Vec<StageRec>>,
+    pub stages: FxHashMap<u64, Vec<StageRec>>,
     pub phases: Vec<PhaseRec>,
     pub snapshots: Vec<SnapRec>,
-    pub tset_defs: HashMap<u64, TsetDef>,
-    pub structures: HashMap<u128, StructureDef>,
+    pub tset_defs: FxHashMap<u64, TsetDef>,
+    pub structures: FxHashMap<u128, StructureDef>,
     /// Explicit identity evidence, flattened after scanning. Never guessed
     /// from display names, owners, or opaque index suffixes.
-    pub aliases: HashMap<u128, AliasDef>,
+    pub aliases: FxHashMap<u128, AliasDef>,
     /// The key digest of each reused-action id, from the structures and
     /// aliases that define them.
-    pub reused_keys: HashMap<u64, u128>,
+    pub reused_keys: FxHashMap<u64, u128>,
     /// Aliases as carried, by key digest, until `resolve_reused_ids`
     /// resolves what they stand for into `aliases`.
     pub pending_aliases: Vec<(u128, buck2_data::action_graph_alias::Canonical)>,
+    /// What dynamic outputs' lambdas read, by the span of the action they created, until
+    /// `merge_lambda_inputs` adds them to that action's dependencies.
+    pub pending_lambda_inputs: Vec<(u64, buck2_data::ActionGraphProducers)>,
     /// Trace ids of other commands the daemon ran while this one ran.
     pub concurrent_commands: Vec<String>,
     pub structure_def_events_seen: u64,
     pub alias_events_seen: u64,
+    pub lambda_input_events_seen: u64,
     pub capture_schema: Option<u32>,
     pub capture_scope: CaptureScope,
     pub re_session: Option<String>,
@@ -426,7 +482,7 @@ pub struct Scan {
     pub command_end_outcome: Option<bool>,
     pub integrity: crate::types::CaptureIntegrity,
     pub actions_cancelled: u64,
-    pub ambiguous_spans: HashSet<u64>,
+    pub ambiguous_spans: FxHashSet<u64>,
     /// From the client Result record's BuildResponse, if present.
     pub build_errors: Option<usize>,
     pub build_targets: Vec<String>,
@@ -506,16 +562,19 @@ impl Scan {
     fn structure_capture(&self) -> Option<crate::types::StructureCapture> {
         use crate::types::StructureCapture;
         use crate::types::StructureCounts;
-        if self.capture_schema != Some(SUPPORTED_CAPTURE_SCHEMA)
+        if !self
+            .capture_schema
+            .is_some_and(|schema| SUPPORTED_CAPTURE_SCHEMAS.contains(&schema))
             && self.structure_def_events_seen == 0
             && self.alias_events_seen == 0
+            && self.lambda_input_events_seen == 0
         {
             return None;
         }
         let footer = self
             .footer
             .as_ref()
-            .filter(|f| f.schema == SUPPORTED_CAPTURE_SCHEMA);
+            .filter(|f| SUPPORTED_CAPTURE_SCHEMAS.contains(&f.schema));
         // The footer marks a walk that could not look something up; it doesn't count the
         // failures. Every reused producer an action that ran refers to is walked, so there are no
         // unexpanded roots, and each definition comes from a lookup, so none is unproven.
@@ -530,12 +589,14 @@ impl Scan {
                 definitions: footer.map(|f| f.structure_defs),
                 definition_events: footer.map(|f| f.structure_defs),
                 alias_events: footer.map(|f| f.aliases),
+                lambda_input_events: footer.map(|f| f.lambda_inputs),
                 unproven: footer.map(|_| 0),
             },
             observed: StructureCounts {
                 definitions: Some(self.structures.len() as u64),
                 definition_events: Some(self.structure_def_events_seen),
                 alias_events: Some(self.alias_events_seen),
+                lambda_input_events: Some(self.lambda_input_events_seen),
                 unproven: Some(0),
             },
             malformed: false,
@@ -619,7 +680,7 @@ const DENSE_PARENT_MAX_GAP: usize = 4_096;
 struct DenseParentIndex {
     base: Option<u64>,
     dense: Vec<u64>,
-    sparse: HashMap<u64, u64>,
+    sparse: FxHashMap<u64, u64>,
     max_entries: usize,
     max_gap: usize,
 }
@@ -630,7 +691,7 @@ impl DenseParentIndex {
         Self {
             base: None,
             dense: Vec::new(),
-            sparse: HashMap::new(),
+            sparse: FxHashMap::default(),
             max_entries,
             max_gap,
         }
@@ -771,6 +832,23 @@ pub async fn scan_with_details_cancellable(
         phases,
         crate::parallelism::decode_workers(),
         Some(details),
+        cancel,
+    )
+    .await
+}
+
+/// [`scan_with_details_cancellable`] with no record kept of what each action ran: the
+/// scan of a conversion that writes no execution store.
+pub(crate) async fn scan_without_details_cancellable(
+    log: &EventLogPathBuf,
+    phases: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<Scan> {
+    scan_with_workers_and_details_cancellable(
+        log,
+        phases,
+        crate::parallelism::decode_workers(),
+        None,
         cancel,
     )
     .await
@@ -953,21 +1031,26 @@ async fn scan_input_with_details_cancellable(
         trace_id: invocation.trace_id.to_string(),
         start_time_us,
         working_dir: invocation.working_dir.clone(),
+        user: None,
         argv,
+        typed_argv: invocation.command_line_args.clone(),
+        checkout: Checkout::default(),
         actions: Vec::new(),
         cfg_names: Vec::new(),
         category_names: Vec::new(),
-        stages: HashMap::new(),
+        stages: FxHashMap::default(),
         phases: Vec::new(),
         snapshots: Vec::new(),
-        tset_defs: HashMap::new(),
-        structures: HashMap::new(),
-        aliases: HashMap::new(),
-        reused_keys: HashMap::new(),
+        tset_defs: FxHashMap::default(),
+        structures: FxHashMap::default(),
+        aliases: FxHashMap::default(),
+        reused_keys: FxHashMap::default(),
         pending_aliases: Vec::new(),
+        pending_lambda_inputs: Vec::new(),
         concurrent_commands: Vec::new(),
         structure_def_events_seen: 0,
         alias_events_seen: 0,
+        lambda_input_events_seen: 0,
         capture_schema: None,
         capture_scope: CaptureScope::Full,
         re_session: None,
@@ -979,7 +1062,7 @@ async fn scan_input_with_details_cancellable(
         command_end_outcome: None,
         integrity: Default::default(),
         actions_cancelled: 0,
-        ambiguous_spans: HashSet::new(),
+        ambiguous_spans: FxHashSet::default(),
         build_errors: None,
         build_targets: Vec::new(),
         target_patterns: Vec::new(),
@@ -1000,10 +1083,11 @@ async fn scan_input_with_details_cancellable(
     // starts of interesting spans keep (ts, payload) until their end.
     let mut interners = Interners::default();
     let mut parent = DenseParentIndex::new(DENSE_PARENT_MAX_ENTRIES, DENSE_PARENT_MAX_GAP);
-    let mut act_start: HashMap<u64, LiveActionStart> = HashMap::new();
-    let mut stage_start: HashMap<u64, (i64, StageStartKind)> = HashMap::new();
-    let mut phase_start: HashMap<u64, PhaseStart> = HashMap::new();
-    let mut command_observations: HashMap<u64, Vec<crate::execution::DetailRef>> = HashMap::new();
+    let mut act_start: FxHashMap<u64, LiveActionStart> = FxHashMap::default();
+    let mut stage_start: FxHashMap<u64, (i64, StageStartKind)> = FxHashMap::default();
+    let mut phase_start: FxHashMap<u64, PhaseStart> = FxHashMap::default();
+    let mut command_observations: FxHashMap<u64, Vec<crate::execution::DetailRef>> =
+        FxHashMap::default();
     let mut records: u64 = 0;
 
     'scan: while let Some(batch) = input.next_batch().await {
@@ -1079,7 +1163,7 @@ async fn scan_input_with_details_cancellable(
                             .transpose()?;
                         let mut action = commit_normalized(start, *end, &mut interners)?;
                         action.execution = execution;
-                        out.actions.push(action);
+                        out.actions.push(Box::new(action));
                     } else {
                         out.integrity.orphan_action_ends += 1;
                     }
@@ -1111,6 +1195,16 @@ async fn scan_input_with_details_cancellable(
                 continue;
             }
             command_profile.event(&event);
+            // Who ran the command does not depend on when its event came.
+            if out.user.is_none()
+                && let Some(buck2_data::buck_event::Data::SpanStart(start)) = &event.data
+                && let Some(buck2_data::span_start_event::Data::Command(command)) = &start.data
+            {
+                out.user = command
+                    .metadata
+                    .get("username")
+                    .and_then(|user| named(user));
+            }
             // Capture identity is independent of timestamps. In particular a
             // missing timestamp must not hide an unsupported schema.
             if let Some(buck2_data::buck_event::Data::Instant(i)) = &mut event.data {
@@ -1213,6 +1307,18 @@ async fn scan_input_with_details_cancellable(
                         out.pending_aliases.push((key, canonical));
                         continue;
                     }
+                    InstantKind::ActionGraphLambdaInputs => {
+                        let Some(buck2_data::instant_event::Data::ActionGraphLambdaInputs(d)) =
+                            &mut i.data
+                        else {
+                            unreachable!("instant classifier preserves payload kind")
+                        };
+                        out.capture_started = true;
+                        out.lambda_input_events_seen += 1;
+                        out.pending_lambda_inputs
+                            .push((d.span_id, d.producers.take().unwrap_or_default()));
+                        continue;
+                    }
                     InstantKind::ConcurrentCommands => {
                         let Some(buck2_data::instant_event::Data::ConcurrentCommands(c)) =
                             &mut i.data
@@ -1220,6 +1326,15 @@ async fn scan_input_with_details_cancellable(
                             unreachable!("instant classifier preserves payload kind")
                         };
                         out.concurrent_commands.append(&mut c.trace_ids);
+                        continue;
+                    }
+                    InstantKind::VersionControlRevision => {
+                        let Some(buck2_data::instant_event::Data::VersionControlRevision(said)) =
+                            &mut i.data
+                        else {
+                            unreachable!("instant classifier preserves payload kind")
+                        };
+                        out.checkout.take_in(said);
                         continue;
                     }
                     InstantKind::ReSession
@@ -1380,7 +1495,7 @@ async fn scan_input_with_details_cancellable(
                                         )?,
                                     }
                                 };
-                                out.actions.push(action);
+                                out.actions.push(Box::new(action));
                             } else {
                                 out.integrity.orphan_action_ends += 1;
                             }
@@ -1598,8 +1713,10 @@ async fn scan_input_with_details_cancellable(
                         | InstantKind::TransitiveSetProjectionDef
                         | InstantKind::ActionGraphStructureDef
                         | InstantKind::ActionGraphAlias
+                        | InstantKind::ActionGraphLambdaInputs
                         | InstantKind::ConcurrentCommands
                         | InstantKind::InstallFinished
+                        | InstantKind::VersionControlRevision
                         | InstantKind::Ignored => {}
                     }
                 }
@@ -1622,17 +1739,23 @@ async fn scan_input_with_details_cancellable(
 }
 
 fn validate_graph_identity(scan: &mut Scan) {
-    let mut producers = HashMap::new();
-    let mut keys = HashMap::new();
+    let mut producers = FxHashMap::default();
+    let mut keys = FxHashMap::default();
     for (i, action) in scan.actions.iter().enumerate() {
         if action.sid == 0 {
             scan.integrity.invalid_span_ids += 1;
             scan.ambiguous_spans.insert(0);
         }
-        if let Some(previous) = producers.insert(action.sid, i) {
-            let first: &ActionRec = &scan.actions[previous];
-            if first.key_hash != action.key_hash || first.full_target != action.full_target {
-                scan.ambiguous_spans.insert(action.sid);
+        // The first row of a span stands for it, as in the graph that is written from the scan.
+        match producers.entry(action.sid) {
+            Entry::Vacant(first) => {
+                first.insert(i);
+            }
+            Entry::Occupied(first) => {
+                let first: &ActionRec = &scan.actions[*first.get()];
+                if first.key_hash != action.key_hash || first.full_target != action.full_target {
+                    scan.ambiguous_spans.insert(action.sid);
+                }
             }
         }
         if let Some(key) = action.key_hash
@@ -1648,6 +1771,7 @@ fn validate_graph_identity(scan: &mut Scan) {
     for sid in &scan.ambiguous_spans {
         scan.stages.remove(sid);
     }
+    merge_lambda_inputs(scan, &producers);
     resolve_reused_ids(scan, &producers);
     for key in scan.aliases.keys() {
         if keys.contains_key(key) || scan.structures.contains_key(key) {
@@ -1656,12 +1780,17 @@ fn validate_graph_identity(scan: &mut Scan) {
     }
     // The recorder writes reused structure only where an action that ran lies below it, and
     // nothing at all when no action ran, so such captures are scoped to what the actions that
-    // ran depend on. When actions ran and no reused producer was defined, every producer ran,
-    // and the graph is the command's whole graph.
+    // ran depend on. When actions ran and no reused producer was defined, every producer below
+    // them ran, and the graph is taken for the command's whole graph. It is not the whole graph
+    // when a target the command asked for was reused whole: nothing that ran depends on it, so
+    // it is not in the graph, and nothing in the log says so. A tset written without its
+    // contents can hide reused producers, unless the footer says that nothing below the actions
+    // that ran was reused: such a tset then has no built file below it.
+    let nothing_reused = scan.footer.as_ref().is_some_and(|f| f.nothing_reused);
     if scan.capture_schema.is_some()
         && (scan.action_ends_seen == 0
             || !scan.structures.is_empty()
-            || scan.tset_defs.values().any(|d| d.contents_omitted))
+            || (!nothing_reused && scan.tset_defs.values().any(|d| d.contents_omitted)))
     {
         scan.capture_scope = CaptureScope::CurrentActionAncestors;
     }
@@ -1731,10 +1860,31 @@ fn validate_graph_identity(scan: &mut Scan) {
     }
 }
 
+/// Adds what dynamic outputs' lambdas read to the dependencies of the actions they created, which
+/// could not start before it was built. Reused ids stay per-command ids for `resolve_reused_ids`.
+fn merge_lambda_inputs(scan: &mut Scan, producers: &FxHashMap<u64, usize>) {
+    for (sid, inputs) in std::mem::take(&mut scan.pending_lambda_inputs) {
+        // A span that two different actions claim stands for neither, and is not in the graph.
+        if scan.ambiguous_spans.contains(&sid) {
+            continue;
+        }
+        let Some(&i) = producers.get(&sid) else {
+            scan.integrity.dangling_producer_spans += 1;
+            continue;
+        };
+        let action = &mut scan.actions[i];
+        action.dep_span_ids.extend(inputs.span_ids);
+        action
+            .dep_action_keys
+            .extend(inputs.reused_ids.into_iter().map(u128::from));
+        action.dep_tset_ids.extend(inputs.tset_ids);
+    }
+}
+
 /// Swaps the per-command reused ids the scan held for the key digests of the
 /// definitions that name them, and resolves what each alias stands for. An id
 /// nothing defines gets a digest that matches no key, so it stays dangling.
-fn resolve_reused_ids(scan: &mut Scan, producers: &HashMap<u64, usize>) {
+fn resolve_reused_ids(scan: &mut Scan, producers: &FxHashMap<u64, usize>) {
     let reused_keys = std::mem::take(&mut scan.reused_keys);
     let digest = |id: u64| {
         reused_keys
@@ -1788,11 +1938,11 @@ fn undefined_reused(id: u64) -> u128 {
 /// long alias chain linear and avoids recursion on untrusted event-log data.
 /// A cycle and aliases feeding it remain unresolved, never arbitrarily joined.
 fn flatten_aliases(
-    aliases: &mut HashMap<u128, AliasDef>,
+    aliases: &mut FxHashMap<u128, AliasDef>,
     integrity: &mut crate::types::CaptureIntegrity,
 ) {
-    let mut resolved: HashMap<u128, Option<u128>> = HashMap::new();
-    let mut visiting = HashSet::new();
+    let mut resolved: FxHashMap<u128, Option<u128>> = FxHashMap::default();
+    let mut visiting = FxHashSet::default();
     for &start in aliases.keys() {
         if resolved.contains_key(&start) {
             continue;
@@ -1929,7 +2079,7 @@ fn names_of(start: &buck2_data::ActionExecutionStart) -> (String, u32, String) {
 /// each distinct value and the records keep 4-byte indices.
 #[derive(Default)]
 struct Interner {
-    ids: HashMap<String, u32>,
+    ids: FxHashMap<String, u32>,
     names: Vec<String>,
 }
 
@@ -2349,9 +2499,9 @@ fn cancelled_stage(
 /// enclosing ActionExecution and file the stage under it; a stage
 /// with no live action ancestor is dropped.
 fn attribute_stage<T>(
-    stages: &mut HashMap<u64, Vec<StageRec>>,
+    stages: &mut FxHashMap<u64, Vec<StageRec>>,
     parent: &DenseParentIndex,
-    act_start: &HashMap<u64, T>,
+    act_start: &FxHashMap<u64, T>,
     sid: u64,
     rec: StageRec,
 ) {
@@ -2362,7 +2512,7 @@ fn attribute_stage<T>(
 
 fn enclosing_action<T>(
     parent: &DenseParentIndex,
-    act_start: &HashMap<u64, T>,
+    act_start: &FxHashMap<u64, T>,
     sid: u64,
 ) -> Option<u64> {
     let mut cur = sid;
@@ -3443,6 +3593,57 @@ mod tests {
     }
 
     #[test]
+    fn tsets_without_contents_scope_a_capture_unless_nothing_was_reused() {
+        use buck2_cli_proto::command_progress::Progress;
+        use buck2_data::buck_event::Data;
+        use buck2_data::instant_event::Data as Instant;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for nothing_reused in [false, true] {
+            let dir = crate::temp_path(&format!("nothing-reused-{nothing_reused}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
+            crate::ingest::testlog::rewrite(&path, |records| {
+                for record in records {
+                    let Some(Progress::Event(event)) = &mut record.progress else {
+                        continue;
+                    };
+                    let Some(Data::Instant(instant)) = &mut event.data else {
+                        continue;
+                    };
+                    match &mut instant.data {
+                        // As the recorder writes a tset with no action that ran below it.
+                        Some(Instant::TransitiveSetProjectionDef(def)) => {
+                            def.producers = None;
+                            def.contents_omitted = true;
+                        }
+                        Some(Instant::ActionGraphFooter(footer)) => {
+                            footer.nothing_reused = nothing_reused;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let log = crate::ingest::infer(&path).unwrap();
+            let expected = if nothing_reused {
+                CaptureScope::Full
+            } else {
+                CaptureScope::CurrentActionAncestors
+            };
+            for interface in 0..9 {
+                let scan = runtime
+                    .block_on(fixture_interface_scan(&log, false, interface))
+                    .unwrap();
+                let state = scan.capture_state();
+                assert_eq!(state.scope(), Some(expected), "interface {interface}");
+                assert_eq!(state.is_complete(), Some(true), "{:?}", state.problems());
+            }
+        }
+    }
+
+    #[test]
     fn unsupported_schema_fails_closed_on_every_scan_interface() {
         use buck2_cli_proto::command_progress::Progress;
         use buck2_data::buck_event::Data;
@@ -3489,7 +3690,7 @@ mod tests {
 
     #[test]
     fn alias_resolution_is_iterative_and_does_not_choose_a_cycle_member() {
-        let mut aliases: HashMap<_, _> = (0u128..10_000)
+        let mut aliases: FxHashMap<_, _> = (0u128..10_000)
             .map(|key| (key, AliasDef { canonical: key + 1 }))
             .collect();
         let mut integrity = crate::types::CaptureIntegrity::default();
@@ -3616,7 +3817,6 @@ mod tests {
                     let actual = (
                         std::fs::read(&trace.write_to).unwrap(),
                         std::fs::read(&graph.write_to).unwrap(),
-                        summary.capture,
                     );
                     if let Some(expected) = &expected {
                         assert_eq!(
@@ -4628,7 +4828,7 @@ mod tests {
     #[test]
     fn dense_parent_index_matches_hash_for_mixed_out_of_order_updates() {
         let mut dense = DenseParentIndex::new(128, 4);
-        let mut hash = HashMap::new();
+        let mut hash = FxHashMap::default();
         let mut seed = 0x938f_5072_13aa_29c1_u64;
         for step in 0..2_048_u64 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -4663,7 +4863,7 @@ mod tests {
                 .iter()
                 .map(|&id| (id, (0, buck2_data::ActionExecutionStart::default())))
                 .collect();
-            let mut stages = HashMap::new();
+            let mut stages = FxHashMap::default();
             attribute_stage(
                 &mut stages,
                 parent,
@@ -4688,7 +4888,7 @@ mod tests {
         }
         // Independent reference retaining the original Option-valued hash
         // lookup and walk, rather than sharing the dense lookup implementation.
-        fn hash_owner(parent: &HashMap<u64, u64>, sid: u64, live: &[u64]) -> Option<u64> {
+        fn hash_owner(parent: &FxHashMap<u64, u64>, sid: u64, live: &[u64]) -> Option<u64> {
             let mut cur = sid;
             for _ in 0..PARENT_HOP_CAP {
                 let &p = parent.get(&cur)?;
@@ -4704,7 +4904,7 @@ mod tests {
         }
         fn check(
             dense: &DenseParentIndex,
-            hash: &HashMap<u64, u64>,
+            hash: &FxHashMap<u64, u64>,
             sid: u64,
             live: &[u64],
             expected: Option<u64>,
@@ -4713,7 +4913,7 @@ mod tests {
             assert_eq!(owner(dense, sid, live), expected);
         }
         let mut dense = DenseParentIndex::new(128, 4);
-        let mut hash = HashMap::new();
+        let mut hash = FxHashMap::default();
         // Deliberately insert descendants before their parents, then grow
         // across one sparse link and explicitly migrate another.
         for (sid, parent) in [

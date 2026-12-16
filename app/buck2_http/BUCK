@@ -7,6 +7,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     test_deps = [
         "fbsource//third-party/rust:httptest",
+        "fbsource//third-party/rust:rcgen",
     ] + select({
         "DEFAULT": [],
         "ovr_config//os:linux": [

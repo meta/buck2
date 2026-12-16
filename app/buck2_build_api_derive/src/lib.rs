@@ -18,33 +18,30 @@ mod provider;
 /// Implements `StarlarkValue` and `ProviderLike` for the provider type and
 /// adds a `ProviderCallable` that's used in starlark as the constructor.
 ///
-/// The struct must have one lifetime parameter, `ValueOf<'v, _>`/`ValueTyped<'v, _>`/`StringValue<'v>`
-/// fields (any of them in an `Option`) and `#[derive(Freeze)]`; its frozen form is the `'static`
-/// alias.
+/// The struct must have one lifetime parameter, fields that are each a `ValueOf<'v, _>`, and
+/// `#[derive(Freeze)]`; its frozen form is the `'static` alias. A field that may be `None` is a
+/// `ValueOf<'v, Either<NoneType, _>>`.
 ///
 /// # Arguments
 ///
 /// - `creator_func` (required): The name of the function to create the provider
-/// - `methods = <func>` (optional): Custom methods function name. If not provided,
-///   attribute accessors for all fields are auto-generated.
+/// - `methods = <table>` (optional): A table of members declared for the provider. If not
+///   provided, attribute accessors for all fields are auto-generated.
 /// - `implements = <predicate type>` (optional, repeatable): a predicate type the provider is
 ///   a member of, whose handle is a trait object of a trait the provider implements. Every
 ///   provider is a member of `Provider` without saying so.
-///
-/// # Field Types
-///
-/// Return types can be specified directly by adding `#[provider(field_type=SomeIdentifier)]`
-/// to a field. The type `SomeIdentifier` must be a parameter binding (`UnpackValue`), whose
-/// `Type` is documented.
 ///
 /// # Behavior
 ///
 /// In starlark, a provider instance will have starlark-accessible attributes for
 /// each of its fields by default. Field attribute accessors are auto-generated unless
-/// you provide a custom `methods` function (see Arguments section).
+/// you provide a `methods` table (see Arguments section).
 ///
-/// In rust, a utility is added for getting the provider from a provider collection like
-/// Foo::from_providers(collection).
+/// A provider is equal to a provider of its type whose fields are equal, and hashes if its
+/// fields do, as a provider of a `provider(..)` does.
+///
+/// In Rust, the provider is read from a provider collection with
+/// `collection.builtin_provider::<Foo>()`.
 ///
 /// To run validation at freeze time, put `#[freeze(validator = my_validate)]`
 /// on the struct; that is an option of the `Freeze` derive, not of this
@@ -57,7 +54,6 @@ mod provider;
 /// ```ignore
 /// #[internal_provider(my_provider_creator)]
 /// #[derive(Clone, Debug, Trace, Freeze, ProvidesStaticType, Allocative, StarlarkPagable)]
-/// #[repr(C)]
 /// struct MyProvider<'v> {
 ///     field1: StringValue<'v>,
 /// }
@@ -67,11 +63,15 @@ mod provider;
 ///
 /// ## Use custom methods
 ///
-/// `methods = some_module` replaces the generated attribute lookup with a
-/// `#[starlark_module]` of methods, which must then define the attributes itself:
+/// `methods = SOME_TABLE` replaces the generated attribute lookup with a
+/// `#[starlark_methods]` table declared for the provider, which must then define the
+/// attributes itself:
 ///
 /// ```ignore
-/// #[internal_provider(my_provider_creator, methods = my_custom_methods)]
+/// #[starlark_methods]
+/// static MY_PROVIDER_METHODS: MemberTable<MyProvider> = { .. };
+///
+/// #[internal_provider(my_provider_creator, methods = MY_PROVIDER_METHODS)]
 /// ```
 ///
 ///

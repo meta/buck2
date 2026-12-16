@@ -1,0 +1,11 @@
+{
+    "targets": [
+        "//fbobjc/buck2/samples/focused_debugging:Foo"
+    ],
+    "spec": {
+        "include_build_target_patterns": [],
+        "include_regular_expressions": [],
+        "exclude_build_target_patterns": [],
+        "exclude_regular_expressions": []
+    }
+}

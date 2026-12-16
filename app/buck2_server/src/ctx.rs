@@ -54,6 +54,7 @@ use buck2_common::dice::data::SetIsolationDir;
 use buck2_common::file_ops::baseline::FileSystemBaseline;
 use buck2_common::file_ops::baseline::SetFileSystemBaseline;
 use buck2_common::file_ops::io::initialize_read_dir_cache;
+use buck2_common::file_ops::path_check::HasDirectoryGenerations;
 use buck2_common::http::SetHttpClient;
 use buck2_common::ignores::ignore_set::IgnoreSet;
 use buck2_common::io::trace::TracingIoProvider;
@@ -103,7 +104,7 @@ use buck2_execute::re::manager::ReConnectionHandle;
 use buck2_execute::re::manager::ReConnectionObserver;
 use buck2_execute::re::output_trees_download_config::OutputTreesDownloadConfig;
 use buck2_execute_impl::executors::worker::WorkerPool;
-use buck2_execute_impl::materializers::deferred::clean_stale::CleanStaleConfig;
+use buck2_execute_impl::materializers::v2::clean_stale_policy::CleanStaleConfig;
 use buck2_file_watcher::dep_files::SetDepFileCache;
 use buck2_file_watcher::file_watcher::SyncOutcome;
 use buck2_file_watcher::mergebase::Mergebase;
@@ -604,6 +605,13 @@ impl<'a> ServerCommandContext<'a> {
             .get_re_connection()
     }
 
+    /// Emits the paging telemetry of a command that may not reach [`Self::finalize`].
+    pub(crate) async fn emit_paging_summary(&self) {
+        self.paging_manager
+            .emit_summary(&self.base_context.events)
+            .await;
+    }
+
     // Called at the end of the command to perform any necessary final actions or cleanup.
     pub(crate) async fn finalize(
         mut self,
@@ -759,7 +767,7 @@ impl ServerCommandContext<'_> {
     async fn load_new_configs(
         &self,
         dice_ctx: &mut DiceComputations<'_>,
-    ) -> buck2_error::Result<BuckConfigBasedCells> {
+    ) -> buck2_error::Result<(BuckConfigBasedCells, buck2_data::ExternalConfigSelection)> {
         let new_configs = BuckConfigBasedCells::parse_with_config_args(
             self.base_context.repo().paths.project_root(),
             &self.config_overrides,
@@ -774,7 +782,7 @@ impl ServerCommandContext<'_> {
         .await?;
 
         self.report_traced_config_paths(&new_configs.config_paths)?;
-        if self.reuse_current_config {
+        let (configs, reused) = if self.reuse_current_config {
             if dice_ctx
                 .is_injected_external_buckconfig_data_key_set()
                 .await?
@@ -805,13 +813,16 @@ impl ServerCommandContext<'_> {
                 }
                 // If `--reuse-current-config` is set, use the external config data from the
                 // previous command.
-                Ok(BuckConfigBasedCells {
-                    cell_resolver: new_configs.cell_resolver,
-                    root_config: new_configs.root_config,
-                    config_paths: BuckMutSet::default(),
-                    external_data: (*dice_ctx.get_injected_external_buckconfig_data().await?)
-                        .clone(),
-                })
+                (
+                    BuckConfigBasedCells {
+                        cell_resolver: new_configs.cell_resolver,
+                        root_config: new_configs.root_config,
+                        config_paths: BuckMutSet::default(),
+                        external_data: (*dice_ctx.get_injected_external_buckconfig_data().await?)
+                            .clone(),
+                    },
+                    true,
+                )
             } else {
                 // If there is no previous command but the flag was set, then the flag is ignored,
                 // the command behaves as if there isn't the reuse config flag.
@@ -824,11 +835,18 @@ impl ServerCommandContext<'_> {
                         )
                     );
                 }
-                Ok(new_configs)
+                (new_configs, false)
             }
         } else {
-            Ok(new_configs)
-        }
+            (new_configs, false)
+        };
+        Ok((
+            configs,
+            buck2_data::ExternalConfigSelection {
+                reuse_requested: self.reuse_current_config,
+                reused,
+            },
+        ))
     }
 
     fn report_traced_config_paths(
@@ -882,7 +900,7 @@ impl DiceUpdater for DiceCommandUpdater<'_, '_> {
         early_timings: &mut EarlyCommandTimingBuilder,
     ) -> buck2_error::Result<(DiceTransactionUpdater, UserComputationData, SyncOutcome)> {
         let existing_state = ctx.existing_state().await.clone();
-        let cells_and_configs = self
+        let (cells_and_configs, external_config_selection) = self
             .cmd_ctx
             .load_new_configs(&mut existing_state.ctx())
             .await?;
@@ -1004,8 +1022,14 @@ impl DiceUpdater for DiceCommandUpdater<'_, '_> {
             }
         };
         early_timings.end_known_span();
+        if outcome == SyncOutcome::FreshInstance {
+            ctx.global_data().get_directory_generations().start_over();
+        }
 
-        let mut user_data = self.make_user_computation_data(&cells_and_configs.root_config)?;
+        let mut user_data = self.make_user_computation_data(
+            &cells_and_configs.root_config,
+            external_config_selection,
+        )?;
         user_data.set_mergebase(mergebase);
 
         Ok((ctx, user_data, outcome))
@@ -1016,6 +1040,7 @@ impl DiceCommandUpdater<'_, '_> {
     fn make_user_computation_data(
         &self,
         root_config: &LegacyBuckConfig,
+        external_config_selection: buck2_data::ExternalConfigSelection,
     ) -> buck2_error::Result<UserComputationData> {
         let invocation_settings = &self.cmd_ctx.buck_settings.invocation;
         // Unset invocation settings fall back to the command's own parse of the root buckconfig.
@@ -1049,6 +1074,15 @@ impl DiceCommandUpdater<'_, '_> {
         let persistent_worker_shutdown_timeout_s = invocation_settings
             .execution
             .persistent_worker_shutdown_timeout_s(&mut buckconfig)?;
+        let persistent_workers_across_commands = invocation_settings
+            .execution
+            .persistent_workers_across_commands(&mut buckconfig)?;
+        let persistent_worker_idle_timeout = Duration::from_secs(
+            invocation_settings
+                .execution
+                .persistent_worker_idle_timeout_s(&mut buckconfig)?
+                .into(),
+        );
 
         let remote_execution = &invocation_settings.remote_execution;
         let re_cancel_on_estimated_queue_time_exceeds = remote_execution
@@ -1058,10 +1092,15 @@ impl DiceCommandUpdater<'_, '_> {
             .fallback_on_estimated_queue_time_exceeds_s(&mut buckconfig)?
             .map(Duration::from_secs);
 
+        let re_affinity_sketch_min_input_bytes = remote_execution
+            .affinity_sketch_min_input_mb()
+            .map(|mb| mb.saturating_mul(1 << 20));
+
         let executor_global_knobs = ExecutorGlobalKnobs {
             enable_miniperf,
             re_cancel_on_estimated_queue_time_exceeds,
             re_fallback_on_estimated_queue_time_exceeds,
+            re_affinity_sketch_min_input_bytes,
         };
 
         let host_sharing_broker = HostSharingBroker::new_with_named_semaphores(
@@ -1114,16 +1153,14 @@ impl DiceCommandUpdater<'_, '_> {
             .action_cache
             .default_allow_upload(&mut buckconfig)?;
 
-        // A write whose content the CAS already has is declared as a CAS download, so its bytes
-        // then exist nowhere but the CAS. That pays only when the content would not have gone to
-        // the output path right away (`defer_write_actions`); a hit trades a write for a download
-        // otherwise, and the knob decides. A copy of a source file asks on the core's terms, not
-        // the knob's (`buck2_action_impl`'s `cas_probe::probes_copies`).
+        // A write whose content the CAS already has is not made, so its bytes then exist nowhere
+        // but the CAS. That pays only when the content would not have gone to the output path
+        // right away (`defer_write_actions`); a hit trades a write for a download otherwise, and
+        // the knob decides.
         let repo = self.cmd_ctx.base_context.repo();
-        run_action_knobs.defer_write_actions = repo.materializer_defers_writes;
+        run_action_knobs.defer_write_actions = repo.defer_write_actions;
         let write_actions = &invocation_settings.write_actions;
-        run_action_knobs.write_cas_probe =
-            write_actions.cas_probe() && repo.materializer_defers_writes;
+        run_action_knobs.write_cas_probe = write_actions.cas_probe() && repo.defer_write_actions;
         run_action_knobs.write_action_cache = write_actions.cache();
         run_action_knobs.write_action_cache_populate = write_actions.cache_populate();
         run_action_knobs.cross_config_lookup_on_stale_entry = invocation_settings
@@ -1145,6 +1182,12 @@ impl DiceCommandUpdater<'_, '_> {
             .dice_manager
             .unsafe_dice()
             .dupe();
+        let graph_recorder = GraphRecorder::default();
+        let activation_tracker = if run_action_knobs.log_action_graph {
+            graph_recorder.activation_tracker(self.build_signals.activation_tracker.dupe())
+        } else {
+            self.build_signals.activation_tracker.dupe()
+        };
         let mut data = UserComputationData {
             data,
             tracker: Arc::new(BuckDiceTracker::new(
@@ -1154,12 +1197,19 @@ impl DiceCommandUpdater<'_, '_> {
                     processed_requests: dice.core_state_processed_requests() as u64,
                 }),
             )?),
-            activation_tracker: Some(self.build_signals.activation_tracker.dupe()),
+            activation_tracker: Some(activation_tracker),
             ..Default::default()
         };
         data.set_detailed_aggregated_metrics_events_holder();
 
-        let worker_pool = Arc::new(WorkerPool::new(Some(persistent_worker_shutdown_timeout_s)));
+        let worker_pool = if persistent_workers_across_commands {
+            self.cmd_ctx.base_context.repo().shared_worker_pool(
+                Some(persistent_worker_shutdown_timeout_s),
+                persistent_worker_idle_timeout,
+            )
+        } else {
+            Arc::new(WorkerPool::new(Some(persistent_worker_shutdown_timeout_s)))
+        };
 
         let critical_path_backend = if buck2_env!(
             "BUCK2_TEST_CRITICAL_PATH_LOGGING_BACKEND",
@@ -1243,7 +1293,7 @@ impl DiceCommandUpdater<'_, '_> {
         data.init_materialization_queue_tracker();
         data.set_build_signals(self.build_signals.build_signals.dupe());
         data.set_run_action_knobs(run_action_knobs);
-        data.set_graph_recorder(GraphRecorder::default());
+        data.set_graph_recorder(graph_recorder);
         data.set_invocation_re_settings(invocation_re_settings);
         data.set_invocation_buck_settings(self.cmd_ctx.buck_settings.invocation.dupe());
         data.set_create_unhashed_symlink_lock(
@@ -1296,15 +1346,22 @@ impl DiceCommandUpdater<'_, '_> {
                 available_parallelism: buck2_util::threads::available_parallelism() as _,
             });
 
-        collect_config_metadata_into(root_config, &mut data);
+        collect_config_metadata_into(root_config, external_config_selection, &mut data);
 
         Ok(data)
     }
 }
 
-struct ConfigMetadataHolder(IntentionallyStdHashMap<String, String>);
+struct ConfigMetadataHolder {
+    metadata: IntentionallyStdHashMap<String, String>,
+    external_config_selection: buck2_data::ExternalConfigSelection,
+}
 
-fn collect_config_metadata_into(config: &LegacyBuckConfig, data: &mut UserComputationData) {
+fn collect_config_metadata_into(
+    config: &LegacyBuckConfig,
+    external_config_selection: buck2_data::ExternalConfigSelection,
+    data: &mut UserComputationData,
+) {
     // Facebook only: metadata collection for Scribe writes
     facebook_only();
 
@@ -1387,7 +1444,10 @@ fn collect_config_metadata_into(config: &LegacyBuckConfig, data: &mut UserComput
         }
     }
 
-    data.data.set(ConfigMetadataHolder(metadata));
+    data.data.set(ConfigMetadataHolder {
+        metadata,
+        external_config_selection,
+    });
 }
 
 impl Drop for ServerCommandContext<'_> {
@@ -1505,14 +1565,6 @@ impl ServerCommandContextTrait for ServerCommandContext<'_> {
             self.base_context.repo().io.name().to_owned(),
         );
 
-        metadata.insert(
-            "materializer".to_owned(),
-            self.base_context
-                .repo()
-                .materializer_implementation
-                .to_owned(),
-        );
-
         if let Some(originating_cgroup) = &self.base_context.daemon.daemon_originating_cgroup {
             metadata.insert(
                 "daemon_originating_cgroup".to_owned(),
@@ -1588,11 +1640,14 @@ impl ServerCommandContextTrait for ServerCommandContext<'_> {
     async fn config_metadata(
         &self,
         ctx: &mut DiceComputations<'_>,
-    ) -> buck2_error::Result<IntentionallyStdHashMap<String, String>> {
+    ) -> buck2_error::Result<(
+        IntentionallyStdHashMap<String, String>,
+        buck2_data::ExternalConfigSelection,
+    )> {
         ctx.per_transaction_data()
             .data
             .get::<ConfigMetadataHolder>()
-            .map(|holder| holder.0.clone())
+            .map(|holder| (holder.metadata.clone(), holder.external_config_selection))
             .map_err(|_| buck2_error::internal_error!("Config metadata not set"))
     }
 

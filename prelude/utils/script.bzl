@@ -9,7 +9,7 @@
 def write_script(
     actions: AnalysisActions,
     name: str,
-    lines: list,
+    lines: list[str | cmd_args],
     language: str,
     has_content_based_path: bool = False,
 ) -> cmd_args:

@@ -20,6 +20,7 @@ pub mod display;
 pub mod event_observer;
 pub mod fmt_duration;
 pub mod humanized;
+pub mod invocation_stats;
 pub mod last_command_execution_kind;
 pub mod pending_estimate;
 pub mod progress;

@@ -15,7 +15,6 @@ use buck2_core::package::PackageLabel;
 use buck2_core::package::package_relative_path::PackageRelativePath;
 use buck2_core::package::package_relative_path::PackageRelativePathBuf;
 use buck2_fs::paths::file_name::FileNameBuf;
-use buck2_util::arc_str::PackedStringSliceBuilder;
 use dice::DiceComputations;
 use dupe::Dupe;
 use futures::FutureExt;
@@ -207,7 +206,7 @@ impl std::fmt::Display for GatherPackageListingError {
             path `fbsource//foo/target/x` is a file, not a directory
 
          package `fbsource//foo/target/x/y/lmnop:` does not exist
-             missing `TARGETS` file (also missing alternatives `TARGETS.v2`, `BUCK`, `BUCK.v2`)
+             missing `TARGETS` file (also missing alternatives `BUCK`)
 
          error loading package `fbsource//foo/target/x/y/lmnop:`
               ... # just display the buck2_error for now
@@ -498,18 +497,14 @@ impl Directory {
 
     fn collect_into(
         self,
-        files: &mut PackedStringSliceBuilder<PackageRelativePath>,
-        dirs: &mut PackedStringSliceBuilder<PackageRelativePath>,
-        pkgs: &mut PackedStringSliceBuilder<PackageRelativePath>,
+        files: &mut Vec<PackageRelativePathBuf>,
+        dirs: &mut Vec<PackageRelativePathBuf>,
+        pkgs: &mut Vec<PackageRelativePathBuf>,
     ) {
-        for f in &self.files {
-            files.push(f, ());
-        }
-        for s in &self.subpackages {
-            pkgs.push(s, ());
-        }
+        files.extend(self.files);
+        pkgs.extend(self.subpackages);
         if !self.path.is_empty() {
-            dirs.push(&self.path, ());
+            dirs.push(self.path);
         }
         for d in self.subdirs {
             d.collect_into(files, dirs, pkgs)
@@ -518,22 +513,14 @@ impl Directory {
 
     fn flatten(mut self) -> PackageListing {
         let buildfile = self.buildfile.take().unwrap();
-        let mut files: PackedStringSliceBuilder<PackageRelativePath> =
-            PackedStringSliceBuilder::with_capacity(self.recursive_files_count);
-        let mut dirs: PackedStringSliceBuilder<PackageRelativePath> =
-            PackedStringSliceBuilder::with_capacity(self.recursive_dirs_count);
-        let mut subpackages: PackedStringSliceBuilder<PackageRelativePath> =
-            PackedStringSliceBuilder::with_capacity(self.recursive_subpackages_count);
+        let mut files = Vec::with_capacity(self.recursive_files_count);
+        let mut dirs = Vec::with_capacity(self.recursive_dirs_count);
+        let mut subpackages = Vec::with_capacity(self.recursive_subpackages_count);
 
         self.collect_into(&mut files, &mut dirs, &mut subpackages);
 
         // The files are discovered in a deterministic order but not necessarily sorted.
-        PackageListing::new(
-            files.sort_and_build(),
-            dirs.sort_and_build(),
-            subpackages.sort_and_build(),
-            buildfile,
-        )
+        PackageListing::new(files, dirs, subpackages, buildfile)
     }
 }
 
@@ -584,7 +571,7 @@ mod tests {
     fn test_no_build_file_message_default_candidates() {
         let msg = no_build_file_message(candidates_from_config("includes = x"));
         assert!(
-            msg.contains("missing `BUCK` file (also missing alternatives `BUCK.v2`)"),
+            msg.contains("missing `BUCK` file") && !msg.contains("alternatives"),
             "{msg}"
         );
     }
@@ -593,14 +580,10 @@ mod tests {
     #[test]
     fn test_no_build_file_message_only_v2_candidates() {
         for (section, expected) in [
-            ("name_v2 = BUCK.v2", "missing `BUCK.v2` file"),
+            ("name = BUCK.v2", "missing `BUCK.v2` file"),
             (
-                "name_v2 = TARGETS.v2,BUCK.v2",
+                "name = TARGETS.v2,BUCK.v2",
                 "missing `TARGETS.v2` file (also missing alternatives `BUCK.v2`)",
-            ),
-            (
-                "name = BUCK.v2",
-                "missing `BUCK.v2.v2` file (also missing alternatives `BUCK.v2`)",
             ),
         ] {
             let msg = no_build_file_message(candidates_from_config(section));

@@ -10,12 +10,20 @@
 
 package com.facebook.buck.jvm.kotlin.cd.analytics
 
+import java.io.Closeable
+
 /**
  * An utility class designed for logging operations in KotlinCD.
  *
  * @see KotlinCDLoggingContext for details on parameter handling.
  */
 abstract class KotlinCDAnalytics {
+
+  /**
+   * Records that the action this instance logs for starts on the calling thread. Close the result
+   * when the action ends, whether or not it succeeds.
+   */
+  open fun startAction(): Closeable = Closeable {}
 
   /**
    * Writes the accumulated data in the provided [KotlinCDLoggingContext] to the underlying logging

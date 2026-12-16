@@ -11,6 +11,7 @@
 package com.facebook.kotlin.compilerplugins.kosabi.stubsgen.plugin.stubsgen_k2
 
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.generators.StubsGenAPI // @oss-enable
+import com.facebook.kotlin.compilerplugins.kosabi.common.stub.compat.KosabiFirAnalysisHandlerExtension
 // @oss-disable: import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.generators.meta_only.StubsGenApiImpl
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util.parseJavaDeclarations
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util.parseJavaSources
@@ -19,8 +20,8 @@ import org.jetbrains.kotlin.cli.common.config.kotlinSourceRoots
 import org.jetbrains.kotlin.cli.jvm.compiler.createSourceFilesFromSourceRoots
 import org.jetbrains.kotlin.cli.jvm.config.javaSourceRoots
 import org.jetbrains.kotlin.com.intellij.openapi.project.Project
+import org.jetbrains.kotlin.com.intellij.openapi.util.Disposer
 import org.jetbrains.kotlin.config.CompilerConfiguration
-import org.jetbrains.kotlin.fir.extensions.FirAnalysisHandlerExtension
 
 @SuppressWarnings("PackageLocationMismatch")
 class StubsCodegenK2FirAnalysisHandlerExtension(
@@ -28,13 +29,25 @@ class StubsCodegenK2FirAnalysisHandlerExtension(
     private val stubsClassOutputDir: File,
     private val classPaths: List<File>,
     private val skipJavaImports: Boolean = false,
-) : FirAnalysisHandlerExtension() {
+) : KosabiFirAnalysisHandlerExtension() {
 
   override fun isApplicable(configuration: CompilerConfiguration): Boolean {
     return true
   }
 
-  override fun doAnalysis(project: Project, configuration: CompilerConfiguration): Boolean {
+  override fun doKosabiAnalysis(project: Project?, configuration: CompilerConfiguration): Boolean {
+    if (project == null) {
+      val disposable = Disposer.newDisposable("StubsGen.project")
+      try {
+        return generateStubs(createProject(configuration, disposable), configuration)
+      } finally {
+        Disposer.dispose(disposable)
+      }
+    }
+    return generateStubs(project, configuration)
+  }
+
+  private fun generateStubs(project: Project, configuration: CompilerConfiguration): Boolean {
     // Use the compiler's canonical source collection, which recognizes Kotlin sources by file
     // type (including .kts) and reports an error for missing source roots. Mirrors the approach
     // used by K2JvmAbiFirAnalysisHandlerExtension and replaces the deprecated

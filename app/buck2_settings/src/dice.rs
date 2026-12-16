@@ -165,21 +165,12 @@ mod tests {
     #[test]
     fn test_dice_exposes_only_daemon_settings() -> buck2_error::Result<()> {
         let mut data = DiceData::new();
-        assert!(
-            data.get_buck_settings()
-                .analysis
-                .record_requested_anon_targets()
-        );
+        assert!(!data.get_buck_settings().hydration.page_out_on_idle());
         let settings: BuckSettings = serde_json::from_str(
-            r#"{"analysis":{"record_requested_anon_targets":false},"agent_materialization":{"enabled":true}}"#,
+            r#"{"hydration":{"page_out_on_idle":true},"agent_materialization":{"enabled":true}}"#,
         )?;
         data.set_buck_settings(settings.daemon);
-        assert!(
-            !data
-                .get_buck_settings()
-                .analysis
-                .record_requested_anon_targets()
-        );
+        assert!(data.get_buck_settings().hydration.page_out_on_idle());
         assert!(data.get::<BuckSettings>().is_err());
         Ok(())
     }

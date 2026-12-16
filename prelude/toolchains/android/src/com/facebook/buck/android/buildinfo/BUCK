@@ -23,6 +23,7 @@ buck_java_binary(
     name = "build_info_generator_binary",
     blocklist = SIGNED_JAR_BLOCKLIST,
     main_class = "com.facebook.buck.android.buildinfo.BuildInfoGeneratorExecutableMain",
+    short_lived = True,
     visibility = ["PUBLIC"],
     deps = [
         ":buildinfo",

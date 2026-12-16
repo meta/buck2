@@ -208,7 +208,7 @@ mod tests {
         fs_util::hard_link(&a, &b)?;
         fs_util::write(&alone, b"alone")?;
         let alone_inode = fs_util::metadata(&alone)?.ino();
-        // As the disk-state core leaves tracked files.
+        // As the materializer leaves tracked files.
         for file in [&a, &alone] {
             fs_util::set_writable(file, false)?;
         }

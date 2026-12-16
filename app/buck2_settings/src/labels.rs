@@ -20,7 +20,7 @@ pub struct Labels {
         oss_buckconfig_fallback = "buck2.infer_target_names",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     infer_target_names: Option<bool>,
 }

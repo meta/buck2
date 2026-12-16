@@ -65,7 +65,6 @@ buck_java_library(
         "prelude//toolchains/android/third-party:guava",
         "prelude//toolchains/android/third-party:infer-annotations",
         "prelude//toolchains/android/third-party:jackson-annotations",
-        "prelude//toolchains/android/third-party:jackson-databind",
         "prelude//toolchains/android/third-party:jspecify",
     ],
 )

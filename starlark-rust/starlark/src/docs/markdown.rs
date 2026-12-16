@@ -33,7 +33,6 @@ use crate::docs::DocType;
 use crate::docs::multipage::RenderConfig;
 use crate::typing::Ty;
 use crate::typing::TyBasic;
-use crate::typing::recursive::TyRecursive;
 use crate::typing::ty::TypeRenderConfig;
 
 /// What to render from a [`DocString`].
@@ -315,7 +314,7 @@ pub(super) fn render_doc_type(
 /// expression the name stands for.
 fn render_definition(t: &DocType, render_config: &RenderConfig) -> Option<String> {
     let recursive = match t.ty.iter_union() {
-        [TyBasic::Custom(c)] => c.0.as_any().downcast_ref::<TyRecursive>()?,
+        [TyBasic::Recursive(x)] => x,
         _ => return None,
     };
     let definition = render_code_block(

@@ -18,15 +18,15 @@
 //! Heap layout of record instances: the record type and field count, followed
 //! by the field values inline, like a tuple.
 
+use std::mem::MaybeUninit;
+
 use allocative::Key;
 use allocative::Visitor;
 
 use crate::collections::maybe_uninit_backport::maybe_uninit_write_slice;
 use crate::pagable::StarlarkSerialize;
-use crate::pagable::vtable_register::register_special_avalue_frozen;
 use crate::values::FreezeResult;
 use crate::values::Freezer;
-#[cfg(test)]
 use crate::values::FrozenHeap;
 use crate::values::Heap;
 use crate::values::Tracer;
@@ -45,7 +45,6 @@ fn record_avalue<'v>(typ: Value<'v>, len: usize) -> AValueImpl<'v, AValueRecord>
     AValueImpl::<AValueRecord>::new(unsafe { Record::new_header(typ, len) })
 }
 
-#[cfg(test)]
 fn frozen_record_avalue<'fv>(typ: Value<'fv>, len: usize) -> AValueImpl<'fv, AValueFrozenRecord> {
     AValueImpl::<AValueFrozenRecord>::new(unsafe { Record::new_header(typ, len) })
 }
@@ -105,6 +104,8 @@ impl<'v> AValue<'v> for AValueFrozenRecord {
     type StarlarkValue = Record<'v>;
 
     type ExtraElem = Value<'v>;
+
+    const IN_FROZEN_HEAP: bool = true;
 
     fn extra_len(value: &Record<'v>) -> usize {
         value.len()
@@ -170,21 +171,47 @@ impl<'v> Heap<'v> {
             v.to_value()
         }
     }
+
+    /// [`alloc_record`](Self::alloc_record) of `len` fields that `fill` sets. A field that it
+    /// does not set is `None`.
+    pub(crate) fn alloc_record_with(
+        self,
+        typ: Value<'v>,
+        len: usize,
+        fill: impl FnOnce(&mut [Value<'v>]),
+    ) -> Value<'v> {
+        unsafe {
+            let (v, extra) = self.alloc_raw_extra(record_avalue(typ, len));
+            fill(fields_of_none(&mut *extra));
+            v.to_value()
+        }
+    }
 }
 
-#[cfg(test)]
+/// `fields` as values, each `None`.
+fn fields_of_none<'a, 'v>(fields: &'a mut [MaybeUninit<Value<'v>>]) -> &'a mut [Value<'v>] {
+    for field in fields.iter_mut() {
+        field.write(Value::new_none());
+    }
+    // SAFETY: Every element was just written.
+    unsafe { &mut *(fields as *mut [MaybeUninit<Value<'v>>] as *mut [Value<'v>]) }
+}
+
 impl<'fh> FrozenHeap<'fh> {
-    /// Allocate a record of type `typ` holding `content`, without checking it
-    /// against the type.
-    pub(crate) fn alloc_record(self, typ: Value<'fh>, content: &[Value<'fh>]) -> Value<'fh> {
+    /// Allocate a record of type `typ` with `len` fields that `fill` sets, without checking
+    /// it against the type. A field that `fill` does not set is `None`.
+    pub(crate) fn alloc_record_with(
+        self,
+        typ: Value<'fh>,
+        len: usize,
+        fill: impl FnOnce(&mut [Value<'fh>]),
+    ) -> Value<'fh> {
         unsafe {
-            let (v, extra) = self.alloc_raw_extra(frozen_record_avalue(typ, content.len()));
-            let extra = &mut *extra;
-            maybe_uninit_write_slice(extra, content);
+            let (v, extra) = self.alloc_raw_extra(frozen_record_avalue(typ, len));
+            fill(fields_of_none(&mut *extra));
             v.to_value()
         }
     }
 }
 
 // Register vtable for Record (special type not handled by #[starlark_value] macro).
-register_special_avalue_frozen!(Record<'static>, AValueFrozenRecord);

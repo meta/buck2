@@ -402,22 +402,26 @@ def _organize_dex_units(
     field_refs = current_field_refs_map.get(module, 0)
     type_refs = current_type_refs_map.get(module, 0)
     current_inputs = current_inputs_map.get(module, [])
-    assigned = False
+    grouped_class_names: list[str] | None = None
     for unit in dex_units:
         weight = unit[_UNIT_WEIGHT]
         unit_method_refs = unit[_UNIT_METHOD_REFS]
         unit_field_refs = unit[_UNIT_FIELD_REFS]
         unit_type_refs = unit[_UNIT_TYPE_REFS]
-        for ref_kind, count, limit in (
-            ("method_ref_count", unit_method_refs, DEX_REF_LIMIT),
-            ("field_ref_count", unit_field_refs, DEX_REF_LIMIT),
-            ("type_ref_count", unit_type_refs, type_limit),
-        ):
-            if count > limit:
-                raise ValueError(
-                    f"Indivisible dex unit in {lib_id} ({unit[_UNIT_CLASS_NAMES_START:]!r}) "
-                    f"exceeds DEX 64K {ref_kind} limit: {count} > {limit}"
-                )
+        if unit_method_refs > DEX_REF_LIMIT:
+            failure = ("method_ref_count", unit_method_refs, DEX_REF_LIMIT)
+        elif unit_field_refs > DEX_REF_LIMIT:
+            failure = ("field_ref_count", unit_field_refs, DEX_REF_LIMIT)
+        elif unit_type_refs > type_limit:
+            failure = ("type_ref_count", unit_type_refs, type_limit)
+        else:
+            failure = None
+        if failure is not None:
+            ref_kind, count, limit = failure
+            raise ValueError(
+                f"Indivisible dex unit in {lib_id} ({unit[_UNIT_CLASS_NAMES_START:]!r}) "
+                f"exceeds DEX 64K {ref_kind} limit: {count} > {limit}"
+            )
         class_names = unit[_UNIT_CLASS_NAMES_START:]
         if not class_names:
             continue
@@ -429,15 +433,19 @@ def _organize_dex_units(
         ):
             size = method_refs = field_refs = type_refs = 0
             current_inputs = []
+            grouped_class_names = None
         if not current_inputs:
             dest.append(current_inputs)
         size += weight
         method_refs += unit_method_refs
         field_refs += unit_field_refs
         type_refs += unit_type_refs
-        current_inputs.append({"id": lib_id, "class_names": class_names})
-        assigned = True
-    if assigned:
+        if grouped_class_names is None:
+            grouped_class_names = class_names
+            current_inputs.append({"id": lib_id, "class_names": grouped_class_names})
+        else:
+            grouped_class_names.extend(class_names)
+    if grouped_class_names is not None:
         current_inputs_map[module] = current_inputs
         current_size_map[module] = size
         current_method_refs_map[module] = method_refs

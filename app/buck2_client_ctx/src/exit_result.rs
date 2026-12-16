@@ -37,6 +37,8 @@ pub struct ExecArgs {
     argv: Vec<OsString>,
     chdir: Option<AbsPathBuf>,
     environment: ExecEnvironment,
+    /// Whether the launched process is the full buck2 binary running this same command.
+    retries_command: bool,
 }
 
 /// Environment changes applied only to the process launched by [`ExitResult::exec`].
@@ -137,6 +139,7 @@ impl ExitResult {
                 argv,
                 chdir,
                 environment,
+                retries_command: false,
             }),
             stdout: Vec::new(),
             emitted_errors: Vec::new(),
@@ -218,15 +221,31 @@ impl ExitResult {
     pub fn retry_command_with_full_binary() -> buck2_error::Result<Option<Self>> {
         if buck2_core::client_only::is_client_only()? {
             let exe = crate::daemon::client::connect::get_daemon_exe()?;
-            Ok(Some(ExitResult::exec(
-                exe.into_os_string(),
-                std::env::args_os().collect(),
-                None,
-                ExecEnvironment::default(),
-            )))
+            Ok(Some(Self::retry_command_with(exe.into_os_string())))
         } else {
             Ok(None)
         }
+    }
+
+    /// Runs this same command again in the buck2 binary `exe`.
+    pub(crate) fn retry_command_with(exe: OsString) -> Self {
+        let mut result = Self::exec(
+            exe,
+            std::env::args_os().collect(),
+            None,
+            ExecEnvironment::default(),
+        );
+        if let ExitResultVariant::Exec(args) = &mut result.variant {
+            args.retries_command = true;
+        }
+        result
+    }
+
+    /// Whether this result runs this same command again in the full binary. That process
+    /// reports on the command, so this one must not: under the wrapper both have the same
+    /// trace id.
+    pub fn retries_command(&self) -> bool {
+        matches!(&self.variant, ExitResultVariant::Exec(args) if args.retries_command)
     }
 
     /// Return the exit code to be returned unless a run command will be exec'd, in which case we don't know what the final exit code will be.

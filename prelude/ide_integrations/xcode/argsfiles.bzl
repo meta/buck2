@@ -8,7 +8,7 @@
 
 # @oss-disable[end= ]: load("@prelude//apple/meta_only:xcode_argsfiles.bzl", "get_meta_specific_xcode_arg_substitutions")
 
-def _get_meta_specific_xcode_arg_substitutions():
+def _get_meta_specific_xcode_arg_substitutions() -> list[tuple[BuckRegex, str]]:
     # @oss-disable[end= ]: return get_meta_specific_xcode_arg_substitutions()
     return [] # @oss-enable
 

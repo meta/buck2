@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use dice_error::cycles::CycleError;
 use dice_futures::cancellation::CancellationContext;
+use dice_futures::cancellation::DisableCancellationGuard;
 use dupe::Dupe;
 use futures::Future;
 use futures::FutureExt;
@@ -22,7 +23,7 @@ use futures::future::BoxFuture;
 use futures::pin_mut;
 use futures::stream;
 use futures::stream::FuturesUnordered;
-use itertools::Either;
+use smallvec::SmallVec;
 use variant_name::VariantName;
 
 use crate::DynKey;
@@ -30,6 +31,7 @@ use crate::api::activation_tracker::ActivationData;
 use crate::api::activation_tracker::PageInPhase;
 use crate::api::invalidation_tracking::InvalidationSources;
 use crate::core::graph::revision::EpsilonToken;
+use crate::core::graph::types::Candidate;
 use crate::core::graph::types::VersionedGraphKey;
 use crate::core::graph::types::VersionedGraphResult;
 use crate::core::state::CoreStateHandle;
@@ -38,25 +40,19 @@ use crate::deps::graph::SeriesParallelDeps;
 use crate::deps::iterator::SeriesParallelDepsIteratorItem;
 use crate::epoch::cache::ProjectionValidation;
 use crate::epoch::cycles::ensure_cycle_detector_running;
+use crate::epoch::evaluator::KeyEvaluationResult;
 use crate::epoch::evaluator::TransactionData;
 use crate::epoch::evaluator::ValueDemand;
 use crate::epoch::task::PreviouslyCancelledTask;
 use crate::epoch::task::dice::PreparedDiceTask;
 use crate::epoch::task::dice::spawn_prepared_task;
 use crate::epoch::task::promise::DicePromise;
-use crate::epoch::worker::state::ActivationInfo;
-use crate::epoch::worker::state::DiceWorkerStateAwaitingPrevious;
-use crate::epoch::worker::state::DiceWorkerStateEvaluating;
-use crate::epoch::worker::state::DiceWorkerStateFinishedAndCached;
-use crate::epoch::worker::state::DiceWorkerStateFinishedEvaluating;
-use crate::epoch::worker::state::DiceWorkerStateLookupNode;
 use crate::key::DiceKey;
 use crate::key::DiceKeyErased;
 use crate::key::ParentKey;
+use crate::value::MaybeResident;
 use crate::value::MaybeResidentComputedValue;
 use crate::value::ResidentComputedValue;
-
-pub(crate) mod state;
 
 #[cfg(test)]
 mod tests;
@@ -65,6 +61,53 @@ mod tests;
 pub(crate) struct WorkerCancelled;
 
 pub(crate) type WorkerResult<T> = Result<T, WorkerCancelled>;
+
+/// The value that a worker finishes with, and the proof that cancellation was disabled before
+/// the value was decided. The value is decided when the worker writes it to the core state, or
+/// when the worker takes a value that the core state or an earlier generation of the task
+/// already has.
+pub(crate) struct Finished {
+    value: MaybeResidentComputedValue,
+    _cancellation_disabled: DisableCancellationGuard,
+}
+
+impl Finished {
+    /// Finishes with `value`. Fails if the worker has been cancelled.
+    fn new(
+        value: MaybeResidentComputedValue,
+        cancellation_disabled: Option<DisableCancellationGuard>,
+    ) -> WorkerResult<Self> {
+        Ok(Finished {
+            value,
+            _cancellation_disabled: cancellation_disabled.ok_or(WorkerCancelled)?,
+        })
+    }
+}
+
+/// The result of running a key's computation, and the proof that cancellation was disabled when
+/// the computation returned. The result is written to the core state afterwards.
+pub(crate) struct Evaluated {
+    pub(crate) result: KeyEvaluationResult,
+    pub(crate) activation_data: ActivationData,
+    cancellation_disabled: DisableCancellationGuard,
+}
+
+impl Evaluated {
+    /// Fails if the worker was cancelled while the computation ran.
+    pub(crate) fn new(
+        cancellations: &CancellationContext,
+        result: KeyEvaluationResult,
+        activation_data: ActivationData,
+    ) -> WorkerResult<Self> {
+        Ok(Evaluated {
+            result,
+            activation_data,
+            cancellation_disabled: cancellations
+                .try_disable_cancellation()
+                .ok_or(WorkerCancelled)?,
+        })
+    }
+}
 
 /// The worker on the spawned dice task
 ///
@@ -84,8 +127,9 @@ pub(crate) struct DiceTaskWorker {
 enum DiceTaskMode {
     Lookup,
     /// A failed demand already ruled out reuse. Run the normal compute/write path directly,
-    /// with the ε and the sources a lookup would have handed out.
-    Recompute(EpsilonToken, InvalidationSources),
+    /// with the ε and the sources a lookup would have handed out. The payload is boxed because
+    /// few tasks are in this mode, and the worker is part of every task's future.
+    Recompute(Box<(EpsilonToken, InvalidationSources)>),
 }
 
 impl DiceTaskWorker {
@@ -106,7 +150,7 @@ impl DiceTaskWorker {
         Self {
             k,
             eval,
-            mode: DiceTaskMode::Recompute(epsilon, sources),
+            mode: DiceTaskMode::Recompute(Box::new((epsilon, sources))),
         }
     }
 
@@ -117,79 +161,109 @@ impl DiceTaskWorker {
     ) -> DicePromise<'d> {
         let spawner = self.eval.user_data.spawner.dupe();
         let spawner_ctx = self.eval.user_data.dupe();
-        let state_handle = self.eval.dice.state_handle.dupe();
 
         ensure_cycle_detector_running(&self.eval);
 
         spawn_prepared_task(prepared_task, &*spawner, &spawner_ctx, move |handle| {
-            // NOTE: important to run prevent cancellation eagerly in the sync scope to prevent
-            // cancellations so that we don't cancel the current task before we finish waiting
-            // for the previously cancelled task
             let cancellations = handle.cancellation_ctx();
-            let prevent_cancellation = cancellations.enter_critical_section();
-            let state = DiceWorkerStateAwaitingPrevious::new(prevent_cancellation);
+            // The future that waits for a previously cancelled generation of the task is
+            // boxed. Few tasks have such a generation, and what is not boxed takes up space in
+            // the future of every task.
+            let previous = previously_cancelled_task.map(|previous| {
+                // NOTE: important to run prevent cancellation eagerly in the sync scope to
+                // prevent cancellations so that we don't cancel the current task before we
+                // finish waiting for the previously cancelled task
+                let awaiting_previous = cancellations.enter_critical_section();
+                Box::pin(async move {
+                    match previous.await_termination().await {
+                        // A cancelled task can still race to completion before its
+                        // cancellation lands. If the previous generation finished with a value,
+                        // reuse it instead of recomputing: every generation of this task
+                        // computes the same key at the same version, so the value is valid
+                        // regardless of which generation produced it. Crucially, reusing it
+                        // also avoids re-running the computation and so a *second* write of
+                        // the same value into core state — duplicate writes aren't necessarily
+                        // fatal, but they're hard to reason about, so we avoid them.
+                        Some(value) => Some(Finished::new(
+                            value,
+                            awaiting_previous.try_disable_cancellation(),
+                        )),
+                        None => {
+                            awaiting_previous.exit_critical_section().await;
+                            None
+                        }
+                    }
+                })
+            });
 
             async move {
-                let previous_result = match previously_cancelled_task {
-                    Some(v) => state.await_previous(v).await,
-                    None => Either::Right(state.no_previous_task().await),
+                let reused = match previous {
+                    Some(previous) => previous.await,
+                    None => None,
                 };
-
-                let result = match previous_result {
-                    Either::Left(previous_result) => {
-                        // previous result actually finished
-                        previous_result
-                    }
-                    Either::Right(state) => self.do_work(cancellations, state_handle, state).await,
+                let result = match reused {
+                    Some(finished) => finished,
+                    None => self.do_work(cancellations).await,
                 };
 
                 if result.is_ok() {
                     self.eval.version_state.cache().note_task_completed();
                 }
-                handle.finished(result.map(|state| state.value));
+                handle.finished(result.map(|finished| finished.value));
             }
             .boxed()
         })
     }
 
     /// This is the primary flow of how a key is computed or re-computed.
-    pub(crate) async fn do_work(
-        &self,
-        cancellations: &CancellationContext,
-        state_handle: CoreStateHandle,
-        task_state: DiceWorkerStateLookupNode,
-    ) -> WorkerResult<DiceWorkerStateFinishedAndCached> {
-        let v = self.eval.version_state.get_version();
+    ///
+    /// The future of this function is most of the one allocation that every in-flight key has:
+    /// every key that is being computed, and every key that waits for one. Its size matters,
+    /// so:
+    ///
+    /// - The steps that a worker only does once, at the end, are separate functions
+    ///   (`reissue` and `write`). Their state then shares its space with the state of the other
+    ///   steps instead of adding to it.
+    /// - These functions return an `async` block instead of being `async fn`s, because an
+    ///   `async fn` stores each of its arguments twice.
+    /// - State that is large and rarely needed is boxed.
+    #[expect(clippy::manual_async_fn, reason = "Save space")]
+    fn do_work<'a>(
+        &'a self,
+        cancellations: &'a CancellationContext,
+    ) -> impl Future<Output = WorkerResult<Finished>> + 'a {
+        async move {
+            let state_handle = &self.eval.dice.state_handle;
+            let at = VersionedGraphKey::new(self.eval.version_state.get_version(), self.k);
 
-        // handle cancelled/cache hits before sending started events
-        let (candidate, epsilon, own_sources) = match self.mode {
-            DiceTaskMode::Lookup => match state_handle
-                .lookup_key(VersionedGraphKey::new(v, self.k))
-                .await
-            {
-                VersionedGraphResult::Match { value } => {
-                    return task_state.lookup_matches(cancellations, value);
+            // handle cancelled/cache hits before sending started events
+            let (candidates, epsilon, own_sources) = match &self.mode {
+                DiceTaskMode::Lookup => match state_handle.lookup_key(at).await {
+                    VersionedGraphResult::Match { value } => {
+                        return Finished::new(value, cancellations.try_disable_cancellation());
+                    }
+                    VersionedGraphResult::Unknown {
+                        candidates,
+                        epsilon,
+                        sources,
+                    } => (candidates, epsilon, sources),
+                },
+                DiceTaskMode::Recompute(handed_out) => {
+                    let (epsilon, sources) = **handed_out;
+                    (SmallVec::new(), epsilon, sources)
                 }
-                VersionedGraphResult::Unknown {
-                    candidate,
-                    epsilon,
-                    sources,
-                } => (candidate, epsilon, sources),
-            },
-            DiceTaskMode::Recompute(epsilon, sources) => (None, epsilon, sources),
-        };
+            };
 
-        self.eval.started(self.k);
-        scopeguard::defer! {
-            self.eval.finished(self.k);
-        };
+            self.eval.started(self.k);
+            scopeguard::defer! {
+                self.eval.finished(self.k);
+            };
 
-        let revalidatable = candidate.as_ref().filter(|c| c.revalidatable);
-
-        let (task_state, deps_check_continuables) = match revalidatable {
-            Some(to_revalidate) => {
-                let task_state = task_state.checking_deps();
-
+            let mut deps_check_continuables = None;
+            // The certificates are tried one after the other, in the order the state offers
+            // them. One recorded under another revision of the key's untracked input cannot
+            // hold here.
+            for to_revalidate in candidates.iter().filter(|c| c.cert.epsilon == epsilon) {
                 self.eval.check_deps_started(self.k);
 
                 let check_deps_result = {
@@ -205,130 +279,185 @@ impl DiceTaskWorker {
                 };
 
                 match check_deps_result {
-                    CheckDependenciesResult::NoChange { .. } => {
-                        let mut invalidation_sources =
-                            check_deps_result.unwrap_no_change_invalidation_sources();
-                        invalidation_sources.update(own_sources);
-
-                        let task_state = task_state.deps_match(cancellations)?;
-                        let activation_info = self.activation_info(
-                            to_revalidate.cert.deps.iter_keys(),
-                            ActivationData::Reused,
-                        );
-                        let response = state_handle
-                            .revalidate(
-                                VersionedGraphKey::new(v, self.k),
-                                self.eval.storage_type(self.k),
-                                to_revalidate.dupe(),
-                                invalidation_sources,
+                    CheckDependenciesResult::NoChange {
+                        invalidation_sources,
+                    } => {
+                        return self
+                            .reissue(
+                                cancellations,
+                                at,
+                                to_revalidate,
+                                invalidation_sources.merge(own_sources),
                             )
                             .await;
-
-                        return Ok(task_state.cached(response, activation_info));
                     }
                     CheckDependenciesResult::NoDeps => {
                         // TODO(cjhopman): Why do we treat nodeps as deps not matching? There seems to be some
                         // implicit meaning to a node having no deps at this point, but it's unclear what that is.
-                        (task_state.deps_not_match(), None)
                     }
                     CheckDependenciesResult::Changed { continuables } => {
-                        (task_state.deps_not_match(), Some(continuables))
+                        deps_check_continuables = Some(continuables);
                     }
                 }
             }
-            None => (task_state.lookup_dirtied(), None),
-        };
 
-        let DiceWorkerStateFinishedEvaluating {
-            state,
-            activation_data,
-            result,
-        } = self.compute(cancellations, task_state, own_sources).await?;
+            let evaluated = {
+                self.eval.compute_started(self.k);
+                scopeguard::defer! {
+                    self.eval.compute_finished(self.k);
+                };
+                self.eval
+                    .evaluate(cancellations, self.k, own_sources)
+                    .await?
+            };
 
-        // explicitly drop this here to make it clear that its important that we hold onto it, it
-        // otherwise appears unused, but we don't want to cancel anything that it has started requesting
-        // before compute finishes.
-        // TODO(cjhopman): we could be polling this future, it might eagerly request deps more quickly than
-        // the compute would.
-        drop(deps_check_continuables);
+            // explicitly drop this here to make it clear that its important that we hold onto it, it
+            // otherwise appears unused, but we don't want to cancel anything that it has started requesting
+            // before compute finishes.
+            // TODO(cjhopman): we could be polling this future, it might eagerly request deps more quickly than
+            // the compute would.
+            drop(deps_check_continuables);
 
-        let activation_info = self.activation_info(result.deps.iter_keys(), activation_data);
+            self.write(at, &candidates, epsilon, evaluated).await
+        }
+    }
 
-        let res = {
-            match result.value.into_valid_value() {
-                Ok(value) => {
-                    let v = self.eval.version_state.get_version();
-                    // If the dependencies still match and equality can reuse the old value,
-                    // restore it so `update_computed` can compare it with the recomputed value.
-                    if let Some(stale) = candidate.as_ref()
-                        && let Some(data_key) = stale.entry.data_key()
-                        && result.deps.equal_ignoring_revisions(&stale.cert.deps)
-                        && !self
-                            .eval
-                            .dice
-                            .key_index
-                            .get(self.k)
-                            .equality_is_always_unequal()
-                    {
-                        if let Err(e) = self
-                            .hydrate_and_rehydrate(
-                                &state_handle,
-                                data_key,
-                                PageInPhase::AfterRecompute,
+    /// Reissues `certificate` at the task's version, where it was found to be valid.
+    /// `sources` are the invalidation sources of the key at that version: those of the
+    /// certificate's dependencies, merged with those of the key's own dirty.
+    #[expect(clippy::manual_async_fn, reason = "Save space")]
+    fn reissue<'a>(
+        &'a self,
+        cancellations: &'a CancellationContext,
+        at: VersionedGraphKey,
+        certificate: &'a Candidate,
+        sources: InvalidationSources,
+    ) -> impl Future<Output = WorkerResult<Finished>> + 'a {
+        async move {
+            let cancellation_disabled = cancellations
+                .try_disable_cancellation()
+                .ok_or(WorkerCancelled)?;
+            let response = self
+                .eval
+                .dice
+                .state_handle
+                .revalidate(
+                    at,
+                    self.eval.storage_type(self.k),
+                    certificate.dupe(),
+                    sources,
+                )
+                .await;
+
+            self.activated(
+                self.activation_deps(certificate.cert.deps.iter_keys()),
+                ActivationData::Reused,
+            );
+            Finished::new(response, Some(cancellation_disabled))
+        }
+    }
+
+    /// Writes the result of the key's computation to the core state, and finishes with the
+    /// value that the core state then has for the key. `candidates` are the certificates that
+    /// the lookup returned, none of which is valid at the task's version. `epsilon` is the
+    /// revision of the key's untracked input that the lookup returned.
+    #[expect(clippy::manual_async_fn, reason = "Save space")]
+    fn write<'a>(
+        &'a self,
+        at: VersionedGraphKey,
+        candidates: &'a [Candidate],
+        epsilon: EpsilonToken,
+        evaluated: Evaluated,
+    ) -> impl Future<Output = WorkerResult<Finished>> + 'a {
+        async move {
+            let state_handle = &self.eval.dice.state_handle;
+            // Collect these now, because the dependencies are moved into the certificate below.
+            let activation_deps = self.activation_deps(evaluated.result.deps.iter_keys());
+
+            let res = {
+                match evaluated.result.value.into_valid_value() {
+                    Ok(value) => {
+                        let key = self.eval.dice.key_index.get(self.k).dupe();
+                        if !key.equality_is_always_unequal() {
+                            for (i, stale) in candidates.iter().enumerate() {
+                                // Several certificates may name one value.
+                                if candidates[..i]
+                                    .iter()
+                                    .any(|c| c.cert.revision == stale.cert.revision)
+                                {
+                                    continue;
+                                }
+                                let cached = match &stale.entry {
+                                    MaybeResident::Resident(cached) => {
+                                        key.equality_has_prepare().then(|| cached.dupe())
+                                    }
+                                    // If the dependencies still match, restore the old value so
+                                    // `update_computed` can compare it with the recomputed value.
+                                    MaybeResident::PagedOut(data_key)
+                                        if evaluated
+                                            .result
+                                            .deps
+                                            .equal_ignoring_revisions(&stale.cert.deps) =>
+                                    {
+                                        Box::pin(self.hydrate_and_rehydrate(
+                                            state_handle,
+                                            *data_key,
+                                            PageInPhase::AfterRecompute,
+                                        ))
+                                        .await
+                                        .inspect_err(|e| self.eval.hydration_failed(self.k, e))
+                                        .ok()
+                                    }
+                                    MaybeResident::PagedOut(_) => None,
+                                };
+                                if let Some(cached) = cached {
+                                    cached.prepare_equality(&value);
+                                }
+                            }
+                        }
+                        state_handle
+                            .update_computed(
+                                at,
+                                evaluated.result.storage,
+                                value,
+                                evaluated.result.deps.certify(),
+                                epsilon,
+                                evaluated.result.invalidation_sources,
                             )
                             .await
-                        {
-                            self.eval.hydration_failed(self.k, &e);
-                        }
                     }
-                    state_handle
-                        .update_computed(
-                            VersionedGraphKey::new(v, self.k),
-                            result.storage,
-                            value,
-                            result.deps.certify(),
-                            epsilon,
-                            result.invalidation_sources,
-                        )
-                        .await
+                    Err(value) => ResidentComputedValue::new_for_transient(
+                        value,
+                        evaluated.result.invalidation_sources,
+                    ),
                 }
-                Err(value) => {
-                    ResidentComputedValue::new_for_transient(value, result.invalidation_sources)
-                }
-            }
-        };
+            };
 
-        Ok(state.cached(res.into_computed(), activation_info))
+            self.activated(activation_deps, evaluated.activation_data);
+            Finished::new(res.into_computed(), Some(evaluated.cancellation_disabled))
+        }
     }
 
-    async fn compute(
-        &self,
-        cancellations: &CancellationContext,
-        task_state: DiceWorkerStateEvaluating,
-        own_sources: InvalidationSources,
-    ) -> WorkerResult<DiceWorkerStateFinishedEvaluating> {
-        self.eval.compute_started(self.k);
-        scopeguard::defer! {
-            self.eval.compute_finished(self.k);
-        };
-
-        self.eval
-            .evaluate(cancellations, self.k, task_state, own_sources)
-            .await
+    /// The dependencies of the key, in the form that the transaction's activation tracker
+    /// takes. `None` if the transaction has no activation tracker.
+    fn activation_deps(&self, deps: impl Iterator<Item = DiceKey>) -> Option<Vec<DiceKeyErased>> {
+        self.eval.user_data.activation_tracker.as_ref()?;
+        let key_index = &self.eval.dice.key_index;
+        Some(deps.map(|dep| key_index.get(dep).dupe()).collect())
     }
 
-    fn activation_info<'a>(
-        &self,
-        deps: impl Iterator<Item = DiceKey> + 'a,
-        data: ActivationData,
-    ) -> Option<ActivationInfo> {
-        ActivationInfo::new(
-            &self.eval.dice.key_index,
-            &self.eval.user_data.activation_tracker,
-            self.k,
-            deps,
-            data,
-        )
+    /// Reports to the transaction's activation tracker, if there is one, that the key has its
+    /// value. `deps` is what `activation_deps` returned.
+    fn activated(&self, deps: Option<Vec<DiceKeyErased>>, activation_data: ActivationData) {
+        if let (Some(activation_tracker), Some(deps)) =
+            (&self.eval.user_data.activation_tracker, deps)
+        {
+            activation_tracker.key_activated(
+                DynKey::ref_cast(&self.eval.dice.key_index.get(self.k)),
+                &mut deps.iter().map(DynKey::ref_cast),
+                activation_data,
+            )
+        }
     }
 
     /// Restore a paged-out candidate for equality comparison with the newly computed value.
@@ -346,15 +475,15 @@ impl DiceTaskWorker {
             .pagable_storage
             .as_ref()
             .expect("paged-out lookup result requires DiceStorage to be configured");
-        let key_dyn = self.eval.dice.key_index.get(self.k);
+        let key_dyn = self.eval.dice.key_index.get(self.k).dupe();
         let hydrate_start = Instant::now();
-        let hydrated = storage.hydrate(key_dyn, data_key).await?;
+        let hydrated = storage.hydrate(&key_dyn, data_key).await?;
         let value = hydrated.value.dupe();
         // Forward the phase so consumers can place hydration relative to dependency and compute
         // work.
         if let Some(activation_tracker) = self.eval.user_data.activation_tracker.as_ref() {
             activation_tracker.key_paged_in(
-                DynKey::ref_cast(key_dyn),
+                DynKey::ref_cast(&key_dyn),
                 hydrate_start,
                 hydrate_start.elapsed(),
                 phase,
@@ -364,6 +493,14 @@ impl DiceTaskWorker {
         Ok(value)
     }
 }
+
+// A task that is being worked on has one allocation of this size and 12 words more, for the
+// worker's future. That is 496 bytes, and jemalloc's size classes there are 448, 512 and 640.
+//
+// This is the size where a panic aborts, which is how the daemon is built. Where a panic
+// unwinds, as in tests, the future is larger.
+#[cfg(panic = "abort")]
+mini_vec::size_assert::words_of_async_fn_future!(DiceTaskWorker::do_work, (_, _), 50);
 
 /// Used for checking if dependencies have changed since the previously checked version.
 async fn check_dependencies<'a>(
@@ -452,11 +589,15 @@ async fn check_dependency(
 ) -> CheckDependencyResult {
     // A projection task recomputes the projection from its base's value and cannot fail, so a
     // base that would have to be read is read here, where a failed read has an answer.
-    if let DiceKeyErased::Projection(proj) = eval.dice.key_index.get(edge.key) {
+    let projection_base = match &*eval.dice.key_index.get(edge.key) {
+        DiceKeyErased::Projection(proj) => Some(proj.base()),
+        DiceKeyErased::Key(_) => None,
+    };
+    if let Some(projection_base) = projection_base {
         // The checked key waits for the base here on the projection's behalf, so the wait is
         // registered as its own: it is the one stuck if the base in turn waits on it. A cycle
         // fails this wait like the one on the dep itself below.
-        let base = match eval.bring_up_to_date(proj.base(), parent_key).await {
+        let base = match eval.bring_up_to_date(projection_base, parent_key).await {
             Ok(base) => base,
             Err(CycleError { .. }) => return CheckDependencyResult::Changed,
         };
@@ -479,7 +620,7 @@ async fn check_dependency(
                 ProjectionValidation::NeedsRecompute => {
                     if !eval
                         .page_in(ValueDemand {
-                            key: proj.base(),
+                            key: projection_base,
                             parent_key,
                         })
                         .await
@@ -524,38 +665,43 @@ async fn validate_projection_without_base(
 ) -> ProjectionValidation {
     let v = eval.version_state.get_version();
     let state_handle = &eval.dice.state_handle;
-    let (candidate, own_sources) = match state_handle
+    let (candidates, epsilon, own_sources) = match state_handle
         .lookup_key(VersionedGraphKey::new(v, key))
         .await
     {
         VersionedGraphResult::Match { value } => return ProjectionValidation::Resolved(value),
         VersionedGraphResult::Unknown {
-            candidate, sources, ..
-        } => (candidate, sources),
+            candidates,
+            epsilon,
+            sources,
+        } => (candidates, epsilon, sources),
     };
-    let Some(candidate) = candidate.filter(|c| c.revalidatable) else {
-        return ProjectionValidation::NeedsRecompute;
-    };
-    let cert = candidate.cert.dupe();
-    let mut invalidation_sources =
-        match check_dependencies(eval, ParentKey::Some(key), &cert.deps).await {
-            result @ CheckDependenciesResult::NoChange { .. } => {
-                result.unwrap_no_change_invalidation_sources()
-            }
-            CheckDependenciesResult::NoDeps | CheckDependenciesResult::Changed { .. } => {
-                return ProjectionValidation::NeedsRecompute;
-            }
-        };
-    invalidation_sources.update(own_sources);
-    let projection = state_handle
-        .revalidate(
-            VersionedGraphKey::new(v, key),
-            eval.storage_type(key),
-            candidate,
-            invalidation_sources,
-        )
-        .await;
-    ProjectionValidation::Resolved(projection)
+    for candidate in candidates {
+        if candidate.cert.epsilon != epsilon {
+            continue;
+        }
+        let cert = candidate.cert.dupe();
+        let mut invalidation_sources =
+            match check_dependencies(eval, ParentKey::Some(key), &cert.deps).await {
+                result @ CheckDependenciesResult::NoChange { .. } => {
+                    result.unwrap_no_change_invalidation_sources()
+                }
+                CheckDependenciesResult::NoDeps | CheckDependenciesResult::Changed { .. } => {
+                    continue;
+                }
+            };
+        invalidation_sources.update(own_sources);
+        let projection = state_handle
+            .revalidate(
+                VersionedGraphKey::new(v, key),
+                eval.storage_type(key),
+                candidate,
+                invalidation_sources,
+            )
+            .await;
+        return ProjectionValidation::Resolved(projection);
+    }
+    ProjectionValidation::NeedsRecompute
 }
 
 #[derive(VariantName)]

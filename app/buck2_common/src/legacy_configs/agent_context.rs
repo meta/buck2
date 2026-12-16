@@ -99,11 +99,6 @@ impl AgentContextSchema {
         self.enforced_clients.iter().any(|c| c == client_id)
     }
 
-    /// Client IDs that are subject to schema validation.
-    pub fn enforced_clients(&self) -> &[String] {
-        &self.enforced_clients
-    }
-
     /// Field definitions, ordered by field name.
     pub fn fields(&self) -> &BTreeMap<String, AgentContextFieldSchema> {
         &self.fields

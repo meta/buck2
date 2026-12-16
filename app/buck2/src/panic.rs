@@ -15,9 +15,24 @@
 
 use std::panic;
 use std::panic::PanicHookInfo;
+#[cfg(not(client_only))]
+use std::sync::atomic::AtomicBool;
+#[cfg(not(client_only))]
+use std::sync::atomic::Ordering;
 
 use buck2_error::BuckErrorContext;
 use fbinit::FacebookInit;
+
+#[cfg(not(client_only))]
+static IS_NON_CLIENT_PROCESS: AtomicBool = AtomicBool::new(false);
+
+/// Marks this process as a daemon or background helper rather than a CLI client, so
+/// soft errors with no active command are not printed to stderr or queued for an
+/// invocation record.
+#[cfg(not(client_only))]
+pub(crate) fn mark_non_client_process() {
+    IS_NON_CLIENT_PROCESS.store(true, Ordering::Relaxed);
+}
 
 /// Initializes the panic hook.
 pub fn initialize() -> buck2_error::Result<()> {
@@ -195,19 +210,8 @@ mod imp {
                 is_deprecation: matches!(&options.kind, SoftErrorKind::Deprecation { .. }),
             }),
         );
-        if options.daemon_in_memory_state_is_corrupted || options.daemon_restart_requested {
+        if options.daemon_in_memory_state_is_corrupted {
             event.error = Some(Box::new(err.into()));
-        }
-
-        // Every command hears that the daemon is restarting, not only the one that reports it:
-        // each one's client runs it again on the new daemon.
-        #[cfg(not(client_only))]
-        if options.daemon_restart_requested {
-            if !buck2_server::active_commands::broadcast_instant_event(&event) {
-                write_to_scribe(fb, event);
-            }
-            buck2_server::daemon::server::restart_daemon(err);
-            return;
         }
 
         // The report goes out once. A command's event stream reaches Scribe on its own; only a
@@ -222,21 +226,25 @@ mod imp {
                 // directly, and a user-facing one goes to stderr right here.
                 #[cfg(client_only)]
                 let sent = {
-                    if let Some(soft_error) = event.soft_error_category.clone() {
-                        buck2_client_ctx::subscribers::recorder::note_client_soft_error(soft_error);
-                    }
-                    if options.user_facing {
-                        let _ignored =
-                            buck2_client_ctx::eprintln!("Warning \"{}\": {:#}", category, err);
-                    }
+                    report_client_soft_error(&event, category, err, &options);
                     false
                 };
-                // A user-facing report with no command behind it has nobody to show it to.
+                // A user-facing report with no command behind it has nobody to show it to in a
+                // daemon, while a client running the full binary reports it just like the
+                // client-only binary above.
                 #[cfg(not(client_only))]
-                let sent = if context.is_command_scoped() {
-                    buck2_server::active_commands::dispatch_soft_error_for_context(context, &event)
-                } else {
-                    buck2_server::active_commands::broadcast_instant_event(&event)
+                let sent = {
+                    let sent = if context.is_command_scoped() {
+                        buck2_server::active_commands::dispatch_soft_error_for_context(
+                            context, &event,
+                        )
+                    } else {
+                        buck2_server::active_commands::broadcast_instant_event(&event)
+                    };
+                    if !sent && !super::IS_NON_CLIENT_PROCESS.load(super::Ordering::Relaxed) {
+                        report_client_soft_error(&event, category, err, &options);
+                    }
+                    sent
                 };
                 sent
             }
@@ -244,6 +252,25 @@ mod imp {
 
         if !delivered {
             write_to_scribe(fb, event);
+        }
+
+        #[cfg(not(client_only))]
+        if options.daemon_restart_requested {
+            buck2_server::daemon::server::restart_daemon(err);
+        }
+    }
+
+    fn report_client_soft_error(
+        event: &buck2_data::StructuredError,
+        category: &str,
+        err: &buck2_error::Error,
+        options: &StructuredErrorOptions,
+    ) {
+        if let Some(soft_error) = event.soft_error_category.clone() {
+            buck2_client_ctx::subscribers::recorder::note_client_soft_error(soft_error);
+        }
+        if options.user_facing {
+            let _ignored = buck2_client_ctx::eprintln!("Warning \"{}\": {:#}", category, err);
         }
     }
 

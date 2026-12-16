@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use allocative::Allocative;
@@ -18,11 +19,15 @@ use derivative::Derivative;
 use derive_more::Display;
 use dice_futures::cancellation::CancellationContext;
 use dupe::Dupe;
+use pagable::DeferredReadFailures;
 use pagable::PagablePanic;
 use pagable::pagable_typetag;
+use pagable::storage::in_memory::InMemoryPagableStorage;
 
 use crate::DiceKeyDyn;
+use crate::DiceStorage;
 use crate::EqualityBehavior;
+use crate::UserComputationData;
 use crate::api::computations::DiceComputations;
 use crate::api::cycles::DetectCycles;
 use crate::api::key::Key;
@@ -187,5 +192,89 @@ async fn demo_with_transient() -> anyhow::Result<()> {
         Ok(512)
     );
 
+    Ok(())
+}
+
+/// Computes while a read of a deferred field fails or not, to a failure or not, and counts
+/// how often it is computed.
+#[derive(Clone, Dupe, Debug, Display, Derivative, Allocative, PagablePanic)]
+#[derivative(Hash, PartialEq, Eq)]
+#[display("{:?}", self)]
+#[pagable_typetag(DiceKeyDyn)]
+struct ComputesDuringRead {
+    read_fails: bool,
+    fails: bool,
+    #[derivative(PartialEq = "ignore", Hash = "ignore")]
+    computes: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Key for ComputesDuringRead {
+    type Value = Result<usize, ()>;
+
+    async fn compute(
+        &self,
+        ctx: &mut DiceComputations,
+        _cancellations: &CancellationContext,
+    ) -> Self::Value {
+        self.computes.fetch_add(1, Ordering::SeqCst);
+        if self.read_fails {
+            ctx.per_transaction_data()
+                .data
+                .get::<Arc<DeferredReadFailures>>()
+                .expect("the test sets it")
+                .record_error("a field", &anyhow::anyhow!("no row"));
+        }
+        if self.fails {
+            // Nothing about the error says that a read failed.
+            Err(())
+        } else {
+            Ok(1)
+        }
+    }
+
+    fn equality_behavior() -> EqualityBehavior<Self::Value> {
+        EqualityBehavior::Compare(|x, y| x == y)
+    }
+
+    fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+        NoValueSerialize::<Self::Value>::new()
+    }
+}
+
+#[tokio::test]
+async fn failure_computed_while_a_deferred_read_failed_is_not_cached() -> anyhow::Result<()> {
+    let backing = InMemoryPagableStorage::new();
+    let storage = DiceStorage::new(backing.handle());
+    let failures = storage
+        .storage_context()
+        .get_or_init(DeferredReadFailures::default);
+    let mut builder = Dice::builder();
+    builder.set_pagable_storage(storage);
+    let dice = builder.build(DetectCycles::Enabled);
+    let root = dice.new_root().await;
+    for (read_fails, fails, computes_in_two_transactions) in
+        [(true, true, 2), (false, true, 1), (true, false, 1)]
+    {
+        let computes = Arc::new(AtomicUsize::new(0));
+        let key = ComputesDuringRead {
+            read_fails,
+            fails,
+            computes: computes.dupe(),
+        };
+        for _ in 0..2 {
+            let mut data = UserComputationData::new();
+            data.data.set(failures.dupe());
+            let ctx = dice.updater_with_data(root, data).commit().await;
+            assert_eq!(ctx.compute(&key).await?.is_err(), fails);
+            // The transaction that computed the key reuses what it computed either way.
+            assert_eq!(ctx.compute(&key).await?.is_err(), fails);
+        }
+        assert_eq!(
+            computes.load(Ordering::SeqCst),
+            computes_in_two_transactions,
+            "read_fails: {read_fails}, fails: {fails}"
+        );
+    }
     Ok(())
 }

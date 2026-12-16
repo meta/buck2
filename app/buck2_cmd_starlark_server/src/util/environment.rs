@@ -9,7 +9,6 @@
  */
 
 use buck2_core::bzl::ImportPath;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::name::CellName;
 use buck2_error::conversion::from_any_with_tag;
 use buck2_error::internal_error;
@@ -67,7 +66,7 @@ impl Environment {
 
         // Now grab the pre-load things
         let preload = dice
-            .import_paths_for_cell(BuildFileCell::new(cell))
+            .import_paths_for_cell(cell)
             .await?
             .root_import()
             .cloned();

@@ -870,8 +870,6 @@ def _filter_out_fast_adhoc_paths(
 ) -> List[CodesignedPath]:
     if not fast_adhoc_signing:
         return paths
-    # TODO(T149863217): Make skip checks run in parallel, they're usually fast (~15ms)
-    # but if we have many of them (e.g., 30+ frameworks), it can add about ~0.5s.'
     return [
         p
         for p in paths

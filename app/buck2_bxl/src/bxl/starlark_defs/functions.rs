@@ -8,42 +8,47 @@
  * above-listed licenses.
  */
 
+use std::path::Path;
 use std::time::Instant;
 
 use buck2_build_api::actions::query::ActionQueryNode;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact_like::StarlarkArtifactView;
 use buck2_build_api::interpreter::rule_defs::cmd_args::CommandLineArgLike;
-use buck2_core::cells::CellAliasResolver;
 use buck2_core::package::PackageLabel;
 use buck2_core::pattern::parse_package::parse_package;
+use buck2_fs::paths::abs_path::AbsPath;
 use buck2_interpreter::types::package_path::StarlarkPackagePath;
 use buck2_interpreter_for_build::interpreter::package_file_calculation::EvalPackageFile;
+use buck2_interpreter_for_build::super_package::package_value::OwnedFrozenStarlarkPackageValue;
 use buck2_interpreter_for_build::super_package::package_value::SuperPackageValuesImpl;
 use buck2_node::metadata::key::MetadataKeyRef;
 use buck2_node::nodes::configured::ConfiguredTargetNode;
 use buck2_node::nodes::unconfigured::TargetNode;
 use buck2_node::super_package::SuperPackage;
+use dice::DiceComputations;
 use dupe::Dupe;
 use futures::FutureExt;
 use starlark::environment::GlobalsBuilder;
 use starlark::eval::Evaluator;
 use starlark::starlark_module;
+use starlark::values::EmptyList;
 use starlark::values::Heap;
 use starlark::values::StringValue;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::list::AllocList;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
-use starlark::values::tuple::TupleType;
+use starlark::values::tuple::StarlarkTuple;
 
 use super::artifacts::visit_artifact_path_without_associated_deduped;
 use super::context::output::get_artifact_path_display;
 use super::context::output::get_cmd_line_inputs;
 use super::nodes::unconfigured::StarlarkTargetNode;
 use crate::bxl::starlark_defs::context::BxlContext;
+use crate::bxl::starlark_defs::context::BxlContextCoreData;
 use crate::bxl::starlark_defs::eval_extra::BxlEvalExtra;
 use crate::bxl::starlark_defs::nodes::action::StarlarkActionQueryNode;
 use crate::bxl::starlark_defs::nodes::configured::StarlarkConfiguredTargetNode;
@@ -64,13 +69,13 @@ pub(crate) fn register_target_function(builder: &mut GlobalsBuilder) {
     ///     ctx.output.print(len(targets))
     /// ```
     fn ctarget_set<'v>(
-        nodes: Option<ValueOf<'v, ListType<StarlarkConfiguredTargetNode>>>,
+        #[starlark(default = EmptyList)] nodes: ValueOf<
+            'v,
+            StarlarkList<'v, StarlarkConfiguredTargetNode>,
+        >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>> {
-        let nodes = match nodes {
-            Some(nodes) => nodes.try_to_vec::<StarlarkConfiguredTargetNode>()?,
-            None => Vec::new(),
-        };
+        let nodes = nodes.try_to_vec::<StarlarkConfiguredTargetNode>()?;
         Ok(heap.alloc(StarlarkTargetSet::from_iter(
             nodes.into_iter().map(|node| node.0),
         )))
@@ -88,13 +93,10 @@ pub(crate) fn register_target_function(builder: &mut GlobalsBuilder) {
     ///     ctx.output.print(len(targets))
     /// ```
     fn utarget_set<'v>(
-        nodes: Option<ValueOf<'v, ListType<StarlarkTargetNode>>>,
+        #[starlark(default = EmptyList)] nodes: ValueOf<'v, StarlarkList<'v, StarlarkTargetNode>>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<TargetNode>>> {
-        let nodes = match nodes {
-            Some(nodes) => nodes.try_to_vec::<StarlarkTargetNode>()?,
-            None => Vec::new(),
-        };
+        let nodes = nodes.try_to_vec::<StarlarkTargetNode>()?;
         Ok(heap.alloc(StarlarkTargetSet::from_iter(
             nodes.into_iter().map(|node| node.0),
         )))
@@ -111,13 +113,13 @@ pub(crate) fn register_target_function(builder: &mut GlobalsBuilder) {
     ///     ctx.output.print(len(remaining))
     /// ```
     fn atarget_set<'v>(
-        nodes: Option<ValueOf<'v, ListType<StarlarkActionQueryNode>>>,
+        #[starlark(default = EmptyList)] nodes: ValueOf<
+            'v,
+            StarlarkList<'v, StarlarkActionQueryNode>,
+        >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
-        let nodes = match nodes {
-            Some(nodes) => nodes.try_to_vec::<StarlarkActionQueryNode>()?,
-            None => Vec::new(),
-        };
+        let nodes = nodes.try_to_vec::<StarlarkActionQueryNode>()?;
         Ok(heap.alloc(StarlarkTargetSet::from_iter(
             nodes.into_iter().map(|node| node.0),
         )))
@@ -282,7 +284,7 @@ impl std::error::Error for BxlErrorWithoutStacktrace {}
 #[starlark_module]
 pub(crate) fn register_error_handling_function(builder: &mut GlobalsBuilder) {
     fn fail_no_stacktrace<'v>(
-        #[starlark(args)] args: ValueOf<'v, TupleType<Value<'v>>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v>>,
     ) -> anyhow::Result<NoneType> {
         let mut s = String::new();
         for x in args.items() {
@@ -303,15 +305,35 @@ pub(crate) enum PackagePathArg<'v> {
 }
 
 impl<'v> PackagePathArg<'v> {
-    fn pkg(&self, cell_alias_resolver: &CellAliasResolver) -> buck2_error::Result<PackageLabel> {
+    pub(crate) fn pkg(&self, core: &BxlContextCoreData) -> buck2_error::Result<PackageLabel> {
         match self {
             PackagePathArg::PackagePath(package_path) => Ok(package_path.pkg().dupe()),
             PackagePathArg::Str(pkg_str) => {
-                // TODO(nero): add support for relative path
-                parse_package(pkg_str.as_str(), cell_alias_resolver)
+                let pkg_str = pkg_str.as_str();
+                if Path::new(pkg_str).is_absolute() && !pkg_str.starts_with("//") {
+                    let path = core
+                        .cell_resolver()
+                        .get_cell_path_from_abs_path(AbsPath::new(pkg_str)?, core.project_root())?;
+                    PackageLabel::new(path.cell(), path.path())
+                } else {
+                    parse_package(pkg_str, core.cell_alias_resolver())
+                }
             }
         }
     }
+}
+
+pub(crate) async fn read_package_value_impl(
+    dice: &mut DiceComputations<'_>,
+    package: PackageLabel,
+    key: &MetadataKeyRef,
+) -> buck2_error::Result<Option<OwnedFrozenStarlarkPackageValue>> {
+    let super_package = dice.eval_package_file(package).await?;
+    Ok(
+        SuperPackageValuesImpl::get(&**super_package.package_values())?
+            .get_package_value(key)
+            .cloned(),
+    )
 }
 
 /// Resolve `package_path` and evaluate its `PACKAGE` file, returning the merged
@@ -322,7 +344,7 @@ fn read_super_package<'v>(
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> starlark::Result<SuperPackage> {
     let bxl_eval_extra = BxlEvalExtra::from_context(eval)?;
-    let package = package_path.pkg(bxl_eval_extra.core.cell_alias_resolver())?;
+    let package = package_path.pkg(&bxl_eval_extra.core)?;
     Ok(bxl_eval_extra
         .dice
         .via(|dice| async { dice.eval_package_file(package).await }.boxed_local())?)
@@ -341,6 +363,7 @@ pub(crate) fn register_read_package_value_function(builder: &mut GlobalsBuilder)
     /// The `package` parameter accepts any of the following:
     /// - A `PackagePath`
     /// - A string representing a package path (e.g., "root//some/package")
+    /// - An absolute directory path within the project
     ///
     /// Sample usage:
     /// ```python
@@ -361,17 +384,12 @@ pub(crate) fn register_read_package_value_function(builder: &mut GlobalsBuilder)
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let metadata_key = MetadataKeyRef::new(key).map_err(buck2_error::Error::from)?;
-
-        let super_package = read_super_package(package_path, eval)?;
-
-        // Use this instead of `get_package_value_json()`` to get the native Starlark value directly,
-        // rather than converting the Starlark value to JSON first
-        match SuperPackageValuesImpl::get(&**super_package.package_values())?
-            .get_package_value(metadata_key)
-        {
-            Some(value) => Ok(value.add_to_heap(eval.heap())),
-            None => Ok(Value::new_none()),
-        }
+        let bxl_eval_extra = BxlEvalExtra::from_context(eval)?;
+        let package = package_path.pkg(&bxl_eval_extra.core)?;
+        let value = bxl_eval_extra.dice.via(|dice| {
+            async { read_package_value_impl(dice, package, metadata_key).await }.boxed_local()
+        })?;
+        Ok(value.map_or_else(Value::new_none, |value| value.add_to_heap(eval.heap())))
     }
 }
 
@@ -387,6 +405,7 @@ pub(crate) fn register_read_package_visibility_functions(builder: &mut GlobalsBu
     /// The `package_path` parameter accepts any of the following:
     /// - A `PackagePath`
     /// - A string representing a package path (e.g., "root//some/package")
+    /// - An absolute directory path within the project
     ///
     /// Sample usage:
     /// ```python
@@ -417,6 +436,7 @@ pub(crate) fn register_read_package_visibility_functions(builder: &mut GlobalsBu
     /// The `package_path` parameter accepts any of the following:
     /// - A `PackagePath`
     /// - A string representing a package path (e.g., "root//some/package")
+    /// - An absolute directory path within the project
     ///
     /// Sample usage:
     /// ```python
@@ -448,6 +468,7 @@ pub(crate) fn register_read_package_visibility_functions(builder: &mut GlobalsBu
     /// The `package_path` parameter accepts any of the following:
     /// - A `PackagePath`
     /// - A string representing a package path (e.g., "root//some/package")
+    /// - An absolute directory path within the project
     ///
     /// Sample usage:
     /// ```python
@@ -477,6 +498,7 @@ pub(crate) fn register_read_package_visibility_functions(builder: &mut GlobalsBu
     /// The `package_path` parameter accepts any of the following:
     /// - A `PackagePath`
     /// - A string representing a package path (e.g., "root//some/package")
+    /// - An absolute directory path within the project
     ///
     /// Sample usage:
     /// ```python
@@ -516,6 +538,7 @@ pub(crate) fn register_read_package_visibility_functions(builder: &mut GlobalsBu
     /// The `package_path` parameter accepts any of the following:
     /// - A `PackagePath`
     /// - A string representing a package path (e.g., "root//some/package")
+    /// - An absolute directory path within the project
     ///
     /// Sample usage:
     /// ```python

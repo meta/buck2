@@ -14,8 +14,6 @@ use derive_more::Display;
 use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::values::Freeze;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
@@ -45,34 +43,29 @@ pub struct StarlarkDigestConfig {
     pub digest_config: DigestConfig,
 }
 
-starlark::methods_static!(DIGEST_CONFIG_METHODS = digest_config_methods);
-
 #[starlark_value(type = "DigestConfig")]
 impl<'v> StarlarkValue<'v> for StarlarkDigestConfig {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(DIGEST_CONFIG_METHODS.methods())
-    }
-}
-
-#[starlark_module]
-fn digest_config_methods(builder: &mut MethodsBuilder) {
+    #[starlark(method)]
     fn allows_sha1(this: &StarlarkDigestConfig) -> starlark::Result<bool> {
         Ok(this.digest_config.cas_digest_config().allows_sha1())
     }
 
+    #[starlark(method)]
     fn allows_sha256(this: &StarlarkDigestConfig) -> starlark::Result<bool> {
         Ok(this.digest_config.cas_digest_config().allows_sha256())
     }
 
+    #[starlark(method)]
     fn allows_blake3(this: &StarlarkDigestConfig) -> starlark::Result<bool> {
         Ok(this.digest_config.cas_digest_config().allows_blake3())
     }
 
+    #[starlark(method)]
     fn allows_blake3_keyed(this: &StarlarkDigestConfig) -> starlark::Result<bool> {
         Ok(this.digest_config.cas_digest_config().allows_blake3_keyed())
     }
 }
 
-#[starlark_module]
-#[starlark_types(StarlarkDigestConfig as DigestConfig)]
-pub(crate) fn register_digest_config_type(globals: &mut GlobalsBuilder) {}
+pub(crate) fn register_digest_config_type(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkDigestConfig>();
+}

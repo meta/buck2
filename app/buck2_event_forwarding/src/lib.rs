@@ -8,30 +8,32 @@
  * above-listed licenses.
  */
 
-//! Event forwarding: the daemon gives a helper program the events of each command that carries
-//! event forwarding keys, in the format of Buck2's own event logs.
+//! Event forwarding: the daemon gives a helper program the events of each command whose client
+//! metadata asks for it, in the format of Buck2's own event logs.
 //!
-//! A command carries the event forwarding keys that the client gets from the
-//! `BUCK2_EVENT_FORWARDING_KEY` environment variable, separated by commas, and from its
-//! `--event-forwarding-key` flags, one key each. When the daemon's Buck settings turn event
-//! forwarding on (`event_forwarding.enabled`) and name a helper program (`event_forwarding.helper`,
-//! resolved against the project root when relative), the daemon starts the helper once for each
-//! keyed command, as the command starts: with no arguments, in the project root, with the daemon's
-//! environment plus `BUCK2_EVENT_FORWARDING_KEY` set to the command's keys, separated by commas,
+//! When the daemon's Buck settings turn event forwarding on (`event_forwarding.enabled`), name a
+//! helper program (`event_forwarding.helper`, resolved against the project root when relative) and
+//! list trigger keys (`event_forwarding.trigger_client_metadata`), the daemon starts the helper
+//! once for each command whose client metadata has a non-blank value for one of the trigger keys,
+//! as the command starts: with no arguments, in the project root, with the daemon's environment,
 //! its standard input a pipe, and its standard output and error discarded. Only the repository's
-//! `.bucksettings.toml` and rollouts set the two settings: local settings files and `--setting`
+//! `.bucksettings.toml` and rollouts set the three settings: local settings files and `--setting`
 //! cannot change them.
 //!
-//! Keys are opaque to Buck2. Several tools can each give a command a key, and a helper picks out
-//! the keys it knows, for example by a prefix of its own.
+//! A command's client metadata comes from `BUCK2_CLIENT_METADATA`, from the environment variables
+//! that the `client_metadata.env_vars` setting names, which replace entries with the same keys, and
+//! from `--client-metadata` flags, which override both. The log's header holds all of it. The
+//! helper's environment is the daemon's, which belongs to whichever command started the daemon, so
+//! a helper reads the command's client metadata from the header only.
 //!
 //! The helper reads a zstd-compressed protobuf event log on its standard input, in the format of
 //! the `.pb.zst` event logs that `buck2 log` commands read: one zstd frame holding these
 //! length-delimited messages:
 //!
 //! 1. A `buck.data.Invocation`: the command line, sanitized, the client's working directory, the
-//!    trace ID and the start time. `expanded_command_line_args` is empty, as the daemon does not
-//!    see how the client expands `@` arguments.
+//!    trace ID, the start time, and the command's client metadata, in the order the client sent
+//!    it. `expanded_command_line_args` is empty, as the daemon does not see how the client expands
+//!    `@` arguments.
 //! 2. Each of the command's events, as the client gets them: a `buck.daemon.CommandProgress`
 //!    holding a `buck.data.BuckEvent`.
 //! 3. The command's result, as the client gets it: a `buck.daemon.CommandProgress` holding a

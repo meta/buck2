@@ -875,3 +875,27 @@ fn entry_kind(entry: &Value) -> Option<&'static str> {
     }
     None
 }
+
+// Each projection of an output that is materialized as a final output is its own node.
+#[buck_test]
+async fn test_critical_path_projected_final_materialization(buck: &mut Buck) -> anyhow::Result<()> {
+    use_logging_backend(buck);
+
+    buck.build(&["//:projections", "--no-remote-cache"]).await?;
+    let events = data_with_key(
+        &unstable_e2e_data(buck).await?,
+        "critical_path_logging_node",
+    )?;
+
+    let mut projections: Vec<&str> = events
+        .iter()
+        .filter_map(|ev| ev["key"].as_str())
+        .filter(|k| k.starts_with("FinalMaterialization(") && k.contains(":projections"))
+        .filter_map(|k| k.rsplit_once(", projection: "))
+        .map(|(_, projection)| projection)
+        .collect();
+    projections.sort();
+
+    assert_eq!(projections, ["`a`)", "`b`)"]);
+    Ok(())
+}

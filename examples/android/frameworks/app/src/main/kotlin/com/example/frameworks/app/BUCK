@@ -1,0 +1,24 @@
+oncall("build_infra")
+
+android_library(
+    name = "app",
+    srcs = glob(["*.kt"]),
+    language = "KOTLIN",
+    visibility = ["PUBLIC"],
+    deps = [
+        "//dagger:dagger",
+        "//desugaring:desugaring",
+        "//hilt:hilt",
+        "//javaprocessors:javaprocessors",
+        "//kapt:kapt",
+        "//libs/androidx/activity/activity:activity",
+        "//libs/androidx/room/room-runtime:room-runtime",
+        "//libs/com/squareup/moshi/moshi:moshi",
+        "//libs/org/jetbrains/kotlinx/kotlinx-serialization-json:kotlinx-serialization-json",
+        "//moshi:moshi",
+        "//parcelize:parcelize",
+        "//room:room",
+        "//serialization:serialization",
+        "//viewbinding:viewbinding",
+    ],
+)

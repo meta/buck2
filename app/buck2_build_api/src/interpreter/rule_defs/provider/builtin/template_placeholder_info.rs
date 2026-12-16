@@ -16,14 +16,14 @@ use buck2_hash::BuckMutInsertionMap;
 use either::Either;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
+use starlark::values::EmptyDict;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::StarlarkPagable;
 use starlark::values::StringValue;
 use starlark::values::Trace;
-use starlark::values::Value;
 use starlark::values::ValueOf;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::string::StarlarkStr;
 
 use crate as buck2_build_api;
@@ -62,20 +62,20 @@ use crate::interpreter::rule_defs::cmd_args::value::CommandLineArg;
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub struct TemplatePlaceholderInfo<'v> {
-    unkeyed_variables: ValueOf<'v, DictType<StarlarkStr, StarlarkCmdArgsLike>>,
+    unkeyed_variables: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
     keyed_variables: ValueOf<
         'v,
-        DictType<
+        StarlarkDict<
+            'v,
             StarlarkStr,
-            Either<StarlarkCmdArgsLike, DictType<StarlarkStr, StarlarkCmdArgsLike>>,
+            Either<StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>, StarlarkCmdArgsLike>,
         >,
     >,
 }
 
 fn collect_variables<'v>(
-    variables: ValueOf<'v, DictType<StarlarkStr, StarlarkCmdArgsLike>>,
+    variables: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
 ) -> buck2_error::Result<BuckMutInsertionMap<StringValue<'v>, CommandLineArg<'v>>> {
     variables
         .iter()
@@ -106,8 +106,8 @@ impl<'v> TemplatePlaceholderInfo<'v> {
             .map(|entry| {
                 let (k, v) = entry?;
                 let v = match v.split()? {
-                    Either::Left(arg) => Either::Left(arg),
-                    Either::Right(dict) => Either::Right(collect_variables(dict)?),
+                    Either::Left(dict) => Either::Right(collect_variables(dict)?),
+                    Either::Right(arg) => Either::Left(arg),
                 };
                 Ok((k, v))
             })
@@ -118,14 +118,16 @@ impl<'v> TemplatePlaceholderInfo<'v> {
 #[starlark_module]
 fn template_placeholder_info_creator(builder: &mut GlobalsBuilder) {
     fn TemplatePlaceholderInfo<'v>(
-        #[starlark(default = ValueOf::new_unchecked(Value::new_empty_dict()))]
-        unkeyed_variables: ValueOf<'v, DictType<StarlarkStr, StarlarkCmdArgsLike>>,
-        #[starlark(default = ValueOf::new_unchecked(Value::new_empty_dict()))]
-        keyed_variables: ValueOf<
+        #[starlark(default = EmptyDict)] unkeyed_variables: ValueOf<
             'v,
-            DictType<
+            StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>,
+        >,
+        #[starlark(default = EmptyDict)] keyed_variables: ValueOf<
+            'v,
+            StarlarkDict<
+                'v,
                 StarlarkStr,
-                Either<StarlarkCmdArgsLike, DictType<StarlarkStr, StarlarkCmdArgsLike>>,
+                Either<StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>, StarlarkCmdArgsLike>,
             >,
         >,
         heap: Heap<'v>,

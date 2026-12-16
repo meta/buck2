@@ -14,7 +14,7 @@
 load("@prelude//:platform_exe_constants.bzl", "SUPPORTED_OSES")
 load("@prelude//cxx:cxx_toolchain_types.bzl", _RuntimeDependencyHandling = "RuntimeDependencyHandling")
 
-def validate_uri(_s):
+def validate_uri(_s: str) -> bool:
     return True
 
 AbiGenerationMode = ["class", "source", "source_only", "none"]
@@ -65,12 +65,12 @@ UnusedDependenciesAction = ["unknown", "fail", "warn", "ignore", "unrecognized"]
 
 RuntimeDependencyHandling = _RuntimeDependencyHandling.values()
 
-def _name_arg(name_type):
+def _name_arg(name_type: Attr) -> dict[str, Attr]:
     return {
         "name": name_type,
     }
 
-def _deps_query_arg():
+def _deps_query_arg() -> dict[str, Attr]:
     return {
         "deps_query": attrs.option(
             attrs.query(),
@@ -100,7 +100,7 @@ def _deps_query_arg():
         ),
     }
 
-def _provided_deps_query_arg():
+def _provided_deps_query_arg() -> dict[str, Attr]:
     return {
         "provided_deps_query": attrs.option(
             attrs.query(),
@@ -113,7 +113,7 @@ def _provided_deps_query_arg():
         ),
     }
 
-def _labels_arg():
+def _labels_arg() -> dict[str, Attr]:
     return {
         "labels": attrs.list(
             attrs.string(),
@@ -125,22 +125,22 @@ def _labels_arg():
         ),
     }
 
-def _visibility_arg(visibility_type):
+def _visibility_arg(visibility_type: Attr) -> dict[str, Attr]:
     return {
         "visibility": visibility_type,
     }
 
-def _tests_arg(tests_type):
+def _tests_arg(tests_type: Attr) -> dict[str, Attr]:
     return {
         "tests": tests_type,
     }
 
-def _tests_apple_arg(tests_type):
+def _tests_apple_arg(tests_type: Attr) -> dict[str, Attr]:
     return {
         "tests": tests_type,
     }
 
-def _test_label_arg():
+def _test_label_arg() -> dict[str, Attr]:
     return {
         "labels": attrs.list(
             attrs.string(),
@@ -156,12 +156,12 @@ def _test_label_arg():
         ),
     }
 
-def _run_test_separately_arg(run_test_separately_type):
+def _run_test_separately_arg(run_test_separately_type: Attr) -> dict[str, Attr]:
     return {
         "run_test_separately": run_test_separately_type,
     }
 
-def _test_rule_timeout_ms():
+def _test_rule_timeout_ms() -> dict[str, Attr]:
     return {
         "test_rule_timeout_ms": attrs.option(
             attrs.int(),
@@ -181,7 +181,7 @@ def _target_os_type_arg() -> Attr:
 def _exec_os_type_arg() -> Attr:
     return attrs.default_only(attrs.exec_dep(default = "prelude//os_lookup/targets:os_lookup"))
 
-def _allow_cache_upload_arg():
+def _allow_cache_upload_arg() -> dict[str, Attr]:
     return {
         "allow_cache_upload": attrs.option(
             attrs.bool(),
@@ -195,7 +195,7 @@ def _allow_cache_upload_arg():
         ),
     }
 
-def _inject_test_env_arg():
+def _inject_test_env_arg() -> dict[str, Attr]:
     return {
         # NOTE: We make this a `dep` not an `exec_dep` even though we'll execute
         # it, because it needs to execute in the same platform as the test itself
@@ -204,7 +204,7 @@ def _inject_test_env_arg():
         "_inject_test_env": attrs.default_only(attrs.dep(default = "prelude//test/tools:inject_test_env")),
     }
 
-def _has_content_based_path_attr():
+def _has_content_based_path_attr() -> dict[str, Attr]:
     return {
         "has_content_based_path": attrs.bool(
             default = select({
@@ -216,7 +216,7 @@ def _has_content_based_path_attr():
         ),
     }
 
-def _optional_has_content_based_path_attr():
+def _optional_has_content_based_path_attr() -> dict[str, Attr]:
     return {
         "has_content_based_path": attrs.option(
             attrs.bool(),
@@ -229,7 +229,7 @@ def _optional_has_content_based_path_attr():
         ),
     }
 
-def _licenses_arg():
+def _licenses_arg() -> dict[str, Attr]:
     return {
         "licenses": attrs.list(
             attrs.source(),
@@ -241,7 +241,7 @@ def _licenses_arg():
         ),
     }
 
-def _contacts_arg():
+def _contacts_arg() -> dict[str, Attr]:
     return {
         "contacts": attrs.list(
             attrs.string(),

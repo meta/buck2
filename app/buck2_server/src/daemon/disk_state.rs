@@ -21,8 +21,7 @@ use buck2_error::BuckErrorOptionContext;
 use buck2_events::daemon_id::DaemonId;
 use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::execute::blocking::BlockingExecutor;
-use buck2_execute_impl::materializers::deferred::DeferredMaterializerConfigs;
-use buck2_execute_impl::materializers::deferred::clean_stale::DEFAULT_CLEAN_STALE_TTL_DAYS;
+use buck2_execute_impl::materializers::v2::clean_stale_policy::DEFAULT_CLEAN_STALE_TTL_DAYS;
 use buck2_execute_impl::sqlite::dep_file_state_db::DEP_FILE_DB_SCHEMA_VERSION;
 use buck2_execute_impl::sqlite::dep_file_state_db::DepFileStateSqliteDb;
 use buck2_execute_impl::sqlite::incremental_state_db::INCREMENTAL_DB_SCHEMA_VERSION;
@@ -64,7 +63,7 @@ fn sqlite_db_setup_metadata_and_versions(
     root_config: &LegacyBuckConfig,
     schema_version: String,
     version_config: &str,
-    deferred_materializer_config: Option<&DeferredMaterializerConfigs>,
+    defer_write_actions: Option<bool>,
     daemon_id: &DaemonId,
 ) -> buck2_error::Result<(
     IntentionallyStdHashMap<String, String>,
@@ -75,10 +74,13 @@ fn sqlite_db_setup_metadata_and_versions(
     let mut versions =
         IntentionallyStdHashMap::from([("schema_version".to_owned(), schema_version)]);
 
-    if let Some(config) = deferred_materializer_config {
+    // The materializer's state does not depend on this any more. It stays among the versions so
+    // that the state daemons have on disk stays valid; drop it with the next bump of
+    // `MATERIALIZER_DB_SCHEMA_VERSION`.
+    if let Some(defer_write_actions) = defer_write_actions {
         versions.insert(
             "defer_write_actions".to_owned(),
-            config.defer_write_actions.to_string(),
+            defer_write_actions.to_string(),
         );
     }
 
@@ -97,7 +99,7 @@ pub(crate) async fn maybe_initialize_materializer_sqlite_db(
     paths: &LeasedTenantPaths,
     io_executor: Arc<dyn BlockingExecutor>,
     root_config: &LegacyBuckConfig,
-    deferred_materializer_configs: &DeferredMaterializerConfigs,
+    defer_write_actions: bool,
     digest_config: DigestConfig,
     init_ctx: &TenantStateInitPreferences,
     daemon_id: &DaemonId,
@@ -119,7 +121,7 @@ pub(crate) async fn maybe_initialize_materializer_sqlite_db(
         root_config,
         MATERIALIZER_DB_SCHEMA_VERSION.to_string(),
         "sqlite_materializer_state_version",
-        Some(deferred_materializer_configs),
+        Some(defer_write_actions),
         daemon_id,
     )?;
 
@@ -201,8 +203,8 @@ pub(crate) async fn maybe_initialize_dep_file_sqlite_db(
 ) -> buck2_error::Result<Option<DepFileStateSqliteDb>> {
     // Opt-in (Phase 1), enabled with `buck2.sqlite_dep_file_state = true` -- but only meaningful with
     // the materializer state db. A cross-restart hit vouches for its outputs through what the
-    // materializer reloaded from sqlite: the deferred core re-declares them at their paths, the
-    // disk-state core takes a locally made output out of the tracked path holding it. Without
+    // materializer reloaded from sqlite: a locally made output is taken out of the tracked path
+    // holding it. Without
     // `sqlite_materializer_state` that state is empty post-restart, so a reloaded entry could hit
     // only on CAS content and persisting local entries would be pure overhead.
     let requested = root_config

@@ -21,7 +21,6 @@
 use dupe::Dupe;
 
 use crate::environment::GlobalsBuilder;
-use crate::values::namespace::globals::register_namespace;
 
 pub(crate) mod breakpoint;
 pub(crate) mod call_stack;
@@ -36,8 +35,9 @@ pub use extra::PrintHandler;
 use crate::stdlib::funcs::globals::register_globals;
 use crate::stdlib::internal::register_internal;
 use crate::values::enumeration::globals::register_enum;
+use crate::values::namespace::value::Namespace;
 use crate::values::record::globals::register_record;
-use crate::values::structs::structs::register_struct;
+use crate::values::structs::value::Struct;
 use crate::values::types::set::set::register_set;
 use crate::values::typing;
 
@@ -131,8 +131,8 @@ impl LibraryExtension {
     pub fn add(self, builder: &mut GlobalsBuilder) {
         use LibraryExtension::*;
         match self {
-            StructType => register_struct(builder),
-            NamespaceType => register_namespace(builder),
+            StructType => builder.type_symbol::<Struct>(),
+            NamespaceType => builder.type_symbol::<Namespace>(),
             RecordType => register_record(builder),
             EnumType => register_enum(builder),
             SetType => register_set(builder),
@@ -169,15 +169,13 @@ mod tests {
     use crate::any::ProvidesStaticType;
     use crate::assert::Assert;
     use crate::environment::GlobalsBuilder;
-    use crate::environment::Methods;
-    use crate::environment::MethodsBuilder;
     use crate::starlark_simple_value;
     use crate::values::Heap;
     use crate::values::StarlarkValue;
     use crate::values::UnpackValue;
     use crate::values::Value;
     use crate::values::ValueOf;
-    use crate::values::ValueTyped;
+    use crate::values::ValueOfAndGet;
     use crate::values::none::NoneType;
 
     #[test]
@@ -210,19 +208,23 @@ mod tests {
         struct Bool2(bool);
         starlark_simple_value!(Bool2);
 
-        starlark::methods_static!(BOOL2_METHODS = methods);
-
         #[starlark_value(type = "bool2")]
         impl<'v> StarlarkValue<'v> for Bool2 {
-            fn get_methods() -> Option<&'static Methods> {
-                Some(BOOL2_METHODS.methods())
-            }
-
-            fn equals(&self, other: Value<'v>) -> crate::Result<bool> {
+            fn equals(this: &Self, other: Value<'v>) -> crate::Result<bool> {
                 match other.downcast_ref::<Bool2>() {
                     None => Ok(false),
-                    Some(v) => Ok(*v == *self),
+                    Some(v) => Ok(*v == *this),
                 }
+            }
+
+            #[starlark(attribute)]
+            fn invert1(this: Bool2, heap: Heap<'v>) -> starlark::Result<ValueOf<'v, Bool2>> {
+                Ok(ValueOf::alloc(heap, Bool2(!this.0)))
+            }
+
+            #[starlark(method)]
+            fn invert2(this: Bool2, heap: Heap<'v>) -> anyhow::Result<ValueOf<'v, Bool2>> {
+                Ok(ValueOf::alloc(heap, Bool2(!this.0)))
             }
         }
 
@@ -230,11 +232,8 @@ mod tests {
             type Type = Self;
             type Error = Infallible;
 
-            fn unpack(
-                _value: ValueOf<'v, Self>,
-                get: ValueTyped<'v, Self>,
-            ) -> Result<Self, Infallible> {
-                Ok(*get.as_ref())
+            fn unpack(read: ValueOfAndGet<'v, Self>) -> Result<Self, Infallible> {
+                Ok(*read.get().as_ref())
             }
         }
 
@@ -242,18 +241,6 @@ mod tests {
         fn globals(builder: &mut GlobalsBuilder) {
             const True2: Bool2 = Bool2(true);
             const False2: Bool2 = Bool2(false);
-        }
-
-        #[starlark_module]
-        fn methods(builder: &mut MethodsBuilder) {
-            #[starlark(attribute)]
-            fn invert1<'v>(this: Bool2, heap: Heap<'v>) -> starlark::Result<ValueOf<'v, Bool2>> {
-                Ok(ValueOf::alloc(heap, Bool2(!this.0)))
-            }
-
-            fn invert2<'v>(this: Bool2, heap: Heap<'v>) -> anyhow::Result<ValueOf<'v, Bool2>> {
-                Ok(ValueOf::alloc(heap, Bool2(!this.0)))
-            }
         }
 
         let mut a = Assert::new();

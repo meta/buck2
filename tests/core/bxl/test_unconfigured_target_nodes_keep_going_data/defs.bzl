@@ -11,8 +11,27 @@ def _library_impl(_ctx):
 
 _library = rule(
     impl = _library_impl,
+    attrs = {
+        "labels": attrs.list(attrs.string(), default = ["default"]),
+        "mapping": attrs.dict(attrs.string(), attrs.string(), default = {}),
+    },
+)
+
+_go_library = rule(
+    impl = _library_impl,
     attrs = {},
 )
+
+_alias = rule(
+    impl = _library_impl,
+    attrs = {"actual": attrs.dep()},
+)
+
+def go_library(name):
+    return _go_library(name = name)
+
+def alias_fixture(name, actual):
+    return _alias(name = name, actual = actual)
 
 def library(name, success = True, **kwargs):
     if not success:

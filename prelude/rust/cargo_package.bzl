@@ -134,6 +134,15 @@ def apply_platform_attrs_for_buildscript_build(platform_attrs, universal_attrs):
         ),
     )
 
+def _env_to_compile_env(kwargs):
+    """Passes Reindeer's `env`, which is the crate's rustc environment, as `compile_env`."""
+    env = kwargs.pop("env", None)
+    if env != None:
+        if kwargs.get("compile_env") != None:
+            fail("Cannot combine `env` with `compile_env`: set the variables in `compile_env`")
+        kwargs["compile_env"] = env
+    return kwargs
+
 def _cargo_rust_binary(name, crate = None, platform = {}, **kwargs):
     """
     Build a third-party rust binary for reindeer, suppressing lints.
@@ -143,6 +152,7 @@ def _cargo_rust_binary(name, crate = None, platform = {}, **kwargs):
         kwargs = apply_platform_attrs_for_buildscript_build(platform, kwargs)
     else:
         kwargs = apply_platform_attrs(platform, kwargs)
+    kwargs = _env_to_compile_env(kwargs)
 
     rustc_flags = kwargs.get("rustc_flags", [])
     kwargs["rustc_flags"] = ["--cap-lints=allow"] + rustc_flags
@@ -155,6 +165,7 @@ def _cargo_rust_library(name, platform = {}, **kwargs):
     """
 
     kwargs = apply_platform_attrs(platform, kwargs)
+    kwargs = _env_to_compile_env(kwargs)
 
     rustc_flags = kwargs.get("rustc_flags", [])
     kwargs["rustc_flags"] = ["--cap-lints=allow"] + rustc_flags

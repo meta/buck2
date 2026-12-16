@@ -11,6 +11,9 @@
 // Eden's Thrift API does sometime want &Vec<...>.
 #![allow(clippy::useless_vec)]
 
+use std::future::Future;
+use std::sync::Arc;
+
 use allocative::Allocative;
 use async_trait::async_trait;
 use buck2_common::cas_digest::CasDigestConfig;
@@ -39,25 +42,36 @@ use buck2_error::ErrorTag;
 use buck2_fs::paths::file_name::FileNameBuf;
 use compact_str::CompactString;
 use dupe::Dupe;
+use edenfs::DirListAttributeDataOrError;
 use edenfs::FileAttributes;
 use edenfs::GetAttributesFromFilesParams;
 use edenfs::GetFileContentRequest;
 use edenfs::MountId;
 use edenfs::ReaddirParams;
+use edenfs::ReaddirResult;
 use edenfs::ScmBlobOrError;
 use edenfs::SourceControlType;
 use edenfs::SyncBehavior;
 use edenfs::SynchronizeWorkingCopyParams;
 use fbinit::FacebookInit;
+use futures::StreamExt;
+use futures::channel::oneshot;
+use futures::stream::poll_fn;
+use tokio::sync::mpsc;
 
 use crate::connection::EdenConnectionManager;
 use crate::error::EdenDataIntoResult;
 use crate::error::EdenError;
 use crate::semaphore::buck2_default;
 
+type ReadDirReply = (DirListAttributeDataOrError, usize);
+type ReadDirRequest = (IProjectRelativePath, oneshot::Sender<ReadDirReply>);
+
 #[derive(Allocative)]
 pub struct EdenIoProvider {
-    manager: EdenConnectionManager,
+    manager: Arc<EdenConnectionManager>,
+    #[allocative(skip)]
+    readdir_batcher: mpsc::Sender<ReadDirRequest>,
     fs: FsIoProvider,
     digest: Digest,
     use_eden_thrift_read: bool,
@@ -124,8 +138,11 @@ impl EdenIoProvider {
 
         manager.capture_identity().await;
 
+        let manager = Arc::new(manager);
+        let readdir_batcher = Self::batch_readdir(manager.dupe());
         Ok(Some(Self {
             manager,
+            readdir_batcher,
             fs: FsIoProvider::new(fs.dupe(), cas_digest_config, true),
             digest,
             use_eden_thrift_read,
@@ -263,35 +280,104 @@ impl EdenIoProvider {
         }
     }
 
+    fn readdir_params<'a>(
+        manager: &EdenConnectionManager,
+        paths: impl IntoIterator<Item = &'a IProjectRelativePath>,
+    ) -> ReaddirParams {
+        ReaddirParams {
+            mountPoint: manager.get_mount_point(),
+            directoryPaths: manager
+                .project_path_list_as_eden_path_list(paths.into_iter().map(|path| path.as_ref())),
+            requestedAttributes: i64::from(i32::from(FileAttributes::SOURCE_CONTROL_TYPE)),
+            sync: no_sync(),
+            ..Default::default()
+        }
+    }
+
+    fn batch_readdir(manager: Arc<EdenConnectionManager>) -> mpsc::Sender<ReadDirRequest> {
+        const BATCH_SIZE: usize = 32;
+        const CONCURRENT_BATCHES: usize = 64;
+        let (tx, mut rx) = mpsc::channel(BATCH_SIZE * CONCURRENT_BATCHES);
+        tokio::spawn(
+            poll_fn(move |cx| rx.poll_recv(cx))
+                .ready_chunks(BATCH_SIZE)
+                .for_each_concurrent(CONCURRENT_BATCHES, move |batch| {
+                    let manager = manager.dupe();
+                    async move {
+                        Self::complete_readdir_batch(batch, |batch| {
+                            let params =
+                                Self::readdir_params(&manager, batch.iter().map(|(path, _)| path));
+                            async move {
+                                Ok(manager
+                                    .with_eden_and_retries(|eden| eden.readdir(&params))
+                                    .await?)
+                            }
+                        })
+                        .await;
+                    }
+                }),
+        );
+        tx
+    }
+
+    async fn complete_readdir_batch<F>(
+        mut batch: Vec<ReadDirRequest>,
+        request: impl FnOnce(&[ReadDirRequest]) -> F,
+    ) where
+        F: Future<Output = buck2_error::Result<(ReaddirResult, usize)>>,
+    {
+        batch.retain(|(_, reply)| !reply.is_canceled());
+        if batch.len() < 2 {
+            return;
+        }
+        let request = request(&batch);
+        let result = tokio::select! {
+            biased;
+            () = async {
+                for (_, reply) in &mut batch {
+                    reply.cancellation().await;
+                }
+            } => return,
+            result = request => result,
+        };
+        if let Ok((result, retries)) = result
+            && result.dirLists.len() == batch.len()
+        {
+            for ((_, reply), entry) in batch.into_iter().zip(result.dirLists) {
+                drop(reply.send((entry, retries)));
+            }
+        }
+    }
+
     async fn read_dir_impl(
         &self,
         path: IProjectRelativePath,
     ) -> buck2_error::Result<ReadDirOutcome> {
         let _guard = IoCounterKey::ReadDirEden.guard();
-
-        let requested_attributes = i64::from(i32::from(FileAttributes::SOURCE_CONTROL_TYPE));
-
-        let params = ReaddirParams {
-            mountPoint: self.manager.get_mount_point(),
-            directoryPaths: self
-                .manager
-                .project_path_list_as_eden_path_list([path.as_ref()]),
-            requestedAttributes: requested_attributes,
-            sync: no_sync(),
-            ..Default::default()
+        tracing::trace!("readdir({})", path);
+        let batched = if let Ok(permit) = self.readdir_batcher.reserve().await {
+            let (send, receive) = oneshot::channel();
+            permit.send((path, send));
+            receive.await.ok()
+        } else {
+            None
         };
-
-        let res = self
-            .manager
-            .with_eden(|eden| {
-                tracing::trace!("readdir({})", path);
-                eden.readdir(&params)
-            })
-            .await?
-            .dirLists
-            .into_iter()
-            .next()
-            .internal_error("Eden did not return a directory result")?;
+        let res = match batched {
+            Some((result, retries)) => {
+                EdenConnectionManager::report_retries(retries);
+                result
+            }
+            None => {
+                let params = Self::readdir_params(&self.manager, [&path]);
+                self.manager
+                    .with_eden(|eden| eden.readdir(&params))
+                    .await?
+                    .dirLists
+                    .into_iter()
+                    .next()
+                    .internal_error("Eden did not return a directory result")?
+            }
+        };
 
         let data = match res {
             edenfs::DirListAttributeDataOrError::dirListAttributeData(data) => data,
@@ -547,5 +633,49 @@ fn no_sync() -> SyncBehavior {
     SyncBehavior {
         syncTimeoutSeconds: Some(0),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Pending;
+    use std::future::pending;
+
+    use buck2_core::fs::i_project_rel_path::IProjectRelativePath;
+    use futures::channel::oneshot;
+
+    use super::EdenIoProvider;
+
+    #[tokio::test]
+    async fn readdir_batch_cancels_after_the_last_reader_leaves() {
+        let (first_reply, first_reader) = oneshot::channel();
+        let (last_reply, last_reader) = oneshot::channel();
+        let path = IProjectRelativePath::empty();
+        let batch = EdenIoProvider::complete_readdir_batch(
+            vec![(path, first_reply), (path, last_reply)],
+            |_| pending(),
+        );
+        futures::pin_mut!(batch);
+
+        assert!(futures::poll!(batch.as_mut()).is_pending());
+        drop(first_reader);
+        assert!(futures::poll!(batch.as_mut()).is_pending());
+        drop(last_reader);
+        assert!(futures::poll!(batch.as_mut()).is_ready());
+    }
+
+    #[tokio::test]
+    async fn readdir_batch_hands_a_single_remaining_request_back_to_its_reader() {
+        let (canceled_reply, canceled_reader) = oneshot::channel();
+        let (reply, reader) = oneshot::channel();
+        let path = IProjectRelativePath::empty();
+        drop(canceled_reader);
+        EdenIoProvider::complete_readdir_batch(
+            vec![(path, canceled_reply), (path, reply)],
+            |_| -> Pending<_> { panic!("the worker should hand off the single request") },
+        )
+        .await;
+
+        assert!(reader.await.is_err());
     }
 }

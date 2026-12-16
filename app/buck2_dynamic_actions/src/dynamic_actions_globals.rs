@@ -23,9 +23,9 @@ use starlark::util::ArcStr;
 use starlark::values::Heap;
 use starlark::values::StarlarkTypeExpr;
 use starlark::values::ValueOf;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::string::StarlarkStr;
-use starlark::values::typing::StarlarkCallableChecked;
+use starlark::values::typing::StarlarkCallable;
 
 use crate::attrs::DynamicAttrType;
 use crate::attrs_starlark::StarlarkDynamicAttrType;
@@ -35,18 +35,17 @@ use crate::dynamic_actions_callable::DynamicActionsCallableView;
 use crate::dynamic_actions_callable::DynamicActionsCallbackParam;
 use crate::dynamic_actions_callable::DynamicActionsCallbackParamSpec;
 use crate::dynamic_actions_callable::DynamicActionsCallbackReturnType;
-use crate::dynamic_actions_callable::FrozenStarlarkDynamicActionsCallable;
 use crate::dynamic_actions_callable::P_ACTIONS;
 
 pub fn new_dynamic_actions_callable<'v>(
-    r#impl: StarlarkCallableChecked<
+    r#impl: ValueOf<
         'v,
-        DynamicActionsCallbackParamSpec,
-        DynamicActionsCallbackReturnType,
+        StarlarkCallable<DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
     >,
-    attrs: ValueOf<'v, DictType<StarlarkStr, StarlarkDynamicAttrType<'v>>>,
+    attrs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkDynamicAttrType<'v>>>,
     callback_param: &DynamicActionsCallbackParam,
 ) -> buck2_error::Result<DynamicActionsCallable<'v>> {
+    r#impl.check_signature()?;
     if attrs.dict().get_str(callback_param.name.as_str()).is_some() {
         return Err(buck2_error!(
             buck2_error::ErrorTag::Input,
@@ -92,17 +91,13 @@ pub fn new_dynamic_actions_callable<'v>(
 
     Ok(DynamicActionsCallable {
         self_ty: callable_ty,
-        implementation: r#impl.to_unchecked(),
+        implementation: r#impl,
         name: OnceCell::new(),
         attrs,
     })
 }
 
 #[starlark_module]
-#[starlark_types(
-    StarlarkDynamicActions<'_> as DynamicActions,
-    FrozenStarlarkDynamicActionsCallable<'_> as DynamicActionsCallable
-)]
 pub fn register_dynamic_actions(globals: &mut GlobalsBuilder) {
     /// Create new dynamic action callable. Returned object will be callable,
     /// and the result of calling it can be passed to `ctx.actions.dynamic_output_new`.
@@ -112,17 +107,19 @@ pub fn register_dynamic_actions(globals: &mut GlobalsBuilder) {
     /// and [`bxl.dynamic_actions`](../bxl/#dynamic_actions)
     /// where it is [`bxl_ctx: bxl.Context`](../bxl/Context).
     fn dynamic_actions<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallableChecked<
+        #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            DynamicActionsCallbackParamSpec,
-            DynamicActionsCallbackReturnType,
+            StarlarkCallable<DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
         >,
         #[starlark(require = named)] attrs: ValueOf<
             'v,
-            DictType<StarlarkStr, StarlarkDynamicAttrType<'v>>,
+            StarlarkDict<'v, StarlarkStr, StarlarkDynamicAttrType<'v>>,
         >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, DynamicActionsCallableView<'v>>> {
         Ok(heap.alloc(new_dynamic_actions_callable(r#impl, attrs, &P_ACTIONS)?))
     }
+
+    globals.type_symbol_as::<StarlarkDynamicActions>("DynamicActions");
+    globals.type_symbol_as::<DynamicActionsCallableView>("DynamicActionsCallable");
 }

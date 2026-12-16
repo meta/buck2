@@ -221,10 +221,6 @@ impl PromiseArtifact {
     pub fn id(&self) -> &PromiseArtifactId {
         &self.id
     }
-
-    pub fn owner(&self) -> &BaseDeferredKey {
-        &self.id.owner
-    }
 }
 
 impl Display for PromiseArtifact {

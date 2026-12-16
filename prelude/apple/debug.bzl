@@ -39,6 +39,25 @@ AppleDebuggableInfo = provider(
         "dsyms": provider_field(list[Artifact]),
         # In the case of b above, contains the map of library target to artifacts, else None
         "filtered_map": provider_field([dict[Label, list[Artifact]], None], default = None),
+        # The dSYMs `[focused-debug]` lists and their selective metadata, when this
+        # bundle or a bundle it contains has selective debugging that only applies
+        # to `[focused-debug]`: the focused dSYMs, or those of `dsyms` for a binary
+        # without any (e.g. a universal binary, or the binary of a bundle without
+        # `focused_debug_only`).
+        "focused_dsyms": provider_field(list[Artifact] | None, default = None),
+        "focused_selective_metadata": provider_field(list[AppleSelectiveDebuggableMetadata] | None, default = None),
+        # The debug info with nothing filtered out, set with `full_dsyms`.
+        "full_debug_info_tset": provider_field(ArtifactTSet | None, default = None),
+        # The dSYMs with all the debug info, when `dsyms` only have the debug info
+        # of the selected targets (selective debugging with the `dsym_allowlist`
+        # strategy, which leaves the binaries untouched), else `None`.
+        "full_dsyms": provider_field(list[Artifact] | None, default = None),
+        # A binary of this bundle, or of a bundle it contains, has no dSYM with all
+        # its debug info: selective debugging scrubbed it.
+        "has_only_selected_dsyms": provider_field(bool, default = False),
+        # The SDKs and Swift resource directories of the binaries of a bundle and
+        # of the bundles it contains, for the debug support files.
+        "sdk_debug_info_tset": provider_field(ArtifactTSet | None, default = None),
         "selective_metadata": provider_field(list[AppleSelectiveDebuggableMetadata], default = []),
     },
 )

@@ -8,18 +8,18 @@
  * above-listed licenses.
  */
 
-//! `clean --stale` and the scratch sweep for the disk-state core.
+//! `clean --stale` and the scratch sweep.
 //!
-//! A run scans buck-out against a snapshot of the tracked roots and classifies what it finds the
-//! way the deferred core does; that core's `clean_stale` module owns the policy, which roots are
-//! stale, what the low-disk mode promotes, what the stats and the result say, and this one only
-//! feeds it. What it decides to delete, it deletes under write holds the tree grants only if the
+//! A run scans buck-out against a snapshot of the tracked roots and classifies what it finds.
+//! `clean_stale_policy` owns the policy, which roots are stale, what the low-disk mode promotes,
+//! what the stats and the result say, and this module only feeds it. What it decides to delete,
+//! it deletes under write holds the tree grants only if the
 //! path is still what the scan saw and nobody holds or awaits it. The cleaner never waits for a
 //! lease and never gets ahead of a request that does, so it is no party to any wait, and it
 //! cannot delete an output an action is producing, which is write-held.
 //!
 //! "Active" is what this daemon has read or written: a root whose access time is at or after the
-//! daemon's start. That is what the deferred core's `active` flag comes to, and it is what keeps
+//! daemon's start. That is what keeps
 //! the outputs of the running build from a `clean --stale` issued against it. Active roots go
 //! only under the adaptive low-disk policy's escalation, and only when their content can come
 //! back: from the CAS, when every file's recorded expiry outlasts the refresher's next pass, or
@@ -62,48 +62,46 @@ use jiff::SignedDuration;
 use jiff::Timestamp;
 use parking_lot::Mutex;
 
-use crate::materializers::deferred::BackgroundCleanupGate;
-use crate::materializers::deferred::DeferredMaterializerConfigs;
-use crate::materializers::deferred::artifact_tree::ArtifactClassification;
-use crate::materializers::deferred::artifact_tree::UnmaterializationEligibility;
-use crate::materializers::deferred::artifact_tree::UnmaterializationIneligibilityReason;
-use crate::materializers::deferred::artifact_tree::UnmaterializationIneligibleArtifact;
-use crate::materializers::deferred::clean_stale::AdaptiveRounds;
-use crate::materializers::deferred::clean_stale::CleanDiskSpace;
-use crate::materializers::deferred::clean_stale::CleanFailure;
-use crate::materializers::deferred::clean_stale::CleanFailurePhase;
-use crate::materializers::deferred::clean_stale::CleanOutcome;
-use crate::materializers::deferred::clean_stale::CleanPathOutcome;
-use crate::materializers::deferred::clean_stale::CleanResult;
-use crate::materializers::deferred::clean_stale::CleanStaleArtifactsCommand;
-use crate::materializers::deferred::clean_stale::CleanStaleConfig;
-use crate::materializers::deferred::clean_stale::CleanStaleError;
-use crate::materializers::deferred::clean_stale::CleanStaleStatsExt;
-use crate::materializers::deferred::clean_stale::CleanupOrigin;
-use crate::materializers::deferred::clean_stale::FoundPath;
-use crate::materializers::deferred::clean_stale::PendingCleanFailure;
-use crate::materializers::deferred::clean_stale::StaleOrigin;
-use crate::materializers::deferred::clean_stale::TrackedState;
-use crate::materializers::deferred::clean_stale::apply_adaptive_low_disk;
-use crate::materializers::deferred::clean_stale::clean_artifact;
-use crate::materializers::deferred::clean_stale::create_result;
-use crate::materializers::deferred::clean_stale::disk_space_probe_path;
-use crate::materializers::deferred::clean_stale::get_size;
-use crate::materializers::deferred::clean_stale::initial_stats;
-use crate::materializers::deferred::clean_stale::rematerialization_deadline;
-use crate::materializers::deferred::clean_stale::scratch_sweep;
-use crate::materializers::deferred::io_handler::IoHandler;
+use crate::materializers::v2::clean_stale_policy::ARTIFACT_DIRS;
+use crate::materializers::v2::clean_stale_policy::AdaptiveRounds;
+use crate::materializers::v2::clean_stale_policy::CleanDiskSpace;
+use crate::materializers::v2::clean_stale_policy::CleanFailure;
+use crate::materializers::v2::clean_stale_policy::CleanFailurePhase;
+use crate::materializers::v2::clean_stale_policy::CleanOutcome;
+use crate::materializers::v2::clean_stale_policy::CleanPathOutcome;
+use crate::materializers::v2::clean_stale_policy::CleanResult;
+use crate::materializers::v2::clean_stale_policy::CleanStaleArtifactsCommand;
+use crate::materializers::v2::clean_stale_policy::CleanStaleConfig;
+use crate::materializers::v2::clean_stale_policy::CleanStaleError;
+use crate::materializers::v2::clean_stale_policy::CleanStaleStatsExt;
+use crate::materializers::v2::clean_stale_policy::CleanupOrigin;
+use crate::materializers::v2::clean_stale_policy::FoundPath;
+use crate::materializers::v2::clean_stale_policy::PendingCleanFailure;
+use crate::materializers::v2::clean_stale_policy::StaleOrigin;
+use crate::materializers::v2::clean_stale_policy::TrackedState;
+use crate::materializers::v2::clean_stale_policy::UnmaterializationEligibility;
+use crate::materializers::v2::clean_stale_policy::UnmaterializationIneligibilityReason;
+use crate::materializers::v2::clean_stale_policy::UnmaterializationIneligibleArtifact;
+use crate::materializers::v2::clean_stale_policy::apply_adaptive_low_disk;
+use crate::materializers::v2::clean_stale_policy::clean_artifact;
+use crate::materializers::v2::clean_stale_policy::create_result;
+use crate::materializers::v2::clean_stale_policy::disk_space_probe_path;
+use crate::materializers::v2::clean_stale_policy::get_size;
+use crate::materializers::v2::clean_stale_policy::initial_stats;
+use crate::materializers::v2::clean_stale_policy::rematerialization_deadline;
+use crate::materializers::v2::clean_stale_policy::scratch_sweep;
+use crate::materializers::v2::cleanup_gate::BackgroundCleanupGate;
+use crate::materializers::v2::config::MaterializerConfigs;
 use crate::materializers::v2::core::Granted;
 use crate::materializers::v2::core::Sender;
 use crate::materializers::v2::core::Shared;
+use crate::materializers::v2::entry::ArtifactClassification;
 use crate::materializers::v2::entry::DiskEntry;
+use crate::materializers::v2::io_handler::IoHandler;
 use crate::materializers::v2::tree::DiskTree;
 use crate::materializers::v2::tree::Expect;
 use crate::materializers::v2::tree::Lookup;
 use crate::materializers::v2::tree::Tracked;
-
-/// The directories under buck-out that hold artifacts; the scan covers these and nothing else.
-const ARTIFACT_DIRS: &[&str] = &["gen", "gen-anon", "gen-bxl", "art", "art-anon", "art-bxl"];
 
 /// How many paths one message to the processor takes for cleaning.
 const TAKE_BATCH: usize = 512;
@@ -134,7 +132,7 @@ impl<T: IoHandler> Cleaner<T> {
         blocking_executor: Arc<dyn BlockingExecutor>,
         sender: Sender,
         shared: Arc<Shared>,
-        configs: &DeferredMaterializerConfigs,
+        configs: &MaterializerConfigs,
         daemon_dispatcher: EventDispatcher,
         store: &'static BlobStore,
     ) -> Arc<Self> {
@@ -145,9 +143,7 @@ impl<T: IoHandler> Cleaner<T> {
             sender,
             shared,
             config: configs.clean_stale_config.clone(),
-            // The daemon-wide walk refreshes CAS TTLs under this core whatever
-            // `buck2.ttl_refresh_enabled` says of the deferred core's own refresher.
-            rematerialization_ttl: SignedDuration::try_from(configs.ttl_refresh.frequency).ok(),
+            rematerialization_ttl: SignedDuration::try_from(configs.ttl_refresh_frequency).ok(),
             buck_out_abs_path,
             daemon_dispatcher,
             started: Timestamp::now(),
@@ -238,7 +234,7 @@ impl<T: IoHandler> Cleaner<T> {
         observer
     }
 
-    /// One run, reported the way the deferred core reports its runs. The run owns everything it
+    /// One run, with its result event. The run owns everything it
     /// touches, the cleaner included, which is what lets it be spawned or awaited from anywhere.
     fn run(
         self: &Arc<Self>,
@@ -876,7 +872,7 @@ struct Rules {
 
 impl Rules {
     /// A tracked root as the policy sees it. `sized` is false for the tracked-only scan, which
-    /// reports no sizes, like the deferred core's.
+    /// reports no sizes.
     fn classify(
         &self,
         path: ProjectRelativePathBuf,
@@ -1001,7 +997,7 @@ impl<T: IoHandler> Scan<T> {
     ) {
         let mut found = Vec::new();
         let mut stats = ScanStats::default();
-        // Sizes are counted with the deferred core's helper, which keeps its own counters.
+        // `get_size` counts what it cannot read in the stats it is given.
         let mut size_stats = CleanStaleStats::default();
         let mut error = None;
         for dir in dirs {

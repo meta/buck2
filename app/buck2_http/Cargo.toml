@@ -33,6 +33,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 httptest.workspace = true
+rcgen.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 hyperlocal.workspace = true

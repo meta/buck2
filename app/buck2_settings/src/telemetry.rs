@@ -101,15 +101,12 @@ mod tests {
             empty.json
         );
 
-        let changed = resolve_setting_flags(vec![table(
-            "[analysis]\nrecord_requested_anon_targets = false",
-        )])?
-        .snapshot();
+        let changed =
+            resolve_setting_flags(vec![table("[hydration]\npage_out_min_free_disk_gb = 50")])?
+                .snapshot();
         assert_ne!(changed.hash, empty.hash);
         assert!(
-            changed
-                .json
-                .contains("\"record_requested_anon_targets\":false"),
+            changed.json.contains("\"page_out_min_free_disk_gb\":50"),
             "{}",
             changed.json
         );

@@ -61,6 +61,19 @@ def _add_source_identity_aliases(entries: dict[str, dict[str, str]]) -> None:
         entries.setdefault(identity, {"className": identity, "srcPath": source_path})
 
 
+def write_source_jar_entry(
+    sources_jar: zipfile.ZipFile, archive_path: str, source_path: str
+) -> None:
+    entry_info = zipfile.ZipInfo(archive_path, date_time=_FIXED_DATE_TIME)
+    entry_info.compress_type = sources_jar.compression
+    entry_info.create_system = 3  # Unix, for the mode in external_attr.
+    entry_info.external_attr = _FILE_MODE << 16
+    with open(source_path, "rb") as source:
+        entry_info.file_size = os.fstat(source.fileno()).st_size
+        with sources_jar.open(entry_info, "w") as dest:
+            shutil.copyfileobj(source, dest, length=8 * 1024)
+
+
 def write_sources_jar(classes: Iterable[dict[str, str]], output: str) -> None:
     # Several classes can share one source file, so entries are keyed by source path
     # and named after the file rather than the class to avoid source duplication.
@@ -77,14 +90,7 @@ def write_sources_jar(classes: Iterable[dict[str, str]], output: str) -> None:
             archive_path = (
                 package_dir + "/" + source_name if package_dir else source_name
             )
-            entry_info = zipfile.ZipInfo(archive_path, date_time=_FIXED_DATE_TIME)
-            entry_info.compress_type = sources_jar.compression
-            entry_info.create_system = 3  # Unix, for the mode in external_attr.
-            entry_info.external_attr = _FILE_MODE << 16
-            with open(source_path, "rb") as source:
-                entry_info.file_size = os.fstat(source.fileno()).st_size
-                with sources_jar.open(entry_info, "w") as dest:
-                    shutil.copyfileobj(source, dest, length=8 * 1024)
+            write_source_jar_entry(sources_jar, archive_path, source_path)
 
 
 def build_class_entries(

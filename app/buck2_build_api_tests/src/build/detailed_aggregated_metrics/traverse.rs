@@ -121,7 +121,6 @@ mod tests {
                             0,
                             0,
                             None,
-                            Vec::new(),
                             RuleType::Forward,
                         )
                         .expect("test analysis should have valid providers"),
@@ -188,7 +187,7 @@ mod tests {
                     inputs.into_iter().duped().collect(),
                     buck_mut_insertion_set! {output.dupe()},
                     Vec::new(),
-                    Category::new("category".to_owned()).unwrap(),
+                    Category::new("category").unwrap(),
                     Some(format!("id-{idx}")),
                 )),
                 CommandExecutorConfig::testing_local(),

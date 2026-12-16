@@ -53,8 +53,6 @@ use pagable::Pagable;
 use serde::Serialize;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
@@ -67,8 +65,9 @@ use starlark::values::ValueOf;
 use starlark::values::dict::AllocDict;
 use starlark::values::float::StarlarkFloat;
 use starlark::values::list::AllocList;
-use starlark::values::list::ListRef;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::list::StarlarkList;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
+use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
@@ -104,18 +103,8 @@ pub(crate) struct CliArgs {
 starlark_simple_value!(CliArgs);
 
 /// Type of the bxl.CliArgs object returned by methods under [`cli_args`](../cli_args) namespace, e. g. `cli_args.string()`.
-#[starlark_module]
-fn starlark_attribute_methods(builder: &mut MethodsBuilder) {}
-
-starlark::methods_static!(BXL_CLI_ARGS_METHODS = starlark_attribute_methods);
-
 #[starlark_value(type = "bxl.CliArgs")]
-impl<'v> StarlarkValue<'v> for CliArgs {
-    // Used to add type documentation to the generated documentation
-    fn get_methods() -> Option<&'static Methods> {
-        Some(BXL_CLI_ARGS_METHODS.methods())
-    }
-}
+impl<'v> StarlarkValue<'v> for CliArgs {}
 
 impl CliArgs {
     /// Helper to create an attribute from attrs.foo functions
@@ -123,9 +112,9 @@ impl CliArgs {
         default: Option<CliArgValue>,
         doc: &str,
         coercer: CliArgType,
-        short: Option<&str>,
+        short: NoneOr<&str>,
     ) -> buck2_error::Result<Self> {
-        let short = match short {
+        let short = match short.into_option() {
             None => None,
             Some(s) => {
                 if s.len() != 1 {
@@ -489,11 +478,11 @@ impl CliArgType {
                 }
             }
             CliArgType::List(inner) => {
-                let list = ListRef::from_value(value).ok_or_else(|| {
+                let list = StarlarkList::from_value(value).ok_or_else(|| {
                     CliArgError::DefaultValueTypeError(self.dupe(), value.get_type().to_owned())
                 })?;
                 let mut result = vec![];
-                for item in list.iter() {
+                for item in list.values() {
                     result.push(inner.coerce_value(item)?);
                 }
 
@@ -919,12 +908,14 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     /// buck2 bxl //my.bxl:target -- --name foo
     /// ```
     fn string<'v>(
-        default: Option<&str>,
+        #[starlark(default = NoneType)] default: NoneOr<&str>,
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
-        let default = default.map(|s| CliArgValue::String(s.to_owned()));
+        let default = default
+            .into_option()
+            .map(|s| CliArgValue::String(s.to_owned()));
         Ok(ValueOf::alloc(
             heap,
             CliArgs::new(default, doc, CliArgType::string(), short)?,
@@ -953,13 +944,14 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     /// Both invocations above yield `[1, 2, 3]` in `ctx.cli_args.numbers`.
     fn list<'v>(
         #[starlark(require = pos)] inner: ValueOf<'v, CliArgs>,
-        default: Option<Value<'v>>,
+        #[starlark(default = NoneType)] default: NoneOr<Value<'v>>,
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
         let coercer = CliArgType::list(inner.coercer.dupe());
         let default = default
+            .into_option()
             .map(|default| CliArgs::coerce_default(&coercer, default))
             .transpose()?;
         Ok(ValueOf::alloc(
@@ -988,7 +980,7 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     fn bool<'v>(
         #[starlark(default = false)] default: bool,
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
         Ok(ValueOf::alloc(
@@ -1018,14 +1010,19 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     /// buck2 bxl //my.bxl:target -- --count 42
     /// ```
     fn int<'v>(
-        default: Option<BigInt>,
+        #[starlark(default = NoneType)] default: NoneOr<BigInt>,
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
         Ok(ValueOf::alloc(
             heap,
-            CliArgs::new(default.map(CliArgValue::Int), doc, CliArgType::int(), short)?,
+            CliArgs::new(
+                default.into_option().map(CliArgValue::Int),
+                doc,
+                CliArgType::int(),
+                short,
+            )?,
         ))
     }
 
@@ -1045,12 +1042,14 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     /// buck2 bxl //my.bxl:target -- --threshold 3.14
     /// ```
     fn float<'v>(
-        default: Option<StarlarkFloat>,
+        #[starlark(default = NoneType)] default: NoneOr<StarlarkFloat>,
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
-        let default = default.map(|f| CliArgValue::Float(f.0.to_string()));
+        let default = default
+            .into_option()
+            .map(|f| CliArgValue::Float(f.0.to_string()));
         Ok(ValueOf::alloc(
             heap,
             CliArgs::new(default, doc, CliArgType::float(), short)?,
@@ -1077,7 +1076,7 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
         inner: ValueOf<'v, CliArgs>,
         #[starlark(default = "")] doc: &str,
         #[starlark(default = NoneType)] default: Value<'v>,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
         let coercer = CliArgType::option(inner.coercer.dupe());
@@ -1105,10 +1104,10 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     /// buck2 bxl //my.bxl:target -- --mode debug
     /// ```
     fn r#enum<'v>(
-        #[starlark(require = pos)] variants: ValueOf<'v, ListOrTupleType<StarlarkStr>>,
-        default: Option<&str>,
+        #[starlark(require = pos)] variants: ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>,
+        #[starlark(default = NoneType)] default: NoneOr<&str>,
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
         // Value seems to usually be a `[String]`, listing the possible values of the
@@ -1118,7 +1117,7 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
             .try_items::<&str>()
             .map(|s| s.map(str::to_owned))
             .collect::<starlark::Result<_>>()?;
-        let default = match default {
+        let default = match default.into_option() {
             None => None,
             Some(default) if variants.contains(default) => {
                 Some(CliArgValue::String(default.to_owned()))
@@ -1150,7 +1149,7 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     /// ```
     fn target_label<'v>(
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
         Ok(ValueOf::alloc(
@@ -1177,7 +1176,7 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     /// ```
     fn configured_target_label<'v>(
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
         Ok(ValueOf::alloc(
@@ -1205,7 +1204,7 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     /// ```
     fn sub_target<'v>(
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
         Ok(ValueOf::alloc(
@@ -1232,7 +1231,7 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     /// ```
     fn target_expr<'v>(
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
         Ok(ValueOf::alloc(
@@ -1260,7 +1259,7 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     /// ```
     fn configured_target_expr<'v>(
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
         Ok(ValueOf::alloc(
@@ -1287,7 +1286,7 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     /// ```
     fn sub_target_expr<'v>(
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
         Ok(ValueOf::alloc(
@@ -1315,7 +1314,7 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     /// ```
     fn json<'v>(
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
         Ok(ValueOf::alloc(
@@ -1342,7 +1341,7 @@ pub(crate) fn cli_args_module(registry: &mut GlobalsBuilder) {
     /// ```
     fn json_file<'v>(
         #[starlark(default = "")] doc: &str,
-        #[starlark(require = named)] short: Option<&str>,
+        #[starlark(require = named, default = NoneType)] short: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CliArgs>> {
         Ok(ValueOf::alloc(

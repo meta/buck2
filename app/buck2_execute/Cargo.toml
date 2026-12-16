@@ -29,6 +29,7 @@ buck2_hash.workspace = true
 buck2_http.workspace = true
 buck2_miniperf_proto.workspace = true
 buck2_re_configuration.workspace = true
+buck2_sketches.workspace = true
 buck2_util.workspace = true
 buck2_wrapper_common.workspace = true
 bytes.workspace = true

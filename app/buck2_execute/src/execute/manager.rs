@@ -19,6 +19,7 @@ use buck2_core::buck2_env;
 use buck2_events::dispatch::EventDispatcher;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_util::time_span::TimeSpan;
+use dupe::Dupe;
 use futures::future::Future;
 use futures::future::FutureExt;
 
@@ -54,6 +55,11 @@ pub struct CommandExecutionManagerInner {
     pub claim_manager: Box<dyn ClaimManager>,
     pub events: EventDispatcher,
     pub liveliness_observer: Arc<dyn LivelinessObserver>,
+    /// The command's own liveliness, which never comes back once it has ended (a superseded test
+    /// session, a cancelled command). For most executors it is `liveliness_observer`. A hybrid
+    /// local leg's `liveliness_observer` also carries the remote leg's claim guard, which the
+    /// remote leg restores when it fails after claiming, so it is set apart there.
+    pub command_liveliness_observer: Arc<dyn LivelinessObserver>,
     pub intend_to_fallback_on_failure: bool,
     pub execution_kind: Option<CommandExecutionKind>,
     pub was_result_delayed: Arc<AtomicBool>,
@@ -76,6 +82,7 @@ impl CommandExecutionManager {
             inner: Box::new(CommandExecutionManagerInner {
                 claim_manager,
                 events,
+                command_liveliness_observer: liveliness_observer.dupe(),
                 liveliness_observer,
                 intend_to_fallback_on_failure: false,
                 execution_kind: None,
@@ -91,6 +98,7 @@ impl CommandExecutionManager {
             claim_manager,
             events,
             liveliness_observer,
+            command_liveliness_observer: _,
             intend_to_fallback_on_failure: _,
             execution_kind,
             was_result_delayed: _,
@@ -145,6 +153,16 @@ impl CommandExecutionManager {
 
     pub fn with_execution_kind(mut self, execution_kind: CommandExecutionKind) -> Self {
         self.inner.execution_kind = Some(execution_kind);
+        self
+    }
+
+    /// Set the command's own liveliness when it differs from `liveliness_observer` (see
+    /// `CommandExecutionManagerInner::command_liveliness_observer`).
+    pub fn with_command_liveliness_observer(
+        mut self,
+        command_liveliness_observer: Arc<dyn LivelinessObserver>,
+    ) -> Self {
+        self.inner.command_liveliness_observer = command_liveliness_observer;
         self
     }
 

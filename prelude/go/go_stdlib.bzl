@@ -189,6 +189,7 @@ def _build_stdlib_package_impl(
 ) -> list[Provider]:
     result = build_package(
         actions = actions,
+        cgo_gen_dir = actions.declare_output("cgo_gen", dir = True, has_content_based_path = True).as_output(),
         target_label = target_label,
         go_toolchain = go_toolchain,
         cgo_build_context = cgo_build_context,

@@ -16,14 +16,12 @@ use dupe::Dupe;
 use pagable::Pagable;
 
 use crate::configuration::compatibility::IncompatiblePlatformReason;
-use crate::configuration::compatibility::IncompatiblePlatformReasonCause;
 use crate::configuration::data::ConfigurationData;
 use crate::configuration::pair::ConfigurationNoExec;
 use crate::execution_types::execution_group::ExecutionGroup;
 use crate::execution_types::execution_group::NamedExecutionGroup;
 use crate::execution_types::executor_config::CommandExecutorConfig;
 use crate::provider::label::ProvidersLabel;
-use crate::target::configured_target_label::ConfiguredTargetLabel;
 use crate::target::label::label::TargetLabel;
 
 /// An execution platform is used for the execution deps of a target, those dependencies that
@@ -113,24 +111,6 @@ impl ExecutionPlatform {
 pub enum ExecutionPlatformIncompatibleReason {
     ConstraintNotSatisfied(ProvidersLabel),
     ExecutionDependencyIncompatible(Arc<IncompatiblePlatformReason>),
-}
-
-impl ExecutionPlatformIncompatibleReason {
-    pub fn into_incompatible_platform_reason(
-        self,
-        target: ConfiguredTargetLabel,
-    ) -> IncompatiblePlatformReason {
-        match self {
-            Self::ConstraintNotSatisfied(unsatisfied_config) => IncompatiblePlatformReason {
-                target,
-                cause: IncompatiblePlatformReasonCause::UnsatisfiedConfig(unsatisfied_config),
-            },
-            Self::ExecutionDependencyIncompatible(previous) => IncompatiblePlatformReason {
-                target,
-                cause: IncompatiblePlatformReasonCause::Dependency(previous),
-            },
-        }
-    }
 }
 
 impl std::fmt::Display for ExecutionPlatformIncompatibleReason {
@@ -289,16 +269,6 @@ impl ExecutionPlatformResolutionPartial {
     /// Get the execution platform, if resolution found one.
     pub fn platform(&self) -> buck2_error::Result<&ExecutionPlatform> {
         self.0.platform()
-    }
-
-    /// Get the list of skipped platforms and reasons.
-    pub fn skipped(&self) -> &[(String, ExecutionPlatformIncompatibleReason)] {
-        self.0.skipped()
-    }
-
-    /// Get the executor config for the resolved platform.
-    pub fn executor_config(&self) -> buck2_error::Result<&Arc<CommandExecutorConfig>> {
-        self.0.executor_config()
     }
 
     /// Finalize the partial resolution with per-exec_dep configurations.

@@ -20,6 +20,7 @@
 package com.facebook
 
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
+import org.jetbrains.kotlin.backend.jvm.JvmIrCodegenFactory
 import org.jetbrains.kotlin.backend.jvm.JvmIrDeserializerImpl
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles
@@ -28,11 +29,14 @@ import org.jetbrains.kotlin.cli.jvm.compiler.legacy.pipeline.ModuleCompilerIrBac
 import org.jetbrains.kotlin.cli.jvm.compiler.legacy.pipeline.convertToIrAndActualizeForJvm
 import org.jetbrains.kotlin.cli.jvm.compiler.legacy.pipeline.createProjectEnvironment
 import org.jetbrains.kotlin.cli.jvm.compiler.legacy.pipeline.generateCodeFromIr
+import org.jetbrains.kotlin.codegen.optimization.OptimizationMethodVisitor
 import org.jetbrains.kotlin.codegen.state.GenerationState
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.diagnostics.impl.BaseDiagnosticsCollector
 import org.jetbrains.kotlin.fir.backend.jvm.JvmFir2IrExtensions
 import org.jetbrains.kotlin.fir.pipeline.AllModulesFrontendOutput
+import org.jetbrains.org.objectweb.asm.Opcodes
+import org.jetbrains.org.objectweb.asm.tree.MethodNode
 
 @Suppress("DEPRECATION_ERROR")
 typealias ModuleCompilerEnvironmentCompat = ModuleCompilerEnvironment
@@ -62,11 +66,37 @@ fun createProjectEnvironmentCompat(
     messageCollector: MessageCollector,
 ) = createProjectEnvironment(configuration, parentDisposable, configFiles, messageCollector)
 
-@Suppress("DEPRECATION_ERROR")
+// `generateCodeFromIr` lowers and generates in one step, so [beforeCodegen] does not run.
+@Suppress("DEPRECATION_ERROR", "UNUSED_PARAMETER")
 fun generateCodeFromIrCompat(
     irInput: ModuleCompilerIrBackendInputCompat,
     environment: ModuleCompilerEnvironmentCompat,
+    beforeCodegen: (JvmIrCodegenFactory.CodegenInput) -> Unit = {},
 ) = generateCodeFromIr(irInput, environment)
 
 fun createJvmFir2IrExtensionsCompat(configuration: CompilerConfiguration) =
     JvmFir2IrExtensions(configuration, JvmIrDeserializerImpl())
+
+/**
+ * [node] as the class writer writes it (`OptimizationClassBuilder`): with the optimizations of
+ * `OptimizationMethodVisitor`. For a method that is not the `$$forInline` version of a suspend
+ * function.
+ */
+fun optimizeLikeWrittenMethodCompat(node: MethodNode, state: GenerationState): MethodNode {
+  val exceptions = node.exceptions?.toTypedArray()
+  val written =
+      MethodNode(Opcodes.API_VERSION, node.access, node.name, node.desc, node.signature, exceptions)
+  node.accept(
+      OptimizationMethodVisitor(
+          written,
+          false,
+          state,
+          node.access,
+          node.name,
+          node.desc,
+          node.signature,
+          exceptions,
+      ),
+  )
+  return written
+}

@@ -51,6 +51,40 @@ fn tag_from_status(status: StatusCode) -> Vec<ErrorTag> {
     }
 }
 
+fn tags_from_send_error(error: &hyper_util::client::legacy::Error) -> Vec<ErrorTag> {
+    let mut tags = Vec::new();
+    if error.is_connect() {
+        tags.push(ErrorTag::HttpConnection);
+    }
+    match find_tls_error(error) {
+        Some(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)) => {
+            tags.push(ErrorTag::CertUnknownIssuer);
+        }
+        // The server's answer to the certificate this client presented.
+        Some(rustls::Error::AlertReceived(rustls::AlertDescription::CertificateExpired)) => {
+            tags.push(ErrorTag::CertExpired);
+        }
+        _ => {}
+    }
+    tags
+}
+
+/// The TLS error that `error` was caused by, if any.
+fn find_tls_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls::Error> {
+    if let Some(tls_error) = error.downcast_ref::<rustls::Error>() {
+        return Some(tls_error);
+    }
+    // A TLS stream reports a `rustls` error wrapped in `io::Error`s, and `io::Error::source`
+    // skips the error it wraps.
+    let cause = match error.downcast_ref::<std::io::Error>() {
+        Some(io_error) => io_error
+            .get_ref()
+            .map(|e| e as &(dyn std::error::Error + 'static)),
+        None => error.source(),
+    };
+    find_tls_error(cause?)
+}
+
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = Http)]
 pub enum HttpError {
@@ -69,7 +103,7 @@ pub enum HttpError {
     #[error("HTTP: Error building request")]
     BuildRequest(#[source] http::Error),
     #[error("HTTP: Error sending request to {uri}")]
-    #[buck2(tier0)]
+    #[buck2(tier0, tags = tags_from_send_error(&source))]
     SendRequest {
         uri: String,
         #[source]

@@ -62,6 +62,8 @@ public class KaptStep extends KotlincStep {
         null,
         ImmutableList.of(),
         ImmutableList.of(),
+        ImmutableList.of(),
+        ImmutableList.of(),
         false,
         ImmutableList.of(),
         Optional.empty(),

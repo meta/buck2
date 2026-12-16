@@ -60,6 +60,7 @@ PythonToolchainInfo = provider(
         # Whether to precompile .pyc bytecode for this version. Disabled for
         # versions whose pyc magic number isn't yet frozen + fully deployed.
         "pyc_compilation_enabled": provider_field(bool, default = True),
+        "checked_hash_bytecode": provider_field(bool, default = False),
         # The interpreter to use to compile bytecode.
         "host_interpreter": provider_field(ArgLike | None, default = None),
         "interpreter": provider_field(ArgLike | None, default = None),

@@ -17,7 +17,6 @@ use buck2_common::argv::Argv;
 use buck2_common::argv::SanitizedArgv;
 use buck2_common::invocation_paths::DEFAULT_ISOLATION_DIR;
 use buck2_common::invocation_paths::InvocationPaths;
-use buck2_error::ErrorTag;
 use buck2_error::ExitCode;
 use buck2_event_log::write::EventLogFiles;
 use buck2_event_observer::span_tracker::EventTimestamp;
@@ -40,6 +39,7 @@ use crate::daemon::client::connect::BuckdConnectOptions;
 use crate::daemon::client::connect::DaemonConstraintsRequest;
 use crate::daemon::client::connect::DaemonStartupMode;
 use crate::daemon::client::connect::DesiredTraceIoState;
+use crate::daemon::client::connect::client_declined_to_connect;
 use crate::daemon::client::connect::connect_buckd;
 use crate::daemon::client::connect::remove_in_process_daemon_info;
 use crate::events_ctx::EventsCtx;
@@ -49,6 +49,7 @@ use crate::restarter::RestartState;
 use crate::signal_handler::with_simple_sigint_handler;
 use crate::subscribers::build_graph_stats::BuildGraphStats;
 use crate::subscribers::build_id_writer::BuildIdWriter;
+use crate::subscribers::daemon_event_log_upload::DaemonEventLogUpload;
 use crate::subscribers::event_log::EventLog;
 use crate::subscribers::health_check_subscriber::HealthCheckSubscriber;
 #[cfg(fbcode_build)]
@@ -83,9 +84,7 @@ fn update_events_ctx<T: StreamingCommand>(
             let mut buckconfig = ctx.immediate_config.root_config()?;
             settings.invocation.health_check.enabled(&mut buckconfig)
         })
-        .unwrap_or(false)
-        // Force-enable health checks when the test override is set.
-        || std::env::var_os("BUCK2_TEST_SLOW_BUILD_CHECK").is_some();
+        .unwrap_or(false);
 
     let (
         health_check_tags_receiver,
@@ -124,14 +123,18 @@ fn update_events_ctx<T: StreamingCommand>(
         }
 
         if !event_log_opts.no_event_log {
-            subscribers.push(Box::new(EventLog::new(
-                command_event_log::<T>(ctx, paths),
-                event_log_copies(cmd, ctx),
-                ctx.working_dir.clone(),
-                cmd.sanitize_argv(ctx.argv.clone()),
-                ctx.start_time,
-                log_size_counter_bytes.clone(),
-            )));
+            if ctx.daemon_event_log.is_some() {
+                subscribers.push(Box::<DaemonEventLogUpload>::default());
+            } else {
+                subscribers.push(Box::new(EventLog::new(
+                    command_event_log::<T>(ctx, paths),
+                    event_log_copies(cmd, ctx),
+                    ctx.working_dir.clone(),
+                    cmd.sanitize_argv(ctx.argv.clone()),
+                    ctx.start_time,
+                    log_size_counter_bytes.clone(),
+                )));
+            }
         }
     }
     if let Some(build_id_writer) = get_build_id_writer(cmd.event_log_opts(), ctx) {
@@ -294,14 +297,14 @@ impl<T: StreamingCommand> BuckSubcommand for T {
 
             let mut buckd = match buckd {
                 Ok(buckd) => buckd,
-                Err(e) if e.has_tag(ErrorTag::AgentAdviceBlocked) => return ExitResult::err(e),
+                Err(e) if client_declined_to_connect(&e) => return ExitResult::err(e),
                 Err(e) => {
                     return ExitResult::err_with_exit_code(e, ExitCode::ConnectError);
                 }
             };
 
             events_ctx.daemon_pid = Some(buckd.daemon_pid);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             events_ctx.monitor_daemon_exit(buckd.daemon_pid);
             events_ctx.cgroup_path_of_buck2_daemon = buckd.cgroup_path_of_buck2_daemon.clone();
             events_ctx.daemon_start_instant = buckd.daemon_start_instant;
@@ -317,6 +320,8 @@ impl<T: StreamingCommand> BuckSubcommand for T {
         let result = with_simple_sigint_handler(work)
             .await
             .unwrap_or_else(ExitResult::signal_interrupt);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        events_ctx.stop_monitoring_daemon_exit();
 
         // The in-process daemon dies with this client: by exit, or by `run` replacing the client
         // with the target. The command is done or interrupted, so the record goes now, before
@@ -341,6 +346,14 @@ impl<T: StreamingCommand> BuckSubcommand for T {
         self.event_log_opts()
     }
 
+    fn user_event_log(&self) -> &Option<PathArg> {
+        self.user_event_log()
+    }
+
+    fn sanitize_argv(&self, argv: Argv) -> SanitizedArgv {
+        self.sanitize_argv(argv)
+    }
+
     fn logging_name(&self) -> &'static str {
         Self::COMMAND_NAME
     }
@@ -358,6 +371,7 @@ fn command_event_log<T: StreamingCommand>(
             .buck_settings()
             .map(|settings| settings.invocation.event_log.retained_logs())
             .unwrap_or_else(|_| buck2_settings::EventLog::default().retained_logs()),
+        recompressed_for_upload: false,
     }
 }
 

@@ -24,6 +24,15 @@ use prost::Message as _;
 
 pub const RUN_ID: &str = "11111111-2222-3333-4444-555555555555";
 
+/// Makes `dir` the top of a checkout, as buck2 finds one: it holds a `.buckconfig`. The
+/// `.buckroot` beside it ends buck2's search there, so that a test finds the checkout it
+/// made wherever its temporary directory is, be that inside a real checkout.
+pub fn checkout(dir: &Path) {
+    for name in [".buckconfig", ".buckroot"] {
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandOnlyResult {
     Success,
@@ -132,6 +141,7 @@ pub fn command_only_log(dir: &Path, result: CommandOnlyResult, phases: bool) -> 
         frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
             Box::new(buck2_cli_proto::CommandResult {
                 result: Some(response),
+                ..Default::default()
             }),
         )));
     }
@@ -141,6 +151,106 @@ pub fn command_only_log(dir: &Path, result: CommandOnlyResult, phases: bool) -> 
 }
 
 const T0: i64 = 1_700_000_000; // seconds
+
+/// How the command of an [`invocation_only_log`] was started.
+pub struct Start<'a> {
+    /// The command line, program name first.
+    pub args: &'a [&'a str],
+    pub working_dir: &'a str,
+    pub at: std::time::SystemTime,
+    /// Who the log says ran the command, in the event that starts it. A log that does not say
+    /// has no such event.
+    pub user: Option<&'a str>,
+}
+
+fn invocation(trace_id: &str, start: &Start<'_>) -> buck2_data::Invocation {
+    buck2_data::Invocation {
+        command_line_args: start.args.iter().map(|arg| (*arg).to_owned()).collect(),
+        working_dir: start.working_dir.to_owned(),
+        trace_id: Some(trace_id.to_owned()),
+        start_time: Some(start.at.into()),
+        ..Default::default()
+    }
+}
+
+/// The start of a log: its invocation header, and the event that starts its command when the
+/// log says who ran it.
+fn started(trace_id: &str, start: &Start<'_>) -> Vec<u8> {
+    use buck2_cli_proto::command_progress::Progress;
+    let mut log = invocation(trace_id, start).encode_length_delimited_to_vec();
+    if let Some(user) = start.user {
+        let command = buck2_data::CommandStart {
+            metadata: [("username".to_owned(), user.to_owned())].into(),
+            ..Default::default()
+        };
+        log.extend(frame(Progress::Event(Box::new(buck2_data::BuckEvent {
+            timestamp: Some(start.at.into()),
+            trace_id: trace_id.to_owned(),
+            span_id: 1,
+            parent_id: 0,
+            data: Some(span_start(buck2_data::span_start_event::Data::Command(
+                command,
+            ))),
+        }))));
+    }
+    log
+}
+
+/// An event log that holds only its start, as the log of a command that has only just started
+/// does: its invocation header, and the event that starts the command when `start` says who ran
+/// it. Enough for what reads how a command was started.
+pub fn invocation_only_log(path: &Path, trace_id: &str, start: &Start<'_>) {
+    std::fs::write(path, started(trace_id, start)).expect("test fixture dir must be writable");
+}
+
+/// How the command of a [`finished_log`] ended, and how big its log is.
+pub struct End {
+    pub succeeded: bool,
+    /// The size of the log, to within a few bytes. Output the command is taken to have printed
+    /// fills the room the other records leave.
+    pub bytes: u64,
+}
+
+/// An event log of a command that ran to its end and did nothing on the way: its invocation
+/// header, what it printed, and its result. Enough for what reads how a command was started and
+/// how it ended.
+pub fn finished_log(path: &Path, trace_id: &str, start: &Start<'_>, end: &End) {
+    use buck2_cli_proto::command_progress::Progress;
+    use buck2_cli_proto::command_result::Result as R;
+    let header = started(trace_id, start);
+    let result = frame(Progress::Result(Box::new(buck2_cli_proto::CommandResult {
+        result: Some(if end.succeeded {
+            R::BuildResponse(Default::default())
+        } else {
+            R::Error(buck2_data::ErrorReport {
+                message: "the build failed".to_owned(),
+                ..Default::default()
+            })
+        }),
+        ..Default::default()
+    })));
+    let room = (end.bytes as usize).saturating_sub(header.len() + result.len());
+    std::fs::write(path, [header, printed(room), result].concat())
+        .expect("test fixture dir must be writable");
+}
+
+/// A record of at most `room` bytes: output the command printed.
+fn printed(room: usize) -> Vec<u8> {
+    use buck2_cli_proto::command_progress::Progress;
+    use buck2_cli_proto::partial_result::PartialResult as P;
+    let record = |bytes: usize| {
+        frame(Progress::PartialResult(Box::new(
+            buck2_cli_proto::PartialResult {
+                partial_result: Some(P::StdoutBytes(buck2_cli_proto::StdoutBytes {
+                    data: vec![0; bytes],
+                })),
+            },
+        )))
+    };
+    // the record's own framing takes a few bytes of the room
+    let framing = record(room).len() - room;
+    record(room.saturating_sub(framing))
+}
 
 fn ts(off_us: i64) -> ::prost_types::Timestamp {
     ::prost_types::Timestamp {
@@ -401,7 +511,6 @@ pub fn demo_log_with(dir: &Path, o: DemoOpts) -> PathBuf {
                         span_ids: vec![10],
                         ..Default::default()
                     }),
-                    display_key: "TransitiveSetProjection(demo)".to_owned(),
                     ..Default::default()
                 },
             )),
@@ -620,6 +729,7 @@ pub fn demo_log_with(dir: &Path, o: DemoOpts) -> PathBuf {
                         ..Default::default()
                     },
                 )),
+                ..Default::default()
             }),
         )));
     }
@@ -655,7 +765,7 @@ pub(super) fn rewrite(
 /// encoder dependency. Omit the final empty block to exercise truncated EOF
 /// after every record has been delivered by the real decompressor.
 #[cfg(test)]
-pub(super) fn zstd_copy(path: &Path, complete: bool) -> PathBuf {
+pub(crate) fn zstd_copy(path: &Path, complete: bool) -> PathBuf {
     let input = std::fs::read(path).unwrap();
     // Frame magic, single-segment descriptor and four-byte content size.
     let mut output = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
@@ -1064,6 +1174,7 @@ pub fn local_cache_stage_log(dir: &Path) -> PathBuf {
             result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
                 Default::default(),
             )),
+            ..Default::default()
         }),
     )));
     let path = dir.join("local_cache_stages.pb");
@@ -1419,6 +1530,7 @@ pub fn wait_state_log(dir: &Path, case: WaitStateCase) -> PathBuf {
                 result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
                     buck2_cli_proto::BuildResponse::default(),
                 )),
+                ..Default::default()
             }),
         )));
     }
@@ -1533,6 +1645,7 @@ pub fn reorder_log(dir: &Path) -> PathBuf {
             result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
                 buck2_cli_proto::BuildResponse::default(),
             )),
+            ..Default::default()
         }),
     )));
     let path = dir.join("reorder_events.pb");
@@ -1540,11 +1653,157 @@ pub fn reorder_log(dir: &Path) -> PathBuf {
     path
 }
 
-/// One action over a diamond of eight tset defs, four of which share
-/// one display key.  Walking the join-row worklist their children seed
-/// is where map iteration order could reach the bytes of `graph.json`,
-/// and the shared key pins that a label is never an identity: four
-/// defs, four rows.  Complete log, footer schema 1.
+/// How many actions [`many_actions_log`] records.
+pub const MANY_ACTIONS: u64 = 1000;
+
+/// A build of [`MANY_ACTIONS`] actions: several times as many as the rows of a trace that
+/// one worker is given at a time, so that what reads it reads rows that several workers
+/// made. Each action depends on the one before it and on one further back. They are of
+/// five categories and nine hundred targets, so a hundred of them share a name with an
+/// earlier one, and they overlap in time. Complete log, footer schema 1.
+pub fn many_actions_log(dir: &Path) -> PathBuf {
+    let categories = ["rustc", "cxx_compile", "link", "genrule", "write"];
+    let key = |n: u64| buck2_data::ActionKey {
+        id: n.to_le_bytes().to_vec(),
+        owner: Some(buck2_data::action_key::Owner::TargetLabel(
+            buck2_data::ConfiguredTargetLabel {
+                label: Some(buck2_data::TargetLabel {
+                    package: "fbcode//many".to_owned(),
+                    name: format!("t{}", n % 900),
+                }),
+                configuration: Some(buck2_data::Configuration {
+                    full_name: "cfg:demo".to_owned(),
+                }),
+                ..Default::default()
+            },
+        )),
+        key: format!("k{n}"),
+    };
+    let name = |n: u64| buck2_data::ActionName {
+        category: categories[(n % 5) as usize].to_owned(),
+        identifier: String::new(),
+    };
+    let span = |n: u64| 100 + n;
+    let mut frames: Vec<Vec<u8>> = vec![
+        buck2_data::Invocation {
+            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
+            working_dir: "/repo".to_owned(),
+            trace_id: Some(RUN_ID.to_owned()),
+            start_time: Some(ts(0)),
+            ..Default::default()
+        }
+        .encode_length_delimited_to_vec(),
+    ];
+    frames.push(event(
+        500,
+        0,
+        0,
+        instant(buck2_data::instant_event::Data::ActionGraphStart(
+            buck2_data::ActionGraphStart { schema: 1 },
+        )),
+    ));
+    for n in 0..MANY_ACTIONS {
+        let started = 1_000 + 50 * n as i64;
+        let took = 200 + 100 * (n % 7) as i64;
+        let start = buck2_data::ActionExecutionStart {
+            key: Some(key(n)),
+            kind: 3,
+            name: Some(name(n)),
+        };
+        let start = buck2_data::span_start_event::Data::ActionExecution(start);
+        frames.push(event(started, span(n), 1, span_start(start)));
+        let mut producers = Vec::new();
+        if n > 0 {
+            producers.push(span(n - 1));
+        }
+        if n > 2 {
+            producers.push(span(n / 2));
+        }
+        let argv = [categories[(n % 5) as usize], "input"];
+        let end = buck2_data::ActionExecutionEnd {
+            key: Some(key(n)),
+            kind: 3,
+            name: Some(name(n)),
+            execution_kind: 1,
+            commands: vec![local_success(&argv, took - 100)],
+            graph_producers: Some(buck2_data::ActionGraphProducers {
+                span_ids: producers,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let end = buck2_data::span_end_event::Data::ActionExecution(Box::new(end));
+        frames.push(event(started + took, span(n), 1, span_end(took, end)));
+    }
+    let done = 2_000 + 50 * MANY_ACTIONS as i64;
+    frames.push(event(
+        done,
+        0,
+        0,
+        instant(buck2_data::instant_event::Data::ActionGraphFooter(
+            buck2_data::ActionGraphFooter {
+                schema: 1,
+                action_ends: MANY_ACTIONS,
+                ..Default::default()
+            },
+        )),
+    ));
+    frames.push(event(
+        done + 1_000,
+        2,
+        0,
+        span_end(
+            done + 1_000,
+            buck2_data::span_end_event::Data::Command(buck2_data::CommandEnd {
+                build_result: Some(buck2_data::BuildResult {
+                    build_completed: true,
+                }),
+                data: Some(buck2_data::command_end::Data::Build(Default::default())),
+                ..Default::default()
+            }),
+        ),
+    ));
+    frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
+        Box::new(buck2_cli_proto::CommandResult {
+            result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
+                buck2_cli_proto::BuildResponse::default(),
+            )),
+            ..Default::default()
+        }),
+    )));
+    let path = dir.join("many_actions_events.pb");
+    std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
+    path
+}
+
+/// [`reorder_log`] with each of its two actions recorded as depending on the other: a log
+/// whose dependency graph has a cycle.
+#[cfg(test)]
+pub(crate) fn cyclic_log(dir: &Path) -> PathBuf {
+    use buck2_cli_proto::command_progress::Progress;
+    use buck2_data::buck_event::Data;
+    use buck2_data::span_end_event::Data as End;
+    let path = reorder_log(dir);
+    rewrite(&path, |records| {
+        for record in records {
+            if let Some(Progress::Event(event)) = &mut record.progress
+                && event.span_id == 10
+                && let Some(Data::SpanEnd(end)) = &mut event.data
+                && let Some(End::ActionExecution(action)) = &mut end.data
+            {
+                action.graph_producers = Some(buck2_data::ActionGraphProducers {
+                    span_ids: vec![20],
+                    ..Default::default()
+                });
+            }
+        }
+    });
+    path
+}
+
+/// One action over a diamond of eight tset defs.  Walking the join-row
+/// worklist their children seed is where map iteration order could
+/// reach the bytes of `graph.json`.  Complete log, footer schema 1.
 pub fn many_tsets_log(dir: &Path) -> PathBuf {
     let mut frames: Vec<Vec<u8>> = vec![
         buck2_data::Invocation {
@@ -1590,7 +1849,7 @@ pub fn many_tsets_log(dir: &Path) -> PathBuf {
             )),
         ),
     ));
-    let def = |id: u64, key: &str, child_ids: Vec<u64>| {
+    let def = |id: u64, child_ids: Vec<u64>| {
         instant(buck2_data::instant_event::Data::TransitiveSetProjectionDef(
             buck2_data::TransitiveSetProjectionDef {
                 tset_id: id,
@@ -1598,19 +1857,17 @@ pub fn many_tsets_log(dir: &Path) -> PathBuf {
                     tset_ids: child_ids,
                     ..Default::default()
                 }),
-                display_key: format!("TransitiveSetProjection({key})"),
                 ..Default::default()
             },
         ))
     };
-    frames.push(event(2_000, 0, 0, def(0, "a", vec![1, 3, 5, 6])));
+    frames.push(event(2_000, 0, 0, def(0, vec![1, 3, 5, 6])));
     for (id, child) in [(1, 2), (3, 4), (6, 7)] {
-        frames.push(event(2_000, 0, 0, def(id, "b", vec![child])));
+        frames.push(event(2_000, 0, 0, def(id, vec![child])));
     }
-    frames.push(event(2_000, 0, 0, def(5, "b", vec![])));
-    frames.push(event(2_000, 0, 0, def(2, "c", vec![])));
-    frames.push(event(2_000, 0, 0, def(4, "d", vec![])));
-    frames.push(event(2_000, 0, 0, def(7, "e", vec![])));
+    for id in [5, 2, 4, 7] {
+        frames.push(event(2_000, 0, 0, def(id, vec![])));
+    }
     frames.push(event(
         300_000,
         0,
@@ -1641,125 +1898,10 @@ pub fn many_tsets_log(dir: &Path) -> PathBuf {
             result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
                 buck2_cli_proto::BuildResponse::default(),
             )),
+            ..Default::default()
         }),
     )));
     let path = dir.join("many_tsets_events.pb");
-    std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
-    path
-}
-
-/// Four actions and two projections whose display keys are identical
-/// (the producer caps the rendering at 4 KiB, so deep dynamic-output
-/// chains render alike).  `A` (10s) and `B` (1s) are owned by
-/// projections 0 and 1 respectively; `C` (1s) depends on projection 0
-/// and `D` (20s) on projection 1.  The true critical path is
-/// `B -> D` = 21s; a reader that joined the two projections by label
-/// would invent `A -> D` = 30s.  Complete log, footer schema 1.
-pub fn equal_label_log(dir: &Path) -> PathBuf {
-    let mut frames: Vec<Vec<u8>> = vec![
-        buck2_data::Invocation {
-            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
-            working_dir: "/repo".to_owned(),
-            trace_id: Some(RUN_ID.to_owned()),
-            start_time: Some(ts(0)),
-            ..Default::default()
-        }
-        .encode_length_delimited_to_vec(),
-    ];
-    frames.push(event(
-        500,
-        0,
-        0,
-        instant(buck2_data::instant_event::Data::ActionGraphStart(
-            buck2_data::ActionGraphStart { schema: 1 },
-        )),
-    ));
-    // (action number, span id, start, duration, projection it depends on)
-    let acts: [(u8, u64, i64, i64, Option<u64>); 4] = [
-        (1, 10, 1_000, 10_000_000, None),
-        (2, 20, 1_000, 1_000_000, None),
-        (3, 30, 10_001_000, 1_000_000, Some(0)),
-        (4, 40, 1_001_000, 20_000_000, Some(1)),
-    ];
-    for (n, sid, start, dur_us, dep) in acts {
-        frames.push(event(start, sid, 1, span_start(action_start(n, "compile"))));
-        frames.push(event(
-            start + dur_us,
-            sid,
-            1,
-            span_end(
-                dur_us,
-                buck2_data::span_end_event::Data::ActionExecution(Box::new(
-                    buck2_data::ActionExecutionEnd {
-                        key: Some(action_key(n)),
-                        kind: 3,
-                        name: Some(buck2_data::ActionName {
-                            category: "compile".to_owned(),
-                            identifier: String::new(),
-                        }),
-                        execution_kind: 1,
-                        commands: vec![local_success(&["cc"], dur_us)],
-                        graph_producers: Some(buck2_data::ActionGraphProducers {
-                            tset_ids: dep.into_iter().collect(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                )),
-            ),
-        ));
-    }
-    for (id, owner_sid) in [(0u64, 10u64), (1, 20)] {
-        frames.push(event(
-            2_000,
-            0,
-            0,
-            instant(buck2_data::instant_event::Data::TransitiveSetProjectionDef(
-                buck2_data::TransitiveSetProjectionDef {
-                    tset_id: id,
-                    producers: Some(buck2_data::ActionGraphProducers {
-                        span_ids: vec![owner_sid],
-                        ..Default::default()
-                    }),
-                    display_key: "TransitiveSetProjection(same truncated rendering...)".to_owned(),
-                    ..Default::default()
-                },
-            )),
-        ));
-    }
-    frames.push(event(
-        22_000_000,
-        0,
-        0,
-        instant(buck2_data::instant_event::Data::ActionGraphFooter(
-            buck2_data::ActionGraphFooter {
-                schema: 1,
-                action_ends: 4,
-                tset_def_events: 2,
-                ..Default::default()
-            },
-        )),
-    ));
-    frames.push(event(
-        22_001_000,
-        2,
-        0,
-        span_end(
-            22_001_000,
-            buck2_data::span_end_event::Data::Command(buck2_data::CommandEnd {
-                is_success: true,
-                ..Default::default()
-            }),
-        ),
-    ));
-    frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
-        Box::new(buck2_cli_proto::CommandResult {
-            result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
-                buck2_cli_proto::BuildResponse::default(),
-            )),
-        }),
-    )));
-    let path = dir.join("equal_label_events.pb");
     std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
     path
 }
@@ -2056,6 +2198,7 @@ pub fn command_profile_log(dir: &Path) -> PathBuf {
             result: Some(buck2_cli_proto::command_result::Result::InstallResponse(
                 Default::default(),
             )),
+            ..Default::default()
         }),
     )));
     let path = dir.join("command_profile_events.pb");

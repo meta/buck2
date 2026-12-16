@@ -1264,6 +1264,15 @@ impl<'a> CriticalPathEntryDisplay<'a> {
                 };
                 (kind, name, None, None, None)
             }
+            Entry::AnalysisQuery(query) => {
+                let name = match &query.configuration {
+                    Some(cfg) if opts.with_configuration => {
+                        format!("{} ({})", query.query, cfg.full_name)
+                    }
+                    _ => query.query.clone(),
+                };
+                ("analysis_query", name, None, None, None)
+            }
             Entry::AnonAnalysis(anon_analysis) => {
                 let name = match &anon_analysis.anon_target {
                     Some(t) => display_anon_target(t)?,

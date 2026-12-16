@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 use std::slice;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -28,7 +29,7 @@ use buck2_common::file_ops::metadata::FileDigest;
 use buck2_common::file_ops::metadata::FileMetadata;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_common::io::trace::TracingIoProvider;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::soft_error;
 use buck2_data::cas_artifact_stage::Phase;
@@ -46,7 +47,6 @@ use buck2_execute::directory::re_tree_to_directory;
 use buck2_execute::execute::command_executor::ActionExecutionTimingData;
 use buck2_execute::execute::executor_stage_async;
 use buck2_execute::materialize::materializer::CasDownloadInfo;
-use buck2_execute::materialize::materializer::DeclareArtifactPayload;
 use buck2_execute::re::manager::ManagedRemoteExecutionClient;
 use buck2_execute::re::presence::NegativeCache;
 use buck2_fs::error::IoResultExt;
@@ -248,12 +248,9 @@ impl CasArtifactAction {
         let canonical_info = CasDownloadInfo::new_declared(canonical);
         // Direct even though the client is in the daemon's namespace: this decision must not
         // read an expiration the digest already carries, because that may have been recorded by
-        // something that saw the same content in another namespace (the deferred materializer's
-        // refresher stamping the leaves of a foreign-served artifact; in tests, a command run
+        // something that saw the same content in another namespace (in tests, a command run
         // under another use case). The answer itself is the daemon's namespace's truth and is
-        // handed back for the caller to record. Once that refresher is gone nothing else can
-        // stamp a foreign namespace's expiration, and this check can go through the shared
-        // presence layer like every other lookup in the daemon's namespace.
+        // handed back for the caller to record.
         match self
             .expiration_of(ctx, &canonical_client, &canonical_info, Lookup::Direct)
             .await
@@ -519,37 +516,11 @@ impl CasArtifactAction {
         ))
     }
 
-    async fn declare_output(
-        &self,
-        ctx: &dyn ActionExecutionCtx,
-        cas_download_info: Arc<CasDownloadInfo>,
-        value: &ArtifactValue,
-    ) -> buck2_error::Result<()> {
-        let path = ctx.fs().resolve_build(
-            self.output.get_path(),
-            if self.output.get_path().is_content_based_path() {
-                Some(value.content_based_path_hash())
-            } else {
-                None
-            }
-            .as_ref(),
-        )?;
-        ctx.materializer()
-            .declare_cas_many(
-                cas_download_info,
-                vec![DeclareArtifactPayload {
-                    path,
-                    artifact: value.dupe(),
-                }],
-            )
-            .await
-    }
-
     async fn execute_for_offline(
         &self,
         ctx: &mut dyn ActionExecutionCtx,
     ) -> buck2_error::Result<(ActionOutputs, ActionExecutionMetadata)> {
-        let outputs = offline::declare_copy_from_offline_cache(ctx, &[&self.output]).await?;
+        let outputs = offline::outputs_from_offline_cache(ctx, &[&self.output]).await?;
 
         Ok((
             outputs,
@@ -589,8 +560,9 @@ impl Action for CasArtifactAction {
         &self.output
     }
 
-    fn category(&self) -> CategoryRef<'_> {
-        CategoryRef::unchecked_new("cas_artifact")
+    fn category(&self) -> Category {
+        static CATEGORY: LazyLock<Category> = LazyLock::new(|| Category::builtin("cas_artifact"));
+        *CATEGORY
     }
 
     fn identifier(&self) -> Option<&str> {
@@ -732,16 +704,9 @@ impl Action for CasArtifactAction {
             }
         };
 
-        executor_stage_async(
-            cas_artifact_stage(Phase::DeclareOutputs),
-            self.declare_output(&*ctx, cas_download_info, &value),
-        )
-        .await?;
-
         let io_provider = ctx.io_provider();
         if let Some(tracer) = TracingIoProvider::from_io(io_provider) {
-            offline::declare_copy_to_offline_output_cache(ctx, tracer, &self.output, value.dupe())
-                .await?;
+            offline::record_offline_output(ctx, tracer, &self.output, value.dupe())?;
         }
 
         Ok((

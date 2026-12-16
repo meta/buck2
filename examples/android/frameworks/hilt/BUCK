@@ -1,0 +1,40 @@
+oncall("build_infra")
+
+# Hilt's KSP processors run with Dagger's, as `ksp("com.google.dagger:hilt-compiler")` in Gradle.
+java_annotation_processor(
+    name = "hilt-compiler",
+    processor_class = "KSP:dagger.hilt.processor.internal.root.KspRootProcessor$Provider",
+    deps = [
+        "//libs/com/google/dagger/dagger-compiler:dagger-compiler",
+        "//libs/com/google/dagger/hilt-compiler:hilt-compiler",
+    ],
+)
+
+# Without the Hilt Gradle plugin's bytecode rewrite, the app and activity name their generated
+# base classes: `@HiltAndroidApp(Application::class) class App : Hilt_App()`.
+android_library(
+    name = "hilt",
+    srcs = glob(["src/main/kotlin/**/*.kt"]),
+    language = "KOTLIN",
+    plugins = [":hilt-compiler"],
+    visibility = ["PUBLIC"],
+    deps = [
+        "//libs/androidx/activity/activity:activity",
+        "//libs/com/google/dagger/hilt-android:hilt-android",
+    ],
+)
+
+robolectric_test(
+    name = "tests",
+    srcs = glob(["src/test/kotlin/**/*.kt"]),
+    language = "KOTLIN",
+    manifest = "//testing:TestAndroidManifest.xml",
+    robolectric_runtime_dependencies = ["//libs/org/robolectric/android-all-instrumented:android-all-instrumented"],
+    deps = [
+        ":hilt",
+        "//libs/androidx/activity/activity:activity",
+        "//libs/com/google/dagger/hilt-android:hilt-android",
+        "//libs/junit/junit:junit",
+        "//libs/org/robolectric/robolectric:robolectric",
+    ],
+)

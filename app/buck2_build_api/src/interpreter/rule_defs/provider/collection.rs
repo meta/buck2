@@ -29,8 +29,6 @@ use serde::Serialize;
 use serde::Serializer;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::pagable::SmallMapKeyDeserialize;
 use starlark::pagable::StarlarkDeserialize;
 use starlark::pagable::StarlarkDeserializeContext;
@@ -58,7 +56,7 @@ use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::list::ListRef;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
 use starlark_map::Hashed;
@@ -241,7 +239,7 @@ impl<'v> ProviderCollection<'v> {
         // Sometimes we might have a resolved promise here, in which case see through that
         value = StarlarkPromise::get_recursive(value);
 
-        let list = match ListRef::from_value(value) {
+        let list = match StarlarkList::from_value(value) {
             Some(v) => v,
             None => {
                 return Err(ProviderCollectionError::CollectionNotAList {
@@ -252,7 +250,7 @@ impl<'v> ProviderCollection<'v> {
         };
 
         let mut providers = BuckMutInsertionMap::with_capacity(list.len());
-        for value in list.iter() {
+        for value in list.values() {
             match <&dyn ProviderLike>::unpack_value_opt(value) {
                 Some(provider) => {
                     if let Some(existing_value) =
@@ -397,35 +395,24 @@ impl ProviderCollection<'static> {
 /// ....
 /// collection.get(FooInfo) # None if absent, a FooInfo instance if present
 /// ```
-#[starlark_module]
-fn provider_collection_methods(builder: &mut MethodsBuilder) {
-    fn get<'v>(
+#[starlark_value(type = "ProviderCollection", alloc = by_hand)]
+impl<'v> StarlarkValue<'v> for ProviderCollection<'v> {
+    fn at(this: &Self, index: &'v dyn ProviderCallableLike) -> starlark::Result<Value<'v>> {
+        Ok(this.require(index)?)
+    }
+
+    fn is_in(this: &Self, other: &'v dyn ProviderCallableLike) -> starlark::Result<bool> {
+        Ok(this.has(other)?)
+    }
+
+    #[starlark(method)]
+    fn get(
         this: &ProviderCollection<'v>,
         index: &'v dyn ProviderCallableLike,
     ) -> starlark::Result<NoneOr<ValueOf<'v, StarlarkProvider>>> {
         Ok(this.get(index)?)
     }
 }
-
-#[starlark_value(type = "ProviderCollection", frozen_vtable, alloc = by_hand)]
-impl<'v> StarlarkValue<'v> for ProviderCollection<'v> {
-    fn at(&self, index: &'v dyn ProviderCallableLike) -> starlark::Result<Value<'v>> {
-        Ok(self.require(index)?)
-    }
-
-    fn is_in(&self, other: &'v dyn ProviderCallableLike) -> starlark::Result<bool> {
-        Ok(self.has(other)?)
-    }
-
-    fn get_methods() -> Option<&'static Methods>
-    where
-        Self: Sized,
-    {
-        Some(PROVIDER_COLLECTION_METHODS.methods())
-    }
-}
-
-starlark::methods_static!(PROVIDER_COLLECTION_METHODS = provider_collection_methods);
 
 unsafe impl<'v> Trace<'v> for ProviderCollection<'v> {
     fn trace(&mut self, tracer: &Tracer<'v>) {
@@ -549,13 +536,6 @@ impl FrozenProviderCollectionValue {
         self.as_ref().add_heap_ref(heap)
     }
 
-    pub fn add_frozen_heap_ref<'v>(
-        &self,
-        heap: FrozenHeap<'v>,
-    ) -> FrozenValueTyped<'v, ProviderCollection<'v>> {
-        self.as_ref().add_frozen_heap_ref(heap)
-    }
-
     pub fn lookup_inner<'f>(
         &'f self,
         label: &ConfiguredProvidersLabel,
@@ -614,13 +594,6 @@ impl<'f> FrozenProviderCollectionValueRef<'f> {
 
     pub fn add_heap_ref<'v>(self, heap: Heap<'v>) -> FrozenValueTyped<'v, ProviderCollection<'v>> {
         self.inner.add_to_heap(heap)
-    }
-
-    pub fn add_frozen_heap_ref<'v>(
-        self,
-        heap: FrozenHeap<'v>,
-    ) -> FrozenValueTyped<'v, ProviderCollection<'v>> {
-        self.inner.add_to_frozen_heap(heap)
     }
 
     pub fn lookup_inner(
@@ -763,8 +736,6 @@ pub mod tester {
     }
 }
 
-#[starlark_module]
-#[starlark_types(
-    ProviderCollection<'static> as ProviderCollection
-)]
-pub(crate) fn register_provider_collection(globals: &mut GlobalsBuilder) {}
+pub(crate) fn register_provider_collection(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<ProviderCollection>();
+}

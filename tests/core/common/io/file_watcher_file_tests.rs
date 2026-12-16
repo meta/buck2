@@ -12,6 +12,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::time::Duration;
 
 use buck2_e2e::Buck;
 
@@ -19,7 +20,7 @@ use crate::file_watcher::FileWatcherEvent;
 use crate::file_watcher::FileWatcherEventType;
 use crate::file_watcher::FileWatcherKind;
 use crate::file_watcher::FileWatcherProvider;
-use crate::file_watcher::get_file_watcher_events;
+use crate::file_watcher::get_file_watcher_events_with_retry;
 use crate::file_watcher_tests::FileSystemType;
 use crate::file_watcher_tests::setup_file_watcher_test;
 use crate::file_watcher_tests::verify_results;
@@ -44,7 +45,8 @@ pub async fn run_create_file_test(
         "files/def",
     )];
 
-    let (is_fresh_instance, results) = get_file_watcher_events(buck).await?;
+    let (is_fresh_instance, results) =
+        get_file_watcher_events_with_retry(buck, &required, Duration::from_secs(15)).await?;
     assert!(!is_fresh_instance);
     verify_results(&results, &required);
     Ok(())
@@ -83,7 +85,8 @@ pub async fn run_modify_file_test(
             )]
         };
 
-    let (is_fresh_instance, results) = get_file_watcher_events(buck).await?;
+    let (is_fresh_instance, results) =
+        get_file_watcher_events_with_retry(buck, &required, Duration::from_secs(15)).await?;
     assert!(!is_fresh_instance);
     verify_results(&results, &required);
     Ok(())
@@ -104,7 +107,8 @@ pub async fn run_remove_file_test(
         "files/abc",
     )];
 
-    let (is_fresh_instance, results) = get_file_watcher_events(buck).await?;
+    let (is_fresh_instance, results) =
+        get_file_watcher_events_with_retry(buck, &required, Duration::from_secs(15)).await?;
     assert!(!is_fresh_instance);
     verify_results(&results, &required);
     Ok(())
@@ -134,7 +138,8 @@ pub async fn run_rename_file_test(
         ),
     ];
 
-    let (is_fresh_instance, results) = get_file_watcher_events(buck).await?;
+    let (is_fresh_instance, results) =
+        get_file_watcher_events_with_retry(buck, &required, Duration::from_secs(15)).await?;
     assert!(!is_fresh_instance);
     verify_results(&results, &required);
     Ok(())
@@ -192,7 +197,8 @@ pub async fn run_replace_file_test(
         )]
     };
 
-    let (is_fresh_instance, results) = get_file_watcher_events(buck).await?;
+    let (is_fresh_instance, results) =
+        get_file_watcher_events_with_retry(buck, &required, Duration::from_secs(15)).await?;
     assert!(!is_fresh_instance);
     verify_results(&results, &required);
     Ok(())

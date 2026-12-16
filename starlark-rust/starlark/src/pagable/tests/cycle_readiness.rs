@@ -78,7 +78,7 @@ impl Drop for CycleNode<'_> {
     }
 }
 
-#[starlark_value(type = "CycleReadinessNode", frozen_vtable)]
+#[starlark_value(type = "CycleReadinessNode", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for CycleNode<'v> {}
 
 impl StarlarkSerialize for CycleNode<'_> {

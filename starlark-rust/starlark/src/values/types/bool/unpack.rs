@@ -18,14 +18,14 @@
 use std::convert::Infallible;
 
 use crate::values::UnpackValue;
-use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 
 impl<'v> UnpackValue<'v> for bool {
     type Type = bool;
     type Error = Infallible;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, bool>, get: bool) -> Result<Self, Infallible> {
-        Ok(get)
+    fn unpack(read: ValueOfAndGet<'v, bool>) -> Result<Self, Infallible> {
+        Ok(read.get())
     }
 }

@@ -14,7 +14,7 @@ load("@prelude//apple:apple_toolchain_types.bzl", "AppleToolchainInfo")
 
 _AnalysisInput = record(
     argsfile = field(Artifact),
-    identifier = field(int),
+    identifier = field(str),
 )
 
 def get_required_reasons_validator_output(ctx, artifacts: ArtifactTSet) -> Artifact | None:
@@ -45,19 +45,22 @@ def _get_analysis_input_artifacts(ctx, artifacts: ArtifactTSet) -> dict[Label, l
         return {}
 
     results = {}
-    identifier = 0
     for infos in underlying_tset.traverse():
         for info in infos:
+            inputs = results.setdefault(info.label, [])
+
+            # The identifier names the files of an analysis action, so it is part of
+            # that action's digest. It is derived from the target that owns the
+            # artifacts, not from the position in the traversal, so that other
+            # targets entering or leaving the traversal do not invalidate the action.
+            identifier = "{}_{}".format(sha256(str(info.label))[:16], len(inputs))
             argsfile = ctx.actions.write(
                 "artifacts-{}.txt".format(identifier),
                 info.artifacts,
                 with_inputs = True,
                 has_content_based_path = False,
             )
-            results.setdefault(info.label, []).append(
-                _AnalysisInput(argsfile = argsfile, identifier = identifier),
-            )
-            identifier += 1
+            inputs.append(_AnalysisInput(argsfile = argsfile, identifier = identifier))
     return results
 
 def _analyze_artifacts(ctx, key: str, analysis_tool: RunInfo, label_to_artifacts: dict[Label, list[_AnalysisInput]]) -> dict[Label, list[Artifact]]:

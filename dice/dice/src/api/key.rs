@@ -35,6 +35,18 @@ use crate::introspection::graph::short_type_name;
 pub enum EqualityBehavior<T> {
     /// Compare both values with the provided function.
     Compare(fn(&T, &T) -> bool),
+    /// As `Compare`, with a step before it for work the comparison needs that grows with the
+    /// size of a value.
+    ///
+    /// `compare` runs on the one thread that holds DICE's state, which every key waits on.
+    /// `prepare` is called first, with the cached value and the recomputed one, on the thread
+    /// that recomputed it. `compare` must not rely on it: a cached value that is paged out is
+    /// not read back for either when its dependencies differ from the recomputed value's, and
+    /// `compare` may also be asked about another value DICE retains for the key.
+    PrepareAndCompare {
+        prepare: fn(&T, &T),
+        compare: fn(&T, &T) -> bool,
+    },
     /// Every recomputation is treated as changed, so the cached value need not be materialized.
     AlwaysUnequal,
 }
@@ -42,6 +54,10 @@ pub enum EqualityBehavior<T> {
 impl<T> EqualityBehavior<T> {
     pub(crate) fn is_always_unequal(&self) -> bool {
         matches!(self, Self::AlwaysUnequal)
+    }
+
+    pub(crate) fn has_prepare(&self) -> bool {
+        matches!(self, Self::PrepareAndCompare { .. })
     }
 }
 

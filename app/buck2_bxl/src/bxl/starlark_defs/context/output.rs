@@ -46,10 +46,8 @@ use serde::Serialize;
 use serde::Serializer;
 use serde::ser::SerializeSeq;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
+use starlark::values::EmptyList;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
@@ -58,15 +56,15 @@ use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::list::AllocList;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneType;
 use starlark::values::record::Record;
-use starlark::values::set::SetType;
+use starlark::values::set::StarlarkSet;
 use starlark::values::starlark_value;
 use starlark::values::structs::Struct;
-use starlark::values::tuple::TupleType;
+use starlark::values::tuple::StarlarkTuple;
 
 use crate::bxl::starlark_defs::artifacts::EnsuredArtifact;
 use crate::bxl::starlark_defs::artifacts::EnsuredArtifactGroup;
@@ -469,10 +467,10 @@ impl StarlarkOutputStream {
         enum SerializedHere<'v> {
             EnsuredArtifact(ValueOf<'v, EnsuredArtifact>),
             EnsuredArtifactGroup(ValueOf<'v, EnsuredArtifactGroup<'v>>),
-            List(ValueOf<'v, ListType<Value<'v>>>),
-            Tuple(ValueOf<'v, TupleType<Value<'v>>>),
-            Set(ValueOf<'v, SetType<Value<'v>>>),
-            Dict(ValueOf<'v, DictType<Value<'v>, Value<'v>>>),
+            List(ValueOf<'v, StarlarkList<'v>>),
+            Tuple(ValueOf<'v, StarlarkTuple<'v>>),
+            Set(ValueOf<'v, StarlarkSet<'v>>),
+            Dict(ValueOf<'v, StarlarkDict<'v>>),
             Struct(ValueOf<'v, Struct<'v>>),
             Record(ValueOf<'v, Record<'v>>),
         }
@@ -525,17 +523,16 @@ impl StarlarkOutputStream {
                         seq_ser.end()
                     }
                     Some(SerializedHere::List(x)) => {
-                        serializer.collect_seq(x.list().iter().map(|v| self.with_value(v)))
+                        serializer.collect_seq(x.values().map(|v| self.with_value(v)))
                     }
                     Some(SerializedHere::Tuple(x)) => {
-                        serializer.collect_seq(x.tuple().iter().map(|v| self.with_value(v)))
+                        serializer.collect_seq(x.values().map(|v| self.with_value(v)))
                     }
                     Some(SerializedHere::Set(x)) => {
-                        serializer.collect_seq(x.set().iter().map(|v| self.with_value(v)))
+                        serializer.collect_seq(x.values().map(|v| self.with_value(v)))
                     }
                     Some(SerializedHere::Dict(x)) => serializer.collect_map(
-                        x.dict()
-                            .iter()
+                        x.entries()
                             .map(|(k, v)| (self.with_value(k), self.with_value(v))),
                     ),
                     Some(SerializedHere::Struct(x)) => {
@@ -573,28 +570,9 @@ impl StarlarkOutputStream {
     }
 }
 
-starlark::methods_static!(OUTPUT_STREAM_METHODS = output_stream_methods);
-
+/// The output stream for bxl to print values to the console as their result
 #[starlark_value(type = "bxl.OutputStream", no_freeze)]
 impl<'v> StarlarkValue<'v> for StarlarkOutputStream {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(OUTPUT_STREAM_METHODS.methods())
-    }
-}
-
-#[derive(UnpackValue)]
-enum EnsureMultipleArtifactsArg<'v> {
-    None(NoneType),
-    EnsuredArtifactArgs(ValueOf<'v, ListType<StarlarkArtifactView<'v>>>),
-    ProvidersArtifactIterable(ValueOf<'v, StarlarkProvidersArtifactIterable<'v>>),
-    BxlBuildResult(ValueOf<'v, StarlarkBxlBuildResult>),
-    Dict(ValueOf<'v, DictType<Value<'v>, StarlarkBxlBuildResult>>),
-    CmdLine(&'v dyn CommandLineArgLike<'v>),
-}
-
-/// The output stream for bxl to print values to the console as their result
-#[starlark_module]
-fn output_stream_methods(builder: &mut MethodsBuilder) {
     /// Outputs results to the console via stdout. These outputs are considered to be the results
     /// of a bxl script, which will be displayed to stdout by buck2 even when the script is cached.
     /// Accepts an optional separator that defaults to " ".
@@ -614,9 +592,10 @@ fn output_stream_methods(builder: &mut MethodsBuilder) {
     /// def _impl_print(ctx):
     ///     ctx.output.print("test")
     /// ```
-    fn print<'v>(
+    #[starlark(method)]
+    fn print(
         this: &'v StarlarkOutputStream,
-        #[starlark(args)] args: ValueOf<'v, TupleType<Value<'v>>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v>>,
         #[starlark(default = " ")] sep: &'v str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
@@ -647,7 +626,8 @@ fn output_stream_methods(builder: &mut MethodsBuilder) {
     ///     outputs.update({"foo": bar})
     ///     ctx.output.print_json(outputs)
     /// ```
-    fn print_json<'v>(
+    #[starlark(method)]
+    fn print_json(
         this: &'v StarlarkOutputStream,
         value: Value<'v>,
         #[starlark(require=named, default=true)] pretty: bool,
@@ -687,13 +667,14 @@ fn output_stream_methods(builder: &mut MethodsBuilder) {
     ///     artifact2 = ctx.output.ensure(my_artifact2)
     ///     ctx.output.stream("First artifact:", artifact1, wait_on=[artifact1, artifact2])
     /// ```
-    fn stream<'v>(
+    #[starlark(method)]
+    fn stream(
         this: &'v StarlarkOutputStream,
-        #[starlark(args)] args: ValueOf<'v, TupleType<Value<'v>>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v>>,
         #[starlark(default = " ")] sep: &'v str,
-        #[starlark(require = named, default = ValueOf::empty_list())] wait_on: ValueOf<
+        #[starlark(require = named, default = EmptyList)] wait_on: ValueOf<
             'v,
-            ListType<Either<EnsuredArtifact, EnsuredArtifactGroup<'v>>>,
+            StarlarkList<'v, Either<EnsuredArtifact, EnsuredArtifactGroup<'v>>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
@@ -750,13 +731,14 @@ fn output_stream_methods(builder: &mut MethodsBuilder) {
     ///    # Stream JSON waiting on artifact to be ready
     ///    ctx.output.stream_json({"status": "starting"}, wait_on=[artifact])
     /// ```
-    fn stream_json<'v>(
+    #[starlark(method)]
+    fn stream_json(
         this: &'v StarlarkOutputStream,
         value: Value<'v>,
         #[starlark(require=named, default=true)] pretty: bool,
-        #[starlark(require = named, default = ValueOf::empty_list())] wait_on: ValueOf<
+        #[starlark(require = named, default = EmptyList)] wait_on: ValueOf<
             'v,
-            ListType<Either<EnsuredArtifact, EnsuredArtifactGroup<'v>>>,
+            StarlarkList<'v, Either<EnsuredArtifact, EnsuredArtifactGroup<'v>>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
@@ -801,7 +783,8 @@ fn output_stream_methods(builder: &mut MethodsBuilder) {
     ///     ensured = ctx.output.ensure(output)
     ///     ctx.output.print(ensured)
     /// ```
-    fn ensure<'v>(
+    #[starlark(method)]
+    fn ensure(
         this: &StarlarkOutputStream,
         artifact: StarlarkArtifactView<'v>,
         heap: Heap<'v>,
@@ -828,7 +811,8 @@ fn output_stream_methods(builder: &mut MethodsBuilder) {
     ///     outputs.update({target.raw_target(): ctx.output.ensure_multiple(value.artifacts())})
     ///     ctx.output.print_json(outputs)
     /// ```
-    fn ensure_multiple<'v>(
+    #[starlark(method)]
+    fn ensure_multiple(
         this: &'v StarlarkOutputStream,
         // TODO(nga): must be either positional or named.
         artifacts: EnsureMultipleArtifactsArg<'v>,
@@ -916,6 +900,16 @@ fn output_stream_methods(builder: &mut MethodsBuilder) {
             }
         }
     }
+}
+
+#[derive(UnpackValue)]
+enum EnsureMultipleArtifactsArg<'v> {
+    None(NoneType),
+    EnsuredArtifactArgs(ValueOf<'v, StarlarkList<'v, StarlarkArtifactView<'v>>>),
+    ProvidersArtifactIterable(ValueOf<'v, StarlarkProvidersArtifactIterable<'v>>),
+    BxlBuildResult(ValueOf<'v, StarlarkBxlBuildResult>),
+    Dict(ValueOf<'v, StarlarkDict<'v, Value<'v>, StarlarkBxlBuildResult>>),
+    CmdLine(&'v dyn CommandLineArgLike<'v>),
 }
 
 fn alloc_ensured_artifacts<'v>(heap: Heap<'v>, artifacts: Vec<EnsuredArtifact>) -> Value<'v> {

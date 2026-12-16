@@ -2,4 +2,15 @@ load("@fbcode//buck2/tests:buck_e2e.bzl", "buck2_core_tests")
 
 oncall("build_infra")
 
-buck2_core_tests()
+buck2_core_tests(
+    target_extra_attrs = {
+        "test_digest_algorithms": {
+            "deps": [
+                "fbsource//third-party/rust:blake3",
+                "fbsource//third-party/rust:hex",
+                "fbsource//third-party/rust:sha1",
+                "fbsource//third-party/rust:sha2",
+            ],
+        },
+    },
+)

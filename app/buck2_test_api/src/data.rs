@@ -406,6 +406,7 @@ pub struct ExecuteRequest2 {
     pub executor_override: Option<ExecutorConfigOverride>,
     pub required_local_resources: RequiredLocalResources,
     pub disable_test_execution_caching: bool,
+    pub local_priority: Option<u64>,
 }
 
 #[derive(Debug, Clone)]

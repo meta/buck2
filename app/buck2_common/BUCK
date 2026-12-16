@@ -26,6 +26,13 @@ rust_library(
                         ],
                     },
                 },
+                "target": {
+                    '\'cfg(any(target_os = "linux", target_os = "macos"))\'': {
+                        "dependencies": {
+                            "tikv-jemalloc-ctl": {"features": ["stats", "use_std"]},
+                        },
+                    },
+                },
             },
             "extra_buck_dependencies": {
                 "dependencies": [
@@ -33,6 +40,15 @@ rust_library(
                     (None, "//common/rust/shed/hostcaps:hostcaps"),
                     "fbsource//third-party/rust:fbinit",
                 ],
+                # Cargo-only: `src/memory.rs` reads jemalloc's stats and turns on its background
+                # threads in cargo builds, where jemalloc is the global allocator.
+                "target": {
+                    '\'cfg(any(target_os = "linux", target_os = "macos"))\'': {
+                        "dependencies": [
+                            "fbsource//third-party/rust:jemalloc-ctl",
+                        ],
+                    },
+                },
             },
         },
     },
@@ -48,6 +64,7 @@ rust_library(
         "fbsource//third-party/rust:bytes",
         "fbsource//third-party/rust:compact_str",
         "fbsource//third-party/rust:ctor",
+        "fbsource//third-party/rust:dashmap",
         "fbsource//third-party/rust:derivative",
         "fbsource//third-party/rust:derive_more",
         "fbsource//third-party/rust:digest",
@@ -94,6 +111,7 @@ rust_library(
         "//buck2/dice/dice_futures:dice_futures",
         # @oss-disable[end= ]: "//buck2/facebook/allocator-stats:allocator-stats",
         "//buck2/gazebo/dupe:dupe",
+        "//buck2/gazebo/embed:embed",
         "//buck2/gazebo/strong_hash:strong_hash",
         "//buck2/gazebo/variant_name:variant_name",
         "//buck2/pagable:pagable",

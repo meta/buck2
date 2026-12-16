@@ -1,0 +1,6 @@
+load("@prelude//utils:source_listing.bzl", "source_listing")
+
+oncall("android_devxx")
+
+# A Gradle build (see README.md); Buck builds nothing here.
+source_listing()

@@ -53,7 +53,7 @@ def main() -> None:
     for library_dir in args.library_dirs:
         if args.subdir:
             library_dir = library_dir / args.subdir
-        all_libs = library_dir.glob("**/*.s[o|h]")
+        all_libs = sorted(library_dir.glob("**/*.s[o|h]"))
         for lib in all_libs:
             relative_path = lib.relative_to(library_dir)
             output_path = args.output_dir / relative_path

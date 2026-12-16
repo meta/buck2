@@ -37,6 +37,7 @@ use crate::values::Heap;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::layout::value::IntegerTooBigError;
 use crate::values::types::int::int_or_big::StarlarkInt;
 use crate::values::types::int::view::IntView;
@@ -87,6 +88,28 @@ impl InlineInt {
         Self::BITS < 32
     }
 
+    /// Whether `i` is an inline int where an inline int has `bits` bits.
+    const fn fits_in_bits(i: i32, bits: usize) -> bool {
+        let (min, max) = Self::min_max_for_bits(bits);
+        i >= min && i <= max
+    }
+
+    /// `i` if it is an inline int on this target. This is `TryFrom<i32>` for a constant.
+    pub(crate) const fn try_from_i32_const(i: i32) -> Option<InlineInt> {
+        if Self::fits_in_bits(i, Self::BITS) {
+            Some(InlineInt(i))
+        } else {
+            None
+        }
+    }
+
+    /// Every `i32` is an inline int where an inline int has 32 bits.
+    #[cfg(target_pointer_width = "64")]
+    #[inline]
+    pub(crate) const fn from_i32(i: i32) -> InlineInt {
+        InlineInt(i)
+    }
+
     #[inline]
     pub(crate) fn new_unchecked(i: i32) -> InlineInt {
         InlineInt(i)
@@ -100,6 +123,30 @@ impl InlineInt {
     #[inline]
     pub(crate) fn to_i32(self) -> i32 {
         self.0
+    }
+
+    /// Append the decimal digits, as `write!(buffer, "{}", self.to_i32())` does, without the
+    /// formatting machinery of `core::fmt`.
+    #[inline]
+    pub(crate) fn push_decimal(self, buffer: &mut String) {
+        // Sign and ten digits: the longest `i32`.
+        let mut digits = [0u8; 11];
+        let mut at = digits.len();
+        let mut rem = self.0.unsigned_abs();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (rem % 10) as u8;
+            rem /= 10;
+            if rem == 0 {
+                break;
+            }
+        }
+        if self.0 < 0 {
+            at -= 1;
+            digits[at] = b'-';
+        }
+        // SAFETY: Only ASCII digits and `-` were written.
+        buffer.push_str(unsafe { std::str::from_utf8_unchecked(&digits[at..]) });
     }
 
     #[inline]
@@ -346,7 +393,8 @@ impl<'v> UnpackValue<'v> for InlineInt {
     type Type = IntView<'v>;
     type Error = crate::Error;
 
-    fn unpack(_value: ValueOf<'v, IntView<'v>>, int: IntView<'v>) -> crate::Result<Self> {
+    fn unpack(read: ValueOfAndGet<'v, IntView<'v>>) -> crate::Result<Self> {
+        let int = read.get();
         match int {
             IntView::Small(x) => Ok(x.as_ref().get()),
             IntView::Big(_) => Err(crate::Error::new_value(IntegerTooBigError {
@@ -394,5 +442,40 @@ mod tests {
         assert_eq!((-2, 1), InlineInt::min_max_for_bits(2));
         assert_eq!((-4, 3), InlineInt::min_max_for_bits(3));
         assert_eq!((i32::MIN, i32::MAX), InlineInt::min_max_for_bits(32));
+    }
+
+    /// What is an inline int where a pointer has 32 bits, which the tests are not run on.
+    #[test]
+    fn test_fits_in_bits() {
+        assert!(InlineInt::fits_in_bits(86400, 29));
+        assert!(InlineInt::fits_in_bits((1 << 28) - 1, 29));
+        assert!(!InlineInt::fits_in_bits(1 << 28, 29));
+        assert!(InlineInt::fits_in_bits(-(1 << 28), 29));
+        assert!(!InlineInt::fits_in_bits(-(1 << 28) - 1, 29));
+        assert!(!InlineInt::fits_in_bits(i32::MAX, 29));
+        assert!(InlineInt::fits_in_bits(i32::MAX, 32));
+        assert!(InlineInt::fits_in_bits(i32::MIN, 32));
+    }
+
+    #[test]
+    fn test_push_decimal() {
+        let (min, max) = InlineInt::min_max_for_bits(InlineInt::BITS);
+        for i in [
+            0, 1, -1, 9, 10, -10, 99, 100, 123456789, -123456789, min, max,
+        ] {
+            let mut buffer = "x".to_owned();
+            InlineInt::testing_new(i).push_decimal(&mut buffer);
+            assert_eq!(format!("x{i}"), buffer);
+        }
+    }
+
+    #[test]
+    fn test_try_from_i32_const() {
+        const MINUS_ONE: Option<InlineInt> = InlineInt::try_from_i32_const(-1);
+        assert_eq!(Some(InlineInt::MINUS_ONE), MINUS_ONE);
+        assert_eq!(
+            InlineInt::try_from(i32::MAX).ok(),
+            InlineInt::try_from_i32_const(i32::MAX)
+        );
     }
 }

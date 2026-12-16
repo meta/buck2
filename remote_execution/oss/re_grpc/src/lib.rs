@@ -13,10 +13,15 @@ mod digest;
 mod error;
 mod grpc;
 mod metadata;
+mod names;
 mod pool;
 mod request;
 mod response;
 mod stats;
+#[cfg(test)]
+mod testing;
+#[cfg(test)]
+mod tests;
 
 use std::sync::Arc;
 use std::sync::OnceLock;

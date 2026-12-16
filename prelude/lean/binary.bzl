@@ -19,6 +19,7 @@ load("@prelude//cxx:link.bzl", "cxx_link_into")
 load("@prelude//cxx:link_types.bzl", "CxxLinkResultType", "link_options")
 load("@prelude//decls:common.bzl", "buck")
 load("@prelude//decls:re_test_common.bzl", "re_test_common")
+load("@prelude//decls:test_common.bzl", "test_common")
 load("@prelude//linking:execution_preference.bzl", "LinkExecutionPreference")
 load(
     "@prelude//linking:link_info.bzl",
@@ -119,6 +120,8 @@ lean_test = rule(
         "args": attrs.list(attrs.arg(), default = [], doc = "Arguments for the test binary."),
         "contacts": attrs.list(attrs.string(), default = []),
         "env": attrs.dict(key = attrs.string(), value = attrs.arg(), sorted = False, default = {}, doc = "Environment of the test binary."),
+        # Read by `get_re_executors_from_props`.
+        "network_access": test_common.attributes()["network_access"],
         "supports_test_execution_caching": attrs.bool(default = True),
     }
     | re_test_common.test_args(),

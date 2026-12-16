@@ -20,7 +20,7 @@ pub struct Materializer {
     // is chosen per build; it is here because it was in the startup config.
     #[setting(
         buckconfig_fallback = "buck2.materializations",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     materializations: Option<String>,
 }

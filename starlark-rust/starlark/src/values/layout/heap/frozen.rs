@@ -233,6 +233,7 @@ impl<'fh> FrozenHeap<'fh> {
         T::StarlarkValue: HeapSendable<'fh>,
         T::StarlarkValue: HeapSyncable<'fh>,
     {
+        const { assert!(T::IN_FROZEN_HEAP) };
         let v = self.0.arena.alloc(x);
         // SAFETY: just allocated in this heap, by the allocation's pointer.
         unsafe { ValueTyped::new_frozen_repr(v) }
@@ -250,6 +251,7 @@ impl<'fh> FrozenHeap<'fh> {
         T::StarlarkValue: HeapSendable<'fh>,
         T::StarlarkValue: HeapSyncable<'fh>,
     {
+        const { assert!(T::IN_FROZEN_HEAP) };
         let (v, extra) = self.0.arena.alloc_extra(x);
         // SAFETY: just allocated in this heap, by the allocation's pointer.
         let v = unsafe { ValueTyped::new_frozen_repr(NonNull::new_unchecked(v)) };
@@ -296,6 +298,7 @@ impl<'fh> FrozenHeap<'fh> {
         T::StarlarkValue: HeapSendable<'fh>,
         T::StarlarkValue: HeapSyncable<'fh>,
     {
+        const { assert!(T::IN_FROZEN_HEAP) };
         let (r, extra) = self.0.arena.reserve_with_extra::<T>(extra_len);
         (FrozenReservation(r), extra)
     }

@@ -11,16 +11,19 @@
 package com.facebook.buck.android.apkmodule;
 
 import com.facebook.infer.annotation.Nullsafe;
-import com.google.common.collect.ImmutableMultimap;
-import com.google.common.collect.Multimap;
-import com.google.common.collect.Ordering;
-import com.google.common.collect.TreeMultimap;
-import java.util.Collection;
+import com.google.common.collect.ImmutableSet;
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.SortedMap;
 import java.util.SortedSet;
 import java.util.function.Function;
@@ -36,89 +39,107 @@ public class APKModuleMetadataUtil {
   public static final String MODULE_INDENTATION = "  ";
   public static final String ITEM_INDENTATION = "    ";
 
-  public static <BuildTarget extends Comparable<BuildTarget>> List<String> getMetadataLines(
+  public static <BuildTarget extends Comparable<BuildTarget>> void writeMetadata(
+      Path outputPath,
       APKModuleGraph<BuildTarget> apkModuleGraph,
       Function<BuildTarget, String> getFullyQualifiedName,
-      Optional<ImmutableMultimap<APKModule, String>> moduleToClassesMap,
-      Optional<ImmutableMultimap<APKModule, String>> apkModuleToNativeLibraryMap) {
-    TreeMultimap<APKModule, String> orderedModuleToTargetsMap =
-        TreeMultimap.create(Comparator.comparing(APKModule::getName), Ordering.natural());
-    for (APKModule module : apkModuleGraph.getAPKModules()) {
-      for (BuildTarget target : apkModuleGraph.getBuildTargets(module)) {
-        orderedModuleToTargetsMap.put(module, getFullyQualifiedName.apply(target));
-      }
-    }
-
-    // Module to module deps map is already sorted
+      Optional<Map<APKModule, Set<String>>> moduleToClassesMap,
+      Optional<Map<APKModule, Set<String>>> apkModuleToNativeLibraryMap)
+      throws IOException {
+    Comparator<APKModule> moduleOrder = Comparator.comparing(APKModule::getName);
     SortedMap<APKModule, ? extends SortedSet<APKModule>> moduleToDepsMap =
         apkModuleGraph.toOutgoingEdgesMap();
 
-    // Write metadata lines to output
-    LinkedList<String> metadataLines = new LinkedList<>();
-    if (moduleToClassesMap.isPresent()) {
-      // Get module to classes map in sorted order for build determinism and testing
-      TreeMultimap<APKModule, String> orderedModuleToClassesMap =
-          sortModuleToStringsMultimap(moduleToClassesMap.get());
+    try (BufferedWriter writer =
+        new BufferedWriter(
+            Files.newBufferedWriter(outputPath, StandardCharsets.UTF_8), 1024 * 1024)) {
+      if (moduleToClassesMap.isPresent()) {
+        writer.write(CLASS_SECTION_HEADER);
+        writer.newLine();
+        writeSortedModuleToStringsMap(moduleToClassesMap.get(), moduleOrder, writer);
+      }
 
-      metadataLines.add(APKModuleMetadataUtil.CLASS_SECTION_HEADER);
-      addModuleToStringsMultimap(orderedModuleToClassesMap, metadataLines);
-    }
-    metadataLines.add(APKModuleMetadataUtil.TARGETS_SECTION_HEADER);
-    addModuleToStringsMultimap(orderedModuleToTargetsMap, metadataLines);
-    if (apkModuleGraph.getDenyListModules().isPresent()) {
-      metadataLines.add(APKModuleMetadataUtil.BLACKLIST_SECTION_HEADER);
-      addBuildTargetList(
-          apkModuleGraph.getDenyListModules().get(), metadataLines, getFullyQualifiedName);
-    }
-    metadataLines.add(APKModuleMetadataUtil.DEPS_SECTION_HEADER);
-    addModuleToModulesMap(moduleToDepsMap, metadataLines);
+      writer.write(TARGETS_SECTION_HEADER);
+      writer.newLine();
+      List<APKModule> sortedModules = new ArrayList<>(apkModuleGraph.getAPKModules());
+      sortedModules.sort(moduleOrder);
+      for (APKModule module : sortedModules) {
+        ImmutableSet<BuildTarget> targets = apkModuleGraph.getBuildTargets(module);
+        if (targets.isEmpty()) {
+          continue;
+        }
+        String[] targetNames = new String[targets.size()];
+        int i = 0;
+        for (BuildTarget target : targets) {
+          targetNames[i++] = getFullyQualifiedName.apply(target);
+        }
+        Arrays.sort(targetNames);
+        writer.write(MODULE_INDENTATION);
+        writer.write(module.getName());
+        writer.newLine();
+        String prev = null;
+        for (String name : targetNames) {
+          if (!name.equals(prev)) {
+            writer.write(ITEM_INDENTATION);
+            writer.write(name);
+            writer.newLine();
+            prev = name;
+          }
+        }
+      }
 
-    // Add libraries metadata
-    if (apkModuleToNativeLibraryMap.isPresent()) {
-      TreeMultimap<APKModule, String> orderedModuleToLibrariesMap =
-          TreeMultimap.create(Comparator.comparing(APKModule::getName), Ordering.natural());
-      orderedModuleToLibrariesMap.putAll(apkModuleToNativeLibraryMap.get());
-      metadataLines.add(APKModuleMetadataUtil.LIBRARIES_SECTION_HEADER);
-      addModuleToStringsMultimap(orderedModuleToLibrariesMap, metadataLines);
-    }
+      if (apkModuleGraph.getDenyListModules().isPresent()) {
+        writer.write(BLACKLIST_SECTION_HEADER);
+        writer.newLine();
+        for (BuildTarget target : apkModuleGraph.getDenyListModules().get()) {
+          writer.write(MODULE_INDENTATION);
+          writer.write(getFullyQualifiedName.apply(target));
+          writer.newLine();
+        }
+      }
 
-    return metadataLines;
-  }
+      writer.write(DEPS_SECTION_HEADER);
+      writer.newLine();
+      for (Map.Entry<APKModule, ? extends SortedSet<APKModule>> entry :
+          moduleToDepsMap.entrySet()) {
+        writer.write(MODULE_INDENTATION);
+        writer.write(entry.getKey().getName());
+        writer.newLine();
+        for (APKModule dep : entry.getValue()) {
+          writer.write(ITEM_INDENTATION);
+          writer.write(dep.getName());
+          writer.newLine();
+        }
+      }
 
-  private static TreeMultimap<APKModule, String> sortModuleToStringsMultimap(
-      ImmutableMultimap<APKModule, String> multimap) {
-    TreeMultimap<APKModule, String> orderedMap =
-        TreeMultimap.create(Comparator.comparing(APKModule::getName), Ordering.natural());
-    orderedMap.putAll(multimap);
-    return orderedMap;
-  }
-
-  private static void addModuleToStringsMultimap(
-      Multimap<APKModule, String> map, Collection<String> dest) {
-    for (APKModule dexStore : map.keySet()) {
-      dest.add(APKModuleMetadataUtil.MODULE_INDENTATION + dexStore.getName());
-      for (String item : map.get(dexStore)) {
-        dest.add(APKModuleMetadataUtil.ITEM_INDENTATION + item);
+      if (apkModuleToNativeLibraryMap.isPresent()) {
+        writer.write(LIBRARIES_SECTION_HEADER);
+        writer.newLine();
+        writeSortedModuleToStringsMap(apkModuleToNativeLibraryMap.get(), moduleOrder, writer);
       }
     }
   }
 
-  private static void addModuleToModulesMap(
-      Map<APKModule, ? extends Iterable<APKModule>> map, Collection<String> dest) {
-    for (Map.Entry<APKModule, ? extends Iterable<APKModule>> entry : map.entrySet()) {
-      dest.add(APKModuleMetadataUtil.MODULE_INDENTATION + entry.getKey().getName());
-      for (APKModule item : entry.getValue()) {
-        dest.add(APKModuleMetadataUtil.ITEM_INDENTATION + item.getName());
+  private static void writeSortedModuleToStringsMap(
+      Map<APKModule, Set<String>> map, Comparator<APKModule> moduleOrder, BufferedWriter writer)
+      throws IOException {
+    List<APKModule> modules = new ArrayList<>(map.keySet());
+    modules.sort(moduleOrder);
+    for (APKModule module : modules) {
+      Set<String> items = map.get(module);
+      if (items == null || items.isEmpty()) {
+        continue;
       }
-    }
-  }
-
-  private static <BuildTarget extends Comparable<BuildTarget>> void addBuildTargetList(
-      List<BuildTarget> buildTargets,
-      Collection<String> dest,
-      Function<BuildTarget, String> getFullyQualifiedName) {
-    for (BuildTarget target : buildTargets) {
-      dest.add(APKModuleMetadataUtil.MODULE_INDENTATION + getFullyQualifiedName.apply(target));
+      String[] sorted = items.toArray(new String[0]);
+      Arrays.sort(sorted);
+      writer.write(MODULE_INDENTATION);
+      writer.write(module.getName());
+      writer.newLine();
+      for (String item : sorted) {
+        writer.write(ITEM_INDENTATION);
+        writer.write(item);
+        writer.newLine();
+      }
     }
   }
 }

@@ -121,7 +121,7 @@ commit(b: BranchId, assertions: Map<Key, Revision>, dirties: Set<Key>) → Seq
 fork(v: Version) → BranchId
 new_root() → BranchId
 lookup(k: Key, v: Version) → Valid(Revision, Attribute)
-                           | Unknown { candidate: Option<Cert>, epsilon: Revision, untracked: Attribute }
+                           | Unknown { certs: [Cert], epsilon: Revision, untracked: Attribute }
 write(cert: Cert)
 ```
 
@@ -144,7 +144,7 @@ is what its commits assert.
 **`lookup`** is the operation the soundness theorem is about. `Valid(r)` claims that r is justified
 for k at v in the sense of §3 — that is the entire contract. `Unknown` claims nothing and is
 therefore always a sound answer. The values provided with `Unknown` are service, not contract:
-`candidate` is a previously written certificate for k that the caller may try to re-establish,
+`certs` are previously written certificates for k, any of which the caller may try to re-establish,
 `epsilon` is the current revision of k's untracked input at v, for stamping the certificate the
 caller is presumably about to produce (provided because there is no direct `lookup(k')` operation),
 and `untracked` is the attribute of that revision's assertion, a leaf of the derivation of whatever
@@ -158,11 +158,11 @@ benefits in particular circumstances from the execution re-issuing a `write` ide
 one; we'll refer to this operation as **`revalidate`**.
 
 **Intended use** (not normative): the execution environment serves a read of k at v by calling
-`lookup`. On `Valid(r)` it serves the value it associates with `(k, r)`. On `Unknown` with a
-candidate it re-establishes the candidate: each dep re-checked recursively by this same protocol, ε
-against `epsilon`; if everything still matches the recorded revisions, perform a `revalidate` and
-return the revision. Otherwise it computes k, mints or re-finds a revision for the result and
-`write`s the trace. Changes to the inputs are discovered and reported in appropriate domain-specific
+`lookup`. On `Valid(r)` it serves the value it associates with `(k, r)`. On `Unknown` it tries to
+re-establish one of the certificates offered: each dep re-checked recursively by this same
+protocol, ε against `epsilon`; if everything still matches the recorded revisions, perform a
+`revalidate` and return the revision. If none can be, it computes k, mints or re-finds a revision
+for the result and `write`s the trace. Changes to the inputs are discovered and reported in appropriate domain-specific
 ways.
 
 ### 2.3 Resource Management Operations
@@ -503,14 +503,15 @@ Returns:
 
 - **`Valid(r)`** if `resolve(K, (b, s))` yields `Valid(r)`, with the attribute (§4.7) of the
   resolving claim, or of the resolving assertion for an injected key.
-- If resolution is `Unknown`, but a **candidate** cert exists — the witnessing cert of the nearest
-  claim on the resolution chain, whatever its window, or else any other claim on the node - returns
-  the cert together with `resolve(K′, (b, s))` as the `epsilon` field and the attribute of that
-  assertion as `untracked`. The caller attempts to establish `(b, s) ∈ cover_b(cert)` by
-  re-checking each premise's resolution at `(b, s)` against the cert's recorded revisions; success
-  is a successful revalidation (§2.2's `revalidate`).
-- If resolution is `Unknown` with no candidate cert, return `Unknown`. The caller runs a full
-  recompute.
+- If resolution is `Unknown`, every certificate pinned on a claim of K, whatever its window and
+  on whichever branch, together with `resolve(K′, (b, s))` as the `epsilon` field and the attribute
+  of that assertion as `untracked`. The caller attempts to establish `(b, s) ∈ cover_b(cert)` for
+  one of them by re-checking each premise's resolution at `(b, s)` against the cert's recorded
+  revisions; success is a successful revalidation (§2.2's `revalidate`). A certificate recorded
+  under another ε than `epsilon` cannot succeed. Which ones to try, and in what order, is the
+  caller's business. The certificate of the nearest claim on the resolution chain, which is what
+  a single line of versions re-establishes, comes first. If there is no certificate, or none can
+  be established, the caller runs a full recompute.
 
 ### 5.2 `write`
 
@@ -553,8 +554,8 @@ which must now be discharged. For each immediate child c of b:
     list.
  6. Otherwise, give c a claim that exactly matches its previous resolution, creating the slot if
     needed; if the previous resolution was unknown, such a claim can be manufactured by giving it
-    valid range `[0, 0)`, reusing the cert from the previous resolution chain when one exists (it is
-    likely a better candidate than the new one) and the new cert otherwise. This may seem
+    valid range `[0, 0)`, reusing the cert from the previous resolution chain when one exists (the
+    claim just installed retains the new one already) and the new cert otherwise. This may seem
     pessimistic, but not to worry: `c` will soon appear again as a candidate in its own right.
 
 ### 5.3 `commit(b, changes)`
@@ -718,8 +719,7 @@ further argument. For a child c forked at (b, s):
   window covered s, c resolved `Valid` through it at every seq of c (delegation is total across
   c's timeline, §4.4), so the new window is open; c was attached, and by Invariant 3 c's own
   `RdepMap` already holds the certificate's edges, so Invariants 2 and 3 carry over as they stood.
-  Otherwise c resolved `Unknown` with that certificate as its candidate, and an empty window keeps
-  it so.
+  Otherwise c resolved `Unknown`, and an empty window keeps it so and the certificate retained.
 - For every history at b, of an injected key or of an untracked input, the entry in force at s, if
   there is one, is copied to c at c's first seq, unless c's own history already starts there. c's
   history then answers, with the same revision, for the seqs c used to resolve through b.

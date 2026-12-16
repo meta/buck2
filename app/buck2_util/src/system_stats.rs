@@ -83,6 +83,16 @@ pub fn container_memory_limit_bytes() -> Option<u64> {
         .flatten()
 }
 
+/// The memory limit at which the container this process runs in is killed, as published by the
+/// container's launcher, or `None` outside such containers and where the launcher does not
+/// publish it. [`container_memory_limit_bytes`] is the container's request, which the launcher
+/// may let it exceed up to this limit.
+pub fn container_memory_hard_limit_bytes() -> Option<u64> {
+    buck2_env::env::buck2_env!("FAAS_CONTAINER_MEM_HARD_LIMIT", type=u64, applicability=internal)
+        .ok()
+        .flatten()
+}
+
 // `sysinfo` calls `sysconf`s that Miri does not implement.
 #[cfg(all(test, not(miri)))]
 mod tests {

@@ -8,7 +8,11 @@
  * above-listed licenses.
  */
 
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -24,6 +28,8 @@ use buck2_build_api::build::detailed_aggregated_metrics::dice::HasDetailedAggreg
 use buck2_build_api::deferred::calculation::DeferredHolder;
 use buck2_build_api::keep_going::KeepGoing;
 use buck2_build_signals::env::WaitingData;
+use buck2_build_signals::node_key::BuildSignalsNodeKey;
+use buck2_build_signals::node_key::BuildSignalsNodeKeyImpl;
 use buck2_core::configuration::compatibility::MaybeCompatible;
 use buck2_core::configuration::compatibility::ResultMaybeCompatible;
 use buck2_core::configuration::compatibility::ResultMaybeCompatibleValueSerialize;
@@ -58,12 +64,15 @@ use buck2_query::query::syntax::simple::eval::label_indexed::LabelIndexedSet;
 use buck2_query::query::syntax::simple::eval::set::TargetSet;
 use buck2_util::time_span::TimeSpan;
 use dice::CancellationContext;
+use dice::Demand;
 use dice::DiceComputations;
 use dice::EqualityBehavior;
 use dice::Key;
+use dice::OkPagableValueSerialize;
 use dice::ValueSerialize;
 use dupe::Dupe;
 use dupe::IterDupedExt;
+use dupe::ResultDupedErrExt;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use pagable::Pagable;
@@ -137,6 +146,127 @@ impl RuleAnalysisCalculationImpl for RuleAnalysisCalculationInstance {
     }
 }
 
+/// One query macro's evaluation, shared by every target that carries the same
+/// query over the same literals.
+///
+/// It stores labels and looks their nodes up in `compute`, so that DICE tracks
+/// the nodes.
+#[derive(
+    Clone,
+    Dupe,
+    derive_more::Display,
+    Debug,
+    Eq,
+    Hash,
+    PartialEq,
+    Allocative,
+    Pagable
+)]
+#[display("analysis_query({}{})", query, configuration(literals))]
+#[pagable_typetag(dice::DiceKeyDyn)]
+struct AnalysisQueryKey {
+    query: Arc<str>,
+    /// `(literal text, configured label)` pairs, sorted and without repeats,
+    /// so equal literal sets make equal keys.
+    literals: Arc<Vec<(String, ConfiguredTargetLabel)>>,
+}
+
+/// The `, <configuration>` part of a key's display. A target's query literals
+/// share one configuration, which is what tells apart two keys with the same
+/// query text. Empty for a query without literals.
+fn configuration(literals: &[(String, ConfiguredTargetLabel)]) -> String {
+    match literals.first() {
+        Some((_, label)) => format!(", {}", label.cfg()),
+        None => String::new(),
+    }
+}
+
+impl BuildSignalsNodeKeyImpl for AnalysisQueryKey {
+    fn kind(&self) -> &'static str {
+        "analysis_query"
+    }
+
+    fn critical_path_entry_proto(&self) -> Option<buck2_data::critical_path_entry2::Entry> {
+        Some(
+            buck2_data::critical_path_entry2::AnalysisQuery {
+                query: self.query.to_string(),
+                configuration: self
+                    .literals
+                    .first()
+                    .map(|(_, target)| target.cfg().as_proto()),
+            }
+            .into(),
+        )
+    }
+}
+
+pub struct AnalysisQueryEvaluationTime(pub TimeSpan);
+
+impl AnalysisQueryEvaluationTime {
+    async fn measure<T>(evaluation: impl Future<Output = T>) -> (T, Self) {
+        let mut evaluation = pin!(evaluation);
+        let mut active = Duration::ZERO;
+        poll_fn(|cx| {
+            let start = Instant::now();
+            let result = evaluation.as_mut().poll(cx);
+            let end = Instant::now();
+            active += end - start;
+            // The graph represents a key with one interval. Place its active work at
+            // completion so time parked on a provider lookup is not charged to the query.
+            result.map(|value| (value, Self(TimeSpan::from_end_and_duration(end, active))))
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl Key for AnalysisQueryKey {
+    type Value = buck2_error::Result<Arc<[ConfiguredTargetLabel]>>;
+
+    async fn compute(
+        &self,
+        ctx: &mut DiceComputations,
+        _cancellation: &CancellationContext,
+    ) -> Self::Value {
+        let nodes = ctx
+            .try_compute_join(self.literals.iter(), async |ctx, (literal, label)| {
+                let node = ctx
+                    .get_configured_target_node(label)
+                    .await
+                    .require_compatible()?;
+                buck2_error::Ok((literal.clone(), node.dupe()))
+            })
+            .await?;
+        let resolved_literals: BuckMutMap<String, ConfiguredTargetNode> =
+            nodes.into_iter().collect();
+        let (result, timing) = AnalysisQueryEvaluationTime::measure(async {
+            let targets = (EVAL_ANALYSIS_QUERY.get()?)(ctx, &self.query, resolved_literals).await?;
+            Ok(targets.iter().map(|node| node.label().dupe()).collect())
+        })
+        .await;
+        ctx.store_evaluation_data(timing)?;
+        result
+    }
+
+    fn provide<'a>(&'a self, demand: &mut Demand<'a>) {
+        demand.provide_value_with(|| BuildSignalsNodeKey::new(self.dupe()))
+    }
+
+    fn equality_behavior() -> EqualityBehavior<Self::Value> {
+        EqualityBehavior::AlwaysUnequal
+    }
+
+    /// A read that failed may work when it is tried again, so errors are not
+    /// kept in the graph.
+    fn validity(value: &Self::Value) -> bool {
+        value.is_ok()
+    }
+
+    fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+        OkPagableValueSerialize::<Self::Value>::new()
+    }
+}
+
 pub async fn resolve_queries(
     ctx: &mut DiceComputations<'_>,
     configured_node: ConfiguredTargetNodeRef<'_>,
@@ -165,32 +295,34 @@ async fn resolve_queries_impl(
     let deps: TargetSet<_> = configured_node.deps().iter().duped().collect();
     let queries: Vec<_> = queries.into_iter().collect();
     let query_results = ctx
-        .try_compute_join(
+        .compute_join(
             queries,
             async |ctx,
                    (query, resolved_literals_labels): (
                 String,
                 ResolvedQueryLiterals<ConfiguredProvidersLabel>,
             )| {
-                let mut resolved_literals = BuckMutMap::with_capacity_and_hasher(
-                    resolved_literals_labels.0.len(),
-                    Default::default(),
-                );
+                let mut literals = Vec::with_capacity(resolved_literals_labels.0.len());
                 for ((offset, len), label) in resolved_literals_labels.0 {
                     let literal = &query[offset..offset + len];
-                    let node = deps.get(label.target()).ok_or_else(|| {
+                    deps.get(label.target()).ok_or_else(|| {
                         internal_error!("Literal `{literal}` not found in `deps`")
                     })?;
-                    resolved_literals.insert(literal.to_owned(), node.dupe());
+                    literals.push((literal.to_owned(), label.target().dupe()));
                 }
+                literals.sort();
+                literals.dedup();
 
-                let result = (EVAL_ANALYSIS_QUERY.get()?)(ctx, &query, resolved_literals).await?;
+                let key = AnalysisQueryKey {
+                    query: Arc::from(query.as_str()),
+                    literals: Arc::new(literals),
+                };
+                let result = ctx.compute(&key).await?.as_ref().duped_err()?;
 
                 // analysis for all the deps in the query result should already have been run since they must
                 // be in our dependency graph, and so we don't worry about parallelizing these lookups.
                 let mut query_results = Vec::new();
-                for node in result.iter() {
-                    let label = node.label();
+                for label in result.iter() {
                     query_results.push((
                         label.dupe(),
                         ctx.get_analysis_result(label)
@@ -202,17 +334,21 @@ async fn resolve_queries_impl(
                 }
 
                 buck2_error::Ok((
-                    query.to_owned(),
+                    query,
                     Arc::new(AnalysisQueryResult {
                         result: query_results,
                     }),
                 ))
             },
         )
-        .await?;
+        .await;
 
-    let query_results: BuckMutMap<_, _> = query_results.into_iter().collect();
-    Ok(query_results)
+    // In the order of the queries: of two that fail, the first one's error is
+    // the one reported.
+    let query_results: Vec<_> = query_results
+        .into_iter()
+        .collect::<buck2_error::Result<_>>()?;
+    Ok(query_results.into_iter().collect())
 }
 
 pub async fn get_dep_analysis<'v>(

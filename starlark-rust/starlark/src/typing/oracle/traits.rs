@@ -85,6 +85,12 @@ impl TypingBinOp {
     pub(crate) fn always_bool(self) -> bool {
         matches!(self, TypingBinOp::In | TypingBinOp::Less)
     }
+
+    /// Whether the right operand is asked when the left one does not have the operator for
+    /// it: the operators with a reflected method, `radd` and `rmul`.
+    pub(crate) fn has_reflected(self) -> bool {
+        matches!(self, TypingBinOp::Add | TypingBinOp::Mul)
+    }
 }
 
 /// One way an operator of a type applies: what the other operand is, and what the result is

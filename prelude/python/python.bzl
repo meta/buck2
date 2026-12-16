@@ -29,6 +29,7 @@ PythonLibraryManifests = record(
     standalone_resources = field([(ManifestInfo, list[ArgLike]), None]),
     outplace_resources = field([(ManifestInfo, list[ArgLike]), None]),
     bytecode = field([ManifestInfo, None]),
+    inplace_bytecode = field([ManifestInfo, None], None),
     extensions = field([dict[str, LinkedObject], None]),
 )
 
@@ -37,6 +38,12 @@ def _bytecode_artifacts(value: PythonLibraryManifests) -> list[ArgLike]:
 
 def _bytecode_manifests(value: PythonLibraryManifests) -> list[None] | Artifact:
     return [] if value.bytecode == None else value.bytecode.manifest
+
+def _inplace_bytecode_artifacts(value: PythonLibraryManifests) -> list[ArgLike]:
+    return [] if value.inplace_bytecode == None else [a for a, _ in value.inplace_bytecode.artifacts]
+
+def _inplace_bytecode_manifests(value: PythonLibraryManifests) -> list[None] | Artifact:
+    return [] if value.inplace_bytecode == None else value.inplace_bytecode.manifest
 
 def _hidden_resources_for(field_name: str) -> typing.Callable[[PythonLibraryManifests], list[ArgLike]]:
     return lambda value: [] if getattr(value, field_name) == None else getattr(value, field_name)[1]
@@ -93,6 +100,8 @@ args_projections = {
     "bytecode_artifacts": _bytecode_artifacts,
     "bytecode_manifests": _bytecode_manifests,
     "extension_artifacts": _extension_artifacts,
+    "inplace_bytecode_artifacts": _inplace_bytecode_artifacts,
+    "inplace_bytecode_manifests": _inplace_bytecode_manifests,
     "source_artifacts": _source_artifacts,
     "source_manifests": _source_manifests,
     "source_type_artifacts": _source_type_artifacts,
@@ -136,6 +145,8 @@ def manifests_to_interface(manifests: PythonLibraryManifestsTSet) -> PythonLibra
         src_artifacts = lambda: [manifests.project_as_args("source_artifacts")],
         bytecode_manifests = lambda: [manifests.project_as_args("bytecode_manifests")],
         bytecode_artifacts = lambda: [manifests.project_as_args("bytecode_artifacts")],
+        inplace_bytecode_manifests = lambda: [manifests.project_as_args("inplace_bytecode_manifests")],
+        inplace_bytecode_artifacts = lambda: [manifests.project_as_args("inplace_bytecode_artifacts")],
         resource_manifests = lambda mode = "inplace": [manifests.project_as_args("{}resource_manifests".format(_RESOURCE_MODES[mode][0]))],
         resource_artifacts = lambda mode = "inplace": [manifests.project_as_args("{}resource_artifacts".format(_RESOURCE_MODES[mode][0]))],
         has_hidden_resources = lambda mode = "inplace": manifests.reduce("{}has_hidden_resources".format(_RESOURCE_MODES[mode][0])),

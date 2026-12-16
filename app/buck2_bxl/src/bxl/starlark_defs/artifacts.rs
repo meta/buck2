@@ -32,9 +32,6 @@ use serde::Serialize;
 use serde::Serializer;
 use starlark::any::ProvidesStaticType;
 use starlark::collections::StarlarkHasher;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::values::Heap;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
@@ -146,30 +143,87 @@ impl<'v> EnsuredArtifactGroup<'v> {
     }
 }
 
-starlark::methods_static!(ARTIFACT_GROUP_METHODS = artifact_group_methods);
-
+/// An artifact group that will be materialized to buck-out at the end of the bxl invocation.
+/// These artifacts can be printed to bxl's results. Doing so will print the path of each artifact in
+/// the group rather than the standard representation.
+///
+/// Ensured artifact groups are serializable and hashable.
 #[starlark_value(type = "bxl.EnsuredArtifactGroup", no_freeze)]
-impl<'v> StarlarkValue<'v> for EnsuredArtifactGroup<'v>
-where
-    Self: ProvidesStaticType<'v>,
-{
-    fn get_methods() -> Option<&'static Methods> {
-        Some(ARTIFACT_GROUP_METHODS.methods())
+impl<'v> StarlarkValue<'v> for EnsuredArtifactGroup<'v> {
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        let _hash = this.inner.write_hash(hasher);
+        this.abs.hash(hasher);
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
-        let _hash = self.inner.write_hash(hasher);
-        self.abs.hash(hasher);
+    /// Converts each artifact in this artifact group to be printed by its absolute path. Note that this will only print out the
+    /// absolute path via `ctx.output.print()`. Starlark's `print()` will print out the display info for an
+    /// ensured artifact group.
+    ///
+    /// Sample usage:
+    /// ```python
+    /// def _impl_abs_path(ctx):
+    ///     # some target with RunInfo outputs
+    ///     result = ctx.analysis("root//bin/kind:target_with_outputs")
+    ///     ensured = ctx.output.ensure_multiple(result.providers()[RunInfo]) # currently defaults to creating an EnsuredArtifactGroup with a relative path
+    ///
+    ///     ensured_with_abs_path = ensured.abs_path() # create a new EnsuredArtifactGroup with absolute path to reuse
+    ///     print(ensured_with_abs_path) # should return something like <ensured group ... >
+    ///     ctx.output.print(ensured_with_abs_path) # should return the absolute path of the artifact
+    /// ```
+    #[starlark(method)]
+    fn abs_path(
+        this: ValueTyped<'v, EnsuredArtifactGroup<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, EnsuredArtifactGroup<'v>>> {
+        if this.abs {
+            Ok(this.into())
+        } else {
+            let artifact = EnsuredArtifactGroup {
+                inner: this.inner,
+                abs: true,
+            };
+
+            Ok(heap.alloc(artifact))
+        }
+    }
+
+    /// Converts each artifact in this artifact group to be printed by its path relative to the project root.
+    /// Note that this will only print out the relative path via `ctx.output.print()`.
+    /// Starlark's `print()` will print out the display info for an ensured artifact group.
+    ///
+    /// Sample usage:
+    /// ```python
+    /// def _impl_rel_path(ctx):
+    ///     # some target with RunInfo outputs
+    ///     result = ctx.analysis("root//bin/kind:target_with_outputs")
+    ///     ensured = ctx.output.ensure_multiple(result.providers()[RunInfo]) # currently defaults to creating an EnsuredArtifactGroup with a relative path
+    ///
+    ///     ensured_with_rel_path = ensured.rel_path() # create a new EnsuredArtifact with relative path to reuse
+    ///     print(ensured_with_rel_path) # should return something like <ensured group ... >
+    ///     ctx.output.print(ensured_with_rel_path) # should return the relative path of the artifact
+    /// ```
+    #[starlark(method)]
+    fn rel_path(
+        this: ValueTyped<'v, EnsuredArtifactGroup<'v>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, EnsuredArtifactGroup<'v>>> {
+        if !this.abs {
+            Ok(this.into())
+        } else {
+            let artifact = EnsuredArtifactGroup {
+                inner: this.inner,
+                abs: false,
+            };
+
+            Ok(heap.alloc(artifact))
+        }
     }
 }
 
 #[starlark_value(type = "bxl.EnsuredArtifactGroupInner", no_freeze)]
-impl<'v> StarlarkValue<'v> for EnsuredArtifactGroupInner
-where
-    Self: ProvidesStaticType<'v>,
-{
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
-        self.ags.hash(hasher);
+impl<'v> StarlarkValue<'v> for EnsuredArtifactGroupInner {
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.ags.hash(hasher);
     }
 }
 
@@ -270,30 +324,18 @@ impl Serialize for EnsuredArtifactGroupInner {
     }
 }
 
-starlark::methods_static!(ENSURED_ARTIFACT_METHODS = ensured_artifact_methods);
-
-#[starlark_value(type = "bxl.EnsuredArtifact", no_freeze)]
-impl<'v> StarlarkValue<'v> for EnsuredArtifact
-where
-    Self: ProvidesStaticType<'v>,
-{
-    fn get_methods() -> Option<&'static Methods> {
-        Some(ENSURED_ARTIFACT_METHODS.methods())
-    }
-
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
-        self.as_artifact().write_hash(hasher);
-        self.abs().hash(hasher);
-    }
-}
-
 /// An artifact that will be materialized to buck-out at the end of the bxl invocation.
 /// These artifacts can be printed to bxl's results. Doing so will print the path of the artifact
 /// rather than the standard representation.
 ///
 /// Ensured artifacts are serializable and hashable.
-#[starlark_module]
-fn ensured_artifact_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.EnsuredArtifact", no_freeze)]
+impl<'v> StarlarkValue<'v> for EnsuredArtifact {
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.as_artifact().write_hash(hasher);
+        this.abs().hash(hasher);
+    }
+
     /// Converts this artifact to be printed by its absolute path. Note that this will only print out the
     /// absolute path via `ctx.output.print()`. Starlark's `print()` will print out the display info for an
     /// ensured artifact.
@@ -309,7 +351,8 @@ fn ensured_artifact_methods(builder: &mut MethodsBuilder) {
     ///     print(ensured_with_abs_path) # should return something like <ensured artifact ... >
     ///     ctx.output.print(ensured_with_abs_path) # should return the absolute path of the artifact
     /// ```
-    fn abs_path<'v>(
+    #[starlark(method)]
+    fn abs_path(
         this: ValueTyped<'v, EnsuredArtifact>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, EnsuredArtifact>> {
@@ -340,7 +383,8 @@ fn ensured_artifact_methods(builder: &mut MethodsBuilder) {
     ///     print(ensured_with_rel_path) # should return something like <ensured artifact ... >
     ///     ctx.output.print(ensured_with_rel_path) # should return the relative path of the artifact
     /// ```
-    fn rel_path<'v>(
+    #[starlark(method)]
+    fn rel_path(
         this: ValueTyped<'v, EnsuredArtifact>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, EnsuredArtifact>> {
@@ -349,76 +393,6 @@ fn ensured_artifact_methods(builder: &mut MethodsBuilder) {
         } else {
             let artifact = EnsuredArtifact {
                 artifact: this.artifact.dupe(),
-                abs: false,
-            };
-
-            Ok(heap.alloc(artifact))
-        }
-    }
-}
-
-/// An artifact group that will be materialized to buck-out at the end of the bxl invocation.
-/// These artifacts can be printed to bxl's results. Doing so will print the path of each artifact in
-/// the group rather than the standard representation.
-///
-/// Ensured artifact groups are serializable and hashable.
-#[starlark_module]
-fn artifact_group_methods(builder: &mut MethodsBuilder) {
-    /// Converts each artifact in this artifact group to be printed by its absolute path. Note that this will only print out the
-    /// absolute path via `ctx.output.print()`. Starlark's `print()` will print out the display info for an
-    /// ensured artifact group.
-    ///
-    /// Sample usage:
-    /// ```python
-    /// def _impl_abs_path(ctx):
-    ///     # some target with RunInfo outputs
-    ///     result = ctx.analysis("root//bin/kind:target_with_outputs")
-    ///     ensured = ctx.output.ensure_multiple(result.providers()[RunInfo]) # currently defaults to creating an EnsuredArtifactGroup with a relative path
-    ///
-    ///     ensured_with_abs_path = ensured.abs_path() # create a new EnsuredArtifactGroup with absolute path to reuse
-    ///     print(ensured_with_abs_path) # should return something like <ensured group ... >
-    ///     ctx.output.print(ensured_with_abs_path) # should return the absolute path of the artifact
-    /// ```
-    fn abs_path<'v>(
-        this: ValueTyped<'v, EnsuredArtifactGroup<'v>>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, EnsuredArtifactGroup<'v>>> {
-        if this.abs {
-            Ok(this.into())
-        } else {
-            let artifact = EnsuredArtifactGroup {
-                inner: this.inner,
-                abs: true,
-            };
-
-            Ok(heap.alloc(artifact))
-        }
-    }
-
-    /// Converts each artifact in this artifact group to be printed by its path relative to the project root.
-    /// Note that this will only print out the relative path via `ctx.output.print()`.
-    /// Starlark's `print()` will print out the display info for an ensured artifact group.
-    ///
-    /// Sample usage:
-    /// ```python
-    /// def _impl_rel_path(ctx):
-    ///     # some target with RunInfo outputs
-    ///     result = ctx.analysis("root//bin/kind:target_with_outputs")
-    ///     ensured = ctx.output.ensure_multiple(result.providers()[RunInfo]) # currently defaults to creating an EnsuredArtifactGroup with a relative path
-    ///
-    ///     ensured_with_rel_path = ensured.rel_path() # create a new EnsuredArtifact with relative path to reuse
-    ///     print(ensured_with_rel_path) # should return something like <ensured group ... >
-    ///     ctx.output.print(ensured_with_rel_path) # should return the relative path of the artifact
-    /// ```
-    fn rel_path<'v>(
-        this: ValueTyped<'v, EnsuredArtifactGroup<'v>>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, EnsuredArtifactGroup<'v>>> {
-        if !this.abs {
-            Ok(this.into())
-        } else {
-            let artifact = EnsuredArtifactGroup {
-                inner: this.inner,
                 abs: false,
             };
 

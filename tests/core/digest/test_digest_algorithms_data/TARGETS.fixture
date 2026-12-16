@@ -1,0 +1,38 @@
+load(
+    ":defs.bzl",
+    "check",
+    "content_based",
+    "copy",
+    "dep_file",
+    "digest_config",
+    "incremental",
+    "local",
+    "metadata",
+    "tree",
+)
+
+local(name = "local")
+
+copy(name = "copy", src = "hello.txt", script = "copy.py")
+
+copy(name = "copy_of_copy", src = ":copy", script = "copy.py")
+
+copy(name = "same", src = "constant.txt", script = "copy.py", unused = ["hello.txt"])
+
+copy(name = "copy_of_same", src = ":same", script = "copy.py")
+
+digest_config(name = "digest_config")
+
+content_based(name = "content_based", content = "hello\n", script = "copy.py")
+
+metadata(name = "metadata", inputs = ["hello.txt", "empty.txt", ":copy"], script = "copy_metadata.py")
+
+tree(name = "tree", src = "hello.txt", constant = "constant.txt", script = "make_tree.py")
+
+metadata(name = "metadata_of_tree", inputs = [":tree"], script = "copy_metadata.py")
+
+incremental(name = "incremental", invalidate = ["hello.txt"], script = "append.py")
+
+dep_file(name = "dep_file", used = "constant.txt", unused = "hello.txt", script = "copy_used.py")
+
+check(name = "check", src = ":copy_of_copy", expected = "hello", script = "check.py")

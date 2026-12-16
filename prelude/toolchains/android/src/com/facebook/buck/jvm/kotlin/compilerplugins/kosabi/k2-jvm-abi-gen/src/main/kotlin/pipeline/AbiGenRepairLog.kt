@@ -8,7 +8,7 @@
  * above-listed licenses.
  */
 
-@file:SuppressWarnings("PackageLocationMismatch")
+@file:Suppress("PackageLocationMismatch")
 
 package com.facebook
 
@@ -74,6 +74,12 @@ data class FabricatedConstant(
 )
 
 /**
+ * An annotation constant whose qualifier resolves to a classpath class that declares no member of
+ * that name. Nothing is synthesised for it; the member may be inherited or truly missing.
+ */
+data class UndeclaredConstantMember(val classId: String, val name: String)
+
+/**
  * An initializer that was discarded because it could not be resolved.
  *
  * [isConst] and [consumerVisible] exist so [ValidationStage] can tell the defect it is looking for
@@ -106,10 +112,29 @@ data class SourcePosition(val path: String, val line: Int, val column: Int) {
 data class ErrorTypedApiMember(val owner: String, val member: String, val where: String)
 
 /**
+ * A non-private declaration without a written type whose inferred type reads a Kosabi stub.
+ *
+ * A stub declares only what the module uses: members return `Unit` or `Any?`, and classes have no
+ * supertypes. A type inferred through one compiles, but it can differ from the type a class-ABI
+ * build infers (`Any` for the common supertype of stubbed objects, `Unit` for a stubbed call), so
+ * the ABI is wrong without any other error. [stubSymbols] are the stub classes and members the
+ * inference read.
+ */
+data class StubInferredType(
+    val declaration: String,
+    val stubSymbols: List<String>,
+    val position: SourcePosition?,
+    /** A call the type depends on that an unreadable dependency may shadow, described. */
+    val shadowedCall: String? = null,
+)
+
+/**
  * A member whose return-value status [ReturnValueStatusStage] changed because it may inherit it
  * from a member that is not on the source-only ABI classpath. [computed] is the status the compiler
  * resolved without that member, [emitted] the one written to the ABI; [unreadableClasses] are the
- * classes off the classpath it may inherit through, empty when the stage could not decide.
+ * classes off the classpath it may inherit through, empty when the stage could not decide. With
+ * `unknownReturnValueStatus=resolved`, [evidence] says what showed that the module of the hidden
+ * member has the return-value checker.
  */
 data class UnknownReturnValueStatus(
     val owner: String,
@@ -117,6 +142,7 @@ data class UnknownReturnValueStatus(
     val computed: String,
     val emitted: String,
     val unreadableClasses: List<String>,
+    val evidence: String? = null,
 )
 
 /** How an unresolvable applier reference was written: a call, or a property read. */
@@ -165,16 +191,31 @@ data class UncomputedApplier(
  */
 class AbiGenRepairLog {
   val fabricatedConstants: MutableList<FabricatedConstant> = mutableListOf()
+  val undeclaredConstantMembers: MutableList<UndeclaredConstantMember> = mutableListOf()
   val clearedPropertyInitializers: MutableList<DiscardedInitializer> = mutableListOf()
   val replacedFieldInitializers: MutableList<DiscardedInitializer> = mutableListOf()
   val strippedSupertypes: MutableList<DiscardedInitializer> = mutableListOf()
   val unknownReturnValueStatuses: MutableList<UnknownReturnValueStatus> = mutableListOf()
+  val stubInferredTypes: MutableList<StubInferredType> = mutableListOf()
+
+  /**
+   * Classes whose metadata kept its private declarations because stripping them would have dropped
+   * a `holdsIn` contract clause. Not a repair: [ValidationStage] reports each on its own.
+   */
+  val unstrippedContractMetadata: MutableList<UnstrippedContractMetadata> = mutableListOf()
 
   /**
    * Repairs that did not even complete - a reflective mutation threw, so the FIR tree is in
    * whatever state the failure left it in. Previously these were swallowed by empty catch blocks.
    */
   val failedRepairs: MutableList<DiscardedInitializer> = mutableListOf()
+
+  /**
+   * Constructors that cannot delegate to their superclass because it has no constructor on the
+   * source-only ABI classpath, such as a Kosabi stub. Their stub bodies delegate to `kotlin.Any`,
+   * which no compile-classpath consumer runs.
+   */
+  val undelegatableConstructors: MutableList<DiscardedInitializer> = mutableListOf()
 
   private val errorTypedApiPositionsByDeclaration: IdentityHashMap<Any, MutableSet<String>> =
       IdentityHashMap()
@@ -239,6 +280,10 @@ class AbiGenRepairLog {
     unknownReturnValueStatuses.add(status)
   }
 
+  fun recordUndelegatableConstructor(owner: String, superclass: String) {
+    undelegatableConstructors += DiscardedInitializer(owner, superclass)
+  }
+
   fun recordFailedRepair(owner: String, detail: String) {
     failedRepairs.add(DiscardedInitializer(owner, detail))
   }
@@ -281,5 +326,6 @@ class AbiGenRepairLog {
           " unknown_return_value_statuses=${unknownReturnValueStatuses.size}" +
           " error_typed_api_members=${errorTypedApiMembers.size}" +
           " uncomputed_appliers=${uncomputedAppliers.size}" +
+          " undeclared_constant_members=${undeclaredConstantMembers.size}" +
           " failed_repairs=${failedRepairs.size}"
 }

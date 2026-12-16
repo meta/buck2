@@ -14,7 +14,7 @@ buck_filegroup(
 rust_unittest(
     name = "buck2_error_tests",
     srcs = glob(["src/**/*.rs"]),
-    env = {
+    run_env = {
         # Some of our tests include testcase files relative to CARGO_MANIFEST_DIR.
         # This is a hack that allows both `cargo test` and `buck test` to work.
         "CARGO_MANIFEST_DIR": "$(location :tests)",

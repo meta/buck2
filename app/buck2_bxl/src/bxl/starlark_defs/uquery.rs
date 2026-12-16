@@ -23,10 +23,7 @@ use dice::DiceComputations;
 use dupe::Dupe;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
@@ -34,8 +31,9 @@ use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 
@@ -65,63 +63,19 @@ pub(crate) struct StarlarkUQueryCtx<'v> {
     allow_partial_graph: bool,
 }
 
-starlark::methods_static!(UQUERY_METHODS = uquery_methods);
-
-#[starlark_value(type = "bxl.UqueryContext", no_freeze)]
-impl<'v> StarlarkValue<'v> for StarlarkUQueryCtx<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(UQUERY_METHODS.methods())
-    }
-}
-
-pub(crate) async fn get_uquery_env(
-    ctx: &BxlContextCoreData,
-    allow_partial_graph: bool,
-) -> buck2_error::Result<Box<dyn BxlUqueryFunctions>> {
-    (NEW_BXL_UQUERY_FUNCTIONS.get()?)(
-        allow_partial_graph,
-        ctx.project_root().dupe(),
-        ctx.cell_name(),
-        ctx.cell_resolver().dupe(),
-    )
-    .await
-}
-
-impl<'v> StarlarkUQueryCtx<'v> {
-    pub(crate) fn new(
-        ctx: ValueTyped<'v, BxlContext<'v>>,
-        allow_partial_graph: bool,
-    ) -> buck2_error::Result<Self> {
-        Ok(Self {
-            ctx,
-            allow_partial_graph,
-        })
-    }
-}
-
-async fn unpack_targets<'c, 'v>(
-    this: &'c StarlarkUQueryCtx<'v>,
-    dice: &'c mut DiceComputations<'_>,
-    targets: TargetListExprArg<'v>,
-) -> buck2_error::Result<Cow<'v, TargetSet<TargetNode>>> {
-    TargetListExpr::<'v, TargetNode>::unpack(targets, &this.ctx, dice)
-        .await?
-        .get(dice)
-        .await
-}
-
 /// The context for performing `uquery` operations in bxl. The functions offered on this ctx are
 /// the same behaviour as the query functions available within uquery command.
 ///
 /// An instance may be obtained with [`bxl.Context.uquery()`](../Context/#contextuquery).
-#[starlark_module]
-fn uquery_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.UqueryContext", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkUQueryCtx<'v> {
     /// The `allpaths` query for computing all dependency paths.
-    fn allpaths<'v>(
+    #[starlark(method)]
+    fn allpaths(
         this: &StarlarkUQueryCtx<'v>,
         from: TargetListExprArg<'v>,
         to: TargetListExprArg<'v>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<TargetNode>>> {
         let set = this.ctx.via_dice(eval, |dice| {
@@ -151,11 +105,12 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     }
 
     /// The somepaths query, which returns the graph of nodes on some arbitrary path from a start to destination target.
-    fn somepath<'v>(
+    #[starlark(method)]
+    fn somepath(
         this: &StarlarkUQueryCtx<'v>,
         from: TargetListExprArg<'v>,
         to: TargetListExprArg<'v>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<TargetNode>>> {
         let set = this.ctx.via_dice(eval, |dice| {
@@ -186,7 +141,8 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     }
 
     /// The attrfilter query for rule attribute filtering.
-    fn attrfilter<'v>(
+    #[starlark(method)]
+    fn attrfilter(
         this: &StarlarkUQueryCtx<'v>,
         attr: &str,
         value: &str,
@@ -215,7 +171,8 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.uquery().inputs("root//bin:the_binary")
     ///     ctx.output.print(result)
     /// ```
-    fn inputs<'v>(
+    #[starlark(method)]
+    fn inputs(
         this: &StarlarkUQueryCtx<'v>,
         targets: TargetListExprArg<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -243,7 +200,8 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     ///     kind = ctx.uquery().kind("cpp.*", "bin/libs/...")
     ///     ctx.output.print(nodes)
     /// ```
-    fn kind<'v>(
+    #[starlark(method)]
+    fn kind(
         this: &'v StarlarkUQueryCtx<'v>,
         regex: &str,
         targets: TargetListExprArg<'v>,
@@ -269,11 +227,12 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.uquery().deps("root//bin:the_binary", 1)
     ///     ctx.output.print(result)
     /// ```
-    fn deps<'v>(
+    #[starlark(method)]
+    fn deps(
         this: &StarlarkUQueryCtx<'v>,
         universe: TargetListExprArg<'v>,
-        #[starlark(default = NoneOr::None)] depth: NoneOr<i32>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] depth: NoneOr<i32>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<TargetNode>>> {
         let set = this
@@ -313,12 +272,13 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.uquery().rdeps("root//bin:the_binary", "//lib:file1", 100)
     ///     ctx.output.print(result)
     /// ```
-    fn rdeps<'v>(
+    #[starlark(method)]
+    fn rdeps(
         this: &StarlarkUQueryCtx<'v>,
         universe: TargetListExprArg<'v>,
         from: TargetListExprArg<'v>,
-        #[starlark(default = NoneOr::None)] depth: NoneOr<i32>,
-        #[starlark(default = NoneOr::None)] filter: NoneOr<&'v str>,
+        #[starlark(default = NoneType)] depth: NoneOr<i32>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<TargetNode>>> {
         let set = this
@@ -360,7 +320,8 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.uquery().filter(".*the_binary", "root//...")
     ///     ctx.output.print(result)
     /// ```
-    fn filter<'v>(
+    #[starlark(method)]
+    fn filter(
         this: &StarlarkUQueryCtx<'v>,
         regex: &str,
         targets: TargetListExprArg<'v>,
@@ -389,7 +350,8 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.uquery().testsof("//:foo_lib")
     ///     ctx.output.print(result)
     /// ```
-    fn testsof<'v>(
+    #[starlark(method)]
+    fn testsof(
         this: &StarlarkUQueryCtx<'v>,
         targets: TargetListExprArg<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -421,7 +383,8 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.uquery().buildfile(owner)
     ///     ctx.output.print(result)
     /// ```
-    fn buildfile<'v>(
+    #[starlark(method)]
+    fn buildfile(
         this: &StarlarkUQueryCtx<'v>,
         targets: TargetListExprArg<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -451,7 +414,8 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     ///     owner = ctx.uquery().owner("bin/TARGETS.fixture")
     ///     ctx.output.print(owner)
     /// ```
-    fn owner<'v>(
+    #[starlark(method)]
+    fn owner(
         this: &'v StarlarkUQueryCtx<'v>,
         files: FileSetExpr,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -483,7 +447,8 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     /// ```
     ///
     /// This is subject to be removed in future in favor of a more general `targets_in_packages`.
-    fn targets_in_buildfile<'v>(
+    #[starlark(method)]
+    fn targets_in_buildfile(
         this: &'v StarlarkUQueryCtx<'v>,
         files: FileSetExpr,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -513,7 +478,8 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.uquery().allbuildfiles("root//bin:the_binary")
     ///     ctx.output.print(result)
     /// ```
-    fn allbuildfiles<'v>(
+    #[starlark(method)]
+    fn allbuildfiles(
         this: &StarlarkUQueryCtx<'v>,
         universe: TargetListExprArg<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -543,7 +509,8 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.uquery().rbuildfiles("bin/TARGETS", "bin/defs.bzl")
     ///     ctx.output.print(result)
     /// ```
-    fn rbuildfiles<'v>(
+    #[starlark(method)]
+    fn rbuildfiles(
         this: &StarlarkUQueryCtx<'v>,
         universe: FileSetExpr,
         argset: FileSetExpr,
@@ -577,7 +544,8 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     ///     filtered = ctx.uquery().attrregexfilter("foo", "he.lo", "bin/kind/...")
     ///     ctx.output.print(filtered)
     /// ```
-    fn attrregexfilter<'v>(
+    #[starlark(method)]
+    fn attrregexfilter(
         this: &StarlarkUQueryCtx<'v>,
         attribute: &str,
         value: &str,
@@ -611,10 +579,11 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     ///     result2 = ctx.uquery().eval("inputs(%s)", query_args = ["cell//path/to/file:target"])
     ///     ctx.output.print(result2)
     /// ```
-    fn eval<'v>(
+    #[starlark(method)]
+    fn eval(
         this: &StarlarkUQueryCtx<'v>,
         query: &'v str,
-        #[starlark(default = NoneOr::None)] query_args: NoneOr<UnpackUnconfiguredQueryArgs<'v>>,
+        #[starlark(default = NoneType)] query_args: NoneOr<UnpackUnconfiguredQueryArgs<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let query_args = match query_args {
@@ -647,9 +616,45 @@ fn uquery_methods(builder: &mut MethodsBuilder) {
     }
 }
 
+pub(crate) async fn get_uquery_env(
+    ctx: &BxlContextCoreData,
+    allow_partial_graph: bool,
+) -> buck2_error::Result<Box<dyn BxlUqueryFunctions>> {
+    (NEW_BXL_UQUERY_FUNCTIONS.get()?)(
+        allow_partial_graph,
+        ctx.project_root().dupe(),
+        ctx.cell_name(),
+        ctx.cell_resolver().dupe(),
+    )
+    .await
+}
+
+impl<'v> StarlarkUQueryCtx<'v> {
+    pub(crate) fn new(
+        ctx: ValueTyped<'v, BxlContext<'v>>,
+        allow_partial_graph: bool,
+    ) -> buck2_error::Result<Self> {
+        Ok(Self {
+            ctx,
+            allow_partial_graph,
+        })
+    }
+}
+
+async fn unpack_targets<'c, 'v>(
+    this: &'c StarlarkUQueryCtx<'v>,
+    dice: &'c mut DiceComputations<'_>,
+    targets: TargetListExprArg<'v>,
+) -> buck2_error::Result<Cow<'v, TargetSet<TargetNode>>> {
+    TargetListExpr::<'v, TargetNode>::unpack(targets, &this.ctx, dice)
+        .await?
+        .get(dice)
+        .await
+}
+
 #[derive(UnpackValue)]
 pub(crate) enum UnpackUnconfiguredQueryArgs<'v> {
-    ListOfStrings(ValueOf<'v, ListType<StarlarkStr>>),
+    ListOfStrings(ValueOf<'v, StarlarkList<'v, StarlarkStr>>),
     TargetSet(ValueOf<'v, StarlarkTargetSet<TargetNode>>),
 }
 

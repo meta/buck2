@@ -62,6 +62,26 @@ async fn test_audit_includes(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()>
     Ok(())
 }
 
+/// `order/TARGETS.fixture` loads `alpha.bzl` and then `zeta.bzl`, and both load `shared.bzl`.
+#[buck_test]
+async fn test_audit_includes_order(buck: &Buck) -> anyhow::Result<()> {
+    let output = buck
+        .audit(&["includes", "--json", "order/TARGETS.fixture"])
+        .await?;
+    let paths: Vec<String> = serde_json::from_str(&output.stdout)?;
+    let names: Vec<&str> = paths
+        .iter()
+        .map(|path| path.rsplit(['/', '\\']).next().unwrap_or(path))
+        .filter(|name| *name != "prelude.bzl")
+        .collect();
+    assert_eq!(
+        names,
+        ["shared.bzl", "alpha.bzl", "zeta.bzl"],
+        "each file once, after the files it loads, in the order of the load statements"
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)

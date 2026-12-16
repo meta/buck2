@@ -23,7 +23,6 @@ use starlark_derive::Freeze;
 use starlark_derive::NoSerialize;
 use starlark_derive::StarlarkPagable;
 use starlark_derive::Trace;
-use starlark_derive::starlark_module;
 use starlark_derive::starlark_value;
 
 use crate as starlark;
@@ -32,22 +31,10 @@ use crate::docs::DocMember;
 use crate::docs::DocString;
 use crate::docs::DocStringKind;
 use crate::docs::DocType;
-use crate::environment::Methods;
-use crate::environment::MethodsBuilder;
 use crate::starlark_complex_value;
 use crate::starlark_simple_value;
 use crate::values::StarlarkValue;
 use crate::values::Value;
-
-/// Main module docs
-#[starlark_module]
-fn object_docs_1(_: &mut MethodsBuilder) {
-    /// Returns the string "foo"
-    #[starlark(attribute)]
-    fn foo(this: &TestExample) -> starlark::Result<String> {
-        Ok("foo".to_owned())
-    }
-}
 
 #[derive(
     Debug,
@@ -61,15 +48,13 @@ struct TestExample {}
 
 starlark_simple_value!(TestExample);
 
-starlark::methods_static!(TEST_EXAMPLE_METHODS = object_docs_1);
-
+/// Main module docs
 #[starlark_value(type = "TestExample")]
 impl<'v> StarlarkValue<'v> for TestExample {
-    fn get_methods() -> Option<&'static Methods>
-    where
-        Self: Sized,
-    {
-        Some(TEST_EXAMPLE_METHODS.methods())
+    /// Returns the string "foo"
+    #[starlark(attribute)]
+    fn foo(this: &Self) -> starlark::Result<String> {
+        Ok("foo".to_owned())
     }
 }
 
@@ -97,18 +82,16 @@ impl<'v> Serialize for ComplexTestExample<'v> {
 
 starlark_complex_value!(ComplexTestExample);
 
-starlark::methods_static!(COMPLEX_TEST_EXAMPLE_METHODS = object_docs_1);
-
+/// Main module docs
 #[starlark_value(type = "ComplexTestExample", alloc = by_hand)]
 impl<'v> StarlarkValue<'v> for ComplexTestExample<'v>
 where
     Self: ProvidesStaticType<'v>,
 {
-    fn get_methods() -> Option<&'static Methods>
-    where
-        Self: Sized,
-    {
-        Some(COMPLEX_TEST_EXAMPLE_METHODS.methods())
+    /// Returns the string "foo"
+    #[starlark(attribute)]
+    fn foo(this: &Self) -> starlark::Result<String> {
+        Ok("foo".to_owned())
     }
 }
 
@@ -150,5 +133,32 @@ fn test_derive_docs_on_complex_values() {
                 _ => None,
             })
             .unwrap()
+    );
+}
+
+#[derive(
+    Debug,
+    Display,
+    ProvidesStaticType,
+    NoSerialize,
+    Allocative,
+    StarlarkPagable
+)]
+struct DocumentedByItsBlock {}
+
+/// A type without members,
+/// which says what it is.
+#[starlark_value(type = "DocumentedByItsBlock")]
+impl<'v> StarlarkValue<'v> for DocumentedByItsBlock {}
+
+#[test]
+fn test_the_doc_comment_of_a_block_is_the_types_documentation() {
+    let ty = DocType::from_starlark_value::<DocumentedByItsBlock>();
+    assert_eq!(
+        DocString::from_docstring(
+            DocStringKind::Rust,
+            " A type without members,\n which says what it is."
+        ),
+        ty.docs
     );
 }

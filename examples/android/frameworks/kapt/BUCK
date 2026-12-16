@@ -1,0 +1,30 @@
+oncall("build_infra")
+
+# Dagger's Java annotation processor on Kotlin sources through kapt, as `kapt("com.google.dagger:dagger-compiler")` in Gradle.
+java_annotation_processor(
+    name = "dagger-compiler",
+    processor_class = "dagger.internal.codegen.ComponentProcessor",
+    deps = ["//libs/com/google/dagger/dagger-compiler:dagger-compiler"],
+)
+
+kotlin_library(
+    name = "kapt",
+    srcs = glob(["src/main/kotlin/**/*.kt"]),
+    plugins = [":dagger-compiler"],
+    visibility = ["PUBLIC"],
+    deps = ["//libs/com/google/dagger/dagger:dagger"],
+)
+
+robolectric_test(
+    name = "tests",
+    srcs = glob(["src/test/kotlin/**/*.kt"]),
+    language = "KOTLIN",
+    manifest = "//testing:TestAndroidManifest.xml",
+    robolectric_runtime_dependencies = ["//libs/org/robolectric/android-all-instrumented:android-all-instrumented"],
+    deps = [
+        ":kapt",
+        "//libs/com/google/dagger/dagger:dagger",
+        "//libs/junit/junit:junit",
+        "//libs/org/robolectric/robolectric:robolectric",
+    ],
+)

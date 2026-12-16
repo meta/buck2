@@ -26,10 +26,11 @@ use crate::docs::DocMember;
 use crate::docs::DocParam;
 use crate::docs::DocParams;
 use crate::docs::DocStringKind;
-use crate::docs::DocType;
 use crate::eval::runtime::params::display::PARAM_FMT_OPTIONAL;
 use crate::typing::Ty;
-use crate::values::FrozenHeap;
+use crate::typing::TyCallable;
+use crate::typing::TyFunction;
+use crate::typing::function::TyCallRule;
 
 /// A wrapper for the parameters to `GlobalsBuilder::set_function` and `MethodBuilder::set_method`
 pub struct NativeCallableComponents {
@@ -40,8 +41,7 @@ pub struct NativeCallableComponents {
 }
 
 impl NativeCallableComponents {
-    /// `heap` is the builder's, for the default values to render.
-    fn doc_params(&self, heap: FrozenHeap<'_>) -> DocParams {
+    fn doc_params(&self) -> DocParams {
         let doc_param = |p: &NativeCallableParam| {
             let NativeCallableParam {
                 name,
@@ -55,11 +55,11 @@ impl NativeCallableComponents {
                 typ: ty.dupe(),
                 default_value: match required {
                     None => None,
-                    Some(NativeCallableParamDefaultValue::Optional) => {
+                    Some(NativeCallableParamDefaultValue::Absent) => {
                         Some(PARAM_FMT_OPTIONAL.to_owned())
                     }
                     Some(NativeCallableParamDefaultValue::Value(default)) => {
-                        Some(default(heap).to_repr())
+                        Some(default.to_repr())
                     }
                 },
             }
@@ -99,31 +99,31 @@ impl NativeCallableComponents {
         }
     }
 
-    /// `heap` is the builder's, for the default values to render.
-    pub(crate) fn into_docs(self, as_type: Option<(Ty, DocType)>, heap: FrozenHeap<'_>) -> DocItem {
-        let func_docs = DocFunction::from_docstring(
+    /// The documentation of the callable as a function.
+    pub(crate) fn into_function_docs(self) -> DocFunction {
+        DocFunction::from_docstring(
             DocStringKind::Rust,
-            self.doc_params(heap),
+            self.doc_params(),
             self.return_type.clone(),
             self.rust_docstring,
-        );
-        match as_type {
-            Some((_, ty_docs)) => DocItem::Type(DocType {
-                constructor: Some(func_docs),
-                ..ty_docs
-            }),
-            None => DocItem::Member(DocMember::Function(func_docs)),
-        }
+        )
     }
 
-    pub(crate) fn make_type(&self, as_type: Option<Ty>) -> Ty {
-        let result = self.return_type.clone();
+    pub(crate) fn into_docs(self) -> DocItem {
+        DocItem::Member(DocMember::Function(self.into_function_docs()))
+    }
 
-        let params = self.param_spec.param_spec();
-
-        match as_type {
-            None => Ty::function(params, result),
-            Some(type_attr) => Ty::ctor_function(type_attr, params, result),
-        }
+    /// The type of the callable. With `constructs`, it is the type of the type object that
+    /// is called as this constructor of the type `constructs`. With `rule`, a call is checked
+    /// by it.
+    pub(crate) fn make_type(&self, constructs: Option<Ty>, rule: Option<TyCallRule>) -> Ty {
+        let params = rule
+            .and_then(TyCallRule::params)
+            .unwrap_or_else(|| self.param_spec.param_spec());
+        Ty::ty_function(TyFunction {
+            type_attr: constructs,
+            callable: TyCallable::new(params, self.return_type.clone()),
+            rule,
+        })
     }
 }

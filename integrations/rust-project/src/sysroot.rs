@@ -15,13 +15,18 @@ use std::process::Stdio;
 
 #[cfg(not(fbcode_build))]
 use anyhow::Context;
+use rustc_hash::FxHashMap;
 use tracing::instrument;
 
 use crate::buck::Buck;
+use crate::buck::to_project_json;
 use crate::buck::truncate_line_ending;
 use crate::buck::utf8_output;
 use crate::cli::develop_with_sysroot;
+use crate::project_json::Crate;
 use crate::project_json::Sysroot;
+use crate::target::AliasedTargetInfo;
+use crate::target::ExpandedAndResolved;
 use crate::target::Target;
 
 #[derive(Debug)]
@@ -29,6 +34,45 @@ pub(crate) enum SysrootConfig {
     Sysroot(PathBuf),
     BuckConfig,
     Rustup,
+}
+
+/// Where a project's sysroot comes from.
+pub(crate) enum SysrootSource {
+    /// `--sysroot` or rustup.
+    Configured(Sysroot),
+    /// The buckconfig, with the rustc and proc macro server of the targets' toolchain when it has
+    /// them.
+    BuckConfig(Sysroot),
+    /// The standard library the toolchain adds as explicit deps, with the rustc and proc macro
+    /// server of the targets' toolchain, or of this sysroot when it has none.
+    Deps(PathBuf),
+}
+
+/// Requested targets become rust-analyzer workspace members.
+#[derive(Debug, PartialEq)]
+pub(crate) struct RequestedWorkspaceTargets {
+    /// Members of `sysroot_project`; the rest of the standard library is loaded as non-members.
+    pub(crate) sysroot: Vec<Target>,
+    /// Members of `crates`.
+    pub(crate) project: Vec<Target>,
+}
+
+impl RequestedWorkspaceTargets {
+    /// Split `targets` by whether they are in the buckified standard library at `sysroot_src`.
+    pub(crate) fn new(targets: Vec<Target>, sysroot_src: Option<&Path>) -> Self {
+        let Some(sysroot_src) = sysroot_src else {
+            return RequestedWorkspaceTargets {
+                sysroot: vec![],
+                project: targets,
+            };
+        };
+
+        let package = sysroot_package(sysroot_src);
+        let (sysroot, project) = targets
+            .into_iter()
+            .partition(|target| is_in_package_tree(target, &package));
+        RequestedWorkspaceTargets { sysroot, project }
+    }
 }
 
 /// Choose sysroot and sysroot_src based on platform.
@@ -39,11 +83,15 @@ pub(crate) enum SysrootConfig {
 ///
 /// `sysroot_src` is the directory that contains the source to std crates:
 /// <https://rust-analyzer.github.io/manual.html#non-cargo-based-projects>
+///
+/// `sysroot_project` contains the standard library targets visible from
+/// `requested`, and those in `requested.sysroot` are workspace members.
 #[instrument(skip_all)]
 pub(crate) fn resolve_buckconfig_sysroot(
     buck: &Buck,
     project_root: &Path,
-    universe_targets: &[Target],
+    sysroot_src: Option<PathBuf>,
+    requested: &RequestedWorkspaceTargets,
 ) -> Result<Sysroot, anyhow::Error> {
     #[cfg(fbcode_build)]
     let sysroot = project_root.join("third-party/rust-toolchain/rustup/current/basic");
@@ -63,12 +111,14 @@ pub(crate) fn resolve_buckconfig_sysroot(
         sysroot.into()
     };
 
-    let (sysroot_src, sysroot_project) = match buck.resolve_sysroot_src()? {
+    let (sysroot_src, sysroot_project) = match sysroot_src {
         Some(sysroot_src) => {
-            let sysroot_targets = buck.query_sysroot_targets(
-                &format!("fbsource//{}:", sysroot_src.to_string_lossy()),
-                universe_targets,
+            let universe_targets = [requested.sysroot.as_slice(), &requested.project].concat();
+            let mut sysroot_targets = buck.query_sysroot_targets(
+                &format!("{}:", sysroot_package(&sysroot_src)),
+                &universe_targets,
             );
+            sysroot_targets.extend(requested.sysroot.iter().cloned());
 
             // the `library` path component needs to be appended to the `sysroot_src_path`
             // so that rust-analyzer will be able to find standard library sources.
@@ -77,11 +127,11 @@ pub(crate) fn resolve_buckconfig_sysroot(
             let mut sysroot_project = develop_with_sysroot(
                 buck,
                 sysroot_targets,
-                Sysroot {
+                SysrootSource::Configured(Sysroot {
                     sysroot: sysroot.clone(),
                     sysroot_src: Some(sysroot_src.clone()),
                     sysroot_project: None,
-                },
+                }),
                 true,
                 false,
                 false,
@@ -89,14 +139,7 @@ pub(crate) fn resolve_buckconfig_sysroot(
                 &[],
                 None,
             )?;
-            for krate in &mut sysroot_project.crates {
-                if let Some(display_name) = &mut krate.display_name {
-                    *display_name = display_name
-                        .strip_suffix("-0.0.0") // rust-analyzer identifies lang crates by name, so we need `core-0.0.0` to be `core`
-                        .unwrap_or(display_name)
-                        .to_owned();
-                }
-            }
+            strip_lang_crate_versions(&mut sysroot_project.crates);
 
             (Some(sysroot_src), Some(sysroot_project))
         }
@@ -108,6 +151,71 @@ pub(crate) fn resolve_buckconfig_sysroot(
         sysroot_src,
         sysroot_project,
     })
+}
+
+fn sysroot_package(sysroot_src: &Path) -> String {
+    format!("fbsource//{}", sysroot_src.to_string_lossy())
+}
+
+/// Is `target` in `package` or one of its subpackages?
+fn is_in_package_tree(target: &Target, package: &str) -> bool {
+    target
+        .strip_prefix(package)
+        .is_some_and(|rest| rest.starts_with(':') || rest.starts_with('/'))
+}
+
+/// The sysroot made of the standard library that `expanded_and_resolved` depends on, with the
+/// rustc and proc macro server in `sysroot`.
+pub(crate) fn standard_library_sysroot(
+    buck: &Buck,
+    sysroot: PathBuf,
+    expanded_and_resolved: &ExpandedAndResolved,
+    aliases: &FxHashMap<Target, AliasedTargetInfo>,
+) -> Result<Sysroot, anyhow::Error> {
+    let Some(standard_library) = &expanded_and_resolved.sysroot.standard_library else {
+        return Ok(Sysroot {
+            sysroot,
+            sysroot_src: None,
+            sysroot_project: None,
+        });
+    };
+
+    let mut sysroot = Sysroot {
+        sysroot,
+        sysroot_src: Some(standard_library.src.clone()),
+        sysroot_project: None,
+    };
+    let standard_library = ExpandedAndResolved {
+        queried_proc_macros: expanded_and_resolved.queried_proc_macros.clone(),
+        resolved_deps: standard_library.resolved_deps.clone(),
+        ..Default::default()
+    };
+    let mut project = to_project_json(
+        sysroot.clone(),
+        standard_library,
+        aliases.clone(),
+        false,
+        false,
+        &[],
+        &[],
+        buck,
+        None,
+    )?;
+    strip_lang_crate_versions(&mut project.crates);
+    sysroot.sysroot_project = Some(project);
+    Ok(sysroot)
+}
+
+/// rust-analyzer identifies lang crates by name, so `core-0.0.0` needs to be `core`.
+fn strip_lang_crate_versions(crates: &mut [Crate]) {
+    for krate in crates {
+        if let Some(display_name) = &mut krate.display_name {
+            *display_name = display_name
+                .strip_suffix("-0.0.0")
+                .unwrap_or(display_name)
+                .to_owned();
+        }
+    }
 }
 
 #[instrument(ret)]
@@ -134,4 +242,33 @@ pub(crate) fn resolve_rustup_sysroot() -> Result<Sysroot, anyhow::Error> {
         sysroot_project: None, // rustup sysroot is not buckified
     };
     Ok(sysroot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requested_workspace_targets() {
+        let sysroot_src = Path::new("third-party/rust-toolchain/1.99.1/rust");
+        let targets = [
+            "fbsource//third-party/rust-toolchain/1.99.1/rust:std",
+            "fbsource//third-party/rust-toolchain/1.99.1/rust/library:core",
+            "fbsource//third-party/rust-toolchain/1.99.1/rustup:rustup",
+            "fbcode//rust_devx/rust_devx_e2e:libfoo",
+        ]
+        .map(Target::new)
+        .to_vec();
+
+        let requested = RequestedWorkspaceTargets::new(targets.clone(), Some(sysroot_src));
+
+        assert_eq!(
+            requested,
+            RequestedWorkspaceTargets {
+                sysroot: targets[..2].to_vec(),
+                // `rustup` shares the path prefix, but is a sibling package.
+                project: targets[2..].to_vec(),
+            }
+        );
+    }
 }

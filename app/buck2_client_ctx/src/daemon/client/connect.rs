@@ -25,6 +25,7 @@ use buck2_cli_proto::DaemonProcessInfo;
 use buck2_cli_proto::daemon_api_client::DaemonApiClient;
 use buck2_common::buckd_connection::BUCK_AUTH_TOKEN_HEADER;
 use buck2_common::buckd_connection::ConnectionType;
+use buck2_common::buckd_connection::daemon_is_exiting;
 use buck2_common::client_utils::RetryError;
 use buck2_common::client_utils::get_channel_tcp;
 use buck2_common::client_utils::get_channel_uds;
@@ -73,10 +74,10 @@ use crate::daemon::client::BuckdClientConnector;
 use crate::daemon::client::BuckdLifecycleLock;
 use crate::daemon::client::kill;
 use crate::daemon::client::kill::hard_kill_until;
-use crate::daemon::client::namespaces::prune_exited_unidaemon_namespaces;
 use crate::daemon::client::tenant_slot::SlotOwner;
 use crate::daemon::client::tenant_slot::TenantProxy;
 use crate::daemon::client::tenant_slot::probe_slot;
+use crate::daemon::client::tonic_status_to_error;
 use crate::daemon::daemon_windows::spawn_background_process_on_windows;
 use crate::daemon_constraints;
 use crate::daemon_constraints::get_possibly_nested_invocation_daemon_uuid;
@@ -420,6 +421,13 @@ pub fn buckd_startup_init_timeout() -> buck2_error::Result<Duration> {
     ))
 }
 
+/// How long a command waits for the lifecycle lock of its checkout's tenant. The command that
+/// holds it may replace the tenant's daemon within one startup deadline and then start the
+/// namespace's daemon within another, so a waiter that arrives as it begins outlasts both.
+fn tenant_lifecycle_lock_timeout() -> buck2_error::Result<Duration> {
+    Ok(buckd_startup_init_timeout()? * 2)
+}
+
 const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// An explicit `BUCKD_LAUNCH_TIMEOUT` is taken literally.
@@ -448,6 +456,55 @@ async fn get_unix_daemon_and_args<'a>(
         executable: get_daemon_exe()?.into_os_string(),
         args: args.into_iter().map(Cow::Borrowed).collect(),
     })
+}
+
+/// One pass of [`BootstrapBuckdClient::connect`].
+enum ConnectAttempt {
+    Connected(Box<BootstrapBuckdClient>),
+    /// The namespace daemon committed to exit between accepting this command and its
+    /// registration; see `BUCK_DAEMON_EXITING_HEADER`.
+    DaemonExiting(buck2_error::Error),
+}
+
+/// A daemon that could not be contacted.
+enum Unreachable {
+    /// It did not answer, for the reason given.
+    Silent(DaemonWasStartedReason),
+    /// It answered that it is exiting, with this refusal.
+    Exiting(buck2_error::Error),
+}
+
+/// What an attempt to reach an existing daemon found.
+enum Contact {
+    /// The daemon answered: its client.
+    Client(Box<BootstrapBuckdClient>),
+    /// The daemon could not be contacted. The caller decides whether to wait for it or replace it.
+    Unreachable(Unreachable),
+}
+
+/// Tries to turn a channel to an existing daemon into its client. A namespace daemon that has
+/// begun to exit answers but refuses the status request and says so; it counts as unreachable,
+/// and the caller waits for its exit. A daemon whose process is gone counts the same way, since
+/// another process may hold its port by now. Any other failure is an error.
+async fn upgrade_existing(
+    paths: &InvocationPaths,
+    pid: i64,
+    channel: BuckdChannel,
+) -> buck2_error::Result<Contact> {
+    match channel.upgrade_unless_exiting().await {
+        Ok(Answer::Ready(client)) => Ok(Contact::Client(Box::new(client))),
+        Ok(Answer::Exiting(exiting)) if paths.unidaemon_key().is_some() => {
+            Ok(Contact::Unreachable(Unreachable::Exiting(exiting)))
+        }
+        Ok(Answer::Exiting(exiting)) => Err(exiting),
+        Err(error) if pid_present_on_system(pid) == Some(false) => {
+            tracing::debug!("Daemon status failed and its pid is gone: {:#}", error);
+            Ok(Contact::Unreachable(Unreachable::Silent(
+                buck2_data::DaemonWasStartedReason::NoDaemonProcess,
+            )))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Responsible for starting the daemon when no daemon is running.
@@ -856,24 +913,38 @@ pub struct BuckdChannel {
 impl BuckdChannel {
     /// Upgrade this BuckdChannel to a BootstrapBuckdClient.
     pub async fn upgrade(self) -> buck2_error::Result<BootstrapBuckdClient> {
+        self.upgrade_unless_exiting().await?.ready()
+    }
+
+    /// Tries to upgrade to the daemon's client. The refusal of a daemon that has begun to exit
+    /// comes back as [`Answer::Exiting`]; [`Self::upgrade`] reports it like any other failure.
+    async fn upgrade_unless_exiting(self) -> buck2_error::Result<Answer<BootstrapBuckdClient>> {
         let Self {
             info,
             daemon_dir,
             mut client,
         } = self;
 
-        let daemon_status = get_daemon_status(&mut client)
+        let daemon_status = match get_daemon_status(&mut client)
             .await
-            .buck_error_context("Error obtaining daemon status")?;
+            .buck_error_context("Error obtaining daemon status")?
+        {
+            Answer::Ready(daemon_status) => daemon_status,
+            Answer::Exiting(exiting) => {
+                return Ok(Answer::Exiting(
+                    exiting.context("Error obtaining daemon status".to_owned()),
+                ));
+            }
+        };
 
-        Ok(BootstrapBuckdClient {
+        Ok(Answer::Ready(BootstrapBuckdClient {
             info,
             daemon_dir,
             client,
             constraints: daemon_status.constraints,
             tenant_generation: daemon_status.tenant_generation,
             daemon_start_instant: daemon_status.start_instant,
-        })
+        }))
     }
 }
 
@@ -906,9 +977,42 @@ impl BootstrapBuckdClient {
     #[inline(never)]
     pub fn connect<'a>(
         paths: &'a InvocationPaths,
-        mut options: BuckdConnectOptions,
+        options: BuckdConnectOptions,
         events_ctx: &'a mut EventsCtx,
     ) -> LocalBoxFuture<'a, buck2_error::Result<Self>> {
+        Box::pin(async move {
+            let again = options.clone();
+            let exiting = match Self::connect_attempt(paths, options, events_ctx).await? {
+                ConnectAttempt::Connected(client) => return Ok(*client),
+                ConnectAttempt::DaemonExiting(error) => error,
+            };
+            // The daemon committed to exit between accepting this command and its registration.
+            // Connecting again waits for it to be gone and starts a replacement, with a fresh
+            // budget, since the first connection's budget did not cover this. Once only: a daemon
+            // exiting on two connections in a row is reported.
+            events_ctx
+                .eprintln("Shared daemon is exiting; connecting again...")
+                .await?;
+            match Self::connect_attempt(paths, again, events_ctx).await {
+                Ok(ConnectAttempt::Connected(client)) => Ok(*client),
+                Ok(ConnectAttempt::DaemonExiting(error)) => Err(daemon_connect_error(error, paths)
+                    .await
+                    .tag([ErrorTag::DaemonConnect])
+                    .context(format!(
+                        "The shared daemon was exiting on two connections in a row; the first: {exiting:#}"
+                    ))),
+                Err(error) => Err(error.context(format!(
+                    "Connecting again after the shared daemon began to exit: {exiting:#}"
+                ))),
+            }
+        })
+    }
+
+    fn connect_attempt<'a>(
+        paths: &'a InvocationPaths,
+        mut options: BuckdConnectOptions,
+        events_ctx: &'a mut EventsCtx,
+    ) -> LocalBoxFuture<'a, buck2_error::Result<ConnectAttempt>> {
         Box::pin(async move {
             let shared = paths.routing()?.is_shared();
             let deadline = StartupDeadline::duration_from_now(buckd_startup_init_timeout()?)?;
@@ -917,9 +1021,13 @@ impl BootstrapBuckdClient {
                 Some(
                     BuckdLifecycleLock::lock_with_timeout(
                         paths.tenant_paths().unshared_daemon_dir()?,
-                        StartupDeadline::duration_from_now(buckd_startup_init_timeout()?)?,
+                        StartupDeadline::duration_from_now(tenant_lifecycle_lock_timeout()?)?,
                     )
-                    .await?,
+                    .await
+                    .buck_error_context(
+                        "Waiting for this checkout's lifecycle lock, which a command holds while \
+                         it starts, replaces or stops the checkout's daemon",
+                    )?,
                 )
             } else {
                 None
@@ -941,6 +1049,15 @@ impl BootstrapBuckdClient {
                         }
                     },
                     BuckdConnectOptions::Options(options) => {
+                        // The tenant this command runs in cannot be replaced from inside it:
+                        // stopping it cancels the command whose action or test started this
+                        // one, and until then its disk stays owned.
+                        if let SlotOwner::Unreachable(record) = &slot {
+                            refuse_stopping_unreachable_parent(
+                                record,
+                                DaemonWasStartedReason::CouldNotConnectToDaemon,
+                            )?;
+                        }
                         let proxy = match &slot {
                             SlotOwner::Proxy(proxy) => Some(proxy),
                             _ => None,
@@ -1019,8 +1136,7 @@ impl BootstrapBuckdClient {
             };
 
             if let Err(e) = res {
-                // Advice is an intentional rejection, not a failed daemon startup.
-                if e.has_tag(ErrorTag::AgentAdviceBlocked) {
+                if client_declined_to_connect(&e) {
                     return Err(e);
                 }
                 Err(daemon_connect_error(e, paths)
@@ -1061,7 +1177,21 @@ impl BootstrapBuckdClient {
                         // the proxy under the lock and then waits for the tenant to initialize,
                         // which may take long, so the lock is released only here.
                         drop(tenant_lifecycle);
-                        let response = client
+                        // Test gate, `<isolation>,<path>`: a command of that isolation writes
+                        // `<path>.started` here, connected but not yet registered, and waits for
+                        // `<path>.release`.
+                        if let Some(gate) = buck2_env!(
+                            "BUCK2_TEST_UNIDAEMON_REGISTER_GATE",
+                            applicability = testing
+                        )? && let Some((isolation, gate)) = gate.split_once(',')
+                            && paths.isolation == isolation
+                        {
+                            std::fs::write(format!("{gate}.started"), b"registering")?;
+                            while !std::path::Path::new(&format!("{gate}.release")).exists() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        }
+                        let registration = client
                             .client
                             .unstable_register_tenant(tonic::Request::new(
                                 buck2_cli_proto::UnstableRegisterTenantRequest {
@@ -1081,18 +1211,34 @@ impl BootstrapBuckdClient {
                                         .clone(),
                                 },
                             ))
-                            .await?
-                            .into_inner();
+                            .await;
+                        let response = match registration {
+                            Ok(response) => response.into_inner(),
+                            Err(status) if daemon_is_exiting(&status) => {
+                                return Ok(ConnectAttempt::DaemonExiting(status.into()));
+                            }
+                            // The connection broke, and the daemon's process went between
+                            // accepting this command and its registration, with an exit this
+                            // command did not see refused or with a crash. Connecting again starts
+                            // a fresh one either way. An answer the daemon sent stands, whatever
+                            // the daemon does next: a refusal of a `kill` or `clean` must not be
+                            // undone by a replacement.
+                            Err(status)
+                                if !answered_by_daemon(&status)
+                                    && namespace_daemon_gone(paths, client.info.pid).await =>
+                            {
+                                return Ok(ConnectAttempt::DaemonExiting(status.into()));
+                            }
+                            Err(status) => return Err(status.into()),
+                        };
                         if let Some(extra) = &mut client.constraints.extra {
                             extra.materializer_state_identity =
                                 response.materializer_state_identity;
                         }
                         paths.select_tenant_generation(response.generation);
-                        let current = paths.unidaemon_key();
-                        prune_exited_unidaemon_namespaces(paths, current.as_ref()).await;
                     }
                 }
-                Ok(client)
+                Ok(ConnectAttempt::Connected(Box::new(client)))
             }
         })
     }
@@ -1172,12 +1318,21 @@ pub async fn connect_buckd(
     match BootstrapBuckdClient::connect(paths, options, events_ctx).await {
         Ok(client) => Ok(client.to_connector()),
         Err(e) => {
-            if !e.has_tag(ErrorTag::AgentAdviceBlocked) {
+            if !client_declined_to_connect(&e) {
                 events_ctx.handle_daemon_connection_failure();
             }
             Err(e)
         }
     }
+}
+
+/// Whether connecting failed because this client chose not to go on, rather than because a
+/// daemon could not be started or reached and replaced. Such an error is reported as it is: the
+/// command did not crash, and the advice to kill the daemon or delete its directory would be
+/// wrong, most of all for a client that runs under that daemon.
+pub(crate) fn client_declined_to_connect(error: &buck2_error::Error) -> bool {
+    error.has_tag(ErrorTag::AgentAdviceBlocked)
+        || error.has_tag(ErrorTag::DaemonUnreachableFromNestedClient)
 }
 
 pub async fn establish_connection_existing(
@@ -1193,6 +1348,30 @@ pub async fn establish_connection_existing(
                     .await?
                     .upgrade()
                     .await
+            },
+        )
+        .await
+}
+
+/// The status of the daemon in `daemon_dir`, for a command that reports on daemons it does not
+/// run anything in: asked once and within `timeout`, without following the daemon's logs.
+pub async fn existing_daemon_status(
+    daemon_dir: &DaemonDir,
+    timeout: Duration,
+    snapshot: bool,
+    include_tokio_runtime_metrics: bool,
+) -> buck2_error::Result<buck2_cli_proto::StatusResponse> {
+    let deadline = StartupDeadline::duration_from_now(timeout)?;
+    deadline
+        .run(
+            "asking an existing Buck daemon for its status",
+            async move {
+                let mut channel = BuckdProcessInfo::load(daemon_dir)?.create_channel().await?;
+                Ok(
+                    *request_status(&mut channel.client, snapshot, include_tokio_runtime_metrics)
+                        .await?
+                        .ready()?,
+                )
             },
         )
         .await
@@ -1270,6 +1449,26 @@ fn refuse_moving_parent_tenant(
     Err(BuckdConnectError::NestedConstraintMismatch { reason }.into())
 }
 
+/// A client that an action or test runs must not kill or replace the daemon that runs it: that
+/// fails the command the action or test belongs to, and with it this client. `record` is of a
+/// live daemon this client could not connect to for `reason`.
+fn refuse_stopping_unreachable_parent(
+    record: &DaemonProcessInfo,
+    reason: DaemonWasStartedReason,
+) -> buck2_error::Result<()> {
+    if !is_record_of_parent_daemon(
+        get_possibly_nested_invocation_daemon_uuid().as_deref(),
+        record,
+    ) {
+        return Ok(());
+    }
+    Err(BuckdConnectError::UnreachableFromNestedClient {
+        pid: record.pid,
+        reason,
+    }
+    .into())
+}
+
 async fn establish_connection(
     paths: &InvocationPaths,
     options: &BuckdConnectDaemonOptions,
@@ -1344,10 +1543,15 @@ async fn establish_connection_inner(
     let daemon_was_started_reason = {
         match BuckdProcessInfo::load_if_exists(&daemon_dir) {
             Ok(Some(buckd_info)) => {
-                match try_connect_existing(&buckd_info, &deadline, &lifecycle_lock).await {
-                    Ok(channel) => {
-                        let mut client = channel.upgrade().await?;
-
+                let connected = match try_connect_existing(&buckd_info, &deadline, &lifecycle_lock)
+                    .await
+                {
+                    Ok(channel) => upgrade_existing(paths, buckd_info.info.pid, channel).await?,
+                    Err(reason) => Contact::Unreachable(Unreachable::Silent(reason)),
+                };
+                match connected {
+                    Contact::Client(client) => {
+                        let mut client = *client;
                         let reason = match constraints.satisfied(&client.constraints) {
                             Ok(()) => return Ok(client),
                             Err(reason) => reason,
@@ -1358,7 +1562,9 @@ async fn establish_connection_inner(
                             &client.constraints,
                         ) {
                             match reason {
-                                ConstraintUnsatisfiedReason::TraceIo
+                                ConstraintUnsatisfiedReason::Version
+                                | ConstraintUnsatisfiedReason::UserVersion
+                                | ConstraintUnsatisfiedReason::TraceIo
                                 | ConstraintUnsatisfiedReason::StartupConfig
                                 | ConstraintUnsatisfiedReason::BuckSettings { .. } => {
                                     return Err(BuckdConnectError::NestedConstraintMismatch {
@@ -1366,7 +1572,10 @@ async fn establish_connection_inner(
                                     }
                                     .into());
                                 }
-                                _ => (),
+                                // The daemon's state is corrupt, also for the command that
+                                // runs this client's action.
+                                ConstraintUnsatisfiedReason::RejectDaemonId
+                                | ConstraintUnsatisfiedReason::SqliteIdentity => (),
                             }
                         }
 
@@ -1421,19 +1630,69 @@ async fn establish_connection_inner(
 
                         reason.to_daemon_was_started_reason()
                     }
-                    Err(reason) => {
+                    Contact::Unreachable(unreachable) => {
+                        let process_gone = matches!(
+                            unreachable,
+                            Unreachable::Silent(
+                                buck2_data::DaemonWasStartedReason::NoDaemonProcess
+                            )
+                        );
+                        if let Unreachable::Silent(reason) = &unreachable
+                            && !process_gone
+                        {
+                            refuse_stopping_unreachable_parent(&buckd_info.info, *reason)?;
+                        }
+                        // A namespace daemon that could not be contacted may be on its way out. One
+                        // that committed to exit refuses requests until its last eviction has
+                        // drained, then releases its lifetime lock as its process ends; this
+                        // command waits for that for as long as it can. One that went silent gets a
+                        // moment to do the same.
                         if paths.routing()?.is_shared()
-                            && match paths.unidaemon_key() {
-                                Some(key) => UnidaemonLifetimeLock::is_held(paths, &key).await?,
-                                None => buckd_info.may_be_running()?,
+                            && match (&unreachable, paths.unidaemon_key()) {
+                                (Unreachable::Exiting(_), Some(key)) => {
+                                    // Half the remaining budget; the other half starts the
+                                    // replacement daemon. A budget already spent still gets one
+                                    // probe and the message below rather than a timeout.
+                                    let wait = deadline
+                                        .rem_duration("waiting for the namespace daemon to exit")
+                                        .map_or(Duration::ZERO, |remaining| remaining / 2);
+                                    !UnidaemonLifetimeLock::wait_until_free(paths, &key, wait)
+                                        .await?
+                                }
+                                // An exiting daemon closes its socket before it releases the lock,
+                                // so an uncontactable daemon gets the same moment as one whose
+                                // process was seen to go, within what the command may still wait.
+                                (_, Some(key)) => {
+                                    let grace = LIFETIME_LOCK_RELEASE_GRACE.min(
+                                        deadline
+                                            .rem_duration("waiting for the namespace daemon to go")
+                                            .unwrap_or(Duration::ZERO),
+                                    );
+                                    !UnidaemonLifetimeLock::wait_until_free(paths, &key, grace)
+                                        .await?
+                                }
+                                (_, None) => buckd_info.may_be_running()?,
                             }
                         {
-                            return Err(buck2_error!(
-                                ErrorTag::Input,
-                                "Shared daemon is alive but could not be contacted: {}. No daemon was killed; if it does not recover, `buck2 killall` stops it.",
-                                explain_failed_to_connect_reason(reason)
-                            ));
+                            return Err(match unreachable {
+                                Unreachable::Exiting(exiting) => exiting.context(
+                                    "Shared daemon is exiting but has not released its namespace yet; retry shortly, or `buck2 killall` stops it now"
+                                        .to_owned(),
+                                ),
+                                Unreachable::Silent(reason) => buck2_error!(
+                                    ErrorTag::Input,
+                                    "Shared daemon is alive but could not be contacted: {}. No daemon was killed; if it does not recover, `buck2 killall` stops it.",
+                                    explain_failed_to_connect_reason(reason)
+                                ),
+                            });
                         }
+                        let reason = match unreachable {
+                            Unreachable::Silent(reason) => reason,
+                            // Its lock was released: treat it like a silent daemon that has gone.
+                            Unreachable::Exiting(_) => {
+                                DaemonWasStartedReason::CouldNotConnectToDaemon
+                            }
+                        };
                         //
                         // This kill can fail with EPERM when the recorded pid belongs to another
                         // uid, or was recorded inside a pid namespace and resolves to an unrelated
@@ -1448,16 +1707,22 @@ async fn establish_connection_inner(
                         if !paths.routing()?.is_shared() {
                             events_ctx
                                 .eprintln(&format!(
-                                    "Could not connect to buck2 daemon ({}), killing daemon..",
-                                    explain_failed_to_connect_reason(reason)
+                                    "Could not connect to buck2 daemon ({}), {}",
+                                    explain_failed_to_connect_reason(reason),
+                                    if process_gone {
+                                        "starting new buck2 daemon.."
+                                    } else {
+                                        "killing daemon.."
+                                    }
                                 ))
                                 .await?;
                             // Half the remaining time. The other half is for waiting until the
                             // daemon releases its outputs (`start_new_buckd_and_connect`), so a
                             // daemon that dies late still lets the command start, and one that
                             // never dies leaves time to be named in the error there.
-                            if let Err(error) =
-                                hard_kill_until(&buckd_info.info, &deadline.half()?).await
+                            if !process_gone
+                                && let Err(error) =
+                                    hard_kill_until(&buckd_info.info, &deadline.half()?).await
                             {
                                 let error = BuckdConnectError::DaemonKillFailed { error };
                                 events_ctx.eprintln(&format!("{error}")).await?;
@@ -1788,42 +2053,80 @@ struct DaemonStatus {
     start_instant: Option<Instant>,
 }
 
-async fn get_daemon_status(
-    client: &mut DaemonApiClient<InterceptedService<Channel, BuckAddAuthTokenInterceptor>>,
-) -> buck2_error::Result<DaemonStatus> {
-    // NOTE: No tailers in bootstrap client, we capture logs if we fail to connect, but
-    // otherwise we leave them alone.
-    let mut events_ctx = EventsCtx::new(None, vec![Box::new(StdoutStderrForwarder)]);
-    // Subtracting server uptime from the request start makes RPC latency move the estimated
-    // daemon start earlier, so it cannot exclude a relevant OOM record.
-    let status_request_start = Instant::now();
-    let status = DaemonEventsCtx::without_tailers(&mut events_ctx)
-        .unpack_oneshot({
-            client.status(tonic::Request::new(buck2_cli_proto::StatusRequest {
-                snapshot: false,
-                include_tokio_runtime_metrics: false,
-            }))
-        })
-        .await?;
+/// What a daemon answered a request with.
+enum Answer<T> {
+    Ready(T),
+    /// The daemon refused because it has begun to exit; see `BUCK_DAEMON_EXITING_HEADER`. The error
+    /// is that refusal, for callers that do not tell it apart.
+    Exiting(buck2_error::Error),
+}
 
-    let status: buck2_cli_proto::StatusResponse = match status {
-        CommandOutcome::Success(r) => Ok(r),
-        CommandOutcome::Failure(_) => Err(buck2_error!(
+impl<T> Answer<T> {
+    /// The answer, with an exiting daemon's refusal reported like any other failure.
+    fn ready(self) -> buck2_error::Result<T> {
+        match self {
+            Self::Ready(answer) => Ok(answer),
+            Self::Exiting(error) => Err(error),
+        }
+    }
+}
+
+async fn request_status(
+    client: &mut DaemonApiClient<InterceptedService<Channel, BuckAddAuthTokenInterceptor>>,
+    snapshot: bool,
+    include_tokio_runtime_metrics: bool,
+) -> buck2_error::Result<Answer<Box<buck2_cli_proto::StatusResponse>>> {
+    // No tailers: a status request does not follow the daemon's logs.
+    let mut events_ctx = EventsCtx::new(None, vec![Box::new(StdoutStderrForwarder)]);
+    let response = match client
+        .status(tonic::Request::new(buck2_cli_proto::StatusRequest {
+            snapshot,
+            include_tokio_runtime_metrics,
+        }))
+        .await
+    {
+        // Expected of a daemon on its way out; not reported to subscribers as a failure.
+        Err(status) if daemon_is_exiting(&status) => {
+            return Ok(Answer::Exiting(tonic_status_to_error(status)));
+        }
+        response => response,
+    };
+    let status = DaemonEventsCtx::without_tailers(&mut events_ctx)
+        .unpack_oneshot(async { response })
+        .await;
+
+    match status {
+        Err(error) => Err(error),
+        Ok(CommandOutcome::Success(r)) => Ok(Answer::Ready(Box::new(r))),
+        Ok(CommandOutcome::Failure(_)) => Err(buck2_error!(
             ErrorTag::DaemonStatus,
             "Unexpected failure message in status()"
         )),
-    }?;
+    }
+}
+
+/// The daemon's status, or the refusal of a daemon that has begun to exit.
+async fn get_daemon_status(
+    client: &mut DaemonApiClient<InterceptedService<Channel, BuckAddAuthTokenInterceptor>>,
+) -> buck2_error::Result<Answer<DaemonStatus>> {
+    // Subtracting server uptime from the request start makes RPC latency move the estimated
+    // daemon start earlier, so it cannot exclude a relevant OOM record.
+    let status_request_start = Instant::now();
+    let status = match request_status(client, false, false).await? {
+        Answer::Ready(status) => *status,
+        Answer::Exiting(error) => return Ok(Answer::Exiting(error)),
+    };
 
     let start_instant = status
         .uptime
         .and_then(|uptime| Duration::try_from(uptime).ok())
         .and_then(|uptime| status_request_start.checked_sub(uptime));
 
-    Ok(DaemonStatus {
+    Ok(Answer::Ready(DaemonStatus {
         constraints: status.daemon_constraints.unwrap_or_default(),
         tenant_generation: status.tenant_generation,
         start_instant,
-    })
+    }))
 }
 
 pub fn get_daemon_exe() -> buck2_error::Result<PathBuf> {
@@ -1887,6 +2190,18 @@ enum BuckdConnectError {
     #[error("buck2 daemon constraint mismatch during nested invocation: {reason}")]
     #[buck2(tag = DaemonNestedConstraintsMismatch)]
     NestedConstraintMismatch { reason: ConstraintUnsatisfiedReason },
+    #[error(
+        "Cannot run this `buck2` command: it was started by an action or test of the buck2 daemon it has to use (pid {pid}), and it cannot reach that daemon ({}). \
+        The daemon was left running, because killing it would fail the command that runs this action or test. \
+        This usually means the action or test runs without network access, where the daemon cannot be reached: \
+        mock the `buck2` call, or give the test network access",
+        explain_failed_to_connect_reason(*.reason)
+    )]
+    #[buck2(tag = DaemonUnreachableFromNestedClient)]
+    UnreachableFromNestedClient {
+        pid: i64,
+        reason: DaemonWasStartedReason,
+    },
     #[error("buckd info {path} does not exist")]
     #[buck2(tag = BuckdInfoMissing)]
     BuckdInfoMissing { path: AbsNormPathBuf },
@@ -2073,6 +2388,34 @@ impl BuckdProcessInfoDiagnostic {
 
 // N.B. that if the daemon has already exited and the pid has been reused, this
 // may give incorrect results.
+/// Whether the namespace daemon recorded as `pid` is gone or going. Its connection breaks a
+/// moment before its process is gone, and the process releases the namespace's lifetime lock as
+/// it goes, so a process still present is given the moment a stopping one needs. A failure to
+/// probe counts as "not gone": the caller reports the error it had, not the probe's.
+async fn namespace_daemon_gone(paths: &InvocationPaths, pid: i64) -> bool {
+    if pid_present_on_system(pid) == Some(false) {
+        return true;
+    }
+    let Some(key) = paths.unidaemon_key() else {
+        return false;
+    };
+    match UnidaemonLifetimeLock::wait_until_free(paths, &key, LIFETIME_LOCK_RELEASE_GRACE).await {
+        Ok(gone) => gone,
+        Err(error) => {
+            tracing::debug!("Could not tell whether the namespace daemon is gone: {error:#}");
+            false
+        }
+    }
+}
+
+/// Whether `status` is an answer the daemon sent, as opposed to one tonic made on this side for a
+/// connection that failed or broke. tonic builds a received status from the response headers with
+/// no error source, and attaches the underlying error as the source of every status it derives
+/// from a local failure.
+fn answered_by_daemon(status: &tonic::Status) -> bool {
+    std::error::Error::source(status).is_none()
+}
+
 fn pid_present_on_system(pid: i64) -> Option<bool> {
     Pid::from_i64(pid)
         .ok()
@@ -2129,8 +2472,16 @@ fn is_nested_invocation(
     buck2_daemon_uuid == Some(&daemon.daemon_id)
 }
 
+/// [`is_nested_invocation`] for a daemon this client cannot ask: whether `record` leads to the
+/// daemon whose action or test started this client. A record without an id, written by a daemon
+/// that predates the field, never does.
+fn is_record_of_parent_daemon(buck2_daemon_uuid: Option<&str>, record: &DaemonProcessInfo) -> bool {
+    !record.daemon_id.is_empty() && buck2_daemon_uuid == Some(record.daemon_id.as_str())
+}
+
 #[cfg(test)]
 mod tests {
+    use buck2_error::Tier;
     use buck2_error::internal_error;
     use buck2_settings::BuckSettings;
 
@@ -2220,6 +2571,55 @@ mod tests {
         assert_eq!(
             killed_by_someone_else.category_key(),
             "DAEMON_STARTUP_FAILED:SIGKILL"
+        );
+    }
+
+    #[test]
+    fn test_is_record_of_parent_daemon() {
+        let record = |daemon_id: &str| DaemonProcessInfo {
+            daemon_id: daemon_id.to_owned(),
+            ..Default::default()
+        };
+        assert!(
+            is_record_of_parent_daemon(Some("foo"), &record("foo")),
+            "the daemon that exported its id to this client wrote the record"
+        );
+        assert!(
+            !is_record_of_parent_daemon(Some("foo"), &record("bar")),
+            "the record is of another daemon than the one this client runs under"
+        );
+        assert!(
+            !is_record_of_parent_daemon(Some("foo"), &record("")),
+            "a record without an id is of a daemon that predates it"
+        );
+        assert!(
+            !is_record_of_parent_daemon(Some(""), &record("")),
+            "an empty id in the environment names no daemon"
+        );
+        assert!(
+            !is_record_of_parent_daemon(None, &record("foo")),
+            "without an id in the environment this client runs under no daemon"
+        );
+    }
+
+    #[test]
+    fn test_unreachable_from_nested_client_is_a_user_error() {
+        let error: buck2_error::Error = BuckdConnectError::UnreachableFromNestedClient {
+            pid: 123,
+            reason: DaemonWasStartedReason::CouldNotConnectToDaemon,
+        }
+        .into();
+        assert_eq!(
+            error.category_key(),
+            "DAEMON_UNREACHABLE_FROM_NESTED_CLIENT"
+        );
+        assert_eq!(error.get_tier(), Some(Tier::Input));
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(
+                "(pid 123), and it cannot reach that daemon (Could not connect to daemon)"
+            ),
+            "{message}"
         );
     }
 
@@ -2322,7 +2722,7 @@ mod tests {
     #[test]
     fn test_buck_settings_mismatch() {
         for settings in [
-            r#"{"analysis":{"record_requested_anon_targets":false}}"#,
+            r#"{"digest":{"source_algorithm":"SHA1"}}"#,
             r#"{"hydration":{"enable_paging":true}}"#,
             r#"{"log_download":{"log_url":"https://example.com/"}}"#,
             r#"{"package_visibility":{"default_intersection":"enforce"}}"#,
@@ -2513,6 +2913,7 @@ mod tests {
             version: "92ca877522e06be7580a7ea2d622a3c06712322a".to_owned(),
             auth_token: "redacted".to_owned(),
             pid_start_time: 0,
+            daemon_id: String::new(),
         };
         let daemon_dir = DaemonDir {
             path: AbsNormPathBuf::new("/tmp/buckd".into()).expect("daemon dir should be valid"),
@@ -2540,6 +2941,7 @@ mod tests {
             version: "92ca877522e06be7580a7ea2d622a3c06712322a".to_owned(),
             auth_token: "redacted".to_owned(),
             pid_start_time: 0,
+            daemon_id: String::new(),
         };
         let daemon_dir = DaemonDir {
             path: AbsNormPathBuf::new("/tmp/buckd".into()).expect("daemon dir should be valid"),
@@ -2613,5 +3015,14 @@ mod tests {
         .await
         .expect("Waited for a daemon that reported that it failed to start");
         assert!(connected.is_err());
+    }
+
+    #[test]
+    fn test_record_without_daemon_id_loads() {
+        let older: DaemonProcessInfo = serde_json::from_str(
+            r#"{"pid":1,"endpoint":"tcp:1","version":"v","auth_token":"t","pid_start_time":2}"#,
+        )
+        .expect("a record written before the daemon id was recorded should load");
+        assert_eq!(older.daemon_id, "");
     }
 }

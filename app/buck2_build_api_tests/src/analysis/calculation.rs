@@ -59,7 +59,6 @@ use buck2_interpreter_for_build::rule::register_rule_function;
 use buck2_node::nodes::eval_result::EvaluationResult;
 use buck2_node::nodes::targets_map::TargetsMap;
 use buck2_node::package_visibility::HasPackageVisibilityDefaultIntersection;
-use buck2_node::super_package::SuperPackage;
 use buck2_node::visibility::VisibilityIntersection;
 use buck2_node::visibility::VisibilityLayerOrigin;
 use buck2_node::visibility::VisibilitySpecification;
@@ -337,24 +336,13 @@ foo_binary(
 
     let fs = ProjectRootTemp::new()?;
 
-    // `Tester` has no PACKAGE files, so inject the intersection into both the
-    // `SuperPackage` and each node's embedded `Package` (what `is_visible_to` reads).
+    // `Tester` has no PACKAGE files, so inject the intersection into each node's
+    // embedded `Package` (what `is_visible_to` reads).
     let lib_eval_res_with_intersection =
         |base: &EvaluationResult, intersection: VisibilityIntersection| {
             Arc::new(EvaluationResult::new(
                 base.buildfile_path().dupe(),
                 base.imports().to_vec(),
-                SuperPackage::new(
-                    base.super_package().package_values().dupe(),
-                    base.super_package().visibility().dupe(),
-                    base.super_package().within_view().dupe(),
-                    intersection.dupe(),
-                    base.super_package().within_view_cap().dupe(),
-                    base.super_package().cfg_constructor().cloned(),
-                    base.super_package().cfg_modifiers().cloned(),
-                    base.super_package().test_config_unification_rollout(),
-                )
-                .unwrap(),
                 TargetsMap::from_iter(base.targets().values().map(|node| {
                     node.to_owned()
                         .testing_with_visibility_intersection(intersection.dupe())

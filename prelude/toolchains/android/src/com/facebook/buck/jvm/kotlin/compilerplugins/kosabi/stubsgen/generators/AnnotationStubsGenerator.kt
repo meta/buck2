@@ -16,6 +16,13 @@ import com.facebook.kotlin.compilerplugins.kosabi.common.filterDifferentOuterCla
 import com.facebook.kotlin.compilerplugins.kosabi.common.outerClassOnlyQualifier
 import com.facebook.kotlin.compilerplugins.kosabi.common.stub.model.KStub
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util.calculateQualifierList
+import org.jetbrains.kotlin.psi.KtAnnotationEntry
+import org.jetbrains.kotlin.psi.KtClassLiteralExpression
+import org.jetbrains.kotlin.psi.KtCollectionLiteralExpression
+import org.jetbrains.kotlin.psi.KtDotQualifiedExpression
+import org.jetbrains.kotlin.psi.KtExpression
+import org.jetbrains.kotlin.psi.KtFile
+import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtUserType
 import org.jetbrains.kotlin.psi.psiUtil.getChildOfType
 
@@ -36,56 +43,128 @@ class AnnotationStubsGenerator : StubsGenerator {
     context.annotationEntries
         .mapNotNull { it.typeReference?.getChildOfType<KtUserType>() }
         .forEach { annotationType ->
-          val genFullQualifier = annotationType.calculateQualifierList()
-          val imp =
-              context.resolveImportedType(
-                  candidates,
-                  genFullQualifier.first(),
-                  annotationType.containingKtFile,
-              )
+          stubFor(
+              context,
+              candidates,
+              modulePkg,
+              annotationType.calculateQualifierList(),
+              annotationType.containingKtFile,
+          )
+              ?.type = KStub.Type.ANNOTATION
+        }
 
-          val pkg: String
-          val name: String
-          val inners: List<String>
-          if (imp != null) {
-            pkg = imp.pkgAsString()
-            name = imp.names.first()
-            inners = imp.names.drop(1) + genFullQualifier.drop(1)
-          } else {
-            // No import matches. A qualifier carrying its own package is written out in full; one
-            // that carries none names a type of the module's own package. Either way this only
-            // retypes a stub that already exists, so it cannot invent an annotation: an annotation
-            // left as a plain class is what makes the use site unresolvable.
-            val written = FullTypeQualifier(genFullQualifier)
-            val qualifier =
-                if (written.pkg.isEmpty() && modulePkg.isNotEmpty()) {
-                  FullTypeQualifier(modulePkg + genFullQualifier)
-                } else {
-                  written
-                }
-            if (qualifier.names.isEmpty()) return@forEach
-            pkg = qualifier.pkgAsString()
-            name = qualifier.names.first()
-            inners = qualifier.names.drop(1)
+    // A class that `@OptIn` or `@SubclassOptInRequired` names is an opt-in marker: an annotation
+    // class annotated `@RequiresOptIn`. Its stub says so, as the marker it stands for does.
+    context.annotationEntries
+        .filter { it.isOptInEntry(context) }
+        .flatMap { it.valueArguments }
+        .flatMap { argument ->
+          when (val expression = argument.getArgumentExpression()) {
+            is KtCollectionLiteralExpression -> expression.getInnerExpressions()
+            null -> emptyList()
+            else -> listOf(expression)
           }
+        }
+        .mapNotNull { (it as? KtClassLiteralExpression)?.receiverExpression }
+        .forEach { marker ->
+          val qualifiers = marker.qualifiers()
+          if (qualifiers.isEmpty()) return@forEach
+          stubFor(context, candidates, modulePkg, qualifiers, marker.containingKtFile)?.let {
+            it.type = KStub.Type.ANNOTATION
+            it.requiresOptIn = true
+          }
+        }
+  }
 
-          val stub =
-              context.stubsContainer.find(pkg, name, inners)
-                  ?: nestUnderStubbedOuter(context, pkg, name, inners)
-          if (stub != null) {
-            stub.type = KStub.Type.ANNOTATION
+  private fun stubFor(
+      context: GenerationContext,
+      candidates: Collection<FullTypeQualifier>,
+      modulePkg: List<String>,
+      genFullQualifier: List<String>,
+      file: KtFile,
+  ): KStub? {
+    val imp = context.resolveImportedType(candidates, genFullQualifier.first(), file)
+
+    val pkg: String
+    val name: String
+    val inners: List<String>
+    if (imp != null) {
+      pkg = imp.pkgAsString()
+      name = imp.names.first()
+      inners = imp.names.drop(1) + genFullQualifier.drop(1)
+    } else {
+      // No import matches. A qualifier carrying its own package is written out in full; one
+      // that carries none names a type of the module's own package. Either way this only
+      // retypes a stub that already exists, so it cannot invent an annotation: an annotation
+      // left as a plain class is what makes the use site unresolvable.
+      val written = FullTypeQualifier(genFullQualifier)
+      val qualifier =
+          if (written.pkg.isEmpty() && modulePkg.isNotEmpty()) {
+            FullTypeQualifier(modulePkg + genFullQualifier)
           } else {
-            Logger.log(
-                """
+            written
+          }
+      if (qualifier.names.isEmpty()) return null
+      pkg = qualifier.pkgAsString()
+      name = qualifier.names.first()
+      inners = qualifier.names.drop(1)
+    }
+
+    val stub =
+        context.stubsContainer.find(pkg, name, inners)
+            ?: nestUnderStubbedOuter(context, pkg, name, inners)
+    if (stub == null) {
+      Logger.log(
+          """
           |  [Warning] stub not found
           |    - name: $pkg:$name
           |    - inners: $inners
         """
-                    .trimMargin(),
-            )
-          }
-        }
+              .trimMargin(),
+      )
+    }
+    return stub
   }
+
+  // `kotlin.OptIn` and `kotlin.SubclassOptInRequired`, written plain (kotlin is a default import)
+  // or in full. A plain name resolves as Kotlin ranks scopes: an explicit import of the name
+  // (`import kotlin.OptIn`, or any import aliased to it) decides alone; then a declaration of the
+  // module in the file's own package, which is another annotation; then a star import of a package
+  // that the module or its classpath gives such a class, also another annotation.
+  private fun KtAnnotationEntry.isOptInEntry(context: GenerationContext): Boolean {
+    val written =
+        typeReference?.getChildOfType<KtUserType>()?.calculateQualifierList() ?: return false
+    val simpleName = written.lastOrNull() ?: return false
+    if (simpleName !in OPT_IN_ANNOTATIONS) return false
+    if (written.size > 1) return written == listOf("kotlin", simpleName)
+    val imports = containingKtFile.importDirectives
+    val explicit = imports.firstOrNull {
+      !it.isAllUnder && (it.aliasName ?: it.importedFqName?.shortName()?.asString()) == simpleName
+    }
+    if (explicit != null) return explicit.importedFqName?.asString() == "kotlin.$simpleName"
+    val samePackage = FullTypeQualifier(context.packageSegmentsOf(containingKtFile) + simpleName)
+    if (samePackage in context.declaredTypes) return false
+    return imports.none {
+      val imported = it.importedFqName ?: return@none false
+      if (!it.isAllUnder || imported.asString() == "kotlin") return@none false
+      val starred = FullTypeQualifier(
+          imported.pathSegments().map { segment -> segment.asString() } + simpleName,
+      )
+      starred in context.declaredTypes || starred in context.externalTypeReferences
+    }
+  }
+
+  // `Marker` and `com.dep.Outer.Marker` of `Marker::class` and `com.dep.Outer.Marker::class`.
+  private fun KtExpression.qualifiers(): List<String> =
+      when (this) {
+        is KtNameReferenceExpression -> listOf(getReferencedName())
+        is KtDotQualifiedExpression -> {
+          val receiver = receiverExpression.qualifiers()
+          val selector = (selectorExpression as? KtNameReferenceExpression)?.getReferencedName()
+          if (receiver.isEmpty() || selector == null) emptyList() else receiver + selector
+        }
+        else -> emptyList()
+      }
 
   // A nested annotation written only as `@Outer.Inner`, same-package and unimported, reaches no
   // other generator: there is no import for InnerClassStubsGenerator to walk, and
@@ -112,3 +191,5 @@ class AnnotationStubsGenerator : StubsGenerator {
     return stubToEdit
   }
 }
+
+private val OPT_IN_ANNOTATIONS = setOf("OptIn", "SubclassOptInRequired")

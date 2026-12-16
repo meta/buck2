@@ -12,7 +12,6 @@ use buck2_error::starlark_error::from_starlark_with_options;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_query::query::syntax::simple::eval::values::QueryEvaluationResult;
 use buck2_query::query::syntax::simple::eval::values::QueryEvaluationValue;
-use starlark::typing::HasTyVTable;
 use starlark::values::Heap;
 use starlark::values::Value;
 use starlark::values::dict::AllocDict;
@@ -24,10 +23,7 @@ use crate::bxl::starlark_defs::targetset::StarlarkTargetSet;
 pub(crate) fn parse_query_evaluation_result<'v, T: NodeLike>(
     result: QueryEvaluationResult<T>,
     heap: Heap<'v>,
-) -> buck2_error::Result<Value<'v>>
-where
-    StarlarkTargetSet<T>: HasTyVTable,
-{
+) -> buck2_error::Result<Value<'v>> {
     Ok(match result {
         QueryEvaluationResult::Single(result) => match result {
             QueryEvaluationValue::TargetSet(targets) => {

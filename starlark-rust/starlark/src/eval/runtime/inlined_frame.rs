@@ -22,7 +22,6 @@ use crate as starlark;
 use crate::any::ProvidesStaticType;
 use crate::errors::Frame;
 use crate::eval::runtime::frame_span::FrameSpan;
-use crate::register_starlark_any_complex;
 use crate::values::FrozenHeap;
 use crate::values::Value;
 use crate::values::ValueTyped;
@@ -41,8 +40,6 @@ pub(crate) struct InlinedFrame<'f> {
     pub(crate) span: FrameSpan<'f>,
     pub(crate) fun: Value<'f>,
 }
-
-register_starlark_any_complex!(frozen InlinedFrame<'_>);
 
 /// An [`InlinedFrame`] as the value it is allocated as.
 type InlinedFrameValue<'f> = ValueTyped<'f, StarlarkAnyComplex<InlinedFrame<'f>>>;

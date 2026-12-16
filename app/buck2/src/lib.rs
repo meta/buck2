@@ -43,12 +43,11 @@ use buck2_client_ctx::argfiles::expand_argv;
 use buck2_client_ctx::client_ctx::BuckSubcommand;
 use buck2_client_ctx::client_ctx::ClientCommandContext;
 use buck2_client_ctx::client_metadata::ClientMetadata;
+use buck2_client_ctx::client_metadata::add_env_var_metadata;
 use buck2_client_ctx::client_metadata::add_legacy_client_id_if_missing;
 use buck2_client_ctx::client_metadata::legacy_client_id_from_config_flags;
 use buck2_client_ctx::client_metadata::parse_client_metadata;
 use buck2_client_ctx::common::BuckArgMatches;
-use buck2_client_ctx::event_forwarding_key::event_forwarding_keys;
-use buck2_client_ctx::event_forwarding_key::parse_event_forwarding_key;
 use buck2_client_ctx::exit_result::ClientIoError;
 use buck2_client_ctx::exit_result::ExitResult;
 use buck2_client_ctx::immediate_config::ImmediateConfigContext;
@@ -62,7 +61,6 @@ use buck2_common::argv::Argv;
 use buck2_common::argv::ConfigFlagValue;
 use buck2_common::argv::parse_config_flags;
 use buck2_common::daemon_routing::DaemonRouting;
-use buck2_common::invocation_paths::RESERVED_BUCK_OUT_PREFIX;
 use buck2_common::invocation_paths_result::InvocationPathsResult;
 use buck2_common::invocation_roots::get_invocation_paths_result;
 use buck2_core::buck2_env;
@@ -83,23 +81,16 @@ use clap::FromArgMatches;
 use dupe::Dupe;
 
 use crate::check_user_allowed::check_user_allowed;
+use crate::isolation_dir::check_isolation_dir;
+use crate::isolation_dir::parse_isolation_dir;
 use crate::process_context::ProcessContext;
 
 mod check_user_allowed;
 mod cli_style;
 pub(crate) mod commands;
+mod isolation_dir;
 pub mod panic;
 pub mod process_context;
-
-fn parse_isolation_dir(s: &str) -> buck2_error::Result<FileNameBuf> {
-    if s.starts_with(RESERVED_BUCK_OUT_PREFIX) {
-        return Err(buck2_error::buck2_error!(
-            buck2_error::ErrorTag::Input,
-            "Isolation dir names starting with `{RESERVED_BUCK_OUT_PREFIX}` are reserved for buck2's internal use"
-        ));
-    }
-    FileNameBuf::try_from(s.to_owned()).buck_error_context("isolation dir must be a directory name")
-}
 
 const AGENT_CONTEXT_ARG_ID: &str = "agent_context";
 
@@ -152,17 +143,6 @@ struct BeforeSubcommandOptions {
     /// datasets.
     #[clap(long, global = true, value_parser = buck_error_clap_parser(parse_client_metadata))]
     client_metadata: Vec<ClientMetadata>,
-
-    /// An opaque key for this command, which the daemon gives to the event forwarding helper that
-    /// Buck settings name, after the keys in `BUCK2_EVENT_FORWARDING_KEY`. Repeat the flag to give
-    /// several keys. A key cannot contain a comma.
-    #[clap(
-        long,
-        global = true,
-        value_name = "KEY",
-        value_parser = buck_error_clap_parser(parse_event_forwarding_key)
-    )]
-    event_forwarding_key: Vec<String>,
 
     /// Override a Buck setting using `section.key=value`.
     #[clap(
@@ -232,7 +212,7 @@ pub(crate) struct Opt {
 }
 
 impl Opt {
-    fn clap_command() -> clap::Command {
+    pub(crate) fn clap_command() -> clap::Command {
         // Clap replaces a global argument's entire value list at subcommand boundaries.
         // Local registrations preserve independently supplied entries for from_clap_matches.
         let command = Self::command();
@@ -250,7 +230,7 @@ impl Opt {
         add_to_subcommands(command, &agent_context)
     }
 
-    fn from_clap_matches(mut matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+    pub(crate) fn from_clap_matches(mut matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         let mut opt = Self::from_arg_matches(matches)?;
         while let Some((_, subcommand)) = matches.subcommand() {
             if let Some(entries) = subcommand.get_many::<AgentContextEntries>(AGENT_CONTEXT_ARG_ID)
@@ -326,7 +306,10 @@ pub fn exec(process: ProcessContext<'_>) -> ExitResult {
         .drain(..)
         .map(SettingOverride::into_table)
         .collect();
-    immediate_config.set_setting_arg_layers(setting_arg_layers)?;
+    immediate_config.set_setting_args(
+        setting_arg_layers,
+        opt.opt.common_opts.isolation_dir.clone(),
+    )?;
 
     let legacy_client_id = legacy_client_id_from_config_flags(
         parse_config_flags(&opt.argv.expanded_argv)
@@ -337,7 +320,15 @@ pub fn exec(process: ProcessContext<'_>) -> ExitResult {
             }),
     );
 
-    let client_metadata = ClientMetadata::from_env()?;
+    let mut client_metadata = ClientMetadata::from_env()?;
+    // Outside a repository, or when its settings do not load, the settings take nothing more from
+    // the environment; a command that needs the settings reports why they do not load.
+    if let Some(settings) = immediate_config.buck_settings_in_cwd() {
+        add_env_var_metadata(
+            &mut client_metadata,
+            &settings.invocation.client_metadata.env_vars(),
+        )?;
+    }
     if !client_metadata.is_empty() {
         // insert the `client_metadata` at the beginning of the list, so that the client id metadata from the env var could be overridden by the cli arg
         opt.opt
@@ -428,6 +419,8 @@ impl ParsedArgv {
                 check_user_allowed()?;
             }
         }
+
+        check_isolation_dir(&opt.cmd, &opt.common_opts.isolation_dir)?;
 
         Ok(ParsedArgv { opt, argv, matches })
     }
@@ -562,6 +555,7 @@ impl CommandKind {
         // want to create threads.
         #[cfg(not(client_only))]
         if let CommandKind::Daemon(cmd) = self {
+            crate::panic::mark_non_client_process();
             process.events_ctx.log_invocation_record = false;
             return cmd
                 .exec(
@@ -676,7 +670,6 @@ impl CommandKind {
                     .flat_map(|entries| entries.0)
                     .collect(),
             )),
-            event_forwarding_keys(&common_opts.event_forwarding_key)?,
         );
         if let Some(recorder) = events_ctx.recorder.as_mut() {
             recorder.update_for_client_ctx(&command_ctx, self.command_name());
@@ -686,14 +679,20 @@ impl CommandKind {
             #[cfg(not(client_only))]
             CommandKind::Daemon(..) => unreachable!("Checked earlier"),
             #[cfg(not(client_only))]
-            CommandKind::Forkserver(cmd) => cmd.exec(
-                matches,
-                command_ctx,
-                events_ctx,
-                shared.log_reload_handle.dupe(),
-            ),
+            CommandKind::Forkserver(cmd) => {
+                crate::panic::mark_non_client_process();
+                cmd.exec(
+                    matches,
+                    command_ctx,
+                    events_ctx,
+                    shared.log_reload_handle.dupe(),
+                )
+            }
             #[cfg(not(client_only))]
-            CommandKind::InternalTestRunner(cmd) => cmd.exec(matches, command_ctx, events_ctx),
+            CommandKind::InternalTestRunner(cmd) => {
+                crate::panic::mark_non_client_process();
+                cmd.exec(matches, command_ctx, events_ctx)
+            }
             CommandKind::Aquery(cmd) => command_ctx.exec(cmd, matches, events_ctx),
             CommandKind::Build(cmd) => command_ctx.exec(cmd, matches, events_ctx),
             CommandKind::Bxl(cmd) => command_ctx.exec(cmd, matches, events_ctx),

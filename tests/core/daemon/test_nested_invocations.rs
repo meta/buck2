@@ -12,7 +12,9 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 
+use anyhow::Context;
 use buck2_e2e::prelude::*;
+use serde_json::Value;
 
 /// The `-c nested.buck2_path=...` value that points the nested invocation at the buck2 under test.
 fn nested_buck2_path(buck: &Buck) -> String {
@@ -20,6 +22,16 @@ fn nested_buck2_path(buck: &Buck) -> String {
         .env_var("TEST_EXECUTABLE")
         .expect("the test fixture sets `TEST_EXECUTABLE`");
     format!("nested.buck2_path={}", executable.to_string_lossy())
+}
+
+/// The id of the daemon serving `buck`.
+async fn daemon_id(buck: &Buck) -> anyhow::Result<String> {
+    let status: Value = serde_json::from_str(&buck.status(&[]).await?.stdout)?;
+    status
+        .pointer("/daemon_constraints/daemon_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .context("No `daemon_constraints.daemon_id` in `buck2 status`")
 }
 
 #[buck_test(allow_soft_errors = true)]
@@ -138,6 +150,63 @@ async fn test_trace_io_mismatch(buck: &Buck, tmp_path: &Path) -> anyhow::Result<
         res.stdout
             .contains("daemon constraint mismatch during nested invocation: Trace IO mismatch")
     );
+    Ok(())
+}
+
+/// Builds an action that runs without network access, where the nested client it runs cannot
+/// reach the daemon. The build completing shows that the daemon outlived the nested client.
+async fn check_unreachable_daemon_is_not_killed(buck: &Buck) -> anyhow::Result<()> {
+    let result = buck
+        .build(&[
+            "root//:nested_unreachable_daemon",
+            "-c",
+            &nested_buck2_path(buck),
+            "-c",
+            "build.execution_platforms=root//:platforms_without_network",
+        ])
+        .await?;
+    let nested = result
+        .build_report()?
+        .output_for_target("root//:nested_unreachable_daemon")?;
+    let nested = std::fs::read_to_string(nested)?;
+    // The exit code of a user error.
+    assert!(nested.starts_with("exit code: 3\n"), "{nested}");
+    assert!(
+        nested.contains("it cannot reach that daemon (Could not connect to daemon)"),
+        "{nested}"
+    );
+    // Neither killed the daemon nor told the reader to.
+    assert!(!nested.contains("killing daemon"), "{nested}");
+    assert!(!nested.contains("killall"), "{nested}");
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows", "darwin"])]
+async fn test_unreachable_daemon_is_not_killed(buck: &Buck) -> anyhow::Result<()> {
+    check_unreachable_daemon_is_not_killed(buck).await
+}
+
+#[buck_test(skip_for_os = ["windows", "darwin"], share_daemon = true)]
+async fn test_unreachable_daemon_is_not_killed_under_sharing(buck: &Buck) -> anyhow::Result<()> {
+    check_unreachable_daemon_is_not_killed(buck).await
+}
+
+#[buck_test]
+async fn test_user_version_mismatch(buck: &Buck) -> anyhow::Result<()> {
+    buck.server(&[]).await?;
+    let daemon = daemon_id(buck).await?;
+    // What a client run by one of the daemon's actions sees, except for a user version the
+    // daemon does not have.
+    let nested = buck
+        .targets(&["root//:trivial", "-c", &nested_buck2_path(buck)])
+        .env("BUCK2_DAEMON_UUID", &daemon)
+        .env("BUCK2_DAEMON_USER_VERSION", "another-job")
+        .await
+        .expect_failure();
+    nested.assert_stderr_matches(
+        "constraint mismatch during nested invocation: User version mismatch",
+    );
+    assert_eq!(daemon_id(buck).await?, daemon);
     Ok(())
 }
 

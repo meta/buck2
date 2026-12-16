@@ -12,7 +12,6 @@ use allocative::Allocative;
 use pagable::Pagable;
 use strong_hash::StrongHash;
 
-use crate::cells::build_file_cell::BuildFileCell;
 use crate::cells::cell_path::CellPath;
 use crate::cells::name::CellName;
 use crate::cells::paths::CellRelativePath;
@@ -71,9 +70,5 @@ impl BxlFilePath {
 
     pub fn path(&self) -> &CellPath {
         &self.path
-    }
-
-    pub fn build_file_cell(&self) -> BuildFileCell {
-        BuildFileCell::new(self.cell())
     }
 }

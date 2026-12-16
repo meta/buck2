@@ -62,18 +62,22 @@ pub enum Lookup<'a, E: Env> {
         revision: Revision,
         attribute: E::Attribute,
     },
-    /// Nothing is known. `candidate` is a certificate the caller may try to re-establish: the
-    /// nearest one on the resolution chain, else any claim's, provided it was stamped with the
-    /// version's ε, since one that was not can never cover the version. `epsilon` is the revision
-    /// of the key's untracked input at the version, for stamping the certificate the caller is
-    /// about to produce, and `untracked` the attribute of its assertion, which is part of the
-    /// derivation of whatever the caller produces.
+    /// Nothing is known. `certs` is every certificate the state retains for the key, each once:
+    /// those the caller may try to re-establish. One stamped with another ε than the version's
+    /// can never cover the version. `epsilon` is the revision of the key's untracked input at the
+    /// version, for stamping the certificate the caller is about to produce, and `untracked` the
+    /// attribute of its assertion, which is part of the derivation of whatever the caller
+    /// produces.
     Unknown {
-        candidate: Option<&'a Arc<Cert<E::Premises>>>,
+        certs: Certs<'a, E>,
         epsilon: EpsilonToken,
         untracked: E::Attribute,
     },
 }
+
+/// The certificates of a key that a lookup offers. The one of the nearest claim on the
+/// version's resolution chain, if there is one, comes first.
+pub type Certs<'a, E> = SmallVec<[&'a Arc<Cert<<E as Env>::Premises>>; 2]>;
 
 impl<'a, E: Env> Lookup<'a, E> {
     pub fn valid_revision(&self) -> Option<Revision> {
@@ -87,10 +91,11 @@ impl<'a, E: Env> Lookup<'a, E> {
         matches!(self, Lookup::Valid { .. })
     }
 
-    pub fn candidate(&self) -> Option<&'a Arc<Cert<E::Premises>>> {
+    /// The certificates offered for re-establishing; none with a `Valid` answer.
+    pub fn certs(&self) -> &[&'a Arc<Cert<E::Premises>>] {
         match self {
-            Lookup::Unknown { candidate, .. } => *candidate,
-            Lookup::Valid { .. } => None,
+            Lookup::Unknown { certs, .. } => certs,
+            Lookup::Valid { .. } => &[],
         }
     }
 }
@@ -155,8 +160,15 @@ impl<E: Env> CoreState<E> {
             },
             Resolved::Unknown { candidate } => {
                 let (epsilon, untracked) = self.untracked(key, v);
+                let mut certs = Certs::<E>::new();
+                certs.extend(candidate);
+                for cert in self.pinned_certs(key) {
+                    if !certs.iter().any(|offered| Arc::ptr_eq(offered, cert)) {
+                        certs.push(cert);
+                    }
+                }
                 Lookup::Unknown {
-                    candidate: candidate.filter(|cert| cert.epsilon == epsilon),
+                    certs,
                     epsilon,
                     untracked,
                 }
@@ -176,16 +188,6 @@ impl<E: Env> CoreState<E> {
         }
     }
 
-    /// The certificate a lookup of `key` at `v` would offer as its candidate if the untracked
-    /// input's revision were not held against it: for environments whose value layer wants that
-    /// certificate's value regardless, e.g. to compare a fresh compute against it.
-    pub fn nearest_certificate(&self, key: Key, v: Version) -> Option<&Arc<Cert<E::Premises>>> {
-        match self.resolve(key, v) {
-            Resolved::Unknown { candidate } => candidate,
-            Resolved::Claim { .. } | Resolved::Asserted { .. } => None,
-        }
-    }
-
     /// Whether `key` has ever been asserted, i.e. is an injected key.
     pub fn is_asserted(&self, key: Key) -> bool {
         self.assertions.contains_key(&key)
@@ -200,6 +202,49 @@ impl<E: Env> CoreState<E> {
             .flat_map(|slots| slots.iter())
             .filter_map(|slot| slot.claim.as_ref())
             .map(|claim| &claim.cert)
+    }
+
+    /// Replaces every certificate the state retains for `key` by the same trace over what
+    /// `reallocate` returns for its premises, on every claim that holds it: for an environment
+    /// that moves its payloads in memory. Nothing the state answers changes. Returns how many
+    /// claims hold a replaced certificate.
+    ///
+    /// Panics if `reallocate` returns premises that differ from the ones it was given.
+    pub fn reallocate_premises(
+        &mut self,
+        key: Key,
+        mut reallocate: impl FnMut(&E::Premises) -> E::Premises,
+    ) -> usize {
+        let Some(slots) = self.slots.get_mut(&key) else {
+            return 0;
+        };
+        let mut replaced = 0;
+        // The certificates made here, which claims after the first holder already have.
+        let mut made: SmallVec<[Arc<Cert<E::Premises>>; 1]> = SmallVec::new();
+        for first in 0..slots.len() {
+            let Some(old) = slots[first].claim.as_ref().map(|claim| claim.cert.clone()) else {
+                continue;
+            };
+            if made.iter().any(|new| Arc::ptr_eq(new, &old)) {
+                continue;
+            }
+            let premises = reallocate(&old.deps);
+            assert!(
+                premises == old.deps,
+                "{key:?} has its premises reallocated to different ones"
+            );
+            let new = Arc::new(Cert::new(old.key, old.revision, premises, old.epsilon));
+            for claim in slots[first..]
+                .iter_mut()
+                .filter_map(|slot| slot.claim.as_mut())
+                .filter(|claim| Arc::ptr_eq(&claim.cert, &old))
+            {
+                claim.cert = new.clone();
+                replaced += 1;
+            }
+            made.push(new);
+        }
+        replaced
     }
 
     /// Whether some claim of `key`, or some entry of its assertion histories, names `revision`.

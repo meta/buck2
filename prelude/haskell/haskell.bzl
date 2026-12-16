@@ -111,7 +111,6 @@ load(
     "LinkArgs",
     "LinkInfo",
     "LinkInfos",
-    "LinkStyle",
     "LinkedObject",
     "MergedLinkInfo",
     "SharedLibLinkable",
@@ -144,7 +143,7 @@ load(
     "merge_shared_libraries",
     "traverse_shared_library_info",
 )
-load("@prelude//linking:types.bzl", "Linkage")
+load("@prelude//linking:types.bzl", "LinkStyle", "Linkage")
 load(
     "@prelude//python:python.bzl",
     "PythonLibraryInfo",
@@ -1000,6 +999,7 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
         if auto_link_group_specs != None:
             linked_link_groups = create_link_groups(
                 ctx = ctx,
+                link_groups = link_group_info.groups,
                 link_strategy = link_strategy,
                 linkable_graph = reduced_linkable_graph,
                 link_group_mappings = link_group_info.mappings,

@@ -32,9 +32,7 @@ separate output and cache state. The key accepts a hostname share such as
 testing; every client of a host then agrees on its routing. Hosts that cannot
 run a shared daemon (today: anything but Linux) keep one daemon per isolation
 directory whatever the share says, as does `--no-buckd`. The `daemon_routing`
-command metadata records the mode in use. A shared daemon runs the disk-state
-materializer whatever `[buck2] materializer_v2_version` says of its rollout;
-unshared daemons follow that rollout.
+command metadata records the mode in use.
 
 A tenant is a `(project root, isolation directory)` pair. Clients select the
 shared daemon by a compatibility key, a BLAKE3 hash of the binary version, user
@@ -140,13 +138,13 @@ run. Note that they won't kill the daemon associated with custom isolation dirs.
 To do that, run using the `--isolation-dir` option
 (`buck2 --isolation-dir <dir> <command>`)
 
+The `buck2 killall` command also kills the daemon. By default it kills every
+buck2 process on the machine; pass `--in-isolation-dir <dir>` and/or `--repo` to
+only kill processes using that isolation dir and/or running in the current
+repository.
+
 <FbInternalOnly>
 
-The Daemon is also killed when:
-
-- The `buck2 killall` command is run. By default it kills every buck2 process
-  on the machine; pass `--in-isolation-dir <dir>` and/or `--repo` to only kill
-  processes using that isolation dir and/or running in the current repository.
-- A new buck2 version is available.
+The Daemon is also killed when a new buck2 version is available.
 
 </FbInternalOnly>

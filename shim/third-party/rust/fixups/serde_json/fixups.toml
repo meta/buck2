@@ -7,3 +7,10 @@
 # above-listed licenses.
 
 buildscript.run = true
+
+# serde_json 1.0.155+ generates a version-suffixed private module in its
+# build script via env!("CARGO_PKG_VERSION_PATCH"). Cargo sets that for
+# every crate it compiles, but the buck build only gets the variables this
+# lists, so without it the build script panics and every target depending
+# on serde_json fails (buck2-oss-bootstrap-brr, buck2-oss-e2e-brr).
+cargo_env = ["CARGO_PKG_VERSION_PATCH"]

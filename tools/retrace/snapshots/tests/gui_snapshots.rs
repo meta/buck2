@@ -31,6 +31,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -39,8 +40,15 @@ use std::time::Instant;
 use egui_kittest::kittest::NodeT as _;
 use egui_kittest::kittest::Queryable as _;
 use retrace::analyses::fmt_when_utc;
+use retrace::drive;
+use retrace::drive::Outside;
+use retrace::drive::Refused;
+use retrace::drive::Request;
 use retrace::execution;
 use retrace::gui;
+use retrace::gui::driver::Driven;
+use retrace::gui::driver::Driver;
+use retrace::gui::offscreen::Draws as _;
 use retrace::parse;
 use retrace::testdata;
 
@@ -112,13 +120,18 @@ fn snapshot_options() -> egui_kittest::SnapshotOptions {
     opts.output_path(dir)
 }
 
-fn snapshot<State>(h: &mut egui_kittest::Harness<'_, State>, name: &str) {
+/// Whether this run draws the scenes and compares them with their pictures.
+fn pictures_are_compared() -> bool {
     let opted_in = match std::env::var("RETRACE_PIXEL_SNAPSHOTS").ok().as_deref() {
         None | Some("0") => false,
         Some("1") => true,
         Some(_) => panic!("RETRACE_PIXEL_SNAPSHOTS must be 0 or 1"),
     };
-    if !(cfg!(fbcode_build) || opted_in) {
+    cfg!(fbcode_build) || opted_in
+}
+
+fn snapshot<State>(h: &mut egui_kittest::Harness<'_, State>, name: &str) {
+    if !pictures_are_compared() {
         static NOTICE: std::sync::Once = std::sync::Once::new();
         NOTICE.call_once(|| eprintln!("GUI semantic assertions are enabled; Linux/Mesa pixel comparisons require RETRACE_PIXEL_SNAPSHOTS=1 outside Buck."));
         return;
@@ -135,11 +148,323 @@ fn snapshot<State>(h: &mut egui_kittest::Harness<'_, State>, name: &str) {
                 });
                 std::panic::resume_unwind(failure);
             }
+            every_word_reads(h, name);
         }
         _ => panic!(
             "Pixel baselines require Linux/Mesa; run the portable semantic tests without RETRACE_PIXEL_SNAPSHOTS."
         ),
     }
+}
+
+/// Something a scene painted, in the order it was painted.
+enum Painted {
+    Words(egui::Rect, egui::epaint::TextShape),
+    /// A filled box. One that is not `solid` lets what is under it show, dimmed.
+    Fill {
+        rect: egui::Rect,
+        solid: bool,
+    },
+}
+
+fn painted_by(shape: &egui::Shape, clip: egui::Rect, all: &mut Vec<Painted>) {
+    match shape {
+        egui::Shape::Vec(shapes) => {
+            for shape in shapes {
+                painted_by(shape, clip, all);
+            }
+        }
+        egui::Shape::Text(text) => all.push(Painted::Words(
+            text.visual_bounding_rect().intersect(clip),
+            text.clone(),
+        )),
+        egui::Shape::Rect(filled) if filled.fill.a() > 0 => all.push(Painted::Fill {
+            rect: filled.rect.intersect(clip),
+            solid: filled.fill.a() == 255,
+        }),
+        _ => {}
+    }
+}
+
+thread_local! {
+    /// How many scenes this test has had the words of read: see [`every_word_reads`].
+    static SCENES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Every word that the scene in `h` shows is read easily, in the dark look and in the light
+/// one: see [`hard_to_read`].
+fn every_word_reads<State>(h: &mut egui_kittest::Harness<'_, State>, name: &str) {
+    SCENES_READ.set(SCENES_READ.get() + 1);
+    let wrong = words_read(h).wrong_in(name);
+    assert!(wrong.is_none(), "{}", wrong.unwrap_or_default());
+}
+
+/// What reading the words of a scene came to.
+struct WordsRead {
+    /// A line for each run of words that is hard to read, in each look.
+    hard: Vec<String>,
+    /// How many runs of words had their ink measured against their ground, in both looks
+    /// together.
+    measured: usize,
+}
+
+impl WordsRead {
+    /// What is wrong with the scene called `name`, if anything is: words that are hard to
+    /// read, or no words measured at all, which says nothing of the scene.
+    fn wrong_in(&self, name: &str) -> Option<String> {
+        if self.measured == 0 {
+            return Some(format!(
+                "In the scene \u{201c}{name}\u{201d} no words were measured: every one was \
+                 left out, as hidden, dimmed or part of what takes no press. A scene that is \
+                 put through this check has words to read."
+            ));
+        }
+        (!self.hard.is_empty()).then(|| {
+            format!(
+                "In the scene \u{201c}{name}\u{201d} these words are hard to read: their ink \
+                 is under {}:1 against the ground they are on. Give them an ink of the look \
+                 (`gui::looks`), or one that is made for their ground (`gui::looks::on`, \
+                 `gui::looks::ink`).\n{}",
+                gui::looks::READABLE,
+                self.hard.join("\n")
+            )
+        })
+    }
+}
+
+/// The words of the scene in `h` whose ink is under [`gui::looks::READABLE`] against the
+/// ground they are on, in the dark look and in the light one: a line for each.
+///
+/// The ink is the one the words were painted in. The ground is the most common color of
+/// the picture inside the box of the words. Left out are words that something painted later
+/// hides or dims, and the words of a part that takes no press now, which are faint to say
+/// so.
+fn hard_to_read<State>(h: &mut egui_kittest::Harness<'_, State>) -> Vec<String> {
+    words_read(h).hard
+}
+
+/// The words of the scene in `h` that are hard to read, as [`hard_to_read`] says, and how
+/// many were measured.
+fn words_read<State>(h: &mut egui_kittest::Harness<'_, State>) -> WordsRead {
+    use std::collections::HashMap;
+
+    let was = h.ctx.theme();
+    let mut hard = Vec::new();
+    let mut measured = 0;
+    for (look, theme) in [("dark", egui::Theme::Dark), ("light", egui::Theme::Light)] {
+        h.ctx.set_theme(theme);
+        h.run_steps(3);
+        let picture = h.render().expect("the scene is drawn");
+        let (width, height) = (picture.width() as usize, picture.height() as usize);
+        let pixels = picture.as_raw();
+        let scale = h.ctx.pixels_per_point();
+        let mut all = Vec::new();
+        for clipped in &h.output().shapes {
+            painted_by(&clipped.shape, clipped.clip_rect, &mut all);
+        }
+        let takes_no_press: Vec<egui::Rect> = h
+            .query_all(egui_kittest::kittest::By::new().include_labels())
+            .filter(|part| part.accesskit_node().is_disabled())
+            .map(|part| part.rect())
+            .collect();
+        for (index, piece) in all.iter().enumerate() {
+            let Painted::Words(rect, text) = piece else {
+                continue;
+            };
+            if !rect.is_positive() {
+                continue;
+            }
+            let under = |least: f32, solid_only: bool| {
+                all[index + 1..].iter().any(|later| match later {
+                    Painted::Fill { rect: over, solid } => {
+                        (*solid || !solid_only)
+                            && over.intersect(*rect).area() >= least * rect.area()
+                    }
+                    Painted::Words(..) => false,
+                })
+            };
+            // hidden for a quarter or more, or dimmed for half or more
+            if under(0.25, true) || under(0.5, false) {
+                continue;
+            }
+            if takes_no_press
+                .iter()
+                .any(|part| part.contains(rect.center()))
+            {
+                continue;
+            }
+            let x0 = (rect.min.x * scale).floor().max(0.0) as usize;
+            let y0 = (rect.min.y * scale).floor().max(0.0) as usize;
+            let x1 = ((rect.max.x * scale).ceil().max(0.0) as usize).min(width);
+            let y1 = ((rect.max.y * scale).ceil().max(0.0) as usize).min(height);
+            if x1 <= x0 + 2 || y1 <= y0 + 2 {
+                continue;
+            }
+            let mut colors: HashMap<[u8; 3], usize> = HashMap::new();
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let at = (y * width + x) * 4;
+                    *colors
+                        .entry([pixels[at], pixels[at + 1], pixels[at + 2]])
+                        .or_default() += 1;
+                }
+            }
+            let [red, green, blue] = colors
+                .iter()
+                .max_by_key(|(color, pixels)| (**pixels, **color))
+                .map(|(color, _)| *color)
+                .expect("the box has pixels");
+            let ground = egui::Color32::from_rgb(red, green, blue);
+            for section in &text.galley.job.sections {
+                let range = section.byte_range.start.0..section.byte_range.end.0;
+                let said = text.galley.job.text.get(range).unwrap_or_default().trim();
+                // a square of color is not a word
+                if !said.chars().any(char::is_alphanumeric) {
+                    continue;
+                }
+                let mut ink = text.override_text_color.unwrap_or(section.format.color);
+                if ink == egui::Color32::PLACEHOLDER {
+                    ink = text.fallback_color;
+                }
+                let [r, g, b, a] = ink
+                    .gamma_multiply(text.opacity_factor)
+                    .to_srgba_unmultiplied();
+                // an ink that lets the ground through is the two mixed
+                let mixed = |ink: u8, ground: u8| {
+                    let alpha = f32::from(a) / 255.0;
+                    (f32::from(ink) * alpha + f32::from(ground) * (1.0 - alpha)).round() as u8
+                };
+                let ink = egui::Color32::from_rgb(mixed(r, red), mixed(g, green), mixed(b, blue));
+                let contrast = retrace::config::contrast(ink, ground);
+                measured += 1;
+                if contrast < gui::looks::READABLE {
+                    let said: String = said.chars().take(60).collect();
+                    hard.push(format!(
+                        "  {look}: {contrast:.2}:1  \u{201c}{said}\u{201d}  ink {:?} on {:?}, at {:.0},{:.0}",
+                        ink.to_array(),
+                        ground.to_array(),
+                        rect.min.x,
+                        rect.min.y,
+                    ));
+                }
+            }
+        }
+    }
+    h.ctx.set_theme(was);
+    h.run_steps(3);
+    WordsRead { hard, measured }
+}
+
+/// A scene of words that are read easily in both looks. With `faint` it also has words
+/// that are hard to read in one look each, and words that only seem to be: a square of
+/// color, a button that takes no press, and words that something is painted over.
+fn scene_of_words(faint: bool) -> egui_kittest::Harness<'static> {
+    let pale = egui::Color32::from_rgb(0xf1, 0xce, 0x63);
+    let dim = egui::Color32::from_gray(95);
+    let h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(360.0, 170.0))
+        .with_options(snapshot_options())
+        .build_ui(move |ui| {
+            egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.label("read easily in both looks");
+                ui.weak("an aside, read easily too");
+                if !faint {
+                    return;
+                }
+                ui.label(egui::RichText::new("faint in the dark look").color(dim));
+                ui.label(egui::RichText::new("faint in the light look").color(pale));
+                ui.label(egui::RichText::new("\u{25a0}").color(pale));
+                ui.add_enabled(false, egui::Button::new("takes no press"));
+                let hidden = ui.label(egui::RichText::new("under something").color(dim));
+                ui.painter()
+                    .rect_filled(hidden.rect.expand(2.0), 0.0, ui.visuals().panel_fill);
+            });
+        });
+    gui::set_up(&h.ctx);
+    h
+}
+
+/// The check that every picture is put through finds the words that are hard to read, in
+/// the look they are hard to read in, and nothing else.
+#[test]
+fn the_check_of_every_word_finds_the_words_that_are_hard_to_read() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let mut h = scene_of_words(true);
+    h.run();
+    let hard = hard_to_read(&mut h);
+    let found = |look: &str, said: &str| {
+        hard.iter()
+            .filter(|line| line.starts_with(&format!("  {look}: ")) && line.contains(said))
+            .count()
+    };
+    assert_eq!(found("dark", "faint in the dark look"), 1, "{hard:#?}");
+    assert_eq!(found("light", "faint in the light look"), 1, "{hard:#?}");
+    assert_eq!(hard.len(), 2, "{hard:#?}");
+    assert_eq!(h.ctx.theme(), egui::Theme::Dark, "the look is as it was");
+    // and without them, nothing
+    let mut h = scene_of_words(false);
+    h.run();
+    let read = words_read(&mut h);
+    assert_eq!(read.hard, Vec::<String>::new());
+    assert_eq!(
+        read.measured, 4,
+        "two lines of words, in each of the two looks"
+    );
+    assert_eq!(read.wrong_in("a scene"), None);
+}
+
+/// A scene whose words are all left out of the check has had nothing read, and is not passed
+/// as one that reads easily.
+#[test]
+fn a_scene_with_no_words_that_are_measured_is_not_passed() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(360.0, 170.0))
+        .with_options(snapshot_options())
+        .build_ui(|ui| {
+            egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+                ui.add_enabled(false, egui::Button::new("takes no press"));
+                ui.label("\u{25a0} \u{2014}");
+            });
+        });
+    gui::set_up(&h.ctx);
+    h.run();
+    let read = words_read(&mut h);
+    assert_eq!(read.measured, 0);
+    assert_eq!(read.hard, Vec::<String>::new());
+    let wrong = read.wrong_in("nothing to read").unwrap_or_default();
+    assert!(
+        wrong.contains("no words were measured"),
+        "the scene is passed, or is failed for another reason: {wrong}"
+    );
+}
+
+/// Every scene that is compared with its picture has its words read too: no picture is
+/// passed of a scene that was not looked at.
+#[test]
+fn a_scene_that_is_compared_with_its_picture_has_its_words_read() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let mut h = scene_of_words(false);
+    h.run();
+    let read = SCENES_READ.get();
+    snapshot(&mut h, "words_read_easily");
+    assert_eq!(SCENES_READ.get(), read + 1);
+}
+
+/// The picture of the scene in `h` in the light look, which is what a person whose system
+/// is set to light sees. The other pictures are of the dark look.
+fn snapshot_in_light<State>(h: &mut egui_kittest::Harness<'_, State>, name: &str) {
+    h.ctx.set_theme(egui::Theme::Light);
+    h.run_steps(3);
+    snapshot(h, name);
+    h.ctx.set_theme(egui::Theme::Dark);
+    h.run_steps(3);
 }
 
 /// A deterministic Ready over the smoke fixture: graph + DAG loaded
@@ -199,7 +524,7 @@ fn harness_sized(app: gui::Ready, size: egui::Vec2) -> egui_kittest::Harness<'st
         .build_ui_state(|ui, app| gui::update_ready(app, ui), app);
     // kittest builds its own context, so it does not pass through the
     // window's setup and would render arrows as the replacement square
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     // a few frames: windows lay out on the second pass
     h.run();
     h
@@ -283,6 +608,25 @@ fn shell_smoke() {
     snapshot(&mut h, "shell_smoke");
 }
 
+/// A conversion that warned says so above the menu bar until dismissed. One that did not adds
+/// nothing there.
+#[test]
+fn conversion_warnings_show_until_dismissed() {
+    let mut h = harness(ready());
+    assert!(h.query_by_label("Event-log warnings").is_none());
+
+    let warning = "the log stopped decoding 7 records in: fixture";
+    h.state_mut().open_warnings = vec![warning.to_owned()];
+    h.run();
+    h.get_by_label("Event-log warnings");
+    h.get_by_label(warning);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Dismiss")
+        .click();
+    h.run();
+    assert!(h.query_by_label("Event-log warnings").is_none());
+    assert!(h.state().open_warnings.is_empty());
+}
+
 #[test]
 fn command_timeline_without_profile_does_not_claim_whole_command_duration() {
     let mut app = ready();
@@ -324,7 +668,7 @@ fn command_timeline_without_positions_has_no_fabricated_axis() {
             },
             (profile, gui::command_ui::State::default()),
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     h.get_by_label("Recorded window unavailable");
     h.get_by_label(
@@ -362,7 +706,7 @@ fn command_timeline_discloses_cropped_observations_and_unpositioned_phases() {
             },
             (profile, gui::command_ui::State::default()),
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     h.get_by_label("Some observations predate the recorded origin. They are cropped at zero in this chart; their original offsets remain in the evidence tables.");
     assert!(h.state().0.phases[0].union_intervals.is_empty());
@@ -417,12 +761,9 @@ fn command_only_profile_is_main_content_without_action_controls() {
     assert!(h.query_by_label("Longest recorded examples").is_some());
     h.get_by_label("Copy command ID").click();
     h.run();
-    h.get_by_label("View").click();
+    h.get_by_label("Help").click();
     h.run();
-    h.query_by_label("Parts of the window, and keys  ?")
-        .or_else(|| h.query_by_label("Keyboard shortcuts"))
-        .unwrap()
-        .click();
+    h.get_by_label("Parts of the window, and keys ?").click();
     h.run();
     assert!(h.state().panels.help);
 }
@@ -447,7 +788,7 @@ fn command_only_harness(failed: bool) -> egui_kittest::Harness<'static, gui::Rea
             |ui, app| gui::update_ready(app, ui),
             command_only_ready(failed),
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     h
 }
@@ -559,7 +900,7 @@ fn command_timeline_and_phase_selection() {
             },
             state,
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     snapshot(&mut h, "command_timeline");
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Analysis")
@@ -601,7 +942,7 @@ fn command_path_inspection_keeps_clock_scope() {
             },
             state,
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     assert_eq!(h.state().1.selection, command_ui::Selection::Command);
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Next step")
@@ -694,7 +1035,7 @@ fn incomplete_command_keeps_cancellation_partial_coverage_and_missing_end() {
             },
             (profile, command_ui::State::default()),
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     h.get_by_label("Command end was not recorded. The chart ends at the latest retained observation, not a claimed command completion.");
     assert!(h.query_by_label("Command end marker").is_none());
@@ -805,6 +1146,1186 @@ fn analysis_menu_order_and_command_timeline_is_opt_in() {
     h.run();
     assert!(h.state().panels.command);
     h.get_by_label("Where the command spent time");
+}
+
+/// The critical path opens from the menu bar itself, without a trip through the Analysis menu.
+#[test]
+fn critical_path_opens_from_the_menu_bar() {
+    let mut h = harness(ready());
+    assert!(!h.state().panels.cp);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Critical path")
+        .click();
+    h.run();
+    assert!(h.state().panels.cp && !h.state().panels.reported_cp);
+}
+
+/// Without a dependency graph the button opens the path buck2 reported, when the log has one.
+#[test]
+fn critical_path_button_falls_back_to_the_path_buck2_reported() {
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    app.gstate = gui::GState::Absent;
+    let mut h = harness(app);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Critical path")
+        .click();
+    h.run();
+    assert!(h.state().panels.reported_cp && !h.state().panels.cp);
+}
+
+/// With no dependency graph and no path reported by buck2, the button has nothing to open.
+#[test]
+fn critical_path_button_does_nothing_without_a_graph_or_a_reported_path() {
+    let mut app = ready();
+    app.gstate = gui::GState::Absent;
+    let mut h = harness(app);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Critical path")
+        .click();
+    h.run();
+    assert!(!h.state().panels.cp && !h.state().panels.reported_cp);
+}
+
+/// The commit the captures of the tests below were made at.
+const MADE_UP_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// The smoke fixture's trace without its dependency graph, which it says was not recorded. Its
+/// header says `line` was typed by a made-up person at the root of a checkout, with
+/// uncommitted changes.
+fn ready_without_a_graph(line: &[&str]) -> gui::Ready {
+    let mut app = ready();
+    let run = &mut Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0];
+    run.dep_capture = Some(retrace::types::CaptureState::NotEnabled);
+    run.user = Some("pexample".to_owned());
+    run.hostname = Some("devvm7.example.com".to_owned());
+    run.recorded = retrace::rerun::Recorded {
+        line: line.iter().map(|word| (*word).to_owned()).collect(),
+        commit: Some(retrace::rerun::Commit::Sapling(MADE_UP_COMMIT.to_owned())),
+        local_changes: Some(true),
+        project_root: Some("/repo".to_owned()),
+    };
+    app.cp_list.clear();
+    app.cp_set = None;
+    app.an = Some(Box::new(
+        gui::compute_analysis(&app.tr, None, None, app.run_id.as_deref()).expect("analysis"),
+    ));
+    // the overview must not depend on the machine: see `shell_with_overview`
+    if let Some(an) = &mut app.an {
+        for r in &mut an.ov_rows {
+            match r.key {
+                "Date" => r.value = fmt_when_utc(1_000_000),
+                "Trace file" => r.value = "<fixtures>/smoke-trace.json".to_owned(),
+                _ => {}
+            }
+        }
+    }
+    app.gstate = gui::GState::Absent;
+    app
+}
+
+/// The commands that run the fixture's build again with `line`, as the window shows them.
+fn commands_that_run_it_again(line: &str) -> String {
+    // the daemon that is stopped first is the one of the isolation directory `line` names
+    let isolated = line
+        .split_once("--isolation-dir ")
+        .and_then(|(_, rest)| rest.split(' ').next())
+        .map(|dir| format!(" --isolation-dir {dir}"))
+        .unwrap_or_default();
+    format!(
+        "# It ran with uncommitted changes. No log holds those: this runs the commit alone.\n\
+         sl goto {MADE_UP_COMMIT}\n\
+         # Run from the root of the checkout.\n\
+         # A Buck2 daemon that has built this before leaves a run nothing to record. This stops \
+         it, and with it any other command it is running.\n\
+         buck2 --client-metadata id=retrace{isolated} kill\n\
+         {line}"
+    )
+}
+
+/// How often the made-up way to run a command was asked to start one.
+static MADE_UP_RUNS_STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// A made-up way to run a command on a machine of its own. It starts nothing.
+fn made_up_runner() -> retrace::rerun::Runner {
+    retrace::rerun::Runner {
+        label: "Run it on a machine of its own",
+        about: "A made-up way to run the command, for the tests. It starts nothing.",
+        request: |again, fresh| Ok(format!("Please run:\n{}", again.script(fresh))),
+        start: |_, _, _| {
+            MADE_UP_RUNS_STARTED.fetch_add(1, Ordering::SeqCst);
+            Ok(retrace::rerun::Started {
+                says: "A machine is running it.".to_owned(),
+                link: Some("https://example.com/runs/1".to_owned()),
+            })
+        },
+    }
+}
+
+/// A build with no dependency graph is offered to be run again, from its overview. The window
+/// shows the commands to copy. A build of retrace with no way to run them elsewhere, as the
+/// open-source one is, shows nothing more.
+#[test]
+fn a_build_without_a_graph_is_offered_to_be_run_again_and_the_window_gives_the_commands() {
+    let mut app = ready_without_a_graph(&["buck2", "build", "@mode/opt", "fbcode//x:y"]);
+    app.panels.overview = true;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("This command was run without recording its action graph.");
+    snapshot(&mut h, "overview_offers_to_run_again");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::OFFER)
+        .click();
+    h.run();
+    assert!(h.state().panels.rerun);
+    h.state_mut().panels.overview = false;
+    h.run();
+    h.get_by_label(&commands_that_run_it_again(
+        "buck2 --client-metadata id=retrace build @mode/opt fbcode//x:y --log-action-graph",
+    ));
+    h.get_by_label("by pexample on devvm7.example.com");
+    h.get_by_label("the root of the checkout");
+    h.get_by_label(
+        "It ran with uncommitted changes. No log holds those: running it again runs the commit \
+         alone, which can build something else.",
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::COPY);
+    assert!(
+        h.query_by_label("What is sent, word for word").is_none(),
+        "no test allows the window to reach outside the process"
+    );
+
+    // building everything again is the same command in an isolation directory of its own
+    h.get_by_label("Build everything again").click();
+    h.run();
+    h.get_by_label(&commands_that_run_it_again(
+        "buck2 --client-metadata id=retrace --isolation-dir retrace-aaaabbbb build @mode/opt \
+         fbcode//x:y --log-action-graph",
+    ));
+}
+
+/// A trace that was written before traces said whether the graph was recorded does not say.
+/// Such a build is still offered to be run again, and nothing says that it was run without
+/// its graph recorded: that is not known.
+#[test]
+fn a_build_whose_trace_does_not_say_is_not_said_to_be_run_without_its_graph() {
+    let mut app = ready_without_a_graph(&["buck2", "build", "fbcode//x:y"]);
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .dep_capture = None;
+    app.panels.overview = true;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("Retrace has no dependency graph of this command.");
+    assert!(
+        h.query_by_label_contains("run without").is_none(),
+        "the overview does not say what is not known"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::OFFER)
+        .click();
+    h.run();
+    h.state_mut().panels.overview = false;
+    h.run();
+    h.get_by_label_contains(
+        "Running this command again at the same commit with --log-action-graph records its \
+         dependency graph.",
+    );
+    assert!(
+        h.query_by_label_contains("run without").is_none(),
+        "the window does not say what is not known"
+    );
+}
+
+/// Where there is a way to run the command on a machine of its own, the window says what is
+/// sent, word for word, and starts nothing until its button is pressed.
+#[test]
+fn the_window_says_what_is_sent_and_starts_a_run_only_when_asked() {
+    let mut app = ready_without_a_graph(&["buck2", "build", "@mode/opt", "fbcode//x:y"]);
+    app.rerun = gui::rerun_ui::State::running_with(made_up_runner());
+    app.panels.rerun = true;
+    let mut h = harness(app);
+    settle(&mut h);
+    h.get_by_label("A made-up way to run the command, for the tests. It starts nothing.");
+    h.get_by_label(&format!(
+        "Please run:\n{}",
+        commands_that_run_it_again(
+            "buck2 --client-metadata id=retrace build @mode/opt fbcode//x:y --log-action-graph"
+        )
+    ));
+    assert_eq!(
+        MADE_UP_RUNS_STARTED.load(Ordering::SeqCst),
+        0,
+        "showing the window starts nothing"
+    );
+    snapshot(&mut h, "rerun_window");
+
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Run it on a machine of its own",
+    )
+    .click();
+    settle(&mut h);
+    h.get_by_label("A machine is running it.");
+    h.get_by_label("https://example.com/runs/1");
+    assert_eq!(MADE_UP_RUNS_STARTED.load(Ordering::SeqCst), 1);
+    assert!(
+        h.query_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Run it on a machine of its own"
+        )
+        .is_none(),
+        "what is running is not started a second time"
+    );
+
+    // Building everything again is another request, which nothing was started for yet.
+    h.get_by_label("Build everything again").click();
+    settle(&mut h);
+    assert!(h.query_by_label("A machine is running it.").is_none());
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Run it on a machine of its own",
+    );
+    assert_eq!(MADE_UP_RUNS_STARTED.load(Ordering::SeqCst), 1);
+
+    // Back on the first request, what was started for it is still said: it is not started twice.
+    h.get_by_label("Build everything again").click();
+    settle(&mut h);
+    h.get_by_label("A machine is running it.");
+    assert!(
+        h.query_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Run it on a machine of its own"
+        )
+        .is_none()
+    );
+}
+
+/// While a start is under way, the other run cannot be asked for: the answer that comes is
+/// about the run that was started, and the window shows the request of the run it is on.
+#[test]
+fn the_other_run_cannot_be_asked_for_while_a_start_is_under_way() {
+    static ANSWER: AtomicBool = AtomicBool::new(false);
+    let runner = retrace::rerun::Runner {
+        // answers once the test lets it, and says which run it was started for
+        start: |_, fresh, _| {
+            let since = Instant::now();
+            while !ANSWER.load(Ordering::SeqCst) && since.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(retrace::rerun::Started {
+                says: format!("A machine is running it. Everything again: {fresh}."),
+                link: None,
+            })
+        },
+        ..made_up_runner()
+    };
+    let mut app = ready_without_a_graph(&["buck2", "build", "fbcode//x:y"]);
+    app.rerun = gui::rerun_ui::State::running_with(runner);
+    app.panels.rerun = true;
+    let mut h = harness(app);
+    settle(&mut h);
+    let request = format!(
+        "Please run:\n{}",
+        commands_that_run_it_again(
+            "buck2 --client-metadata id=retrace build fbcode//x:y --log-action-graph"
+        )
+    );
+    h.get_by_label(&request);
+    assert!(
+        !h.get_by_label("Build everything again")
+            .accesskit_node()
+            .is_disabled()
+    );
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Run it on a machine of its own",
+    )
+    .click();
+    h.step();
+    h.step();
+    h.get_by_label("starting\u{2026}");
+    let everything = h.get_by_label("Build everything again");
+    assert!(
+        everything.accesskit_node().is_disabled(),
+        "the other run cannot be asked for while a start is under way"
+    );
+    everything.click();
+    h.step();
+    h.step();
+    h.get_by_label(&request);
+
+    ANSWER.store(true, Ordering::SeqCst);
+    settle(&mut h);
+    h.get_by_label("A machine is running it. Everything again: false.");
+    h.get_by_label(&request);
+    assert!(
+        !h.get_by_label("Build everything again")
+            .accesskit_node()
+            .is_disabled(),
+        "once the start has answered, the other run can be asked for"
+    );
+}
+
+/// A start that fails says why, and can be tried again.
+#[test]
+fn a_run_that_does_not_start_says_why_and_can_be_tried_again() {
+    static TRIED: AtomicU64 = AtomicU64::new(0);
+    let runner = retrace::rerun::Runner {
+        start: |_, _, _| {
+            if TRIED.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(std::io::Error::other("no answer in 60 seconds").into());
+            }
+            Ok(retrace::rerun::Started {
+                says: "A machine is running it.".to_owned(),
+                link: None,
+            })
+        },
+        ..made_up_runner()
+    };
+    let mut app = ready_without_a_graph(&["buck2", "test", "fbcode//x:y"]);
+    app.rerun = gui::rerun_ui::State::running_with(runner);
+    app.panels.rerun = true;
+    let mut h = harness(app);
+    settle(&mut h);
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Run it on a machine of its own",
+    )
+    .click();
+    settle(&mut h);
+    h.get_by_label("It did not start: no answer in 60 seconds");
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Run it on a machine of its own",
+    )
+    .click();
+    settle(&mut h);
+    h.get_by_label("A machine is running it.");
+    assert_eq!(TRIED.load(Ordering::SeqCst), 2);
+}
+
+/// A way to run the command elsewhere that cannot send this command line says so, and has no
+/// button to start it. The commands can still be copied.
+#[test]
+fn a_command_line_that_cannot_be_sent_has_no_button_to_send_it() {
+    let runner = retrace::rerun::Runner {
+        request: |_, _| Err(retrace::rerun::Unsendable::CommandLine),
+        ..made_up_runner()
+    };
+    let mut app = ready_without_a_graph(&["buck2", "build", "fbcode//x:y"]);
+    app.rerun = gui::rerun_ui::State::running_with(runner);
+    app.panels.rerun = true;
+    let mut h = harness(app);
+    settle(&mut h);
+    h.get_by_label(
+        "A word of the command line holds a space, a backquote or a character outside \
+         printable ASCII, which a request cannot hold safely. Copy the commands and run them \
+         yourself.",
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::COPY);
+    assert!(
+        h.query_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Run it on a machine of its own"
+        )
+        .is_none()
+    );
+}
+
+/// The window with the path buck2 reported, which a build without a graph falls back to, offers
+/// it too.
+#[test]
+fn the_reported_path_offers_to_run_the_build_again() {
+    let mut app = ready_without_a_graph(&["buck2", "build", "fbcode//x:y"]);
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    app.panels.reported_cp = true;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::OFFER)
+        .click();
+    h.run();
+    assert!(h.state().panels.rerun);
+}
+
+/// Running again is offered for what it helps: not where the graph was recorded, and not for a
+/// command whose second run would do more than build.
+#[test]
+fn running_again_is_not_offered_with_a_graph_or_for_a_command_that_is_not_a_build() {
+    let offered = |app: gui::Ready| {
+        let mut h = harness(app);
+        h.run();
+        h.query_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::OFFER)
+            .is_some()
+    };
+    let mut with_a_graph = ready();
+    with_a_graph.panels.overview = true;
+    assert!(!offered(with_a_graph));
+
+    let mut a_run = ready_without_a_graph(&["buck2", "run", "fbcode//x:y"]);
+    a_run.panels.overview = true;
+    assert!(!offered(a_run));
+
+    let mut a_test = ready_without_a_graph(&["buck2", "test", "fbcode//x:y"]);
+    a_test.panels.overview = true;
+    assert!(offered(a_test));
+}
+
+/// Opens the Help menu of the window `h` drives and chooses `item` in it.
+fn choose_help<State>(h: &mut egui_kittest::Harness<'_, State>, item: &str) {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Help")
+        .click();
+    h.run();
+    h.get_by_label(item).click();
+    h.run();
+}
+
+/// Help is the last menu on the bar. It has the page to start with, what explains the window,
+/// the manual's sections, the reference documents and what this retrace is. After it, at the
+/// right end of the bar, come the button that starts a report and the version.
+#[test]
+fn the_help_menu_is_last_on_the_bar_and_lists_the_help_pages() {
+    let mut h = harness(ready());
+    let x = [
+        "Open",
+        "Analysis",
+        "View",
+        "Critical path",
+        "Build timeline",
+        "Help",
+        "Report a problem",
+        gui::help_menu::VERSION,
+    ]
+    .map(|label| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, label)
+            .rect()
+            .center()
+            .x
+    });
+    assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{x:?}");
+
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Help")
+        .click();
+    h.run();
+    let y = [
+        "Getting started",
+        "Parts of the window, and keys ?",
+        "Stage glossary",
+        "Overview",
+        "Input",
+        "Timeline navigation",
+        "A window that a program can drive",
+        "Settings",
+        "The stage taxonomy",
+        "The honesty contract",
+        "Driving the window from a program",
+        "Report a problem\u{2026}",
+        "About retrace",
+    ]
+    .map(|item| h.get_by_label(item).rect().center().y);
+    assert!(y.windows(2).all(|pair| pair[0] < pair[1]), "{y:?}");
+    assert_eq!(gui::help_menu::showing(&h.ctx), None);
+
+    h.get_by_label("Getting started").click();
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("Getting started"));
+    h.get_by_label("Open a command");
+    h.get_by_label("retrace --last");
+}
+
+/// What explains an open command's window is under Help, and no longer under View.
+#[test]
+fn the_keys_and_the_stage_glossary_open_from_the_help_menu() {
+    let mut view = harness(ready());
+    view.get_by_role_and_label(egui::accesskit::Role::Button, "View")
+        .click();
+    view.run();
+    view.get_by_label_contains("Find action");
+    assert!(view.query_by_label("Stage glossary").is_none());
+    assert!(
+        view.query_by_label("Parts of the window, and keys ?")
+            .is_none()
+    );
+
+    let mut h = harness(ready());
+    choose_help(&mut h, "Stage glossary");
+    assert!(h.state().panels.glossary);
+    // a popup inside the main window can lie over the menu bar, so the first is closed
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    choose_help(&mut h, "Parts of the window, and keys ?");
+    assert!(h.state().panels.help);
+}
+
+/// A link in a page opens the page it names, and the box at the top of the window opens any
+/// page.
+#[test]
+fn a_help_page_leads_to_the_others() {
+    let mut h = harness(ready());
+    choose_help(&mut h, "Getting started");
+    // the link is near the end of the page, below what the window shows at first
+    h.get_by_label("Settings").scroll_to_me();
+    h.run();
+    h.get_by_label("Settings").click();
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("Settings"));
+    h.get_by_label("$RETRACE_CONFIG");
+
+    h.get_by_role(egui::accesskit::Role::ComboBox).click();
+    h.run();
+    h.get_by_label("Integration boundaries").click();
+    h.run();
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some("Integration boundaries")
+    );
+    // a cell of that page's table
+    h.get_by_label("Remote Command ID download");
+}
+
+/// The Help window says what this retrace is and where it keeps things.
+#[test]
+fn about_retrace_names_the_build_and_where_things_are_kept() {
+    let mut h = harness(ready());
+    choose_help(&mut h, "About retrace");
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
+    h.get_by_label("A viewer for Buck2 build traces.");
+    for name in [
+        "Version",
+        "Program",
+        "Settings file",
+        "Local cache",
+        "Buck2",
+        "Source",
+        "Problems",
+    ] {
+        h.get_by_label(name);
+    }
+    // the links say where they lead
+    h.get_by_label("buck2.build");
+    h.get_by_label("github.com/facebook/buck2");
+    h.get_by_label(retrace::report::place().shown);
+}
+
+/// What the window handed the system to copy in the frames that `steps` draws.
+fn copied_in<State>(h: &mut egui_kittest::Harness<'_, State>, steps: usize) -> Option<String> {
+    for _ in 0..steps {
+        h.step();
+        let copied = h
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            });
+        if copied.is_some() {
+            return copied;
+        }
+    }
+    None
+}
+
+/// What the windows of these tests are told their build is known by. Left to itself a window
+/// reads the file that holds the program, and has the answer at a moment no test can choose.
+const BUILD: &str = "build 0123456789ab";
+
+fn build_known() -> Option<String> {
+    Some(BUILD.to_owned())
+}
+
+fn build_not_known_yet() -> Option<String> {
+    None
+}
+
+/// Chooses the page `title` in the box at the top of the Help window that `h` has open.
+fn choose_help_page<State>(h: &mut egui_kittest::Harness<'_, State>, title: &str) {
+    h.get_by_role(egui::accesskit::Role::ComboBox).click();
+    h.run();
+    // the box's list is drawn below whatever else has the page's name
+    let lowest = h
+        .query_all_by_label(title)
+        .max_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y));
+    lowest
+        .unwrap_or_else(|| panic!("no page is {title}"))
+        .click();
+    h.run();
+}
+
+/// The button at the end of the bar starts a report of a problem: the lines a report starts
+/// with, which name this retrace and the command on screen, a button that copies them, and
+/// where the report goes.
+#[test]
+fn report_a_problem_starts_a_report_that_names_this_retrace_and_the_command() {
+    use egui::accesskit::Role;
+    let version = gui::help_menu::VERSION;
+    let mut h = harness(ready_over("chain"));
+    // the lines can be copied once the build is known
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), None);
+    h.get_by_role_and_label(Role::Button, gui::help_menu::REPORT)
+        .click();
+    h.run();
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some(gui::help_menu::REPORT)
+    );
+    h.get_by_label_contains("What I did:\n\nWhat I expected:\n\nWhat happened:\n\n");
+    h.get_by_label_contains(&format!("retrace {version} ("));
+    h.get_by_label_contains(&format!(
+        ", {} {}\nCommand ID: aaaa-bbbb",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    h.get_by_label("Then fill them in and send them to");
+    h.get_by_label(retrace::report::place().shown);
+    h.get_by_label("Read the lines over first, and take out what you would rather not share.");
+    assert!(h.query_by_label("Copied.").is_none());
+
+    h.get_by_label("Copy these lines").click();
+    let copied = copied_in(&mut h, 5).expect("the lines are copied");
+    assert!(
+        copied.starts_with(&format!(
+            "What I did:\n\nWhat I expected:\n\nWhat happened:\n\nretrace {version} ("
+        )),
+        "{copied}"
+    );
+    assert!(copied.ends_with("\nCommand ID: aaaa-bbbb\n"), "{copied}");
+    h.run();
+    h.get_by_label("Copied.");
+
+    // opened again, the page starts over
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), None);
+    choose_help(&mut h, "Report a problem\u{2026}");
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some(gui::help_menu::REPORT)
+    );
+    h.get_by_label_contains("Command ID: aaaa-bbbb");
+    assert!(h.query_by_label("Copied.").is_none());
+}
+
+/// The version at the end of the bar opens the page that says what this retrace is.
+#[test]
+fn the_version_on_the_bar_opens_the_about_page() {
+    let mut h = harness(ready_over("chain"));
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::VERSION)
+        .click();
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
+    h.get_by_label("A viewer for Buck2 build traces.");
+
+    // the chooser of pages at the top of the Help window has the page that starts a report
+    h.get_by_role(egui::accesskit::Role::ComboBox).click();
+    h.run();
+    assert_eq!(
+        h.query_all_by_label(gui::help_menu::REPORT).count(),
+        2,
+        "the button on the bar, and the page among the chooser's"
+    );
+
+    // a command that ran no actions has a bar of its own, which ends the same way
+    let h = command_only_harness(false);
+    for label in [gui::help_menu::REPORT, gui::help_menu::VERSION] {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, label);
+    }
+}
+
+/// A command like the fixture's whose Command ID is `id`.
+fn ready_with_command(id: &str) -> gui::Ready {
+    let mut app = ready_over("chain");
+    let tr = Arc::get_mut(&mut app.tr).expect("fixture trace is uniquely owned");
+    for run in &mut tr.runs {
+        run.run = id.to_owned();
+    }
+    tr.run_ids = vec![id.to_owned()];
+    app.run_id = Some(id.to_owned());
+    app
+}
+
+/// The page that starts a report names the command on screen whichever way the page was
+/// reached: from the box at the top of the Help window too, which no press of "Report a
+/// problem" came before.
+#[test]
+fn a_report_names_the_command_on_screen_when_its_page_is_chosen_in_the_help_window() {
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::VERSION)
+        .click();
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
+    choose_help_page(&mut h, gui::help_menu::REPORT);
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some(gui::help_menu::REPORT)
+    );
+    h.get_by_label_contains("\nCommand ID: aaaa-bbbb");
+    h.get_by_label("Copy these lines").click();
+    let copied = copied_in(&mut h, 5).expect("the lines are copied");
+    assert!(copied.ends_with("\nCommand ID: aaaa-bbbb\n"), "{copied}");
+}
+
+/// The page that starts a report stays up while another command is opened, and then names
+/// that command: on the page, in what is copied, and in the link of a build that starts a
+/// report with the lines in it.
+#[test]
+fn a_report_names_the_command_that_is_on_screen_now() {
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
+        .click();
+    h.run();
+    h.get_by_label_contains("\nCommand ID: aaaa-bbbb");
+
+    *h.state_mut() = ready_with_command("cccc-dddd");
+    h.run();
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some(gui::help_menu::REPORT)
+    );
+    h.get_by_label_contains("\nCommand ID: cccc-dddd");
+    assert!(h.query_by_label_contains("aaaa-bbbb").is_none());
+    h.get_by_label("Copy these lines").click();
+    let copied = copied_in(&mut h, 5).expect("the lines are copied");
+    assert!(copied.ends_with("\nCommand ID: cccc-dddd\n"), "{copied}");
+    h.run();
+    if let Some(start) = retrace::report::start() {
+        h.get_by_label(start.shown).click();
+        assert_eq!(opened_in(&mut h, 5), Some((start.link)(&copied)));
+    }
+}
+
+/// "Copied." is said of a copy made since the page was chosen, whichever way it was chosen.
+#[test]
+fn copied_is_said_only_of_a_copy_since_the_page_that_starts_a_report_was_chosen() {
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
+        .click();
+    h.run();
+    h.get_by_label("Copy these lines").click();
+    copied_in(&mut h, 5).expect("the lines are copied");
+    h.run();
+    h.get_by_label("Copied.");
+
+    choose_help_page(&mut h, "About retrace");
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
+    choose_help_page(&mut h, gui::help_menu::REPORT);
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some(gui::help_menu::REPORT)
+    );
+    h.get_by_label("Copy these lines");
+    assert!(h.query_by_label("Copied.").is_none());
+}
+
+/// "Copied." is said of the lines on the page. Once another command is on screen the page
+/// shows other lines, which nothing has copied.
+#[test]
+fn copied_is_not_said_of_lines_that_were_not_copied() {
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
+        .click();
+    h.run();
+    h.get_by_label("Copy these lines").click();
+    copied_in(&mut h, 5).expect("the lines are copied");
+    h.run();
+    h.get_by_label("Copied.");
+
+    *h.state_mut() = ready_with_command("cccc-dddd");
+    h.run();
+    h.get_by_label_contains("\nCommand ID: cccc-dddd");
+    assert!(
+        h.query_by_label("Copied.").is_none(),
+        "the lines of this command were not copied"
+    );
+    h.get_by_label("Copy these lines").click();
+    let copied = copied_in(&mut h, 5).expect("the lines are copied");
+    assert!(copied.ends_with("\nCommand ID: cccc-dddd\n"), "{copied}");
+    h.run();
+    h.get_by_label("Copied.");
+}
+
+/// Until the build is known the lines say that it is still being read, which tells whoever
+/// looks into a report nothing. So until then they cannot be copied, and the link of a build
+/// that starts a report with the lines in it cannot be followed, on this page or on the About
+/// page. A link that has no lines in it can.
+#[test]
+fn a_report_is_not_copied_or_sent_before_the_build_is_known() {
+    const NOT_YET: &str = "They can be copied once this build has been read, which takes a moment.";
+    let disabled = |h: &egui_kittest::Harness<'_, gui::Ready>, label: &str| {
+        h.get_by_label(label).accesskit_node().is_disabled()
+    };
+    let start = retrace::report::start();
+    let place = retrace::report::place();
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_not_known_yet);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
+        .click();
+    h.run();
+    h.get_by_label_contains("(the build is still being read)");
+    h.get_by_label(NOT_YET);
+    assert!(disabled(&h, "Copy these lines"));
+    h.get_by_label("Copy these lines").click();
+    assert_eq!(copied_in(&mut h, 3), None);
+    assert!(h.query_by_label("Copied.").is_none());
+    if let Some(start) = start {
+        assert!(disabled(&h, start.shown));
+        h.get_by_label(start.shown).click();
+        assert_eq!(opened_in(&mut h, 3), None);
+    }
+    // the build's place has no lines in it
+    assert!(!disabled(&h, place.shown));
+    h.get_by_label(place.shown).click();
+    assert_eq!(opened_in(&mut h, 5).as_deref(), Some(place.url));
+    h.run();
+    choose_help_page(&mut h, "About retrace");
+    if let Some(start) = start {
+        assert!(disabled(&h, start.shown));
+    }
+    for link in ["buck2.build", "github.com/facebook/buck2", place.shown] {
+        assert!(!disabled(&h, link), "{link}");
+    }
+
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    if let Some(start) = start {
+        assert!(!disabled(&h, start.shown));
+    }
+    choose_help_page(&mut h, gui::help_menu::REPORT);
+    assert!(h.query_by_label(NOT_YET).is_none());
+    assert!(!disabled(&h, "Copy these lines"));
+    if let Some(start) = start {
+        assert!(!disabled(&h, start.shown));
+    }
+    h.get_by_label("Copy these lines").click();
+    let copied = copied_in(&mut h, 5).expect("the lines are copied");
+    let names_the_build = format!("\nretrace {} ({BUILD}), ", gui::help_menu::VERSION);
+    assert!(copied.contains(&names_the_build), "{copied}");
+}
+
+/// The button that starts a report and the version are at the end of the bar only in a window
+/// with room for them after the rest of the bar. In a narrower window with a command on screen
+/// they are left off, so that they are drawn over nothing else on the bar and never outside
+/// the window. Both are in the Help menu too.
+#[test]
+fn the_end_of_the_bar_is_drawn_only_where_there_is_room_for_it() {
+    use egui::accesskit::Role;
+    let ends = [gui::help_menu::REPORT, gui::help_menu::VERSION];
+    let mut drawn = Vec::new();
+    for width in (400..=1500).step_by(50) {
+        let h = harness_sized(ready_over("chain"), egui::vec2(width as f32, 600.0));
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, 600.0));
+        let bar = h.get_by_role_and_label(Role::Button, "Open").rect();
+        let on_the_bar = |rect: &egui::Rect| bar.y_range().contains(rect.center().y);
+        // everything else on the bar: its menus and buttons, and the chips after them
+        let others: Vec<(String, egui::Rect)> = [Role::Button, Role::Label]
+            .into_iter()
+            .flat_map(|role| h.query_all_by_role(role))
+            .filter_map(|node| {
+                let said = node.accesskit_node();
+                Some((said.label().or_else(|| said.value())?, node.rect()))
+            })
+            .filter(|(label, rect)| on_the_bar(rect) && !ends.contains(&label.as_str()))
+            .collect();
+        assert!(others.len() > 8, "{width}: the rest of the bar: {others:?}");
+        let rects = ends.map(|end| {
+            h.query_by_role_and_label(Role::Button, end)
+                .map(|node| node.rect())
+        });
+        match rects {
+            [Some(report), Some(version)] => {
+                for (end, rect) in [(ends[0], report), (ends[1], version)] {
+                    assert!(
+                        window.contains_rect(rect),
+                        "{width}: \"{end}\" is outside the window: {rect:?}"
+                    );
+                    for (label, other) in &others {
+                        assert!(
+                            !rect.intersects(*other),
+                            "{width}: \"{end}\" at {rect:?} is drawn over \"{label}\" at {other:?}"
+                        );
+                    }
+                }
+                assert!(report.right() <= version.left(), "{width}");
+                drawn.push(true);
+            }
+            [None, None] => {
+                let rest_ends = others
+                    .iter()
+                    .map(|(_, rect)| rect.right())
+                    .fold(0.0, f32::max);
+                assert!(
+                    width as f32 - rest_ends < 170.0,
+                    "{width}: neither is drawn although the rest of the bar ends at {rest_ends}"
+                );
+                drawn.push(false);
+            }
+            _ => panic!("{width}: one of the two is drawn without the other"),
+        }
+    }
+    assert_eq!(drawn.first(), Some(&false), "the narrowest has no room");
+    assert_eq!(drawn.last(), Some(&true), "the widest has room");
+    assert!(
+        drawn.windows(2).all(|pair| pair[0] <= pair[1]),
+        "a wider window has them where a narrower one has: {drawn:?}"
+    );
+}
+
+/// The window with no command has both at the end of its bar. Its report names no command.
+#[test]
+fn the_window_with_no_command_starts_a_report_that_names_no_command() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness_sized(
+        gui::open::Chooser::at_utc(demo_now()),
+        checkout.root.clone(),
+        None,
+        egui::vec2(1100.0, 800.0),
+    );
+    settle(&mut h);
+    let x = [
+        "View",
+        "Help",
+        gui::help_menu::REPORT,
+        gui::help_menu::VERSION,
+    ]
+    .map(|label| {
+        h.get_by_role_and_label(Role::Button, label)
+            .rect()
+            .center()
+            .x
+    });
+    assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{x:?}");
+
+    h.get_by_role_and_label(Role::Button, gui::help_menu::REPORT)
+        .click();
+    settle(&mut h);
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some(gui::help_menu::REPORT)
+    );
+    h.get_by_label_contains("What happened:");
+    // the list of commands has a column of that name: the line of a report ends in a colon
+    assert!(h.query_by_label_contains("Command ID:").is_none());
+}
+
+/// Where the window sent the system's browser in the frames that `steps` draws.
+fn opened_in<State>(h: &mut egui_kittest::Harness<'_, State>, steps: usize) -> Option<String> {
+    for _ in 0..steps {
+        h.step();
+        let opened = h
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+                _ => None,
+            });
+        if opened.is_some() {
+            return opened;
+        }
+    }
+    None
+}
+
+/// Whether the link that shows `link` is on the line of `words`, after them.
+#[cfg(fbcode_build)]
+fn leads_to<State>(h: &egui_kittest::Harness<'_, State>, words: &str, link: &str) -> bool {
+    let words = h.get_by_label(words).rect();
+    let link = h.get_by_label(link).rect();
+    words.right() <= link.left() && (words.center().y - link.center().y).abs() < 4.0
+}
+
+/// A build with a way of its own to start a report sends a report that way: the link on the
+/// page that starts a report holds the lines the page shows, the page says what the link
+/// opens and what is left for the person to do, and the build's place is where a question
+/// goes.
+#[cfg(fbcode_build)]
+#[test]
+fn a_build_with_its_own_way_to_start_a_report_offers_it_with_the_lines_in_it() {
+    let start = retrace::report::start().expect("this build has a way to start a report");
+    let place = retrace::report::place();
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
+        .click();
+    h.run();
+    let y = [
+        "Copy these lines",
+        "Then fill them in and send them to",
+        start.says,
+        "A question goes to",
+        "Read the lines over first, and take out what you would rather not share.",
+    ]
+    .map(|label| h.get_by_label(label).rect().center().y);
+    assert!(y.windows(2).all(|pair| pair[0] < pair[1]), "{y:?}");
+    assert!(leads_to(
+        &h,
+        "Then fill them in and send them to",
+        start.shown
+    ));
+    assert!(leads_to(&h, "A question goes to", place.shown));
+
+    h.get_by_label("Copy these lines").click();
+    let lines = copied_in(&mut h, 5).expect("the lines are copied");
+    assert!(lines.ends_with("\nCommand ID: aaaa-bbbb\n"), "{lines}");
+    h.run();
+    h.get_by_label(start.shown).click();
+    assert_eq!(opened_in(&mut h, 5), Some((start.link)(&lines)));
+    h.run();
+    h.get_by_label(place.shown).click();
+    assert_eq!(opened_in(&mut h, 5).as_deref(), Some(place.url));
+}
+
+/// In such a build the About page starts a report too, in its row for problems: with lines
+/// that name this retrace and no command. A row for questions leads to the build's place.
+#[cfg(fbcode_build)]
+#[test]
+fn about_retrace_starts_a_report_in_a_build_with_its_own_way_to_start_one() {
+    let start = retrace::report::start().expect("this build has a way to start a report");
+    let place = retrace::report::place();
+    let version = format!("{} ({BUILD})", gui::help_menu::VERSION);
+    let lines = retrace::report::template(&version, None);
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    choose_help(&mut h, "About retrace");
+    let y = ["Source", "Problems", "Questions"].map(|row| h.get_by_label(row).rect().center().y);
+    assert!(y.windows(2).all(|pair| pair[0] < pair[1]), "{y:?}");
+    assert!(leads_to(&h, "Problems", start.shown));
+    assert!(leads_to(&h, "Questions", place.shown));
+
+    h.get_by_label(start.shown).click();
+    assert_eq!(opened_in(&mut h, 5), Some((start.link)(&lines)));
+    h.run();
+    h.get_by_label(place.shown).click();
+    assert_eq!(opened_in(&mut h, 5).as_deref(), Some(place.url));
+}
+
+/// ⇧Esc closes the Help window with the other popups.
+#[test]
+fn shift_escape_closes_the_help_window() {
+    let mut h = harness(ready());
+    choose_help(&mut h, "Getting started");
+    assert!(gui::help_menu::showing(&h.ctx).is_some());
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), None);
+}
+
+/// A document with every kind of block the help pages are written in, and the link that was
+/// clicked in it.
+struct SamplePage {
+    blocks: Vec<gui::markdown::Block>,
+    followed: Option<String>,
+}
+
+const SAMPLE_PAGE: &str = "\
+# A page
+
+A paragraph with **strong** and *emphasized* words, `code`, a [link](other.md) and a
+[reference](nowhere.md) that leads to no page. It is long enough to be wrapped where the
+window ends, and goes on on the line below.
+
+## A section
+
+- A bullet.
+- A bullet that goes on
+  over a second line, with `code`.
+
+1. First.
+2. Second.
+
+    indented --code
+
+```
+fenced code
+```
+
+| Stage | Measured by |
+| --- | --- |
+| `queue_us` | client |
+| execution | **worker** |
+";
+
+/// Every kind of block is drawn, and a link that leads to a page can be followed.
+#[test]
+fn a_help_page_draws_every_kind_of_block() {
+    let state = SamplePage {
+        blocks: gui::markdown::parse(SAMPLE_PAGE),
+        followed: None,
+    };
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(620.0, 470.0))
+        .with_options(snapshot_options())
+        .build_ui_state(
+            |ui, page: &mut SamplePage| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let leads = |target: &str| target == "other.md";
+                    if let Some(target) = gui::markdown::show(ui, &page.blocks, &leads) {
+                        page.followed = Some(target);
+                    }
+                });
+            },
+            state,
+        );
+    gui::set_up(&h.ctx);
+    h.run();
+    for text in [
+        "A page",
+        "strong",
+        "emphasized",
+        "A section",
+        "A bullet.",
+        "First.",
+        "indented --code",
+        "fenced code",
+        "Measured by",
+        "queue_us",
+        "worker",
+    ] {
+        h.get_by_label(text);
+    }
+    snapshot(&mut h, "help_page_blocks");
+
+    h.get_by_label("reference").click();
+    h.run();
+    assert_eq!(h.state().followed, None, "it leads to no page");
+    h.get_by_label("link").click();
+    h.run();
+    assert_eq!(h.state().followed.as_deref(), Some("other.md"));
+}
+
+/// ⇧Esc closes every popup at once.
+#[test]
+fn shift_escape_closes_every_popup() {
+    let mut app = ready();
+    app.panels.cp = true;
+    app.panels.command = true;
+    let mut h = harness(app);
+    assert!(h.state().panels.cp && h.state().panels.command);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    assert!(!h.state().panels.cp && !h.state().panels.command);
 }
 
 #[test]
@@ -1019,6 +2540,310 @@ fn detail_popup_and_cp_walker() {
     snapshot(&mut h, "detail_and_walker");
 }
 
+/// The Critical Path window over the smoke fixture, with step `step` of the path, counted from
+/// 0, made a failed action: the window, and the step's name. The window opens with the first
+/// step selected.
+fn critical_path_with_a_failed_step(
+    step: usize,
+) -> (egui_kittest::Harness<'static, gui::Ready>, String) {
+    let mut app = ready();
+    let step = app.cp_list[step];
+    let tr = Arc::get_mut(&mut app.tr).expect("fixture trace is uniquely owned");
+    tr.acts[step].flags |= retrace::types::F_FAILED;
+    let name = tr.names[tr.acts[step].name as usize].clone();
+    app.panels.cp = true;
+    let mut h = harness(app);
+    h.run();
+    (h, name)
+}
+
+/// A failed action's name is in the failure color. The table fills the row under the pointer
+/// with a color of its own, and the name is in an ink that is read on that too.
+#[test]
+fn a_failed_actions_name_is_read_on_the_row_under_the_pointer() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let (mut h, name) = critical_path_with_a_failed_step(1);
+    // The table fills the row that the pointer is over where no cell's words take the pointer
+    // for themselves: here, to the right of the name.
+    let named = h.get_by_label(&name).rect();
+    let beside = egui::pos2(named.right() + 150.0, named.center().y);
+    h.event(egui::Event::PointerMoved(beside));
+    // the row is filled in the frame after the pointer came over it
+    h.run_steps(4);
+    snapshot(&mut h, "cp_failed_step_under_pointer");
+}
+
+/// A selected row is filled with the color of what is selected, and a failed action's name is
+/// in an ink that is read on that.
+#[test]
+fn a_failed_actions_name_is_read_on_a_selected_row() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let (mut h, name) = critical_path_with_a_failed_step(0);
+    // the first step is the selected one: the line above the table names it too
+    assert_eq!(h.query_all_by_label(&name).count(), 2);
+    snapshot(&mut h, "cp_failed_step_selected");
+}
+
+/// A step of the reported path that is no action is written as an aside. It is read on the row
+/// under the pointer and on a selected row, as on any other.
+#[test]
+fn the_asides_of_the_reported_path_are_read_on_the_row_under_the_pointer_and_when_selected() {
+    use egui::accesskit::Role;
+    if !pictures_are_compared() {
+        return;
+    }
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    app.gstate = gui::GState::Absent;
+    let mut h = harness(app);
+    h.get_by_role_and_label(Role::Button, "Critical path")
+        .click();
+    h.run();
+    h.get_by_label("buckd_command_init").hover();
+    h.run_steps(4);
+    every_word_reads(
+        &mut h,
+        "the reported path, with the pointer over a step that is no action",
+    );
+    h.get_by_label("buckd_command_init").click();
+    h.run();
+    h.event(egui::Event::PointerGone);
+    h.run();
+    every_word_reads(
+        &mut h,
+        "the reported path, with a step that is no action selected",
+    );
+}
+
+/// Gives the thread of the test that calls it the second color scheme, the one for color
+/// vision deficiency. The scenes that the test then draws are in that scheme's colors, and
+/// no other test's are.
+fn under_the_second_scheme() {
+    let (settings, warnings) =
+        retrace::config::parse("[colors]\nscheme = \"color-vision-deficiency\"\n").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    retrace::config::on_this_thread(settings);
+    assert_eq!(
+        retrace::config::get().scheme,
+        retrace::config::Scheme::ColorVisionDeficiency
+    );
+}
+
+/// A bar's name starts on its bar and runs on over what follows the bar on its row. Under the
+/// second scheme the bars of one class are a blue that the usual dark ink is hard to read on,
+/// and the part of a name that lies over such a bar is in the light ink, whichever bar the name
+/// belongs to.
+#[test]
+fn a_bars_name_is_in_the_ink_for_what_is_under_it_past_the_end_of_its_bar() {
+    const NAME: &str = "a_library_with_a_name_that_runs_on_past_its_bar";
+    if !pictures_are_compared() {
+        return;
+    }
+    under_the_second_scheme();
+    let class = |name: &str| {
+        retrace::types::CLASS_NAMES
+            .iter()
+            .position(|class| *class == name)
+            .unwrap() as u8
+    };
+    let mut app = ready_over("chain");
+    let tr = Arc::get_mut(&mut app.tr).expect("fixture trace is uniquely owned");
+    assert!(tr.acts[..9].iter().all(|act| act.lane == 0));
+    // The first bar of the row is wide enough to have its name on it. The eight after it
+    // are of the blue class, end to end with it and with each other, and each too narrow to
+    // have stages drawn in it: such a bar is its class's color all over.
+    let (wide, narrow) = (250, 28);
+    tr.acts[0].ts = 0;
+    tr.acts[0].dur = wide;
+    tr.acts[0].color = class("library");
+    let name = tr.acts[0].name as usize;
+    tr.names[name] = NAME.to_owned();
+    for (nth, act) in tr.acts[1..9].iter_mut().enumerate() {
+        act.ts = wide + narrow * nth as i64;
+        act.dur = narrow;
+        act.color = class("object");
+    }
+    let mut h = harness(app);
+    h.run();
+
+    let at = |ts: i64| {
+        let app = h.state();
+        app.canvas_x0 + ((ts as f64 - app.t_left) / app.upp) as f32
+    };
+    let blue = egui::Rangef::new(at(wide), at(wide + 8 * narrow));
+    let mut painted = Vec::new();
+    for clipped in &h.output().shapes {
+        painted_by(&clipped.shape, clipped.clip_rect, &mut painted);
+    }
+    let mut runs: Vec<(egui::Rangef, egui::Color32)> = painted
+        .iter()
+        .filter_map(|piece| match piece {
+            Painted::Words(rect, text) if text.galley.job.text == NAME => {
+                Some((rect.x_range(), text.fallback_color))
+            }
+            _ => None,
+        })
+        .collect();
+    runs.sort_by(|a, b| a.0.min.total_cmp(&b.0.min));
+    let inks: Vec<egui::Color32> = runs.iter().map(|(_, ink)| *ink).collect();
+    assert_eq!(
+        inks,
+        [
+            egui::Color32::BLACK,
+            egui::Color32::WHITE,
+            egui::Color32::BLACK
+        ],
+        "the name is dark on its own bar, light over the blue bars, and dark past them: {runs:?}"
+    );
+    let light = runs[1].0;
+    assert!(
+        (light.min - blue.min).abs() <= 1.0 && (light.max - blue.max).abs() <= 1.0,
+        "the light part of the name is {light:?}, and the blue bars are {blue:?}"
+    );
+    every_word_reads(
+        &mut h,
+        "the timeline under the second scheme, with a name that runs over bars after its own",
+    );
+}
+
+/// The piece for the upload of inputs is painted darker where the upload waited for a slot,
+/// and the name on the piece lies across both parts. Under the second scheme no one ink is
+/// read on both, and each part of the name is in the ink for what is under it.
+#[test]
+fn a_name_on_a_piece_is_read_on_the_darker_part_of_the_piece_too() {
+    if !pictures_are_compared() {
+        return;
+    }
+    under_the_second_scheme();
+    let mut app = select_fixture_action("activity", "input_setup (cxx_compile)");
+    let detail = app.detail.as_mut().expect("the action's detail is open");
+    // 200 s of the action went to the upload of its inputs, and 120 s of that to a wait
+    detail.rec["args"]["stages"]["input_upload_us"] = 200_000_000.into();
+    detail.rec["args"]["re"]["iu_sem_wait_us"] = 120_000_000.into();
+    let mut h = harness(app);
+    h.run();
+    let bar = h
+        .get_by_label("Stage totals \u{2014} show stages")
+        .value()
+        .unwrap_or_default();
+    assert!(
+        bar.contains("inputs upload 31%"),
+        "the piece is wide enough to be named: {bar}"
+    );
+    every_word_reads(
+        &mut h,
+        "an action's detail under the second scheme, with a wait in its upload of inputs",
+    );
+}
+
+/// The overview says in its corner how long the build was and how many lanes it has. The
+/// words lie over the picture of the build, which can be any color there: they are read over
+/// a busy stretch of it as over an empty one.
+#[test]
+fn what_the_overview_says_of_its_size_is_read_over_a_busy_stretch_of_the_build() {
+    if !pictures_are_compared() {
+        return;
+    }
+    // A build of 64 lanes, each with one action that runs through its second half: the
+    // corner of the overview that the words are in is all of that action's color, as it is
+    // for a build that is busy to its end.
+    const LANES: usize = 64;
+    let mut tr = parse::parse(&testdata("chain-trace.json")).unwrap();
+    tr.parse_ms = 7;
+    tr.index_ms = 3;
+    let prototype = tr.acts[0];
+    let half = tr.span / 2;
+    tr.names = (0..LANES).map(|lane| format!("busy {lane:02}")).collect();
+    tr.acts = (0..LANES)
+        .map(|lane| retrace::types::Act {
+            name: lane as u32,
+            lane: lane as u32,
+            ts: half,
+            dur: half,
+            color: 0,
+            seq: lane as u32,
+            ..prototype
+        })
+        .collect();
+    tr.lanes = (0..LANES)
+        .map(|lane| retrace::types::Lane {
+            start: lane as u32,
+            end: lane as u32 + 1,
+            max_dur: half,
+        })
+        .collect();
+    for band in &mut tr.bands {
+        band.base = 0;
+        band.nrows = LANES as u32;
+    }
+    tr.bands.truncate(1);
+    let app = gui::Ready::new(tr, Some("aaaa-bbbb".to_owned()));
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label_contains("overview");
+    every_word_reads(&mut h, "the overview of a build that is busy to its end");
+}
+
+/// A settings file can make the gutter and the ground of the strip of warnings any color.
+/// What is written on them is then in inks that are read there.
+#[test]
+fn what_is_written_on_a_ground_that_a_settings_file_set_is_read() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let (settings, warnings) =
+        retrace::config::parse("[colors.ui]\ngutter = \"#303030\"\ncaution_fill = \"#808080\"\n")
+            .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    retrace::config::on_this_thread(settings);
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .health
+        .warnings
+        .push("2 lines of the log could not be read".to_owned());
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("\u{25b2} capture: 2 lines of the log could not be read");
+    every_word_reads(
+        &mut h,
+        "a timeline with a dark gutter and a strip of warnings on a mid gray",
+    );
+}
+
+/// A command in the list has asides: its Command ID, the size of its log, where it was
+/// started. The list fills the row under the pointer, and they are read there too.
+#[test]
+fn the_asides_of_a_listed_command_are_read_on_the_row_under_the_pointer() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD).hover();
+    settle(&mut h);
+    every_word_reads(&mut h, "the list of commands, with the pointer over one");
+}
+
+/// An action's name is drawn on its bar, over stretches of the bar's own colour and over the
+/// paler stretches between them. The usual dark ink is hard to read on some class colours, and
+/// over a stretch of such a colour the name is drawn in white.
+#[test]
+fn a_bars_name_is_readable_over_its_own_colour() {
+    let mut h = harness(ready_over("activity"));
+    h.run();
+    snapshot(&mut h, "bar_name_over_its_own_colour");
+}
+
 /// Schematic client-state fixtures, not additional production measurements.
 /// Expand the optional chronological view to show cancellation overlapping
 /// local work; the default summary keeps the totals bar immediately available.
@@ -1132,7 +2957,8 @@ fn detail_legacy_timing_unavailable() {
 }
 
 const EXECUTION_RUN: &str = "06331c48-75f3-446b-8874-dc0769ab836b";
-const EXECUTION_CAPTURE: &str = "retrace-v1-1111111111111111111111111111111111111111";
+const EXECUTION_CAPTURE: &str =
+    "retrace-v2-1111111111111111111111111111111111111111111111111111111111111111";
 const EXECUTION_COMMAND: &str =
     "fixture-cc --input 'path with spaces.cc' '--define=quoted'\"'\"'value'";
 const EXECUTION_STDOUT: &str = "captured stdout\nfixture stdout only\n";
@@ -1259,13 +3085,12 @@ impl ExecutionFixture {
         execution::stamp(&fixture.store, EXECUTION_RUN, EXECUTION_CAPTURE, &info).unwrap();
         let trace = format!(
             r#"[
-{{"ph":"M","cat":"run","name":"run_start","ts":1000000,"pid":1,"args":{{"v":1,"run":"{EXECUTION_RUN}","capture":"{EXECUTION_CAPTURE}","execution_store":{{"sha1":"{sha1}","bytes":{bytes}}},"tool":"buck2","cwd":"/fixture","argv":["buck2","build","fbcode//fixture:one"]}}}},
+{{"ph":"M","cat":"run","name":"run_start","ts":1000000,"pid":1,"args":{{"v":1,"run":"{EXECUTION_RUN}","capture":"{EXECUTION_CAPTURE}","execution_store":{{"bytes":{bytes}}},"tool":"buck2","cwd":"/fixture","argv":["buck2","build","fbcode//fixture:one"]}}}},
 {{"ph":"X","cat":"recipe","name":"command-one (genrule)","ts":1100000,"dur":1000000,"pid":1,"tid":0,"args":{{"v":1,"run":"{EXECUTION_RUN}","span_id":42,"target":"fbcode//fixture:one","src":"genrule","kind":"local","exit":0,"sig":0,"dir":"/fixture","stages":{{"execute_us":900000}},"execution":{{"schema":1,"reference":{{"offset":{first_offset},"len":{first_len}}}}}}}}},
 {{"ph":"X","cat":"recipe","name":"command-two (genrule)","ts":2200000,"dur":500000,"pid":1,"tid":0,"args":{{"v":1,"run":"{EXECUTION_RUN}","span_id":43,"target":"fbcode//fixture:two","src":"genrule","kind":"local","exit":0,"sig":0,"dir":"/fixture","stages":{{"execute_us":450000}},"execution":{{"schema":1,"reference":{{"offset":{second_offset},"len":{second_len}}}}}}}}},
 {{"ph":"M","cat":"run","name":"run_end","ts":3000000,"pid":1,"args":{{"v":1,"run":"{EXECUTION_RUN}","exit":0}}}}
 ]
 "#,
-            sha1 = info.sha1,
             bytes = info.bytes,
             first_offset = first.offset,
             first_len = first.len,
@@ -1474,6 +3299,373 @@ fn settle_cp_sim(app: &mut gui::Ready) {
     }
 }
 
+/// What the window calls input preparation: on workers, on the build machine, and on both.
+const INPUT_PREPARATION_NAMES: [&str; 3] = ["worker input prep", "local input prep", "input prep"];
+
+/// What the Critical Path window over `app` calls input preparation in its legend, and what its
+/// composition bar says it shows.
+fn cp_input_preparation(mut app: gui::Ready) -> (Vec<&'static str>, String) {
+    app.panels.cp = true;
+    let mut h = harness(app);
+    h.run();
+    let in_legend = INPUT_PREPARATION_NAMES
+        .into_iter()
+        .filter(|name| h.query_by_label(&format!("\u{25a0} {name}")).is_some())
+        .collect();
+    let bar = h
+        .get_by_label("Counter composition of the critical path")
+        .value()
+        .unwrap_or_default();
+    (in_legend, bar)
+}
+
+/// A worker has no part in the inputs of a step that ran on the build machine, and the Critical
+/// Path window does not say it had: the legend and the composition bar name input preparation
+/// by where the path's steps had it done.
+#[test]
+fn cp_names_input_preparation_by_where_it_was_done() {
+    // The one step of this path that prepared inputs ran on the build machine.
+    let (in_legend, bar) = cp_input_preparation(ready());
+    assert_eq!(in_legend, ["local input prep"]);
+    assert_eq!(
+        bar,
+        "cache lookup 7%, RE queue 3%, local input prep 2%, execution 30%, unaccounted 55%"
+    );
+
+    // No step of this path records the time: the stage keeps its usual name, and the bar has
+    // no piece for it.
+    let (in_legend, bar) = cp_input_preparation(ready_over("chain"));
+    assert_eq!(in_legend, ["worker input prep"]);
+    assert!(!bar.contains("input prep"), "{bar}");
+
+    // The same path as the first, with a step that a worker prepared inputs for.
+    let mut app = ready();
+    let on_a_worker = (0..app.tr.acts.len())
+        .find(|&i| app.tr.names[app.tr.acts[i].name as usize] == "z (cxx_link)")
+        .unwrap();
+    assert!(app.cp_list.contains(&on_a_worker));
+    let mut stages = [0; retrace::detail::STAGE_N];
+    stages[retrace::detail::STAGE_FETCH_IDX] = 300;
+    app.stage_cache.insert(on_a_worker, Some(stages));
+    app.cp_evidence.insert(
+        on_a_worker,
+        retrace::detail::StepEvidence {
+            ran: retrace::detail::Ran::Remote,
+            ..Default::default()
+        },
+    );
+    let (in_legend, bar) = cp_input_preparation(app);
+    assert_eq!(in_legend, ["input prep"]);
+    assert!(bar.contains(", input prep "), "{bar}");
+    assert!(!bar.contains("local input prep"), "{bar}");
+
+    // An edited step no longer has the duration its record gives. What it recorded is left
+    // out, and with it the only input preparation of this path.
+    let mut app = ready();
+    let edited = (0..app.tr.acts.len())
+        .find(|&i| app.tr.names[app.tr.acts[i].name as usize] == "y (rustc emit)")
+        .unwrap();
+    app.set_cp_override(edited, 1, "edited".to_owned());
+    settle_cp_sim(&mut app);
+    let (in_legend, bar) = cp_input_preparation(app);
+    assert_eq!(in_legend, ["worker input prep"]);
+    assert!(!bar.contains("input prep"), "{bar}");
+
+    // What the legend's entry explains follows its name.
+    let mut app = ready();
+    app.panels.cp = true;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("\u{25a0} local input prep").hover();
+    h.run_steps(8);
+    h.get_by_label_contains("local input preparation (CAS): making the action's inputs present");
+}
+
+/// The stage bar of an action says in words what it shows, and names input preparation by where
+/// the action ran.
+#[test]
+fn an_actions_stage_bar_names_input_preparation_by_where_the_action_ran() {
+    let stage_bar = |stem: &str, action: &str| {
+        let h = harness(select_fixture_action(stem, action));
+        h.get_by_label("Stage totals \u{2014} show stages")
+            .value()
+            .unwrap_or_default()
+    };
+    // It ran on the build machine.
+    let local = stage_bar("activity", "fallback (rustc)");
+    assert!(local.contains("local input prep "), "{local}");
+    assert!(!local.contains("worker input prep"), "{local}");
+    // It ran on a worker.
+    let remote = stage_bar("activity", "input_setup (cxx_compile)");
+    assert!(remote.contains("worker input prep "), "{remote}");
+    assert!(!remote.contains("local input prep"), "{remote}");
+}
+
+/// A piece of an action's own stage bar shows the same kind of box as a piece of the path's bar.
+#[test]
+fn a_piece_of_an_actions_stage_bar_shows_its_box() {
+    let mut app = select_fixture_action("activity", "fallback (rustc)");
+    name_the_build_machine(&mut app, "my-laptop");
+    let mut h = harness(app);
+    h.run();
+    let bar = h.get_by_label("Stage totals \u{2014} show stages").rect();
+    // along the bar, until the pointer is over the piece of input preparation
+    let mut x = bar.left() + 1.0;
+    let found = loop {
+        h.event(egui::Event::PointerMoved(egui::pos2(x, bar.center().y)));
+        // a tooltip comes up a few frames after the pointer stops
+        h.run_steps(10);
+        if h.query_by_label_contains("Input preparation: ").is_some() {
+            break true;
+        }
+        x += 4.0;
+        if x >= bar.right() {
+            break false;
+        }
+    };
+    assert!(
+        found,
+        "no piece of the bar showed the box of input preparation"
+    );
+    h.get_by_label_contains("% of this bar)");
+    h.get_by_label("Getting each step's input files in place before it runs.");
+    h.get_by_label("Where the step ran");
+    // the action ran on the build machine, which the trace names
+    h.get_by_label("On my-laptop");
+    assert!(
+        h.query_by_label_contains("Longest: ").is_none(),
+        "one action has no longest step"
+    );
+    h.get_by_label("Click to show the stages. The pieces are not in the order things happened.");
+
+    // Most of this action's time is in none of its stages. That piece says so in plain words.
+    h.event(egui::Event::PointerMoved(bar.center()));
+    h.run_steps(10);
+    let (name, says) = retrace::detail::BOX_REMAINDER;
+    h.get_by_label_contains(&format!("{name}: "));
+    h.get_by_label(says);
+}
+
+const STAGE_TOTALS_BAR: &str = "Stage totals \u{2014} show stages";
+
+/// The view of the stage totals bar of the action whose window is open.
+fn stage_view(h: &egui_kittest::Harness<'_, gui::Ready>) -> gui::stagebar::BarState {
+    let detail = h
+        .state()
+        .detail
+        .as_ref()
+        .expect("an action's window is open");
+    detail.stage_view().clone()
+}
+
+/// Turns the wheel by `delta` points where the pointer is, and lets the turn come to rest.
+fn turn_the_wheel(h: &mut egui_kittest::Harness<'_, gui::Ready>, delta: f32) {
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, delta),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(10);
+}
+
+/// The window of the fixture's action whose time is nearly all input preparation, with the
+/// pointer over its stage totals bar at `along` of the bar's width.
+fn pointing_at_the_stage_bar(along: f32) -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut h = harness(select_fixture_action(
+        "activity",
+        "input_setup (cxx_compile)",
+    ));
+    let bar = h.get_by_label(STAGE_TOTALS_BAR).rect();
+    h.event(egui::Event::PointerMoved(egui::pos2(
+        bar.left() + bar.width() * along,
+        bar.center().y,
+    )));
+    h.run();
+    h
+}
+
+/// The wheel zooms an action's stage totals bar about the pointer. A piece that was a sliver
+/// has its name once it is wide enough to hold it, and what the pointer is told is of the piece
+/// that is drawn under it.
+#[test]
+fn the_wheel_zooms_an_actions_stage_bar_and_a_sliver_gets_its_name() {
+    let mut app = select_fixture_action("activity", "input_setup (cxx_compile)");
+    // The first half of the action's 2.4 s of inputs upload was a wait for an upload slot.
+    let detail = app.detail.as_mut().expect("the action's window is open");
+    detail.rec["args"]["re"]["iu_sem_wait_us"] = 1_211_449_i64.into();
+    let mut h = harness(app);
+    // How the bar is moved is said in the line above it.
+    h.get_by_label("Wheel or pinch to zoom, drag to pan, double-click to fit.");
+    assert!(
+        stage_view(&h).vw.is_none(),
+        "the bar should start out with all of it in view"
+    );
+    let bar = h.get_by_label(STAGE_TOTALS_BAR);
+    let (told, bar) = (bar.value(), bar.rect());
+    let point_at = |h: &mut egui_kittest::Harness<'_, gui::Ready>, from_left: f32| {
+        h.event(egui::Event::PointerMoved(egui::pos2(
+            bar.left() + from_left,
+            bar.center().y,
+        )));
+        // a tooltip comes up a few frames after the pointer stops
+        h.run_steps(10);
+    };
+
+    // The first piece is the cache lookup: 89 ms of the action's 433 s, drawn three points wide.
+    point_at(&mut h, 1.5);
+    h.get_by_label_contains("Cache lookup: ");
+    turn_the_wheel(&mut h, 4_000.0);
+    turn_the_wheel(&mut h, 400.0);
+    let whole = h.state().tr.acts[h.state().selected.expect("an action is selected")].dur as f64;
+    let in_view = stage_view(&h)
+        .vw
+        .expect("the wheel over the bar should zoom it");
+    assert!(
+        in_view < whole / 10.0,
+        "the view should hold a small part of the action's {whole} us, not {in_view}"
+    );
+    // The piece that was under the pointer is still under it, though a sliver is drawn wider
+    // than its share while all of the bar is in view.
+    point_at(&mut h, 2.0);
+    h.get_by_label_contains("Cache lookup: ");
+    // The inputs upload was the next sliver. Now its darker first half is the wait for a slot.
+    point_at(&mut h, 20.0);
+    h.get_by_label_contains("waiting for an upload slot");
+    point_at(&mut h, 60.0);
+    h.get_by_label_contains("Inputs upload: ");
+    assert!(
+        h.query_by_label_contains("waiting for an upload slot")
+            .is_none()
+    );
+    // What a screen reader is told of the bar is of the whole bar, zoomed or not.
+    assert_eq!(h.get_by_label(STAGE_TOTALS_BAR).value(), told);
+    h.event(egui::Event::PointerGone);
+    h.run();
+    snapshot(&mut h, "detail_stage_bar_zoomed");
+}
+
+/// The wheel over the bar zooms the bar, and does not also scroll the window around it.
+#[test]
+fn the_wheel_over_an_actions_stage_bar_does_not_scroll_its_window() {
+    let mut h = harness(select_fixture_action(
+        "activity",
+        "input_setup (cxx_compile)",
+    ));
+    // With its stages shown the window holds more than it has room for, and scrolls.
+    h.get_by_label(STAGE_TOTALS_BAR).click();
+    h.run();
+    let top =
+        |h: &egui_kittest::Harness<'_, gui::Ready>| h.get_by_label(STAGE_TOTALS_BAR).rect().top();
+    let at_first = top(&h);
+
+    // Elsewhere in the window the wheel scrolls it, and the bar goes up with the rest.
+    let elsewhere = h.get_by_label("Target").rect().center();
+    h.event(egui::Event::PointerMoved(elsewhere));
+    h.run();
+    turn_the_wheel(&mut h, -40.0);
+    let scrolled = top(&h);
+    assert!(
+        scrolled < at_first - 20.0,
+        "the wheel over the window should scroll it: the bar was at {at_first} and is at {scrolled}"
+    );
+
+    // Over the bar, the wheel turned the other way would scroll the window back. It zooms
+    // the bar, which stays where it is.
+    let bar = h.get_by_label(STAGE_TOTALS_BAR).rect();
+    h.event(egui::Event::PointerMoved(bar.center()));
+    h.run();
+    turn_the_wheel(&mut h, 40.0);
+    let zoomed_in = stage_view(&h)
+        .vw
+        .expect("the wheel over the bar should zoom it");
+    assert_eq!(top(&h), scrolled, "the window should not scroll back");
+
+    // Turned back by less, the wheel zooms out, and the window does not scroll on.
+    turn_the_wheel(&mut h, -20.0);
+    let zoomed_out = stage_view(&h).vw.expect("the bar is still zoomed");
+    assert!(zoomed_out > zoomed_in, "{zoomed_out} and {zoomed_in}");
+    assert_eq!(top(&h), scrolled, "the window should not scroll on");
+}
+
+/// A drag pans the zoomed bar and is not a click, and a double-click brings all of the bar
+/// back into view.
+#[test]
+fn a_drag_pans_an_actions_stage_bar_and_a_double_click_fits_it_again() {
+    let mut h = pointing_at_the_stage_bar(0.5);
+    turn_the_wheel(&mut h, 4_000.0);
+    let zoomed = stage_view(&h);
+    assert!(zoomed.vw.is_some(), "the wheel should zoom the bar");
+
+    let bar = h.get_by_label(STAGE_TOTALS_BAR).rect();
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    // A drag to the left brings what is to the right into view.
+    let to = bar.center() - egui::vec2(120.0, 0.0);
+    h.event(button(bar.center(), true));
+    h.event(egui::Event::PointerMoved(to));
+    h.event(button(to, false));
+    h.run();
+    let panned = stage_view(&h);
+    assert!(
+        panned.v0 > zoomed.v0,
+        "the view should move right from {} and is at {}",
+        zoomed.v0,
+        panned.v0
+    );
+    assert_eq!(panned.vw, zoomed.vw, "a drag does not zoom");
+    assert!(
+        h.query_by_label(STAGE_BODY_EXPLANATION).is_none(),
+        "a drag is not a click: the stages should not be shown"
+    );
+
+    // A click shows the stages, and leaves the view as it is.
+    let click = |h: &mut egui_kittest::Harness<'_, gui::Ready>| {
+        // a press and a release in one frame
+        h.input_mut()
+            .events
+            .extend([button(to, true), button(to, false)]);
+        h.step();
+    };
+    click(&mut h);
+    // long enough for the next click to be a new one
+    h.run_steps(8);
+    h.get_by_label(STAGE_BODY_EXPLANATION);
+    assert_eq!(stage_view(&h).vw, panned.vw, "a click does not zoom");
+
+    click(&mut h);
+    click(&mut h);
+    h.run();
+    assert!(
+        stage_view(&h).vw.is_none(),
+        "a double-click should bring all of the bar into view"
+    );
+}
+
+/// The view of the bar belongs to the action whose window is open: another action's bar starts
+/// with all of it in view.
+#[test]
+fn another_actions_stage_bar_starts_with_all_of_it_in_view() {
+    let mut h = pointing_at_the_stage_bar(0.5);
+    turn_the_wheel(&mut h, 4_000.0);
+    assert!(stage_view(&h).vw.is_some(), "the wheel should zoom the bar");
+    let next = {
+        let app = h.state();
+        app.tr
+            .acts
+            .iter()
+            .position(|a| app.tr.names[a.name as usize] == "fallback (rustc)")
+            .expect("the fixture has the action")
+    };
+    h.state_mut().select(next);
+    h.run();
+    assert!(stage_view(&h).vw.is_none());
+}
+
 fn assert_cp_legend_is_visible(h: &egui_kittest::Harness<'_, gui::Ready>) {
     let window = h
         .ctx
@@ -1482,9 +3674,28 @@ fn assert_cp_legend_is_visible(h: &egui_kittest::Harness<'_, gui::Ready>) {
         })
         .expect("CP window");
     let visible = window.intersect(h.ctx.content_rect());
+    // Input preparation is named by where the path's steps had it done: the legend has one of
+    // its three names.
+    let fetch_names = INPUT_PREPARATION_NAMES
+        .iter()
+        .map(|name| format!("\u{25a0} {name}"))
+        .filter(|label| h.query_by_label(label).is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fetch_names.len(),
+        1,
+        "the legend names input preparation once: {fetch_names:?}"
+    );
     let mut labels = retrace::detail::STAGE_CHIP
         .iter()
-        .map(|chip| format!("\u{25a0} {chip}"))
+        .enumerate()
+        .map(|(si, chip)| {
+            if si == retrace::detail::STAGE_FETCH_IDX {
+                fetch_names[0].clone()
+            } else {
+                format!("\u{25a0} {chip}")
+            }
+        })
         .collect::<Vec<_>>();
     labels.extend([
         "\u{25a0} unaccounted".to_owned(),
@@ -1566,6 +3777,7 @@ fn cp_walker_scenario_list_scrolls() {
         "scenario rows must not hide the step controls"
     );
     snapshot(&mut h, "cp_scenario_list");
+    snapshot_in_light(&mut h, "cp_scenario_list_light");
 }
 
 #[test]
@@ -1732,7 +3944,7 @@ fn action_table_harness(rows: usize) -> egui_kittest::Harness<'static, ActionTab
             },
             app,
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     h.state_mut().reveal = Some(h.state().selected);
     h.run();
@@ -1882,19 +4094,123 @@ fn cp_greedy_cascade() {
     h.get_by_label("Apply first 2 removal(s) in experiment order");
 }
 
+/// Steps that ran side by side: forty-four removals that save next to nothing between
+/// them, the removals that then shorten the path, and a long tail that saves little. The
+/// table has a row for each run that saves little, and a row for every other removal.
+#[test]
+fn cp_cascade_folded() {
+    let mut app = ready_over("chain");
+    let actions = app.tr.acts.len() as u32;
+    let start = 401_736_748_i64;
+    let saved = [66_000_i64; 44]
+        .into_iter()
+        .chain([
+            71_350_000, 98_700_000, 40_000, 32_980_000, 11_960_000, 11_730_000, 3_690_000,
+            9_030_000, 5_600_000, 6_170_000,
+        ])
+        .chain([150_000; 30]);
+    let mut cp = start;
+    app.cascade.steps = saved
+        .enumerate()
+        .map(|(at, saved)| {
+            let before = cp;
+            cp -= saved;
+            retrace::sim::CascadeStep {
+                index: at + 1,
+                node: at as u32 % actions,
+                act: at as u32 % actions,
+                duration_us: saved.max(7_000_000),
+                cp_before_us: before,
+                cp_after_us: cp,
+                marginal_saved_us: saved,
+                cumulative_saved_us: start - cp,
+                total_saved_us: start - cp,
+                path_changed: true,
+                entered_actions: 1,
+                exited_actions: 1,
+            }
+        })
+        .collect();
+    app.cascade.measured_cp_us = Some(start);
+    app.cascade.start_cp_us = Some(start);
+    app.cascade.prefix = 45;
+    app.cascade.status = gui::cascade::Status::Complete;
+    app.panels.cascade = true;
+    let mut h = harness(app);
+    h.run();
+    // 44 removals save 2.9 s of 401.7 between them: one row. The tail's 30 save 4.5 s, so
+    // they are two rows: no row hides 1% of the path, which is 4.0 s.
+    h.get_by_label("1 to 44");
+    h.get_by_label("55 to 80");
+    h.get_by_label("81 to 84");
+    assert!(h.query_by_label("7").is_none(), "removal 7 is in the fold");
+    // the row of a run: what its removals are, the longest duration that one of them took
+    // out, which is not added up, and what they save between them
+    h.get_by_label("44 removals: 36 rustc, 4 cxx_compile, 4 more");
+    assert_eq!(h.query_all_by_label("up to 7.000s").count(), 3);
+    assert_eq!(h.query_all_by_label("2.904s").count(), 3);
+    // every removal that shortens the path has its row, and so has the one between two of
+    // them that saves 0.04 s: a run is three removals or more
+    for alone in 45..=54 {
+        h.get_by_label(&alone.to_string());
+    }
+    snapshot(&mut h, "cp_cascade_folded");
+    snapshot_in_light(&mut h, "cp_cascade_folded_light");
+    // a run's arrow lists its removals under it, and folds them again
+    h.get_by_label("List these removals: 81 to 84").click();
+    h.run();
+    let run = h.get_by_label("81 to 84").rect();
+    let listed = h.get_by_label("82").rect();
+    assert!(run.bottom() <= listed.top() && run.left() < listed.left());
+    h.get_by_label("Fold these removals into one row: 81 to 84")
+        .click();
+    h.run();
+    assert!(h.query_by_label("82").is_none());
+    // a click on a run selects the removals through its last
+    h.get_by_label("1 to 44").click();
+    h.run();
+    assert_eq!(h.state().cascade.prefix, 44);
+    h.get_by_label("Apply first 44 removal(s) in experiment order");
+    // in another order nothing is folded: the removals of a run are apart there
+    h.get_by_label("Marginal saving").click();
+    h.run();
+    assert!(h.query_by_label("1 to 44").is_none());
+    h.get_by_label("Step").click();
+    h.run();
+    h.get_by_label("1 to 44");
+    // and with the box unchecked every removal has its row
+    h.get_by_label("Fold runs that save little").click();
+    h.run();
+    assert!(h.query_by_label("1 to 44").is_none());
+    h.get_by_label("7");
+    // and the box stays as it is for the next experiment, which here is over the fixture
+    h.get_by_label("Run experiment").click();
+    settle(&mut h);
+    assert!(!h.state().cascade.fold);
+    assert_eq!(h.state().cascade.status, gui::cascade::Status::Complete);
+    assert!(h.state().cascade.steps.len() < 84);
+}
+
 #[test]
 fn stage_glossary() {
     let mut app = ready();
     app.panels.glossary = true;
     let mut h = harness(app);
     h.run();
-    h.get_by_label(&format!("■ {}", retrace::detail::STAGE_LABEL[0]));
-    h.get_by_label(&format!(
-        "■ {}",
-        retrace::detail::STAGE_LABEL[retrace::detail::STAGE_N - 1]
-    ));
+    // Each stage's name is beside a square of its color, and is not written in that color:
+    // the check of every picture finds a name in a pale color hard to read in the light look.
+    for stage in [0, retrace::detail::STAGE_N - 1] {
+        let name = h.get_by_label(retrace::detail::STAGE_LABEL[stage]).rect();
+        let square = h
+            .query_all_by_label("■")
+            .map(|square| square.rect())
+            .find(|square| (square.center().y - name.center().y).abs() < 4.0)
+            .expect("the stage has a square of its color");
+        assert!(square.right() <= name.left(), "{square:?} {name:?}");
+    }
     assert!(h.state().panels.glossary);
     snapshot(&mut h, "stage_glossary");
+    snapshot_in_light(&mut h, "stage_glossary_light");
 }
 
 /// The head — time ruler and in-flight strip — is fixed, and the plot below
@@ -1941,4 +4257,7886 @@ fn longest_actions_show_the_data_each_action_moved() {
     // `y (rustc emit)` recorded 5,000,000 bytes of inputs and ran locally, so it shows its
     // logical input size and no RE transfer.
     h.get_by_label("4.8 MiB");
+}
+
+/// Runs frames until the window stops asking for more. While a worker thread is still reading
+/// for it, a screen asks again every frame, which `Harness::run` gives up on after a few.
+fn settle<State>(h: &mut egui_kittest::Harness<'_, State>) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while h.try_run().is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the window never stopped asking for another frame"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// What the empty window's harness holds: the chooser, the checkout it lists, why the window is
+/// empty, and the last thing it asked to open.
+struct EmptyWindow {
+    chooser: gui::open::Chooser,
+    root: PathBuf,
+    notice: Option<gui::open::Notice>,
+    req: Option<gui::open::Request>,
+}
+
+/// The moment the chooser's tests take it to be: 18:00 on 2026-11-21, UTC. The table names
+/// days and tells times of day, so a picture of it would otherwise depend on when and where the
+/// test ran.
+fn demo_now() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + Duration::from_secs(1_795_284_000)
+}
+
+/// The empty window over the checkout at `root`, 1100 by 400.
+fn empty_window_harness(
+    root: PathBuf,
+    notice: Option<gui::open::Notice>,
+) -> egui_kittest::Harness<'static, EmptyWindow> {
+    empty_window_harness_with(gui::open::Chooser::at_utc(demo_now()), root, notice)
+}
+
+/// The empty window with `chooser` in it, over the checkout at `root`, 1100 by 400.
+fn empty_window_harness_with(
+    chooser: gui::open::Chooser,
+    root: PathBuf,
+    notice: Option<gui::open::Notice>,
+) -> egui_kittest::Harness<'static, EmptyWindow> {
+    empty_window_harness_sized(chooser, root, notice, egui::vec2(1100.0, 400.0))
+}
+
+/// The empty window with `chooser` in it, over the checkout at `root`, as large as `size`.
+fn empty_window_harness_sized(
+    chooser: gui::open::Chooser,
+    root: PathBuf,
+    notice: Option<gui::open::Notice>,
+    size: egui::Vec2,
+) -> egui_kittest::Harness<'static, EmptyWindow> {
+    let state = EmptyWindow {
+        chooser,
+        root,
+        notice,
+        req: None,
+    };
+    let h = egui_kittest::Harness::builder()
+        .with_size(size)
+        .with_options(snapshot_options())
+        .build_ui_state(
+            |ui, w: &mut EmptyWindow| {
+                let req = gui::open::empty_screen(&mut w.chooser, w.notice.as_ref(), &w.root, ui);
+                if req.is_some() {
+                    w.req = req;
+                }
+            },
+            state,
+        );
+    gui::set_up(&h.ctx);
+    h
+}
+
+/// What a made-up record of commands answers: two of the asker's own commands, on other
+/// machines, or for a search one command of someone else's.
+fn made_up_record(query: &retrace::remote::Query, _: &AtomicBool) -> retrace::remote::Answer {
+    use retrace::types::Outcome;
+    let command = |id: &str, user: &str, host: &str, minutes_ago: u64, outcome: Outcome| {
+        retrace::remote::Command {
+            id: id.to_owned(),
+            command: "build".to_owned(),
+            args: ["build", "@fbcode//mode/opt", "fbcode//elsewhere:target"]
+                .map(str::to_owned)
+                .to_vec(),
+            started: Some(demo_now() - Duration::from_secs(60 * minutes_ago)),
+            took: Some(Duration::from_secs(95)),
+            outcome,
+            host: host.to_owned(),
+            checkout: "/data/checkout".to_owned(),
+            user: user.to_owned(),
+            log_bytes: 3 * 1024 * 1024,
+        }
+    };
+    let commands = if query.text.is_empty() {
+        vec![
+            command(
+                "1a2b3c4d-0000-4000-8000-000000000001",
+                "me",
+                "devvm7.example.com",
+                30,
+                Outcome::Success,
+            ),
+            command(
+                "1a2b3c4d-0000-4000-8000-000000000002",
+                "me",
+                "laptop.example.com",
+                300,
+                Outcome::Failed,
+            ),
+        ]
+    } else {
+        vec![command(
+            SOMEONES,
+            "someone",
+            "devvm9.example.com",
+            45,
+            Outcome::Success,
+        )]
+    };
+    Ok(commands.into())
+}
+
+/// The Command ID of the command that a search of the made-up record finds.
+const SOMEONES: &str = "9f8e7d6c-0000-4000-8000-000000000003";
+
+/// Where there is a record of commands to ask, the list also has the commands the same person
+/// ran elsewhere, on any machine, and Enter in the box searches everyone's for its text. Such a
+/// command opens by its Command ID: it has no log on this machine.
+#[test]
+fn the_empty_window_lists_commands_from_other_machines_and_enter_searches_everyones() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(made_up_record);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    h.get_by_label_contains("devvm7: /data/checkout");
+    h.get_by_label_contains("laptop: /data/checkout");
+    h.get_by_label(
+        "your invocations of the last 7 days, on every machine \u{00b7} type to narrow the list, \
+         Enter to search everyone's invocations",
+    );
+    assert!(
+        h.query_by_label("Search everyone's invocations").is_none()
+            && h.query_by_label("Recent commands").is_none(),
+        "the box searches, and the list says what it shows: neither has a button or a heading"
+    );
+    snapshot(&mut h, "empty_window_commands_from_elsewhere");
+
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("elsewhere");
+    settle(&mut h);
+    assert!(
+        h.query_by_label_contains(", someone, ").is_none(),
+        "nobody else's commands are listed until they are searched for"
+    );
+    h.get_by_label(
+        "your invocations that have this text \u{00b7} Enter searches everyone's invocations",
+    );
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.get_by_label("1 of everyone's invocations of the last 7 days");
+    h.get_by_label_contains("devvm9: /data/checkout");
+    h.get_by_label_contains(", someone, build, ").click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(id), _)) => {
+            assert_eq!(id, SOMEONES);
+        }
+        _ => panic!("a command from elsewhere should open by its Command ID"),
+    }
+}
+
+/// How often the record that fails at first was searched.
+static SEARCHES_OF_THE_RECORD_THAT_FAILS_AT_FIRST: AtomicU64 = AtomicU64::new(0);
+
+/// A record of commands whose first search fails, and whose later ones find nothing.
+fn record_that_fails_at_first(
+    query: &retrace::remote::Query,
+    _: &AtomicBool,
+) -> retrace::remote::Answer {
+    if !query.text.is_empty()
+        && SEARCHES_OF_THE_RECORD_THAT_FAILS_AT_FIRST.fetch_add(1, Ordering::SeqCst) == 0
+    {
+        return Err(std::io::Error::other("no answer in 45 seconds").into());
+    }
+    Ok(retrace::remote::Found::default())
+}
+
+/// A search that failed is asked again by Enter, with the same text. A search that found
+/// nothing says how a person is found, and Enter does not ask again for what the list shows.
+#[test]
+fn a_search_that_failed_can_be_asked_again() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(record_that_fails_at_first);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("some person");
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.get_by_label("the search failed: no answer in 45 seconds \u{00b7} Enter asks again");
+
+    // the box still has the keyboard: whoever searches goes on typing, or presses Enter again
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.get_by_label(
+        "nothing found in everyone's invocations of the last 7 days: a person is found by login \
+         name, or by first and last name",
+    );
+
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(
+        SEARCHES_OF_THE_RECORD_THAT_FAILS_AT_FIRST.load(Ordering::SeqCst),
+        2,
+        "the record was asked once for each search, and not for what the list already shows"
+    );
+    assert!(h.state().req.is_none(), "there is no command to open");
+}
+
+/// Where there is a record of commands to ask, Enter still opens what the text names outright:
+/// a Command ID is not searched for.
+#[test]
+fn where_there_is_a_record_enter_still_opens_the_command_id_in_the_box() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(made_up_record);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    let id = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text(id);
+    settle(&mut h);
+    h.get_by_label("your invocations that have this text \u{00b7} Enter opens it");
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert!(
+        matches!(
+            h.state_mut().req.take(),
+            Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) if typed == id
+        ),
+        "Enter should open the Command ID in the box"
+    );
+}
+
+/// Where there is a record of commands to ask, Enter searches everyone's commands for the text
+/// even when the text leaves one of the listed commands. The Open button takes that one.
+#[test]
+fn enter_searches_everyones_commands_even_when_the_text_leaves_one_listed() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(made_up_record);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("LIB-unit");
+    settle(&mut h);
+    h.get_by_label(DEMO_TEST);
+    assert!(
+        !h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+            .accesskit_node()
+            .is_disabled(),
+        "the Open button takes the one command the text leaves"
+    );
+    h.get_by_label(
+        "your invocations that have this text \u{00b7} Enter searches everyone's invocations",
+    );
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert!(
+        h.state().req.is_none(),
+        "Enter searched everyone's invocations, and opened nothing"
+    );
+    h.get_by_label("1 of everyone's invocations of the last 7 days");
+    h.get_by_label(DEMO_TEST);
+    h.get_by_label_contains(", someone, build, ");
+}
+
+/// What a record that knows people by name answers a search: one command, of the person that
+/// the words of the search name.
+fn record_that_knows_a_name(
+    query: &retrace::remote::Query,
+    unwanted: &AtomicBool,
+) -> retrace::remote::Answer {
+    if query.text.is_empty() {
+        return Ok(retrace::remote::Found::default());
+    }
+    let mut found = made_up_record(query, unwanted)?;
+    for command in &mut found.commands {
+        command.user = "pexample".to_owned();
+    }
+    found.named = vec![retrace::remote::Named {
+        words: query.text.clone(),
+        people: vec![retrace::remote::Person {
+            login: "pexample".to_owned(),
+            name: "Pat Example".to_owned(),
+        }],
+    }];
+    Ok(found)
+}
+
+/// A search by a person's name lists what that person ran, and says who the words were read
+/// as. In a window too narrow for all the list says to fit on one line, it goes on below.
+/// Once the list shows what the text finds, Enter opens the one command left.
+#[test]
+fn a_search_by_a_persons_name_says_who_the_words_were_read_as() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(record_that_knows_a_name);
+    // wide enough for the box and its buttons, and not for all the list says on one line
+    let size = egui::vec2(700.0, 400.0);
+    let mut h = empty_window_harness_sized(chooser, checkout.root.clone(), None, size);
+    // a blinking caret in the box would be in the picture on some runs and not on others
+    h.ctx
+        .all_styles_mut(|style| style.visuals.text_cursor.blink = false);
+    settle(&mut h);
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("pat example");
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    let said = h
+        .get_by_label(
+            "1 of everyone's invocations of the last 7 days; \"pat example\" was read as Pat \
+             Example (pexample) \u{00b7} Enter opens it",
+        )
+        .rect();
+    assert!(
+        said.max.x <= size.x,
+        "all that the list says should be inside the window: {said:?}"
+    );
+    h.get_by_label_contains(", pexample, build, ");
+    snapshot(&mut h, "empty_window_search_by_name");
+
+    // The list shows what the text finds, and one command is left: Enter opens it.
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(id), _)) => {
+            assert_eq!(id, SOMEONES);
+        }
+        _ => panic!("Enter should open the one command the search left, by its Command ID"),
+    }
+}
+
+/// The window with no command in it has the Help menu too, without what explains an open
+/// command's window.
+#[test]
+fn the_window_with_no_command_has_the_help_menu() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Help")
+        .click();
+    h.run();
+    h.get_by_label("Getting started");
+    assert!(h.query_by_label("Stage glossary").is_none());
+    assert!(
+        h.query_by_label("Parts of the window, and keys ?")
+            .is_none()
+    );
+    h.get_by_label("About retrace").click();
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
+    h.get_by_label("Settings file");
+
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        None,
+        "⇧Esc should close it"
+    );
+}
+
+/// A checkout with two commands in its log directory, for the chooser to list. Removed when
+/// dropped.
+struct DemoCheckout {
+    root: PathBuf,
+    logs: PathBuf,
+    /// `buck2 build --show-output @fbcode//mode/opt fbcode//demo:lib`, started in `fbcode` the
+    /// evening before [`demo_now`]. It failed after 12 minutes and left a 5 MiB log. The chooser
+    /// calls it [`DEMO_BUILD`].
+    build: PathBuf,
+    /// `buck2 test fbcode//demo:lib-unittest -- --regex smoke`, started in the checkout's root
+    /// six minutes before [`demo_now`]. It passed after 45 seconds and left a 300 KiB log. The
+    /// chooser calls it [`DEMO_TEST`].
+    test: PathBuf,
+}
+
+const DEMO_BUILD: &str = "Yesterday 9:18 PM, me, build, Failed, 12 minutes, 8f1c0e2a\u{2026}, \
+                          fbcode//demo:lib, opt, 5.0 MiB, fbcode";
+const DEMO_TEST: &str = "6 min ago, me, test, Success, 45 s, 9a2d1f3b\u{2026}, \
+                         fbcode//demo:lib-unittest, 300.0 KiB, checkout root";
+
+impl DemoCheckout {
+    /// A checkout whose logs say that `me` ran their commands.
+    fn new() -> Self {
+        Self::run_by(Some("me"))
+    }
+
+    /// A checkout whose logs say that `user` ran their commands, or do not say who did.
+    fn run_by(user: Option<&str>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "retrace-demo-checkout-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        let logs = root.join("buck-out/v2/log");
+        std::fs::create_dir_all(&logs).unwrap();
+        retrace::ingest::testlog::checkout(&root);
+        let build =
+            logs.join("20261120-090000_build_8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83_events.pb");
+        let test = logs.join("20261120-100000_test_9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94_events.pb");
+        // Fixed sizes, and times fixed against `demo_now`, so the listing draws the same text
+        // on every run.
+        let build_args = [
+            "buck2",
+            "build",
+            "--show-output",
+            "@fbcode//mode/opt",
+            "fbcode//demo:lib",
+        ];
+        let test_args = [
+            "buck2",
+            "test",
+            "fbcode//demo:lib-unittest",
+            "--",
+            "--regex",
+            "smoke",
+        ];
+        for (log, args, started_in, succeeded, bytes, age, took) in [
+            (
+                &build,
+                build_args.as_slice(),
+                root.join("fbcode"),
+                false,
+                5 << 20,
+                Duration::from_secs(20 * 3600 + 30 * 60),
+                Duration::from_secs(12 * 60),
+            ),
+            (
+                &test,
+                test_args.as_slice(),
+                root.clone(),
+                true,
+                300 << 10,
+                Duration::from_secs(5 * 60 + 30),
+                Duration::from_secs(45),
+            ),
+        ] {
+            let ended = demo_now() - age;
+            retrace::ingest::testlog::finished_log(
+                log,
+                retrace::ingest::testlog::RUN_ID,
+                &retrace::ingest::testlog::Start {
+                    args,
+                    working_dir: &started_in.to_string_lossy(),
+                    at: ended - took,
+                    user,
+                },
+                &retrace::ingest::testlog::End { succeeded, bytes },
+            );
+            let file = std::fs::OpenOptions::new().write(true).open(log).unwrap();
+            file.set_modified(ended).unwrap();
+        }
+        Self {
+            root,
+            logs,
+            build,
+            test,
+        }
+    }
+
+    /// Writes an empty log for `command`, as a command run after the listing was read would.
+    fn run_later(&self, command: &str, uuid: &str) {
+        let name = format!("20261120-110000_{command}_{uuid}_events.pb.zst");
+        std::fs::write(self.logs.join(name), b"").unwrap();
+    }
+}
+
+impl Drop for DemoCheckout {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.root).ok();
+    }
+}
+
+/// What opens the file dialog is called, on the start page and in the popup over a command.
+const FILE_DIALOG: &str = "Local log or trace file\u{2026}";
+
+thread_local! {
+    /// The file dialogs that a test on this thread had shown: where each was to start, and
+    /// what keeps it up.
+    static DIALOGS_SHOWN: std::cell::RefCell<
+        Vec<(Option<PathBuf>, std::sync::mpsc::Sender<Option<PathBuf>>)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A file dialog for a test: nothing is shown, and it stays up.
+fn no_dialog(start: Option<PathBuf>) -> gui::open::Dialog {
+    let (up, dialog) = std::sync::mpsc::channel();
+    DIALOGS_SHOWN.with(|shown| shown.borrow_mut().push((start, up)));
+    dialog
+}
+
+/// Where the file dialogs that this test had shown were to start.
+fn dialogs_started_in() -> Vec<Option<PathBuf>> {
+    DIALOGS_SHOWN.with(|shown| {
+        shown
+            .borrow()
+            .iter()
+            .map(|(start, _)| start.clone())
+            .collect()
+    })
+}
+
+/// The file dialog starts among the event logs of the checkout, where the newest log is the
+/// last file it lists: from the start page's tile, and from the button beside the box of the
+/// list over a command.
+#[test]
+fn the_file_dialog_starts_among_the_logs_of_the_checkout() {
+    use egui::accesskit::Role;
+
+    let checkout = DemoCheckout::new();
+    let logs = checkout.root.join("buck-out/v2/log");
+    let chooser = gui::open::Chooser::at_utc(demo_now()).showing(no_dialog);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, FILE_DIALOG).click();
+    // While a dialog is up the window asks for another frame every tenth of a second, so it
+    // is stepped: it does not settle.
+    h.run_steps(4);
+    assert_eq!(dialogs_started_in(), [Some(logs.clone())]);
+    drop(h);
+
+    let mut h = commands_popup_harness(&checkout);
+    h.state_mut().open.chooser = Some(gui::open::Chooser::at_utc(demo_now()).showing(no_dialog));
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, FILE_DIALOG).click();
+    h.run_steps(4);
+    assert_eq!(dialogs_started_in(), [Some(logs.clone()), Some(logs)]);
+}
+
+/// The Open menu has the list of invocations and the local cache. What opens a file is in
+/// the list's window, and nothing reads the command on screen again.
+#[test]
+fn the_open_menu_has_the_list_of_invocations_and_the_cache() {
+    let mut h = harness(ready());
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    h.run();
+    h.get_by_label("Buck2 invocations\u{2026}");
+    h.get_by_label("Local cache\u{2026}");
+    for gone in ["trace file", "Newest local", "Reload"] {
+        assert!(h.query_by_label_contains(gone).is_none(), "{gone}");
+    }
+    snapshot(&mut h, "open_menu");
+}
+
+/// The window with no command in it starts with what there is to do: a tile for each way to
+/// open a command, above the list of them.
+#[test]
+fn the_start_page_has_a_tile_for_each_way_to_open_a_command() {
+    use egui::accesskit::Role;
+
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label("Start");
+    assert!(
+        h.query_by_label_contains("tile").is_none(),
+        "nothing on the page is called a tile, so its words do not speak of one"
+    );
+
+    // The first tile says which command it opens: the newest one listed.
+    let latest = h.get_by_role_and_label(Role::Button, "Latest invocation");
+    assert_eq!(
+        latest.value().as_deref(),
+        Some("6 min ago \u{00b7} test fbcode//demo:lib-unittest")
+    );
+    // a command run since the list was read: it is listed once something is opened
+    checkout.run_later("audit", "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
+    latest.click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
+            assert_eq!(path, checkout.test, "the command the tile named");
+            assert_eq!(root, checkout.root);
+        }
+        _ => panic!("the tile did not open the newest command's log"),
+    }
+    // as after any Open, the list is read again for whoever comes back to it
+    h.get_by_label_contains("audit, ");
+
+    // The second puts the keyboard in the box, where a Command ID is pasted.
+    assert!(!h.get_by_role(Role::TextInput).is_focused());
+    h.get_by_role_and_label(Role::Button, "Invocation by its ID")
+        .click();
+    settle(&mut h);
+    assert!(h.get_by_role(Role::TextInput).is_focused());
+
+    // The third opens the file dialog. The page has the one button for it: the row of the box
+    // has none of its own.
+    assert_eq!(
+        h.query_all_by_role_and_label(Role::Button, FILE_DIALOG)
+            .count(),
+        1
+    );
+
+    // The last opens the page of the Help window that a newcomer starts with.
+    assert_eq!(gui::help_menu::showing(&h.ctx), None);
+    h.get_by_role_and_label(Role::Button, "New to retrace?")
+        .click();
+    settle(&mut h);
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("Getting started"));
+}
+
+/// One file dialog at a time: the start page's tile waits for the one that is up. An event log
+/// picked in it is opened as a log, and not taken for a trace.
+#[test]
+fn the_start_pages_file_tile_waits_for_the_dialog_and_opens_the_log_picked_in_it() {
+    use egui::accesskit::Role;
+
+    let checkout = DemoCheckout::new();
+    let (dialog, picking) = std::sync::mpsc::channel();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).with_dialog_up(picking);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    let waits = |h: &egui_kittest::Harness<'_, EmptyWindow>| {
+        h.get_by_role_and_label(Role::Button, FILE_DIALOG)
+            .accesskit_node()
+            .is_disabled()
+    };
+    // While a dialog is up the window asks for another frame every tenth of a second, so it
+    // is stepped: it does not settle.
+    h.run_steps(4);
+    assert!(waits(&h));
+    // It says why to whoever rests the pointer on it.
+    h.get_by_role_and_label(Role::Button, FILE_DIALOG).hover();
+    h.run_steps(10);
+    h.get_by_label("a file dialog is already open");
+    h.event(egui::Event::PointerGone);
+
+    dialog.send(Some(checkout.build.clone())).unwrap();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
+            assert_eq!(path, checkout.build);
+            assert_eq!(root, checkout.root);
+        }
+        _ => panic!("an event log picked in the dialog was not opened as a log"),
+    }
+    assert!(!waits(&h));
+}
+
+/// A dialog that the list over a command put up stays up once the list is closed. An event
+/// log picked in it then is opened as a log.
+#[test]
+fn a_log_picked_in_a_dialog_that_outlived_its_list_opens_as_a_log() {
+    let checkout = DemoCheckout::new();
+    let mut h = harness(ready());
+    let (dialog, picking) = std::sync::mpsc::channel();
+    h.state_mut().open.picking = Some(picking);
+    dialog.send(Some(checkout.build.clone())).unwrap();
+    h.run();
+    match &h.state().open.req {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), _)) => {
+            assert_eq!(*path, checkout.build);
+        }
+        _ => panic!("an event log picked in the dialog was not opened as a log"),
+    }
+}
+
+/// With no command to offer, the first tile says so and cannot be pressed.
+#[test]
+fn the_start_page_says_when_there_is_no_command_to_open_yet() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "retrace-empty-checkout-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    ));
+    std::fs::create_dir_all(root.join("buck-out/v2/log")).unwrap();
+    retrace::ingest::testlog::checkout(&root);
+    let mut h = empty_window_harness(root.clone(), None);
+    settle(&mut h);
+    let latest = h.get_by_role_and_label(egui::accesskit::Role::Button, "Latest invocation");
+    assert!(latest.accesskit_node().is_disabled());
+    assert_eq!(latest.value().as_deref(), Some("none listed yet"));
+    drop(h);
+
+    // Outside a checkout no command will be listed, however long the window is open.
+    std::fs::remove_file(root.join(".buckconfig")).unwrap();
+    let mut h = empty_window_harness(root.clone(), None);
+    settle(&mut h);
+    let latest = h.get_by_role_and_label(egui::accesskit::Role::Button, "Latest invocation");
+    assert!(latest.accesskit_node().is_disabled());
+    assert_eq!(
+        latest.value().as_deref(),
+        Some("no Buck checkout here to list the invocations of")
+    );
+    drop(h);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A dialog that is cancelled opens nothing, and the start page's tile for it is free again in
+/// the very frame the dialog is done: with nothing else going on, no later frame is drawn.
+#[test]
+fn the_start_pages_file_tile_is_free_again_in_the_frame_its_dialog_is_cancelled() {
+    use egui::accesskit::Role;
+
+    let checkout = DemoCheckout::new();
+    let (dialog, picking) = std::sync::mpsc::channel();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).with_dialog_up(picking);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    let waits = |h: &egui_kittest::Harness<'_, EmptyWindow>| {
+        h.get_by_role_and_label(Role::Button, FILE_DIALOG)
+            .accesskit_node()
+            .is_disabled()
+    };
+    h.run_steps(4);
+    assert!(waits(&h));
+
+    dialog.send(None).unwrap();
+    h.step();
+    assert!(!waits(&h), "free in the frame that took the cancel in");
+    settle(&mut h);
+    assert!(h.state().req.is_none(), "nothing was picked");
+    assert!(!waits(&h));
+}
+
+/// A file picked on the start page that is neither an event log nor a trace is not opened: the
+/// page says so in a sentence, under the box.
+#[test]
+fn the_start_page_says_when_a_picked_file_is_neither_a_log_nor_a_trace() {
+    let checkout = DemoCheckout::new();
+    let notes = checkout.root.join("notes.txt");
+    std::fs::write(&notes, "a list of things to do\n").unwrap();
+    let (dialog, picking) = std::sync::mpsc::channel();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).with_dialog_up(picking);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    h.run_steps(4);
+    dialog.send(Some(notes)).unwrap();
+    settle(&mut h);
+    assert!(h.state().req.is_none(), "there is nothing in it to open");
+    h.get_by_label("notes.txt is neither an event log nor a retrace trace.");
+    snapshot(&mut h, "empty_window_file_not_opened");
+}
+
+/// Picked in a dialog that outlived the list it was opened from, such a file gets the same
+/// sentence, in the window that says why an Open did not happen.
+#[test]
+fn a_file_that_is_neither_a_log_nor_a_trace_is_not_opened_over_a_command() {
+    let checkout = DemoCheckout::new();
+    let notes = checkout.root.join("notes.txt");
+    std::fs::write(&notes, "a list of things to do\n").unwrap();
+    let mut h = harness(ready());
+    let (dialog, picking) = std::sync::mpsc::channel();
+    h.state_mut().open.picking = Some(picking);
+    dialog.send(Some(notes)).unwrap();
+    h.run();
+    assert!(h.state().open.req.is_none(), "nothing is loaded");
+    h.get_by_label("notes.txt is neither an event log nor a retrace trace.");
+    h.get_by_label("The command already open is untouched.");
+}
+
+/// Whether the record that answers late may answer.
+static THE_LATE_RECORD_MAY_ANSWER: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// A record of commands that answers only once it may: with one command of the asker's own,
+/// run on another machine a minute before [`demo_now`].
+fn record_that_answers_late(
+    query: &retrace::remote::Query,
+    unwanted: &AtomicBool,
+) -> retrace::remote::Answer {
+    let (may, told) = &THE_LATE_RECORD_MAY_ANSWER;
+    let mut may = may.lock().unwrap();
+    while !*may {
+        may = told.wait(may).unwrap();
+    }
+    drop(may);
+    let mut found = made_up_record(query, unwanted)?;
+    found.commands.truncate(1);
+    for command in &mut found.commands {
+        command.started = Some(demo_now() - Duration::from_secs(60));
+    }
+    Ok(found)
+}
+
+/// A press on the tile for the latest command opens the command the tile showed when it was
+/// pressed, and not one that became the newest in what was read after the tile was drawn.
+#[test]
+fn a_press_on_the_latest_command_opens_the_one_its_tile_showed() {
+    use egui::accesskit::Role;
+
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(record_that_answers_late);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    let tile_says = |h: &egui_kittest::Harness<'_, EmptyWindow>| {
+        h.get_by_role_and_label(Role::Button, "Latest invocation")
+            .value()
+            .unwrap_or_default()
+    };
+    // Draws frames until `done`: the window does not settle while it waits for the record.
+    let draw_until =
+        |h: &mut egui_kittest::Harness<'_, EmptyWindow>,
+         done: &dyn Fn(&egui_kittest::Harness<'_, EmptyWindow>) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                h.step();
+                if done(h) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "the window never got there");
+            }
+        };
+    let local = "6 min ago \u{00b7} test fbcode//demo:lib-unittest";
+    draw_until(&mut h, &|h| tile_says(h) == local);
+
+    // The record answers. The frame that takes its answer in had drawn the tile before that.
+    let (may, told) = &THE_LATE_RECORD_MAY_ANSWER;
+    *may.lock().unwrap() = true;
+    told.notify_all();
+    draw_until(&mut h, &|h| {
+        h.query_by_label_contains("your invocations of the last 7 days")
+            .is_some()
+    });
+    assert_eq!(tile_says(&h), local);
+
+    // The press comes in the next frame, where the newest command is the record's. It is
+    // one event, so that it takes one frame: a pointer's press is three.
+    h.get_by_role_and_label(Role::Button, "Latest invocation")
+        .click_accesskit();
+    h.step();
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), _)) => {
+            assert_eq!(path, checkout.test, "the command the tile showed");
+        }
+        Some(other) => panic!("the press opened {}", other.label()),
+        None => panic!("the press opened nothing"),
+    }
+    // The list was read again for the Open, and the tile now has the record's command: it
+    // says which machine that ran on.
+    draw_until(&mut h, &|h| tile_says(h).contains(" on devvm7 "));
+    assert_eq!(
+        tile_says(&h),
+        "1 min ago on devvm7 \u{00b7} build fbcode//elsewhere:target"
+    );
+}
+
+/// The names of the start page's four tiles, in the order they are drawn.
+const TILES: [&str; 4] = [
+    "Latest invocation",
+    "Invocation by its ID",
+    FILE_DIALOG,
+    "New to retrace?",
+];
+
+/// Four tiles that share a row stay in one row, whatever fraction of a point is left over:
+/// their widths and the gaps between them never add up to more than the row.
+#[test]
+fn four_tiles_that_fill_their_row_stay_in_one_row() {
+    use egui::accesskit::Role;
+
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let mut wrapped = Vec::new();
+    // every tenth of a point, from the narrowest window that has four tiles across
+    for tenths in 7820..=8400_u16 {
+        let width = f32::from(tenths) / 10.0;
+        h.set_size(egui::vec2(width, 400.0));
+        h.run();
+        let tops: Vec<f32> = TILES
+            .iter()
+            .map(|name| h.get_by_role_and_label(Role::Button, name).rect().top())
+            .collect();
+        if tops.iter().any(|top| *top != tops[0]) {
+            wrapped.push(width);
+        }
+    }
+    assert!(wrapped.is_empty(), "not in one row at {wrapped:?}");
+}
+
+/// What a tile has no room for in its two lines is said in full to whoever rests the pointer
+/// on the tile. A tile that shows all its words says nothing more.
+#[test]
+fn a_tile_says_the_words_it_cut_off_under_the_pointer() {
+    use egui::accesskit::Role;
+
+    let whole = "Getting started: how to open an invocation and read the window";
+    let checkout = DemoCheckout::new();
+    let hovered = |width: f32| {
+        let size = egui::vec2(width, 400.0);
+        let chooser = gui::open::Chooser::at_utc(demo_now());
+        let mut h = empty_window_harness_sized(chooser, checkout.root.clone(), None, size);
+        settle(&mut h);
+        h.get_by_role_and_label(Role::Button, "New to retrace?")
+            .hover();
+        h.run_steps(10);
+        h.query_by_label(whole).is_some()
+    };
+    assert!(
+        hovered(782.0),
+        "four narrow tiles across: the words are cut"
+    );
+    assert!(!hovered(1100.0), "all the words are on the tile");
+}
+
+/// A bare `retrace` at a terminal opens on this window. Each recent command is a row of the
+/// table: when it started, its subcommand, how it ended, its Command ID, mode and target, how
+/// long it took, the size of its log and where it was started, without its options.
+/// Clicking a row opens that command's log, and a Command ID typed into the box opens that build.
+/// The list picks up logs written while it was on screen on Refresh, and after an Open.
+#[test]
+fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    assert!(h.state().req.is_none(), "drawing the window opens nothing");
+    h.get_by_label(DEMO_TEST);
+    h.get_by_label(DEMO_BUILD);
+    assert!(
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+            .accesskit_node()
+            .is_disabled(),
+        "with nothing typed there is nothing for Open to open"
+    );
+    // With no record of commands to ask, the list says whose commands it shows, and nothing
+    // of a search.
+    h.get_by_label("invocations run in this checkout");
+    assert!(
+        h.query_by_label_contains("everyone's").is_none(),
+        "there is no record of commands to search here"
+    );
+    snapshot(&mut h, "empty_window");
+
+    // Resting the pointer on a row pops nothing up. A pop-up here would name the log's file,
+    // which nothing else on screen does.
+    let on_a_row = h
+        .get_by_label_contains("fbcode//demo:lib-unittest")
+        .rect()
+        .center();
+    h.event(egui::Event::PointerMoved(on_a_row));
+    // a tooltip would come up a few frames after the pointer stops
+    h.run_steps(10);
+    assert!(
+        h.query_by_label_contains("_events.pb").is_none(),
+        "a row of the list should have no hover text"
+    );
+    h.event(egui::Event::PointerGone);
+    settle(&mut h);
+
+    checkout.run_later("audit", "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
+    settle(&mut h);
+    assert!(
+        h.query_by_label_contains("audit, ").is_none(),
+        "the listing is not re-read every frame"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
+        .click();
+    settle(&mut h);
+    // an empty file has no header to read, so it keeps the name its file gives it
+    h.get_by_label_contains("audit, ");
+
+    checkout.run_later("query", "2c3d4e5f-6071-4829-93a4-b5c6d7e8f901");
+    settle(&mut h);
+    assert!(h.query_by_label_contains("query, ").is_none());
+    h.get_by_label(DEMO_BUILD).click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
+            assert_eq!(path, checkout.build);
+            assert_eq!(root, checkout.root);
+        }
+        _ => panic!("clicking a recent command did not open its log"),
+    }
+    h.get_by_label_contains("query, ");
+
+    let id = "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83";
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text(id);
+    settle(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) => {
+            assert_eq!(typed, id);
+        }
+        _ => panic!("a typed Command ID did not open that build"),
+    }
+}
+
+/// The empty window over `checkout` with `text` typed into its box.
+fn empty_window_with_typed(
+    checkout: &DemoCheckout,
+    text: &str,
+) -> egui_kittest::Harness<'static, EmptyWindow> {
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text(text);
+    settle(&mut h);
+    h
+}
+
+/// Typing in the box narrows the list to the commands the text is found in, and Enter opens the
+/// command when one is left.
+#[test]
+fn typing_narrows_the_list_and_enter_opens_the_one_command_left() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_with_typed(&checkout, "LIB-unit");
+    h.get_by_label(DEMO_TEST);
+    assert!(
+        h.query_by_label(DEMO_BUILD).is_none(),
+        "a command the text is not found in should leave the list"
+    );
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), _)) => {
+            assert_eq!(path, checkout.test);
+        }
+        _ => panic!("Enter did not open the one command left in the list"),
+    }
+}
+
+/// Text found in no listed command, and naming nothing else, opens nothing. The list says so.
+#[test]
+fn text_that_matches_nothing_says_so_and_opens_nothing() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_with_typed(&checkout, "no such target");
+    h.get_by_label("no listed invocation matches");
+    assert!(
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+            .accesskit_node()
+            .is_disabled()
+    );
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert!(h.state().req.is_none());
+}
+
+/// A link to a command opens the command it names, whether or not that command is listed.
+#[test]
+fn a_pasted_link_opens_the_command_it_names() {
+    let checkout = DemoCheckout::new();
+    let id = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+    let link = format!("https://example.com/commands/{id}?tab=timeline");
+    let mut h = empty_window_with_typed(&checkout, &link);
+    h.get_by_label_contains("not in this list");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(linked), _)) => {
+            assert_eq!(linked, id);
+        }
+        _ => panic!("a pasted link did not open the command it names"),
+    }
+}
+
+/// Enter acts on the text as it stands after the keys that came with it. A paste and the Enter
+/// after it can reach the window in one frame.
+#[test]
+fn enter_in_the_same_frame_as_the_text_opens_what_the_text_names() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_role(egui::accesskit::Role::TextInput).focus();
+    settle(&mut h);
+    let id = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+    // straight into the next frame's input: the harness gives each queued event a frame of its own
+    h.input_mut().events.extend([
+        egui::Event::Text(id.to_owned()),
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    settle(&mut h);
+    assert!(
+        matches!(
+            h.state_mut().req.take(),
+            Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) if typed == id
+        ),
+        "Enter should open the Command ID that arrived in the same frame"
+    );
+}
+
+/// A link to a listed command, or the path of its log, narrows the list to that command. The
+/// list does not say of a command it holds that it is not in it.
+#[test]
+fn a_pasted_link_or_log_path_shows_the_listed_command_it_names() {
+    let checkout = DemoCheckout::new();
+    let link = "https://example.com/commands/8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83?tab=timeline";
+    let path = checkout.build.to_string_lossy().into_owned();
+    for pasted in [link, path.as_str()] {
+        let h = empty_window_with_typed(&checkout, pasted);
+        h.get_by_label(DEMO_BUILD);
+        assert!(
+            h.query_by_label(DEMO_TEST).is_none(),
+            "{pasted} should narrow the list to the command it names"
+        );
+        assert!(
+            h.query_by_label_contains("not in this list").is_none(),
+            "{pasted} names a command that is in the list"
+        );
+    }
+}
+
+/// `retrace --last` shows this instead of a command that ran no actions: the reason, which
+/// names that command by its Command ID, then the same list.
+#[test]
+fn a_newest_command_with_no_actions_gives_way_to_the_list_with_the_reason() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(
+        checkout.root.clone(),
+        Some(gui::open::Notice::NothingToShow {
+            command_id: Some("9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94".to_owned()),
+        }),
+    );
+    settle(&mut h);
+    h.get_by_label_contains(
+        "The newest invocation, 9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94, ran no actions",
+    );
+    h.get_by_label(DEMO_TEST);
+    snapshot(&mut h, "empty_window_nothing_to_show");
+}
+
+/// Outside a checkout there are no commands to list. The window says what to do instead, and the
+/// box still opens a Command ID.
+#[test]
+fn outside_a_checkout_the_empty_window_says_what_to_do_instead() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nowhere = std::env::temp_dir().join(format!(
+        "retrace-no-checkout-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    ));
+    std::fs::create_dir_all(&nowhere).unwrap();
+    let mut h = empty_window_harness(nowhere.clone(), None);
+    settle(&mut h);
+    h.get_by_label_contains("no Buck checkout here");
+    assert!(
+        h.query_by_label("invocations run in this checkout")
+            .is_none(),
+        "there is no checkout, and no commands to say anything of"
+    );
+
+    let id = "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83";
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text(id);
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    std::fs::remove_dir_all(&nowhere).unwrap();
+    assert!(matches!(
+        h.state_mut().req.take(),
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) if typed == id
+    ));
+}
+
+/// A harness over a build that came from `checkout`, with the command list open over it, as
+/// Open → Buck2 invocations… leaves it.
+fn commands_popup_harness(checkout: &DemoCheckout) -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut app = ready();
+    // the list is of the checkout the build on screen came from
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .path = checkout
+        .root
+        .join("demo-trace.json")
+        .to_string_lossy()
+        .into_owned();
+    let mut h = harness(app);
+    // a blinking caret in the box would be in the picture on some runs and not on others
+    h.ctx
+        .all_styles_mut(|style| style.visuals.text_cursor.blink = false);
+    assert!(h.state().open.chooser.is_none());
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    h.run();
+    h.get_by_label("Buck2 invocations\u{2026}").click();
+    settle(&mut h);
+    assert!(
+        h.state().open.chooser.is_some(),
+        "the list's item of the Open menu should open it"
+    );
+    // the popup the menu opened goes by this machine's clock, and a picture needs a fixed one
+    h.state_mut().open.chooser = Some(gui::open::Chooser::at_utc(demo_now()));
+    settle(&mut h);
+    h
+}
+
+/// Open → Buck2 invocations… lists the checkout's commands in a popup over the build on
+/// screen. Choosing one asks for it and closes the popup.
+#[test]
+fn the_open_menu_lists_this_checkouts_commands_over_the_build_on_screen() {
+    let checkout = DemoCheckout::new();
+    let mut h = commands_popup_harness(&checkout);
+    h.get_by_label(DEMO_TEST);
+    snapshot(&mut h, "commands_window");
+    snapshot_in_light(&mut h, "commands_window_light");
+
+    h.get_by_label(DEMO_BUILD).click();
+    settle(&mut h);
+    match h.state_mut().open.req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
+            assert_eq!(path, checkout.build);
+            assert_eq!(root, checkout.root);
+        }
+        _ => panic!("choosing a command in the list did not ask for its log"),
+    }
+    assert!(
+        h.state().open.chooser.is_none(),
+        "choosing a command should close the popup"
+    );
+}
+
+/// One file dialog at a time: while the window has one up, the popup's button for one waits.
+#[test]
+fn the_commands_popup_opens_no_file_dialog_while_another_is_up() {
+    let checkout = DemoCheckout::new();
+    let mut h = commands_popup_harness(&checkout);
+    let waits = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, FILE_DIALOG)
+            .accesskit_node()
+            .is_disabled()
+    };
+    assert!(!waits(&h));
+    // a dialog that an earlier list left up: its sender is alive and has sent nothing
+    let (_dialog, picking) = std::sync::mpsc::channel();
+    h.state_mut().open.picking = Some(picking);
+    settle(&mut h);
+    assert!(
+        waits(&h),
+        "the popup should not open a second file dialog over the first"
+    );
+}
+
+/// Escape closes the popup and opens nothing.
+#[test]
+fn escape_closes_the_commands_popup_without_opening_anything() {
+    let checkout = DemoCheckout::new();
+    let mut h = commands_popup_harness(&checkout);
+    assert!(h.state().open.chooser.is_some());
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.state().open.chooser.is_none());
+    assert!(h.state().open.req.is_none());
+}
+
+/// A command with more targets than fit across the window is not cut short. Its row runs past the
+/// window's edge, where scrolling sideways reaches it.
+#[test]
+fn a_row_wider_than_the_window_runs_past_its_edge_instead_of_being_cut_short() {
+    let checkout = DemoCheckout::new();
+    let targets: Vec<String> = (0..12)
+        .map(|n| format!("fbcode//demo/a/long/path/to/package/number/{n}:target"))
+        .collect();
+    let args: Vec<&str> = ["buck2", "build"]
+        .into_iter()
+        .chain(targets.iter().map(String::as_str))
+        .collect();
+    retrace::ingest::testlog::invocation_only_log(
+        &checkout
+            .logs
+            .join("20261120-110000_build_3d4e5f60-7182-493a-a4b5-c6d7e8f9012a_events.pb"),
+        retrace::ingest::testlog::RUN_ID,
+        &retrace::ingest::testlog::Start {
+            args: &args,
+            working_dir: &checkout.root.to_string_lossy(),
+            at: std::time::SystemTime::now(),
+            user: Some("me"),
+        },
+    );
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let row = h.get_by_label_contains(&targets.join(" ")).rect();
+    assert!(
+        row.right() > 1100.0,
+        "a row with every target in it should be wider than the 1100-point window, not {row:?}"
+    );
+    assert_eq!(
+        h.get_by_label(DEMO_TEST).rect().right(),
+        row.right(),
+        "every row is as wide as the widest, so the columns line up"
+    );
+}
+
+/// Who ran a command is beside when it started, how long it took is beside how it ended, and
+/// the mode follows the target it was built in.
+#[test]
+fn the_columns_are_in_the_order_a_command_is_read_in() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let left = |title: &str| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, title)
+            .rect()
+            .left()
+    };
+    let titles = [
+        "Timestamp",
+        "User",
+        "Command",
+        "Outcome",
+        "Duration",
+        "Command ID",
+        "Target",
+        "Mode",
+        "Size",
+        "Started in",
+    ];
+    for pair in titles.windows(2) {
+        assert!(
+            left(pair[0]) < left(pair[1]),
+            "`{}` should be to the left of `{}`",
+            pair[0],
+            pair[1]
+        );
+    }
+}
+
+/// Logs that do not say who ran their commands, as those of an open-source build of buck2 do
+/// not, leave the table without the column for it.
+#[test]
+fn a_table_of_commands_that_do_not_say_who_ran_them_has_no_column_for_it() {
+    let checkout = DemoCheckout::run_by(None);
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label_contains("fbcode//demo:lib-unittest");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Button, "User")
+            .is_none(),
+        "no row has anything to put under the heading"
+    );
+    let left = |title: &str| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, title)
+            .rect()
+            .left()
+    };
+    assert!(
+        left("Command") - left("Timestamp") < 200.0,
+        "the column takes no room either: {} and {}",
+        left("Timestamp"),
+        left("Command")
+    );
+}
+
+/// The button beside the Command and Outcome headings opens a filter: a box to tick for each
+/// value the column has. A value whose box is not ticked is left out of the table, and the
+/// filter stays open while boxes are ticked.
+#[test]
+fn a_filter_on_a_heading_chooses_which_commands_are_listed() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "Filter Outcome");
+    h.get_by_role_and_label(Role::Button, "Filter Command")
+        .click();
+    settle(&mut h);
+    h.get_by_label("build (1)");
+    h.get_by_label("test (1)").click();
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    assert!(
+        h.query_by_label(DEMO_TEST).is_none(),
+        "the test is left out once its box is not ticked"
+    );
+    h.get_by_role_and_label(Role::Button, "Filter Command: 1 left out");
+    h.get_by_label("test (1)");
+    h.event(egui::Event::PointerGone);
+    settle(&mut h);
+    snapshot(&mut h, "empty_window_filter");
+
+    h.get_by_label("build (1)").click();
+    settle(&mut h);
+    assert!(h.query_by_label(DEMO_BUILD).is_none());
+    h.get_by_label("the filters on the headings leave out all 2 invocations");
+    h.get_by_role_and_label(Role::Button, "Timestamp");
+    h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out");
+
+    h.get_by_role_and_label(Role::Button, "Select all").click();
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    h.get_by_label(DEMO_TEST);
+    h.get_by_role_and_label(Role::Button, "Filter Command");
+
+    h.get_by_label("build (1)").click();
+    h.get_by_label("test (1)").click();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "Clear filters")
+        .click();
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    h.get_by_label(DEMO_TEST);
+}
+
+/// Whether the button called `label` is greyed out, and takes no press.
+fn is_greyed_out<State>(h: &egui_kittest::Harness<'_, State>, label: &str) -> bool {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, label)
+        .accesskit_node()
+        .is_disabled()
+}
+
+/// The empty window over `checkout`, with the filter of its Command heading open.
+fn command_filter_harness(checkout: &DemoCheckout) -> egui_kittest::Harness<'static, EmptyWindow> {
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Filter Command")
+        .click();
+    settle(&mut h);
+    h
+}
+
+/// "Select all" and "Clear" are in one row above the boxes of a filter, so that they are in
+/// view however many values the filter offers.
+#[test]
+fn select_all_and_clear_are_in_one_row_above_the_boxes_of_a_filter() {
+    let checkout = DemoCheckout::new();
+    let h = command_filter_harness(&checkout);
+    let at = |label: &str| h.get_by_label(label).rect();
+    let (select_all, clear) = (at("Select all"), at("Clear"));
+    assert_eq!(
+        select_all.center().y,
+        clear.center().y,
+        "the two buttons are in one row"
+    );
+    assert!(select_all.right() <= clear.left(), "Select all comes first");
+    for value in ["build (1)", "test (1)"] {
+        assert!(
+            clear.bottom() <= at(value).top(),
+            "the buttons are above the box of {value}: {clear:?} and {:?}",
+            at(value)
+        );
+    }
+}
+
+/// "Clear" unticks every value of a filter, which leaves the table with no command, and the
+/// filter stays open. One tick then lists the commands of that value alone: someone who wants
+/// only the builds presses "Clear" and ticks "build".
+#[test]
+fn clear_unticks_every_value_and_one_tick_then_lists_that_value_alone() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    h.get_by_role_and_label(Role::Button, "Clear").click();
+    settle(&mut h);
+    // the filter is still open: its boxes are there to be asked
+    assert!(!is_ticked(&h, "build (1)"), "Clear unticks every value");
+    assert!(!is_ticked(&h, "test (1)"), "Clear unticks every value");
+    assert!(h.query_by_label(DEMO_BUILD).is_none());
+    assert!(h.query_by_label(DEMO_TEST).is_none());
+    h.get_by_label("the filters on the headings leave out all 2 invocations");
+    h.get_by_role_and_label(Role::Button, "Clear filters");
+    h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out");
+    h.event(egui::Event::PointerGone);
+    settle(&mut h);
+    snapshot(&mut h, "empty_window_filter_cleared");
+
+    h.get_by_label("build (1)").click();
+    settle(&mut h);
+    assert!(is_ticked(&h, "build (1)"));
+    h.get_by_label(DEMO_BUILD);
+    assert!(
+        h.query_by_label(DEMO_TEST).is_none(),
+        "only the value that was ticked after Clear is listed"
+    );
+    h.get_by_role_and_label(Role::Button, "Filter Command: 1 left out");
+}
+
+/// After "Clear", what is ticked is listed alone: a kind of command that turns up later is
+/// not listed, and its box is in the filter, not ticked. A filter that "Select all" has
+/// ticked every box of lists a kind that turns up later, whatever is unticked after it.
+#[test]
+fn a_kind_of_command_that_turns_up_after_clear_is_not_listed() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    h.get_by_role_and_label(Role::Button, "Clear").click();
+    settle(&mut h);
+    h.get_by_label("build (1)").click();
+    settle(&mut h);
+
+    checkout.run_later("audit", "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
+    h.get_by_role_and_label(Role::Button, "Refresh").click();
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    assert!(h.query_by_label(DEMO_TEST).is_none());
+    assert!(
+        h.query_by_label_contains("audit, ").is_none(),
+        "only the builds were asked for"
+    );
+    // the press of Refresh closed the filter: its button says what it leaves out
+    h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out")
+        .click();
+    settle(&mut h);
+    assert!(is_ticked(&h, "build (1)"));
+    assert!(!is_ticked(&h, "test (1)"));
+    assert!(!is_ticked(&h, "audit (1)"), "its box is there, not ticked");
+
+    h.get_by_role_and_label(Role::Button, "Select all").click();
+    settle(&mut h);
+    h.get_by_label_contains("audit, ");
+    h.get_by_label("test (1)").click();
+    settle(&mut h);
+    checkout.run_later("query", "2c3d4e5f-6071-4829-93a4-b5c6d7e8f901");
+    h.get_by_role_and_label(Role::Button, "Refresh").click();
+    settle(&mut h);
+    h.get_by_label_contains("query, ");
+    assert!(h.query_by_label(DEMO_TEST).is_none());
+}
+
+/// "Select all" ticks every value of a filter again, which lists every command, and the filter
+/// stays open.
+#[test]
+fn select_all_ticks_every_value_of_a_filter_again() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    h.get_by_role_and_label(Role::Button, "Clear").click();
+    settle(&mut h);
+    assert!(h.query_by_label(DEMO_BUILD).is_none());
+
+    h.get_by_role_and_label(Role::Button, "Select all").click();
+    settle(&mut h);
+    // the filter is still open: its boxes are there to be asked
+    assert!(is_ticked(&h, "build (1)"), "Select all ticks every value");
+    assert!(is_ticked(&h, "test (1)"), "Select all ticks every value");
+    h.get_by_label(DEMO_BUILD);
+    h.get_by_label(DEMO_TEST);
+    h.get_by_role_and_label(Role::Button, "Filter Command");
+}
+
+/// A button of a filter that would change nothing is greyed out: "Select all" while every
+/// value is ticked, "Clear" while none is.
+#[test]
+fn select_all_and_clear_are_greyed_out_when_they_would_change_nothing() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    assert!(
+        is_greyed_out(&h, "Select all"),
+        "every value is ticked already"
+    );
+    assert!(!is_greyed_out(&h, "Clear"));
+
+    h.get_by_label("test (1)").click();
+    settle(&mut h);
+    assert!(
+        !is_greyed_out(&h, "Select all"),
+        "one value is ticked and one is not, so each button would change something"
+    );
+    assert!(!is_greyed_out(&h, "Clear"));
+
+    h.get_by_label("build (1)").click();
+    settle(&mut h);
+    assert!(is_greyed_out(&h, "Clear"), "no value is ticked any more");
+    assert!(!is_greyed_out(&h, "Select all"));
+
+    h.get_by_role_and_label(Role::Button, "Select all").click();
+    settle(&mut h);
+    assert!(is_greyed_out(&h, "Select all"));
+    assert!(!is_greyed_out(&h, "Clear"));
+}
+
+/// A value that is left out stays on offer while the text in the box leaves no command that
+/// has it. "Clear" leaves it unticked beside the others, and is greyed out while such values
+/// are the only ones on offer. "Select all" ticks it, and then it is no longer on offer.
+#[test]
+fn select_all_and_clear_take_in_a_value_that_no_listed_command_has() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    h.get_by_label("test (1)").click();
+    settle(&mut h);
+    // the text leaves the build alone in the list
+    let input = h.get_by_role(Role::TextInput);
+    input.focus();
+    input.type_text("8f1c0e2a");
+    settle(&mut h);
+    assert!(is_ticked(&h, "build (1)"));
+    assert!(!is_ticked(&h, "test (0)"), "left out, and still on offer");
+    assert!(!is_greyed_out(&h, "Select all"));
+    assert!(!is_greyed_out(&h, "Clear"));
+
+    h.get_by_role_and_label(Role::Button, "Clear").click();
+    settle(&mut h);
+    assert!(!is_ticked(&h, "build (1)"));
+    assert!(
+        !is_ticked(&h, "test (0)"),
+        "Clear leaves a value that was left out as it was"
+    );
+    assert!(is_greyed_out(&h, "Clear"));
+    h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out");
+
+    h.get_by_label("build (1)").click();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "Select all").click();
+    settle(&mut h);
+    assert!(is_ticked(&h, "build (1)"));
+    assert!(
+        h.query_by_label("test (0)").is_none(),
+        "a value that is ticked and that no command has is not on offer"
+    );
+    assert!(is_greyed_out(&h, "Select all"));
+    h.get_by_role_and_label(Role::Button, "Filter Command");
+}
+
+/// "Clear" is greyed out while the only values on offer are left out, whatever is ticked
+/// among the commands that the text in the box leaves out of the list.
+#[test]
+fn clear_is_greyed_out_when_every_value_on_offer_is_left_out() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    h.get_by_label("build (1)").click();
+    settle(&mut h);
+    assert!(!is_greyed_out(&h, "Clear"), "the tests are still ticked");
+    // the text leaves the build alone in the list, and the build is left out
+    let input = h.get_by_role(Role::TextInput);
+    input.focus();
+    input.type_text("8f1c0e2a");
+    settle(&mut h);
+    assert!(!is_ticked(&h, "build (1)"));
+    assert!(h.query_by_label("test (1)").is_none());
+    assert!(
+        is_greyed_out(&h, "Clear"),
+        "no value on offer is ticked, so Clear would change nothing"
+    );
+    assert!(!is_greyed_out(&h, "Select all"));
+}
+
+/// With no value ticked the table has no command, says that the filters leave them all out,
+/// and offers "Clear filters", which lists every command again.
+#[test]
+fn clear_filters_lists_every_command_again_after_clear_unticked_every_value() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    h.get_by_role_and_label(Role::Button, "Clear").click();
+    settle(&mut h);
+    h.get_by_label("the filters on the headings leave out all 2 invocations");
+    h.get_by_role_and_label(Role::Button, "Clear filters")
+        .click();
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    h.get_by_label(DEMO_TEST);
+    h.get_by_role_and_label(Role::Button, "Filter Command");
+}
+
+/// The steps of the path buck2 reported are a table: each column has a heading, and a click on
+/// a heading puts the steps in that column's order.
+#[test]
+fn the_reported_critical_path_is_a_table_that_a_heading_puts_in_order() {
+    use egui::accesskit::Role;
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    // the trace says that no graph was recorded, which is what the window then says
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .dep_capture = Some(retrace::types::CaptureState::NotEnabled);
+    app.gstate = gui::GState::Absent;
+    let mut h = harness(app);
+    h.get_by_role_and_label(Role::Button, "Critical path")
+        .click();
+    h.run();
+    for title in ["Step", "Start", "Weight", "Could save", "Kind", "What"] {
+        h.get_by_role_and_label(Role::Button, title);
+    }
+    let steps = [
+        "buckd_command_init",
+        "fb4a analysis",
+        "fb4a cached artifacts",
+    ];
+    let tops = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        steps.map(|step| h.get_by_label(step).rect().top())
+    };
+    let [first, second, third] = tops(&h);
+    assert!(
+        first < second && second < third,
+        "the steps are in the path's order to begin with"
+    );
+    h.get_by_role_and_label(Role::Button, "Weight").click();
+    h.run();
+    let [light, middling, heavy] = tops(&h);
+    assert!(
+        heavy < middling && middling < light,
+        "a click on Weight puts the heaviest step first"
+    );
+    h.get_by_role_and_label(Role::Button, "Weight").click();
+    h.run();
+    let [light, middling, heavy] = tops(&h);
+    assert!(
+        light < middling && middling < heavy,
+        "a second click turns the order round"
+    );
+    h.get_by_role_and_label(Role::Button, "Weight").click();
+    h.event(egui::Event::PointerGone);
+    h.run();
+    snapshot(&mut h, "reported_path_table");
+}
+
+/// The dependency graph of a large build takes a while to read. Until it is read, Critical
+/// path opens the path that buck2 reported, in a window that says the graph is still being
+/// read. Once the graph is in, that window gives way to the path through the graph.
+#[test]
+fn the_reported_path_stands_in_while_the_graph_is_read_and_then_gives_way() {
+    use egui::accesskit::Role;
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    let mut h = harness(app);
+    // The graph is being read, and is not in yet.
+    let (graph_read, reading, _) = gui::Worker::channel();
+    h.state_mut().gstate = gui::GState::Loading(reading);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Critical path")
+        .click();
+    h.run_steps(3);
+    h.get_by_label("The critical path buck2 reported");
+    h.get_by_label_contains("still reading this build's dependency graph");
+    assert!(
+        h.query_by_label_contains("recorded without").is_none(),
+        "nothing says that the build was recorded without its graph"
+    );
+    assert!(
+        h.query_by_label_contains("dependency-model duration")
+            .is_none(),
+        "there is no path through the graph to show yet"
+    );
+    h.event(egui::Event::PointerGone);
+    h.run_steps(3);
+    snapshot(&mut h, "reported_path_graph_being_read");
+
+    // The graph is in: the window gives way to the path through it.
+    let graph = retrace::graph::load_graph(&testdata("smoke-graph.jsonl")).unwrap();
+    graph_read
+        .send(Ok(graph))
+        .expect("the window waits for the graph");
+    settle(&mut h);
+    assert!(
+        h.query_by_label("The critical path buck2 reported")
+            .is_none(),
+        "the window that stood in has gone"
+    );
+    h.get_by_label_contains("dependency-model duration");
+}
+
+/// The path through the graph is up in the very frame that the graph is in: no frame shows
+/// neither window.
+#[test]
+fn critical_path_is_up_in_the_frame_that_the_graph_is_in() {
+    use egui::accesskit::Role;
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    let graph = Arc::new(retrace::graph::load_graph(&testdata("smoke-graph.jsonl")).unwrap());
+    let joined = retrace::dag::build_full(&app.tr, &graph, app.run_id.as_deref())
+        .map(|(bundle, stats)| (Arc::new(bundle), stats));
+    assert!(joined.is_some(), "the fixture's graph joins its actions");
+    let mut h = harness(app);
+    // The graph is read, and is being joined to the actions.
+    let (graph_joined, joining, _) = gui::Worker::channel();
+    h.state_mut().gstate = gui::GState::Building(joining);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Critical path")
+        .click();
+    h.run_steps(3);
+    h.get_by_label("The critical path buck2 reported");
+
+    graph_joined
+        .send((graph, joined))
+        .expect("the window waits for the graph");
+    h.step();
+    assert!(
+        matches!(h.state().gstate, gui::GState::Ready { dag: Some(_), .. }),
+        "the graph is in"
+    );
+    assert!(
+        h.query_by_label("The critical path buck2 reported")
+            .is_none(),
+        "the window that stood in has gone"
+    );
+    h.get_by_label_contains("dependency-model duration");
+}
+
+/// The graph beside a trace can turn out to be another build's after the window said that it
+/// is still being read. The window then says that the graph was not used, and why. Nothing
+/// says that the build was recorded without its graph, and running the build again is not
+/// offered: the build has a graph.
+#[test]
+fn a_graph_that_is_not_used_after_it_was_being_read_is_not_said_to_be_unrecorded() {
+    use egui::accesskit::Role;
+    let mut app = ready_without_a_graph(&["buck2", "build", "fbcode//x:y"]);
+    let run = &mut Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0];
+    // a trace from before traces said whether the graph was recorded
+    run.dep_capture = None;
+    run.command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    let mut h = harness(app);
+    let (graph_read, reading, _) = gui::Worker::channel();
+    h.state_mut().gstate = gui::GState::Loading(reading);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Critical path")
+        .click();
+    h.run_steps(3);
+    h.get_by_label_contains("still reading this build's dependency graph");
+
+    // The graph is read whole, and is of another build.
+    let another = retrace::graph::load_graph(&testdata("review-mismatched-run-graph.jsonl"));
+    graph_read
+        .send(another)
+        .expect("the window waits for the graph");
+    settle(&mut h);
+    assert!(matches!(h.state().gstate, gui::GState::Absent));
+    h.get_by_label("The critical path buck2 reported");
+    h.get_by_label_contains(
+        "Retrace has no dependency graph for this build (ignoring the graph beside this trace: \
+         the graph is for build another-run",
+    );
+    for unrecorded in ["recorded without", "run without"] {
+        assert!(
+            h.query_by_label_contains(unrecorded).is_none(),
+            "nothing says that the build was {unrecorded} its graph"
+        );
+    }
+    assert!(
+        h.query_by_role_and_label(Role::Button, gui::rerun_ui::OFFER)
+            .is_none(),
+        "the build has a graph: running it again is not what it takes"
+    );
+    h.event(egui::Event::PointerGone);
+    h.run_steps(3);
+    snapshot(&mut h, "reported_path_graph_not_used");
+}
+
+/// A click on a heading puts the table in that column's order, and a second click turns the
+/// order round.
+#[test]
+fn a_click_on_a_heading_reorders_the_table() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let build_is_first = |h: &egui_kittest::Harness<'_, EmptyWindow>| {
+        h.get_by_label(DEMO_BUILD).rect().top() < h.get_by_label(DEMO_TEST).rect().top()
+    };
+    assert!(
+        !build_is_first(&h),
+        "the newest command should be first to begin with"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Size")
+        .click();
+    settle(&mut h);
+    assert!(
+        build_is_first(&h),
+        "the command with the largest log should be first"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Size")
+        .click();
+    settle(&mut h);
+    assert!(
+        !build_is_first(&h),
+        "a second click should turn the order round"
+    );
+}
+
+/// The commands buck2 runs for its own housekeeping are left out of the list until the box asks
+/// for them.
+#[test]
+fn housekeeping_commands_are_listed_only_when_searched_for() {
+    let checkout = DemoCheckout::new();
+    checkout.run_later("clean-stale", "4e5f6071-8293-4a4b-b5c6-d7e8f9012a3b");
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label(DEMO_TEST);
+    assert!(h.query_by_label_contains("clean-stale").is_none());
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("stale");
+    settle(&mut h);
+    h.get_by_label_contains("clean-stale");
+}
+
+/// A checkout whose only logs are of buck2's own housekeeping has logs. The list says what they
+/// are and how to see them, not that there are none.
+#[test]
+fn a_checkout_with_nothing_but_housekeeping_says_so() {
+    let checkout = DemoCheckout::new();
+    std::fs::remove_file(&checkout.build).unwrap();
+    std::fs::remove_file(&checkout.test).unwrap();
+    checkout.run_later("clean-stale", "4e5f6071-8293-4a4b-b5c6-d7e8f9012a3b");
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label_contains("only buck2's own housekeeping so far");
+    assert!(h.query_by_label_contains("no local logs").is_none());
+
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("stale");
+    settle(&mut h);
+    h.get_by_label_contains("clean-stale, 4e5f6071");
+}
+
+/// The timeline of the chain fixture, zoomed in and with taller rows, so that fitting it again
+/// is seen.
+fn zoomed_timeline() -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut h = harness(ready_over("chain"));
+    h.run();
+    h.key_press(egui::Key::Plus);
+    h.key_press(egui::Key::CloseBracket);
+    h.run();
+    h
+}
+
+/// What a screen reader, and a test, calls an item of the View menu: its name, then its key.
+fn view_item(act: gui::keys::ViewAct) -> String {
+    format!("{} {}", act.name(), act.key())
+}
+
+/// What of the timeline its keys move.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TimelineView {
+    /// How much time a point across stands for: less of it is a closer look.
+    time_per_point: f64,
+    left: f64,
+    row_height: f32,
+    scroll: f32,
+    outlined: bool,
+}
+
+fn timeline_view(h: &egui_kittest::Harness<'_, gui::Ready>) -> TimelineView {
+    let app = h.state();
+    TimelineView {
+        time_per_point: app.upp,
+        left: app.t_left,
+        row_height: app.row_h,
+        scroll: app.scroll,
+        outlined: app.cp_on,
+    }
+}
+
+/// The View menu offers what the timeline does at a key: each of its items leaves the timeline
+/// as its key does.
+#[test]
+fn the_view_menu_does_what_the_timelines_keys_do() {
+    use gui::keys::ViewAct;
+    let (plain, shift) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
+    // each with what it does to the timeline: `(before, after)`
+    type Does = fn(TimelineView, TimelineView) -> bool;
+    let closer: Does = |before, after| after.time_per_point < before.time_per_point;
+    let further: Does = |before, after| after.time_per_point > before.time_per_point;
+    let taller: Does = |before, after| after.row_height > before.row_height;
+    let shorter: Does = |before, after| after.row_height < before.row_height;
+    let fits_time: Does = |before, after| {
+        after.time_per_point > before.time_per_point
+            && after.left == 0.0
+            && after.row_height == before.row_height
+    };
+    let fits_all: Does = |before, after| {
+        after.time_per_point > before.time_per_point
+            && after.left == 0.0
+            && after.row_height == gui::canvas::ROW_H_MAX
+            && after.row_height != before.row_height
+            && after.scroll == 0.0
+    };
+    let outlines: Does = |before, after| after.outlined != before.outlined;
+    for (act, modifiers, key, does) in [
+        (ViewAct::ZoomIn, plain, egui::Key::Plus, closer),
+        (ViewAct::ZoomOut, plain, egui::Key::Minus, further),
+        (ViewAct::TallerRows, plain, egui::Key::CloseBracket, taller),
+        (ViewAct::ShorterRows, plain, egui::Key::OpenBracket, shorter),
+        (ViewAct::FitTime, plain, egui::Key::F, fits_time),
+        (ViewAct::FitAll, shift, egui::Key::F, fits_all),
+        (ViewAct::OutlineCriticalPath, plain, egui::Key::C, outlines),
+    ] {
+        let mut by_key = zoomed_timeline();
+        let before = timeline_view(&by_key);
+        by_key.key_press_modifiers(modifiers, key);
+        by_key.run();
+        let after = timeline_view(&by_key);
+        assert!(
+            does(before, after),
+            "{act:?} by its key: {before:?} became {after:?}"
+        );
+
+        let mut by_menu = zoomed_timeline();
+        assert_eq!(timeline_view(&by_menu), before);
+        by_menu.get_by_label("View").click();
+        by_menu.run();
+        by_menu.get_by_label(&view_item(act)).click();
+        by_menu.run();
+        assert_eq!(timeline_view(&by_menu), timeline_view(&by_key), "{act:?}");
+    }
+}
+
+/// The View menu steps through the matches of Find and goes back, as the keys do.
+#[test]
+fn the_view_menu_steps_through_find_matches_and_goes_back() {
+    use gui::keys::ViewAct;
+    let (plain, shift) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
+    // three matches of a Find, and an action that was selected before
+    let with_matches = || {
+        let mut app = ready_over("chain");
+        app.match_list = vec![0, 2, 4];
+        app.hist.push(3);
+        let mut h = harness(app);
+        h.run();
+        h
+    };
+    for (act, modifiers, key, selected) in [
+        (ViewAct::NextMatch, plain, egui::Key::N, 2),
+        (ViewAct::PreviousMatch, shift, egui::Key::N, 4),
+        (ViewAct::Back, plain, egui::Key::Backspace, 3),
+    ] {
+        let mut by_key = with_matches();
+        by_key.key_press_modifiers(modifiers, key);
+        by_key.run();
+        assert_eq!(
+            by_key.state().selected,
+            Some(selected),
+            "{act:?} by its key"
+        );
+
+        let mut by_menu = with_matches();
+        by_menu.get_by_label("View").click();
+        by_menu.run();
+        by_menu.get_by_label(&view_item(act)).click();
+        by_menu.run();
+        assert_eq!(
+            by_menu.state().selected,
+            Some(selected),
+            "{act:?} from the menu"
+        );
+    }
+}
+
+/// Each item of the View menu has its key beside it, and the keys page of Help lists the same
+/// names by the same keys.
+#[test]
+fn the_view_menu_shows_each_key_beside_what_it_does() {
+    use gui::keys::ViewAct;
+    let mut app = ready_over("chain");
+    app.panels.help = true;
+    let mut h = harness(app);
+    h.run();
+    // on the keys page, with the menu shut
+    for act in ViewAct::ALL {
+        h.get_by_label(act.name());
+        assert!(h.query_all_by_label(act.key()).count() >= 1, "{act:?}");
+    }
+    h.state_mut().panels.help = false;
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    for act in ViewAct::ALL {
+        h.get_by_label(&view_item(act));
+    }
+    h.get_by_label_contains("Find action\u{2026} ");
+    snapshot(&mut h, "view_menu");
+}
+
+/// An item of the View menu is offered only when what it does can be done.
+#[test]
+fn the_view_menu_offers_only_what_can_be_done() {
+    use gui::keys::ViewAct;
+    let offered = |h: &egui_kittest::Harness<'_, gui::Ready>, act: ViewAct| {
+        !h.get_by_label(&view_item(act))
+            .accesskit_node()
+            .is_disabled()
+    };
+    let outline = ViewAct::OutlineCriticalPath;
+    let close = ViewAct::CloseEveryPopup;
+    let steps = [ViewAct::NextMatch, ViewAct::PreviousMatch];
+    let back = ViewAct::Back;
+    let with_all = || {
+        let mut app = ready_over("chain");
+        app.match_list = vec![0, 2, 4];
+        app.hist.push(3);
+        app
+    };
+
+    // A command with actions and a critical path, matches of a Find and an action that was
+    // selected before: every item.
+    let mut h = harness(with_all());
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    for act in ViewAct::ALL {
+        assert!(offered(&h, act), "{act:?}");
+    }
+
+    // No critical path: nothing to outline.
+    let mut app = with_all();
+    app.cp_set = None;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    for act in ViewAct::ALL {
+        assert_eq!(offered(&h, act), act != outline, "{act:?}");
+    }
+
+    // No match of a Find: none to step to.
+    let mut app = with_all();
+    app.match_list.clear();
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    for act in ViewAct::ALL {
+        assert_eq!(offered(&h, act), !steps.contains(&act), "{act:?}");
+    }
+
+    // No action was selected before: none to go back to.
+    let mut app = with_all();
+    app.hist.clear();
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    for act in ViewAct::ALL {
+        assert_eq!(offered(&h, act), act != back, "{act:?}");
+    }
+
+    // A command with no actions has no timeline, but its popups can still be closed.
+    let mut h = command_only_harness(false);
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    for act in ViewAct::ALL {
+        assert_eq!(offered(&h, act), act == close, "{act:?}");
+    }
+}
+
+/// The View menu's item for the outline of the critical path is ticked while the outline is on.
+#[test]
+fn the_view_menu_ticks_the_outline_while_it_is_on() {
+    let item = view_item(gui::keys::ViewAct::OutlineCriticalPath);
+    let ticked = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.get_by_label(&item).accesskit_node().toggled()
+    };
+    let mut h = harness(ready_over("chain"));
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    assert_eq!(ticked(&h), Some(egui::accesskit::Toggled::False));
+    h.get_by_label(&item).click();
+    h.run();
+    assert!(h.state().cp_on, "the item turns the outline on");
+    h.get_by_label("View").click();
+    h.run();
+    assert_eq!(ticked(&h), Some(egui::accesskit::Toggled::True));
+    h.get_by_label(&item).click();
+    h.run();
+    assert!(!h.state().cp_on, "the item turns the outline off again");
+}
+
+/// The Find box names the keys that step through its matches as the View menu shows them.
+#[test]
+fn the_find_box_names_the_keys_that_the_view_menu_shows() {
+    use gui::keys::ViewAct;
+    let keys = format!(
+        "{} / {} cycle",
+        ViewAct::NextMatch.key(),
+        ViewAct::PreviousMatch.key()
+    );
+    let mut app = ready_over("chain");
+    app.find_open = true;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label(&format!("type to match action names; {keys} matches"));
+
+    let app = h.state_mut();
+    app.filter = app.tr.names[app.tr.acts[0].name as usize].clone();
+    app.apply_filter();
+    h.run();
+    h.get_by_label_contains(&format!("Enter jumps to the first, {keys}"));
+}
+
+/// The timeline's keys with what each press could change: three matches of a Find, an action
+/// that was selected before, and a timeline that is zoomed in.
+fn timeline_with_something_for_every_key() -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut h = zoomed_timeline();
+    h.state_mut().match_list = vec![0, 2, 4];
+    h.state_mut().hist.push(3);
+    h.run();
+    h
+}
+
+/// A key that is typed into a box is not also taken by the timeline.
+#[test]
+fn a_key_typed_into_the_find_box_leaves_the_timeline_as_it_is() {
+    let (plain, shift) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
+    let mut h = timeline_with_something_for_every_key();
+    h.get_by_label("View").click();
+    h.run();
+    h.get_by_label_contains("Find action\u{2026} ").click();
+    h.run();
+    assert!(
+        h.ctx.memory(|memory| memory.focused().is_some()),
+        "the Find box has the keyboard"
+    );
+    let before = (timeline_view(&h), h.state().selected);
+    for (modifiers, key) in [
+        (plain, egui::Key::Plus),
+        (plain, egui::Key::Minus),
+        (plain, egui::Key::CloseBracket),
+        (plain, egui::Key::OpenBracket),
+        (plain, egui::Key::F),
+        (shift, egui::Key::F),
+        (plain, egui::Key::C),
+        (plain, egui::Key::N),
+        (shift, egui::Key::N),
+        (plain, egui::Key::Backspace),
+    ] {
+        h.key_press_modifiers(modifiers, key);
+        h.run();
+        assert_eq!(
+            (timeline_view(&h), h.state().selected),
+            before,
+            "{modifiers:?} {key:?}"
+        );
+    }
+}
+
+/// Ctrl or Command with F opens Find. It does not also fit the timeline, as F by itself does.
+#[test]
+fn the_key_for_find_does_not_fit_the_timeline() {
+    for held in [egui::Modifiers::COMMAND, egui::Modifiers::CTRL] {
+        let mut h = zoomed_timeline();
+        let before = timeline_view(&h);
+        h.key_press_modifiers(held, egui::Key::F);
+        h.run();
+        assert!(h.state().find_open, "{held:?} with F opens Find");
+        assert_eq!(timeline_view(&h), before, "{held:?}");
+    }
+}
+
+/// A key with Ctrl or Command asks for something else than the timeline's own. Alt is left
+/// alone.
+#[test]
+fn a_key_with_ctrl_or_command_leaves_the_timeline_as_it_is() {
+    for held in [
+        egui::Modifiers::CTRL,
+        egui::Modifiers::COMMAND,
+        egui::Modifiers::MAC_CMD,
+    ] {
+        let mut h = timeline_with_something_for_every_key();
+        let before = (timeline_view(&h), h.state().selected);
+        for key in [
+            egui::Key::CloseBracket,
+            egui::Key::OpenBracket,
+            egui::Key::C,
+            egui::Key::N,
+            egui::Key::Backspace,
+        ] {
+            h.key_press_modifiers(held, key);
+            h.run();
+            assert_eq!(
+                (timeline_view(&h), h.state().selected),
+                before,
+                "{held:?} {key:?}"
+            );
+        }
+    }
+
+    let mut h = timeline_with_something_for_every_key();
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::N);
+    h.run();
+    assert_eq!(h.state().selected, Some(2), "Alt with N");
+}
+
+/// The View menu's last item closes every popup, as Shift+Esc does.
+#[test]
+fn the_view_menu_closes_every_popup() {
+    let mut h = harness(ready_over("chain"));
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    // Opened under the menu: a popup drawn inside the window lies over the menu bar.
+    h.state_mut().panels.cp = true;
+    h.run();
+    h.get_by_label(&view_item(gui::keys::ViewAct::CloseEveryPopup))
+        .click();
+    h.run();
+    assert!(
+        !h.state().panels.cp,
+        "the Critical Path popup is still open"
+    );
+}
+
+/// The chips on the bar say what is wrong with a capture in a few words each, on a ground that
+/// says how bad it is: a warning's, a plain one, a failure's. A capture with warnings has them
+/// in a strip across the window too, on the ground of a warning.
+#[test]
+fn the_bar_has_a_chip_on_its_own_ground_for_each_thing_wrong_with_the_capture() {
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .health
+        .warnings
+        .push("2 lines of the log could not be read".to_owned());
+    app.gstate = gui::GState::Failed("no such file".to_owned());
+    let mut h = harness_sized(app, egui::vec2(1450.0, 150.0));
+    h.get_by_label("\u{25b2} capture: 2 lines of the log could not be read");
+    let x = [
+        "\u{25b2} 1 warning(s)",
+        "stages 2/3",
+        "graph: failed (no such file)",
+    ]
+    .map(|chip| h.get_by_label(chip).rect().center().x);
+    assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{x:?}");
+    snapshot(&mut h, "bar_chips");
+}
+
+/// Presses the "i" that is about `about`, and checks that words that hold `says` show then,
+/// and did not before.
+fn press_the_i<State>(h: &mut egui_kittest::Harness<'_, State>, about: &str, says: &str) {
+    assert!(
+        h.query_by_label_contains(says).is_none(),
+        "{says} shows before it is asked for"
+    );
+    h.get_by_label(&format!("About {about}")).click();
+    settle(h);
+    h.get_by_label_contains(says);
+}
+
+/// An "i" after a label shows what the label means when it is pressed, until a press elsewhere
+/// or a second press of it.
+#[test]
+fn an_i_beside_a_label_says_what_the_label_means_when_it_is_pressed() {
+    const SAYS: &str =
+        "The sum of what the steps of the path took. It is not the time the command took.";
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(520.0, 150.0))
+        .with_options(snapshot_options())
+        .build_ui(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("Path cost 12 s");
+                gui::widgets::info(ui, "the path cost", SAYS);
+            });
+            ui.add_space(70.0);
+            ui.label("something else");
+        });
+    gui::set_up(&h.ctx);
+    h.run();
+    press_the_i(&mut h, "the path cost", SAYS);
+    snapshot(&mut h, "info_pressed");
+
+    h.get_by_label("something else").click();
+    h.run();
+    assert!(
+        h.query_by_label(SAYS).is_none(),
+        "a press elsewhere takes it away"
+    );
+    press_the_i(&mut h, "the path cost", SAYS);
+    h.get_by_label("About the path cost").click();
+    h.run();
+    assert!(
+        h.query_by_label(SAYS).is_none(),
+        "a second press takes it away"
+    );
+}
+
+/// A window that holds a label and, after it, an "i" that says `says`. Once its state is true
+/// it has a line above them too.
+fn an_i_in_a_window(size: egui::Vec2, says: &'static str) -> egui_kittest::Harness<'static, bool> {
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(size)
+        .build_ui_state(
+            move |ui, line_above: &mut bool| {
+                if *line_above {
+                    ui.label("a line that came later");
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Path cost 12 s");
+                    gui::widgets::info(ui, "the path cost", says);
+                });
+            },
+            false,
+        );
+    gui::set_up(&h.ctx);
+    h.run();
+    h
+}
+
+/// The box of an "i" stays open while the lines above it come and go: the "i" is known by what
+/// it is about, and not by where it is drawn.
+#[test]
+fn the_box_of_an_i_stays_open_while_what_is_above_it_changes() {
+    const SAYS: &str = "The sum of what the steps of the path took.";
+    let mut h = an_i_in_a_window(egui::vec2(520.0, 200.0), SAYS);
+    press_the_i(&mut h, "the path cost", SAYS);
+    for line_above in [true, false] {
+        *h.state_mut() = line_above;
+        h.run();
+        assert_eq!(
+            h.query_by_label("a line that came later").is_some(),
+            line_above
+        );
+        assert!(
+            h.query_by_label(SAYS).is_some(),
+            "the box closed when the line above it {}",
+            if line_above { "came" } else { "went" }
+        );
+    }
+}
+
+/// Two labels about the same thing, in two windows, have a box each.
+#[test]
+fn an_i_about_the_same_thing_in_two_windows_has_a_box_in_each() {
+    const WINDOWS: [(&str, f32, &str); 2] = [
+        ("One", 20.0, "what the first window says"),
+        ("Two", 500.0, "what the second window says"),
+    ];
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1000.0, 300.0))
+        .build_ui(|ui| {
+            for (title, left, says) in WINDOWS {
+                egui::Window::new(title)
+                    .default_pos([left, 20.0])
+                    .show(ui.ctx(), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Path cost 12 s");
+                            gui::widgets::info(ui, "the path cost", says);
+                        });
+                    });
+            }
+        });
+    gui::set_up(&h.ctx);
+    h.run();
+    for (pressed, other) in [(0, 1), (1, 0)] {
+        let mut each: Vec<_> = h.query_all_by_label("About the path cost").collect();
+        each.sort_by(|a, b| a.rect().left().total_cmp(&b.rect().left()));
+        assert_eq!(each.len(), 2, "each window has an \u{201c}i\u{201d}");
+        each[pressed].click();
+        settle(&mut h);
+        h.get_by_label(WINDOWS[pressed].2);
+        assert!(
+            h.query_by_label(WINDOWS[other].2).is_none(),
+            "a press in one window opened the box of the other"
+        );
+    }
+}
+
+/// In a window with less room than the box of an "i" takes, the box is as wide as the window,
+/// and none of it is cut off.
+#[test]
+fn the_box_of_an_i_is_never_wider_than_its_window() {
+    const SAYS: &str = "The sum of what the steps of the path took. It is not the time the \
+                        command took, and it is not what the command would take with one step \
+                        less.";
+    let window = egui::vec2(300.0, 200.0);
+    let mut h = an_i_in_a_window(window, SAYS);
+    press_the_i(&mut h, "the path cost", SAYS);
+    let words = h.get_by_label(SAYS).rect();
+    // the box is the words and a margin around them
+    let margin = egui::Frame::popup(&h.ctx.global_style()).total_margin();
+    let (left, right) = (words.left() - margin.left, words.right() + margin.right);
+    assert!(
+        left >= 0.0 && right <= window.x,
+        "the box is from {left} to {right}, in a window {} wide",
+        window.x
+    );
+    assert!(
+        words.width() > window.x / 2.0,
+        "the box has the room of the window to use, and its words are {} wide",
+        words.width()
+    );
+}
+
+/// A press in another window of the program's takes the box away too. The window with the box
+/// sees no such press: it loses the focus by it.
+#[test]
+fn the_box_of_an_i_goes_when_its_window_loses_the_focus() {
+    const SAYS: &str = "The sum of what the steps of the path took.";
+    let mut h = an_i_in_a_window(egui::vec2(520.0, 200.0), SAYS);
+    press_the_i(&mut h, "the path cost", SAYS);
+    h.event(egui::Event::WindowFocused(false));
+    h.run();
+    assert!(
+        h.query_by_label(SAYS).is_none(),
+        "the box stayed when the focus went to another window"
+    );
+    h.event(egui::Event::WindowFocused(true));
+    h.run();
+    press_the_i(&mut h, "the path cost", SAYS);
+}
+
+/// What used to show only while the pointer rested on a label is said by an "i" beside it.
+#[test]
+fn labels_that_need_explaining_have_an_i_beside_them() {
+    // the Critical Path window: what the path's duration is, and how its time is counted
+    let mut app = ready_over("chain");
+    app.panels.cp = true;
+    let mut h = harness(app);
+    h.run();
+    press_the_i(
+        &mut h,
+        "the path's duration",
+        "Longest weighted chain in the recorded dependency model.",
+    );
+    press_the_i(
+        &mut h,
+        "the path's residual and excess",
+        "Residual is summed after clamping wall minus stage counters",
+    );
+
+    // an action's detail: its stage totals, and the remainder once that piece is pressed
+    let mut h = harness(select_fixture_action("activity", "fallback (rustc)"));
+    h.run();
+    press_the_i(
+        &mut h,
+        "the stage totals",
+        "Counters can overlap and come from different measurement sources.",
+    );
+    // its box lies over the bar below it: a second press takes it away
+    h.get_by_label("About the stage totals").click();
+    h.run();
+    // nearly all of this action's bar is its counter remainder
+    h.get_by_label("Stage totals \u{2014} show stages").click();
+    h.run();
+    h.get_by_label_contains("Counter remainder: wall time not covered by these totals");
+    press_the_i(
+        &mut h,
+        "the counter remainder",
+        retrace::detail::UNACCOUNTED_HELP,
+    );
+}
+
+/// The command profile says what the Buck path cost is when its "i" is pressed.
+#[test]
+fn the_buck_path_cost_has_an_i_beside_it() {
+    use retrace::command_profile::BuckCriticalPath;
+    use retrace::command_profile::CommandProfile;
+    use retrace::command_profile::CriticalPathEntry;
+    let profile = CommandProfile {
+        critical_path: Some(BuckCriticalPath {
+            entries: vec![CriticalPathEntry {
+                duration_us: Some(100),
+                total_us: Some(100),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1100.0, 900.0))
+        .build_ui_state(
+            |ui, (profile, state)| {
+                gui::command_ui::contents(ui, profile, state, None);
+            },
+            (profile, gui::command_ui::State::default()),
+        );
+    gui::set_up(&h.ctx);
+    h.run();
+    h.get_by_label_contains("Buck path cost ");
+    press_the_i(
+        &mut h,
+        "the Buck path cost",
+        "Sum of the reported CriticalPathEntry2 duration weights.",
+    );
+}
+
+/// What each question of the record of commands that counts was asked for at most: the newest
+/// last.
+static LIMITS_ASKED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// A record of commands that keeps how many commands it was asked for, and answers with that
+/// many of the asker's own, up to twelve: the newest first, a minute apart.
+fn record_that_counts(query: &retrace::remote::Query, _: &AtomicBool) -> retrace::remote::Answer {
+    LIMITS_ASKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(query.limit);
+    let commands: Vec<retrace::remote::Command> = (0..query.limit.min(12))
+        .map(|nth| retrace::remote::Command {
+            id: format!("5e6f7a8b-0000-4000-8000-0000000000{nth:02}"),
+            command: "build".to_owned(),
+            args: ["build", "fbcode//counted:target"]
+                .map(str::to_owned)
+                .to_vec(),
+            started: Some(demo_now() - Duration::from_secs(60 * (nth as u64 + 2))),
+            took: Some(Duration::from_secs(10)),
+            outcome: retrace::types::Outcome::Success,
+            host: format!("machine{nth}.example.com"),
+            checkout: "/data/checkout".to_owned(),
+            user: "me".to_owned(),
+            log_bytes: 1024,
+        })
+        .collect();
+    Ok(commands.into())
+}
+
+/// The list asks the record of commands for as many of the person's commands as the settings
+/// say, and for as many of what a search finds. A list that got as many as it asked for says
+/// that these are the newest. Saving another number in the Preferences reads the list again,
+/// as Refresh does, and it then asks for that number: the command it was opened over stays.
+///
+/// The settings are the test's own, and say 10. Those of the process, which no test changes,
+/// say 1,000: a list that went by them, or by no settings, would ask for 1,000.
+#[test]
+fn the_list_asks_for_as_many_commands_as_the_settings_say() {
+    let asked = || {
+        LIMITS_ASKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    };
+    let rows_from_the_record = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.query_all_by_label_contains(": /data/checkout").count()
+    };
+    let checkout = DemoCheckout::new();
+    let ten = "[commands]\nmax_listed = 10\n";
+    let settings = SettingsFile::new(Some(ten));
+    put_in_use(retrace::config::parse(ten).unwrap().0);
+    let mut app = ready_from(&checkout);
+    // popups inside the window: what a popup shows is then the window's to find
+    app.native_popups = false;
+    let mut h = harness(app);
+    settings.used_in(&h.ctx);
+    // Opened once the window is up: the list reads the logs on a thread of its own, which
+    // `settle` waits for.
+    h.state_mut().open.chooser = Some(
+        gui::open::Chooser::at_utc(demo_now())
+            .asking(record_that_counts)
+            .going_by(settings_in_use),
+    );
+    settle(&mut h);
+    assert_eq!(
+        asked(),
+        [10],
+        "as many as the settings say, not the built-in 1,000"
+    );
+    assert_eq!(rows_from_the_record(&h), 10);
+    h.get_by_label_contains("your newest 10 invocations of the last 7 days, on every machine");
+    press_the_i(
+        &mut h,
+        "what a search finds",
+        "The list asks for 10 invocations at most, the newest first",
+    );
+
+    // A search is asked for as many as the list was.
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("counted");
+    settle(&mut h);
+    h.get_by_label_contains("those of your newest 10 invocations that have this text");
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(asked(), [10, 10]);
+    h.get_by_label_contains("the newest 10 found in everyone's invocations of the last 7 days");
+
+    // A save of another number has the list read again, and it asks for the number that the
+    // settings now say. A save of another setting leaves the list as it is.
+    // (opened as the View menu's item opens it: the list is over the menu here)
+    gui::prefs_ui::open(&h.ctx);
+    settle(&mut h);
+    type_in_place(&mut h, "Limit", "5");
+    h.get_by_label("Save").click();
+    settle(&mut h);
+    assert_eq!(
+        settings.text(),
+        "[commands]\nmax_listed = 10\n\n[cache]\nmax_gb = 5.0\n"
+    );
+    assert_eq!(
+        asked(),
+        [10, 10],
+        "another setting is saved, and the list is left as it is"
+    );
+    type_in_place(&mut h, gui::prefs_ui::ASK_FOR, "20");
+    h.get_by_label("Save").click();
+    settle(&mut h);
+    assert_eq!(
+        settings.text(),
+        "[commands]\nmax_listed = 20\n\n[cache]\nmax_gb = 5.0\n"
+    );
+    assert_eq!(settings_in_use().commands.listed(), 20);
+    assert_eq!(
+        asked(),
+        [10, 10, 20],
+        "the list is read again, and asks for as many as the settings say now"
+    );
+    assert_eq!(
+        rows_from_the_record(&h),
+        12,
+        "every command that the record has"
+    );
+
+    // A list that is given no settings goes by those of the process, as a person's does:
+    // 1,000, which no test changes.
+    h.state_mut().open.chooser =
+        Some(gui::open::Chooser::at_utc(demo_now()).asking(record_that_counts));
+    settle(&mut h);
+    assert_eq!(asked(), [10, 10, 20, 1000]);
+    assert_eq!(rows_from_the_record(&h), 12);
+    h.get_by_label_contains("your invocations of the last 7 days, on every machine");
+}
+
+/// The list of commands says what a search finds, and the Local cache popup where the cache
+/// is, each when its "i" is pressed.
+#[test]
+fn the_list_and_the_local_cache_say_more_when_asked() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(made_up_record);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    press_the_i(
+        &mut h,
+        "what a search finds",
+        "A search finds the invocations anyone ran in the last week",
+    );
+
+    let cache = DemoCache::new();
+    let mut h = local_cache_harness(&cache);
+    h.get_by_label("12.2 MiB in 3 commands");
+    press_the_i(
+        &mut h,
+        "where the cache is",
+        &cache.dir.display().to_string(),
+    );
+}
+
+thread_local! {
+    /// The settings that a Preferences window of this thread's test has put in use.
+    static PUT_IN_USE: std::cell::RefCell<Vec<retrace::config::Settings>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps the settings a Preferences window would put in use. A test never puts settings in use
+/// for its process: every window drawn in the process reads them.
+fn put_in_use(settings: retrace::config::Settings) {
+    PUT_IN_USE.with(|kept| kept.borrow_mut().push(settings));
+}
+
+fn settings_put_in_use() -> Vec<retrace::config::Settings> {
+    PUT_IN_USE.with(|kept| kept.borrow().clone())
+}
+
+/// The settings that are in use as this thread's test has it: the last that a Preferences
+/// window put in use, and the built-in ones until then.
+fn settings_in_use() -> retrace::config::Settings {
+    settings_put_in_use()
+        .pop()
+        .unwrap_or_else(retrace::config::Settings::builtin)
+}
+
+/// A settings file of the test's own, in a directory that is removed when this is dropped.
+struct SettingsFile {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl SettingsFile {
+    /// A settings file that holds `text`, or none yet.
+    fn new(text: Option<&str>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "retrace-settings-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        if let Some(text) = text {
+            std::fs::write(&file, text).unwrap();
+        }
+        Self { dir, file }
+    }
+
+    /// Has the Preferences window of `ctx` save to this file and keep what it would put in use.
+    fn used_in(&self, ctx: &egui::Context) {
+        gui::prefs_ui::save_to(
+            ctx,
+            gui::prefs_ui::Target {
+                file: Some(self.file.clone()),
+                in_use: settings_in_use,
+                install: put_in_use,
+            },
+        );
+    }
+
+    fn text(&self) -> String {
+        std::fs::read_to_string(&self.file).unwrap()
+    }
+}
+
+impl Drop for SettingsFile {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+/// A window over the chain fixture with the Preferences window open on `settings`.
+fn preferences_over(
+    app: gui::Ready,
+    settings: &SettingsFile,
+) -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut h = harness(app);
+    settings.used_in(&h.ctx);
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    h.get_by_label(gui::prefs_ui::ITEM).click();
+    h.run();
+    h
+}
+
+fn is_ticked<State>(h: &egui_kittest::Harness<'_, State>, label: &str) -> bool {
+    h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+}
+
+fn is_offered(h: &egui_kittest::Harness<'_, gui::Ready>, label: &str) -> bool {
+    !h.get_by_label(label).accesskit_node().is_disabled()
+}
+
+/// Types `text` in the box named `label`, in place of what is in it.
+fn type_in_place(h: &mut egui_kittest::Harness<'_, gui::Ready>, label: &str, text: &str) {
+    h.get_by_label(label).focus();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_label(label).type_text(text);
+    h.run();
+}
+
+const FOR_COLOR_VISION: &str = "For color vision deficiency";
+const IN_FLIGHT_STRIP: &str = "In-flight strip under the ruler";
+const LANE_GUTTER: &str = "Lane gutter, the numbered column at the left";
+const POPUPS_INSIDE: &str = "Inside the main window";
+
+/// The Preferences window opens from the View menu on what the settings file says.
+#[test]
+fn the_preferences_window_shows_what_the_settings_file_says() {
+    let settings = SettingsFile::new(Some(
+        "[colors]\nscheme = \"color-vision-deficiency\"\n[appearance]\nrow_height = 20.0\n\
+         lane_gutter = false\n[cache]\nmax_gb = 2.5\n",
+    ));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    assert!(gui::prefs_ui::is_open(&h.ctx));
+    assert!(is_ticked(&h, FOR_COLOR_VISION));
+    assert!(!is_ticked(&h, "Built-in"));
+    assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("20"));
+    assert_eq!(h.get_by_label("Limit").value().as_deref(), Some("2.5"));
+    // the file does not say how many commands are listed: as many as the list asks for then
+    assert_eq!(
+        h.get_by_label(gui::prefs_ui::ASK_FOR).value().as_deref(),
+        Some("1000")
+    );
+    assert!(is_ticked(&h, IN_FLIGHT_STRIP));
+    assert!(!is_ticked(&h, LANE_GUTTER));
+    // the file does not say where popups go, so they are windows of their own
+    assert!(!is_ticked(&h, POPUPS_INSIDE));
+    // nothing differs from the file yet
+    assert!(!is_offered(&h, "Save"));
+    assert!(!is_offered(&h, "Undo changes"));
+    h.get_by_label("Save writes to the settings file.");
+    snapshot(&mut h, "preferences");
+    // where the file is differs from machine to machine: it is said when it is asked for
+    press_the_i(
+        &mut h,
+        "where the settings file is",
+        &settings.file.display().to_string(),
+    );
+}
+
+/// A save writes the lines that changed, puts the file's settings in use, and the window takes
+/// up what changed.
+#[test]
+fn saving_preferences_writes_the_file_and_puts_the_settings_in_use() {
+    let settings = SettingsFile::new(Some("# mine\n[appearance]\nrow_height = 12.0 # tall\n"));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    let overview = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.state().minimap.as_ref().map(egui::TextureHandle::id)
+    };
+    let overview_before = overview(&h);
+    assert!(overview_before.is_some());
+    assert!(h.state().show_gutter);
+
+    type_in_place(&mut h, "Row height", "20");
+    h.get_by_label(LANE_GUTTER).click();
+    h.get_by_label(FOR_COLOR_VISION).click();
+    h.run();
+    assert!(is_offered(&h, "Save"));
+    assert!(
+        settings_put_in_use().is_empty(),
+        "nothing is in use before a save"
+    );
+    h.get_by_label("Save").click();
+    h.run();
+
+    assert_eq!(
+        settings.text(),
+        "# mine\n[appearance]\nrow_height = 20.0 # tall\nlane_gutter = false\n\n[colors]\n\
+         scheme = \"color-vision-deficiency\"\n"
+    );
+    let in_use = settings_put_in_use();
+    assert_eq!(in_use.len(), 1);
+    assert_eq!(
+        in_use[0].scheme,
+        retrace::config::Scheme::ColorVisionDeficiency
+    );
+    assert_eq!(in_use[0].appearance.row_height, Some(20.0));
+    assert_eq!(in_use[0].appearance.lane_gutter, Some(false));
+    assert_eq!(in_use[0].source.as_deref(), Some(settings.file.as_path()));
+
+    // the window takes up what the save changed
+    assert_eq!(h.state().row_h, 20.0);
+    assert!(!h.state().show_gutter);
+    assert!(h.state().show_conc, "what was not changed stays");
+    assert_ne!(
+        overview(&h),
+        overview_before,
+        "the overview is to be drawn again in the scheme's colors"
+    );
+    h.get_by_label("Saved, and in use from now on.");
+    assert!(
+        !is_offered(&h, "Save"),
+        "the file now says what the window shows"
+    );
+    assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("20"));
+}
+
+/// A settings file may also call the scheme `colorblind`. The window shows the scheme, and a
+/// save that does not change the scheme leaves the file calling it that.
+#[test]
+fn a_settings_file_that_calls_the_scheme_colorblind_is_left_to_say_so() {
+    let settings = SettingsFile::new(Some(
+        "[colors]\nscheme = \"colorblind\" # mine\n[appearance]\nrow_height = 12.0\n",
+    ));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    assert!(is_ticked(&h, FOR_COLOR_VISION));
+    assert!(!is_ticked(&h, "Built-in"));
+    assert!(
+        !is_offered(&h, "Save"),
+        "the window shows what the file says, so there is nothing to save"
+    );
+
+    type_in_place(&mut h, "Row height", "20");
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(
+        settings.text(),
+        "[colors]\nscheme = \"colorblind\" # mine\n[appearance]\nrow_height = 20.0\n"
+    );
+    let in_use = settings_put_in_use();
+    assert_eq!(in_use.len(), 1);
+    assert_eq!(
+        in_use[0].scheme,
+        retrace::config::Scheme::ColorVisionDeficiency
+    );
+    assert!(is_ticked(&h, FOR_COLOR_VISION));
+
+    // a scheme that is changed is written by its name
+    h.get_by_label("Built-in").click();
+    h.run();
+    h.get_by_label("Save").click();
+    h.run();
+    h.get_by_label(FOR_COLOR_VISION).click();
+    h.run();
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(
+        settings.text(),
+        "[colors]\nscheme = \"color-vision-deficiency\" # mine\n[appearance]\n\
+         row_height = 20.0\n"
+    );
+}
+
+/// A setting that a save leaves alone stays as it is in the window: a row height set with the
+/// keys is not put back because the cache limit was saved.
+#[test]
+fn a_save_leaves_what_it_did_not_change_as_it_is_in_the_window() {
+    let settings = SettingsFile::new(None);
+    let mut app = ready_over("chain");
+    app.row_h = 30.0;
+    app.native_popups = false;
+    let mut h = preferences_over(app, &settings);
+    h.get_by_label("Save makes the settings file.");
+    type_in_place(&mut h, "Limit", "5");
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(settings.text(), "[cache]\nmax_gb = 5.0\n");
+    assert_eq!(settings_put_in_use()[0].cache.max_gb, Some(5.0));
+    assert_eq!(h.state().row_h, 30.0);
+    assert!(!h.state().native_popups);
+    h.get_by_label("Save writes to the settings file.");
+
+    // popups, which the file says the other way round
+    h.get_by_label(POPUPS_INSIDE).click();
+    h.run();
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(
+        settings.text(),
+        "[cache]\nmax_gb = 5.0\n\n[behavior]\nnative_popups = false\n"
+    );
+    assert!(!h.state().native_popups);
+    assert_eq!(settings_put_in_use().len(), 2);
+}
+
+/// What a window takes up of a save, setting by setting: only what the save changed.
+#[test]
+fn a_window_takes_up_only_what_a_save_changed() {
+    use retrace::prefs::Prefs;
+    let before = Prefs::of(&retrace::config::Settings::builtin());
+    let take_up = |now: Prefs| {
+        let mut app = ready_over("chain");
+        // as a person left the window: not as the settings file has it
+        app.row_h = 30.0;
+        app.show_conc = false;
+        app.show_gutter = false;
+        app.native_popups = false;
+        app.take_up(&gui::prefs_ui::Applied {
+            before,
+            now,
+            recolored: false,
+        });
+        (app.row_h, app.show_conc, app.show_gutter, app.native_popups)
+    };
+    let untouched = (30.0, false, false, false);
+    assert_eq!(take_up(before), untouched);
+    assert_eq!(
+        take_up(Prefs {
+            row_height: 20.0,
+            ..before
+        }),
+        (20.0, false, false, false)
+    );
+    // the file's settings are taken up, whichever way they changed
+    let off = Prefs {
+        concurrency_strip: false,
+        lane_gutter: false,
+        popups_inside: true,
+        ..before
+    };
+    assert_eq!(take_up(off), untouched);
+    // and back: each is taken up from a window that has it the other way
+    let mut app = ready_over("chain");
+    app.show_conc = false;
+    app.show_gutter = false;
+    app.native_popups = false;
+    app.take_up(&gui::prefs_ui::Applied {
+        before: off,
+        now: before,
+        recolored: false,
+    });
+    assert!(app.show_conc, "the in-flight strip is drawn again");
+    assert!(app.show_gutter, "the lane gutter is drawn again");
+    assert!(app.native_popups, "popups are windows of their own again");
+    // one of them alone
+    let mut app = ready_over("chain");
+    app.take_up(&gui::prefs_ui::Applied {
+        before,
+        now: Prefs {
+            concurrency_strip: false,
+            ..before
+        },
+        recolored: false,
+    });
+    assert!(!app.show_conc && app.show_gutter);
+    let mut app = ready_over("chain");
+    app.take_up(&gui::prefs_ui::Applied {
+        before,
+        now: Prefs {
+            lane_gutter: false,
+            ..before
+        },
+        recolored: false,
+    });
+    assert!(app.show_conc && !app.show_gutter);
+    assert_eq!(
+        take_up(Prefs {
+            cache_max_gb: 5.0,
+            max_listed: 250,
+            scheme: retrace::config::Scheme::ColorVisionDeficiency,
+            ..before
+        }),
+        untouched
+    );
+}
+
+/// The settings file can say more than is in use: another retrace saved to it, or it was
+/// changed by hand. A save puts all it says in use, and the window takes up all of that, and
+/// not only what was changed in the Preferences window.
+#[test]
+fn a_save_takes_up_what_the_file_says_that_was_not_in_use() {
+    let settings = SettingsFile::new(Some(
+        "[appearance]\nrow_height = 20.0\n[colors.class]\nobject = \"#ff0000\"\n",
+    ));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    let overview = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.state().minimap.as_ref().map(egui::TextureHandle::id)
+    };
+    let overview_before = overview(&h);
+    assert!(overview_before.is_some());
+    assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("20"));
+    assert_eq!(h.state().row_h, 11.0, "what the file says is not in use");
+
+    type_in_place(&mut h, "Limit", "5");
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(settings_put_in_use().len(), 1);
+    assert_eq!(h.state().row_h, 20.0, "the file's row height is in use now");
+    assert_ne!(
+        overview(&h),
+        overview_before,
+        "the overview is to be drawn again: a class has another color, in the same scheme"
+    );
+
+    // a second save finds all of that in use, and changes the limit alone
+    h.state_mut().row_h = 30.0;
+    let overview_then = overview(&h);
+    type_in_place(&mut h, "Limit", "6");
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(settings_put_in_use().len(), 2);
+    assert_eq!(h.state().row_h, 30.0);
+    assert_eq!(overview(&h), overview_then);
+}
+
+/// A saved row height leaves the lane that is at the top of the view at its top: the person
+/// goes on looking at the lanes they were looking at.
+#[test]
+fn a_saved_row_height_keeps_the_place_in_the_lanes() {
+    use retrace::prefs::Prefs;
+    let before = Prefs::of(&retrace::config::Settings::builtin());
+    let mut app = ready_over("chain");
+    // lane 40 is at the top of the view, in rows that the keys made lower than the file's
+    app.row_h = 10.0;
+    app.scroll = 400.0;
+    app.take_up(&gui::prefs_ui::Applied {
+        before,
+        now: Prefs {
+            row_height: 20.0,
+            ..before
+        },
+        recolored: false,
+    });
+    assert_eq!(app.row_h, 20.0);
+    assert_eq!(app.scroll, 800.0, "lane 40 is still at the top");
+
+    // a save of something else leaves the place as it is
+    app.take_up(&gui::prefs_ui::Applied {
+        before,
+        now: Prefs {
+            cache_max_gb: 5.0,
+            ..before
+        },
+        recolored: false,
+    });
+    assert_eq!((app.row_h, app.scroll), (20.0, 800.0));
+}
+
+/// With the window open, the View menu's item leaves it as it is: what was typed and not yet
+/// saved is still there.
+#[test]
+fn the_menu_item_leaves_an_open_preferences_window_as_it_is() {
+    let settings = SettingsFile::new(None);
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    type_in_place(&mut h, "Row height", "20");
+    h.get_by_label(LANE_GUTTER).click();
+    h.run();
+    // the window lies over the menu bar here, so the menu is opened as a screen reader
+    // opens it
+    h.get_by_label("View").click_accesskit();
+    h.run();
+    h.get_by_label(gui::prefs_ui::ITEM).click();
+    h.run();
+    assert!(gui::prefs_ui::is_open(&h.ctx));
+    assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("20"));
+    assert!(!is_ticked(&h, LANE_GUTTER));
+    assert!(is_offered(&h, "Save"));
+}
+
+/// A number that cannot be is said under the buttons, and is not saved.
+#[test]
+fn a_number_that_cannot_be_a_setting_is_said_and_not_saved() {
+    let text = "[appearance]\nrow_height = 12.0\n";
+    let settings = SettingsFile::new(Some(text));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    for (typed, said) in [
+        ("100", "The row height is a number from 3 to 48."),
+        ("2.9", "The row height is a number from 3 to 48."),
+        ("tall", "The row height is a number from 3 to 48."),
+        ("", "The row height is a number from 3 to 48."),
+        (
+            "12,5",
+            "The row height is a number from 3 to 48. It is written without a comma: 2.5 for two \
+             and a half.",
+        ),
+    ] {
+        type_in_place(&mut h, "Row height", typed);
+        h.get_by_label(said);
+        assert!(!is_offered(&h, "Save"), "{typed}");
+    }
+    type_in_place(&mut h, "Row height", "48");
+    assert!(is_offered(&h, "Save"));
+    for typed in ["-1", "inf", "lots"] {
+        type_in_place(&mut h, "Limit", typed);
+        h.get_by_label("The cache limit is a number of GiB, 0 or more.");
+        assert!(!is_offered(&h, "Save"), "{typed}");
+    }
+    type_in_place(&mut h, "Limit", "2,5");
+    h.get_by_label(
+        "The cache limit is a number of GiB, 0 or more. It is written without a comma: 2.5 for \
+         two and a half.",
+    );
+    assert!(!is_offered(&h, "Save"));
+    type_in_place(&mut h, "Limit", "0");
+    assert!(is_offered(&h, "Save"));
+    for typed in ["9", "5001", "0", "-3", "2.5", "many", "", "1,00", "5,001"] {
+        type_in_place(&mut h, gui::prefs_ui::ASK_FOR, typed);
+        h.get_by_label("The most commands to ask for is a whole number from 10 to 5000.");
+        assert!(!is_offered(&h, "Save"), "{typed}");
+    }
+    // with its comma too, as the list itself writes the number
+    for typed in ["10", "5000", "1,000", "5,000"] {
+        type_in_place(&mut h, gui::prefs_ui::ASK_FOR, typed);
+        assert!(is_offered(&h, "Save"), "{typed}");
+    }
+    assert_eq!(settings.text(), text);
+    assert!(settings_put_in_use().is_empty());
+}
+
+/// A limit typed as "-0" is 0, which is no limit: it is written as 0 and shown as 0.
+#[test]
+fn a_limit_of_minus_zero_is_saved_as_zero() {
+    let settings = SettingsFile::new(Some("[cache]\nmax_gb = 5\n"));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    type_in_place(&mut h, "Limit", "-0");
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(settings.text(), "[cache]\nmax_gb = 0.0\n");
+    assert_eq!(h.get_by_label("Limit").value().as_deref(), Some("0"));
+    h.get_by_label("Saved, and in use from now on.");
+}
+
+/// Undo changes shows again what the file says, and what a save came to is said only until a
+/// setting is changed again.
+#[test]
+fn undo_changes_shows_again_what_the_settings_file_says() {
+    let settings = SettingsFile::new(None);
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    h.get_by_label(LANE_GUTTER).click();
+    type_in_place(&mut h, "Row height", "20");
+    assert!(is_offered(&h, "Undo changes"));
+    h.get_by_label("Undo changes").click();
+    h.run();
+    assert!(is_ticked(&h, LANE_GUTTER));
+    assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("11"));
+    assert!(!is_offered(&h, "Save"));
+    assert!(!settings.file.exists());
+
+    h.get_by_label(LANE_GUTTER).click();
+    h.run();
+    h.get_by_label("Save").click();
+    h.run();
+    h.get_by_label("Saved, and in use from now on.");
+    h.get_by_label(LANE_GUTTER).click();
+    h.run();
+    assert!(
+        h.query_by_label("Saved, and in use from now on.").is_none(),
+        "the window no longer shows what was saved"
+    );
+}
+
+/// A settings file that has an error is shown as one, and nothing can be set over it.
+#[test]
+fn a_settings_file_with_an_error_cannot_be_saved_over() {
+    let text = "[appearance\nrow_height = 12.0\n";
+    let settings = SettingsFile::new(Some(text));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    // where the error is, on one line
+    h.get_by_label(
+        "The settings file has an error, so it is left as it is: TOML parse error at line 1, \
+         column 12. Put that right, or remove the file, and open Preferences again.",
+    );
+    for control in [
+        "Built-in",
+        "Row height",
+        LANE_GUTTER,
+        "Limit",
+        "Save",
+        "Undo changes",
+    ] {
+        assert!(!is_offered(&h, control), "{control}");
+    }
+    assert_eq!(settings.text(), text);
+    // why comes first: all the window has under it is greyed
+    let why = h
+        .get_by_label_contains("The settings file has an error")
+        .rect();
+    assert!(why.bottom() <= h.get_by_label("Colors").rect().top());
+    // the window opens taller by the room that takes: its last line is in view all the same
+    let window = h
+        .ctx
+        .memory(|memory| memory.area_rect(egui::Id::new(("popup", gui::prefs_ui::TITLE))))
+        .expect("the Preferences window");
+    let inside = window.bottom() - f32::from(h.ctx.global_style().spacing.window_margin.bottom);
+    let last = h.get_by_label("Undo changes").rect();
+    assert!(
+        last.bottom() <= inside,
+        "the buttons are cut off by the end of the window: {last:?} in {window:?}"
+    );
+    h.remove_cursor();
+    h.run();
+    snapshot(&mut h, "preferences_file_with_an_error");
+}
+
+/// A settings file that cannot be read at all is said to be that, and not to have an error.
+#[test]
+fn a_settings_file_that_cannot_be_read_is_said_to_be_that() {
+    let settings = SettingsFile::new(None);
+    std::fs::write(&settings.file, [b'[', 0xff, 0xfe, b']']).unwrap();
+    let h = preferences_over(ready_over("chain"), &settings);
+    h.get_by_label(
+        "The settings file cannot be read, so it is left as it is: it holds something that is \
+         not text. Put that right, or remove the file, and open Preferences again.",
+    );
+    assert!(!is_offered(&h, "Row height"));
+    assert!(!is_offered(&h, "Save"));
+}
+
+/// A settings file that is read-only is left as it is, and the window says why.
+#[test]
+fn a_read_only_settings_file_is_left_alone_and_the_window_says_why() {
+    let text = "[cache]\nmax_gb = 5\n";
+    let settings = SettingsFile::new(Some(text));
+    let mut read_only = std::fs::metadata(&settings.file).unwrap().permissions();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&settings.file, read_only).unwrap();
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    type_in_place(&mut h, "Limit", "6");
+    h.get_by_label("Save").click();
+    h.run();
+    h.get_by_label(&format!(
+        "The settings file could not be written: {}: it is read-only.",
+        settings.file.display()
+    ));
+    assert_eq!(settings.text(), text);
+    assert!(settings_put_in_use().is_empty());
+    assert!(
+        is_offered(&h, "Save"),
+        "what was asked is still there to save"
+    );
+}
+
+/// A settings file that says what this retrace does not use is not a file with an error. The
+/// window shows what the rest of the file says and takes changes, says each thing that is not
+/// used, and a save leaves those lines as they are. Where the file gives a setting a number
+/// that the setting cannot take, the window says so and shows the built-in number.
+#[test]
+fn the_preferences_say_what_the_settings_file_says_that_is_not_used() {
+    let text = "[cache]\nmax_gb = 40\n[later]\nmost = 250\n[commands]\nmax_listed = 7\n";
+    let later = "this retrace knows no section `[later]` (it knows the sections colors, \
+                 appearance, behavior, links, cache, commands), so it is not used";
+    let seven = "[commands] max_listed: 7 is outside 10 to 5000, so it is not used";
+    let settings = SettingsFile::new(Some(text));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    h.get_by_label(gui::prefs_ui::NOT_USED);
+    h.get_by_label(later);
+    h.get_by_label(seven);
+    assert_eq!(h.get_by_label("Limit").value().as_deref(), Some("40"));
+    assert_eq!(
+        h.get_by_label(gui::prefs_ui::ASK_FOR).value().as_deref(),
+        Some("1000"),
+        "the built-in number, in place of one that is not used"
+    );
+    for control in ["Built-in", "Row height", "Limit", gui::prefs_ui::ASK_FOR] {
+        assert!(is_offered(&h, control), "{control}");
+    }
+    h.event(egui::Event::PointerGone);
+    h.run();
+    snapshot(&mut h, "preferences_not_used");
+
+    type_in_place(&mut h, gui::prefs_ui::ASK_FOR, "2,500");
+    h.get_by_label("Save").click();
+    h.run();
+    h.get_by_label("Saved, and in use from now on.");
+    assert_eq!(
+        settings.text(),
+        "[cache]\nmax_gb = 40\n[later]\nmost = 250\n[commands]\nmax_listed = 2500\n",
+        "the section that is not used is as it was"
+    );
+    let in_use = settings_in_use();
+    assert_eq!(in_use.cache.max_gb, Some(40.0));
+    assert_eq!(in_use.commands.listed(), 2500);
+    assert_eq!(
+        h.get_by_label(gui::prefs_ui::ASK_FOR).value().as_deref(),
+        Some("2500")
+    );
+    h.get_by_label(later);
+    assert!(
+        h.query_by_label(seven).is_none(),
+        "the file's number is one that the setting takes now"
+    );
+}
+
+/// With nothing in the settings file that is not used, the window has no line about it.
+#[test]
+fn the_preferences_say_nothing_of_a_settings_file_that_is_used_whole() {
+    let settings = SettingsFile::new(Some("[cache]\nmax_gb = 40\n"));
+    let h = preferences_over(ready_over("chain"), &settings);
+    assert_eq!(h.get_by_label("Limit").value().as_deref(), Some("40"));
+    assert!(h.query_by_label(gui::prefs_ui::NOT_USED).is_none());
+}
+
+/// A file that the change cannot safely be made to is left as it is, and the window says what
+/// to set by hand.
+#[test]
+fn a_save_that_cannot_be_made_says_what_to_set_by_hand() {
+    let text = "appearance = { row_height = 12.0 }\n";
+    let settings = SettingsFile::new(Some(text));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("12"));
+    type_in_place(&mut h, "Row height", "20");
+    h.get_by_label("Save").click();
+    h.run();
+    h.get_by_label(
+        "The settings file is written in a way that cannot be changed safely from here, so it \
+         is left as it is. To make the change, edit it by hand:\nIt already sets row_height of \
+         appearance, where this window cannot reach it. Change it there to 20.0.",
+    );
+    // all of it is in view, though it is longer than the window was made for
+    let said = h.get_by_label_contains("To make the change").rect();
+    let window = h
+        .get_by_role_and_label(egui::accesskit::Role::Window, gui::prefs_ui::TITLE)
+        .rect();
+    assert!(
+        window.contains_rect(said),
+        "{said:?} is not all in {window:?}"
+    );
+    assert_eq!(settings.text(), text);
+    assert!(settings_put_in_use().is_empty());
+    assert_eq!(
+        h.state().row_h,
+        11.0,
+        "the window keeps the row height it has"
+    );
+    assert!(
+        is_offered(&h, "Save"),
+        "what was asked is still there to save"
+    );
+}
+
+/// Shift+Esc closes the Preferences window with the other popups.
+#[test]
+fn shift_escape_closes_the_preferences_window() {
+    let settings = SettingsFile::new(None);
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    assert!(gui::prefs_ui::is_open(&h.ctx));
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    assert!(!gui::prefs_ui::is_open(&h.ctx));
+    assert!(h.query_by_label("Row height").is_none());
+}
+
+/// The window with no command has the Preferences window too, under the same menu.
+#[test]
+fn the_window_with_no_command_has_the_preferences_window() {
+    let settings = SettingsFile::new(None);
+    let checkout = DemoCheckout::new();
+    // tall enough for the whole Preferences window: a click on what is off the screen does
+    // nothing
+    let mut h = empty_window_harness_sized(
+        gui::open::Chooser::at_utc(demo_now()),
+        checkout.root.clone(),
+        None,
+        egui::vec2(1100.0, 800.0),
+    );
+    settings.used_in(&h.ctx);
+    settle(&mut h);
+    h.get_by_label("View").click();
+    settle(&mut h);
+    h.get_by_label(gui::prefs_ui::ITEM).click();
+    settle(&mut h);
+    assert!(gui::prefs_ui::is_open(&h.ctx));
+    h.get_by_label(FOR_COLOR_VISION).click();
+    settle(&mut h);
+    h.get_by_label("Save").click();
+    settle(&mut h);
+    assert_eq!(
+        settings.text(),
+        "[colors]\nscheme = \"color-vision-deficiency\"\n"
+    );
+    let in_use = settings_put_in_use();
+    assert_eq!(in_use.len(), 1);
+    assert_eq!(
+        in_use[0].scheme,
+        retrace::config::Scheme::ColorVisionDeficiency
+    );
+    h.get_by_label("Saved, and in use from now on.");
+
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    settle(&mut h);
+    assert!(!gui::prefs_ui::is_open(&h.ctx));
+}
+
+/// Gives the fixture's run the name of the machine it ran on, as the trace of a real build has.
+fn name_the_build_machine(app: &mut gui::Ready, machine: &str) {
+    let tr = Arc::get_mut(&mut app.tr).expect("nothing else holds the trace yet");
+    let run = tr
+        .run_ids
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "aaaa-bbbb".to_owned());
+    match tr.runs.iter_mut().find(|info| info.run == run) {
+        Some(info) => info.hostname = Some(machine.to_owned()),
+        None => tr.runs.push(retrace::types::RunInfo {
+            run,
+            hostname: Some(machine.to_owned()),
+            ..Default::default()
+        }),
+    }
+}
+
+/// The composition bar under the critical path zooms under the wheel as the strip of steps
+/// does, names a piece once it is wide enough to hold the name, and shows the piece's box when
+/// it is pointed at.
+#[test]
+fn the_composition_bar_zooms_names_and_explains_its_pieces() {
+    // chain fixture: its critical path is 16% RE queue and 83% execution
+    let mut app = ready_over("chain");
+    name_the_build_machine(&mut app, "my-laptop");
+    app.panels.cp = true;
+    let mut h = harness(app);
+    h.run();
+    let bar = h
+        .get_by_label("Counter composition of the critical path")
+        .rect();
+    assert!(
+        h.state().cp_shares_view.vw.is_none(),
+        "the bar should start out with all of it in view"
+    );
+
+    let over_execution = egui::pos2(bar.left() + bar.width() * 0.6, bar.center().y);
+    h.event(egui::Event::PointerMoved(over_execution));
+    // a tooltip comes up a few frames after the pointer stops
+    h.run_steps(10);
+    // The box of the piece: what it is, then its time by where the path's steps ran.
+    h.get_by_label("Execution: 4.9 ms (83% of this bar)");
+    h.get_by_label("Running each step's command.");
+    h.get_by_label("Where the step ran");
+    h.get_by_label("On RE workers");
+    // the machine by its name, which the trace gives
+    h.get_by_label("On my-laptop");
+    // The fixture's log has no CPU time, and each line says so.
+    assert_eq!(h.query_all_by_label("not recorded").count(), 2);
+    h.get_by_label_contains("Longest: ");
+    // How the bar is moved is said in the line above it, and not in the box.
+    h.get_by_label_contains("Wheel or pinch to zoom, drag to pan, double-click to fit.");
+    assert!(h.query_by_label_contains("measured by").is_none());
+
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 600.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(10);
+    let zoomed = h
+        .state()
+        .cp_shares_view
+        .vw
+        .expect("the wheel over the bar should zoom it");
+    assert!(
+        zoomed < 5_850.0,
+        "the view should hold less than the whole 5.85 ms path, not {zoomed}"
+    );
+    snapshot(&mut h, "cp_shares_zoomed");
+}
+
+/// A directory laid out as the local cache is, with three commands in it. Removed when dropped.
+struct DemoCache {
+    dir: PathBuf,
+}
+
+const CACHED_BUILD: &str = "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83";
+const CACHED_TEST: &str = "9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94";
+const CACHED_OLD: &str = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+
+impl DemoCache {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "retrace-demo-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = Self { dir };
+        // sizes, and times fixed against `demo_now`, so the popup draws the same on every run
+        let day = 24 * 3600;
+        cache.command(
+            CACHED_BUILD,
+            // as in real traces: the program by its path, and options before the subcommand
+            Some(&[
+                "/usr/local/bin/buck2",
+                "--agent-context",
+                "reason=demo",
+                "build",
+                "--show-output",
+                "@fbcode//mode/opt",
+                "fbcode//demo:lib",
+            ]),
+            3 << 20,
+            2 * 3600,
+        );
+        cache.command(
+            CACHED_TEST,
+            Some(&["buck2", "test", "fbcode//demo:lib-unittest"]),
+            200 << 10,
+            3 * day,
+        );
+        cache.command(CACHED_OLD, None, 9 << 20, 60 * day);
+        cache
+    }
+
+    /// A command of `bytes` bytes in all, last written `age` seconds before [`demo_now`].
+    fn command(&self, id: &str, args: Option<&[&str]>, bytes: usize, age: u64) {
+        let header = match args {
+            Some(args) => {
+                // none of the arguments needs escaping
+                let argv: Vec<String> = args.iter().map(|arg| format!("\"{arg}\"")).collect();
+                format!(
+                    "[\n{{\"args\":{{\"argv\":[{}],\"run\":\"{id}\"}},\"name\":\"run_start\"}},\n",
+                    argv.join(",")
+                )
+            }
+            None => "not a trace\n".to_owned(),
+        };
+        let trace = format!("{header}{}", " ".repeat(bytes / 2 - header.len()));
+        for (name, contents) in [
+            ("-trace.json", trace.into_bytes()),
+            ("-graph.json", vec![b' '; bytes / 2 - 64]),
+            ("-ingest-cache.json", vec![b' '; 64]),
+            ("-ingest.lock", Vec::new()),
+        ] {
+            let path = self.dir.join(format!("{id}{name}"));
+            std::fs::write(&path, contents).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(demo_now() - Duration::from_secs(age))
+                .unwrap();
+        }
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.dir.join(format!("{id}-trace.json")).exists()
+    }
+}
+
+impl Drop for DemoCache {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+/// A harness over a build with the Local cache popup open over it on `cache`, as Open → Local
+/// cache… leaves it.
+fn local_cache_harness(cache: &DemoCache) -> egui_kittest::Harness<'static, gui::Ready> {
+    local_cache_harness_over(ready(), cache)
+}
+
+/// [`local_cache_harness`], over the build `app` has on screen.
+fn local_cache_harness_over(
+    mut app: gui::Ready,
+    cache: &DemoCache,
+) -> egui_kittest::Harness<'static, gui::Ready> {
+    app.open.cache_dir = Some(cache.dir.clone());
+    let mut h = harness(app);
+    assert!(h.state().open.cache.is_none());
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    h.run();
+    h.get_by_label("Local cache\u{2026}").click();
+    // the popup has a worker thread list the cache, and asks for frames until that is in
+    settle(&mut h);
+    assert!(
+        h.state().open.cache.is_some(),
+        "the Local cache item of the Open menu should open the popup"
+    );
+    // the popup the menu opened tells ages by this machine's clock, and a picture needs a fixed one
+    h.state_mut().open.cache = Some(gui::cache_ui::CacheView::open_at(
+        cache.dir.clone(),
+        Some(demo_now()),
+    ));
+    settle(&mut h);
+    h
+}
+
+/// Open → Local cache… lists what the cache holds, largest first, and Remove takes one command
+/// out of it.
+#[test]
+fn the_local_cache_popup_lists_the_cache_and_removes_a_command() {
+    let cache = DemoCache::new();
+    let mut h = local_cache_harness(&cache);
+    h.get_by_label("12.2 MiB in 3 commands");
+    h.get_by_label("build fbcode//demo:lib");
+    h.get_by_label("command line not recorded");
+    // the pointer is drawn where the menu item was clicked, which is on top of the list
+    h.event(egui::Event::PointerMoved(egui::pos2(700.0, 300.0)));
+    h.run();
+    snapshot(&mut h, "local_cache");
+
+    h.get_by_label(&format!("Remove {CACHED_OLD}")).click();
+    settle(&mut h);
+    assert!(!cache.has(CACHED_OLD), "the command's files should be gone");
+    assert!(cache.has(CACHED_BUILD) && cache.has(CACHED_TEST));
+    h.get_by_label("3.2 MiB in 2 commands");
+    h.get_by_label_contains("9.0 MiB");
+
+    // Another retrace can take a command out of the cache while the popup still lists it.
+    for file in [
+        "-trace.json",
+        "-graph.json",
+        "-ingest-cache.json",
+        "-ingest.lock",
+    ] {
+        std::fs::remove_file(cache.dir.join(format!("{CACHED_TEST}{file}"))).unwrap();
+    }
+    h.get_by_label(&format!("Remove {CACHED_TEST}")).click();
+    settle(&mut h);
+    h.get_by_label(&format!("{CACHED_TEST} was no longer in the cache."));
+    h.get_by_label("3.0 MiB in 1 command");
+
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(
+        h.state().open.cache.is_none(),
+        "Escape should close the popup"
+    );
+}
+
+/// Open in a row asks the window for that command as the cache holds it, so that whoever is
+/// clearing the cache out can see what it is. The popup stays, for the next one.
+#[test]
+fn the_local_cache_popup_opens_a_command_to_show_what_it_is() {
+    let cache = DemoCache::new();
+    let mut h = local_cache_harness(&cache);
+    assert!(h.state().open.req.is_none());
+    h.get_by_label(&format!("Open {CACHED_TEST}")).click();
+    h.run();
+    let trace = cache.dir.join(format!("{CACHED_TEST}-trace.json"));
+    assert!(
+        matches!(&h.state().open.req, Some(gui::open::Request::Trace(path)) if *path == trace),
+        "Open should ask for the trace the cache holds, with nothing converted or fetched"
+    );
+    assert!(
+        h.state().open.cache.is_some(),
+        "the popup should stay open: the next command is looked at from it"
+    );
+
+    // A command the cache has no trace of is opened by its Command ID.
+    h.state_mut().open.req = None;
+    std::fs::remove_file(cache.dir.join(format!("{CACHED_OLD}-trace.json"))).unwrap();
+    h.get_by_label(&format!("Open {CACHED_OLD}")).click();
+    h.run();
+    assert!(
+        matches!(
+            &h.state().open.req,
+            Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(id), _))
+                if id == CACHED_OLD
+        ),
+        "with no trace in the cache the command is opened by its Command ID"
+    );
+}
+
+/// The command the window shows is one of the cache's when it was opened by its Command ID. It
+/// is not opened over itself.
+#[test]
+fn the_local_cache_popup_does_not_open_the_command_on_screen_over_itself() {
+    let cache = DemoCache::new();
+    let mut app = ready();
+    let on_screen = cache.dir.join(format!("{CACHED_BUILD}-trace.json"));
+    Arc::get_mut(&mut app.tr)
+        .expect("nothing else should hold the trace before the window is drawn")
+        .path = on_screen.display().to_string();
+    let h = local_cache_harness_over(app, &cache);
+    assert!(
+        h.get_by_label(&format!("Open {CACHED_BUILD}"))
+            .accesskit_node()
+            .is_disabled(),
+        "the command on screen should have no Open to click"
+    );
+    assert!(
+        !h.get_by_label(&format!("Open {CACHED_TEST}"))
+            .accesskit_node()
+            .is_disabled(),
+        "every other command should have one"
+    );
+}
+
+/// A command that a retrace window has open cannot be removed, one at a time or all at once.
+#[test]
+fn the_local_cache_popup_leaves_a_command_that_is_open_alone() {
+    let cache = DemoCache::new();
+    // what a window holds while the command is on screen
+    let on_screen =
+        std::fs::File::create(cache.dir.join(format!("{CACHED_BUILD}-view.lock"))).unwrap();
+    on_screen.lock_shared().unwrap();
+    let mut h = local_cache_harness(&cache);
+    assert!(
+        h.get_by_label(&format!("Remove {CACHED_BUILD}"))
+            .accesskit_node()
+            .is_disabled(),
+        "a command in use should have no Remove to click"
+    );
+
+    h.get_by_label("Remove all\u{2026}").click();
+    h.run();
+    assert!(
+        cache.has(CACHED_TEST) && cache.has(CACHED_OLD),
+        "Remove all should ask before it removes anything"
+    );
+    h.get_by_label_contains("Remove all 2 commands that are not in use");
+    h.get_by_label("Remove them").click();
+    settle(&mut h);
+    assert!(!cache.has(CACHED_TEST) && !cache.has(CACHED_OLD));
+    assert!(cache.has(CACHED_BUILD), "the command in use should stay");
+    h.get_by_label("3.0 MiB in 1 command");
+    drop(on_screen);
+}
+
+/// While another retrace is removing from the cache, the popup cannot list it. It says that it
+/// is reading, goes on drawing, and starts nothing else; once the cache is free it lists it.
+#[test]
+fn the_local_cache_popup_does_not_stand_still_while_the_cache_is_busy() {
+    let cache = DemoCache::new();
+    // what a retrace holds for as long as it removes from the cache
+    let busy = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(cache.dir.join("retrace-cache.lock"))
+        .unwrap();
+    busy.lock().unwrap();
+
+    let mut h = harness(ready());
+    h.state_mut().open.cache = Some(gui::cache_ui::CacheView::open_at(
+        cache.dir.clone(),
+        Some(demo_now()),
+    ));
+    // the listing cannot finish, and each of these frames is drawn all the same
+    for _ in 0..5 {
+        h.step();
+    }
+    h.get_by_label("Reading the cache\u{2026}");
+    assert!(
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
+            .accesskit_node()
+            .is_disabled(),
+        "nothing else should be started while a job is under way"
+    );
+
+    busy.unlock().unwrap();
+    settle(&mut h);
+    h.get_by_label("12.2 MiB in 3 commands");
+    assert!(
+        !h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
+            .accesskit_node()
+            .is_disabled()
+    );
+}
+
+// ---- a window that a program can drive ----
+
+/// A window over `app` that a program can drive, drawn as the real one is: the driver serves
+/// the program first, then come its strip, the window itself, and the program's notes.
+fn driven(app: gui::Ready) -> (egui_kittest::Harness<'static, gui::Ready>, Driver) {
+    // a quarter of a second to a frame and a pixel to a point, as the other windows of these
+    // tests have
+    driven_on(app, 0.25, 1.0)
+}
+
+/// [`driven`], with `frame` seconds from each frame to the next, on a screen that draws
+/// `pixels` to a point. At a sixtieth of a second, something that fades in is seen to: a
+/// quarter of a second is longer than a fade.
+fn driven_on(
+    app: gui::Ready,
+    frame: f32,
+    pixels: f32,
+) -> (egui_kittest::Harness<'static, gui::Ready>, Driver) {
+    driven_with(app, frame, pixels, None)
+}
+
+/// [`driven_on`], for a window that draws pictures of itself. Its driver is given the
+/// renderer that the harness paints with, as the driver of a real window is given the one
+/// that paints the window.
+fn driven_drawing(
+    app: gui::Ready,
+    frame: f32,
+    pixels: f32,
+) -> (egui_kittest::Harness<'static, gui::Ready>, Driver) {
+    let renderer = egui_kittest::wgpu::create_render_state(
+        egui_kittest::wgpu::default_wgpu_setup(),
+        eframe::egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    driven_with(app, frame, pixels, Some(renderer))
+}
+
+fn driven_with(
+    app: gui::Ready,
+    frame: f32,
+    pixels: f32,
+    renderer: Option<eframe::egui_wgpu::RenderState>,
+) -> (egui_kittest::Harness<'static, gui::Ready>, Driver) {
+    let mut builder = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1450.0, 900.0))
+        .with_pixels_per_point(pixels)
+        .with_options(snapshot_options())
+        .with_step_dt(frame)
+        // a second, as with the frames of a quarter of one
+        .with_max_steps((1.0 / frame).ceil() as u64);
+    if let Some(renderer) = &renderer {
+        let paints = egui_kittest::wgpu::WgpuTestRenderer::from_render_state(renderer.clone());
+        builder = builder.renderer(paints);
+    }
+    let mut h = builder.build_ui_state(
+        |ui, app| {
+            let driver = Driver::install(ui.ctx());
+            driver.serve(ui.ctx(), app);
+            driver.banner(ui);
+            gui::update_ready(app, ui);
+            driver.notes(ui.ctx(), app);
+        },
+        app,
+    );
+    gui::set_up(&h.ctx);
+    // A window that opens with a list to read has a worker thread read it, and asks for
+    // frames until that is done, however long a busy machine takes over it.
+    settle(&mut h);
+    // told its title as the real window is: what the title bar says of the command on screen
+    let driver = gui::driver::of(&h.ctx)
+        .expect("the window should have a driver")
+        .titled(&h.state().title())
+        // What the strip says once "Stop it" was pressed is looked at by these tests, however
+        // long a slow machine takes to get to the looking. The test of the strip's going
+        // says how long it stays.
+        .strip_stays(Duration::from_secs(3600))
+        // So is what the window does while it is in a program's hands, and what its strip
+        // says then. A test that has the person act once the window is theirs again says
+        // that it is.
+        .hands_off(Duration::from_secs(3600));
+    let driver = match renderer {
+        // the harness paints the window over nothing
+        Some(renderer) => driver.draws_with(gui::offscreen::WithRenderer {
+            renderer,
+            made_with: eframe::egui_wgpu::RendererOptions::PREDICTABLE,
+            ground: [0.0; 4],
+        }),
+        None => driver,
+    };
+    (h, driver)
+}
+
+/// Asks the window for `request` as a program does, and draws frames until it answers.
+fn ask(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    request: Request,
+) -> drive::Reply {
+    let answer = driver.submit(request);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        h.step();
+        if let Ok(reply) = answer.try_recv() {
+            return reply;
+        }
+    }
+    panic!("the window did not answer");
+}
+
+/// Asks the window for `request`, which it is to carry out.
+fn done(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    request: Request,
+) -> drive::Reply {
+    let reply = ask(h, driver, request.clone());
+    assert!(reply.ok, "{request:?} was not done: {reply:?}");
+    reply
+}
+
+/// Asks the window for `request`, which it is not to carry out. Returns why it did not.
+fn not_done(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    request: Request,
+) -> String {
+    let reply = ask(h, driver, request.clone());
+    assert!(!reply.ok, "{request:?} was done: {reply:?}");
+    reply.error.expect("a request that is not done says why")
+}
+
+/// What `look` answers with when it is asked for everything.
+fn look(h: &mut egui_kittest::Harness<'_, gui::Ready>, driver: &Driver) -> Vec<drive::Part> {
+    looking(h, driver, None, None)
+}
+
+/// The parts `look` answers with, inside the popup `within` and with `find` in their words.
+fn looking(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    within: Option<&str>,
+    find: Option<&str>,
+) -> Vec<drive::Part> {
+    let request = Request::Look {
+        within: within.map(str::to_owned),
+        find: find.map(str::to_owned),
+        all: false,
+        max: None,
+    };
+    let mut seen = done(h, driver, request)
+        .look()
+        .expect("the answer to a look is the parts of the window");
+    assert_eq!(seen.left_out, 0);
+    seen.windows.remove(0).parts
+}
+
+/// The part of `parts` of the kind `role` that says `text`.
+fn part<'a>(parts: &'a [drive::Part], role: &str, text: &str) -> &'a drive::Part {
+    parts
+        .iter()
+        .find(|part| part.role == role && part.text == text)
+        .unwrap_or_else(|| panic!("no {role} says {text}: {parts:#?}"))
+}
+
+/// A press of the part that says `text`, as the part itself takes one.
+fn press(text: &str) -> Request {
+    Request::Click {
+        target: words(text),
+        how: drive::Press::Part,
+    }
+}
+
+/// The part that says `text`.
+fn words(text: &str) -> drive::Target {
+    drive::Target {
+        text: Some(text.to_owned()),
+        ..drive::Target::default()
+    }
+}
+
+/// The part that `look` gave the number `reference`.
+fn numbered(reference: u32) -> drive::Target {
+    drive::Target {
+        reference: Some(reference),
+        ..drive::Target::default()
+    }
+}
+
+/// Where the middle of the bar of action `index` is on the timeline.
+fn middle_of_bar(app: &gui::Ready, index: usize) -> [f32; 2] {
+    let action = app.tr.acts[index];
+    let middle = action.ts as f64 + action.dur as f64 / 2.0;
+    [
+        app.canvas_x0 + ((middle - app.t_left) / app.upp) as f32,
+        app.canvas_y0 + (action.lane as f32 + 0.5) * app.row_h - app.scroll,
+    ]
+}
+
+/// The action of the smoke fixture whose name has `text` in it.
+fn action_named(app: &gui::Ready, text: &str) -> usize {
+    app.tr
+        .acts
+        .iter()
+        .position(|action| app.tr.names[action.name as usize].contains(text))
+        .unwrap_or_else(|| panic!("the fixture has no action named {text}"))
+}
+
+/// `look` tells a program what is in the window: the bar across its top, and an open popup as
+/// a window with its parts inside it.
+#[test]
+fn look_lists_the_bar_and_an_open_popup_with_its_parts() {
+    let (mut h, driver) = driven(ready());
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Look {
+            within: None,
+            find: None,
+            all: false,
+            max: None,
+        },
+    );
+    let seen = reply.look().expect("a look answers with the window");
+    assert_eq!(
+        seen.windows.len(),
+        1,
+        "every popup is inside the one window"
+    );
+    assert!(seen.windows[0].main);
+    assert_eq!(seen.windows[0].size, [1450.0, 900.0]);
+    let parts = &seen.windows[0].parts;
+    let on_the_bar = [
+        "Open",
+        "Analysis",
+        "View",
+        "Critical path",
+        "Build timeline",
+        "Help",
+    ];
+    let buttons: Vec<&str> = parts
+        .iter()
+        .filter(|part| part.role == "button" && part.depth == 0 && part.pressable)
+        .map(|part| part.text.as_str())
+        .filter(|text| on_the_bar.contains(text))
+        .collect();
+    assert_eq!(buttons, on_the_bar, "the bar's buttons, in its order");
+    assert!(
+        !parts.iter().any(|part| part.role == "window"),
+        "no popup is open"
+    );
+    let references: std::collections::BTreeSet<u32> =
+        parts.iter().map(|part| part.reference).collect();
+    assert_eq!(
+        references.len(),
+        parts.len(),
+        "every part has a number of its own"
+    );
+    assert!(!references.contains(&0));
+    let in_the_window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1450.0, 900.0));
+    let open = part(parts, "button", "Open");
+    let [left, top, width, height] = open.rect;
+    assert!(
+        width > 10.0
+            && height > 10.0
+            && in_the_window.contains(egui::pos2(left + width, top + height)),
+        "a part says where it is: {open:?}"
+    );
+
+    h.state_mut().panels.cp = true;
+    // a worker thread works out what each step would save, however long that takes it
+    settle(&mut h);
+    let parts = look(&mut h, &driver);
+    let window = parts
+        .iter()
+        .position(|part| part.role == "window" && part.text == "Critical Path")
+        .expect("an open popup is a window among the parts");
+    let steps = parts
+        .iter()
+        .position(|part| part.role == "label" && part.text.starts_with("2 steps"))
+        .expect("what the popup says is among the parts");
+    assert!(steps > window && parts[steps].depth > parts[window].depth);
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|part| {
+                part.text.starts_with("2 steps")
+                    || part
+                        .holds
+                        .as_deref()
+                        .is_some_and(|holds| holds.starts_with("2 steps"))
+            })
+            .count(),
+        1,
+        "a label is one part, however many runs of text it is drawn in"
+    );
+
+    // Only the popup with a title, whatever the title's case.
+    let inside = looking(&mut h, &driver, Some("critical path"), None);
+    assert_eq!(
+        (
+            inside[0].role.as_str(),
+            inside[0].text.as_str(),
+            inside[0].depth
+        ),
+        ("window", "Critical Path", 0)
+    );
+    assert!(inside[1..].iter().all(|part| part.depth >= 1));
+    assert!(inside.iter().any(|part| part.text.starts_with("2 steps")));
+    assert!(!inside.iter().any(|part| part.text == "Analysis"));
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Look {
+            within: Some("Build overview".to_owned()),
+            find: None,
+            all: false,
+            max: None,
+        },
+    );
+    assert_eq!(
+        why,
+        "no popup is titled \u{201c}Build overview\u{201d}: the ones that are open are \
+         \u{201c}Critical Path\u{201d}"
+    );
+
+    // Only the parts that have some text in their words, whatever its case.
+    let found = looking(&mut h, &driver, None, Some("STEPS"));
+    assert!(!found.is_empty());
+    assert!(
+        found
+            .iter()
+            .all(|part| part.text.to_lowercase().contains("steps") && part.depth == 0),
+        "{found:#?}"
+    );
+
+    // No more parts than asked for, with how many were left out.
+    let all = parts.len();
+    let few = done(
+        &mut h,
+        &driver,
+        Request::Look {
+            within: None,
+            find: None,
+            all: false,
+            max: Some(3),
+        },
+    )
+    .look()
+    .expect("a look answers with the window");
+    assert_eq!((few.windows[0].parts.len(), few.left_out), (3, all - 3));
+
+    // And with what only holds parts together.
+    let everything = done(
+        &mut h,
+        &driver,
+        Request::Look {
+            within: None,
+            find: None,
+            all: true,
+            max: Some(10_000),
+        },
+    )
+    .look()
+    .expect("a look answers with the window");
+    let everything = &everything.windows[0].parts;
+    assert!(everything.len() > all);
+    assert!(everything.iter().any(|part| part.role == "group"));
+}
+
+/// The number `look` gives a part names it in later requests, for as long as it is the same
+/// part.
+#[test]
+fn a_reference_presses_the_same_part_later_and_fails_once_the_part_is_another() {
+    let (mut h, driver) = driven(ready());
+    let parts = look(&mut h, &driver);
+    let critical_path = part(&parts, "button", "Critical path").reference;
+    done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: numbered(critical_path),
+            how: drive::Press::Part,
+        },
+    );
+    assert!(h.state().panels.cp);
+    // a worker thread works out what each step would save, however long that takes it
+    settle(&mut h);
+
+    let parts = look(&mut h, &driver);
+    assert_eq!(
+        part(&parts, "button", "Critical path").reference,
+        critical_path,
+        "a part keeps its number from one look to the next"
+    );
+    let simulate = part(&parts, "button", "Simulate: admission waits removed").reference;
+    h.state_mut().panels.cp = false;
+    h.run();
+    done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: numbered(critical_path),
+            how: drive::Press::Part,
+        },
+    );
+    assert!(
+        h.state().panels.cp,
+        "the number presses the same button later"
+    );
+
+    // The part is gone with its popup.
+    h.state_mut().panels.cp = false;
+    h.run();
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: numbered(simulate),
+            how: drive::Press::Part,
+        },
+    );
+    assert_eq!(
+        why,
+        format!(
+            "@{simulate} was button \u{201c}Simulate: admission waits removed\u{201d}, and is \
+             no longer there: look again"
+        )
+    );
+
+    // Another part is where the part was.
+    h.state_mut().find_open = true;
+    h.run();
+    let parts = look(&mut h, &driver);
+    let says = "type to match action names; N / Shift+N cycle matches";
+    let hint = part(&parts, "label", says).reference;
+    h.state_mut().filter = "no action is called this".to_owned();
+    h.state_mut().apply_filter();
+    h.run();
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Hover {
+            target: numbered(hint),
+        },
+    );
+    assert_eq!(
+        why,
+        format!(
+            "@{hint} was label \u{201c}{says}\u{201d}, and is now label \u{201c}no \
+             matches\u{201d}: look again"
+        )
+    );
+
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Hover {
+            target: numbered(100_000),
+        },
+    );
+    assert_eq!(
+        why,
+        "@100000 is not a reference that look has given: look first"
+    );
+}
+
+/// Words that two parts say name neither of them: the window presses nothing on a guess.
+#[test]
+fn words_that_fit_two_parts_name_neither_until_they_are_told_apart() {
+    let (mut h, driver) = driven(ready());
+    h.state_mut().panels.cp = true;
+    // a worker thread works out what each step would save, however long that takes it
+    settle(&mut h);
+    // the button on the bar and the title of the popup it opens say the same
+    let why = not_done(&mut h, &driver, press("critical path"));
+    assert!(
+        why.starts_with("2 parts say \u{201c}critical path\u{201d}: @"),
+        "{why}"
+    );
+    assert!(
+        why.contains(" button \u{201c}Critical path\u{201d}, @")
+            && why.contains(" window \u{201c}Critical Path\u{201d}. Name one by its reference"),
+        "{why}"
+    );
+    // the numbers it lists are the parts' own
+    let parts = look(&mut h, &driver);
+    let button = part(&parts, "button", "Critical path").reference;
+    assert!(why.contains(&format!("@{button} button")), "{why}");
+
+    // Its kind tells the button from the popup, whatever the case of the kind.
+    let by_kind = drive::Target {
+        role: Some("Button".to_owned()),
+        ..words("critical path")
+    };
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: by_kind,
+            how: drive::Press::Part,
+        },
+    );
+    assert_eq!(
+        reply.says(),
+        Some("pressed button \u{201c}Critical path\u{201d}")
+    );
+    // And so does its place among the parts that fit, counted from 0.
+    for (nth, named) in [
+        (0, "button \u{201c}Critical path\u{201d}"),
+        (1, "window \u{201c}Critical Path\u{201d}"),
+    ] {
+        let one = drive::Target {
+            nth: Some(nth),
+            ..words("critical path")
+        };
+        let reply = done(&mut h, &driver, Request::Hover { target: one });
+        assert_eq!(
+            reply.says(),
+            Some(format!("pointed the mouse at {named}").as_str())
+        );
+    }
+
+    h.state_mut().panels.command = false;
+    let first = drive::Target {
+        nth: Some(0),
+        ..words("build timeline")
+    };
+    done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: first,
+            how: drive::Press::Part,
+        },
+    );
+    assert!(
+        h.state().panels.command,
+        "its place among them tells it apart"
+    );
+    let beyond = drive::Target {
+        nth: Some(7),
+        ..words("critical path")
+    };
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: beyond,
+            how: drive::Press::Part,
+        },
+    );
+    assert_eq!(
+        why,
+        "2 parts say \u{201c}critical path\u{201d}, numbered from 0: there is no number 7"
+    );
+
+    // Words that are a part of what one part says name it, when no part says just that.
+    h.state_mut().panels.overview = false;
+    done(&mut h, &driver, press("Analysis"));
+    let reply = done(&mut h, &driver, press("build over"));
+    assert_eq!(
+        reply.says(),
+        Some("pressed button \u{201c}Build Overview\u{201d}")
+    );
+    assert!(h.state().panels.overview);
+
+    let why = not_done(&mut h, &driver, press("a part that is not there"));
+    assert_eq!(
+        why,
+        "no part says \u{201c}a part that is not there\u{201d}: look for what the window has"
+    );
+    let knob = drive::Target {
+        role: Some("knob".to_owned()),
+        ..words("Open")
+    };
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: knob,
+            how: drive::Press::Part,
+        },
+    );
+    assert!(
+        why.starts_with("knob is not a kind of part: the kinds are button, label, link, "),
+        "{why}"
+    );
+}
+
+/// A program's press does what a person's does: on a button, with the pointer, and at a place
+/// on the timeline.
+#[test]
+fn a_press_does_what_a_persons_press_does() {
+    let (mut h, driver) = driven(ready());
+    assert!(!h.state().panels.cp);
+    let reply = done(&mut h, &driver, press("Critical path"));
+    assert_eq!(
+        reply.says(),
+        Some("pressed button \u{201c}Critical path\u{201d}")
+    );
+    assert!(reply.went_through(), "{reply:?}");
+    assert!(
+        h.state().panels.cp,
+        "the press opens the Critical Path window"
+    );
+    h.state_mut().panels.cp = false;
+    // a worker thread works out what each step would save, however long that takes it
+    settle(&mut h);
+
+    // With the pointer, at the middle of the part.
+    done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: words("Build timeline"),
+            how: drive::Press::Pointer,
+        },
+    );
+    assert!(h.state().panels.command);
+    h.state_mut().panels.command = false;
+    h.run();
+
+    // A menu opens, and what it holds can then be pressed.
+    done(&mut h, &driver, press("Analysis"));
+    let why = not_done(&mut h, &driver, press("Retried actions (0)"));
+    assert_eq!(
+        why,
+        "button \u{201c}Retried actions (0)\u{201d} is disabled: it takes no press now"
+    );
+    done(&mut h, &driver, press("Longest actions"));
+    assert!(h.state().panels.longest);
+    h.state_mut().panels.longest = false;
+    h.run();
+
+    // A place on the timeline: the bar of an action.
+    let link = action_named(h.state(), "cxx_link");
+    let at = middle_of_bar(h.state(), link);
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: drive::Target {
+                at: Some(at),
+                ..drive::Target::default()
+            },
+            how: drive::Press::Part,
+        },
+    );
+    assert_eq!(
+        reply.says(),
+        Some(format!("pressed the place {},{}", at[0], at[1]).as_str())
+    );
+    assert_eq!(h.state().selected, Some(link));
+    h.state_mut().detail = None;
+    h.run();
+
+    // The second button opens the timeline's menu there.
+    assert!(h.state().ctx_menu.is_none());
+    done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: drive::Target {
+                at: Some(at),
+                ..drive::Target::default()
+            },
+            how: drive::Press::Right,
+        },
+    );
+    assert!(
+        matches!(h.state().ctx_menu, Some((action, _)) if action == link),
+        "a press of the second button opens the menu of the action there"
+    );
+
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: drive::Target {
+                at: Some([5000.0, 40.0]),
+                ..drive::Target::default()
+            },
+            how: drive::Press::Part,
+        },
+    );
+    assert_eq!(
+        why,
+        "the place 5000,40 is not inside the window: there is nothing to press at 5000,40"
+    );
+}
+
+/// Text goes into the box that is named, or into the one that has the keyboard, as typing does.
+#[test]
+fn typing_into_the_find_box_filters_the_actions() {
+    let (mut h, driver) = driven(ready());
+    let typing =
+        |text: &str, target: Option<drive::Target>, keep: bool, enter: bool| Request::Type {
+            target,
+            text: text.to_owned(),
+            keep,
+            enter,
+        };
+    let why = not_done(&mut h, &driver, typing("link", None, false, false));
+    assert_eq!(
+        why,
+        "no text box has the keyboard: name the one to type into with --into"
+    );
+
+    done(
+        &mut h,
+        &driver,
+        Request::Key {
+            keys: "cmd+f".to_owned(),
+        },
+    );
+    assert!(h.state().find_open, "the key opens the Find box");
+    let reply = done(&mut h, &driver, typing("LINK", None, false, false));
+    assert_eq!(
+        reply.says(),
+        Some(
+            "typed \u{201c}LINK\u{201d} into text box \u{201c}substring, or a digest \
+             prefix\u{201d}"
+        )
+    );
+    assert_eq!(h.state().filter, "LINK");
+    let link = action_named(h.state(), "cxx_link");
+    assert_eq!(h.state().match_list, [link], "the text filters the actions");
+
+    // What is typed takes the place of what the box holds.
+    let find_box = words("substring, or a digest prefix");
+    done(
+        &mut h,
+        &driver,
+        typing("rustc", Some(find_box.clone()), false, false),
+    );
+    assert_eq!(h.state().filter, "rustc");
+    // Or it is added to it.
+    done(
+        &mut h,
+        &driver,
+        typing(" emit", Some(find_box.clone()), true, false),
+    );
+    assert_eq!(h.state().filter, "rustc emit");
+    let parts = look(&mut h, &driver);
+    let held = parts
+        .iter()
+        .find(|part| part.role == "text box")
+        .expect("the Find box is a part");
+    assert_eq!(held.holds.as_deref(), Some("rustc emit"));
+    assert_eq!(held.hint.as_deref(), Some("substring, or a digest prefix"));
+    assert!(held.is.contains(&"has the keyboard".to_owned()), "{held:?}");
+
+    // Enter after the text does what Enter does in the box: it goes to the first match.
+    done(
+        &mut h,
+        &driver,
+        typing("genrule", Some(find_box), false, true),
+    );
+    let genrule = action_named(h.state(), "genrule");
+    assert_eq!(h.state().selected, Some(genrule));
+    assert!(!h.state().find_open);
+
+    let button = drive::Target {
+        role: Some("button".to_owned()),
+        ..words("Critical path")
+    };
+    let why = not_done(&mut h, &driver, typing("x", Some(button), false, false));
+    assert_eq!(
+        why,
+        "button \u{201c}Critical path\u{201d} is not a text box: text is typed into one"
+    );
+}
+
+/// A key does what the key does at the window, with the keys that are held while it is
+/// pressed.
+#[test]
+fn a_key_closes_the_popups() {
+    let mut app = ready();
+    app.panels.cp = true;
+    app.panels.command = true;
+    let (mut h, driver) = driven(app);
+    let key = |keys: &str| Request::Key {
+        keys: keys.to_owned(),
+    };
+    // Escape alone closes none of them.
+    done(&mut h, &driver, key("escape"));
+    assert!(h.state().panels.cp && h.state().panels.command);
+    let reply = done(&mut h, &driver, key("Shift+Escape"));
+    assert_eq!(reply.says(), Some("pressed Shift+Escape"));
+    assert!(!h.state().panels.cp && !h.state().panels.command);
+    assert!(
+        !h.ctx.input(|input| input.modifiers.shift),
+        "the key that was held is let go once the request is done"
+    );
+
+    // Several keys, one after another.
+    done(&mut h, &driver, press("Critical path"));
+    done(&mut h, &driver, key("shift+esc ?"));
+    assert!(!h.state().panels.cp, "the first key closes the popups");
+    assert!(
+        h.state().panels.help,
+        "and the second opens the page of keys"
+    );
+
+    assert_eq!(
+        not_done(&mut h, &driver, key("hyper+f")),
+        "hyper is not a key to hold: those are cmd, ctrl, shift and alt"
+    );
+    let why = not_done(&mut h, &driver, key("cmd+anykey"));
+    assert!(why.starts_with("anykey is not a key: "), "{why}");
+}
+
+/// The timeline is drawn, so it has no parts to press: an action is selected by its name, and
+/// a stretch of time is shown by its two ends.
+#[test]
+fn select_and_show_move_the_timeline() {
+    let (mut h, driver) = driven(ready());
+    let link = action_named(h.state(), "cxx_link");
+    let name = h.state().tr.names[h.state().tr.acts[link].name as usize].clone();
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Select {
+            action: "CXX_LINK".to_owned(),
+        },
+    );
+    assert_eq!(
+        reply.says(),
+        Some(format!("selected {name}, which starts at 0.000 s and takes 0.001 s").as_str())
+    );
+    assert_eq!(h.state().selected, Some(link));
+    assert!(
+        h.state().detail.is_some(),
+        "its details open, as on a click"
+    );
+    let state = done(&mut h, &driver, Request::State);
+    assert_eq!(
+        state.result["selected"]["action"].as_str(),
+        Some(name.as_str())
+    );
+    assert_eq!(state.result["selected"]["seconds"].as_f64(), Some(0.0008));
+    assert_eq!(state.result["showing"].as_str(), Some("command"));
+    assert_eq!(state.result["command"]["id"].as_str(), Some("aaaa-bbbb"));
+    assert_eq!(state.result["command"]["actions"].as_u64(), Some(3));
+    assert_eq!(state.result["at_rest"].as_bool(), Some(true));
+    assert_eq!(
+        state.result["windows"][0].as_str(),
+        Some(name.as_str()),
+        "the popups that are open are told by their titles: {state:?}"
+    );
+
+    // The whole name is taken before a part of one.
+    let genrule = action_named(h.state(), "genrule");
+    let whole = h.state().tr.names[h.state().tr.acts[genrule].name as usize].clone();
+    done(&mut h, &driver, Request::Select { action: whole });
+    assert_eq!(h.state().selected, Some(genrule));
+
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Select {
+            action: "(".to_owned(),
+        },
+    );
+    assert!(
+        why.starts_with("3 actions have \u{201c}(\u{201d} in their names, among them ")
+            && why.ends_with(": give more of the name"),
+        "{why}"
+    );
+    assert_eq!(
+        h.state().selected,
+        Some(genrule),
+        "nothing else is selected"
+    );
+    assert_eq!(
+        not_done(
+            &mut h,
+            &driver,
+            Request::Select {
+                action: "clang".to_owned(),
+            },
+        ),
+        "no action has \u{201c}clang\u{201d} in its name"
+    );
+
+    done(
+        &mut h,
+        &driver,
+        Request::Show {
+            from: 0.0002,
+            to: 0.0005,
+        },
+    );
+    let app = h.state();
+    assert!((app.t_left - 200.0).abs() < 1e-6, "{}", app.t_left);
+    assert!(
+        (app.upp - 300.0 / f64::from(app.canvas_w)).abs() < 1e-9,
+        "{} over {}",
+        app.upp,
+        app.canvas_w
+    );
+    let state = done(&mut h, &driver, Request::State);
+    let in_view = &state.result["in_view"];
+    assert!((in_view["from_s"].as_f64().unwrap() - 0.0002).abs() < 1e-9);
+    assert!((in_view["to_s"].as_f64().unwrap() - 0.0005).abs() < 1e-9);
+
+    let why = not_done(&mut h, &driver, Request::Show { from: 5.0, to: 1.0 });
+    assert_eq!(
+        why,
+        "show wants two times in seconds from the start, the earlier one first: not 5 and 1"
+    );
+}
+
+/// The words the window drew over everything else in its last frame, each with where it is.
+fn drawn_over(h: &egui_kittest::Harness<'_, gui::Ready>) -> Vec<(String, egui::Rect)> {
+    fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            egui::Shape::Text(text) => out.push((
+                text.galley.text().to_owned(),
+                egui::Rect::from_min_size(text.pos, text.galley.size()),
+            )),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &h.output().shapes {
+        texts(&clipped.shape, &mut out);
+    }
+    out
+}
+
+/// The frames a program's notes put around things in the window's last frame: the rectangles
+/// that are drawn two points thick and not filled.
+fn frames(h: &egui_kittest::Harness<'_, gui::Ready>) -> Vec<egui::Rect> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect)
+                if rect.stroke.width == 2.0 && rect.fill == egui::Color32::TRANSPARENT =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A program shows the person at the window what to look at: a frame around it, and a note
+/// beside it.
+#[test]
+fn point_draws_a_note_and_unpoint_removes_it() {
+    let (mut h, driver) = driven(ready());
+    let note = "Start here: the longest chain of actions.";
+    let noted = |h: &egui_kittest::Harness<'_, gui::Ready>, note: &str| {
+        drawn_over(h)
+            .into_iter()
+            .find(|(text, _)| text == note)
+            .map(|(_, at)| at)
+    };
+    assert!(noted(&h, note).is_none());
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Critical path"),
+            note: note.to_owned(),
+        },
+    );
+    assert_eq!(
+        reply.says(),
+        Some("left a note at button \u{201c}Critical path\u{201d}")
+    );
+    h.run();
+    let parts = look(&mut h, &driver);
+    let [left, top, width, height] = part(&parts, "button", "Critical path").rect;
+    let button = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height));
+    let card = noted(&h, note).expect("the note is drawn");
+    assert!(
+        card.top() > button.bottom()
+            && card.top() < button.bottom() + 40.0
+            && (card.left() - button.left()).abs() < 20.0,
+        "the note is under what it is about: {card:?} and {button:?}"
+    );
+    assert!(
+        frames(&h)
+            .iter()
+            .any(|frame| frame.contains_rect(button) && frame.width() < button.width() + 12.0),
+        "a frame is drawn around the button: {:?} around {button:?}",
+        frames(&h)
+    );
+    // It is drawn in every frame, for as long as the part is there.
+    h.run();
+    assert!(noted(&h, note).is_some());
+    let state = done(&mut h, &driver, Request::State);
+    assert_eq!(
+        state.result["notes"][0]["at"].as_str(),
+        Some("button \u{201c}Critical path\u{201d}")
+    );
+    assert_eq!(state.result["notes"][0]["note"].as_str(), Some(note));
+
+    // A second note at the same part takes the place of the first.
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Critical path"),
+            note: "Then this.".to_owned(),
+        },
+    );
+    h.run();
+    assert!(noted(&h, note).is_none() && noted(&h, "Then this.").is_some());
+
+    // The selected action on the timeline, and a place.
+    let selection = drive::Target {
+        selection: true,
+        ..drive::Target::default()
+    };
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: selection.clone(),
+            note: "This one.".to_owned(),
+        },
+    );
+    assert!(why.starts_with("no action is selected"), "{why}");
+    done(
+        &mut h,
+        &driver,
+        Request::Select {
+            action: "cxx_link".to_owned(),
+        },
+    );
+    h.state_mut().detail = None;
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: selection,
+            note: "This one.".to_owned(),
+        },
+    );
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: drive::Target {
+                at: Some([700.0, 600.0]),
+                ..drive::Target::default()
+            },
+            note: "And here.".to_owned(),
+        },
+    );
+    h.run();
+    let link = action_named(h.state(), "cxx_link");
+    let [x, y] = middle_of_bar(h.state(), link);
+    assert!(
+        frames(&h)
+            .iter()
+            .any(|frame| frame.contains(egui::pos2(x, y)) && frame.height() < 40.0),
+        "a frame is drawn around the selected action's bar at {x},{y}: {:?}",
+        frames(&h)
+    );
+    assert!(noted(&h, "This one.").is_some() && noted(&h, "And here.").is_some());
+
+    // A note goes when what it is at goes.
+    h.state_mut().clear_selection();
+    h.run();
+    assert!(noted(&h, "This one.").is_none());
+    assert!(noted(&h, "And here.").is_some() && noted(&h, "Then this.").is_some());
+
+    let reply = done(&mut h, &driver, Request::Unpoint);
+    assert_eq!(reply.says(), Some("took 2 notes away"));
+    h.run();
+    assert!(noted(&h, "And here.").is_none() && noted(&h, "Then this.").is_none());
+    let state = done(&mut h, &driver, Request::State);
+    assert!(state.result["notes"].as_array().unwrap().is_empty());
+}
+
+/// A program waits for the window instead of guessing how long something takes.
+#[test]
+fn wait_answers_when_the_text_shows_and_fails_when_the_time_is_up() {
+    let (mut h, driver) = driven(ready());
+    let wait = |text: Option<&str>, gone: Option<&str>, seconds: f64| Request::Wait {
+        text: text.map(str::to_owned),
+        gone: gone.map(str::to_owned),
+        seconds: Some(seconds),
+    };
+    // What is on screen already is not waited for.
+    let reply = done(&mut h, &driver, wait(Some("build TIMELINE"), None, 30.0));
+    assert_eq!(
+        reply.says(),
+        Some("\u{201c}build TIMELINE\u{201d} is on screen")
+    );
+    let reply = done(&mut h, &driver, wait(None, None, 30.0));
+    assert_eq!(reply.says(), Some("the window is at rest"));
+
+    // What comes later is.
+    let answer = driver.submit(wait(Some("dependency-model duration"), None, 30.0));
+    h.run_steps(3);
+    assert!(answer.try_recv().is_err(), "the text is not on screen yet");
+    h.state_mut().panels.cp = true;
+    h.run_steps(3);
+    let reply = answer.try_recv().expect("the text is on screen now");
+    assert!(reply.ok, "{reply:?}");
+
+    // And what goes.
+    let answer = driver.submit(wait(None, Some("dependency-model duration"), 30.0));
+    h.run_steps(3);
+    assert!(answer.try_recv().is_err(), "the text is still on screen");
+    h.state_mut().panels.cp = false;
+    h.run_steps(3);
+    let reply = answer.try_recv().expect("the text is gone now");
+    assert_eq!(
+        reply.says(),
+        Some("\u{201c}dependency-model duration\u{201d} is gone")
+    );
+
+    let why = not_done(&mut h, &driver, wait(Some("no such words"), None, 0.05));
+    assert_eq!(
+        why,
+        "the time is up: \u{201c}no such words\u{201d} is not on screen"
+    );
+    let why = not_done(&mut h, &driver, wait(None, Some("Build timeline"), 0.05));
+    assert_eq!(
+        why,
+        "the time is up: \u{201c}Build timeline\u{201d} is still on screen"
+    );
+}
+
+/// A press that the window could not get to in time is not made when it gets to it: nothing
+/// happens to a window long after a program asked for it.
+#[test]
+fn a_request_that_expired_is_not_carried_out() {
+    let (mut h, driver) = driven(ready());
+    // no time at all is up by the frame that would have taken it up
+    let late = driver.submit_within(press("Critical path"), Duration::ZERO);
+    h.run_steps(6);
+    assert!(!h.state().panels.cp, "the press was not made");
+    assert!(
+        late.try_recv().is_err(),
+        "nobody waits for an answer to it any more"
+    );
+    // The window goes on to what is asked next.
+    done(&mut h, &driver, press("Critical path"));
+    assert!(h.state().panels.cp);
+
+    // A request that is under way as its time runs out is given up, and says so.
+    let slow = driver.submit_within(
+        Request::Wait {
+            text: Some("words that never show".to_owned()),
+            gone: None,
+            seconds: Some(100.0),
+        },
+        Duration::from_millis(500),
+    );
+    h.step();
+    assert!(slow.try_recv().is_err(), "it is under way");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let reply = loop {
+        h.step();
+        if let Ok(reply) = slow.try_recv() {
+            break reply;
+        }
+        assert!(Instant::now() < deadline, "the window did not answer");
+    };
+    assert_eq!(
+        reply.error.as_deref(),
+        Some("it took too long: the window may have stopped drawing")
+    );
+}
+
+/// `--double` presses twice within one frame, and the window takes that for a double click.
+/// On the bar of what the critical path is made of, a double click brings all of the bar
+/// back into view, and one click does not.
+#[test]
+fn two_presses_in_one_frame_are_a_double_click() {
+    let mut app = ready_over("chain");
+    app.panels.cp = true;
+    let (mut h, driver) = driven(app);
+    let bar = "Counter composition of the critical path";
+    let pressed = |how: drive::Press| Request::Click {
+        target: words(bar),
+        how,
+    };
+    // a part of the bar is in view, as after the wheel was turned over it
+    let a_part = Some(1_000.0);
+    h.state_mut().cp_shares_view.vw = a_part;
+    h.run();
+
+    let reply = done(&mut h, &driver, pressed(drive::Press::Part));
+    assert_eq!(
+        reply.says(),
+        Some(format!("pressed part \u{201c}{bar}\u{201d} with the pointer").as_str())
+    );
+    assert_eq!(
+        h.state().cp_shares_view.vw,
+        a_part,
+        "one click fits nothing"
+    );
+
+    let reply = done(&mut h, &driver, pressed(drive::Press::Double));
+    assert_eq!(
+        reply.says(),
+        Some(format!("pressed part \u{201c}{bar}\u{201d} twice with the pointer").as_str())
+    );
+    assert_eq!(
+        h.state().cp_shares_view.vw,
+        None,
+        "a double click brings the whole bar back into view"
+    );
+}
+
+/// One request is carried out at a time, in the order they were asked in.
+#[test]
+fn requests_are_carried_out_one_at_a_time_in_order() {
+    let (mut h, driver) = driven(ready());
+    let pressed = driver.submit(press("Critical path"));
+    let asked = driver.submit(Request::State);
+    let mut answers = Vec::new();
+    for _ in 0..40 {
+        h.step();
+        if let Ok(reply) = pressed.try_recv() {
+            answers.push(("press", reply));
+        }
+        if let Ok(reply) = asked.try_recv() {
+            answers.push(("state", reply));
+        }
+    }
+    let order: Vec<&str> = answers.iter().map(|(asked, _)| *asked).collect();
+    assert_eq!(order, ["press", "state"]);
+    assert_eq!(
+        answers[1].1.result["windows"][0].as_str(),
+        Some("Critical Path"),
+        "what was asked second is answered once the first is done"
+    );
+}
+
+/// A window says which window it is: `retrace ctl windows` lists what this answers with.
+#[test]
+fn a_window_says_which_it_is() {
+    let (mut h, driver) = driven(ready());
+    let hello = done(&mut h, &driver, Request::Hello).result;
+    assert_eq!(hello["program"].as_str(), Some("retrace"));
+    assert_eq!(hello["protocol"].as_u64(), Some(u64::from(drive::PROTOCOL)));
+    assert_eq!(hello["pid"].as_u64(), Some(u64::from(std::process::id())));
+    // what the title bar says of the command on screen, as the window was told it
+    let title = h.state().title();
+    assert!(
+        title.starts_with("retrace \u{2014} aaaa-bbbb \u{2014} "),
+        "{title}"
+    );
+    assert_eq!(hello["title"].as_str(), Some(title.as_str()));
+    assert_eq!(hello["showing"].as_str(), Some("command"));
+
+    // The window is told another title, as it is when another command is opened in it.
+    let another = "retrace \u{2014} another command";
+    h.ctx
+        .send_viewport_cmd(egui::ViewportCommand::Title(another.to_owned()));
+    h.run();
+    let hello = done(&mut h, &driver, Request::Hello).result;
+    assert_eq!(hello["title"].as_str(), Some(another));
+    let seen = done(
+        &mut h,
+        &driver,
+        Request::Look {
+            within: None,
+            find: None,
+            all: false,
+            max: Some(1),
+        },
+    )
+    .look()
+    .expect("a look answers with the window");
+    assert_eq!(seen.windows[0].title, another);
+
+    // The build is read in the background from the first time a program asks which window
+    // this is, and is in the answer once it is known.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let hello = done(&mut h, &driver, Request::Hello).result;
+        if hello["version"].is_string() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the build was never known: {hello:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A program is told of what is inside the window, so every popup of a window that can be
+/// driven is drawn inside it, whatever the settings say.
+#[test]
+fn popups_are_inside_the_window_while_it_can_be_driven() {
+    let mut app = ready();
+    app.native_popups = true;
+    app.panels.cp = true;
+    let (mut h, driver) = driven(app);
+    let parts = look(&mut h, &driver);
+    let [left, top, ..] = part(&parts, "window", "Critical Path").rect;
+    assert!(
+        parts.iter().any(|part| part.text.starts_with("2 steps")),
+        "the popup's parts are parts of the window"
+    );
+    // It first appears clear of the menu bar, for whoever is being shown around.
+    let [.., bar_top, _, bar_height] = part(&parts, "button", "Critical path").rect;
+    assert!(
+        top > bar_top + bar_height && (left - 80.0).abs() < 4.0 && (top - 80.0).abs() < 4.0,
+        "the popup is at {left},{top}"
+    );
+    // The View menu says so, and cannot be told otherwise.
+    done(&mut h, &driver, press("View"));
+    let parts = look(&mut h, &driver);
+    let inside = part(&parts, "checkbox", "Popups inside main window");
+    assert_eq!(inside.is, ["disabled", "checked"]);
+    assert!(h.state().native_popups, "the setting itself is left alone");
+    // What the last frame made a window of its own for: nothing.
+    let own_windows = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.ctx
+            .data(|data| data.get_temp::<Vec<egui::ViewportId>>(egui::Id::new("open_popups_prev")))
+            .unwrap_or_default()
+            .len()
+    };
+    assert_eq!(own_windows(&h), 0);
+
+    // Once "Stop it" was pressed, the popup is a window of its own again, as the setting
+    // has it, and the View menu can be told otherwise.
+    use egui::accesskit::Role;
+    h.get_by_role_and_label(Role::Button, "Stop it").click();
+    h.run();
+    assert_eq!(own_windows(&h), 1);
+    if h.query_by_role_and_label(Role::CheckBox, "Popups inside main window")
+        .is_none()
+    {
+        h.get_by_role_and_label(Role::Button, "View").click();
+        h.run();
+    }
+    let inside = h.get_by_role_and_label(Role::CheckBox, "Popups inside main window");
+    assert!(!inside.accesskit_node().is_disabled());
+    assert_eq!(
+        inside.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+}
+
+// ---- what a program may not cause ----
+
+/// Everything retrace does that acts outside its window.
+const OUTSIDE: [Outside; 9] = [
+    Outside::AskRecord,
+    Outside::FetchLog,
+    Outside::LookUp,
+    Outside::StartRun,
+    Outside::Remove,
+    Outside::ChooseFile,
+    Outside::Copy,
+    Outside::OpenLink,
+    Outside::ChangeSettings,
+];
+
+/// What the window says when it does not do `outside`.
+fn refusal(outside: Outside) -> String {
+    Refused(outside).to_string()
+}
+
+/// What the window's last frame handed the system to copy or to open.
+fn handed_over<'a>(h: &'a egui_kittest::Harness<'_, gui::Ready>) -> &'a [egui::OutputCommand] {
+    &h.output().platform_output.commands
+}
+
+/// Asks the window for `request` as [`ask`] does, and checks in every frame on the way that
+/// the window hands the system nothing to copy or to open.
+fn ask_handing_nothing_over(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    request: Request,
+) -> drive::Reply {
+    let answer = driver.submit(request);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        h.step();
+        assert_eq!(handed_over(h), [], "a program caused this");
+        if let Ok(reply) = answer.try_recv() {
+            return reply;
+        }
+    }
+    panic!("the window did not answer");
+}
+
+/// Nothing that acts outside the window happens while the window is in a program's hands:
+/// while it carries out a request that acts on it, and for a moment after. A request that only
+/// looks puts it in nobody's hands.
+#[test]
+fn what_acts_outside_the_window_is_refused_while_the_window_is_in_a_programs_hands() {
+    let (mut h, driver) = driven(ready());
+    let may = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        OUTSIDE.map(|outside| gui::driver::may(&h.ctx, outside))
+    };
+    let allowed = OUTSIDE.map(|_| Ok(()));
+    let refused = OUTSIDE.map(|outside| Err(Refused(outside)));
+    assert_eq!(may(&h), allowed, "no program has acted on the window");
+    assert!(!gui::driver::in_hands(&h.ctx));
+
+    // A program that looks, waits or leaves a note has not acted on the window.
+    let place = drive::Target {
+        at: Some([700.0, 500.0]),
+        ..drive::Target::default()
+    };
+    for request in [
+        Request::Hello,
+        Request::State,
+        Request::Look {
+            within: None,
+            find: None,
+            all: false,
+            max: None,
+        },
+        Request::Wait {
+            text: None,
+            gone: None,
+            seconds: None,
+        },
+        Request::Point {
+            target: place.clone(),
+            note: "a note".to_owned(),
+        },
+        Request::Unpoint,
+    ] {
+        done(&mut h, &driver, request.clone());
+        assert_eq!(may(&h), allowed, "{request:?}");
+    }
+
+    // One that presses has, and the window stays in its hands for a moment after.
+    done(&mut h, &driver, press("Critical path"));
+    assert!(gui::driver::in_hands(&h.ctx));
+    assert_eq!(may(&h), refused);
+    // That moment over, the window is the person's again.
+    let driver = driver.hands_off(Duration::ZERO);
+    assert!(!gui::driver::in_hands(&h.ctx));
+    assert_eq!(may(&h), allowed);
+
+    // While a request that acts is carried out the window is in the program's hands, however
+    // short the moment after. What was refused on the way is in the answer, each kind once.
+    let answer = driver.submit(press("Build timeline"));
+    h.step();
+    assert!(answer.try_recv().is_err(), "the press is under way");
+    assert_eq!(may(&h), refused);
+    assert_eq!(may(&h), refused);
+    let reply = loop {
+        h.step();
+        if let Ok(reply) = answer.try_recv() {
+            break reply;
+        }
+    };
+    assert!(reply.ok && !reply.went_through());
+    assert_eq!(reply.refused, OUTSIDE.map(refusal));
+    assert_eq!(may(&h), allowed);
+    let reply = done(&mut h, &driver, press("Build timeline"));
+    assert!(
+        reply.went_through(),
+        "what was refused before is not in a later answer: {reply:?}"
+    );
+
+    // Every kind of request that acts on the window puts it in a program's hands, whether or
+    // not the window could do what was asked.
+    for request in [
+        press("Critical path"),
+        Request::Hover {
+            target: place.clone(),
+        },
+        Request::Type {
+            target: None,
+            text: "text".to_owned(),
+            keep: false,
+            enter: false,
+        },
+        Request::Key {
+            keys: "f9".to_owned(),
+        },
+        Request::Open {
+            what: "what names nothing".to_owned(),
+        },
+        Request::Select {
+            action: "cxx_link".to_owned(),
+        },
+        Request::Show {
+            from: 0.0002,
+            to: 0.0005,
+        },
+    ] {
+        // a window that nothing has acted on, which stays in a program's hands for an hour
+        // once something has
+        let (mut h, driver) = driven(ready());
+        let driver = driver.hands_off(Duration::from_secs(3600));
+        assert_eq!(may(&h), allowed, "before {request:?}");
+        ask(&mut h, &driver, request.clone());
+        assert_eq!(may(&h), refused, "after {request:?}");
+    }
+}
+
+/// Resting the pointer on a part brings up what the window has to say about it. The answer
+/// comes once that is on screen, so that a look right after it lists it.
+#[test]
+fn hover_rests_the_pointer_until_the_window_says_more_about_the_part() {
+    let (mut h, driver) = driven(ready());
+    let says = "Startup, analysis, actions and installation on one recorded clock";
+    assert!(h.query_by_label(says).is_none());
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Hover {
+            target: words("Build timeline"),
+        },
+    );
+    assert_eq!(
+        reply.says(),
+        Some("pointed the mouse at button \u{201c}Build timeline\u{201d}")
+    );
+    // on screen as the answer comes, with no frame drawn since
+    h.get_by_label(says);
+    let found = looking(&mut h, &driver, None, Some("recorded clock"));
+    assert_eq!(found.len(), 1, "{found:?}");
+
+    // The pointer stays for as long as the program only looks. It goes when the program next
+    // acts, and what the window said about the part goes with it: nothing is left on screen
+    // for as long as the person leaves the mouse alone.
+    let a_key = || Request::Key {
+        keys: "f9".to_owned(),
+    };
+    let pointer =
+        |h: &egui_kittest::Harness<'_, gui::Ready>| h.ctx.input(|input| input.pointer.latest_pos());
+    done(&mut h, &driver, Request::State);
+    h.run();
+    h.get_by_label(says);
+    assert!(pointer(&h).is_some());
+    done(&mut h, &driver, a_key());
+    h.run();
+    assert!(
+        h.query_by_label(says).is_none(),
+        "what the window said about the part is gone"
+    );
+    assert_eq!(pointer(&h), None);
+
+    // A pointer that the person has moved since is the person's: it stays where it is.
+    done(
+        &mut h,
+        &driver,
+        Request::Hover {
+            target: words("Build timeline"),
+        },
+    );
+    let theirs = egui::pos2(700.0, 500.0);
+    h.hover_at(theirs);
+    h.run();
+    done(&mut h, &driver, a_key());
+    h.run();
+    assert_eq!(pointer(&h), Some(theirs));
+
+    // A request that is answered within the frame it is asked in takes the pointer away
+    // too: the window asks for the frame that does it, with nothing else to draw it for.
+    // The strip has nothing to say later either: the window is not in the program's hands
+    // for a moment after.
+    let driver = driver.hands_off(Duration::ZERO);
+    done(
+        &mut h,
+        &driver,
+        Request::Hover {
+            target: words("Build timeline"),
+        },
+    );
+    settle(&mut h);
+    h.get_by_label(says);
+    assert!(!h.ctx.has_requested_repaint(), "the window is at rest");
+    done(&mut h, &driver, Request::Show { from: 1.0, to: 2.0 });
+    assert!(
+        h.ctx.has_requested_repaint(),
+        "the window draws again, to take the pointer away"
+    );
+    settle(&mut h);
+    assert!(h.query_by_label(says).is_none());
+    assert_eq!(pointer(&h), None);
+}
+
+/// What the made-up way to run a command says of a run that it started.
+fn a_made_up_run() -> retrace::rerun::Started {
+    retrace::rerun::Started {
+        says: "A machine is running it.".to_owned(),
+        link: Some("https://example.com/runs/1".to_owned()),
+    }
+}
+
+/// The build of the tests of running a command again, with the window that runs it open and a
+/// made-up way to run it. That way counts nothing: tests can run in one process, and the
+/// count that [`made_up_runner`] keeps is then that of every test that starts a run with it.
+fn ready_to_run_again() -> gui::Ready {
+    ready_to_run_again_by(retrace::rerun::Runner {
+        start: |_, _, _| Ok(a_made_up_run()),
+        ..made_up_runner()
+    })
+}
+
+/// The build of [`ready_to_run_again`], with `runner` as its way to run the command.
+fn ready_to_run_again_by(runner: retrace::rerun::Runner) -> gui::Ready {
+    let mut app = ready_without_a_graph(&["buck2", "build", "root//x:y"]);
+    app.rerun = gui::rerun_ui::State::running_with(runner);
+    app.panels.rerun = true;
+    app
+}
+
+/// Starting a run is a person's to ask for: a program's press of the button starts nothing.
+#[test]
+fn a_program_starts_no_run() {
+    // the runs that this test's own way to run the command was asked to start
+    static STARTED: AtomicU64 = AtomicU64::new(0);
+    let counted = retrace::rerun::Runner {
+        start: |_, _, _| {
+            STARTED.fetch_add(1, Ordering::SeqCst);
+            Ok(a_made_up_run())
+        },
+        ..made_up_runner()
+    };
+    let (mut h, driver) = driven(ready_to_run_again_by(counted));
+    let driver = driver.hands_off(Duration::ZERO);
+    let start = "Run it on a machine of its own";
+
+    let reply = done(&mut h, &driver, press(start));
+    settle(&mut h);
+    assert_eq!(reply.refused, [refusal(Outside::StartRun)]);
+    assert_eq!(STARTED.load(Ordering::SeqCst), 0, "nothing was started");
+    h.get_by_label(&refusal(Outside::StartRun));
+    assert!(h.query_by_label("A machine is running it.").is_none());
+    assert!(
+        h.query_by_label_contains("It may have started all the same")
+            .is_none(),
+        "it did not start, and the window does not say that it may have"
+    );
+
+    // The person at the window presses the same button.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, start)
+        .click();
+    settle(&mut h);
+    assert_eq!(STARTED.load(Ordering::SeqCst), 1);
+    h.get_by_label("A machine is running it.");
+}
+
+/// Whatever leads to it, a window in a program's hands hands the system nothing to copy and
+/// no link to open. A person's own press does both.
+#[test]
+fn a_copy_and_a_link_are_taken_out_of_what_the_window_hands_the_system() {
+    let (mut h, driver) = driven(ready_to_run_again());
+    let driver = driver.hands_off(Duration::ZERO);
+    // a run that a person started has a link to follow
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Run it on a machine of its own",
+    )
+    .click();
+    settle(&mut h);
+    let link = "https://example.com/runs/1";
+
+    let reply = ask_handing_nothing_over(&mut h, &driver, press(gui::rerun_ui::COPY));
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.refused, [refusal(Outside::Copy)]);
+    assert_eq!(
+        h.state().toast.as_ref().map(|(said, _)| said.clone()),
+        Some(refusal(Outside::Copy)),
+        "the window says so where it says what it has just done"
+    );
+    let a_link = drive::Target {
+        role: Some("link".to_owned()),
+        ..words(link)
+    };
+    let reply = ask_handing_nothing_over(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: a_link,
+            how: drive::Press::Part,
+        },
+    );
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.refused, [refusal(Outside::OpenLink)]);
+
+    // The person at the window presses the same two.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::COPY)
+        .click();
+    h.step();
+    assert!(
+        matches!(handed_over(&h), [egui::OutputCommand::CopyText(script)] if script.contains("buck2")),
+        "{:?}",
+        handed_over(&h)
+    );
+    h.get_by_label(link).click();
+    h.step();
+    assert!(
+        matches!(handed_over(&h), [egui::OutputCommand::OpenUrl(opened)] if opened.url == link),
+        "{:?}",
+        handed_over(&h)
+    );
+}
+
+/// While the window is in a program's hands, the person at it is refused too: the window
+/// cannot tell their press from what a program's press led to. The strip says what was
+/// refused, and to do it again in a moment. A moment later it is done.
+#[test]
+fn the_person_is_refused_in_a_programs_hands_and_is_told_to_do_it_again() {
+    let (mut h, driver) = driven(ready_to_run_again());
+    done(
+        &mut h,
+        &driver,
+        Request::Key {
+            keys: "f9".to_owned(),
+        },
+    );
+    assert!(gui::driver::in_hands(&h.ctx));
+
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::COPY)
+        .click();
+    h.step();
+    assert_eq!(handed_over(&h), [], "nothing is copied");
+    // the strip says so from the next frame on
+    h.step();
+    h.get_by_label(&format!(
+        "{} If that was you, do it again in a moment.",
+        refusal(Outside::Copy)
+    ));
+
+    let driver = driver.hands_off(Duration::ZERO);
+    assert!(!gui::driver::in_hands(&h.ctx));
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::COPY)
+        .click();
+    h.step();
+    assert!(
+        matches!(handed_over(&h), [egui::OutputCommand::CopyText(script)] if script.contains("buck2")),
+        "{:?}",
+        handed_over(&h)
+    );
+    drop(driver);
+}
+
+/// Removing from the local cache is a person's to ask for: a program's presses in the Local
+/// cache popup remove nothing.
+#[test]
+fn a_program_removes_nothing_from_the_local_cache() {
+    let cache = DemoCache::new();
+    let mut app = ready();
+    app.open.cache_dir = Some(cache.dir.clone());
+    app.open.cache = Some(gui::cache_ui::CacheView::open_at(
+        cache.dir.clone(),
+        Some(demo_now()),
+    ));
+    let (mut h, driver) = driven(app);
+    let driver = driver.hands_off(Duration::ZERO);
+    settle(&mut h);
+    h.get_by_label("12.2 MiB in 3 commands");
+    let all_there = |cache: &DemoCache| {
+        cache.has(CACHED_BUILD) && cache.has(CACHED_TEST) && cache.has(CACHED_OLD)
+    };
+
+    let reply = done(&mut h, &driver, press(&format!("Remove {CACHED_OLD}")));
+    settle(&mut h);
+    assert_eq!(reply.refused, [refusal(Outside::Remove)]);
+    assert!(all_there(&cache), "nothing was removed");
+    h.get_by_label(&refusal(Outside::Remove));
+
+    // Asking whether to remove everything removes nothing yet. Saying yes would.
+    let reply = done(&mut h, &driver, press("Remove all\u{2026}"));
+    assert!(reply.went_through(), "{reply:?}");
+    let reply = done(&mut h, &driver, press("Remove them"));
+    settle(&mut h);
+    assert_eq!(reply.refused, [refusal(Outside::Remove)]);
+    assert!(all_there(&cache), "nothing was removed");
+    h.get_by_label("12.2 MiB in 3 commands");
+
+    // A program may have the cache listed again: that removes nothing.
+    let reply = done(&mut h, &driver, press("Refresh"));
+    settle(&mut h);
+    assert!(reply.went_through(), "{reply:?}");
+
+    // The person at the window presses Remove.
+    h.get_by_label(&format!("Remove {CACHED_OLD}")).click();
+    settle(&mut h);
+    assert!(!cache.has(CACHED_OLD));
+    assert!(cache.has(CACHED_BUILD) && cache.has(CACHED_TEST));
+}
+
+/// A build that came from `checkout`: the list of commands over it is of that checkout.
+fn ready_from(checkout: &DemoCheckout) -> gui::Ready {
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .path = checkout
+        .root
+        .join("demo-trace.json")
+        .to_string_lossy()
+        .into_owned();
+    app
+}
+
+/// A file dialog is the system's, not the window's: a program's press of the button for one
+/// in the list of commands shows none.
+#[test]
+fn a_program_is_shown_no_file_dialog_from_the_list_of_commands() {
+    let checkout = DemoCheckout::new();
+    let mut app = ready_from(&checkout);
+    app.open.chooser = Some(gui::open::Chooser::at_utc(demo_now()));
+    let (mut h, driver) = driven(app);
+    settle(&mut h);
+    let in_the_list = drive::Target {
+        within: Some("Buck2 invocations".to_owned()),
+        ..words(FILE_DIALOG)
+    };
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: in_the_list,
+            how: drive::Press::Part,
+        },
+    );
+    settle(&mut h);
+    assert_eq!(reply.refused, [refusal(Outside::ChooseFile)]);
+    h.get_by_label(&refusal(Outside::ChooseFile));
+    assert!(
+        !h.get_by_role_and_label(egui::accesskit::Role::Button, FILE_DIALOG)
+            .accesskit_node()
+            .is_disabled(),
+        "no dialog is up: the button is not waiting for one"
+    );
+}
+
+/// Saving the Preferences writes the settings file and changes what retrace does from then
+/// on, the limit of its cache among it: a program's press of Save does neither.
+#[test]
+fn a_program_saves_no_preferences() {
+    let as_it_was = "[appearance]\nrow_height = 20.0\n";
+    let settings = SettingsFile::new(Some(as_it_was));
+    let (mut h, driver) = driven(ready());
+    let driver = driver.hands_off(Duration::ZERO);
+    settings.used_in(&h.ctx);
+    let put_in_use = settings_put_in_use().len();
+    done(&mut h, &driver, press("View"));
+    done(&mut h, &driver, press(gui::prefs_ui::ITEM));
+    // A program may change what the window shows: that changes nothing yet.
+    let reply = done(&mut h, &driver, press(IN_FLIGHT_STRIP));
+    assert!(reply.went_through(), "{reply:?}");
+
+    let reply = done(&mut h, &driver, press("Save"));
+    h.run();
+    assert_eq!(reply.refused, [refusal(Outside::ChangeSettings)]);
+    assert_eq!(
+        std::fs::read_to_string(&settings.file).unwrap(),
+        as_it_was,
+        "the settings file is as it was"
+    );
+    assert_eq!(
+        settings_put_in_use().len(),
+        put_in_use,
+        "no settings were put in use"
+    );
+    h.get_by_label(&refusal(Outside::ChangeSettings));
+    assert!(h.query_by_label("Saved, and in use from now on.").is_none());
+
+    // The person at the window presses Save.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Save")
+        .click();
+    h.run();
+    let saved = std::fs::read_to_string(&settings.file).unwrap();
+    assert!(saved.contains("concurrency_strip = false"), "{saved}");
+    assert_eq!(settings_put_in_use().len(), put_in_use + 1);
+    h.get_by_label("Saved, and in use from now on.");
+}
+
+/// The page that starts a report of a problem says that it copied only when it did: a
+/// program's press of its button copies nothing, and the page says why.
+#[test]
+fn a_program_copies_nothing_from_the_page_that_starts_a_report() {
+    let (mut h, driver) = driven(ready_over("chain"));
+    // the lines are copied once the page knows which build this is
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    let driver = driver.hands_off(Duration::ZERO);
+    done(&mut h, &driver, press(gui::help_menu::REPORT));
+    let reply = ask_handing_nothing_over(&mut h, &driver, press("Copy these lines"));
+    h.run();
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.refused, [refusal(Outside::Copy)]);
+    h.get_by_label(&refusal(Outside::Copy));
+    assert!(
+        h.query_by_label("Copied.").is_none(),
+        "the page does not say that it copied"
+    );
+
+    // The person at the window presses the same button.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Copy these lines")
+        .click();
+    let copied = copied_in(&mut h, 5).expect("the lines are copied");
+    assert!(copied.ends_with("\nCommand ID: aaaa-bbbb\n"), "{copied}");
+    h.run();
+    h.get_by_label("Copied.");
+    assert!(h.query_by_label(&refusal(Outside::Copy)).is_none());
+}
+
+/// Saving what an action ran shows a file dialog and writes a file, and copying it writes the
+/// clipboard: neither is done for a program.
+#[test]
+fn a_program_saves_and_copies_nothing_of_what_an_action_ran() {
+    let fixture = ExecutionFixture::create();
+    let (mut h, driver) = driven(fixture.ready());
+    let reply = done(&mut h, &driver, press("Save\u{2026}"));
+    assert_eq!(reply.refused, [refusal(Outside::ChooseFile)]);
+    h.get_by_label(&refusal(Outside::ChooseFile));
+    assert!(h.query_by_label("Save in progress\u{2026}").is_none());
+
+    let reply = ask_handing_nothing_over(&mut h, &driver, press("Copy command"));
+    assert_eq!(reply.refused, [refusal(Outside::Copy)]);
+    assert_eq!(
+        h.state().toast.as_ref().map(|(said, _)| said.clone()),
+        Some(refusal(Outside::Copy)),
+        "the window does not say that it copied"
+    );
+}
+
+/// Asking the record of commands reaches another machine, so it is a person's to cause: a
+/// list of commands that a program had read is of this machine's logs, and a program's Enter
+/// in its box searches nothing.
+#[test]
+fn a_program_has_the_record_of_commands_asked_nothing() {
+    let checkout = DemoCheckout::new();
+    let (mut h, driver) = driven(ready_from(&checkout));
+    // one of the machines that the made-up record says its commands ran on
+    let elsewhere = "laptop: /data/checkout";
+    let only_here = format!(
+        "{} This list has this machine's invocations only: Refresh it yourself for the rest.",
+        refusal(Outside::AskRecord)
+    );
+
+    // The list is read for the first time a moment after a program's press of a key.
+    done(
+        &mut h,
+        &driver,
+        Request::Key {
+            keys: "f9".to_owned(),
+        },
+    );
+    h.state_mut().open.chooser =
+        Some(gui::open::Chooser::at_utc(demo_now()).asking(made_up_record));
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    assert!(
+        h.query_by_label_contains(elsewhere).is_none(),
+        "the record was not asked"
+    );
+    h.get_by_label("invocations run in this checkout");
+    h.get_by_label(&only_here);
+
+    // The person at the window has it read again.
+    let driver = driver.hands_off(Duration::ZERO);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
+        .click();
+    settle(&mut h);
+    h.get_by_label_contains(elsewhere);
+    assert!(h.query_by_label(&only_here).is_none());
+
+    // A program's Enter in the box searches nobody's commands.
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Type {
+            target: Some(words(
+                "search invocations, or paste a Command ID, a link or a path",
+            )),
+            text: "elsewhere".to_owned(),
+            keep: false,
+            enter: true,
+        },
+    );
+    settle(&mut h);
+    assert_eq!(reply.refused, [refusal(Outside::AskRecord)]);
+    h.get_by_label(&refusal(Outside::AskRecord));
+    assert!(
+        h.query_by_label_contains("of everyone's invocations of the last")
+            .is_none(),
+        "nothing was searched"
+    );
+    h.get_by_label(
+        "your invocations that have this text \u{00b7} Enter searches everyone's invocations",
+    );
+
+    // The person's own Enter does.
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.get_by_label("1 of everyone's invocations of the last 7 days");
+    assert!(h.query_by_label(&refusal(Outside::AskRecord)).is_none());
+}
+
+/// The words that the strip of a window that can be driven has for no program yet.
+const CAN_BE_DRIVEN: &str = "A program that you run on this machine can drive this window.";
+
+/// What the strip says once "Stop it" was pressed.
+const NO_LONGER_DRIVEN: &str = "Programs can no longer drive this window.";
+
+/// Where the strip's "Stop it" button is.
+fn stop_it(h: &egui_kittest::Harness<'_, gui::Ready>) -> egui::Rect {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .rect()
+}
+
+/// A place in the window, as a request names one.
+fn place(x: f32, y: f32) -> drive::Target {
+    drive::Target {
+        at: Some([x, y]),
+        ..drive::Target::default()
+    }
+}
+
+/// The strip is the window's own, and so is its "Stop it". Whatever a program sends, however
+/// long and with whatever line breaks in it, the button is where it was, in the window, and
+/// is pressed. The strip says what a program last did only of a request that the window took
+/// up, and says what the program sent short, on one line and as the program's.
+#[test]
+fn stop_it_stays_where_it_is_and_the_strip_says_nothing_as_a_program_wrote_it() {
+    let (mut h, driver) = driven(ready());
+    let driver = driver.hands_off(Duration::ZERO);
+    let stop = stop_it(&h);
+    let bar = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+            .rect()
+    };
+    let under_the_strip = bar(&h);
+    h.get_by_label(CAN_BE_DRIVEN);
+
+    // Keys that are no keys, with the strip's own words among them: the window does not
+    // take the request up, and the strip says nothing of it.
+    let no_keys = format!("{}\n{NO_LONGER_DRIVEN}\n", "x".repeat(50_000));
+    let why = not_done(&mut h, &driver, Request::Key { keys: no_keys });
+    assert!(why.contains("is not a key"));
+    h.run();
+    h.get_by_label(CAN_BE_DRIVEN);
+    assert!(h.query_by_label_contains(NO_LONGER_DRIVEN).is_none());
+    assert_eq!(stop_it(&h), stop);
+
+    // A number of three hundred digits is said in a few.
+    done(
+        &mut h,
+        &driver,
+        Request::Show {
+            from: 0.0,
+            to: 1e300,
+        },
+    );
+    h.run();
+    h.get_by_label("A program drove this window. Last: it showed 0 s to 1000000000 s.");
+    assert_eq!(stop_it(&h), stop);
+
+    // A request that the window does take up: a great many keys, a line to each. It is
+    // under way for as long as it takes to press them all.
+    let under_way = driver.submit(Request::Key {
+        keys: "f13\n".repeat(16_000),
+    });
+    for _ in 0..4 {
+        h.step();
+    }
+    h.get_by_label(&format!(
+        "A program is driving this window. Last: it pressed \u{201c}{}\u{2026}\u{201d}.",
+        "f13 ".repeat(10)
+    ));
+    assert_eq!(stop_it(&h), stop, "the button is where it was");
+    assert!(
+        h.ctx.viewport_rect().contains_rect(stop),
+        "and that is in the window: {stop:?}"
+    );
+    assert_eq!(
+        bar(&h),
+        under_the_strip,
+        "the strip is as tall as it was, on one line"
+    );
+
+    // The person presses it.
+    h.hover_at(stop.center());
+    h.step();
+    h.drag_at(stop.center());
+    h.step();
+    h.drop_at(stop.center());
+    h.run();
+    h.get_by_label(NO_LONGER_DRIVEN);
+    assert!(!gui::driver::can_be_driven(&h.ctx));
+    let reply = under_way
+        .try_recv()
+        .expect("what was under way is answered");
+    assert!(!reply.ok, "{reply:?}");
+}
+
+/// A program's pointer does not spoil the person's own press. With a button of the mouse
+/// down on "Stop it", a pointer that a program moved away would make the press no click,
+/// and a program that kept asking would keep the person from stopping it. Nothing of a
+/// program's goes in while the person's button is down.
+#[test]
+fn a_program_does_not_spoil_the_persons_press_on_stop_it() {
+    // Sixty frames a second: the button is down for a few of them, which is a click. Down
+    // for a second, it would be none.
+    let (mut h, driver) = driven_on(ready(), 1.0 / 60.0, 1.0);
+    let stop = stop_it(&h).center();
+    h.hover_at(stop);
+    h.run();
+    h.drag_at(stop);
+    h.step();
+
+    // The button is down. A program points the mouse at the middle of the window.
+    let hover = driver.submit(Request::Hover {
+        target: place(700.0, 600.0),
+    });
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(hover.try_recv().is_err(), "the program's request waits");
+
+    h.drop_at(stop);
+    h.run();
+    h.get_by_label(NO_LONGER_DRIVEN);
+    assert!(!gui::driver::can_be_driven(&h.ctx));
+    let reply = hover.try_recv().expect("answered as it was stopped");
+    assert_eq!(
+        reply.error.as_deref(),
+        Some("\u{201c}Stop it\u{201d} was pressed at the window: no program can drive it any more")
+    );
+}
+
+/// The parts that `look` says have the keyboard, by their kinds.
+fn have_the_keyboard(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+) -> Vec<String> {
+    look(h, driver)
+        .into_iter()
+        .filter(|part| part.is.contains(&"has the keyboard".to_owned()))
+        .map(|part| part.role)
+        .collect()
+}
+
+/// What a program gave the keyboard to does not keep it once the window is out of the
+/// program's hands: the person's next Space or Enter would press it as the person's own.
+/// A text box keeps it, for what is typed next.
+#[test]
+fn a_button_that_a_program_gave_the_keyboard_to_does_not_keep_it() {
+    let (mut h, driver) = driven(ready());
+    // In the program's hands for as long as this test takes, however slow the machine.
+    let driver = driver.hands_off(Duration::from_secs(3600));
+    done(
+        &mut h,
+        &driver,
+        Request::Key {
+            keys: "tab".to_owned(),
+        },
+    );
+    h.run();
+    let held = have_the_keyboard(&mut h, &driver);
+    assert_eq!(held.len(), 1, "Tab gave the keyboard to a part: {held:?}");
+    assert_ne!(held, ["text box"]);
+
+    // The window is the person's again.
+    let driver = driver.hands_off(Duration::ZERO);
+    h.run();
+    let held = have_the_keyboard(&mut h, &driver);
+    assert!(held.is_empty(), "no part has the keyboard: {held:?}");
+
+    // A text box keeps it: the program's next request types into it.
+    done(
+        &mut h,
+        &driver,
+        Request::Key {
+            keys: "cmd+f".to_owned(),
+        },
+    );
+    h.run();
+    h.run();
+    assert_eq!(have_the_keyboard(&mut h, &driver), ["text box"]);
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Type {
+            target: None,
+            text: "link".to_owned(),
+            keep: false,
+            enter: false,
+        },
+    );
+    assert!(
+        reply
+            .says()
+            .is_some_and(|said| said.starts_with("typed \u{201c}link\u{201d} into text box")),
+        "{reply:?}"
+    );
+}
+
+/// The ground that `words` are drawn on in the window's last frame: what the smallest
+/// filled rectangle around them is filled with.
+fn ground_under(h: &egui_kittest::Harness<'_, gui::Ready>, words: egui::Rect) -> egui::Color32 {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect)
+                if rect.fill != egui::Color32::TRANSPARENT && rect.rect.contains_rect(words) =>
+            {
+                Some((rect.rect.area(), rect.fill))
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, fill)| fill)
+        .expect("the words are on a ground")
+}
+
+/// A note is a program's, and looks it. It begins with words of the window's own that say
+/// so, and it is not in the color of the strip, which is the window's own to speak in. A
+/// place outside the window is no place for a note: its card would be drawn in the window
+/// with nothing to show what it is about.
+#[test]
+fn a_note_says_that_a_program_wrote_it_and_does_not_look_like_the_strip() {
+    let (mut h, driver) = driven(ready());
+    for (x, y) in [(-50.0, -50.0), (5000.0, 40.0), (700.0, 900.5)] {
+        let why = not_done(
+            &mut h,
+            &driver,
+            Request::Point {
+                target: place(x, y),
+                note: NO_LONGER_DRIVEN.to_owned(),
+            },
+        );
+        assert_eq!(
+            why,
+            format!(
+                "the place {x},{y} is not inside the window: a note is left at something \
+                 that is in it"
+            )
+        );
+    }
+    h.run();
+    h.get_by_label(CAN_BE_DRIVEN);
+    let state = done(&mut h, &driver, Request::State);
+    assert!(state.result["notes"].as_array().unwrap().is_empty());
+
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: place(700.0, 600.0),
+            note: NO_LONGER_DRIVEN.to_owned(),
+        },
+    );
+    h.run();
+    let drawn = drawn_over(&h);
+    let at = |text: &str| {
+        drawn
+            .iter()
+            .find(|(drawn, _)| drawn == text)
+            .map(|(_, at)| *at)
+            .unwrap_or_else(|| panic!("{text} is not drawn"))
+    };
+    let from = at("Note from the program:");
+    let words = at(NO_LONGER_DRIVEN);
+    assert!(
+        from.bottom() <= words.top() + 2.0 && (from.left() - words.left()).abs() < 0.5,
+        "the window's words are first, over the program's: {from:?} and {words:?}"
+    );
+    let note = ground_under(&h, from.union(words));
+    let strip_says = h
+        .get_by_label_contains("A program drove this window. Last: it left a note at ")
+        .rect();
+    let strip = ground_under(&h, strip_says);
+    assert_ne!(note, strip, "a note is not in the strip's color");
+    // nor is the ring that it puts around the place
+    let ring = h
+        .output()
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Circle(circle) if circle.stroke.width == 2.0 => Some(circle.stroke.color),
+            _ => None,
+        })
+        .expect("a ring is drawn around the place");
+    assert_ne!(ring, strip);
+}
+
+/// A note at the selected action is at that action. Once another action is selected, the
+/// note goes: it does not move to the bar that is selected next, to say of it what was said
+/// of the first.
+#[test]
+fn a_note_at_the_selection_stays_with_the_action_it_was_left_at() {
+    let (mut h, driver) = driven(ready());
+    let note = "The slowest step.";
+    let noted = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        drawn_over(h).into_iter().any(|(text, _)| text == note)
+    };
+    let select = |action: &str| Request::Select {
+        action: action.to_owned(),
+    };
+    done(&mut h, &driver, select("cxx_link"));
+    h.state_mut().detail = None;
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: drive::Target {
+                selection: true,
+                ..drive::Target::default()
+            },
+            note: note.to_owned(),
+        },
+    );
+    h.run();
+    assert!(noted(&h));
+    // It stays for as long as that action is the selection.
+    h.run();
+    assert!(noted(&h));
+
+    // The person selects another action.
+    let other = action_named(h.state(), "genrule");
+    h.state_mut().select(other);
+    h.state_mut().detail = None;
+    h.run();
+    assert_eq!(h.state().selected, Some(other));
+    assert!(!noted(&h), "the note is not at the action selected next");
+    let state = done(&mut h, &driver, Request::State);
+    assert!(
+        state.result["notes"].as_array().unwrap().is_empty(),
+        "the note is gone: {state:?}"
+    );
+
+    // It does not come back with the action that it was left at.
+    done(&mut h, &driver, select("cxx_link"));
+    h.state_mut().detail = None;
+    h.run();
+    assert!(!noted(&h));
+}
+
+/// Notes at two parts that are called the same are two notes: neither takes the place of
+/// the other. A second note at the same part does take the place of the first.
+#[test]
+fn notes_at_two_parts_that_are_called_the_same_do_not_replace_each_other() {
+    let (mut h, driver) = driven(ready());
+    let parts = look(&mut h, &driver);
+    let unnamed: Vec<u32> = parts
+        .iter()
+        .filter(|part| part.role == "part" && part.text.is_empty())
+        .map(|part| part.reference)
+        .collect();
+    assert!(
+        unnamed.len() >= 2,
+        "the window has parts that are called the same: {parts:#?}"
+    );
+    let point = |reference: u32, note: &str| Request::Point {
+        target: numbered(reference),
+        note: note.to_owned(),
+    };
+    for (reference, note) in [(unnamed[0], "the first"), (unnamed[1], "the second")] {
+        let reply = done(&mut h, &driver, point(reference, note));
+        assert_eq!(reply.says(), Some("left a note at part"));
+    }
+    h.run();
+    let notes = |h: &mut egui_kittest::Harness<'_, gui::Ready>| -> Vec<String> {
+        let state = done(h, &driver, Request::State);
+        state.result["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|note| note["note"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(notes(&mut h), ["the first", "the second"]);
+
+    done(&mut h, &driver, point(unnamed[0], "the first, again"));
+    h.run();
+    assert_eq!(notes(&mut h), ["the second", "the first, again"]);
+}
+
+// ---- the strip, the socket, and opening ----
+
+/// Once "Stop it" was pressed the strip says so for a while and then goes, and the window
+/// is the person's alone again. The strip stays for as long as a program's notes are in the
+/// window: its button is what takes them all away.
+#[test]
+fn the_strip_goes_once_stop_it_was_pressed_and_the_notes_are_gone() {
+    use egui::accesskit::Role;
+    const NO_LONGER: &str = "Programs can no longer drive this window.";
+    let (mut h, driver) = driven(ready());
+    // no waiting here: the strip has said it for long enough as soon as it has said it
+    let driver = driver.strip_stays(Duration::ZERO);
+    let top_of_the_bar = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.get_by_role_and_label(Role::Button, "Open").rect().top()
+    };
+    let under_the_strip = top_of_the_bar(&h);
+    assert!(gui::driver::can_be_driven(&h.ctx));
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Help"),
+            note: "a note".to_owned(),
+        },
+    );
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Stop it").click();
+    h.run();
+    assert!(!gui::driver::can_be_driven(&h.ctx));
+
+    // The note is still in the window, and so is the strip, with the button that removes it.
+    h.get_by_label(NO_LONGER);
+    assert_eq!(top_of_the_bar(&h), under_the_strip);
+    h.get_by_role_and_label(Role::Button, REMOVE_NOTES).click();
+    h.run();
+    assert!(h.query_by_label(NO_LONGER).is_none(), "the strip has gone");
+    assert!(h.query_by_label(REMOVE_NOTES).is_none());
+    assert!(
+        top_of_the_bar(&h) < under_the_strip,
+        "the window has the strip's place back"
+    );
+
+    // While the strip still says it, the window asks to be drawn again by the time the strip
+    // is to go: nothing else draws a window that nobody touches.
+    let (mut h, driver) = driven(ready());
+    let stays = Duration::from_secs(60);
+    let _driver = driver.strip_stays(stays);
+    h.get_by_role_and_label(Role::Button, "Stop it").click();
+    h.run();
+    h.get_by_label(NO_LONGER);
+    let again = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(
+        again <= stays,
+        "the window is drawn again in {again:?}, and the strip goes in {stays:?}"
+    );
+}
+
+/// The strip above everything says that a program can drive the window, what a program last
+/// did and what the window would not do for it. "Stop it" ends the driving for good.
+#[test]
+fn the_strip_says_what_a_program_last_did_and_stop_it_ends_it() {
+    let (mut h, driver) = driven(ready_to_run_again());
+    h.get_by_label("A program that you run on this machine can drive this window.");
+    let strip = h
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .rect();
+    let bar = h
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .rect();
+    assert!(
+        strip.bottom() <= bar.top(),
+        "the strip is above everything else in the window: {strip:?} and {bar:?}"
+    );
+
+    done(&mut h, &driver, press("Build timeline"));
+    h.run();
+    h.get_by_label(
+        "A program is driving this window. Last: it pressed \u{201c}Build timeline\u{201d}.",
+    );
+    // Once the window is out of the program's hands, the strip speaks of it in the past.
+    let driver = driver.hands_off(Duration::ZERO);
+    h.run();
+    h.get_by_label("A program drove this window. Last: it pressed \u{201c}Build timeline\u{201d}.");
+    h.state_mut().panels.command = false;
+
+    // What the window would not do is said for a while, in place of what was last done.
+    done(&mut h, &driver, press("Run it on a machine of its own"));
+    h.run();
+    h.get_by_label(&format!(
+        "{} If that was you, do it again in a moment.",
+        refusal(Outside::StartRun)
+    ));
+
+    // A note can be removed at the window.
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Help"),
+            note: "a note".to_owned(),
+        },
+    );
+    h.run();
+    // The button says whose notes, and the pointer resting on it says what a note is.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, REMOVE_NOTES)
+        .hover();
+    h.run();
+    h.get_by_label_contains("every note that the program left in this window");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, REMOVE_NOTES)
+        .click();
+    h.run();
+    let state = done(&mut h, &driver, Request::State);
+    assert!(state.result["notes"].as_array().unwrap().is_empty());
+    assert!(h.query_by_label(REMOVE_NOTES).is_none());
+
+    // One request is under way and one waits behind it as the person presses Stop it.
+    let under_way = driver.submit(Request::Wait {
+        text: Some("words that never show".to_owned()),
+        gone: None,
+        seconds: Some(100.0),
+    });
+    h.step();
+    let waiting = driver.submit(press("Build timeline"));
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .click();
+    h.run();
+    let stopped = Some(
+        "\u{201c}Stop it\u{201d} was pressed at the window: no program can drive it any more"
+            .to_owned(),
+    );
+    assert_eq!(under_way.try_recv().unwrap().error, stopped);
+    assert_eq!(waiting.try_recv().unwrap().error, stopped);
+    assert!(!h.state().panels.command, "what waited was not carried out");
+    h.get_by_label("Programs can no longer drive this window.");
+    assert!(h.query_by_label("Stop it").is_none());
+
+    // From then on a request is answered at once, and nothing is done.
+    let late = driver.submit(press("Build timeline"));
+    assert_eq!(late.try_recv().unwrap().error, stopped);
+    h.run();
+    assert!(!h.state().panels.command);
+    // The window is nobody's but the person's.
+    assert!(!gui::driver::in_hands(&h.ctx));
+}
+
+/// What the strip's button that takes a program's notes away says.
+const REMOVE_NOTES: &str = "Remove the program's notes";
+
+/// Puts the window in a program's hands, as it is when a program that has acted on it
+/// goes on to look at it. Its strip then says the same while a picture is drawn as it does
+/// once the picture is handed over: that a program is driving the window.
+fn in_a_programs_hands(h: &mut egui_kittest::Harness<'_, gui::Ready>, driver: &Driver) {
+    let a_key = Request::Key {
+        keys: "f9".to_owned(),
+    };
+    done(h, driver, a_key);
+    assert!(gui::driver::in_hands(&h.ctx));
+}
+
+/// A program is handed a picture of the window: what the person at it sees, the strip and
+/// the program's notes included, at the size of the window in points.
+///
+/// A note fades in, as a popup does. The picture is asked for as soon as the note is left,
+/// in a window that draws sixty frames a second, and shows the note as it is once it is all
+/// there.
+#[test]
+fn a_program_is_handed_a_picture_of_the_window() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let (mut h, driver) = driven_drawing(ready_over("tour"), 1.0 / 60.0, 1.0);
+    // As a real window has it. The windows of these tests otherwise draw at once what fades
+    // in: the harness gives them no time for it.
+    h.ctx.all_styles_mut(|style| style.animation_time = 0.2);
+    in_a_programs_hands(&mut h, &driver);
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Critical path"),
+            note: "The whole chain of steps is in here.".to_owned(),
+        },
+    );
+    let reply = done(&mut h, &driver, Request::Shot);
+    let shot = drive::Shot::of(&reply).expect("the answer has the picture");
+    assert_eq!((shot.width, shot.height), (1450, 900));
+    assert!(shot.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(
+        shot.png.len() < 1450 * 900 * 3 / 8,
+        "packed to under an eighth of its colors: {} bytes",
+        shot.png.len()
+    );
+
+    // It is the picture that the window draws.
+    settle(&mut h);
+    let drawn = h.render().expect("the scene is drawn");
+    let rgb = drawn
+        .pixels()
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect();
+    let drawn =
+        retrace::picture::Picture::new(drawn.width() as usize, drawn.height() as usize, rgb)
+            .expect("the window has a size");
+    assert!(
+        shot.png == drawn.png(),
+        "the picture is not the window as it is drawn"
+    );
+    // The strip says what the program last did, as for anything else it asks.
+    h.get_by_label("A program is driving this window. Last: it took a picture of the window.");
+    assert!(reply.refused.is_empty());
+}
+
+/// A screen that draws two pixels to a point draws the window at twice its size. The picture
+/// that a program is handed is at the window's size in points, so that a place in it is the
+/// same place in the window: what `look` says is at 100,40 is at 100,40 in the picture.
+#[test]
+fn the_picture_of_a_window_is_at_its_size_in_points_whatever_the_screen() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let (mut h, driver) = driven_drawing(ready_over("tour"), 0.25, 2.0);
+    in_a_programs_hands(&mut h, &driver);
+    let reply = done(&mut h, &driver, Request::Shot);
+    let shot = drive::Shot::of(&reply).expect("the answer has the picture");
+    assert_eq!((shot.width, shot.height), (1450, 900));
+
+    settle(&mut h);
+    let drawn = h.render().expect("the scene is drawn");
+    assert_eq!((drawn.width(), drawn.height()), (2900, 1800));
+    let rgb = drawn
+        .pixels()
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect();
+    let drawn = retrace::picture::Picture::new(2900, 1800, rgb).expect("the window has a size");
+    let at_its_size = drawn.scaled_to(1450, 900);
+    assert!(
+        shot.png == at_its_size.png(),
+        "the picture is not the window as it is drawn, at half the size"
+    );
+
+    // One place that `look` gives, in points: the strip's button. In the picture its edges
+    // are where `look` says they are. Outside them is the strip, in the color that the
+    // strip is drawn in, and inside them is the button, which is another color.
+    let parts = looking(&mut h, &driver, None, Some("Stop it"));
+    let [left, top, width, height] = part(&parts, "button", "Stop it").rect;
+    let down = (top + height / 2.0).round() as usize;
+    let color_at = |across: f32| {
+        at_its_size
+            .color_at(across.round() as usize, down)
+            .expect("the place is in the picture")
+    };
+    let strip = retrace::config::ui_color(retrace::config::UI_CAUTION);
+    let strip = [strip.r(), strip.g(), strip.b()];
+    assert_eq!(color_at(left - 3.0), strip, "left of the button");
+    assert_eq!(color_at(left + width + 3.0), strip, "right of the button");
+    let button = color_at(left + 2.0);
+    assert_ne!(button, strip, "inside the button's left edge");
+    assert_eq!(
+        color_at(left + width - 2.0),
+        button,
+        "inside the button's right edge"
+    );
+}
+
+/// What draws the window's pictures draws its ground where the window draws nothing, says
+/// why there is no picture where there can be none, and lets go of the textures that it is
+/// told a pass has done with.
+#[test]
+fn what_draws_a_picture_says_why_there_is_none() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let renderer = egui_kittest::wgpu::create_render_state(
+        egui_kittest::wgpu::default_wgpu_setup(),
+        eframe::egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    let draws = gui::offscreen::WithRenderer {
+        renderer: renderer.clone(),
+        made_with: eframe::egui_wgpu::RendererOptions::PREDICTABLE,
+        ground: [1.0, 0.0, 0.0, 1.0],
+    };
+    let ctx = egui::Context::default();
+    // a pass of a window of this size, which draws nothing
+    let pass = |size: egui::Vec2| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |_| {})
+    };
+    let has = |texture: egui::TextureId| renderer.renderer.read().texture(&texture).is_some();
+
+    let mut output = pass(egui::vec2(40.0, 30.0));
+    let picture = draws.picture(&ctx, &output).expect("drawn");
+    let red = retrace::picture::Picture::new(40, 30, [255, 0, 0].repeat(40 * 30))
+        .expect("a picture of a size");
+    assert!(picture.png() == red.png(), "the ground, all over");
+
+    // Part of a texture that the renderer was never handed whole: no picture, and the
+    // window goes on.
+    let never_whole = egui::TextureId::User(77);
+    let dot = || egui::ColorImage::filled([1, 1], egui::Color32::RED);
+    let part = egui::epaint::ImageDelta::partial([0, 0], dot(), Default::default());
+    output
+        .textures_delta
+        .set
+        .insert(never_whole, std::iter::once(part).collect());
+    let why = draws.picture(&ctx, &output).expect_err("no picture");
+    assert!(why.contains("does not have all"), "{why}");
+    assert!(!has(never_whole));
+
+    // Handed whole, it is the renderer's, until the renderer is told that a pass has done
+    // with it.
+    let whole = egui::epaint::ImageDelta::full(dot(), Default::default());
+    output
+        .textures_delta
+        .set
+        .insert(never_whole, std::iter::once(whole).collect());
+    draws.picture(&ctx, &output).expect("drawn");
+    assert!(has(never_whole));
+    draws.free(&[never_whole]);
+    assert!(!has(never_whole));
+    output.textures_delta.clear();
+
+    // A window of no size has no picture.
+    let mut nothing = pass(egui::Vec2::ZERO);
+    let why = draws.picture(&ctx, &nothing).expect_err("no picture");
+    assert!(why.contains("no size"), "{why}");
+    nothing.textures_delta.clear();
+}
+
+/// The window of a harness, for a pass that the driver runs. The harness draws its windows
+/// inside a frame of its own, 8 points in from the edge, and a part is told from the others
+/// by where in the window's making it was made. A pass of the driver's is given the same
+/// frame here, so that it draws what the harness draws. A real window has no such frame:
+/// what runs it hands it the root of the pass, as the driver does.
+struct InHarness<'a>(&'a mut gui::Ready);
+
+impl Driven for InHarness<'_> {
+    fn state(&self) -> serde_json::Value {
+        Driven::state(&*self.0)
+    }
+
+    fn at_rest(&self) -> bool {
+        Driven::at_rest(&*self.0)
+    }
+
+    fn open(&mut self, what: &str) -> Result<String, String> {
+        Driven::open(&mut *self.0, what)
+    }
+
+    fn open_failure(&self) -> Option<String> {
+        Driven::open_failure(&*self.0)
+    }
+
+    fn select(&mut self, action: &str) -> Result<String, String> {
+        Driven::select(&mut *self.0, action)
+    }
+
+    fn show(&mut self, from: f64, to: f64) -> Result<String, String> {
+        Driven::show(&mut *self.0, from, to)
+    }
+
+    fn selection(&self) -> Option<egui::Rect> {
+        Driven::selection(&*self.0)
+    }
+
+    fn say(&mut self, said: String) {
+        Driven::say(&mut *self.0, said);
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        ui.scope_builder(egui::UiBuilder::new(), |ui| {
+            egui::Frame::central_panel(ui.style())
+                .outer_margin(8.0)
+                .inner_margin(0.0)
+                .show(ui, |ui| Driven::draw(&mut *self.0, ui));
+        });
+    }
+}
+
+/// A window that is covered by another window is not drawn, and is asked for no frame. A
+/// program is handed a picture of it all the same: the window draws itself for it, with
+/// what the program did while it was out of view. The picture is what the window shows
+/// once it is in view again.
+#[test]
+fn a_window_that_is_not_in_view_draws_a_picture_of_itself() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let (mut h, driver) = driven_drawing(ready_over("tour"), 0.25, 1.0);
+    cover(&mut h, true);
+    assert!(gui::driver::unseen(&h.ctx));
+    // Letters that the window has not written before: its fonts grow in a pass that the
+    // harness, which paints the window, never sees.
+    let note = "\u{a7}\u{b6} \u{c5}\u{d8}\u{e6}: the whole chain of steps is in here.";
+    let left = ask_unseen(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Critical path"),
+            note: note.to_owned(),
+        },
+    );
+    assert!(left.ok, "{left:?}");
+    // An action is selected, and its popup comes up while the window is out of view. A
+    // popup takes a few passes to find its size: it has had them by the pass that the
+    // picture is of.
+    let selected = ask_unseen(
+        &mut h,
+        &driver,
+        Request::Select {
+            action: "symlink tree".to_owned(),
+        },
+    );
+    assert!(selected.ok, "{selected:?}");
+
+    let answer = driver.submit(Request::Shot);
+    let ctx = h.ctx.clone();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let reply = loop {
+        driver.serve_unseen(&ctx, &mut InHarness(h.state_mut()));
+        if let Ok(reply) = answer.try_recv() {
+            break reply;
+        }
+        assert!(Instant::now() < deadline, "the window did not answer");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let shot = drive::Shot::of(&reply).unwrap_or_else(|| panic!("no picture: {reply:?}"));
+    assert_eq!((shot.width, shot.height), (1450, 900));
+
+    // In view again, the window shows what the picture has: the note and the popup are in
+    // both.
+    cover(&mut h, false);
+    settle(&mut h);
+    h.get_by_label(&format!("Note: {note}"));
+    assert!(
+        h.query_all_by_label("root//cli:buck2 (symlink tree)")
+            .next()
+            .is_some(),
+        "the popup of the action that was selected"
+    );
+    let drawn = h.render().expect("the scene is drawn");
+    let rgb = drawn
+        .pixels()
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect();
+    let drawn = retrace::picture::Picture::new(1450, 900, rgb).expect("the window has a size");
+    assert!(
+        shot.png == drawn.png(),
+        "the picture is not the window as it is drawn once it is in view"
+    );
+    // And it is not the window as it was before the program did any of that.
+    let before = {
+        let (mut h, driver) = driven_drawing(ready_over("tour"), 0.25, 1.0);
+        let reply = done(&mut h, &driver, Request::Shot);
+        drive::Shot::of(&reply).expect("the answer has the picture")
+    };
+    assert!(
+        shot.png != before.png,
+        "the note and the popup are in the picture"
+    );
+}
+
+/// A graphics card that is asked for what it does not do ends the program. What draws the
+/// window's pictures does not ask it: of a window that is larger than the card draws, and
+/// with a renderer that is not made as a picture is drawn, there is no picture, and why is
+/// said. The window goes on.
+#[test]
+fn what_draws_a_picture_asks_the_card_for_nothing_that_the_card_refuses() {
+    use eframe::egui_wgpu;
+
+    if !pictures_are_compared() {
+        return;
+    }
+    let made_with = egui_wgpu::RendererOptions::PREDICTABLE;
+    let renderer = egui_kittest::wgpu::create_render_state(
+        egui_kittest::wgpu::default_wgpu_setup(),
+        made_with,
+    );
+    let ctx = egui::Context::default();
+    // a pass of a window of this size, which has a few words in it
+    let pass = |size: egui::Vec2| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            ui.label("a window of a few words");
+        })
+    };
+    let draws = gui::offscreen::WithRenderer {
+        renderer: renderer.clone(),
+        made_with,
+        ground: [1.0, 0.0, 0.0, 1.0],
+    };
+    let mut small = pass(egui::vec2(40.0, 30.0));
+    let picture = draws.picture(&ctx, &small).expect("drawn");
+    assert_eq!((picture.width(), picture.height()), (40, 30));
+
+    // The renderer of a window that is drawn with four samples to a pixel.
+    let four = egui_wgpu::RendererOptions {
+        msaa_samples: 4,
+        ..made_with
+    };
+    let for_four = egui_wgpu::Renderer::new(&renderer.device, renderer.target_format, four);
+    let mut other = renderer.clone();
+    other.renderer = std::sync::Arc::new(egui::mutex::RwLock::new(for_four));
+    let with_four = gui::offscreen::WithRenderer {
+        renderer: other,
+        made_with: four,
+        ground: [1.0, 0.0, 0.0, 1.0],
+    };
+    let why = with_four.picture(&ctx, &small).expect_err("no picture");
+    assert!(why.contains("4 samples to a pixel"), "{why}");
+    small.textures_delta.clear();
+
+    // One pixel wider than the card draws.
+    let longest = renderer.device.limits().max_texture_dimension_2d;
+    let mut wide = pass(egui::vec2(longest as f32 + 1.0, 30.0));
+    let why = draws.picture(&ctx, &wide).expect_err("no picture");
+    assert!(
+        why.starts_with(&format!("the window is {} by 30 pixels", longest + 1)),
+        "{why}"
+    );
+    wide.textures_delta.clear();
+
+    // The card draws what it is asked for after that.
+    let mut small = pass(egui::vec2(40.0, 30.0));
+    let picture = draws.picture(&ctx, &small).expect("drawn");
+    assert_eq!((picture.width(), picture.height()), (40, 30));
+    small.textures_delta.clear();
+}
+
+/// Has the window system say whether the window of `h` is covered by another window.
+fn cover(h: &mut egui_kittest::Harness<'_, gui::Ready>, covered: bool) {
+    let window = h
+        .input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default();
+    window.minimized = Some(false);
+    window.occluded = Some(covered);
+    h.step();
+}
+
+/// Asks the window for `request` while it is not drawn. As eframe has it then: no frame is
+/// drawn, and the window is told to answer.
+fn ask_unseen(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    request: Request,
+) -> drive::Reply {
+    let answer = driver.submit(request);
+    let ctx = h.ctx.clone();
+    driver.serve_unseen(&ctx, h.state_mut());
+    answer
+        .try_recv()
+        .expect("a window that is not drawn answers at once")
+}
+
+/// A window that is covered by another window, or minimized, is not drawn: no frame takes a
+/// press in. A program is not left to wait for one. What takes no frame is answered as ever,
+/// and the rest is answered at once with why it is not done.
+#[test]
+fn a_window_that_is_not_drawn_answers_what_takes_no_frame_and_says_why_not_the_rest() {
+    let (mut h, driver) = driven(ready_over("tour"));
+    let unseen = Some(gui::driver::UNSEEN.to_owned());
+    cover(&mut h, true);
+    assert!(gui::driver::unseen(&h.ctx));
+
+    // What the window has open, and what it last drew.
+    let state = ask_unseen(&mut h, &driver, Request::State);
+    assert!(state.ok, "{state:?}");
+    assert_eq!(state.result["hidden"], true);
+    let look = Request::Look {
+        within: None,
+        find: None,
+        all: false,
+        max: None,
+    };
+    let seen = ask_unseen(&mut h, &driver, look).look().expect("a look");
+    assert!(seen.unseen);
+    assert!(
+        seen.windows[0]
+            .parts
+            .iter()
+            .any(|part| part.text == "Critical path"),
+        "what it last drew: {seen:?}"
+    );
+    let hello = ask_unseen(&mut h, &driver, Request::Hello);
+    assert!(hello.ok, "{hello:?}");
+
+    // An action is selected, a stretch of the command is shown and a note is left. Each is
+    // there once the window is drawn again.
+    let select = Request::Select {
+        action: "symlink tree".to_owned(),
+    };
+    let reply = ask_unseen(&mut h, &driver, select);
+    assert!(reply.ok, "{reply:?}");
+    assert!(h.state().selected.is_some());
+    let reply = ask_unseen(
+        &mut h,
+        &driver,
+        Request::Show {
+            from: 5.0,
+            to: 5.85,
+        },
+    );
+    assert!(reply.ok, "{reply:?}");
+    let note = "The whole chain of steps is in here.";
+    let point = Request::Point {
+        target: words("Critical path"),
+        note: note.to_owned(),
+    };
+    let reply = ask_unseen(&mut h, &driver, point);
+    assert!(reply.ok, "{reply:?}");
+    let at_rest = Request::Wait {
+        text: None,
+        gone: None,
+        seconds: None,
+    };
+    let reply = ask_unseen(&mut h, &driver, at_rest);
+    assert_eq!(reply.says(), Some("the window is at rest"));
+
+    // The action that was selected has a popup that says "Critical path" too.
+    let the_button = || Request::Click {
+        target: drive::Target {
+            role: Some("button".to_owned()),
+            ..words("Critical path")
+        },
+        how: drive::Press::Part,
+    };
+
+    // What takes a frame is not done, and says why at once.
+    let takes_a_frame = [
+        the_button(),
+        Request::Hover {
+            target: words("Build timeline"),
+        },
+        Request::Type {
+            target: None,
+            text: "link".to_owned(),
+            keep: false,
+            enter: false,
+        },
+        Request::Key {
+            keys: "cmd+f".to_owned(),
+        },
+        Request::Open {
+            what: retrace::testdata("chain-trace.json"),
+        },
+        Request::Wait {
+            text: Some("steps".to_owned()),
+            gone: None,
+            seconds: None,
+        },
+    ];
+    for request in takes_a_frame {
+        let reply = ask_unseen(&mut h, &driver, request.clone());
+        assert_eq!(reply.error, unseen, "{request:?}");
+    }
+    // A picture takes no frame of the window system's: the window draws itself. This one
+    // was given nothing to draw with, and says that.
+    let reply = ask_unseen(&mut h, &driver, Request::Shot);
+    let why = reply.error.expect("no picture");
+    assert!(why.contains("cannot draw a picture of itself"), "{why}");
+
+    // A press that was under way as the window was covered is not made.
+    cover(&mut h, false);
+    let pressed = driver.submit(the_button());
+    h.step();
+    assert!(pressed.try_recv().is_err(), "the press is under way");
+    let ctx = h.ctx.clone();
+    driver.serve_unseen(&ctx, h.state_mut());
+    assert_eq!(pressed.try_recv().unwrap().error, unseen);
+    h.run();
+    assert!(!h.state().panels.cp, "the press was not made");
+
+    // In view again, the window is as the program left it, and takes a press.
+    assert!(!gui::driver::unseen(&h.ctx));
+    let state = done(&mut h, &driver, Request::State).result;
+    assert_eq!(state["hidden"], false);
+    assert_eq!(state["notes"][0]["note"], note);
+    assert_eq!(
+        state["selected"]["action"],
+        "root//cli:buck2 (symlink tree)"
+    );
+    assert_eq!(state["in_view"]["from_s"], 5.0);
+    done(&mut h, &driver, the_button());
+    assert!(h.state().panels.cp);
+}
+
+/// "Stop it" cuts short whatever a program has under way. A request that had made all of its
+/// presses by then was done, and is answered so. That is also the answer to a program that
+/// presses "Stop it" itself, which takes the window out of every program's hands.
+#[test]
+fn stop_it_answers_what_was_done_as_done_and_what_was_not_as_not_done() {
+    let stopped = Some(
+        "\u{201c}Stop it\u{201d} was pressed at the window: no program can drive it any more"
+            .to_owned(),
+    );
+    // The pointer goes to the button, presses and lets go within one frame, so that it is
+    // known what a program's request had got to by then.
+    let stop = |h: &mut egui_kittest::Harness<'_, gui::Ready>| {
+        let at = h
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+            .rect()
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.input_mut()
+            .events
+            .extend([egui::Event::PointerMoved(at), button(true), button(false)]);
+        h.step();
+    };
+
+    // A program presses the button itself, with another request waiting behind that one.
+    let (mut h, driver) = driven(ready());
+    let pressed = driver.submit(press("Stop it"));
+    let behind = driver.submit(press("Build timeline"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let reply = loop {
+        h.step();
+        if let Ok(reply) = pressed.try_recv() {
+            break reply;
+        }
+        assert!(Instant::now() < deadline, "the window did not answer");
+    };
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.says(), Some("pressed button \u{201c}Stop it\u{201d}"));
+    assert_eq!(behind.try_recv().unwrap().error, stopped);
+    h.run();
+    assert!(!h.state().panels.command, "what waited was not carried out");
+    h.get_by_label("Programs can no longer drive this window.");
+    let late = driver.submit(Request::State);
+    assert_eq!(late.try_recv().unwrap().error, stopped);
+
+    // A person presses it while a program's press has been made and the window is coming to
+    // rest: the press was done.
+    let (mut h, driver) = driven(ready());
+    let pressed = driver.submit(press("Critical path"));
+    while !h.state().panels.cp {
+        h.step();
+        assert!(Instant::now() < deadline, "the press was never made");
+    }
+    assert!(pressed.try_recv().is_err(), "the window is coming to rest");
+    stop(&mut h);
+    let reply = pressed
+        .try_recv()
+        .expect("it is answered as the window stops");
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(
+        reply.says(),
+        Some("pressed button \u{201c}Critical path\u{201d}")
+    );
+
+    // A person presses it before a program's press has been made: that press is not made.
+    let (mut h, driver) = driven(ready());
+    let pressed = driver.submit(press("Critical path"));
+    h.step();
+    assert!(pressed.try_recv().is_err(), "the press is under way");
+    stop(&mut h);
+    assert_eq!(pressed.try_recv().unwrap().error, stopped);
+    h.run();
+    assert!(!h.state().panels.cp, "the press was not made");
+
+    // Or in the very frame in which the window starts on the program's request.
+    let (mut h, driver) = driven(ready());
+    let pressed = driver.submit(press("Critical path"));
+    stop(&mut h);
+    assert_eq!(pressed.try_recv().unwrap().error, stopped);
+    h.run();
+    assert!(!h.state().panels.cp, "the press was not made");
+
+    // What the window would not do for a press that was made is in the answer all the same.
+    let (mut h, driver) = driven(ready_to_run_again());
+    let pressed = driver.submit(press(gui::rerun_ui::COPY));
+    while h.state().toast.is_none() {
+        h.step();
+        assert!(
+            Instant::now() < deadline,
+            "the window never said what it refused"
+        );
+    }
+    assert!(pressed.try_recv().is_err(), "the window is coming to rest");
+    stop(&mut h);
+    let reply = pressed
+        .try_recv()
+        .expect("it is answered as the window stops");
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.refused, [refusal(Outside::Copy)]);
+}
+
+/// A directory of this user's alone for a window's socket. Its path is short: the path of a
+/// socket has to fit in about a hundred bytes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn socket_directory(name: &str) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let dir = std::env::temp_dir().join(format!("rc-{}-{name}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    dir
+}
+
+/// Asks the window through its socket, as `retrace ctl` does, while the window draws. `None`
+/// when nothing answers there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ask_through(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    socket: &std::path::Path,
+    request: Request,
+) -> Option<drive::Reply> {
+    let socket = socket.to_owned();
+    let program = std::thread::spawn(move || {
+        drive::socket::ask(&socket, &request, Duration::from_secs(20)).ok()
+    });
+    while !program.is_finished() {
+        h.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    program.join().expect("the program's thread ends")
+}
+
+/// A program reaches the window through a socket file that only its user can open, for as long
+/// as the window listens: until a person stops it, or the window closes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_program_reaches_the_window_through_its_socket_until_a_person_stops_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = socket_directory("stop");
+    let (mut h, driver) = driven(ready());
+    let socket = driver.listen(&h.ctx, Some(&dir)).unwrap();
+    assert_eq!(socket, dir.join(format!("{}.sock", std::process::id())));
+    assert_eq!(
+        std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "only its user can open the socket"
+    );
+
+    let reply = ask_through(&mut h, &socket, press("Critical path")).unwrap();
+    assert_eq!(
+        reply.says(),
+        Some("pressed button \u{201c}Critical path\u{201d}")
+    );
+    assert!(h.state().panels.cp);
+    let seen = ask_through(
+        &mut h,
+        &socket,
+        Request::Look {
+            within: Some("Critical Path".to_owned()),
+            find: Some("steps".to_owned()),
+            all: false,
+            max: None,
+        },
+    )
+    .unwrap()
+    .look()
+    .expect("a look answers with the window");
+    assert!(seen.windows[0].parts[0].text.starts_with("2 steps"));
+
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .click();
+    // with the Critical Path popup open, a worker thread may still be at what each step
+    // would save
+    settle(&mut h);
+    assert!(!socket.exists(), "the socket file is gone");
+    assert!(ask_through(&mut h, &socket, Request::Hello).is_none());
+
+    // A window that listens where others can get in listens to nobody.
+    let (h, driver) = driven(ready());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let why = driver
+        .listen(&h.ctx, Some(&dir))
+        .expect_err("a directory that others can open is not listened in");
+    assert!(why.to_string().contains("is open to other users"), "{why}");
+    let mut h = h;
+    h.run();
+    h.get_by_label_contains("This window was started for a program to drive, and no program can: ");
+    assert!(
+        h.query_by_label("Stop it").is_none(),
+        "there is nothing to stop"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A program that is stopped while the window is at what it asked for has hung up. The
+/// window gives that request up, and answers the next program: it does not keep everyone
+/// waiting for as long as the request would have taken.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_program_that_hung_up_does_not_keep_the_window_from_the_next() {
+    use std::io::Write as _;
+
+    let dir = socket_directory("left");
+    let (mut h, driver) = driven(ready());
+    let socket = driver.listen(&h.ctx, Some(&dir)).unwrap();
+
+    // It asks the window to wait a hundred seconds for words that never show.
+    let wait = Request::Wait {
+        text: Some("words that never show".to_owned()),
+        gone: None,
+        seconds: Some(100.0),
+    };
+    let mut line = serde_json::to_vec(&wait).unwrap();
+    line.push(b'\n');
+    let mut left = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    left.write_all(&line).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while h.query_by_label_contains("Last: it waited.").is_none() {
+        h.step();
+        assert!(
+            Instant::now() < deadline,
+            "the window never took the wait up"
+        );
+    }
+    drop(left);
+
+    // The next program waits twenty seconds for its answer.
+    let reply =
+        ask_through(&mut h, &socket, Request::State).expect("the window answers the next program");
+    assert!(reply.ok, "{reply:?}");
+    driver.close();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A window that closes takes its socket file with it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_window_that_closes_takes_its_socket_away() {
+    let dir = socket_directory("close");
+    let (mut h, driver) = driven(ready());
+    let socket = driver.listen(&h.ctx, Some(&dir)).unwrap();
+    assert!(ask_through(&mut h, &socket, Request::Hello).unwrap().ok);
+    driver.close();
+    assert!(!socket.exists());
+    let late = driver.submit(Request::Hello);
+    assert_eq!(
+        late.try_recv().unwrap().error.as_deref(),
+        Some("the window was closed")
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `open` asks the window for a file as the Open menu does: by the path of a trace or of a log.
+#[test]
+fn open_asks_the_window_for_the_file_that_is_named() {
+    let (mut h, driver) = driven(ready());
+    let trace = testdata("chain-trace.json");
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Open {
+            what: trace.clone(),
+        },
+    );
+    assert_eq!(reply.result["showing"].as_str(), Some("command"));
+    match h.state_mut().open.req.take() {
+        Some(gui::open::Request::Trace(path)) => assert_eq!(path, PathBuf::from(&trace)),
+        _ => panic!("the window was not asked for the trace"),
+    }
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Open {
+            what: "what names nothing".to_owned(),
+        },
+    );
+    assert!(
+        why.starts_with("what names nothing names nothing to open: "),
+        "{why}"
+    );
+    assert!(h.state().open.req.is_none());
+}
+
+// ---- a number for a number box or a slider ----
+
+/// The slider of the critical path's steps, by its words and its kind: the label beside it
+/// says the same.
+fn step_slider() -> drive::Target {
+    drive::Target {
+        role: Some("slider".to_owned()),
+        ..words("Step")
+    }
+}
+
+/// What the slider of the critical path's steps holds, and the number box beside it with
+/// what that holds, as `look` has them.
+fn step_numbers(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+) -> (Option<String>, u32, Option<String>) {
+    let parts = looking(h, driver, Some("Critical Path"), None);
+    let slider = part(&parts, "slider", "Step").holds.clone();
+    let boxed = parts
+        .iter()
+        .find(|part| part.role == "number box")
+        .expect("the slider has a number box beside it");
+    (slider, boxed.reference, boxed.holds.clone())
+}
+
+/// `set` gives a slider and a number box their number, and the window goes by it as it goes
+/// by a number that a person gave.
+#[test]
+fn set_gives_a_slider_and_a_number_box_their_number() {
+    let (mut h, driver) = driven(ready_over("tour"));
+    done(&mut h, &driver, press("Critical path"));
+    let said = |reply: &drive::Reply| reply.result["said"].as_str().map(str::to_owned);
+    let (slider, boxed, holds) = step_numbers(&mut h, &driver);
+    assert_eq!(h.state().cp_step, 0);
+    // a slider is drawn with no words for its number, and `look` has the number all the same
+    assert_eq!(
+        (slider.as_deref(), holds.as_deref()),
+        (Some("1"), Some("1"))
+    );
+
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Set {
+            target: step_slider(),
+            value: 3.0,
+        },
+    );
+    assert_eq!(
+        said(&reply).as_deref(),
+        Some("set slider \u{201c}Step\u{201d} to 3")
+    );
+    assert_eq!(h.state().cp_step, 2, "the window shows the third step");
+    // the strip tells the person at the window
+    h.run();
+    h.get_by_label("A program is driving this window. Last: it set \u{201c}Step\u{201d} to 3.");
+    let (slider, _, holds) = step_numbers(&mut h, &driver);
+    assert_eq!(
+        (slider.as_deref(), holds.as_deref()),
+        (Some("3"), Some("3"))
+    );
+
+    // the number box, which has no words on it, by its reference
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Set {
+            target: numbered(boxed),
+            value: 5.0,
+        },
+    );
+    assert_eq!(said(&reply).as_deref(), Some("set number box to 5"));
+    assert_eq!(h.state().cp_step, 4);
+    let (slider, _, holds) = step_numbers(&mut h, &driver);
+    assert_eq!(
+        (slider.as_deref(), holds.as_deref()),
+        (Some("5"), Some("5"))
+    );
+
+    // a slider of whole numbers does not hold 2.5, and the answer says what it holds
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Set {
+            target: step_slider(),
+            value: 2.5,
+        },
+    );
+    assert_eq!(
+        said(&reply).as_deref(),
+        Some("set slider \u{201c}Step\u{201d} to 2.5: it holds 3")
+    );
+    assert_eq!(h.state().cp_step, 2);
+}
+
+/// A number that a part does not take is not set, and no part of another kind is given one.
+#[test]
+fn set_gives_no_number_that_the_part_does_not_take() {
+    let (mut h, driver) = driven(ready_over("tour"));
+    done(&mut h, &driver, press("Critical path"));
+    let steps = h.state().cp_list.len();
+    assert!(steps > 2, "the tour's path has steps to walk: {steps}");
+    for outside in [0.0, (steps + 1) as f64, 1e300] {
+        let why = not_done(
+            &mut h,
+            &driver,
+            Request::Set {
+                target: step_slider(),
+                value: outside,
+            },
+        );
+        assert!(
+            why.starts_with(&format!("slider \u{201c}Step\u{201d} takes 1 to {steps}: "))
+                && why.ends_with(" is outside that"),
+            "{why}"
+        );
+        assert_eq!(h.state().cp_step, 0, "{outside} was not set");
+    }
+    // the last step is one that it takes
+    done(
+        &mut h,
+        &driver,
+        Request::Set {
+            target: step_slider(),
+            value: steps as f64,
+        },
+    );
+    assert_eq!(h.state().cp_step, steps - 1);
+
+    // what is no number box and no slider
+    for (target, called) in [
+        (words("Fit"), "button \u{201c}Fit\u{201d}"),
+        (
+            drive::Target {
+                role: Some("label".to_owned()),
+                ..words("Step")
+            },
+            "label \u{201c}Step\u{201d}",
+        ),
+    ] {
+        let why = not_done(&mut h, &driver, Request::Set { target, value: 2.0 });
+        assert_eq!(
+            why,
+            format!("{called} is not a number box or a slider: a number is set in one")
+        );
+    }
+    assert_eq!(h.state().cp_step, steps - 1);
+
+    // text is not typed into a part that takes a number, and the answer says what is
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Type {
+            target: Some(step_slider()),
+            text: "2".to_owned(),
+            keep: false,
+            enter: true,
+        },
+    );
+    assert_eq!(
+        why,
+        "slider \u{201c}Step\u{201d} is not a text box: `retrace ctl set` sets its number"
+    );
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Type {
+            target: Some(words("Fit")),
+            text: "2".to_owned(),
+            keep: false,
+            enter: true,
+        },
+    );
+    assert_eq!(
+        why,
+        "button \u{201c}Fit\u{201d} is not a text box: text is typed into one"
+    );
+    assert_eq!(h.state().cp_step, steps - 1);
+}
+
+/// The number of removals of the cascade is in a number box, which takes it from `set`.
+#[test]
+fn set_gives_the_cascade_its_number_of_removals() {
+    let mut app = ready_over("chain");
+    app.panels.cascade = true;
+    let (mut h, driver) = driven(app);
+    let parts = looking(&mut h, &driver, Some(gui::cascade::TITLE), None);
+    let boxed = parts
+        .iter()
+        .find(|part| part.role == "number box")
+        .expect("the cascade has a number box")
+        .reference;
+    let most = retrace::sim::MAX_CASCADE_STEPS;
+    let wanted = most - 1;
+    assert_ne!(h.state().cascade.limit, wanted);
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Set {
+            target: numbered(boxed),
+            value: wanted as f64,
+        },
+    );
+    assert_eq!(
+        reply.result["said"].as_str(),
+        Some(format!("set number box to {wanted}").as_str())
+    );
+    assert_eq!(h.state().cascade.limit, wanted);
+    let parts = looking(&mut h, &driver, Some(gui::cascade::TITLE), None);
+    let holds = parts
+        .iter()
+        .find(|part| part.role == "number box")
+        .and_then(|part| part.holds.clone());
+    assert_eq!(holds, Some(wanted.to_string()));
+
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Set {
+            target: numbered(boxed),
+            value: (most + 1) as f64,
+        },
+    );
+    assert_eq!(
+        why,
+        format!("number box takes 1 to {most}: {} is outside that", most + 1)
+    );
+    assert_eq!(h.state().cascade.limit, wanted);
+}
+
+// ---- the manual, and what the person sees ----
+
+/// The manual is what a program goes by. Every command that it shows being run is run here,
+/// in its order, in a window on the build that it was written with, and prints what the manual
+/// says it prints.
+#[test]
+fn the_manual_shows_what_its_commands_print() {
+    // A picture takes a renderer. A run that compares no pictures may have none.
+    let draws = pictures_are_compared();
+    let (mut h, driver) = if draws {
+        driven_drawing(ready_over("tour"), 0.25, 1.0)
+    } else {
+        driven(ready_over("tour"))
+    };
+    let mut ran = 0;
+    for example in drive::examples(drive::MANUAL) {
+        let line = example.words.join(" ");
+        let (request, file, json) = match drive::ctl_from_args(&example.words) {
+            Ok(drive::Ctl::Ask { request, json, .. }) => (request, None, json),
+            Ok(drive::Ctl::Shot { file, .. }) if draws => (Request::Shot, Some(file), false),
+            Ok(drive::Ctl::Shot { .. }) => continue,
+            // no window is asked for these
+            Ok(drive::Ctl::Manual | drive::Ctl::Windows) => continue,
+            Err(why) => panic!("the manual shows `retrace ctl {line}`, which is not read: {why}"),
+        };
+        let reply = if let Request::Open { what } = &request {
+            // The window of this test is the window of one build, and what it is asked to
+            // open is opened by the program around it. The test is that program here: it
+            // takes what the window was asked for, which is the log that the manual names,
+            // and puts the build of that log in the window. The answer comes once that
+            // build is on screen and at rest.
+            let answer = driver.submit(request.clone());
+            h.step();
+            match h.state_mut().open.req.take() {
+                Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(log), _)) => {
+                    assert_eq!(log, PathBuf::from(what));
+                }
+                _ => panic!("the window was not asked to open {what}"),
+            }
+            assert!(answer.try_recv().is_err(), "the build is not on screen yet");
+            *h.state_mut() = ready_over("tour");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                h.step();
+                if let Ok(reply) = answer.try_recv() {
+                    break reply;
+                }
+                assert!(Instant::now() < deadline, "the window did not answer");
+            }
+        } else {
+            ask(&mut h, &driver, request.clone())
+        };
+        settle(&mut h);
+        let printed = match &file {
+            // what is printed once the picture is in the file
+            Some(file) => {
+                let shot = drive::Shot::of(&reply).expect("the window answers with a picture");
+                format!("{}\n", shot.said(file))
+            }
+            // the answer as it came, on one line
+            None if json => format!("{}\n", serde_json::to_string(&reply).unwrap()),
+            None => drive::rendered(&request, &reply),
+        };
+        let left_out = |shown: &&str| shown.trim() == "...";
+        let mut lines = printed.lines();
+        for shown in example.prints.iter().filter(|shown| !left_out(shown)) {
+            assert!(
+                lines.any(|line| line == *shown),
+                "The manual, docs/driving.md, shows `retrace ctl {line}` printing the line\n\
+                 {shown}\nand what it prints is\n{printed}"
+            );
+        }
+        if !example.prints.iter().any(left_out) {
+            assert_eq!(
+                example.prints.len(),
+                printed.lines().count(),
+                "The manual, docs/driving.md, shows less than `retrace ctl {line}` prints, \
+                 which is\n{printed}"
+            );
+        }
+        ran += 1;
+    }
+    assert!(ran >= 35, "the manual shows its commands being run: {ran}");
+}
+
+/// What the person at the window sees while a program shows them around: the strip that says
+/// so, and the program's notes, each with a frame around what it is about.
+#[test]
+fn a_driven_window_says_so_and_shows_a_programs_notes() {
+    let (mut h, driver) = driven(ready_over("tour"));
+    done(
+        &mut h,
+        &driver,
+        Request::Select {
+            action: "buck2_build_api".to_owned(),
+        },
+    );
+    done(
+        &mut h,
+        &driver,
+        Request::Key {
+            keys: "shift+escape".to_owned(),
+        },
+    );
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: drive::Target {
+                selection: true,
+                ..drive::Target::default()
+            },
+            note: "The slowest step: 1.5 s of the 5.8 s.".to_owned(),
+        },
+    );
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Critical path"),
+            note: "The whole chain of steps is in here.".to_owned(),
+        },
+    );
+    h.run();
+    h.get_by_label(
+        "A program is driving this window. Last: it left a note at \u{201c}Critical path\u{201d}.",
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Stop it");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, REMOVE_NOTES);
+    snapshot(&mut h, "driven_window");
+}
+
+/// A window can be driven only if that was asked for as it was started. Any other window has
+/// no driver: it has no strip, nothing listens for it, and it refuses nothing.
+#[test]
+fn a_window_that_was_not_started_to_be_driven_has_no_driver() {
+    let mut h = harness(ready());
+    h.run();
+    assert!(gui::driver::of(&h.ctx).is_none());
+    assert!(!gui::driver::in_hands(&h.ctx));
+    assert!(h.query_by_label("Stop it").is_none());
+    assert!(
+        h.query_by_label_contains("can drive this window").is_none(),
+        "nothing says that the window can be driven, because it cannot"
+    );
+    assert_eq!(
+        OUTSIDE.map(|outside| gui::driver::may(&h.ctx, outside)),
+        OUTSIDE.map(|_| Ok(()))
+    );
+    assert!(
+        !drive::control_asked(),
+        "nothing asks for control unless the command line has --control"
+    );
+}
+
+/// The manual that `retrace ctl help` prints is a page of the Help menu.
+#[test]
+fn the_manual_is_a_page_of_the_help_menu() {
+    let mut h = harness(ready());
+    choose_help(&mut h, "Driving the window from a program");
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some("Driving the window from a program")
+    );
+    h.get_by_label("What a program can do, and what it cannot");
+    h.get_by_label_contains("pressed button \u{201c}Critical path\u{201d}\n$ retrace ctl wait");
+}
+
+/// The strip is over everything else in the window. A popup that a person has moved to the
+/// top of the window does not cover it, and its button is pressed all the same.
+#[test]
+fn the_strip_is_over_a_popup_that_was_moved_onto_it() {
+    let mut app = ready();
+    app.panels.cp = true;
+    let (mut h, driver) = driven(app);
+    let stop = h
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .rect();
+    // A person takes the popup by its title bar and moves it up, over the strip.
+    let parts = look(&mut h, &driver);
+    let [left, top, width, _] = part(&parts, "window", "Critical Path").rect;
+    let grip = egui::pos2(left + width / 2.0, top + 12.0);
+    let moved_to = egui::pos2(grip.x - left + 20.0, stop.center().y);
+    h.hover_at(grip);
+    h.run();
+    h.drag_at(grip);
+    h.run();
+    h.hover_at(moved_to);
+    h.run();
+    h.drop_at(moved_to);
+    h.run();
+    let parts = look(&mut h, &driver);
+    let [left, top, width, height] = part(&parts, "window", "Critical Path").rect;
+    let popup = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height));
+    assert!(
+        popup.contains(stop.center()),
+        "the popup is where the strip's button is: {popup:?} and {stop:?}"
+    );
+
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .click();
+    h.run();
+    h.get_by_label("Programs can no longer drive this window.");
+    let late = driver.submit(Request::Hello);
+    assert_eq!(
+        late.try_recv().unwrap().error.as_deref(),
+        Some("\u{201c}Stop it\u{201d} was pressed at the window: no program can drive it any more")
+    );
+}
+
+/// The rings that a program's notes put around places in the window's last frame, each with
+/// the part of the window that it may be drawn in.
+fn rings(h: &egui_kittest::Harness<'_, gui::Ready>) -> Vec<(egui::Rect, egui::Pos2)> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Circle(circle)
+                if circle.stroke.width == 2.0 && circle.fill == egui::Color32::TRANSPARENT =>
+            {
+                Some((clipped.clip_rect, circle.center))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Nothing of a note is drawn over the strip that says a program is driving the window: not
+/// its words, and not the frame it puts around a place that is in the strip.
+#[test]
+fn no_note_is_drawn_over_the_strip() {
+    let (mut h, driver) = driven(ready());
+    let stop = h
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .rect();
+    let note = "Nobody is driving this window.";
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: drive::Target {
+                at: Some([stop.center().x, stop.center().y]),
+                ..drive::Target::default()
+            },
+            note: note.to_owned(),
+        },
+    );
+    h.run();
+    let rings = rings(&h);
+    assert_eq!(rings.len(), 1, "{rings:?}");
+    let (drawn_in, around) = rings[0];
+    assert!(stop.contains(around), "the ring is around the place");
+    assert!(
+        drawn_in.top() > stop.bottom(),
+        "and none of it is drawn where the strip is: {drawn_in:?} and {stop:?}"
+    );
+    let words = drawn_over(&h)
+        .into_iter()
+        .find(|(text, _)| text == note)
+        .map(|(_, at)| at)
+        .expect("the note is drawn");
+    assert!(
+        words.top() > stop.bottom(),
+        "the note is under the strip: {words:?} and {stop:?}"
+    );
+    // the strip says what it says
+    h.get_by_label_contains("A program drove this window. Last: it left a note at ");
+}
+
+/// A note lies over a part of the window. A press on it takes the note away and reaches
+/// nothing under it: nobody presses something that a program's note hides.
+#[test]
+fn a_press_on_a_note_takes_the_note_away_and_reaches_nothing_under_it() {
+    let (mut h, driver) = driven(ready());
+    let link = action_named(h.state(), "cxx_link");
+    let [x, y] = middle_of_bar(h.state(), link);
+    let bar = egui::pos2(x, y);
+    // a note at a place up and to the left of the bar's middle: its card lies over the middle
+    let note = "Look at this step first.";
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: drive::Target {
+                at: Some([x - 18.0, y - 30.0]),
+                ..drive::Target::default()
+            },
+            note: note.to_owned(),
+        },
+    );
+    h.run();
+    let card = h
+        .get_by_role_and_label(egui::accesskit::Role::Button, &format!("Note: {note}"))
+        .rect();
+    assert!(
+        card.contains(bar),
+        "the note lies over the bar: {card:?} and {bar:?}"
+    );
+    let press_at = |h: &mut egui_kittest::Harness<'_, gui::Ready>, at: egui::Pos2| {
+        h.hover_at(at);
+        h.run();
+        h.drag_at(at);
+        h.run();
+        h.drop_at(at);
+        h.run();
+    };
+
+    press_at(&mut h, bar);
+    assert_eq!(
+        h.state().selected,
+        None,
+        "the press did not reach the bar under the note"
+    );
+    let state = done(&mut h, &driver, Request::State);
+    assert!(
+        state.result["notes"].as_array().unwrap().is_empty(),
+        "the press took the note away"
+    );
+    assert!(h.query_by_label(&format!("Note: {note}")).is_none());
+
+    // With the note gone, the same press is the bar's.
+    press_at(&mut h, bar);
+    assert_eq!(h.state().selected, Some(link));
+
+    // Words that a part says in full name the part, and not a note that repeats them.
+    h.state_mut().detail = None;
+    h.run();
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Help"),
+            note: "Critical path".to_owned(),
+        },
+    );
+    let reply = done(&mut h, &driver, press("Critical path"));
+    assert_eq!(
+        reply.says(),
+        Some("pressed button \u{201c}Critical path\u{201d}")
+    );
+    assert!(h.state().panels.cp);
+}
+
+/// A window keeps few notes, and short ones: a program cannot paper the window over.
+#[test]
+fn a_window_keeps_eight_notes_of_three_hundred_characters() {
+    let (mut h, driver) = driven(ready());
+    let at = |n: usize| drive::Target {
+        at: Some([100.0 + 40.0 * n as f32, 500.0]),
+        ..drive::Target::default()
+    };
+    for n in 0..8 {
+        let reply = done(
+            &mut h,
+            &driver,
+            Request::Point {
+                target: at(n),
+                note: format!("note {n}"),
+            },
+        );
+        assert!(
+            reply
+                .says()
+                .unwrap()
+                .starts_with("left a note at the place ")
+        );
+    }
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: at(8),
+            note: "x".repeat(400),
+        },
+    );
+    assert!(
+        reply
+            .says()
+            .unwrap()
+            .ends_with(", and took the oldest note away to make room"),
+        "{reply:?}"
+    );
+    let state = done(&mut h, &driver, Request::State);
+    let notes = state.result["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 8);
+    assert_eq!(notes[0]["note"].as_str(), Some("note 1"));
+    assert_eq!(
+        notes[7]["note"].as_str(),
+        Some(format!("{}\u{2026}", "x".repeat(300)).as_str())
+    );
 }

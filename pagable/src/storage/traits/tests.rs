@@ -9,12 +9,14 @@
  */
 
 use std::any::TypeId;
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 
 use dashmap::try_result::TryResult;
 use dupe::Dupe;
@@ -155,6 +157,10 @@ impl ArcErase for PausedDataKeyLookupArc {
         ArcErase::set_data_key(&self.inner.arc, key)
     }
 
+    fn keeps_data_key(&self) -> bool {
+        true
+    }
+
     fn data_key(&self) -> Option<DataKey> {
         let key = self.inner.arc.data_key();
         if self.inner.pause_next_lookup.swap(false, Ordering::SeqCst) {
@@ -220,6 +226,9 @@ struct CountingStorage {
     store_count: AtomicUsize,
     /// Set when an arc was already visible in the cache at the moment it was keyed.
     keyed_while_visible: AtomicBool,
+    /// Whether the ticket of a row says how many rows were stored up to it, in shard 0,
+    /// rather than that the row has committed.
+    queues: bool,
 }
 
 impl CountingStorage {
@@ -229,6 +238,15 @@ impl CountingStorage {
             fetch_count: AtomicUsize::new(0),
             store_count: AtomicUsize::new(0),
             keyed_while_visible: AtomicBool::new(false),
+            queues: false,
+        }
+    }
+
+    /// A storage whose rows commit when a frontier says so.
+    fn queueing(inner: Arc<dyn PagableStorage>) -> Self {
+        Self {
+            queues: true,
+            ..Self::new(inner)
         }
     }
 }
@@ -274,8 +292,12 @@ impl PagableStorage for CountingStorage {
     }
 
     fn store_data_ticketed(&self, data: PagableData) -> anyhow::Result<(DataKey, WriteTicket)> {
-        self.store_count.fetch_add(1, Ordering::SeqCst);
-        self.inner.store_data_ticketed(data)
+        let stored = self.store_count.fetch_add(1, Ordering::SeqCst) + 1;
+        let (key, ticket) = self.inner.store_data_ticketed(data)?;
+        if self.queues {
+            return Ok((key, WriteTicket::new(0, stored as u64)));
+        }
+        Ok((key, ticket))
     }
 
     fn flush(&self) -> anyhow::Result<()> {
@@ -291,16 +313,19 @@ fn serialize_shared_arc_items(
     let finished = ArcSerCache::new();
     let mut keys = Vec::with_capacity(num_items);
     for i in 0..num_items {
+        // Each item holds the arc, so that page-out sees it shared and writes it once.
+        let item_arc = shared_arc.clone();
         let storage_context = storage.storage_context();
         let mut ser = SerializerForPaging::new(storage_context);
         (i as u8).pagable_serialize(&mut ser)?;
-        shared_arc.pagable_serialize(&mut ser)?;
+        item_arc.pagable_serialize(&mut ser)?;
         let (data, arcs) = ser.finish();
         keys.push(
             storage
                 .page_out_item(data, arcs, &finished, storage_context)
                 .map_err(|e| match e {
                     PageOutError::Failed(e) => e,
+                    PageOutError::Cancelled => panic!("unexpected Cancelled"),
                     PageOutError::AlreadyFailed => {
                         panic!("unexpected AlreadyFailed")
                     }
@@ -316,6 +341,8 @@ fn serialize_shared_arc_items(
 struct GatedValue {
     started: Barrier,
     release: Barrier,
+    /// Whether its serialization fails once released.
+    fails: bool,
 }
 
 impl GatedValue {
@@ -323,6 +350,14 @@ impl GatedValue {
         Self {
             started: Barrier::new(2),
             release: Barrier::new(2),
+            fails: false,
+        }
+    }
+
+    fn failing() -> Self {
+        Self {
+            fails: true,
+            ..Self::new()
         }
     }
 }
@@ -331,6 +366,9 @@ impl PagableSerialize for GatedValue {
     fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> crate::Result<()> {
         self.started.wait();
         self.release.wait();
+        if self.fails {
+            return Err(crate::Error::msg("this gated value does not serialize"));
+        }
         0u8.pagable_serialize(serializer)
     }
 }
@@ -343,26 +381,70 @@ impl<'de> PagableDeserialize<'de> for GatedValue {
     }
 }
 
+/// A value that holds a gated value in an arc. In an arc itself, it is an arc that a
+/// page-out item has claimed, and not yet written, for as long as the gate is shut.
+struct HoldsGatedValue(Arc<GatedValue>);
+
+impl PagableSerialize for HoldsGatedValue {
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> crate::Result<()> {
+        self.0.pagable_serialize(serializer)
+    }
+}
+
+impl<'de> PagableDeserialize<'de> for HoldsGatedValue {
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        _deserializer: &mut D,
+    ) -> crate::Result<Self> {
+        Err(crate::Error::msg("a gated value is never read back"))
+    }
+}
+
+fn try_page_out_item_ticketed(
+    storage: &CountingStorage,
+    finished: &ArcSerCache,
+    tag: u8,
+    arcs: &[&dyn PagableSerialize],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<DataKey, PageOutError> {
+    let (key, _rows) = try_page_out_item_with_rows(storage, finished, tag, arcs, cancelled)?;
+    Ok(key)
+}
+
+/// Pages out an item that references `arcs`, and returns its key and how many rows were
+/// stored for it.
+fn try_page_out_item_with_rows(
+    storage: &CountingStorage,
+    finished: &ArcSerCache,
+    tag: u8,
+    arcs: &[&dyn PagableSerialize],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(DataKey, usize), PageOutError> {
+    let storage_context = storage.storage_context();
+    let mut serializer = SerializerForPaging::new(storage_context);
+    tag.pagable_serialize(&mut serializer)
+        .map_err(PageOutError::Failed)?;
+    for arc in arcs {
+        arc.pagable_serialize(&mut serializer)
+            .map_err(PageOutError::Failed)?;
+    }
+    let (data, arcs) = serializer.finish();
+    let (key, _ticket, rows) =
+        storage.page_out_item_ticketed(data, arcs, finished, storage_context, cancelled)?;
+    Ok((key, rows))
+}
+
 fn page_out_item_ticketed(
     storage: &CountingStorage,
     finished: &ArcSerCache,
     tag: u8,
     arcs: &[&dyn PagableSerialize],
 ) -> anyhow::Result<DataKey> {
-    let storage_context = storage.storage_context();
-    let mut serializer = SerializerForPaging::new(storage_context);
-    tag.pagable_serialize(&mut serializer)?;
-    for arc in arcs {
-        arc.pagable_serialize(&mut serializer)?;
-    }
-    let (data, arcs) = serializer.finish();
-    let (key, _ticket) = storage
-        .page_out_item_ticketed(data, arcs, finished, storage_context)
-        .map_err(|error| match error {
-            PageOutError::Failed(error) => error,
-            PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
-        })?;
-    Ok(key)
+    try_page_out_item_ticketed(storage, finished, tag, arcs, &|| false).map_err(|error| match error
+    {
+        PageOutError::Failed(error) => error,
+        PageOutError::Cancelled => panic!("unexpected Cancelled"),
+        PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
+    })
 }
 
 /// An item's row can reference an arc that another item is still in the middle
@@ -405,6 +487,413 @@ fn arc_a_handed_back_item_references_is_bindable() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A cancelled item has written some of its arcs by the time it stops, and the row of
+/// an item that was handed back before the cancellation can reference one of them
+/// through an arc of its own. That item's value may be evicted, so the arc must be
+/// bindable although the item that wrote it never finished.
+#[test]
+fn arc_a_cancelled_item_wrote_is_bindable() -> anyhow::Result<()> {
+    let mem = InMemoryPagableStorage::new();
+    let storage = CountingStorage::new(mem.handle());
+    let finished = ArcSerCache::new();
+    let shared = PartialPagableArc::new(ResidentArcValue(7));
+    let holder = PartialPagableArc::new(shared.dupe());
+
+    // The writer asks whether it is cancelled once it has written `shared`. Before it
+    // is told so, the referrer writes `holder`, whose row references `shared`, and is
+    // handed back.
+    let referrer = Cell::new(None);
+    let writer = try_page_out_item_ticketed(&storage, &finished, 0, &[&shared], &|| {
+        if storage.store_count.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        referrer.set(Some(page_out_item_ticketed(
+            &storage,
+            &finished,
+            1,
+            &[&holder],
+        )));
+        true
+    });
+    assert!(matches!(writer, Err(PageOutError::Cancelled)));
+    let referrer = referrer
+        .take()
+        .expect("the writer wrote `shared` before it was cancelled")?;
+
+    let holder_key = storage.fetch_data_blocking(&referrer)?.arcs[0];
+    let shared_key = storage.fetch_data_blocking(&holder_key)?.arcs[0];
+    finished.bind_covered(&storage, &storage.commit_frontier());
+    let bound = storage.arc_cache().get(
+        &TypeId::of::<PartialPagableArc<ResidentArcValue>>(),
+        &shared_key,
+    );
+    assert!(
+        bound.is_some_and(|arc| arc.identity() == ArcErase::identity(&shared)),
+        "the referrer was handed back, but the arc its row references is not bound"
+    );
+    Ok(())
+}
+
+/// Pages out, on a thread of its own, an item that references `holder`.
+/// A page-out can start from the arcs of an earlier one that took many rows to write and
+/// whose rows committed. An item that references one of those does not write it again. It
+/// writes again an arc that took few rows, and one whose rows had not committed.
+#[test]
+fn page_out_from_kept_arcs_writes_small_and_uncommitted_arcs_again() -> anyhow::Result<()> {
+    let mem = InMemoryPagableStorage::new();
+    let storage = CountingStorage::queueing(mem.handle());
+    let finished = ArcSerCache::new();
+    let leaf = |content: u8| Arc::new(vec![content; 8]);
+    // Three rows each: the two arcs it holds, and its own.
+    let large: Arc<Vec<Arc<Vec<u8>>>> = Arc::new(vec![leaf(1), leaf(2)]);
+    let queued: Arc<Vec<Arc<Vec<u8>>>> = Arc::new(vec![leaf(3), leaf(4)]);
+    let small = leaf(5);
+    // An arc has a slot in the cache only if something else holds it as well.
+    let _others = (
+        [large.dupe(), large.dupe()],
+        [queued.dupe(), queued.dupe()],
+        [small.dupe(), small.dupe()],
+    );
+
+    page_out_item_ticketed(&storage, &finished, 0, &[&large, &small])?;
+    page_out_item_ticketed(&storage, &finished, 1, &[&queued])?;
+    assert_eq!(
+        storage.store_count.load(Ordering::SeqCst),
+        9,
+        "the rows of `large`, `small` and the first item, then of `queued` and the second"
+    );
+
+    // The five rows of the first item have committed, and those of the second have not.
+    let committed = CommitFrontier::new(vec![6]);
+    let chunks = finished.into_slot_chunks(2).into_iter().map(|mut chunk| {
+        chunk.retain_covered_with_rows(&committed, 3);
+        chunk
+    });
+    let kept: ArcSerCache = chunks.collect();
+    assert_eq!(
+        kept.len(),
+        1,
+        "`large` alone took three rows that committed"
+    );
+
+    page_out_item_ticketed(&storage, &kept, 2, &[&large, &small, &queued])?;
+    assert_eq!(
+        storage.store_count.load(Ordering::SeqCst),
+        14,
+        "the item's row, the row of `small` and the three of `queued`"
+    );
+    Ok(())
+}
+
+fn page_out_holder_on_thread(
+    storage: &Arc<CountingStorage>,
+    finished: &Arc<ArcSerCache>,
+    holder: &Arc<HoldsGatedValue>,
+    cancelled: impl Fn() -> bool + Send + 'static,
+) -> mpsc::Receiver<Result<DataKey, PageOutError>> {
+    let storage = storage.dupe();
+    let finished = finished.dupe();
+    let holder = holder.dupe();
+    let (result, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        result.send(try_page_out_item_ticketed(
+            &storage,
+            &finished,
+            0,
+            &[&holder],
+            &cancelled,
+        ))
+    });
+    receiver
+}
+
+/// How long an item gets to return once nothing holds it up.
+const ITEM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An item that fails while writing an arc has claimed the arcs that hold it. An item
+/// that references one of those is waiting for it, and learns that it was not written.
+#[test]
+fn failed_item_releases_the_arcs_it_claimed() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let finished = Arc::new(ArcSerCache::new());
+    let gated = Arc::new(GatedValue::failing());
+    let holder = Arc::new(HoldsGatedValue(gated.dupe()));
+
+    let claimer = page_out_holder_on_thread(&storage, &finished, &holder, || false);
+    gated.started.wait();
+    let waiter = page_out_holder_on_thread(&storage, &finished, &holder, || false);
+    gated.release.wait();
+
+    assert!(matches!(
+        claimer.recv_timeout(ITEM_TIMEOUT),
+        Ok(Err(PageOutError::Failed(_)))
+    ));
+    assert!(
+        matches!(
+            waiter.recv_timeout(ITEM_TIMEOUT),
+            Ok(Err(PageOutError::AlreadyFailed))
+        ),
+        "the item that waited for the claimed arc is still waiting"
+    );
+}
+
+/// An item waiting for an arc that a cancelled item claimed is cancelled too. The arc
+/// did not fail to serialize, and the waiting item does not report that it did.
+#[test]
+fn item_waiting_for_an_arc_of_a_cancelled_item_is_cancelled() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let finished = Arc::new(ArcSerCache::new());
+    let gated = Arc::new(GatedValue::new());
+    let holder = Arc::new(HoldsGatedValue(gated.dupe()));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let waiter_checks = Arc::new(AtomicUsize::new(0));
+
+    let claimer = page_out_holder_on_thread(&storage, &finished, &holder, {
+        let cancelled = cancelled.dupe();
+        move || cancelled.load(Ordering::SeqCst)
+    });
+    gated.started.wait();
+    let waiter = page_out_holder_on_thread(&storage, &finished, &holder, {
+        let cancelled = cancelled.dupe();
+        let waiter_checks = waiter_checks.dupe();
+        move || {
+            waiter_checks.fetch_add(1, Ordering::SeqCst);
+            cancelled.load(Ordering::SeqCst)
+        }
+    });
+    // The waiter asks once before it reaches the claimed arc, and then waits for it.
+    let asked_by = Instant::now() + ITEM_TIMEOUT;
+    while waiter_checks.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < asked_by,
+            "the item never asked whether it was cancelled"
+        );
+        std::thread::yield_now();
+    }
+    cancelled.store(true, Ordering::SeqCst);
+    gated.release.wait();
+
+    for item in [claimer, waiter] {
+        assert!(matches!(
+            item.recv_timeout(ITEM_TIMEOUT),
+            Ok(Err(PageOutError::Cancelled))
+        ));
+    }
+    assert_eq!(
+        storage.store_count.load(Ordering::SeqCst),
+        0,
+        "no row is written after the cancellation"
+    );
+}
+
+/// A parked item finds out that the page-out is cancelled without another item unparking
+/// it. Here the only other item is serializing the arc that the parked one waits for, and
+/// has yet to ask whether it is cancelled.
+#[test]
+fn parked_item_finds_out_that_it_is_cancelled() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let finished = Arc::new(ArcSerCache::new());
+    let gated = Arc::new(GatedValue::new());
+    let holder = Arc::new(HoldsGatedValue(gated.dupe()));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let is_cancelled = {
+        let cancelled = cancelled.dupe();
+        move || cancelled.load(Ordering::SeqCst)
+    };
+
+    let claimer = page_out_holder_on_thread(&storage, &finished, &holder, is_cancelled.clone());
+    gated.started.wait();
+    let waiter = page_out_holder_on_thread(&storage, &finished, &holder, is_cancelled);
+    let parked_by = Instant::now() + ITEM_TIMEOUT;
+    while finished.idle.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < parked_by, "the waiting item never parked");
+        std::thread::yield_now();
+    }
+
+    cancelled.store(true, Ordering::SeqCst);
+    assert!(
+        matches!(
+            waiter.recv_timeout(ITEM_TIMEOUT),
+            Ok(Err(PageOutError::Cancelled))
+        ),
+        "the item that waited is still parked"
+    );
+    gated.release.wait();
+    assert!(matches!(
+        claimer.recv_timeout(ITEM_TIMEOUT),
+        Ok(Err(PageOutError::Cancelled))
+    ));
+}
+
+/// The rows of an item are its own and those of the arcs it claimed, whichever worker
+/// stored them. Here the first item claims `holder` and waits in the arc that `holder`
+/// holds, with `extra` still to write. The second item waits for `holder`, so it is idle
+/// and may be handed `extra` to write: that row is still the first item's.
+#[test]
+fn rows_are_counted_for_the_item_that_claimed_their_arcs() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let finished = Arc::new(ArcSerCache::new());
+    let gated = Arc::new(GatedValue::new());
+    let holder = Arc::new(HoldsGatedValue(gated.dupe()));
+    let extra = Arc::new(vec![9u8; 8]);
+
+    // Arcs are written from the last serialized.
+    let first = std::thread::spawn({
+        let (storage, finished, holder) = (storage.dupe(), finished.dupe(), holder.dupe());
+        move || try_page_out_item_with_rows(&storage, &finished, 0, &[&extra, &holder], &|| false)
+    });
+    gated.started.wait();
+    let second = std::thread::spawn({
+        let (storage, finished, holder) = (storage.dupe(), finished.dupe(), holder.dupe());
+        move || try_page_out_item_with_rows(&storage, &finished, 1, &[&holder], &|| false)
+    });
+    let parked_by = Instant::now() + ITEM_TIMEOUT;
+    while finished.idle.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < parked_by, "the second item never parked");
+        std::thread::yield_now();
+    }
+    gated.release.wait();
+
+    let (_, first_rows) = first
+        .join()
+        .expect("first item")
+        .expect("first item is written");
+    let (_, second_rows) = second
+        .join()
+        .expect("second item")
+        .expect("second item is written");
+    assert_eq!(
+        first_rows, 4,
+        "the item's row and those of `extra`, `holder` and the arc `holder` holds"
+    );
+    assert_eq!(second_rows, 1, "the item's row alone");
+}
+
+/// An error in writing an arc is the failure of the item that claimed the arc, whichever
+/// worker hit it. Here the first item claims `holder` and waits in the arc that `holder`
+/// holds, with `fails` still to write. The second item waits for `holder`, so it is idle
+/// and may be handed `fails` to write: it is still the first item that fails, and the
+/// second is written.
+#[test]
+fn error_is_the_failure_of_the_item_that_claimed_the_arc() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let finished = Arc::new(ArcSerCache::new());
+    let gated = Arc::new(GatedValue::new());
+    let holder = Arc::new(HoldsGatedValue(gated.dupe()));
+    let fails = Arc::new(GatedValue::failing());
+
+    // Arcs are written from the last serialized.
+    let first = std::thread::spawn({
+        let (storage, finished) = (storage.dupe(), finished.dupe());
+        let (holder, fails) = (holder.dupe(), fails.dupe());
+        move || try_page_out_item_ticketed(&storage, &finished, 0, &[&fails, &holder], &|| false)
+    });
+    gated.started.wait();
+    let second = std::thread::spawn({
+        let (storage, finished, holder) = (storage.dupe(), finished.dupe(), holder.dupe());
+        move || try_page_out_item_ticketed(&storage, &finished, 1, &[&holder], &|| false)
+    });
+    let parked_by = Instant::now() + ITEM_TIMEOUT;
+    while finished.idle.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < parked_by, "the second item never parked");
+        std::thread::yield_now();
+    }
+    gated.release.wait();
+    fails.started.wait();
+    fails.release.wait();
+
+    assert!(matches!(
+        first.join().expect("first item"),
+        Err(PageOutError::Failed(_))
+    ));
+    assert!(
+        second.join().expect("second item").is_ok(),
+        "the item that points to no arc that failed is written"
+    );
+}
+
+/// An item that is written just as the page-out is cancelled is handed back, and the
+/// items that were waiting for arcs meanwhile learn that they are cancelled: they do not
+/// go on waiting for an arc that a cancelled item will not write.
+#[test]
+fn cancelled_item_that_was_written_wakes_the_items_that_wait() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let finished = Arc::new(ArcSerCache::new());
+    let gated = Arc::new(GatedValue::new());
+    let holder = Arc::new(HoldsGatedValue(gated.dupe()));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let is_cancelled = {
+        let cancelled = cancelled.dupe();
+        move || cancelled.load(Ordering::SeqCst)
+    };
+
+    let claimer = page_out_holder_on_thread(&storage, &finished, &holder, is_cancelled.clone());
+    gated.started.wait();
+    let waiter = page_out_holder_on_thread(&storage, &finished, &holder, is_cancelled);
+    let parked_by = Instant::now() + ITEM_TIMEOUT;
+    while finished.idle.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < parked_by, "the waiting item never parked");
+        std::thread::yield_now();
+    }
+
+    // This item has one arc. The page-out is cancelled once the arc's row and the item's
+    // own are stored, which this item finds out before it returns.
+    let arc = Arc::new(vec![1u8; 8]);
+    let written = try_page_out_item_ticketed(&storage, &finished, 1, &[&arc], &|| {
+        if storage.store_count.load(Ordering::SeqCst) >= 2 {
+            cancelled.store(true, Ordering::SeqCst);
+        }
+        cancelled.load(Ordering::SeqCst)
+    });
+    assert!(
+        written.is_ok(),
+        "the item was written before the cancellation"
+    );
+
+    assert!(
+        matches!(
+            waiter.recv_timeout(ITEM_TIMEOUT),
+            Ok(Err(PageOutError::Cancelled))
+        ),
+        "the item that waited is still parked"
+    );
+    gated.release.wait();
+    assert!(matches!(
+        claimer.recv_timeout(ITEM_TIMEOUT),
+        Ok(Err(PageOutError::Cancelled))
+    ));
+}
+
+/// A cancelled item stops at the next row it would write, not once it has written
+/// everything it references.
+#[test]
+fn cancelled_item_writes_no_further_row() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = CountingStorage::new(mem.handle());
+    let arcs: Vec<Arc<Vec<u8>>> = (0..3).map(|i| Arc::new(vec![i; 8])).collect();
+    let arcs: Vec<&dyn PagableSerialize> = arcs
+        .iter()
+        .map(|arc| arc as &dyn PagableSerialize)
+        .collect();
+
+    let result = try_page_out_item_ticketed(&storage, &ArcSerCache::new(), 0, &arcs, &|| {
+        storage.store_count.load(Ordering::SeqCst) >= 1
+    });
+
+    assert!(matches!(result, Err(PageOutError::Cancelled)));
+    assert_eq!(
+        storage.store_count.load(Ordering::SeqCst),
+        1,
+        "the item has three arcs and a row of its own to write"
+    );
+}
+
 fn page_out_paused_lookup_arc(
     storage: &CountingStorage,
     arc: &PausedDataKeyLookupArc,
@@ -418,6 +907,7 @@ fn page_out_paused_lookup_arc(
         .page_out_item(data, arcs, &ArcSerCache::new(), storage_context)
         .map_err(|error| match error {
             PageOutError::Failed(error) => error,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => {
                 anyhow::anyhow!("a separate serialization cache cannot already be failed")
             }
@@ -452,6 +942,7 @@ fn check_concrete_and_dyn_arc_views(dyn_first: bool) -> anyhow::Result<()> {
         .page_out_item(data, arcs, &finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
     assert_eq!(finished.len(), 2);
@@ -659,7 +1150,7 @@ fn exhausted_arc_slots_preserve_cursor_and_report_context() -> anyhow::Result<()
         data: vec![17],
         arcs: Vec::new(),
     };
-    let mut de = handle.root_deserializer(data.compute_key(), &data);
+    let mut de = handle.root_deserializer(DataKey::from_content_hash(data.content_hash()), &data);
     let before = de.position();
     let error = de.take_arc_key().expect_err("there are no arc slots");
     assert_eq!(
@@ -771,6 +1262,7 @@ fn unread_native_field_serializes_to_another_storage() -> anyhow::Result<()> {
         .page_out_item(bytes, arcs, &ArcSerCache::new(), context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => anyhow::anyhow!("unexpected prior page-out failure"),
         })?;
     drop(de);
@@ -891,6 +1383,7 @@ async fn page_out_does_not_duplicate_arc_serialization() -> anyhow::Result<()> {
                     .page_out_item(data, arcs, &finished, storage_context)
                     .map_err(|e| match e {
                         PageOutError::Failed(e) => e,
+                        PageOutError::Cancelled => panic!("unexpected Cancelled"),
                         PageOutError::AlreadyFailed => {
                             panic!("unexpected AlreadyFailed")
                         }
@@ -959,6 +1452,7 @@ fn page_out_reuses_data_key_recorded_during_deserialization() -> anyhow::Result<
         .page_out_item(data, arcs, &first_finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
     storage.flush()?;
@@ -982,6 +1476,7 @@ fn page_out_reuses_data_key_recorded_during_deserialization() -> anyhow::Result<
         .page_out_item(data, arcs, &second_finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
     storage.flush()?;
@@ -1508,6 +2003,7 @@ fn concurrent_page_ins_of_one_key_deserialize_once() -> anyhow::Result<()> {
         .page_out_item(data, arcs, &finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
     drop(original);
@@ -1564,6 +2060,7 @@ async fn page_in_reuses_pagable_arc_identity_without_pinning_it() -> anyhow::Res
         .page_out_item(data, arcs, &finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
     storage.flush()?;
@@ -1604,6 +2101,7 @@ async fn page_in_of_pinned_pagable_arc_does_not_pin_it_through_the_cache() -> an
         .page_out_item(data, arcs, &finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
     storage.flush()?;
@@ -1649,6 +2147,7 @@ fn page_in_reuses_arc_still_resident_after_page_out() -> anyhow::Result<()> {
         .page_out_item(data, arcs, &finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
 
@@ -1803,15 +2302,18 @@ fn shared_ser_cache_keeps_a_paged_out_arcs_address_reserved() {
     let storage = mem.handle();
     let finished = ArcSerCache::new();
 
+    // Held twice, so that it has a slot in the cache.
     let first = Arc::new(vec![1u8; 64]);
+    let also_first = first.dupe();
     let addr = Arc::as_ptr(&first) as usize;
     let first_key = page_out_arc(&storage, &first, &finished);
     assert_eq!(Arc::weak_count(&first), 1);
-    assert_eq!(Arc::strong_count(&first), 1);
-    drop(first);
+    assert_eq!(Arc::strong_count(&first), 2);
+    drop((first, also_first));
 
     assert!(alloc_arc_at(addr, 2).is_none());
     let second = Arc::new(vec![2u8; 64]);
+    let _also_second = second.dupe();
     let second_key = page_out_arc(&storage, &second, &finished);
     assert_ne!(second_key, first_key);
     assert_eq!(read_back_bytes(&storage, second_key), vec![2u8; 64]);
@@ -1821,6 +2323,51 @@ fn shared_ser_cache_keeps_a_paged_out_arcs_address_reserved() {
     assert_eq!(Arc::weak_count(&second), 0);
 }
 
+/// Binding an arc to its key does nothing for an arc that keeps no key, so only an arc that
+/// keeps one waits for its row to commit to be bound.
+#[test]
+fn only_an_arc_that_keeps_its_key_is_queued_for_binding() -> anyhow::Result<()> {
+    let mem = InMemoryPagableStorage::new();
+    let storage = CountingStorage::new(mem.handle());
+    let finished = ArcSerCache::new();
+
+    let keeps_none = Arc::new(vec![1u8; 8]);
+    try_page_out_item_ticketed(&storage, &finished, 0, &[&keeps_none], &|| false)?;
+    assert!(
+        finished
+            .take_covered(&CommitFrontier::everything())
+            .is_empty()
+    );
+
+    let keeps_one = PartialPagableArc::new(ResidentArcValue(7));
+    try_page_out_item_ticketed(&storage, &finished, 1, &[&keeps_one], &|| false)?;
+    assert_eq!(
+        finished.take_covered(&CommitFrontier::everything()).len(),
+        1
+    );
+    Ok(())
+}
+
+/// An arc that nothing but the value being written holds has no slot in the cache: nothing
+/// else can reach it, and a slot in the cache is kept for the whole page-out.
+#[test]
+fn arc_held_once_has_no_slot_in_the_cache() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = mem.handle();
+    let finished = ArcSerCache::new();
+
+    let held_once = Arc::new(vec![1u8; 64]);
+    let key = page_out_arc(&storage, &held_once, &finished);
+    assert_eq!(finished.len(), 0);
+    assert_eq!(Arc::weak_count(&held_once), 0);
+    assert_eq!(read_back_bytes(&storage, key), vec![1u8; 64]);
+
+    let held_twice = Arc::new(vec![2u8; 64]);
+    let _also_held = held_twice.dupe();
+    page_out_arc(&storage, &held_twice, &finished);
+    assert_eq!(finished.len(), 1);
+}
+
 /// The chunks hold every slot, and the arcs stay reserved until the chunks are dropped.
 #[test]
 fn into_slot_chunks_returns_every_slot() {
@@ -1828,12 +2375,17 @@ fn into_slot_chunks_returns_every_slot() {
     let storage = mem.handle();
     let finished = ArcSerCache::new();
     let arcs: Vec<_> = (0..5u8).map(|i| Arc::new(vec![i; 64])).collect();
+    // Held twice, so that they have slots in the cache.
+    let _also_arcs = arcs.clone();
     for arc in &arcs {
         page_out_arc(&storage, arc, &finished);
     }
 
     let chunks = finished.into_slot_chunks(2);
-    assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2, 1]);
+    assert_eq!(
+        chunks.iter().map(SlotChunk::len).collect::<Vec<_>>(),
+        [2, 2, 1]
+    );
     assert!(arcs.iter().all(|arc| Arc::weak_count(arc) == 1));
 
     drop(chunks);

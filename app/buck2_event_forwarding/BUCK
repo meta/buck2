@@ -6,7 +6,6 @@ rust_library(
     name = "buck2_event_forwarding",
     srcs = glob(["src/**/*.rs"]),
     test_deps = [
-        "fbsource//third-party/rust:prost",
         "fbsource//third-party/rust:serde_json",
         "fbsource//third-party/rust:tempfile",
         "//buck2/app/buck2_core:buck2_core",
@@ -17,6 +16,7 @@ rust_library(
         "fbsource//third-party/rust:async-compression",
         "fbsource//third-party/rust:futures",
         "fbsource//third-party/rust:parking_lot",
+        "fbsource//third-party/rust:prost",
         "fbsource//third-party/rust:tokio",
         "fbsource//third-party/rust:tracing",
         "//buck2/app/buck2_cli_proto:buck2_cli_proto",

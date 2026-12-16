@@ -58,6 +58,8 @@ use buck2_directory::directory::find::find;
 use buck2_directory::directory::fingerprinted_directory::FingerprintedDirectory;
 use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
+use buck2_error::ErrorTag;
+use buck2_error::conversion::from_any_with_tag;
 use buck2_error::internal_error;
 use buck2_events::dispatch::span_async;
 use buck2_execute::artifact_value::ArtifactValue;
@@ -108,6 +110,16 @@ use dupe::Dupe;
 use either::Either;
 use mini_vec::MiniBoxSlice;
 use pagable::Pagable;
+use pagable::PagableDeserialize;
+use pagable::PagableDeserializer;
+use pagable::PagableSerialize;
+use pagable::PagableSerializer;
+use pagable::pagable_slot::HasPagableRow;
+use pagable::pagable_slot::PagableRow;
+use pagable::pagable_slot::PagableRowCell;
+use pagable::pagable_slot::PagableSlot;
+use pagable::storage::handle::PagableStorageHandle;
+use pagable::storage::traits::PageOutRoot;
 use parking_lot::MappedMutexGuard;
 use parking_lot::Mutex;
 use parking_lot::MutexGuard;
@@ -126,9 +138,26 @@ fn strong_hash_bytes<T: StrongHash>(value: &T) -> Vec<u8> {
     hasher.finalize().as_bytes().to_vec()
 }
 
-/// Stable, forward-only key for a logical action, used as the persisted database key.
-fn encode_logical_key(logical: &LogicalActionKey) -> Vec<u8> {
-    strong_hash_bytes(logical)
+/// What the cache and the persisted database know a logical action by: the blake3 `StrongHash`
+/// of its [`LogicalActionKey`], stable across daemon restarts and collision-resistant.
+///
+/// The cache holds this and not the key: the key refers to the action's identifier, and for
+/// an anon-target or BXL action to its owner, which the graph allocated. An entry outlives an
+/// eviction of the graph's values, and a key held for it would keep that memory.
+#[derive(Clone, Copy, Dupe, PartialEq, Eq, Hash, Allocative)]
+struct LogicalKeyHash([u8; 32]);
+
+impl LogicalKeyHash {
+    fn of(logical: &LogicalActionKey) -> Self {
+        let mut hasher = Blake3StrongHasher::new();
+        logical.strong_hash(&mut hasher);
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    /// The persisted database key. Never decoded.
+    fn to_store_key(self) -> Vec<u8> {
+        self.0.to_vec()
+    }
 }
 
 /// Stable, forward-only key for a configuration, used as the persisted database `config_key` (which
@@ -143,45 +172,97 @@ fn encode_config_key(cfg: Option<Configuration>) -> Vec<u8> {
 /// Most logical actions are only ever
 /// seen under a single configuration, so that common case is stored inline (`One`) to avoid
 /// allocating a map for a single entry; a second configuration promotes the slot to `Many`.
+/// A dep-file entry as the cache holds it: in memory, or, once a page-out wrote it and an
+/// eviction dropped it, only in its row of the pagable storage. What the cache keeps of an
+/// evicted entry is whether its action ran locally, which `clear_non_local` asks.
+type CachedEntry = PagableSlot<DepFileState, bool>;
+
+/// Reads back an entry that an eviction dropped.
+async fn read_back(row: &PagableRow) -> buck2_error::Result<Arc<DepFileState>> {
+    if buck2_env!(
+        "BUCK2_TEST_FAIL_DEP_FILE_ENTRY_READ",
+        bool,
+        applicability = testing
+    )? {
+        return Err(buck2_error::buck2_error!(
+            ErrorTag::TestOnly,
+            "Injected failure to read a dep-file entry back \
+             (BUCK2_TEST_FAIL_DEP_FILE_ENTRY_READ)"
+        ));
+    }
+    row.read()
+        .await
+        .map_err(|e| from_any_with_tag(e, ErrorTag::Environment))
+        .buck_error_context("Failed to read a dep-file entry back")
+}
+
+/// Groups the per-configuration dep-file entries of one logical action, keyed by the action's
+/// configuration. The key is `None` for anon-target and BXL actions, which have no
+/// configuration (and always occupy their own single-entry slot).
+/// Most logical actions are only ever
+/// seen under a single configuration, so that common case is stored inline (`One`) to avoid
+/// allocating a map for a single entry; a second configuration promotes the slot to `Many`.
 #[derive(Allocative)]
 enum ConfigActionSlot {
-    One(Option<Configuration>, Arc<DepFileState>),
-    Many(BuckMutInsertionMap<Option<Configuration>, Arc<DepFileState>>),
+    One(Option<Configuration>, CachedEntry),
+    Many(BuckMutInsertionMap<Option<Configuration>, CachedEntry>),
 }
 
 impl ConfigActionSlot {
-    fn get(&self, cfg: Option<Configuration>) -> Option<&Arc<DepFileState>> {
+    fn get(&self, cfg: Option<Configuration>) -> Option<&CachedEntry> {
         match self {
-            ConfigActionSlot::One(c, s) => (*c == cfg).then_some(s),
+            ConfigActionSlot::One(c, entry) => (*c == cfg).then_some(entry),
             ConfigActionSlot::Many(m) => m.get(&cfg),
         }
     }
 
-    /// The dep-file state of every configuration in this slot other than `cfg`.
-    fn states_of_other_configurations(
+    fn get_mut(&mut self, cfg: Option<Configuration>) -> Option<&mut CachedEntry> {
+        match self {
+            ConfigActionSlot::One(c, entry) => (*c == cfg).then_some(entry),
+            ConfigActionSlot::Many(m) => m.get_mut(&cfg),
+        }
+    }
+
+    /// The entry of every configuration in this slot.
+    fn entries(&self) -> impl Iterator<Item = &CachedEntry> {
+        match self {
+            ConfigActionSlot::One(_, entry) => Either::Left(std::iter::once(entry)),
+            ConfigActionSlot::Many(m) => Either::Right(m.values()),
+        }
+    }
+
+    fn entries_mut(&mut self) -> impl Iterator<Item = &mut CachedEntry> {
+        match self {
+            ConfigActionSlot::One(_, entry) => Either::Left(std::iter::once(entry)),
+            ConfigActionSlot::Many(m) => Either::Right(m.values_mut()),
+        }
+    }
+
+    /// Every configuration in this slot other than `cfg`.
+    fn other_configurations(
         &self,
         cfg: Option<Configuration>,
-    ) -> impl Iterator<Item = &Arc<DepFileState>> {
+    ) -> impl Iterator<Item = Option<Configuration>> {
         match self {
-            ConfigActionSlot::One(c, s) => Either::Left((*c != cfg).then_some(s).into_iter()),
+            ConfigActionSlot::One(c, _) => Either::Left((*c != cfg).then_some(*c).into_iter()),
             ConfigActionSlot::Many(m) => {
-                Either::Right(m.iter().filter(move |(c, _)| **c != cfg).map(|(_, s)| s))
+                Either::Right(m.keys().copied().filter(move |c| *c != cfg))
             }
         }
     }
 
     /// Insert (or replace) `cfg`'s entry, promoting `One` -> `Many` when a second configuration
     /// appears.
-    fn insert(&mut self, cfg: Option<Configuration>, state: Arc<DepFileState>) {
+    fn insert(&mut self, cfg: Option<Configuration>, entry: CachedEntry) {
         match self {
             ConfigActionSlot::Many(m) => {
-                m.insert(cfg, state);
+                m.insert(cfg, entry);
             }
-            ConfigActionSlot::One(c, s) if *c == cfg => {
-                *s = state;
+            ConfigActionSlot::One(c, e) if *c == cfg => {
+                *e = entry;
             }
             _ => {
-                let ConfigActionSlot::One(c, s) =
+                let ConfigActionSlot::One(c, e) =
                     std::mem::replace(self, ConfigActionSlot::Many(BuckMutInsertionMap::new()))
                 else {
                     unreachable!("the arms above cover Many and the matching One");
@@ -189,8 +270,8 @@ impl ConfigActionSlot {
                 let ConfigActionSlot::Many(m) = self else {
                     unreachable!("just replaced with Many");
                 };
-                m.insert(c, s);
-                m.insert(cfg, state);
+                m.insert(c, e);
+                m.insert(cfg, entry);
             }
         }
     }
@@ -206,12 +287,12 @@ impl ConfigActionSlot {
         }
     }
 
-    /// Keep only entries whose state satisfies `f`; returns true if the slot is still non-empty.
-    fn retain_non_empty(&mut self, f: impl Fn(&Arc<DepFileState>) -> bool) -> bool {
+    /// Keep only the entries that satisfy `f`; returns true if the slot is still non-empty.
+    fn retain_non_empty(&mut self, f: impl Fn(&CachedEntry) -> bool) -> bool {
         match self {
-            ConfigActionSlot::One(_, s) => f(s),
+            ConfigActionSlot::One(_, entry) => f(entry),
             ConfigActionSlot::Many(m) => {
-                m.retain(|_, s| f(s));
+                m.retain(|_, entry| f(entry));
                 !m.is_empty()
             }
         }
@@ -219,29 +300,66 @@ impl ConfigActionSlot {
 }
 
 /// Backing store for one repo's dep-file cache: a concurrent map from `(logical action,
-/// configuration) -> dep-file state`. A logical action maps to a per-configuration slot, stored
+/// configuration) -> dep-file entry`. A logical action maps to a per-configuration slot, stored
 /// inline for the common single-configuration case and promoting to a map on a second
 /// configuration; DashMap's sharded locking synchronizes access. `cfg` is `None` for anon-target
 /// and BXL actions.
+///
+/// A page-out of the graph writes the entries to the pagable storage (`entries_to_page_out`),
+/// an eviction then drops them from memory (`evict`), and a lookup reads an entry back (`get`).
 #[derive(Default, Allocative)]
 struct ShardedDepFiles {
-    map: BuckDashMap<LogicalActionKey, ConfigActionSlot>,
+    map: BuckDashMap<LogicalKeyHash, ConfigActionSlot>,
 }
 
 impl ShardedDepFiles {
-    /// State cached for exactly this `(logical, cfg)`, if any.
-    fn get(
+    /// The entry cached for exactly this `(logical, cfg)`, if any, read back from its row if it
+    /// is not in memory.
+    async fn get(
         &self,
-        logical: &LogicalActionKey,
+        logical: LogicalKeyHash,
         cfg: Option<Configuration>,
-    ) -> Option<Arc<DepFileState>> {
-        self.map.get(logical)?.get(cfg).map(Dupe::dupe)
+    ) -> buck2_error::Result<Option<Arc<DepFileState>>> {
+        // No shard guard is held across the read: the entry, or its row, is copied out, and
+        // what is read goes back in under a new guard.
+        let entry = self
+            .map
+            .get(&logical)
+            .and_then(|slot| Some(slot.get(cfg)?.get()));
+        let row = match entry {
+            None => return Ok(None),
+            Some(Ok(state)) => return Ok(Some(state)),
+            Some(Err(row)) => row,
+        };
+        match read_back(&row).await {
+            Ok(state) => Ok(Some(match self.map.get_mut(&logical) {
+                // The entry the cache has by now: this one, unless another lookup read it
+                // back first, or the action ran again.
+                Some(mut slot) => match slot.get_mut(cfg) {
+                    Some(entry) => entry.make_resident(&row, state),
+                    None => state,
+                },
+                None => state,
+            })),
+            Err(e) => {
+                // The cache only saves work. An entry that cannot be read back cannot answer
+                // this lookup or any later one, so it is dropped, and the action runs.
+                self.map.remove_if_mut(&logical, |_, slot| {
+                    let unread = slot
+                        .get(cfg)
+                        .is_some_and(|entry| entry.is_paged_out_to(&row));
+                    unread && slot.remove(cfg)
+                });
+                soft_error!("dep_file_entry_unreadable", e);
+                Ok(None)
+            }
+        }
     }
 
-    /// Insert or replace the state for `(logical, cfg)`.
+    /// Insert or replace the entry for `(logical, cfg)`.
     fn insert(
         &self,
-        logical: LogicalActionKey,
+        logical: LogicalKeyHash,
         cfg: Option<Configuration>,
         state: Arc<DepFileState>,
     ) {
@@ -252,44 +370,89 @@ impl ShardedDepFiles {
             .or_insert_with({
                 let cfg = cfg.dupe();
                 let state = state.dupe();
-                move || ConfigActionSlot::One(cfg, state)
+                move || ConfigActionSlot::One(cfg, CachedEntry::new(state))
             })
-            .insert(cfg, state);
+            .insert(cfg, CachedEntry::new(state));
     }
 
     /// Remove the entry for `(logical, cfg)`, if present.
-    fn remove(&self, logical: &LogicalActionKey, cfg: Option<Configuration>) {
+    fn remove(&self, logical: LogicalKeyHash, cfg: Option<Configuration>) {
         // Remove the entry and, if that empties the slot, drop the slot -- both under one guard.
-        self.map.remove_if_mut(logical, |_, slot| slot.remove(cfg));
+        self.map.remove_if_mut(&logical, |_, slot| slot.remove(cfg));
     }
 
-    /// Every cached state for `logical` built this session under a configuration other than `cfg`
-    /// -- the cross-configuration candidates. Returned owned so the caller can drop the shard guard
-    /// before awaiting. Entries from previous daemon sessions are not held here; they are loaded on
-    /// demand from the persisted store (see `match_if_identical_action`).
-    fn states_of_other_configurations(
+    /// The configurations other than `cfg` that `logical` has an entry for -- the
+    /// cross-configuration candidates, for the caller to `get` one at a time. No shard guard is
+    /// held when this returns. Entries from previous daemon sessions are not held here; they
+    /// are loaded on demand from the persisted store (see `match_if_identical_action`).
+    fn other_configurations(
         &self,
-        logical: &LogicalActionKey,
+        logical: LogicalKeyHash,
         cfg: Option<Configuration>,
-    ) -> Vec<Arc<DepFileState>> {
-        match self.map.get(logical) {
-            Some(slot) => slot
-                .states_of_other_configurations(cfg)
-                .map(Dupe::dupe)
-                .collect(),
+    ) -> Vec<Option<Configuration>> {
+        match self.map.get(&logical) {
+            Some(slot) => slot.other_configurations(cfg).collect(),
             None => Vec::new(),
         }
     }
 
-    /// Drop every entry whose state does not satisfy `keep`.
-    fn retain(&self, keep: impl Fn(&DepFileState) -> bool) {
+    /// Drop every entry that does not satisfy `keep`.
+    fn retain(&self, keep: impl Fn(&CachedEntry) -> bool) {
         self.map
-            .retain(|_, slot| slot.retain_non_empty(|state| keep(state)));
+            .retain(|_, slot| slot.retain_non_empty(|entry| keep(entry)));
     }
 
     /// Drop all entries.
     fn clear(&self) {
         self.map.clear();
+    }
+
+    /// The entries that are in memory and that no row holds as they are, each as a root for a
+    /// page-out of the graph to `storage` to write.
+    fn entries_to_page_out(&self, storage: &PagableStorageHandle) -> Vec<Box<dyn PageOutRoot>> {
+        let mut roots = Vec::new();
+        for slot in self.map.iter() {
+            let entries = slot.value().entries();
+            roots.extend(entries.filter_map(|entry| entry.to_page_out(storage)));
+        }
+        roots
+    }
+
+    /// Drops from memory the entries a row holds. Returns how many.
+    fn evict(&self) -> u64 {
+        self.map
+            .iter_mut()
+            .map(|mut slot| {
+                let entries = slot.value_mut().entries_mut();
+                let evicted =
+                    entries.map(|entry| entry.evict_backed(|state| state.was_produced_locally));
+                evicted.filter(|evicted| *evicted).count() as u64
+            })
+            .sum()
+    }
+
+    /// How many entries are in memory.
+    fn entry_count(&self) -> u64 {
+        self.map
+            .iter()
+            .map(|slot| {
+                slot.value()
+                    .entries()
+                    .filter_map(CachedEntry::resident)
+                    .count() as u64
+            })
+            .sum()
+    }
+
+    fn input_directories_in_memory(&self) -> u64 {
+        // `holds_inputs` waits for an entry whose signatures are being computed, so the
+        // entries are taken out of the map first, and no shard guard is held meanwhile.
+        let mut states = Vec::new();
+        for slot in self.map.iter() {
+            let entries = slot.value().entries();
+            states.extend(entries.filter_map(|entry| entry.resident().map(Dupe::dupe)));
+        }
+        states.iter().filter(|state| state.holds_inputs()).count() as u64
     }
 
     /// Number of cached logical actions (approximate; used only for logging).
@@ -313,11 +476,30 @@ impl DepFileCache for ShardedDepFiles {
             "Flushing non-local dep files, current size is: {}",
             self.len()
         );
-        self.retain(|state| state.was_produced_locally);
+        self.retain(|entry| match entry {
+            CachedEntry::Resident(state) => state.was_produced_locally,
+            CachedEntry::PagedOut(_, was_produced_locally) => *was_produced_locally,
+        });
         tracing::info!(
             "Number of remaining local dep file slots is: {}",
             self.len()
         );
+    }
+
+    fn evict(&self) -> u64 {
+        ShardedDepFiles::evict(self)
+    }
+
+    fn entry_count(&self) -> u64 {
+        ShardedDepFiles::entry_count(self)
+    }
+
+    fn entries_to_page_out(&self, storage: &PagableStorageHandle) -> Vec<Box<dyn PageOutRoot>> {
+        ShardedDepFiles::entries_to_page_out(self, storage)
+    }
+
+    fn input_directories_in_memory(&self) -> u64 {
+        ShardedDepFiles::input_directories_in_memory(self)
     }
 }
 
@@ -342,11 +524,14 @@ pub(crate) fn init_dep_file_cache() {
     CREATE_DEP_FILE_CACHE.init(new_dep_file_cache);
 }
 
-pub(crate) fn get_dep_files(
+/// The entry the cache has for `key`, read back from its row if it is not in memory.
+pub(crate) async fn get_dep_files(
     cache: &dyn DepFileCache,
     key: &RunActionKey,
-) -> Option<Arc<DepFileState>> {
-    dep_files(cache).get(&key.to_logical(), key.configuration())
+) -> buck2_error::Result<Option<Arc<DepFileState>>> {
+    dep_files(cache)
+        .get(LogicalKeyHash::of(&key.to_logical()), key.configuration())
+        .await
 }
 
 /// Remove a single configuration's entry from the cache (both in-memory and persisted).
@@ -355,11 +540,11 @@ fn remove_dep_file_entry(
     key: &RunActionKey,
     store: Option<&dyn DepFileStore>,
 ) {
-    let logical = key.to_logical();
-    dep_files(cache).remove(&logical, key.configuration());
+    let logical = LogicalKeyHash::of(&key.to_logical());
+    dep_files(cache).remove(logical, key.configuration());
     if let Some(store) = store {
         store.delete(
-            encode_logical_key(&logical),
+            logical.to_store_key(),
             encode_config_key(key.configuration()),
         );
     }
@@ -367,12 +552,16 @@ fn remove_dep_file_entry(
 
 /// The input signatures for a DepFileState. We compute those lazily, so we either have the input
 /// directories (no computation done), or the actual signatures (computation was done).
-#[derive(Allocative)]
+#[derive(Allocative, Pagable)]
 enum DepFileStateInputSignatures {
     /// Deferred means we have the input directories but haven't filtered them using the dep
     /// file yet (which in fact we haven't downloaded yet). Producing the signatures can fail (the
     /// dep file may be invalid), in which case the directories stay here so that the next lookup
     /// reports the same error.
+    ///
+    /// The directories are shared, node by node, with the values of the graph that the action's
+    /// inputs came from, and the pagable storage writes a node once. So they add to an entry's
+    /// row what the graph's rows do not have.
     Deferred(PartitionedInputs<ActionSharedDirectory>),
 
     /// Computed represents the case where we have produced the input signatures. We only do this
@@ -380,7 +569,7 @@ enum DepFileStateInputSignatures {
     Computed(StoredFingerprints),
 }
 
-#[derive(Allocative)]
+#[derive(Allocative, Pagable)]
 pub(crate) enum StoredFingerprints {
     /// Store only digests. This is what we use in prod because it is small.
     Digests(PartitionedInputs<TrackedFileDigest>),
@@ -460,6 +649,51 @@ impl DepFileDeclaration {
     }
 }
 
+/// Written by hand for the lock: the signatures are written as they are when the entry is.
+impl PagableSerialize for DepFileDeclaration {
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
+        match self {
+            DepFileDeclaration::None => 0u8.pagable_serialize(serializer),
+            DepFileDeclaration::Live {
+                declared_dep_files,
+                input_signatures,
+            } => {
+                1u8.pagable_serialize(serializer)?;
+                declared_dep_files.pagable_serialize(serializer)?;
+                input_signatures.lock().pagable_serialize(serializer)
+            }
+            DepFileDeclaration::Reloaded { identities } => {
+                2u8.pagable_serialize(serializer)?;
+                identities.pagable_serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de> PagableDeserialize<'de> for DepFileDeclaration {
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> pagable::Result<Self> {
+        Ok(match u8::pagable_deserialize(deserializer)? {
+            0 => DepFileDeclaration::None,
+            1 => DepFileDeclaration::Live {
+                declared_dep_files: DeclaredDepFiles::pagable_deserialize(deserializer)?,
+                input_signatures: Mutex::new(DepFileStateInputSignatures::pagable_deserialize(
+                    deserializer,
+                )?),
+            },
+            2 => DepFileDeclaration::Reloaded {
+                identities: MiniBoxSlice::pagable_deserialize(deserializer)?,
+            },
+            kind => {
+                return Err(pagable::anyhow!(
+                    "Unknown kind of dep-file declaration: {kind}"
+                ));
+            }
+        })
+    }
+}
+
 /// An entry reloaded from the persisted store, before its outputs have been resolved against the
 /// materializer. `promote_reloaded_entry` converts it into a `DepFileState`.
 struct LoadedEntry {
@@ -510,7 +744,7 @@ impl<'a> DepFileCandidate<'a> {
 /// `config_independent_key`. Recorded for every entry (live or reloaded) so `check_action` can
 /// compare a live action's declared dep files against a cached entry's without needing the cached
 /// entry's (configuration-dependent) artifacts.
-#[derive(Hash, PartialEq, Eq, Clone, Allocative)]
+#[derive(Hash, PartialEq, Eq, Clone, Allocative, Pagable)]
 struct DeclaredDepFileIdentity {
     label: Arc<str>,
     path: ForwardRelativePathBuf,
@@ -532,7 +766,7 @@ impl DeclaredDepFileIdentity {
 /// The state that resulted from the previous evaluation of a command that produced dep files. This
 /// contains everything we need to determine whether re-evaluation is necessary (and if it isn't,
 /// to return the previous value).
-#[derive(Allocative)]
+#[derive(Allocative, Pagable)]
 pub(crate) struct DepFileState {
     digests: CommandDigests,
     result: ActionOutputs,
@@ -541,9 +775,23 @@ pub(crate) struct DepFileState {
     /// dep-file-filtered machinery; a reloaded entry carries only configuration-independent
     /// identities. See `DepFileDeclaration`.
     declared: DepFileDeclaration,
+    /// The row of the pagable storage that holds this entry as it is, if one does. With it,
+    /// the cache can drop the entry from memory. Computing the input signatures changes the
+    /// entry, so that the next page-out writes it again, without its input directories.
+    ///
+    /// A check that computes the signatures while a page-out is writing the entry leaves a row
+    /// that has the directories. The entry read back from it computes the signatures again.
+    #[pagable(discard = "Default::default()")]
+    row: PagableRowCell,
 }
 
-#[derive(Allocative)]
+impl HasPagableRow for DepFileState {
+    fn pagable_row(&self) -> &PagableRowCell {
+        &self.row
+    }
+}
+
+#[derive(Allocative, Pagable)]
 pub(crate) struct CommandDigests {
     pub(crate) cli: ExpandedCommandLineDigest,
     pub(crate) directory: FileDigest,
@@ -597,18 +845,6 @@ impl CommandDigests {
 }
 
 impl DepFileState {
-    pub(crate) fn has_signatures(&self) -> bool {
-        match &self.declared {
-            DepFileDeclaration::Live {
-                input_signatures, ..
-            } => matches!(
-                *input_signatures.lock(),
-                DepFileStateInputSignatures::Computed(..)
-            ),
-            _ => false,
-        }
-    }
-
     pub(crate) fn declared_dep_files(&self) -> Option<&DeclaredDepFiles> {
         match &self.declared {
             DepFileDeclaration::Live {
@@ -700,6 +936,19 @@ impl DepFileState {
         }))
     }
 
+    /// Whether the entry holds the input directories its signatures are to be computed from.
+    fn holds_inputs(&self) -> bool {
+        match &self.declared {
+            DepFileDeclaration::Live {
+                input_signatures, ..
+            } => matches!(
+                *input_signatures.lock(),
+                DepFileStateInputSignatures::Deferred(..)
+            ),
+            _ => false,
+        }
+    }
+
     /// Compute the signature for this DepFileState, having provided the dep files from
     /// read_dep_files.
     pub(crate) fn locked_compute_fingerprints<'a>(
@@ -733,6 +982,7 @@ impl DepFileState {
             )?;
 
             *guard = DepFileStateInputSignatures::Computed(fingerprints);
+            self.row.changed();
         }
 
         Ok(MutexGuard::map(guard, |v| match v {
@@ -1110,7 +1360,6 @@ impl DepFileBundle {
         // 2. Filter our inputs so that only the inputs mentioned in the dep files are retained
         // 3. Compare that against the one we retrieved from the remote dep file cache: RemoteDepFile.dep_file_inputs
         let dep_files = read_dep_files(
-            false,
             // The declared dep files of this and the found action are the same
             &self.declared_dep_files,
             &action_outputs,
@@ -1237,7 +1486,7 @@ pub(crate) async fn match_if_identical_action(
     stats.outcome = buck2_data::DepFileLookupOutcome::Miss as i32;
 
     // First, this configuration's own cached action.
-    let own_entry = get_dep_files(ctx.dep_file_cache(), key);
+    let own_entry = get_dep_files(ctx.dep_file_cache(), key).await?;
     let has_own_entry = own_entry.is_some();
     let mut check_filtered_inputs = false;
     if let Some(previous_state) = own_entry {
@@ -1283,12 +1532,14 @@ pub(crate) async fn match_if_identical_action(
     // decides the outcome: if its outputs are still materialized we serve them, otherwise it is a
     // miss (every candidate reuses the same configuration-independent outputs, so a later one
     // would not help). A miss leaves this configuration's own entry, if any, to the
-    // dep-file-filtered check. `states_of_other_configurations` clones the candidates out, so we
-    // hold no shard guard across the async work.
-    let logical = key.to_logical();
-    for candidate in dep_files(ctx.dep_file_cache())
-        .states_of_other_configurations(&logical, key.configuration())
-    {
+    // dep-file-filtered check. The candidates are looked up one at a time, and only until one
+    // decides, with no shard guard held across the async work.
+    let logical = LogicalKeyHash::of(&key.to_logical());
+    let cache = dep_files(ctx.dep_file_cache());
+    for other in cache.other_configurations(logical, key.configuration()) {
+        let Some(candidate) = cache.get(logical, other).await? else {
+            continue;
+        };
         match probe_cross_config_candidate(
             ctx,
             declared_outputs,
@@ -1325,7 +1576,7 @@ pub(crate) async fn match_if_identical_action(
     // last *executed*, not when it was last served. An action that keeps hitting this path without
     // re-executing is therefore pruned once it passes `sqlite_dep_file_state_ttl_days`.
     if let Some(store) = ctx.dep_file_store() {
-        let logical_key = encode_logical_key(&logical);
+        let logical_key = logical.to_store_key();
         // Two phases: reject on the scalar row alone, and only fetch a candidate's outputs and
         // declared dep files once its digests match. `probe_cross_config_candidate` honors nothing
         // but `Hit`, whose digest half is exactly `matches_all`, so a candidate rejected here could
@@ -1399,7 +1650,7 @@ pub(crate) async fn match_if_identical_action(
                 CrossConfigProbe::Hit(outputs) => {
                     promote_reloaded_entry(
                         ctx.dep_file_cache(),
-                        &logical,
+                        logical,
                         key.configuration(),
                         loaded,
                         outputs.dupe(),
@@ -1471,7 +1722,7 @@ async fn probe_cross_config_candidate(
 /// instead of clearing it, so the action just re-executes and re-populates a live entry.
 fn promote_reloaded_entry(
     cache: &dyn DepFileCache,
-    logical: &LogicalActionKey,
+    logical: LogicalKeyHash,
     cfg: Option<Configuration>,
     loaded: LoadedEntry,
     outputs: ActionOutputs,
@@ -1482,11 +1733,12 @@ fn promote_reloaded_entry(
         result: outputs,
         was_produced_locally: loaded.was_produced_locally,
         declared: loaded.declared,
+        row: PagableRowCell::default(),
     };
     // The insert is unconditional: DICE evaluates an action key once and shares the result, so no
     // concurrent execution of this `(logical, cfg)` can have filled the slot with a `Live` entry
     // whose signature machinery this would discard.
-    dep_files(cache).insert(logical.dupe(), cfg, Arc::new(promoted));
+    dep_files(cache).insert(logical, cfg, Arc::new(promoted));
 }
 
 /// Reuse a cached entry's outputs for `declared_outputs` if they are still present in the
@@ -1581,23 +1833,11 @@ async fn resolve_loaded_outputs(
             StoredOutputValue::Leaf(v) => Plan::Ready((*v).dupe()),
             StoredOutputValue::Directory(fingerprint) => {
                 // The path the run left the directory at, where the materializer is asked for
-                // its tree. The disk-state core leaves a content-based output where the run
-                // wrote it, at the placeholder path; the deferred core publishes it to its
-                // content path, which embeds the fingerprint. Deriving the hash from the
-                // fingerprint reproduces that path only because an action's own output values
-                // always carry an inferred hash: an explicit one is set solely on projected
-                // artifacts, which are views onto a base artifact rather than outputs an action
-                // declares. The same assumption lets `StoredOutputValue::Leaf` round-trip without
-                // persisting the hash.
-                let content_hash = if !path.is_content_based_path() {
-                    None
-                } else if ctx.materializer().is_disk_state() {
-                    Some(ContentBasedPathHash::for_output_artifact())
-                } else {
-                    Some(ContentBasedPathHash::new(
-                        fingerprint.raw_digest().as_bytes(),
-                    )?)
-                };
+                // its tree: a content-based output stays where the run wrote it, at the
+                // placeholder path.
+                let content_hash = path
+                    .is_content_based_path()
+                    .then(ContentBasedPathHash::for_output_artifact);
                 let project_path = fs
                     .buck_out_path_resolver()
                     .resolve_gen(path, content_hash.as_ref())?;
@@ -1681,7 +1921,7 @@ pub(crate) async fn match_or_clear_dep_file(
     declared_outputs: &[BuildArtifact],
     declared_dep_files: &DeclaredDepFiles,
 ) -> buck2_error::Result<Option<ActionOutputs>> {
-    let previous_state = match get_dep_files(ctx.dep_file_cache(), key) {
+    let previous_state = match get_dep_files(ctx.dep_file_cache(), key).await? {
         Some(d) => d.dupe(),
         None => return Ok(None),
     };
@@ -1787,21 +2027,16 @@ enum DepFileFilteredMatch {
     CannotEvaluate,
 }
 
-/// Whether a hit's outputs can still be served. Under the deferred core they have to be
-/// declared at their paths, which is what a consumer's materialization copies from, so the
-/// match re-declares them and says. The disk-state core needs nothing for an entry produced
-/// this session: its values hold `TrackedFileDigest`s, which keep a local output's blobs in the
-/// store and its CAS expirations refreshed. A reloaded entry's values hold nothing, so each
-/// file is found anew through the store: in the store, in the CAS, or out of a tracked path
-/// still holding it; a file in none of those is a miss.
+/// Whether a hit's outputs can still be served. An entry produced this session needs nothing:
+/// its values hold `TrackedFileDigest`s, which keep a local output's blobs in the store and its
+/// CAS expirations refreshed. A reloaded entry's values hold nothing, so each file is found
+/// anew through the store: in the store, in the CAS, or out of a tracked path still holding
+/// it; a file in none of those is a miss.
 async fn outputs_are_still_available(
     ctx: &dyn ActionExecutionCtx,
     result: &ActionOutputs,
     reloaded: bool,
 ) -> buck2_error::Result<bool> {
-    if !ctx.materializer().is_disk_state() {
-        return outputs_are_still_present_in_materializer(ctx, result).await;
-    }
     if !reloaded {
         return Ok(true);
     }
@@ -1827,32 +2062,6 @@ async fn outputs_are_still_available(
     )
     .await?;
     Ok(found.iter().all(|found| found.is_some()))
-}
-
-/// The deferred core's check: the outputs declared at their paths, re-declared by the match,
-/// in case a different action wrote to those paths under another cache key.
-async fn outputs_are_still_present_in_materializer(
-    ctx: &dyn ActionExecutionCtx,
-    result: &ActionOutputs,
-) -> buck2_error::Result<bool> {
-    let fs = ctx.fs();
-    let output_matches = result
-        .iter()
-        .map(|(path, value)| {
-            Ok((
-                fs.buck_out_path_resolver()
-                    .resolve_gen(path, Some(&value.content_based_path_hash()))?,
-                value.dupe(),
-            ))
-        })
-        .collect::<buck2_error::Result<Vec<(ProjectRelativePathBuf, ArtifactValue)>>>()?;
-
-    let materializer_accepts = ctx
-        .materializer()
-        .declare_match(output_matches)
-        .await?
-        .is_match();
-    Ok(materializer_accepts)
 }
 
 /// Check whether a cached entry matches the current action. `evict_key`, when `Some`, is the key to
@@ -1960,7 +2169,6 @@ async fn dep_files_match(
     let previous_result = previous_state.result();
 
     let dep_files = read_dep_files(
-        previous_state.has_signatures(),
         previous_declared_dep_files,
         previous_result,
         ctx.fs(),
@@ -2036,29 +2244,19 @@ fn outputs_are_reusable(
 /// Read the dep files for this DepFileState. This will return None if the dep files cannot be
 /// materialized (because they e.g. expired).
 pub(crate) async fn read_dep_files(
-    has_signatures: bool,
     declared_dep_files: &DeclaredDepFiles,
     result: &ActionOutputs,
     fs: &ArtifactFs,
     materializer: &dyn Materializer,
     re_use_case: RemoteExecutorUseCase,
 ) -> buck2_error::Result<Option<ConcreteDepFiles>> {
-    // Without computed signatures the dep files have never been read, so they may not be on disk
-    // yet. With them they have been, and the deferred materializer is left alone: contention on it
-    // makes the request slower than the read it would cover. The disk-state materializer keeps
-    // nothing on disk for a reader without a lease, and a lease is cheap there, so it is always
-    // asked.
-    let _lease = if !has_signatures || materializer.is_disk_state() {
-        match declared_dep_files
-            .materialize(fs, materializer, result, re_use_case)
-            .await
-        {
-            Ok(lease) => Some(lease),
-            Err(MaterializeDepFilesError::NotFound) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        }
-    } else {
-        None
+    let _lease = match declared_dep_files
+        .materialize(fs, materializer, result, re_use_case)
+        .await
+    {
+        Ok(lease) => lease,
+        Err(MaterializeDepFilesError::NotFound) => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
 
     let dep_files = declared_dep_files.read(fs, result).buck_error_context(
@@ -2097,7 +2295,6 @@ async fn eagerly_compute_fingerprints(
     result: &ActionOutputs,
 ) -> buck2_error::Result<StoredFingerprints> {
     let dep_files = read_dep_files(
-        false,
         declared_dep_files,
         result,
         artifact_fs,
@@ -2148,6 +2345,7 @@ pub(crate) async fn populate_dep_files(
             result,
             was_produced_locally,
             declared: DepFileDeclaration::None,
+            row: PagableRowCell::default(),
         }
     } else {
         let input_signatures = match filtered_input_fingerprints {
@@ -2182,6 +2380,7 @@ pub(crate) async fn populate_dep_files(
                 declared_dep_files,
                 input_signatures: Mutex::new(input_signatures),
             },
+            row: PagableRowCell::default(),
         }
     };
 
@@ -2190,7 +2389,7 @@ pub(crate) async fn populate_dep_files(
     // disk), and it keeps the on-disk cache consistent with `DepFileCache::clear_non_local`, which
     // evicts non-local entries from memory. `to_stored` returns `None` for an entry that is not safe
     // to persist (an output's symlink destinations are *not* covered by "already on disk").
-    let logical = dep_files_key.to_logical();
+    let logical = LogicalKeyHash::of(&dep_files_key.to_logical());
     let cfg = dep_files_key.configuration();
     let mut queued_write = false;
     if was_produced_locally && let Some(store) = ctx.dep_file_store() {
@@ -2199,7 +2398,7 @@ pub(crate) async fn populate_dep_files(
         match state.to_stored() {
             Ok(Some(stored)) => {
                 store.insert(
-                    encode_logical_key(&logical),
+                    logical.to_store_key(),
                     encode_config_key(cfg.dupe()),
                     stored,
                 );
@@ -2216,7 +2415,7 @@ pub(crate) async fn populate_dep_files(
     // action's digests and the materializer before serving it. Rows this version writes are
     // deps-free, but nothing in the schema enforces that, so the re-validation is what makes
     // leaving the row safe.
-    dep_files(ctx.dep_file_cache()).insert(logical.dupe(), cfg, Arc::new(state));
+    dep_files(ctx.dep_file_cache()).insert(logical, cfg, Arc::new(state));
     Ok(queued_write)
 }
 
@@ -2225,7 +2424,7 @@ pub(crate) async fn populate_dep_files(
 ///
 /// Once built, the partitions are only read; this is the form the dep-file cache keeps and
 /// compares. The stages that still write to their partitions are [`PartitionedInputsBuilder`]s.
-#[derive(Clone, PartialEq, Eq, Allocative)]
+#[derive(Clone, PartialEq, Eq, Allocative, Pagable)]
 pub(crate) struct PartitionedInputs<D> {
     pub(crate) untagged: D,
     pub(crate) tagged: BuckFixedInsertionMap<Arc<str>, D>,
@@ -2411,7 +2610,7 @@ impl PartitionedInputs<ActionImmutableDirectory> {
 
 /// A dep file declared by a command. This includes its label (which we use for stability across
 /// command executions), as well as the artifact that the command will write the dep file to.
-#[derive(Hash, PartialEq, Eq, Debug, Dupe, Clone, Allocative)]
+#[derive(Hash, PartialEq, Eq, Debug, Dupe, Clone, Allocative, Pagable)]
 struct DeclaredDepFile {
     label: Arc<str>,
     output: Artifact,
@@ -2439,7 +2638,7 @@ impl DeclaredDepFile {
 }
 
 /// All the dep files declared by a command;
-#[derive(Default, Debug, Allocative)]
+#[derive(Default, Debug, Allocative, Pagable)]
 pub(crate) struct DeclaredDepFiles {
     tagged: BuckFixedInsertionMap<ArtifactTag, DeclaredDepFile>,
 }
@@ -2478,7 +2677,7 @@ impl DeclaredDepFiles {
         }
 
         if artifacts.is_empty() {
-            return Ok(ReadLease::noop());
+            return Ok(ReadLease::empty());
         }
 
         let response = materializer
@@ -2871,29 +3070,59 @@ mod tests {
     use buck2_execute::directory::extract_artifact_value;
     use buck2_execute::directory::insert_entry;
     use buck2_execute::directory::insert_file;
+    use pagable::storage::in_memory::InMemoryPagableStorage;
+    use pagable::storage::support::SerializerForPaging;
+    use pagable::storage::traits::ArcSerCache;
+    use pagable::testing::page_out_roots;
 
     use super::*;
 
-    #[test]
-    fn dep_file_caches_are_independent() {
+    #[tokio::test]
+    async fn dep_file_caches_are_independent() -> buck2_error::Result<()> {
         let first = new_dep_file_cache();
         let second = new_dep_file_cache();
-        let target =
-            ConfiguredTargetLabel::testing_parse("cell//pkg:foo", ConfigurationData::testing_new());
-        let key = LogicalActionKey::Configured {
-            target: target.unconfigured().dupe(),
-            category: Category::new("test".to_owned()).expect("test category should be valid"),
-            identifier: None,
-        };
+        let key = test_logical_key("foo");
         let state = Arc::new(dep_file_state_with(
             ActionOutputs::new(BuckMutInsertionMap::new()),
             DigestConfig::testing_default(),
         ));
 
-        dep_files(first.as_ref()).insert(key.dupe(), None, state);
+        dep_files(first.as_ref()).insert(key, None, state);
 
-        assert!(dep_files(first.as_ref()).get(&key, None).is_some());
-        assert!(dep_files(second.as_ref()).get(&key, None).is_none());
+        assert!(dep_files(first.as_ref()).get(key, None).await?.is_some());
+        assert!(dep_files(second.as_ref()).get(key, None).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_the_cache_does_not_keep_what_an_action_s_key_refers_to() -> buck2_error::Result<()>
+    {
+        let target =
+            ConfiguredTargetLabel::testing_parse("cell//pkg:foo", ConfigurationData::testing_new());
+        let key = |identifier: &Arc<str>| LogicalActionKey::Configured {
+            target: target.unconfigured().dupe(),
+            category: Category::new("test").expect("test category should be valid"),
+            identifier: Some(identifier.dupe()),
+        };
+        let identifier: Arc<str> = Arc::from("src/lib.rs");
+        let cache = ShardedDepFiles::default();
+        let state = Arc::new(dep_file_state_with(
+            ActionOutputs::new(BuckMutInsertionMap::new()),
+            DigestConfig::testing_default(),
+        ));
+        cache.insert(LogicalKeyHash::of(&key(&identifier)), None, state);
+        assert_eq!(
+            Arc::strong_count(&identifier),
+            1,
+            "the entry holds no reference to the identifier"
+        );
+
+        // An equal key finds the entry, whatever allocation holds its identifier.
+        let equal = LogicalKeyHash::of(&key(&Arc::from("src/lib.rs")));
+        assert!(cache.get(equal, None).await?.is_some());
+        let other = LogicalKeyHash::of(&key(&Arc::from("src/main.rs")));
+        assert!(cache.get(other, None).await?.is_none());
+        Ok(())
     }
 
     #[test]
@@ -3067,7 +3296,333 @@ mod tests {
             result,
             was_produced_locally: true,
             declared: DepFileDeclaration::None,
+            row: PagableRowCell::default(),
         }
+    }
+
+    /// An entry for `name` whose signatures are not computed yet, with input directories of
+    /// its own: a file named after it in each partition.
+    fn entry_with_deferred_inputs(name: &str) -> buck2_error::Result<DepFileState> {
+        let digest_config = DigestConfig::testing_default();
+        let directory = |file: &str| {
+            let mut builder = ActionDirectoryBuilder::empty_non_exhaustive();
+            insert_file(
+                &mut builder,
+                ProjectRelativePathBuf::unchecked_new(format!("{name}/{file}")),
+                FileMetadata::empty(digest_config.cas_digest_config()),
+            )?;
+            buck2_error::Ok(
+                builder
+                    .fingerprint(digest_config.as_directory_serializer())
+                    .shared(&*INTERNER),
+            )
+        };
+        Ok(DepFileState {
+            declared: DepFileDeclaration::Live {
+                declared_dep_files: DeclaredDepFiles::default(),
+                input_signatures: Mutex::new(DepFileStateInputSignatures::Deferred(
+                    PartitionedInputs {
+                        untagged: directory("untagged")?,
+                        tagged: [(Arc::from("headers"), directory("header.h")?)]
+                            .into_iter()
+                            .collect(),
+                    },
+                )),
+            },
+            ..dep_file_state_with(
+                ActionOutputs::new(BuckMutInsertionMap::new()),
+                digest_config,
+            )
+        })
+    }
+
+    /// The fingerprint of each partition of the input directories the entry holds, which says
+    /// what the directories are.
+    fn input_fingerprints(state: &DepFileState) -> Vec<TrackedFileDigest> {
+        let DepFileDeclaration::Live {
+            input_signatures, ..
+        } = &state.declared
+        else {
+            panic!("the entry should declare dep files");
+        };
+        match &*input_signatures.lock() {
+            DepFileStateInputSignatures::Deferred(inputs) => std::iter::once(&inputs.untagged)
+                .chain(inputs.tagged.values())
+                .map(|directory| directory.fingerprint().dupe())
+                .collect(),
+            DepFileStateInputSignatures::Computed(..) => {
+                panic!("the entry's signatures should not be computed")
+            }
+        }
+    }
+
+    /// Writes `state` to a pagable storage and reads it back.
+    async fn written_and_read_back(state: &DepFileState) -> DepFileState {
+        let backing = InMemoryPagableStorage::new();
+        let storage = backing.handle();
+        let mut serializer = SerializerForPaging::new(storage.storage_context());
+        state
+            .pagable_serialize(&mut serializer)
+            .expect("the entry serializes");
+        let (data, arcs) = serializer.finish();
+        let key = storage
+            .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+            .unwrap_or_else(|e| panic!("the row should be written: {e:?}"));
+        PagableStorageHandle::new(storage)
+            .deserialize_pagable_data(&key)
+            .await
+            .expect("the entry should be read back")
+    }
+
+    /// An entry comes back from the pagable storage as it was written, whatever it declares: no
+    /// dep files, dep files with the input directories their signatures are to be computed
+    /// from, dep files with their signatures, or the identities the persisted store keeps.
+    #[tokio::test]
+    async fn test_an_entry_is_read_back_as_it_was_written() -> buck2_error::Result<()> {
+        let digest_config = DigestConfig::testing_default();
+        let digest = TrackedFileDigest::from_content(b"inputs", digest_config.cas_digest_config());
+        let signatures = PartitionedInputs {
+            untagged: digest.dupe(),
+            tagged: [(Arc::from("headers"), digest)].into_iter().collect(),
+        };
+        let identity = DeclaredDepFileIdentity {
+            label: Arc::from("headers"),
+            path: ForwardRelativePathBuf::unchecked_new("out.d".to_owned()),
+            projected: ForwardRelativePathBuf::unchecked_new(String::new()),
+            is_content_based: false,
+        };
+        let entry = |declared| DepFileState {
+            declared,
+            ..dep_file_state_with(
+                ActionOutputs::new(BuckMutInsertionMap::new()),
+                digest_config,
+            )
+        };
+
+        let no_dep_files = entry(DepFileDeclaration::None);
+        let read_back = written_and_read_back(&no_dep_files).await;
+        assert!(matches!(read_back.declared, DepFileDeclaration::None));
+        assert!(read_back.was_produced_locally);
+        assert!(read_back.digests.matches_all(
+            &no_dep_files.digests.cli,
+            &no_dep_files.digests.local_worker_directory,
+            &no_dep_files.digests.directory
+        ));
+
+        let deferred = entry_with_deferred_inputs("foo")?;
+        let read_back = written_and_read_back(&deferred).await;
+        assert_eq!(
+            input_fingerprints(&read_back),
+            input_fingerprints(&deferred)
+        );
+
+        let computed = entry(DepFileDeclaration::Live {
+            declared_dep_files: DeclaredDepFiles::default(),
+            input_signatures: Mutex::new(DepFileStateInputSignatures::Computed(
+                StoredFingerprints::Digests(signatures.clone()),
+            )),
+        });
+        let read_back = written_and_read_back(&computed).await;
+        match &read_back.declared {
+            DepFileDeclaration::Live {
+                input_signatures, ..
+            } => match &*input_signatures.lock() {
+                DepFileStateInputSignatures::Computed(StoredFingerprints::Digests(read_back)) => {
+                    assert!(*read_back == signatures);
+                }
+                _ => panic!("the signatures should come back as digests"),
+            },
+            _ => panic!("the entry should come back with its dep files"),
+        }
+
+        let reloaded = entry(DepFileDeclaration::Reloaded {
+            identities: vec![identity.clone()].into(),
+        });
+        match &written_and_read_back(&reloaded).await.declared {
+            DepFileDeclaration::Reloaded { identities } => {
+                assert!(identities.iter().eq([&identity]));
+            }
+            _ => panic!("the entry should come back with its identities"),
+        }
+        Ok(())
+    }
+
+    fn test_logical_key(name: &str) -> LogicalKeyHash {
+        let target = ConfiguredTargetLabel::testing_parse(
+            &format!("cell//pkg:{name}"),
+            ConfigurationData::testing_new(),
+        );
+        LogicalKeyHash::of(&LogicalActionKey::Configured {
+            target: target.unconfigured().dupe(),
+            category: Category::new("test").expect("test category should be valid"),
+            identifier: None,
+        })
+    }
+
+    /// The entry the cache has for `name`, read back from its row if it is not in memory.
+    async fn cached(cache: &ShardedDepFiles, name: &str) -> buck2_error::Result<Arc<DepFileState>> {
+        Ok(cache
+            .get(test_logical_key(name), None)
+            .await?
+            .unwrap_or_else(|| panic!("the cache should have an entry for {name}")))
+    }
+
+    /// Writes `roots` to `backing` as a page-out of the graph does. Returns how many there were.
+    fn page_out(backing: &InMemoryPagableStorage, roots: Vec<Box<dyn PageOutRoot>>) -> usize {
+        page_out_roots(&backing.handle(), roots)
+    }
+
+    #[tokio::test]
+    async fn test_entries_are_paged_out_evicted_and_read_back() -> buck2_error::Result<()> {
+        let backing = InMemoryPagableStorage::new();
+        let storage = PagableStorageHandle::new(backing.handle());
+        let cache = ShardedDepFiles::default();
+        let state = Arc::new(entry_with_deferred_inputs("foo")?);
+        let before = input_fingerprints(&state);
+        cache.insert(test_logical_key("foo"), None, state.dupe());
+
+        // Nothing to drop before a row holds the entry.
+        assert_eq!(cache.evict(), 0);
+        // A page-out that is cancelled drops its roots untold, and they are offered again.
+        drop(cache.entries_to_page_out(&storage));
+        assert_eq!(page_out(&backing, cache.entries_to_page_out(&storage)), 1);
+        assert_eq!(
+            page_out(&backing, cache.entries_to_page_out(&storage)),
+            0,
+            "written once"
+        );
+        assert_eq!(cache.entry_count(), 1, "written, not dropped");
+
+        assert_eq!(cache.evict(), 1);
+        assert_eq!(cache.evict(), 0, "dropped once");
+        assert_eq!(cache.entry_count(), 0);
+
+        // A lookup reads the entry back, with its directories.
+        let read_back = cached(&cache, "foo").await?;
+        assert!(!Arc::ptr_eq(&read_back, &state));
+        assert!(read_back.digests.matches_all(
+            &state.digests.cli,
+            &state.digests.local_worker_directory,
+            &state.digests.directory
+        ));
+        assert_eq!(cache.entry_count(), 1);
+        assert_eq!(cache.input_directories_in_memory(), 1);
+        assert_eq!(input_fingerprints(&read_back), before);
+
+        // The row still holds the entry as it is: nothing to write before the next eviction.
+        assert!(cache.entries_to_page_out(&storage).is_empty());
+        assert_eq!(cache.evict(), 1);
+        Ok(())
+    }
+
+    /// A check that computes an entry's signatures while a page-out is writing the entry
+    /// leaves the row that the page-out wrote. The entry read back from it has its input
+    /// directories, to compute the signatures from again.
+    #[tokio::test]
+    async fn test_entry_whose_signatures_are_computed_while_it_is_written_is_read_back_without_them()
+    -> buck2_error::Result<()> {
+        let backing = InMemoryPagableStorage::new();
+        let storage = backing.handle();
+        let cache = ShardedDepFiles::default();
+        let state = Arc::new(entry_with_deferred_inputs("foo")?);
+        let before = input_fingerprints(&state);
+        cache.insert(test_logical_key("foo"), None, state.dupe());
+
+        // The page-out serializes the entry.
+        let roots = cache.entries_to_page_out(&PagableStorageHandle::new(storage.dupe()));
+        let root = roots.into_iter().next().expect("the entry has no row");
+        let mut serializer = SerializerForPaging::new(storage.storage_context());
+        root.serialize(&mut serializer)
+            .expect("the entry should serialize");
+
+        // A dep-file check computes the signatures, as `locked_compute_fingerprints` does.
+        let DepFileDeclaration::Live {
+            input_signatures, ..
+        } = &state.declared
+        else {
+            panic!("the entry should declare dep files");
+        };
+        let digest = TrackedFileDigest::from_content(
+            b"signature",
+            DigestConfig::testing_default().cas_digest_config(),
+        );
+        *input_signatures.lock() =
+            DepFileStateInputSignatures::Computed(StoredFingerprints::Digests(PartitionedInputs {
+                untagged: digest,
+                tagged: Default::default(),
+            }));
+        state.row.changed();
+        assert!(!state.holds_inputs());
+
+        // The page-out's row commits.
+        let (data, arcs) = serializer.finish();
+        let key = storage
+            .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+            .unwrap_or_else(|e| panic!("the row should be written: {e:?}"));
+        root.committed(key);
+
+        assert_eq!(cache.evict(), 1);
+        let read_back = cached(&cache, "foo").await?;
+        assert!(read_back.holds_inputs());
+        assert_eq!(input_fingerprints(&read_back), before);
+        Ok(())
+    }
+
+    /// An entry is read back from the storage of the page-out that wrote it.
+    #[tokio::test]
+    async fn test_entries_come_out_of_the_storage_they_were_paged_out_to() -> buck2_error::Result<()>
+    {
+        // A storage reads nothing once the `InMemoryPagableStorage` it is a handle to is gone.
+        let backings = [(); 2].map(|()| InMemoryPagableStorage::new());
+        let storages = backings
+            .each_ref()
+            .map(|backing| PagableStorageHandle::new(backing.handle()));
+        let cache = ShardedDepFiles::default();
+        let mut entries = Vec::new();
+        for (name, (backing, storage)) in ["first", "second"]
+            .into_iter()
+            .zip(backings.iter().zip(&storages))
+        {
+            let state = entry_with_deferred_inputs(name)?;
+            let before = input_fingerprints(&state);
+            cache.insert(test_logical_key(name), None, Arc::new(state));
+            assert_eq!(page_out(backing, cache.entries_to_page_out(storage)), 1);
+            entries.push((name, before));
+        }
+        assert_eq!(cache.evict(), 2);
+
+        for (name, before) in &entries {
+            let read_back = cached(&cache, name).await?;
+            assert_eq!(&input_fingerprints(&read_back), before);
+        }
+        Ok(())
+    }
+
+    /// What drops remotely produced entries finds them whether or not they are in memory.
+    #[tokio::test]
+    async fn test_clear_non_local_drops_entries_that_are_paged_out() -> buck2_error::Result<()> {
+        let digest_config = DigestConfig::testing_default();
+        let backing = InMemoryPagableStorage::new();
+        let storage = PagableStorageHandle::new(backing.handle());
+        let cache = ShardedDepFiles::default();
+        for (name, was_produced_locally) in [("local", true), ("remote", false)] {
+            let state = DepFileState {
+                was_produced_locally,
+                ..dep_file_state_with(
+                    ActionOutputs::new(BuckMutInsertionMap::new()),
+                    digest_config,
+                )
+            };
+            cache.insert(test_logical_key(name), None, Arc::new(state));
+        }
+        assert_eq!(page_out(&backing, cache.entries_to_page_out(&storage)), 2);
+        assert_eq!(cache.evict(), 2);
+
+        DepFileCache::clear_non_local(&cache);
+
+        assert!(cache.get(test_logical_key("remote"), None).await?.is_none());
+        assert!(cached(&cache, "local").await?.was_produced_locally);
+        Ok(())
     }
 
     #[test]

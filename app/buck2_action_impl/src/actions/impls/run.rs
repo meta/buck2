@@ -59,7 +59,6 @@ use buck2_build_signals::env::WaitingCategory;
 use buck2_build_signals::env::WaitingData;
 use buck2_common::io::trace::TracingIoProvider;
 use buck2_core::category::Category;
-use buck2_core::category::CategoryRef;
 use buck2_core::configuration::pair::Configuration;
 use buck2_core::content_hash::ContentBasedPathHash;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
@@ -142,7 +141,7 @@ use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::dict::AllocDict;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 use strong_hash::StrongHash;
@@ -238,7 +237,7 @@ impl RunActionKey {
     pub(crate) fn from_action_execution_target(target: ActionExecutionTarget<'_>) -> Self {
         Self {
             owner: target.owner().dupe(),
-            category: target.category().to_owned(),
+            category: target.category(),
             identifier: target.identifier().map(Arc::from),
         }
     }
@@ -249,7 +248,9 @@ impl RunActionKey {
     /// output of a different invocation. The owner's hash includes the arguments.
     pub(crate) fn incremental_state_key(&self) -> String {
         match &self.owner {
-            BaseDeferredKey::BxlLabel(bxl) => format!("{} {:016x}", self, bxl.0.strong_hash()),
+            BaseDeferredKey::BxlLabel(bxl) => {
+                format!("{} {:016x}", self, bxl.0.strong_hash().prefix64())
+            }
             _ => self.to_string(),
         }
     }
@@ -304,6 +305,7 @@ pub(crate) fn new_executor_preference(
 
 #[derive(Debug, Allocative, Pagable)]
 pub(crate) struct UnregisteredRunAction {
+    pub(crate) category: Category,
     pub(crate) executor_preference: ExecutorPreference,
     pub(crate) always_print_stderr: bool,
     pub(crate) weight: WeightClass,
@@ -347,10 +349,9 @@ pub(crate) struct StarlarkRunActionValues<'v> {
     pub(crate) exe: ValueTyped<'v, StarlarkCmdArgs<'v>>,
     pub(crate) args: ValueTyped<'v, StarlarkCmdArgs<'v>>,
     pub(crate) dep_file_fingerprints: MiniBoxSlice<ValueTyped<'v, StarlarkDepFileFingerprint<'v>>>,
-    pub(crate) env: Option<ValueOf<'v, DictType<StarlarkStr, StarlarkCmdArgsLike>>>,
+    pub(crate) env: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
     pub(crate) worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
     pub(crate) remote_worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
-    pub(crate) category: StringValue<'v>,
     pub(crate) identifier: Option<StringValue<'v>>,
     pub(crate) outputs_for_error_handler: MiniBoxSlice<ValueTyped<'v, StarlarkOutputArtifact<'v>>>,
 }
@@ -368,10 +369,9 @@ pub(crate) struct FrozenStarlarkRunActionValues<'v> {
     pub(crate) exe: ValueTyped<'v, FrozenStarlarkCmdArgs<'v>>,
     pub(crate) args: ValueTyped<'v, FrozenStarlarkCmdArgs<'v>>,
     pub(crate) dep_file_fingerprints: MiniBoxSlice<ValueTyped<'v, StarlarkDepFileFingerprint<'v>>>,
-    pub(crate) env: Option<ValueOf<'v, DictType<StarlarkStr, StarlarkCmdArgsLike>>>,
+    pub(crate) env: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
     pub(crate) worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
     pub(crate) remote_worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
-    pub(crate) category: StringValue<'v>,
     pub(crate) identifier: Option<StringValue<'v>>,
     pub(crate) outputs_for_error_handler:
         MiniBoxSlice<ValueTyped<'v, FrozenStarlarkOutputArtifact<'v>>>,
@@ -392,7 +392,7 @@ impl<'v> StarlarkValue<'v> for StarlarkRunActionValues<'v> {
     type Type = StarlarkRunActionValuesView<'v>;
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenStarlarkRunActionValues<'v> {
     type Type = StarlarkRunActionValuesView<'v>;
 }
@@ -408,7 +408,6 @@ impl<'v> Freeze<'v> for StarlarkRunActionValues<'v> {
             env,
             worker,
             remote_worker,
-            category,
             identifier,
             outputs_for_error_handler,
         } = self;
@@ -420,7 +419,6 @@ impl<'v> Freeze<'v> for StarlarkRunActionValues<'v> {
             env: Freeze::freeze(env, freezer)?,
             worker: Freeze::freeze(worker, freezer)?,
             remote_worker: Freeze::freeze(remote_worker, freezer)?,
-            category: category.freeze(freezer)?,
             identifier: identifier.map(|i| i.freeze(freezer)).transpose()?,
             outputs_for_error_handler: Freeze::freeze(outputs_for_error_handler, freezer)?,
         })
@@ -601,16 +599,14 @@ impl RunAction {
     ) -> buck2_error::Result<UnpackedRunActionValues<'v>> {
         let exe: &dyn CommandLineArgLike = values.exe.as_ref();
         let args: &dyn CommandLineArgLike = values.args.as_ref();
-        let env = match values.env {
-            None => Vec::new(),
-            Some(env) => env
-                .iter()
-                .map(|entry| {
-                    let (k, v) = entry?;
-                    Ok((k.as_str(), v.get()))
-                })
-                .collect::<buck2_error::Result<Vec<_>>>()?,
-        };
+        let env = values
+            .env
+            .iter()
+            .map(|entry| {
+                let (k, v) = entry?;
+                Ok((k.as_str(), v.get()))
+            })
+            .collect::<buck2_error::Result<Vec<_>>>()?;
         let worker: Option<&WorkerInfo> = values.worker()?.map(|v| v.as_ref());
 
         let worker = worker
@@ -1458,6 +1454,7 @@ impl RunAction {
         let mut req = prepared_run_action
             .into_command_execution_request()
             .with_prefetch_lossy_stderr(true)
+            .with_always_print_stderr(self.inner.always_print_stderr)
             .with_executor_preference(self.inner.executor_preference)
             .with_host_sharing_requirements(host_sharing_requirements.into())
             .with_low_pass_filter(self.inner.low_pass_filter)
@@ -1665,7 +1662,7 @@ impl RunAction {
         let output_refs: Vec<&BuildArtifact> = self.outputs.iter().collect();
 
         // Try to restore ALL outputs - any miss = total miss
-        match offline::declare_copy_from_offline_cache(ctx, &output_refs).await {
+        match offline::outputs_from_offline_cache(ctx, &output_refs).await {
             Ok(outputs) => Ok(Some((
                 outputs,
                 ActionExecutionMetadata {
@@ -1706,8 +1703,8 @@ impl Action for RunAction {
         &self.outputs.as_slice()[0]
     }
 
-    fn category(&self) -> CategoryRef<'_> {
-        CategoryRef::unchecked_new(self.values().category.as_str())
+    fn category(&self) -> Category {
+        self.inner.category
     }
 
     fn identifier(&self) -> Option<&str> {
@@ -1961,13 +1958,7 @@ impl Action for RunAction {
             if let Some(tracer) = TracingIoProvider::from_io(io_provider) {
                 for output in self.outputs.iter() {
                     if let Some(value) = outputs.get(output.get_path()) {
-                        offline::declare_copy_to_offline_output_cache(
-                            ctx,
-                            tracer,
-                            output,
-                            value.dupe(),
-                        )
-                        .await?;
+                        offline::record_offline_output(ctx, tracer, output, value.dupe())?;
                     }
                 }
             }

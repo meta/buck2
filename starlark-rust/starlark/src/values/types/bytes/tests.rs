@@ -390,12 +390,18 @@ assert_eq(d[b"hello"], 2)
     );
 }
 
-// hash() built-in only accepts strings in this implementation; bytes are
-// hashable via dict keys (tested in test_bytes_as_dict_key / test_bytes_hash_consistency)
-// but hash() itself does not accept bytes.
+// The values are starlark-go's, of its `bytes.star`.
 #[test]
-fn test_bytes_hash_builtin_unsupported() {
-    assert::fail(r#"hash(b"")"#, "str");
+fn test_bytes_hash_builtin_is_fnv1a_32() {
+    assert::all_true(
+        r#"
+hash(b"") == 0x811c9dc5
+hash(b"a") == 0xe40c292c
+hash(b"ab") == 0x4d2505ca
+hash(b"abc") == 0x1a47e90b
+hash(b"abc") != hash("abc")
+"#,
+    );
 }
 
 // repr of multi-byte UTF-8 content: printable non-ASCII chars are shown as-is;

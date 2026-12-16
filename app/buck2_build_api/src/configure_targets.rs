@@ -15,12 +15,10 @@ use buck2_core::configuration::compatibility::ResultMaybeCompatible;
 use buck2_core::global_cfg_options::GlobalCfgOptions;
 use buck2_core::package::PackageLabelWithModifiers;
 use buck2_core::pattern::pattern::ModifiersError;
-use buck2_core::pattern::pattern::ParsedPattern;
 use buck2_core::pattern::pattern::ParsedPatternWithModifiers;
 use buck2_core::pattern::pattern_type::TargetPatternExtra;
 use buck2_events::dispatch::console_message;
 use buck2_node::load_patterns::MissingTargetBehavior;
-use buck2_node::load_patterns::load_patterns;
 use buck2_node::load_patterns::load_patterns_with_modifiers;
 use buck2_node::nodes::configured::ConfiguredTargetNode;
 use buck2_node::nodes::configured_frontend::ConfiguredTargetNodeCalculation;
@@ -202,23 +200,6 @@ pub async fn get_compatible_targets(
         incompatible_targets,
         errors,
     })
-}
-
-pub async fn load_compatible_patterns(
-    ctx: &mut DiceComputations<'_>,
-    parsed_patterns: Vec<ParsedPattern<TargetPatternExtra>>,
-    global_cfg_options: &GlobalCfgOptions,
-    skip_missing_targets: MissingTargetBehavior,
-    keep_going: bool,
-) -> buck2_error::Result<ConfiguredTargetsWithErrors> {
-    let loaded_patterns = load_patterns(ctx, parsed_patterns, skip_missing_targets).await?;
-    get_compatible_targets(
-        ctx,
-        loaded_patterns.iter_loaded_targets_by_package(),
-        global_cfg_options,
-        keep_going,
-    )
-    .await
 }
 
 pub async fn load_compatible_patterns_with_modifiers(

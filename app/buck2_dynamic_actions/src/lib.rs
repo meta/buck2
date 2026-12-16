@@ -9,6 +9,7 @@
  */
 
 #![feature(arbitrary_self_types)]
+#![feature(offset_of_slice)]
 
 use std::sync::Once;
 

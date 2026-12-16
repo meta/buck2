@@ -10,22 +10,21 @@
 
 use std::io;
 use std::os::unix::io::AsRawFd as _;
-use std::path::Path;
 use std::process::Stdio;
 
 use buck2_error::BuckErrorContext as _;
 use buck2_events::metadata::username;
-use buck2_util::process::async_background_command;
 use tokio::net::UnixStream;
 
 use crate::executor_launcher::ExecutorFuture;
+use crate::executor_launcher::ExecutorProgram;
 
 /// Environment variable used to pass the actual username from Buck2 client to the test executor.
 /// This is necessary because in some scenarios buck2d may run as a different user than the user who invoked `buck2 test`.
 const BUCK2_TEST_EXECUTOR_USER_ENV_VAR: &str = "BUCK2_TEST_EXECUTOR_USER";
 
 pub(crate) async fn spawn(
-    executable: &Path,
+    executable: &ExecutorProgram,
     args: Vec<String>,
     tpx_args: Vec<String>,
 ) -> buck2_error::Result<(ExecutorFuture, UnixStream, UnixStream)> {
@@ -47,7 +46,7 @@ pub(crate) async fn spawn(
         .buck_error_context("Failed to convert orchestrator_client_io to std")?;
     let orchestrator_client_fd = orchestrator_client_io.as_raw_fd().to_string();
 
-    let mut command = async_background_command(executable);
+    let mut command = executable.command();
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -94,7 +93,7 @@ pub(crate) async fn spawn(
     let proc = command.spawn().with_buck_error_context(|| {
         format!(
             "Failed to start {} for OutOfProcessTestExecutor",
-            executable.display()
+            executable.path.display()
         )
     })?;
 

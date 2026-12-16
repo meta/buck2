@@ -52,7 +52,8 @@ public class JavacStepsBuilder {
       ImmutableList<AbsPath> applicabilityClasspath,
       ImmutableList<RelPath> outputDirectories,
       ImmutableSortedSet.Builder<RelPath> sourceBuilder,
-      @Nullable JarParameters abiJarParameter) {
+      @Nullable JarParameters abiJarParameter,
+      @Nullable RelPath nonAbiGeneratedSources) {
 
     // Note that this filters out only .kt files, so this keeps both .java and .src.zip files.
     ImmutableSortedSet<RelPath> javaSourceFiles =
@@ -79,7 +80,10 @@ public class JavacStepsBuilder {
                   .collect(ImmutableList.toImmutableList()),
               outputDirectories.stream()
                   .map(dir -> buildCellRootPath.resolve(dir).getPath())
-                  .collect(ImmutableList.toImmutableList()));
+                  .collect(ImmutableList.toImmutableList()),
+              nonAbiGeneratedSources == null
+                  ? ImmutableList.of()
+                  : ImmutableList.of(buildCellRootPath.resolve(nonAbiGeneratedSources).getPath()));
     }
 
     CompilerParameters javacParameters =

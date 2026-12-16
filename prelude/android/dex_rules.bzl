@@ -10,9 +10,8 @@ load("@prelude//:paths.bzl", "paths")
 load("@prelude//android:android_providers.bzl", "DexFilesInfo", "ExopackageDexInfo")
 load("@prelude//android:android_toolchain.bzl", "AndroidToolchainInfo")
 load("@prelude//android:voltron.bzl", "ROOT_MODULE", "get_apk_module_graph_info", "get_root_module_only_apk_module_graph_info", "is_root_module")
-load("@prelude//java:dex.bzl", "DexLibraryInfo", "get_dex_produced_from_java_library")
+load("@prelude//java:dex.bzl", "DexLibraryInfo")
 load("@prelude//java:dex_toolchain.bzl", "DexToolchainInfo")
-load("@prelude//java:java_library.bzl", "compile_to_jar")
 load("@prelude//utils:argfile.bzl", "argfile", "at_argfile")
 load("@prelude//utils:expect.bzl", "expect")
 load("@prelude//utils:utils.bzl", "flatten")
@@ -114,6 +113,7 @@ def get_single_primary_dex(
         d8_cmd.add(["--classpath-files", classpath_file])
 
     d8_cmd.add(["--android-jar", android_toolchain.android_jar])
+    d8_cmd.add(_desugared_library_args(ctx))
     if not is_optimized:
         d8_cmd.add("--no-optimize")
 
@@ -270,7 +270,14 @@ def get_multi_dex(
                 multi_dex_cmd.add("--pre-dexed-inputs")
 
             multi_dex_cmd.add("--android-jar", android_toolchain.android_jar)
-            if multidex_min_api:
+            desugared_library_args = [] if pre_dexed_inputs else _desugared_library_args(ctx)
+            if desugared_library_args:
+                expect(
+                    not multidex_min_api or int(multidex_min_api) == ctx.attrs.min_sdk_version,
+                    "With core library desugaring, `multidex_min_api` must equal `min_sdk_version`.",
+                )
+                multi_dex_cmd.add(desugared_library_args)
+            elif multidex_min_api:
                 multi_dex_cmd.add("--min-sdk-version", multidex_min_api)
 
             if not is_optimized:
@@ -332,6 +339,63 @@ def get_multi_dex(
 # bucket's ~60 jars (tens of ms of execution each). Small apps end up with about
 # one jar per bucket, i.e. the old one-action-per-jar behavior.
 _JAR_SPLITTER_NUM_BUCKETS = 1024
+
+def _desugared_library_args(ctx: AnalysisContext) -> list:
+    """
+    D8 arguments for core library desugaring. D8 must desugar for the min SDK that L8 compiles the
+    desugared library for: below it, D8 calls `j$` classes that the library leaves out.
+    """
+    dex_toolchain = getattr(ctx.attrs, "_dex_toolchain", None)
+    jars = dex_toolchain[DexToolchainInfo].desugared_library_jars if dex_toolchain else []
+    if not jars:
+        return []
+    args = [["--desugared-lib", jar] for jar in jars]
+    min_sdk_version = getattr(ctx.attrs, "min_sdk_version", None)
+    if min_sdk_version:
+        args.append(["--min-sdk-version", str(min_sdk_version)])
+    return args
+
+def add_desugared_library(ctx: AnalysisContext, dex_toolchain: DexToolchainInfo, dex_files_info: DexFilesInfo) -> DexFilesInfo:
+    """
+    Adds the desugared library of core library desugaring after the secondary dexes of the base APK,
+    in dex files of its own, since D8 cannot merge it with other classes.
+    """
+    expect(
+        not ctx.attrs.use_split_dex or _get_dex_compression(ctx) == "raw",
+        'Core library desugaring needs `dex_compression = "raw"`, so that the desugared library is a dex of the APK.',
+    )
+    expect(
+        ctx.attrs.use_split_dex or (ctx.attrs.min_sdk_version or 0) >= 21,
+        "Core library desugaring needs `use_split_dex = True` below a `min_sdk_version` of 21: the desugared library is a secondary dex, which older devices load only with multidex.",
+    )
+    expect(
+        not getattr(ctx.attrs, "enable_bootstrap_dexes", False) and not dex_files_info.secondary_dex_exopackage_info,
+        "Core library desugaring does not support bootstrap dexes or secondary dex exopackage.",
+    )
+    secondary_dex_dir = ctx.actions.declare_output("root_module_secondary_dexes_with_desugared_library", dir = True, has_content_based_path = True)
+    l8_cmd = cmd_args(
+        dex_toolchain.l8_command[RunInfo],
+        "--android-jar",
+        dex_toolchain.android_jar,
+        [["--desugared-lib", jar] for jar in dex_toolchain.desugared_library_jars],
+        [["--secondary-dex-dir", dex_dir] for dex_dir in dex_files_info.root_module_secondary_dex_dirs],
+        "--output-dir",
+        secondary_dex_dir.as_output(),
+    )
+    # The min SDK that D8 desugared for, in `get_dex_produced_from_java_library` and `_desugared_library_args`.
+    if ctx.attrs.min_sdk_version:
+        l8_cmd.add("--min-sdk-version", str(ctx.attrs.min_sdk_version))
+    ctx.actions.run(l8_cmd, category = "l8", allow_cache_upload = True)
+
+    return DexFilesInfo(
+        primary_dex = dex_files_info.primary_dex,
+        primary_dex_class_names = dex_files_info.primary_dex_class_names,
+        root_module_bootstrap_dex_dirs = dex_files_info.root_module_bootstrap_dex_dirs,
+        root_module_secondary_dex_dirs = [secondary_dex_dir],
+        non_root_module_secondary_dex_dirs = dex_files_info.non_root_module_secondary_dex_dirs,
+        secondary_dex_exopackage_info = None,
+        proguard_text_files_path = dex_files_info.proguard_text_files_path,
+    )
 
 def _jar_splitter_bucket(owner_label: str) -> int:
     # Starlark's hash() of a string is deterministic (the Java String.hashCode
@@ -797,21 +861,13 @@ def merge_to_split_dex(
                     "pre_dexed_artifacts_for_secondary_dex_{}_for_module_{}.txt".format(this_dex_number, module), has_content_based_path = False
                 )
 
-                canary_dex_input = _create_canary_class(
-                    ctx,
-                    i + 1,
-                    module,
-                    module_to_canary_class_name_function,
-                    ctx.attrs._dex_toolchain[DexToolchainInfo],
-                )
-                all_class_names = canary_dex_input.dex_class_names + plan_class_names[("secondary", module, i)]
+                canary_class_name = _get_fully_qualified_canary_class_name(module, module_to_canary_class_name_function, i + 1)
                 secondary_dex_class_list = ctx.actions.write(
                     "class_list_for_secondary_dex_{}_for_module_{}.txt".format(this_dex_number, module),
-                    all_class_names,
+                    plan_class_names[("secondary", module, i)],
                     has_content_based_path = False,
                 )
-                pre_dexed_artifacts = [canary_dex_input.lib.dex] if canary_dex_input.lib.dex else []
-                pre_dexed_artifacts.extend([dex_input.lib.dex for dex_input in secondary_dex_inputs[i] if dex_input.lib.dex])
+                pre_dexed_artifacts = [dex_input.lib.dex for dex_input in secondary_dex_inputs[i] if dex_input.lib.dex]
 
                 _merge_dexes(
                     ctx.actions,
@@ -821,6 +877,7 @@ def merge_to_split_dex(
                     secondary_dex_artifact_list,
                     class_names_to_include = secondary_dex_class_list,
                     secondary_dex_metadata_config = secondary_dex_metadata_config,
+                    synthesize_canary_class_name = canary_class_name,
                 )
 
             if split_dex_merge_config.dex_compression in ["jar", "raw", "raw_subdir"]:
@@ -920,6 +977,7 @@ def _merge_dexes(
     class_names_to_include: Artifact | None = None,
     secondary_output_dex_file: Artifact | None = None,
     secondary_dex_metadata_config: [SecondaryDexMetadataConfig, None] = None,
+    synthesize_canary_class_name: str | None = None,
 ):
     d8_cmd = cmd_args(android_toolchain.d8_command[RunInfo])
     d8_cmd.add(["--output-dex-file", output_dex_file.as_output()])
@@ -942,6 +1000,9 @@ def _merge_dexes(
             d8_cmd.add(["--secondary-dex-metadata-file", secondary_dex_metadata_config.secondary_dex_metadata_file.as_output()])
         d8_cmd.add(["--secondary-dex-metadata-line", secondary_dex_metadata_config.secondary_dex_metadata_line.as_output()])
         d8_cmd.add(["--secondary-dex-canary-class-name", secondary_dex_metadata_config.secondary_dex_canary_class_name])
+
+    if synthesize_canary_class_name:
+        d8_cmd.add(["--synthesize-canary-class-name", synthesize_canary_class_name])
 
     actions.run(
         d8_cmd,
@@ -980,37 +1041,9 @@ def _get_secondary_dex_subdir_path(index: int, module: str, suffix: str = "dex.j
 def _get_secondary_dex_subdir(module: str):
     return "assets/{}".format("secondary-program-dex-jars" if is_root_module(module) else module)
 
-# We create "canary" classes and add them to each secondary dex jar to ensure each jar has a class
-# that can be safely loaded on any system. This class is used during secondary dex verification.
+# We synthesize a "canary" class into each secondary dex to ensure every dex has a class
+# that can be safely loaded on any system during secondary dex verification.
 _CANARY_FULLY_QUALIFIED_CLASS_NAME_TEMPLATE = "{}.dex{}.Canary"
-_CANARY_FILE_NAME_TEMPLATE = "canary_classes/{}/dex{}/Canary.java"
-_CANARY_CLASS_PACKAGE_TEMPLATE = "package {}.dex{};\n"
-_CANARY_CLASS_INTERFACE_DEFINITION = "public interface Canary {}"
-
-def _create_canary_class(
-    ctx: AnalysisContext, index: int, module: str, module_to_canary_class_name_function: typing.Callable, dex_toolchain: DexToolchainInfo
-) -> DexInputWithSpecifiedClasses:
-    prefix = module_to_canary_class_name_function(module)
-    index_string = str(index)
-    if len(index_string) == 1:
-        index_string = "0" + index_string
-    canary_class_java_file = ctx.actions.write(
-        _CANARY_FILE_NAME_TEMPLATE.format(prefix, index_string),
-        [_CANARY_CLASS_PACKAGE_TEMPLATE.format(prefix, index_string), _CANARY_CLASS_INTERFACE_DEFINITION],
-        has_content_based_path = True,
-    )
-    canary_class_jar = ctx.actions.declare_output(
-        "canary_classes/{}/canary_jar_{}.jar".format(prefix, index_string),
-        has_content_based_path = True,
-    )
-    compile_to_jar(ctx, [canary_class_java_file], output = canary_class_jar, actions_identifier = "{}_canary_class{}".format(prefix, index_string))
-
-    dex_library_info = get_dex_produced_from_java_library(ctx, dex_toolchain = dex_toolchain, jar_to_dex = canary_class_jar)
-
-    return DexInputWithSpecifiedClasses(
-        lib = dex_library_info,
-        dex_class_names = [_get_fully_qualified_canary_class_name(module, module_to_canary_class_name_function, index).replace(".", "/") + ".class"],
-    )
 
 def _get_fully_qualified_canary_class_name(module: str, module_to_canary_class_name_function: typing.Callable, index: int) -> str:
     prefix = module_to_canary_class_name_function(module)

@@ -8,134 +8,154 @@
  * above-listed licenses.
  */
 
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
-use std::time::Instant;
 
-use buck2_e2e::BuckOutput;
-use buck2_e2e::BuckProcess;
+use anyhow::Context;
 use buck2_e2e::prelude::*;
+use tokio::net::TcpListener;
+use tokio::time::timeout;
 
-/// Waits until the build has started an action, as its event log shows.
-async fn wait_for_action_start(mut build: BuckProcess, event_log: &Path) -> BuckProcess {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if build.try_wait().is_some() {
-            let output = match build.wait().await {
-                Ok(output) => output,
-                Err(error) => error.into_output(),
-            };
-            panic!(
-                "Build exited before starting an action (exit_code={:?}): {}",
-                output.exit_code(),
-                output.stderr
-            );
-        }
-        if std::fs::read_to_string(event_log).is_ok_and(|log| log.contains("\"ActionExecution\"")) {
-            return build;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Timed out waiting for an ActionExecution event in {}",
-            event_log.display()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+/// The tests wait on events. This only ends one that would otherwise hang.
+const WATCHDOG: Duration = Duration::from_secs(300);
+
+/// What the daemon does with a command that comes in while another one is running.
+#[derive(Debug)]
+enum Admission<'a> {
+    /// The incoming command fails: the daemon is busy.
+    RejectIncoming,
+    /// The running command fails: it was preempted.
+    PreemptRunning,
+    /// The incoming command runs to its end while the other is still running.
+    RunTogether,
+    /// The incoming command waits for the running one. Its event log goes to the path.
+    QueueIncoming(&'a Path),
 }
 
-/// The builds that exit within `timeout` of the first check (as `asyncio.wait` with
-/// `FIRST_COMPLETED` reports them), each expected to have failed, and the builds still running.
-async fn wait_first_completed(
-    mut builds: Vec<BuckProcess>,
-    timeout: Duration,
-) -> (Vec<BuckOutput>, Vec<BuckProcess>) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let exited: Vec<bool> = builds.iter_mut().map(|b| b.try_wait().is_some()).collect();
-        if exited.contains(&true) || Instant::now() >= deadline {
-            let mut done = Vec::new();
-            let mut pending = Vec::new();
-            for (build, exited) in builds.into_iter().zip(exited) {
-                if exited {
-                    done.push(build.wait().await.expect_failure());
-                } else {
-                    pending.push(build);
-                }
+fn state(same: bool) -> &'static str {
+    if same { "foo.bar=1" } else { "foo.bar=2" }
+}
+
+/// Starts a build with `running_flags` whose action runs until the test lets it go, then a
+/// build with `incoming_flags`, and checks that the daemon does `expected` with the two.
+async fn check_admission(
+    buck: &Buck,
+    running_flags: &[&str],
+    incoming_flags: &[&str],
+    expected: Admission<'_>,
+) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = format!("test.port={}", listener.local_addr()?.port());
+    let build = |target: &str, flags: &[&str]| {
+        let mut args = vec![target, "--local-only", "--no-remote-cache", "-c", &port];
+        args.extend_from_slice(flags);
+        buck.build(&args).spawn()
+    };
+
+    let first = build(":long_running_target", running_flags).wait();
+    tokio::pin!(first);
+    // Only the admitted action can connect. Holding its socket open keeps the command active.
+    let (gate, _) = tokio::select! {
+        connection = timeout(WATCHDOG, listener.accept()) => {
+            connection.context("Timed out waiting for the first action to connect")??
+        },
+        result = &mut first => {
+            result?;
+            anyhow::bail!("First build finished without connecting")
+        },
+    };
+
+    let mut args = incoming_flags.to_vec();
+    if let Admission::QueueIncoming(log) = expected {
+        args.extend(["--event-log", log.to_str().unwrap()]);
+    }
+    let second = build(":short_running_target", &args).wait();
+    tokio::pin!(second);
+    let outcome = async {
+        match expected {
+            Admission::RejectIncoming => {
+                second
+                    .await
+                    .expect_failure()
+                    .assert_exit_code(ExitCode::DaemonIsBusy)
+                    .assert_stderr_matches("daemon is busy");
+                drop(gate);
+                first.await?;
             }
-            return (done, pending);
+            Admission::PreemptRunning => {
+                first
+                    .await
+                    .expect_failure()
+                    .assert_exit_code(ExitCode::DaemonPreempted)
+                    .assert_stderr_matches("daemon preempted");
+                drop(gate);
+                second.await?;
+            }
+            Admission::RunTogether => {
+                second.await?;
+                drop(gate);
+                first.await?;
+            }
+            Admission::QueueIncoming(log) => {
+                tokio::select! {
+                    result = wait_until_blocked(log) => result?,
+                    result = &mut first => {
+                        result?;
+                        anyhow::bail!("First build finished before release")
+                    },
+                    result = &mut second => {
+                        result?;
+                        anyhow::bail!("Second build finished without queuing")
+                    },
+                }
+                drop(gate);
+                first.await?;
+                second.await?;
+            }
+        }
+        anyhow::Ok(())
+    };
+    timeout(WATCHDOG, outcome).await.with_context(|| {
+        format!(
+            "Timed out waiting for {expected:?} (running: {running_flags:?}; incoming: \
+             {incoming_flags:?})"
+        )
+    })?
+}
+
+async fn wait_until_blocked(log: &Path) -> anyhow::Result<()> {
+    const EVENT: &[u8] = b"\"DiceBlockConcurrentCommand\"";
+    loop {
+        match tokio::fs::read(log).await {
+            Ok(bytes) if bytes.windows(EVENT.len()).any(|window| window == EVENT) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
 #[buck_test]
-async fn test_exit_when_different_state(buck: &Buck) {
-    let a = buck
-        .build(&[
-            "-c",
-            "foo.bar=1",
-            "--exit-when=differentstate",
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-        ])
-        .spawn();
-
-    let b = buck
-        .build(&[
-            "-c",
-            "foo.bar=2",
-            "--exit-when=differentstate",
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-        ])
-        .spawn();
-
-    let (done, pending) = wait_first_completed(vec![a, b], Duration::from_secs(10)).await;
-
-    assert_eq!(done.len(), 1);
-    assert_eq!(pending.len(), 1);
-
-    for result in done {
-        assert!(result.stderr.contains("daemon is busy"));
-        assert_eq!(result.exit_code(), Some(4));
-    }
+async fn test_exit_when_different_state(buck: &Buck) -> anyhow::Result<()> {
+    check_admission(
+        buck,
+        &["-c", "foo.bar=1", "--exit-when=differentstate"],
+        &["-c", "foo.bar=2", "--exit-when=differentstate"],
+        Admission::RejectIncoming,
+    )
+    .await
 }
 
-async fn exit_when_preemptible_always(buck: &Buck, same_state: bool) {
-    let a = buck
-        .build(&[
-            "-c",
-            "foo.bar=1",
-            "--preemptible=always",
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-        ])
-        .spawn();
-
-    let b = buck
-        .build(&[
-            "-c",
-            // We expect to ALWAYS preempt commands, to prevent blocking new callees
-            if same_state { "foo.bar=1" } else { "foo.bar=2" },
-            "--preemptible=always",
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-        ])
-        .spawn();
-
-    let (done, pending) = wait_first_completed(vec![a, b], Duration::from_secs(10)).await;
-
-    assert_eq!(done.len(), 1);
-    assert_eq!(pending.len(), 1);
-
-    for result in done {
-        assert!(result.stderr.contains("daemon preempted"));
-        assert_eq!(result.exit_code(), Some(5));
-    }
+async fn exit_when_preemptible_always(buck: &Buck, same_state: bool) -> anyhow::Result<()> {
+    check_admission(
+        buck,
+        &["-c", "foo.bar=1", "--preemptible=always"],
+        &["-c", state(same_state), "--preemptible=always"],
+        Admission::PreemptRunning,
+    )
+    .await
 }
 
 #[buck_test]
@@ -143,8 +163,8 @@ async fn exit_when_preemptible_always(buck: &Buck, same_state: bool) {
     non_snake_case,
     reason = "named like the Python harness's parametrized case"
 )]
-async fn test_exit_when_preemptible_always_True(buck: &Buck) {
-    exit_when_preemptible_always(buck, true).await;
+async fn test_exit_when_preemptible_always_True(buck: &Buck) -> anyhow::Result<()> {
+    exit_when_preemptible_always(buck, true).await
 }
 
 #[buck_test]
@@ -152,8 +172,8 @@ async fn test_exit_when_preemptible_always_True(buck: &Buck) {
     non_snake_case,
     reason = "named like the Python harness's parametrized case"
 )]
-async fn test_exit_when_preemptible_always_False(buck: &Buck) {
-    exit_when_preemptible_always(buck, false).await;
+async fn test_exit_when_preemptible_always_False(buck: &Buck) -> anyhow::Result<()> {
+    exit_when_preemptible_always(buck, false).await
 }
 
 #[buck_test(write_invocation_record = true)]
@@ -164,46 +184,21 @@ async fn test_preemptible_logged(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn exit_when_preemptible_on_different_state(buck: &Buck, same_state: bool) {
-    let a = buck
-        .build(&[
-            "-c",
-            "foo.bar=1",
-            "--preemptible=ondifferentstate",
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-        ])
-        .spawn();
-
-    let b = buck
-        .build(&[
-            "-c",
-            // We expect to ALWAYS preempt commands, to prevent blocking new callees
-            if same_state { "foo.bar=1" } else { "foo.bar=2" },
-            "--preemptible=ondifferentstate",
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-        ])
-        .spawn();
-
-    let (done, pending) = wait_first_completed(vec![a, b], Duration::from_secs(10)).await;
-
-    if same_state {
-        // No preempt when state is the same
-        assert_eq!(done.len(), 0);
-        assert_eq!(pending.len(), 2);
-    } else {
-        assert_eq!(done.len(), 1);
-        assert_eq!(pending.len(), 1);
-    }
-
-    // Expect all done builds to be "done" because they're preempted
-    for result in done {
-        assert!(result.stderr.contains("daemon preempted"));
-        assert_eq!(result.exit_code(), Some(5));
-    }
+async fn exit_when_preemptible_on_different_state(
+    buck: &Buck,
+    same_state: bool,
+) -> anyhow::Result<()> {
+    check_admission(
+        buck,
+        &["-c", "foo.bar=1", "--preemptible=ondifferentstate"],
+        &["-c", state(same_state), "--preemptible=ondifferentstate"],
+        if same_state {
+            Admission::RunTogether
+        } else {
+            Admission::PreemptRunning
+        },
+    )
+    .await
 }
 
 #[buck_test]
@@ -211,8 +206,8 @@ async fn exit_when_preemptible_on_different_state(buck: &Buck, same_state: bool)
     non_snake_case,
     reason = "named like the Python harness's parametrized case"
 )]
-async fn test_exit_when_preemptible_on_different_state_True(buck: &Buck) {
-    exit_when_preemptible_on_different_state(buck, true).await;
+async fn test_exit_when_preemptible_on_different_state_True(buck: &Buck) -> anyhow::Result<()> {
+    exit_when_preemptible_on_different_state(buck, true).await
 }
 
 #[buck_test]
@@ -220,51 +215,21 @@ async fn test_exit_when_preemptible_on_different_state_True(buck: &Buck) {
     non_snake_case,
     reason = "named like the Python harness's parametrized case"
 )]
-async fn test_exit_when_preemptible_on_different_state_False(buck: &Buck) {
-    exit_when_preemptible_on_different_state(buck, false).await;
+async fn test_exit_when_preemptible_on_different_state_False(buck: &Buck) -> anyhow::Result<()> {
+    exit_when_preemptible_on_different_state(buck, false).await
 }
 
-/// Test that an incoming command with --exit-when=notidle does not start if there's another command running.
 async fn exit_when_not_idle_does_not_start_when_daemon_busy(
     buck: &Buck,
     same_state: bool,
-    tmp_path: &Path,
-) {
-    let event_log = tmp_path.join("first.json-lines");
-    let a = buck
-        .build(&[
-            "-c",
-            "foo.bar=1",
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-            "--event-log",
-            event_log.to_str().unwrap(),
-        ])
-        .spawn();
-    let a = wait_for_action_start(a, &event_log).await;
-
-    let b = buck
-        .build(&[
-            "-c",
-            if same_state { "foo.bar=1" } else { "foo.bar=2" },
-            "--exit-when=notidle",
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-        ])
-        .spawn();
-
-    // Wait for one of the builds to complete
-    let (done, pending) = wait_first_completed(vec![a, b], Duration::from_secs(10)).await;
-
-    assert_eq!(done.len(), 1);
-    assert_eq!(pending.len(), 1);
-
-    for result in done {
-        assert!(result.stderr.contains("daemon is busy"));
-        assert_eq!(result.exit_code(), Some(4));
-    }
+) -> anyhow::Result<()> {
+    check_admission(
+        buck,
+        &["-c", "foo.bar=1"],
+        &["-c", state(same_state), "--exit-when=notidle"],
+        Admission::RejectIncoming,
+    )
+    .await
 }
 
 #[buck_test]
@@ -274,9 +239,8 @@ async fn exit_when_not_idle_does_not_start_when_daemon_busy(
 )]
 async fn test_exit_when_not_idle_does_not_start_when_daemon_busy_True(
     buck: &Buck,
-    tmp_path: &Path,
-) {
-    exit_when_not_idle_does_not_start_when_daemon_busy(buck, true, tmp_path).await;
+) -> anyhow::Result<()> {
+    exit_when_not_idle_does_not_start_when_daemon_busy(buck, true).await
 }
 
 #[buck_test]
@@ -286,48 +250,27 @@ async fn test_exit_when_not_idle_does_not_start_when_daemon_busy_True(
 )]
 async fn test_exit_when_not_idle_does_not_start_when_daemon_busy_False(
     buck: &Buck,
-    tmp_path: &Path,
-) {
-    exit_when_not_idle_does_not_start_when_daemon_busy(buck, false, tmp_path).await;
+) -> anyhow::Result<()> {
+    exit_when_not_idle_does_not_start_when_daemon_busy(buck, false).await
 }
 
-/// Test that a running command with --exit-when=notidle continues running even with an incoming command.
 async fn exit_when_not_idle_does_not_gets_preempted(
     buck: &Buck,
     same_state: bool,
     tmp_path: &Path,
-) {
-    let event_log = tmp_path.join("first.json-lines");
-    let a = buck
-        .build(&[
-            "-c",
-            "foo.bar=1",
-            "--exit-when=notidle",
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-            "--event-log",
-            event_log.to_str().unwrap(),
-        ])
-        .spawn();
-    let a = wait_for_action_start(a, &event_log).await;
-
-    // Start another command without the flag (default is --preemptible=never)
-    let b = buck
-        .build(&[
-            "-c",
-            if same_state { "foo.bar=1" } else { "foo.bar=2" },
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-        ])
-        .spawn();
-
-    // Wait for one of the builds to complete
-    let (done, pending) = wait_first_completed(vec![a, b], Duration::from_secs(10)).await;
-
-    assert_eq!(done.len(), 0);
-    assert_eq!(pending.len(), 2);
+) -> anyhow::Result<()> {
+    let log = tmp_path.join("incoming.json-lines");
+    check_admission(
+        buck,
+        &["-c", "foo.bar=1", "--exit-when=notidle"],
+        &["-c", state(same_state)],
+        if same_state {
+            Admission::RunTogether
+        } else {
+            Admission::QueueIncoming(&log)
+        },
+    )
+    .await
 }
 
 #[buck_test]
@@ -335,8 +278,11 @@ async fn exit_when_not_idle_does_not_gets_preempted(
     non_snake_case,
     reason = "named like the Python harness's parametrized case"
 )]
-async fn test_exit_when_not_idle_does_not_gets_preempted_True(buck: &Buck, tmp_path: &Path) {
-    exit_when_not_idle_does_not_gets_preempted(buck, true, tmp_path).await;
+async fn test_exit_when_not_idle_does_not_gets_preempted_True(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    exit_when_not_idle_does_not_gets_preempted(buck, true, tmp_path).await
 }
 
 #[buck_test]
@@ -344,54 +290,29 @@ async fn test_exit_when_not_idle_does_not_gets_preempted_True(buck: &Buck, tmp_p
     non_snake_case,
     reason = "named like the Python harness's parametrized case"
 )]
-async fn test_exit_when_not_idle_does_not_gets_preempted_False(buck: &Buck, tmp_path: &Path) {
-    exit_when_not_idle_does_not_gets_preempted(buck, false, tmp_path).await;
+async fn test_exit_when_not_idle_does_not_gets_preempted_False(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    exit_when_not_idle_does_not_gets_preempted(buck, false, tmp_path).await
 }
 
-/// Test that a running command with --exit-when=notidle and --preemptible gets preempted with an incoming command.
 async fn preemptible_exit_when_not_idle_gets_preempted(
     buck: &Buck,
     same_state: bool,
-    tmp_path: &Path,
-) {
-    let event_log = tmp_path.join("first.json-lines");
-    let a = buck
-        .build(&[
+) -> anyhow::Result<()> {
+    check_admission(
+        buck,
+        &[
             "-c",
             "foo.bar=1",
             "--exit-when=notidle",
             "--preemptible=always",
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-            "--event-log",
-            event_log.to_str().unwrap(),
-        ])
-        .spawn();
-    let a = wait_for_action_start(a, &event_log).await;
-
-    // Start another command without the flag (default is --preemptible=never)
-    let b = buck
-        .build(&[
-            "-c",
-            if same_state { "foo.bar=1" } else { "foo.bar=2" },
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-        ])
-        .spawn();
-
-    // Wait for one of the builds to complete
-    let (done, pending) = wait_first_completed(vec![a, b], Duration::from_secs(10)).await;
-
-    assert_eq!(done.len(), 1);
-    assert_eq!(pending.len(), 1);
-
-    // Expect all done builds to be "done" because they're preempted
-    for result in done {
-        assert!(result.stderr.contains("daemon preempted"));
-        assert_eq!(result.exit_code(), Some(5));
-    }
+        ],
+        &["-c", state(same_state)],
+        Admission::PreemptRunning,
+    )
+    .await
 }
 
 #[buck_test]
@@ -399,8 +320,10 @@ async fn preemptible_exit_when_not_idle_gets_preempted(
     non_snake_case,
     reason = "named like the Python harness's parametrized case"
 )]
-async fn test_preemptible_exit_when_not_idle_gets_preempted_True(buck: &Buck, tmp_path: &Path) {
-    preemptible_exit_when_not_idle_gets_preempted(buck, true, tmp_path).await;
+async fn test_preemptible_exit_when_not_idle_gets_preempted_True(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    preemptible_exit_when_not_idle_gets_preempted(buck, true).await
 }
 
 #[buck_test]
@@ -408,48 +331,20 @@ async fn test_preemptible_exit_when_not_idle_gets_preempted_True(buck: &Buck, tm
     non_snake_case,
     reason = "named like the Python harness's parametrized case"
 )]
-async fn test_preemptible_exit_when_not_idle_gets_preempted_False(buck: &Buck, tmp_path: &Path) {
-    preemptible_exit_when_not_idle_gets_preempted(buck, false, tmp_path).await;
+async fn test_preemptible_exit_when_not_idle_gets_preempted_False(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    preemptible_exit_when_not_idle_gets_preempted(buck, false).await
 }
 
-/// Test that a running command with --exit-when=notidle does NOT get preempted by an incoming command that
-/// also has --exit-when=notidle set.
-async fn multiple_exit_when_not_idle_commands(buck: &Buck, same_state: bool, tmp_path: &Path) {
-    let event_log = tmp_path.join("first.json-lines");
-    let a = buck
-        .build(&[
-            "-c",
-            "foo.bar=1",
-            "--exit-when=notidle",
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-            "--event-log",
-            event_log.to_str().unwrap(),
-        ])
-        .spawn();
-    let a = wait_for_action_start(a, &event_log).await;
-
-    let b = buck
-        .build(&[
-            "-c",
-            if same_state { "foo.bar=1" } else { "foo.bar=2" },
-            "--exit-when=notidle",
-            ":long_running_target",
-            "--local-only",
-            "--no-remote-cache",
-        ])
-        .spawn();
-
-    let (done, pending) = wait_first_completed(vec![a, b], Duration::from_secs(10)).await;
-
-    assert_eq!(done.len(), 1);
-    assert_eq!(pending.len(), 1);
-
-    for result in done {
-        assert!(result.stderr.contains("daemon is busy"));
-        assert_eq!(result.exit_code(), Some(4));
-    }
+async fn multiple_exit_when_not_idle_commands(buck: &Buck, same_state: bool) -> anyhow::Result<()> {
+    check_admission(
+        buck,
+        &["-c", "foo.bar=1", "--exit-when=notidle"],
+        &["-c", state(same_state), "--exit-when=notidle"],
+        Admission::RejectIncoming,
+    )
+    .await
 }
 
 #[buck_test]
@@ -457,8 +352,8 @@ async fn multiple_exit_when_not_idle_commands(buck: &Buck, same_state: bool, tmp
     non_snake_case,
     reason = "named like the Python harness's parametrized case"
 )]
-async fn test_multiple_exit_when_not_idle_commands_True(buck: &Buck, tmp_path: &Path) {
-    multiple_exit_when_not_idle_commands(buck, true, tmp_path).await;
+async fn test_multiple_exit_when_not_idle_commands_True(buck: &Buck) -> anyhow::Result<()> {
+    multiple_exit_when_not_idle_commands(buck, true).await
 }
 
 #[buck_test]
@@ -466,41 +361,31 @@ async fn test_multiple_exit_when_not_idle_commands_True(buck: &Buck, tmp_path: &
     non_snake_case,
     reason = "named like the Python harness's parametrized case"
 )]
-async fn test_multiple_exit_when_not_idle_commands_False(buck: &Buck, tmp_path: &Path) {
-    multiple_exit_when_not_idle_commands(buck, false, tmp_path).await;
+async fn test_multiple_exit_when_not_idle_commands_False(buck: &Buck) -> anyhow::Result<()> {
+    multiple_exit_when_not_idle_commands(buck, false).await
 }
 
-/// Verify --exit-when=notidle succeeds after the previous command exits.
 async fn exit_when_not_idle_after_command_exits(
     buck: &Buck,
     same_state: bool,
 ) -> anyhow::Result<()> {
-    let a = buck.build(&[
+    buck.build(&[
         "-c",
         "foo.bar=1",
         ":short_running_target",
         "--local-only",
         "--no-remote-cache",
-    ]);
-    // Wait for the first command to actually finish. A fixed delay here made this test observe an
-    // active command under load even though it intends to test the state after command exit.
-    let result_a = tokio::time::timeout(Duration::from_secs(10), a).await??;
-
-    let result_b = buck
-        .build(&[
-            "-c",
-            if same_state { "foo.bar=1" } else { "foo.bar=2" },
-            "--exit-when=notidle",
-            ":short_running_target",
-            "--local-only",
-            "--no-remote-cache",
-        ])
-        .await?;
-
-    assert!(!result_a.stderr.contains("daemon is busy"));
-    assert_eq!(result_a.exit_code(), Some(0));
-    assert!(!result_b.stderr.contains("daemon is busy"));
-    assert_eq!(result_b.exit_code(), Some(0));
+    ])
+    .await?;
+    buck.build(&[
+        "-c",
+        state(same_state),
+        "--exit-when=notidle",
+        ":short_running_target",
+        "--local-only",
+        "--no-remote-cache",
+    ])
+    .await?;
     Ok(())
 }
 

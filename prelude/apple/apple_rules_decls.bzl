@@ -58,8 +58,9 @@ load("@prelude//apple/user:target_sdk_version_transition.bzl", "apple_test_targe
 load("@prelude//apple/user:watch_transition.bzl", "watch_transition")
 load("@prelude//apple/validation:required_reasons_tools.bzl", "RequiredReasonsToolsInfo", "required_reasons_tools_impl")
 load("@prelude//cxx:attrs.bzl", "cxx_common")
+load("@prelude//cxx:cxx_toolchain_types.bzl", "HeaderMode")
 load("@prelude//cxx:groups_types.bzl", "GroupFilterInfo", "Traversal")
-load("@prelude//cxx:headers.bzl", "CPrecompiledHeaderInfo", "HeaderMode")
+load("@prelude//cxx:headers.bzl", "CPrecompiledHeaderInfo")
 load("@prelude//cxx:link_groups_types.bzl", "LINK_GROUP_MAP_ATTR")
 load("@prelude//decls:common.bzl", "CxxRuntimeType", "CxxSourceType", "HeadersAsRawHeadersMode", "LinkableDepType", "buck")
 load("@prelude//decls:native_common.bzl", "native_common")
@@ -222,6 +223,17 @@ apple_asset_catalog = prelude_rule(
                 An optional reference to a `.launchimage` containing a image set representing an
                  application launch image. (The extension itself should not be included.) This parameter
                  may be specified at most once in a given `apple_bundle`'s transitive dependencies.
+            """,
+            ),
+            "postprocessor": attrs.option(
+                attrs.exec_dep(providers = [RunInfo]),
+                default = None,
+                doc = """
+                An optional tool run on the bundle's compiled asset catalog after actool, on the same
+                 macOS executor, as `<tool> --catalog <dir> --output <dir>`. It writes the whole catalog
+                 to ship into `--output`. It is configured for this rule's execution platform, so use a
+                 platform-independent launcher such as an `sh_binary`. This parameter may be specified at
+                 most once in a given `apple_bundle`'s transitive dependencies.
             """,
             ),
         }
@@ -685,6 +697,10 @@ apple_library = prelude_rule(
                     "config//build_mode/constraints:distributed-thin-lto[enabled]": True,
                 })
             ),
+            "enable_internal_swift_objc_header": attrs.bool(
+                default = False,
+                doc = "For mixed Swift/Objective-C WMO libraries, expose public and internal declarations through `<Module>-Swift-Internal.h` in the owning Objective-C sources and Clang-only private headers. Use it instead of the public `<Module>-Swift.h` in a translation unit. Neither generated header may be imported by the target's internal bridging header, directly or transitively.",
+            ),
             "enable_library_evolution": attrs.option(attrs.bool(), default = None),
             "exported_lang_preprocessor_flags": attrs.dict(key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg()), sorted = False, default = {}),
             "exported_post_linker_flags": attrs.list(attrs.arg(), default = []),
@@ -871,6 +887,15 @@ apple_package = prelude_rule(
             "package_name": attrs.option(attrs.string(), default = None),
             "packager": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
             "packager_args": attrs.list(attrs.arg(), default = []),
+            "parallel_ipa_packaging": attrs.option(
+                attrs.bool(),
+                default = None,
+                doc = """
+                When true, passes `--parallel` to the default `ipa_package_maker` tool to
+                parallelize compression and stream entries without a staging copy. When unset,
+                falls back to the `apple.parallel_ipa_packaging` buckconfig (default false).
+                """,
+            ),
             "prepackaged_validators": attrs.list(
                 attrs.one_of(
                     attrs.exec_dep(providers = [RunInfo]),
@@ -880,6 +905,7 @@ apple_package = prelude_rule(
             ),
             "_ipa_compression_level": attrs.enum(IpaCompressionLevel.values()),
             "_ipa_package": attrs.dep(),
+            "_parallel_ipa_packaging": attrs.bool(default = False),
         }
         | apple_common.apple_tools_arg()
     ),
@@ -975,7 +1001,8 @@ apple_resource = prelude_rule(
                 Specifies the destination in the final application bundle where resource will be copied. Possible
                  values: "resources", "frameworks", "executables", "plugins", "xpcservices", "loginitems",
                  "launchagents" (macOS `Contents/Library/LaunchAgents`), "launchdaemons" (macOS
-                 `Contents/Library/LaunchDaemons`), "extensionkit_extensions".
+                 `Contents/Library/LaunchDaemons`), "systemextensions" (macOS `Contents/Library/SystemExtensions`),
+                 "extensionkit_extensions".
             """,
             ),
             "codesign_on_copy": attrs.bool(
@@ -1080,7 +1107,6 @@ apple_test = prelude_rule(
         | apple_common.codesign_identity_arg()
         | apple_common.defaults_arg()
         | apple_common.deps_arg()
-        | cxx_common.exported_deps_arg()
         | apple_common.devirt_enabled_arg()
         | apple_common.diagnostics_arg()
         | apple_common.enable_cxx_interop_arg()
@@ -1111,9 +1137,6 @@ apple_test = prelude_rule(
             "destination_specifier": attrs.dict(key = attrs.string(), value = attrs.string(), sorted = False, default = {}),
             "entitlements_file": attrs.option(attrs.source(), default = None),
             "env": attrs.option(attrs.dict(key = attrs.string(), value = attrs.arg(exec_group = DefaultExecGroup), sorted = False), default = None),
-            # Need to keep both `exported_headers` and `headers` for Swift mixed modules
-            # to hide C++ code importing.
-            "exported_headers": attrs.named_set(attrs.source(), sorted = True, default = []),
             "exported_lang_preprocessor_flags": attrs.dict(key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg()), sorted = False, default = {}),
             "exported_linker_flags": attrs.list(attrs.arg(), default = []),
             "exported_post_linker_flags": attrs.list(attrs.arg(), default = []),
@@ -1580,7 +1603,6 @@ apple_tools = prelude_rule(
         "assemble_bundle": attrs.exec_dep(providers = [RunInfo]),
         "bundle_telemetry_logger": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
         "codesign_manifest_tree_postprocessor": attrs.exec_dep(providers = [RunInfo]),
-        "dedupe_swift_module_map": attrs.exec_dep(providers = [RunInfo]),
         "dry_codesign_tool": attrs.exec_dep(providers = [RunInfo]),
         "framework_sanitizer": attrs.exec_dep(providers = [RunInfo]),
         "info_plist_processor": attrs.exec_dep(providers = [RunInfo]),
@@ -1751,6 +1773,14 @@ apple_selective_debugging = prelude_rule(
                   supports that option. Debuggers that use the binary's debug map instead of the
                   dSYM can still load the debug info of non-selected targets. Bundle binaries
                   without debug info to select from (no `AppleDebuggableInfo`) are still scrubbed.
+            """,
+        ),
+        "focused_debug_only": attrs.bool(
+            default = False,
+            doc = """
+                Only `[focused-debug]` gets the debug info of the selected targets: the other
+                outputs of bundles are the same as without selective debugging. Requires the
+                `dsym_allowlist` filtering strategy and the `targets` json type.
             """,
         ),
         "include_build_target_patterns": attrs.list(attrs.string(), default = []),

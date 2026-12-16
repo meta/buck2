@@ -144,6 +144,8 @@ pub struct TExecutionPolicy {
     pub region_preference: String,
     pub setup_preference_key: String,
     pub queue_timeout: Option<TDuration>,
+    pub affinity_sketch: Option<Vec<u8>>,
+    pub affinity_sketch_version: Option<String>,
     pub _dot_dot: (),
 }
 

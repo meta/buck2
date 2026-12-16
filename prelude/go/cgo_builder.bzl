@@ -84,6 +84,7 @@ _syscall_import_exclude_list = set([
 
 def _cgo(
     actions: AnalysisActions,
+    gen_dir: OutputArtifact,
     go_toolchain: GoToolchainInfo,
     cgo_build_context: CGoBuildContext,
     pkg_import_path: str,
@@ -92,18 +93,14 @@ def _cgo(
     own_pre: list[CPreprocessor],
     cgo_c_flags: list[str],
     cgo_cpp_flags: list[str],
-) -> (CGoToolOut, Artifact):
+) -> CGoToolOut:
     """
     Run `cgo` on `.go` sources to generate Go, C, and C-Header sources.
     """
-    gen_dir = actions.declare_output("cgo_gen_tmp", dir = True, has_content_based_path = True)
-
-    # Return a `cmd_args` to use as the generated sources.
-
     unimport_runtime_cgo = standard and pkg_import_path == "runtime/cgo"
     unimport_syscall = standard and pkg_import_path in _syscall_import_exclude_list
 
-    # //line paths are resolved by the Go compiler against gen_dir.
+    # //line paths are resolved by go/parser against gen_dir.
     trimpath_replaces = cmd_args(
         [cmd_args(cmd_args(src, format = "%cwd%/{}"), cmd_args(src, relative_to = gen_dir), delimiter = "=>") for src in srcs],
         delimiter = ";",
@@ -113,9 +110,8 @@ def _cgo(
         go_toolchain.go_wrapper,
         ["--go", go_toolchain.cgo],
         "--",
-        cmd_args(gen_dir.as_output(), format = "-objdir={}"),
-        # todo: safe to remove once go1.28 is released
-        ["-trimpath", trimpath_replaces if go_toolchain.version and go_toolchain.version.minor >= 27 else "%cwd%"],
+        cmd_args(gen_dir, format = "-objdir={}"),
+        ["-trimpath", trimpath_replaces],
         ["-import_runtime_cgo=false"] if unimport_runtime_cgo else [],
         ["-import_syscall=false"] if unimport_syscall else [],
         "--",
@@ -129,7 +125,7 @@ def _cgo(
 
     actions.run(cmd, env = env, category = "go_cgo", identifier = pkg_import_path, allow_cache_upload = go_toolchain.allow_cache_upload)
 
-    return project_go_and_c_files(srcs, gen_dir), gen_dir
+    return project_go_and_c_files(srcs, gen_dir.as_input())
 
 def project_go_and_c_files(cgo_srcs: list[Artifact], gen_dir: Artifact) -> CGoToolOut:
     return CGoToolOut(
@@ -178,6 +174,7 @@ def _own_pre(actions: AnalysisActions, cgo_build_context: CGoBuildContext, packa
 
 def build_cgo(
     actions: AnalysisActions,
+    gen_dir: OutputArtifact,
     target_label: Label,
     go_toolchain_info: GoToolchainInfo,
     cgo_build_context: CGoBuildContext | None,
@@ -190,14 +187,15 @@ def build_cgo(
     c_flags: list[str],
     cpp_flags: list[str],
     anon_targets_allowed: bool = True,
-) -> (list[Artifact], list[Artifact], Artifact):
+) -> (list[Artifact], list[Artifact]):
     """
     Arguments:
         anon_targets_allowed: Set to `True` if the execution context allows calls to the `AnalysisActions#anon_target` API.
                               For example, this API is NOT allowed in the context of the `AnalaysisActions#dynamic_outputs` callback.
     """
     if len(cgo_files) == 0:
-        return [], [], actions.copied_dir("cgo_gen_tmp", {}, has_content_based_path = True)
+        actions.copied_dir(gen_dir, {})
+        return [], []
 
     if cgo_build_context == None:
         fail("cgo_build_context is None. This is likely because C++ toolchain is not available for the current target platform, but CGo files provided.")
@@ -206,7 +204,7 @@ def build_cgo(
     own_pre = _own_pre(actions, cgo_build_context, package_root, h_files)
 
     # Separate sources into C++ and GO sources.
-    cgo_tool_out, gen_dir = _cgo(actions, go_toolchain_info, cgo_build_context, pkg_import_path, standard, cgo_files, [own_pre], c_flags, cpp_flags)
+    cgo_tool_out = _cgo(actions, gen_dir, go_toolchain_info, cgo_build_context, pkg_import_path, standard, cgo_files, [own_pre], c_flags, cpp_flags)
     go_gen_srcs = [cgo_tool_out.cgo_gotypes] + cgo_tool_out.cgo1_go_files
     c_gen_headers = [cgo_tool_out.cgo_export_h]
     c_gen_srcs = [cgo_tool_out.cgo_export_c] + cgo_tool_out.cgo2_c_files
@@ -255,4 +253,4 @@ def build_cgo(
     # Mark objects as requiring external linking since we're not currently supporting internal linking for CGo packages.
     dynimportfail = actions.write("dynimportfail", "", has_content_based_path = True)
 
-    return go_gen_srcs, [dynimportfail] + compiled_objects, gen_dir
+    return go_gen_srcs, [dynimportfail] + compiled_objects

@@ -100,6 +100,11 @@ public class KotlinExtraParamsSerializer {
         ImmutableList.copyOf(kotlinExtraParams.getKosabiJvmAbiGenOptionsList()),
         kotlinExtraParams.getDisableKosabiKeptBodyStubCheck(),
         kotlinExtraParams.getShouldTrackIncrementalInputs(),
-        kotlinExtraParams.getShouldReclaimReadOnlyOutputs());
+        kotlinExtraParams.getShouldReclaimReadOnlyOutputs(),
+        ImmutableList.copyOf(kotlinExtraParams.getSourceOnlyAbiKspOptionsList()),
+        ImmutableList.copyOf(kotlinExtraParams.getLibraryKspOptionsList()),
+        kotlinExtraParams.getApplicabilityClasspathOriginsList().stream()
+            .map(AbsPathSerializer::deserialize)
+            .collect(ImmutableList.toImmutableList()));
   }
 }

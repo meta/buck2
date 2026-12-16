@@ -134,9 +134,10 @@ async fn tenant_paging_storage_lifetime(
         .open(buck.cwd().join(".buckconfig"))?
         .write_all(format!("\n[buck2]\nshare_dice = {share_dice}\n").as_bytes())?;
     std::fs::write(
-        buck.settings_home_dir().join(".bucksettings.local.toml"),
+        buck.cwd().join(".bucksettings.local.toml"),
         "[hydration]\n\
          enable_paging = true\n\
+         page_on_remote_volume = true\n\
          page_out_on_idle = false\n\
          page_out_policy = \"once_per_key\"\n\
          eviction_policy = \"on_idle\"\n",

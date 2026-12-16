@@ -8,13 +8,17 @@
  * above-listed licenses.
  */
 
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::env;
 use std::fs::File;
+use std::hash::BuildHasherDefault;
+use std::hash::Hasher;
 use std::io;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,6 +37,7 @@ use std::time::Instant;
 use bytesize::ByteSize;
 use pagable::ReadTimedOut;
 use pagable::arc_erase::ArcEraseDyn;
+use pagable::storage::data::ContentHash;
 use pagable::storage::data::DataKey;
 use pagable::storage::data::PagableData;
 use pagable::storage::traits::CommitFrontier;
@@ -43,8 +48,83 @@ use pagable::traits::StorageContext;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 
+use crate::storage::key_filter::KeyFilter;
+
 const NUM_SHARDS: usize = 10;
 const _: () = assert!(NUM_SHARDS <= WriteTicket::MAX_SHARDS);
+/// A stored row starts with the lengths of its data and of its list of references, and its
+/// check byte.
+const ROW_HEADER_LEN: usize = 17;
+/// A stored reference to a row holds the row's shard in this many bits, below its row id.
+const SHARD_BITS: u32 = 4;
+const _: () = assert!(NUM_SHARDS <= 1 << SHARD_BITS);
+
+/// The check byte of a row: a byte of the hash of its content, which the row holds, as do its
+/// key and every stored reference to it.
+///
+/// A read fails when the row it finds has another check byte than the key it was given. So
+/// a key or a reference that names the wrong row is an error, and not that row's data, for
+/// 255 in 256 of the rows it could name.
+fn check_byte_of(content: ContentHash) -> u8 {
+    (content.get() >> 120) as u8
+}
+
+/// Where a row is: its shard, and its row id in that shard's value file. With it goes the
+/// row's check byte ([`check_byte_of`]). A row's [`DataKey`] holds these, and so does a
+/// stored reference to the row.
+#[derive(Clone, Copy)]
+struct RowLocation {
+    shard: usize,
+    id: NonZeroU64,
+    check: u8,
+}
+
+impl RowLocation {
+    /// The key that holds this location: the row id in its low half, and in its high half
+    /// the shard in [`SHARD_BITS`] bits and above them the check byte.
+    fn key(self) -> DataKey {
+        DataKey::new(
+            self.id,
+            self.shard as u64 | (u64::from(self.check) << SHARD_BITS),
+        )
+    }
+
+    /// The location a key holds, or `None` for a key this store gave no row.
+    fn of_key(key: &DataKey) -> Option<Self> {
+        let high = (key.get() >> 64) as u64;
+        let shard = (high & ((1 << SHARD_BITS) - 1)) as usize;
+        let id = NonZeroU64::new(key.get() as u64)?;
+        (shard < NUM_SHARDS && high >> (SHARD_BITS + u8::BITS) == 0).then_some(Self {
+            shard,
+            id,
+            check: (high >> SHARD_BITS) as u8,
+        })
+    }
+
+    /// Appends the reference to this row that another row stores: the row id and, in the low
+    /// [`SHARD_BITS`] bits, the shard, as a variable-length integer, and then the check byte.
+    /// `None`, with nothing appended, for a row id that leaves no room for the shard.
+    fn write_reference(self, out: &mut Vec<u8>) -> Option<()> {
+        if self.id.get() >> (u64::BITS - SHARD_BITS) != 0 {
+            return None;
+        }
+        put_varint(out, (self.id.get() << SHARD_BITS) | self.shard as u64);
+        out.push(self.check);
+        Some(())
+    }
+
+    /// Reads the reference that [`write_reference`](Self::write_reference) wrote at `*at`,
+    /// and moves `*at` past it. `None` for one that is cut off, has row id 0, or names a
+    /// shard the store does not have.
+    fn read_reference(bytes: &[u8], at: &mut usize) -> Option<Self> {
+        let reference = take_varint(bytes, at)?;
+        let check = *bytes.get(*at)?;
+        *at += 1;
+        let shard = (reference & ((1 << SHARD_BITS) - 1)) as usize;
+        let id = NonZeroU64::new(reference >> SHARD_BITS)?;
+        (shard < NUM_SHARDS).then_some(Self { shard, id, check })
+    }
+}
 
 /// How long a connection waits for a shard's file lock before its statement
 /// fails with `SQLITE_BUSY`.
@@ -107,7 +187,7 @@ fn sqlite_read_error(
 }
 
 const DEFAULT_WRITE_BUFFER_ROWS: usize = 1 << 20;
-const DEFAULT_WRITE_BUFFER_BYTES: usize = 128 << 20;
+const DEFAULT_WRITE_BUFFER_BYTES: usize = 64 << 20;
 /// Buffers usually rotate on bytes well before the row cap, so preallocate
 /// modestly and let the vec grow.
 const WRITE_BUFFER_PREALLOC_ROWS: usize = 32768;
@@ -203,6 +283,16 @@ const CREATE_TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS pagable_data (
         PRIMARY KEY (key_hi, key_lo)
     ) WITHOUT ROWID;";
 
+/// More than the header SQLite puts before a row's value to make the record it stores.
+const RECORD_HEADER_ALLOWANCE: usize = 16;
+
+/// The most bytes a row may be stored as for SQLite to take it on `conn`. SQLite fails the
+/// write of a longer one, and a shard takes no row after a write of its own has failed.
+fn max_row_bytes(conn: &Connection) -> anyhow::Result<usize> {
+    let record_bytes = conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)?;
+    Ok((record_bytes as usize).saturating_sub(RECORD_HEADER_ALLOWANCE))
+}
+
 /// A key lookup the page cache served takes a few microseconds; one that read the disk, the
 /// length of a read.
 const SLOW_KEY_LOOKUP: Duration = Duration::from_micros(80);
@@ -212,7 +302,8 @@ const KEY_READ_AHEAD_INTERVAL: Duration = Duration::from_secs(10);
 /// Reads a shard's key file into the page cache whole once key lookups in it have started
 /// going to disk.
 ///
-/// A page-in of many rows looks its keys up in hash order, which on disk is no order at all,
+/// A page-out looks up the hash of each row a shard may hold already, which on disk is no
+/// order at all,
 /// so each lookup that misses the page cache is a read of its own. Reading the file front to
 /// back costs less than a few hundred of those.
 struct KeyReadAhead {
@@ -316,19 +407,30 @@ impl Drop for KeyReadAhead {
 ///
 /// This storage implementation persists paged-out data to SQLite database files.
 /// It provides:
-/// - Serialized data storage indexed by content-addressable `DataKey`
+/// - Serialized data storage, each row read back by the `DataKey` that storing it returned
 /// - Arc caching to avoid redundant deserialization
 ///
-/// SQLite serializes writes per database file, so data is sharded by `DataKey`
-/// to allow page-out workers to write independent files in parallel.
+/// SQLite serializes writes per database file, so rows are split among shards, by
+/// a hash of their content, to allow page-out workers to write independent files
+/// in parallel.
 ///
-/// A shard is two files. `pagable.N.db` holds the values, each under a row id.
-/// `pagable.N.keys.db` holds the keys, each with the row id of its value, and is
-/// what finds a value from its `DataKey` and tells a value already stored from a
-/// new one. Keys are content hashes, so looking one up lands anywhere in the key
-/// file; keeping them out of the value file keeps those pages together, and leaves
-/// the value file free to hold values in the order they were handed to the shard,
-/// which keeps values that were written together next to each other.
+/// A shard is two files. `pagable.N.db` holds the rows, each under a row id. A
+/// row's `DataKey` is its shard and its row id, and that is how a row refers to
+/// another, so reading a row is one lookup by row id. A key and a reference also
+/// carry the row's check byte ([`check_byte_of`]), which says of a row read that
+/// it is the one meant.
+///
+/// `pagable.N.keys.db` holds a hash of each row's content with the row's id, and
+/// is what tells a row already stored from a new one. Looking a hash up lands
+/// anywhere in that file; keeping the hashes out of the value file keeps those
+/// pages together, and leaves the value file free to hold rows in the order they
+/// were handed to the shard, which keeps rows that were written together next to
+/// each other.
+///
+/// A row has its id from when it is handed to the shard, before it is written:
+/// the next unused one, or the id of the row with the same content if the shard
+/// was handed that before, also when that row was dropped before it was written.
+/// See [`ShardInner::enqueue`].
 pub struct SqliteBackedPagableStorage {
     shards: Vec<Shard>,
     /// Shared with every shard; see [`ShardInner::next_seq`].
@@ -337,6 +439,8 @@ pub struct SqliteBackedPagableStorage {
     storage_context: StorageContext,
     /// Reads retried after waiting `BUSY_TIMEOUT` for a shard's lock.
     busy_read_retries: AtomicU64,
+    /// The most bytes a row may be stored as; see [`max_row_bytes`].
+    max_row_bytes: usize,
 }
 
 struct Shard {
@@ -354,19 +458,90 @@ struct ShardInner {
     stop_write: AtomicBool,
     /// The connection pool for this shard.
     conns: ConnectionPool,
-    /// The row id the next value written takes. Only the writer thread advances it.
-    next_id: AtomicU64,
     /// The state of the writer thread.
     write_state: Mutex<ShardWriteState>,
     /// The condition variable to signal the writer thread.
     write_state_changed: Condvar,
 }
 
+/// Content hashes are hashes already.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = self.0.rotate_left(32) ^ value;
+    }
+}
+
+/// The ids of rows waiting to be written, by the hash of their content.
+type RowIdsByHash = HashMap<ContentHash, u64, BuildHasherDefault<KeyHasher>>;
+
+/// How many rows of earlier drops a shard remembers the ids of; see
+/// [`ShardWriteState::dropped_ids`].
+const MAX_DROPPED_ROWS_REMEMBERED: usize = DEFAULT_WRITE_BUFFER_ROWS;
+
+/// Moves the ids of `from` into `into`. No key is in both.
+///
+/// The larger map is kept and takes the ids of the smaller, so that a large map is not built
+/// a second time while it is still allocated.
+fn move_ids(into: &mut RowIdsByHash, mut from: RowIdsByHash) {
+    if into.len() < from.len() {
+        std::mem::swap(into, &mut from);
+    }
+    into.extend(from);
+}
+
+/// A row waiting to be written.
+struct QueuedRow {
+    /// The hash of the row's content, which the key file records with the row's id.
+    hash: ContentHash,
+    /// The row id it is written under.
+    id: u64,
+    bytes: Vec<u8>,
+}
+
+/// A full buffer of rows, for the writer thread.
+struct PendingBuffer {
+    rows: Vec<QueuedRow>,
+    ids: RowIdsByHash,
+}
+
 struct ShardWriteState {
     max_rows: usize,
     max_bytes: usize,
+    /// The id the next row takes whose key the shard was not handed before. An id is given
+    /// to rows with one key only: to a row, and again to a row with its key if the first
+    /// was dropped before it was written.
+    next_id: u64,
+    /// Says of a key that no row with it was ever handed to the shard, or that one may have
+    /// been.
+    filter: KeyFilter,
+    /// The ids of the rows in `active_buffer`.
+    active_ids: RowIdsByHash,
+    /// The ids of the rows the writer thread is writing.
+    writing_ids: Option<RowIdsByHash>,
+    /// How many writes the writer thread has finished.
+    writes_finished: u64,
+    /// The ids of rows dropped before they were written, by key. A row handed over with one
+    /// of these keys is that row again and takes its id back, so that the rows written
+    /// before the drop that refer to the id refer to a row.
+    ///
+    /// A drop keeps at most [`MAX_DROPPED_ROWS_REMEMBERED`] rows of earlier drops: past
+    /// that it forgets them, and they take new ids if they are handed over again.
+    dropped_ids: RowIdsByHash,
     /// The buffer that producers enqueue writes into. Once full it's moved to pending_buffers
-    active_buffer: Vec<(DataKey, Vec<u8>)>,
+    active_buffer: Vec<QueuedRow>,
     /// First sequence number of each buffer holding rows not yet committed,
     /// oldest first. Pushed with a buffer's first row and popped when it
     /// commits, which stays in step only because a buffer is never published
@@ -377,9 +552,9 @@ struct ShardWriteState {
     active_bytes: usize,
     /// Empty buffers available to replace active_buffer once it becomes pending.
     /// May grow dynamically during page-out; flush and release_memory trim extras.
-    spare_buffers: Vec<Vec<(DataKey, Vec<u8>)>>,
+    spare_buffers: Vec<Vec<QueuedRow>>,
     /// Buffers that are full and ready to be written to the database by the writer thread
-    pending_buffers: VecDeque<Vec<(DataKey, Vec<u8>)>>,
+    pending_buffers: VecDeque<PendingBuffer>,
     /// Published buffers not yet committed, the one being written included,
     /// before producers block; see [`DEFAULT_QUEUE_DEPTH`].
     queue_depth: usize,
@@ -402,6 +577,7 @@ impl ShardWriteState {
         if self.active_buffer.is_empty() {
             self.active_buffer.shrink_to(WRITE_BUFFER_PREALLOC_ROWS);
         }
+        self.dropped_ids.shrink_to_fit();
         for spare in &mut self.spare_buffers {
             spare.shrink_to(WRITE_BUFFER_PREALLOC_ROWS);
         }
@@ -416,9 +592,24 @@ impl ShardWriteState {
             .spare_buffers
             .pop()
             .unwrap_or_else(|| Vec::with_capacity(WRITE_BUFFER_PREALLOC_ROWS));
-        self.pending_buffers
-            .push_back(std::mem::replace(&mut self.active_buffer, replacement));
+        let rows = std::mem::replace(&mut self.active_buffer, replacement);
+        self.pending_buffers.push_back(PendingBuffer {
+            ids: std::mem::take(&mut self.active_ids),
+            rows,
+        });
         self.active_bytes = 0;
+    }
+
+    /// The id of the row with this content hash that is waiting to be written, if there is
+    /// one.
+    fn queued_id(&self, hash: ContentHash) -> Option<u64> {
+        self.active_ids.get(&hash).copied().or_else(|| {
+            self.pending_buffers
+                .iter()
+                .map(|buffer| &buffer.ids)
+                .chain(&self.writing_ids)
+                .find_map(|ids| ids.get(&hash).copied())
+        })
     }
 
     /// Whether another buffer may be published within the queue depth.
@@ -449,6 +640,15 @@ struct ConnectionPool {
     /// How long a read waits for the shard, in milliseconds: for a reader connection, and
     /// then for SQLite's lock on the file. `BUSY_TIMEOUT`, except in tests.
     read_timeout_ms: AtomicU64,
+    /// Looks up the keys of rows handed to the shard that it may hold already. It keeps its
+    /// read transaction open between lookups, as the readers do, and the writer ends that
+    /// before each commit.
+    ///
+    /// Unlike the readers it is not held for the length of a write, so that rows can be
+    /// handed to the shard while it writes. Its read transaction holds the shared lock on
+    /// the key file, under which the writer cannot write key file pages out before its
+    /// commit; see [`Self::keep_key_pages_until_commit`].
+    lookup: Mutex<Connection>,
     /// Present when the store was opened with key read-ahead. Declared last: it holds the key
     /// file open, and lets go of it only after the connections above have closed.
     key_read_ahead: Option<KeyReadAhead>,
@@ -539,6 +739,7 @@ impl ConnectionPool {
         Self::init_writer_pragmas(&writer)?;
         create_key_file(&key_file_path(path))?;
         Self::attach_key_file(&writer, path)?;
+        Self::keep_key_pages_until_commit(&writer)?;
         writer.execute_batch(CREATE_TABLES_SQL)?;
 
         // Readers load the schema with their first statement and keep it. One
@@ -555,14 +756,21 @@ impl ConnectionPool {
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             Self::init_pragmas(&reader)?;
-            Self::attach_key_file(&reader, path)?;
-            reader.prepare_cached(FIND_ID_SQL)?;
             reader.prepare_cached(FETCH_VALUE_SQL)?;
             readers.push(parking_lot::Mutex::new(reader));
         }
 
+        let lookup = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Self::init_pragmas(&lookup)?;
+        Self::attach_key_file(&lookup, path)?;
+        lookup.prepare_cached(FIND_ID_SQL)?;
+
         Ok(Self {
             readwrite: Mutex::new(writer),
+            lookup: Mutex::new(lookup),
             readers,
             next_reader: AtomicUsize::new(0),
             read_timeout_ms: AtomicU64::new(BUSY_TIMEOUT.as_millis() as u64),
@@ -585,6 +793,20 @@ impl ConnectionPool {
             PRAGMA keys.journal_mode=OFF;
             PRAGMA keys.page_size=8192;",
         )?;
+        Ok(())
+    }
+
+    /// Has the writer keep the key file pages that a write changes in memory until the write
+    /// commits, however many they are: at most the key file, a shard at a time.
+    ///
+    /// SQLite otherwise writes changed pages out once they outgrow its page cache, which
+    /// takes the file's exclusive lock. Key lookups hold the key file's shared lock while a
+    /// write is under way, so the writer would wait `BUSY_TIMEOUT` for it, give up, and wait
+    /// again for the next page. The value file is not looked up in, and its pages are
+    /// written out as before.
+    fn keep_key_pages_until_commit(writer: &Connection) -> anyhow::Result<()> {
+        // The number of pages below which the key file's are not written out early.
+        writer.execute_batch(&format!("PRAGMA keys.cache_spill={};", i32::MAX))?;
         Ok(())
     }
 
@@ -682,14 +904,29 @@ impl Shard {
             [],
             |row| row.get(0),
         )?;
+        // A shard opened over a store that has rows was handed the keys of those rows.
+        let mut filter = KeyFilter::new();
+        if next_id > 1 {
+            let conn = conns.get_readwrite();
+            let mut keys = conn.prepare("SELECT key_lo, key_hi FROM keys.pagable_keys")?;
+            let mut rows = keys.query([])?;
+            while let Some(row) = rows.next()? {
+                filter.add(hash_from_parts(row.get(0)?, row.get(1)?)?);
+            }
+        }
         let inner = Arc::new(ShardInner {
             conns,
-            next_id: AtomicU64::new(next_id as u64),
             next_seq,
             stop_write: AtomicBool::new(false),
             write_state: Mutex::new(ShardWriteState {
                 max_rows: write_buffer_rows(),
                 max_bytes: write_buffer_bytes(),
+                next_id: next_id as u64,
+                filter,
+                active_ids: RowIdsByHash::default(),
+                writing_ids: None,
+                writes_finished: 0,
+                dropped_ids: RowIdsByHash::default(),
                 active_buffer: Vec::with_capacity(WRITE_BUFFER_PREALLOC_ROWS),
                 unwritten_first_seqs: VecDeque::new(),
                 active_bytes: 0,
@@ -720,7 +957,7 @@ impl Shard {
     }
 
     #[inline]
-    fn enqueue(&self, item: (DataKey, Vec<u8>)) -> anyhow::Result<u64> {
+    fn enqueue(&self, item: (ContentHash, Vec<u8>)) -> anyhow::Result<(u64, Option<u64>)> {
         self.inner.enqueue(item)
     }
 }
@@ -757,11 +994,20 @@ impl Drop for Shard {
 
 impl ShardInner {
     fn flush(&self) -> anyhow::Result<()> {
+        self.flush_until(None)
+    }
+
+    /// Hands what is buffered to the writer and waits for it to commit, until `deadline` if
+    /// there is one. What has not committed by then is still buffered, or being written.
+    fn flush_until(&self, deadline: Option<Instant>) -> anyhow::Result<()> {
         let mut state = self.write_state.lock().expect("lock poisoned");
         Self::check_error(&state)?;
         if !state.active_buffer.is_empty() {
             while !state.can_publish() {
-                state = self.write_state_changed.wait(state).expect("lock poisoned");
+                let Some(changed) = self.wait_for_change(state, deadline) else {
+                    return Ok(());
+                };
+                state = changed;
                 Self::check_error(&state)?;
             }
             if !state.active_buffer.is_empty() {
@@ -770,7 +1016,10 @@ impl ShardInner {
             }
         }
         while !state.pending_buffers.is_empty() || state.writing {
-            state = self.write_state_changed.wait(state).expect("lock poisoned");
+            let Some(changed) = self.wait_for_change(state, deadline) else {
+                return Ok(());
+            };
+            state = changed;
             Self::check_error(&state)?;
         }
         Self::check_error(&state)?;
@@ -778,32 +1027,119 @@ impl ShardInner {
         Ok(())
     }
 
+    /// Waits for the write state to change: for as long as that takes, or until `deadline`.
+    /// `None` once the deadline has passed.
+    fn wait_for_change<'a>(
+        &self,
+        state: MutexGuard<'a, ShardWriteState>,
+        deadline: Option<Instant>,
+    ) -> Option<MutexGuard<'a, ShardWriteState>> {
+        let Some(deadline) = deadline else {
+            return Some(self.write_state_changed.wait(state).expect("lock poisoned"));
+        };
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())?;
+        let (state, _timed_out) = self
+            .write_state_changed
+            .wait_timeout(state, left)
+            .expect("lock poisoned");
+        Some(state)
+    }
+
     fn release_memory(&self) {
         let mut state = self.write_state.lock().expect("lock poisoned");
         state.trim_idle_write_buffers();
     }
 
-    /// Buffers `item` and returns its sequence number, assigned under the
-    /// state lock so the shard's rows are in sequence order.
-    #[inline]
-    fn enqueue(&self, item: (DataKey, Vec<u8>)) -> anyhow::Result<u64> {
-        let mut state = self.write_state.lock().expect("lock poisoned");
-        Self::check_error(&state)?;
-        state = self.queue_full_active_for_later_flush(state)?;
-        debug_assert!(!state.active_is_full());
+    /// Takes a row for the shard and returns its id, and the sequence number that a ticket
+    /// for it carries, or `None` if the row is committed already.
+    ///
+    /// A row with a key the shard was never handed takes the next id and is buffered for
+    /// the writer thread. The filter says so of most such rows, and only the others are
+    /// looked up: among the rows waiting to be written, then among the rows dropped before
+    /// they were written, then in the key file. One found waiting or in the key file is not
+    /// buffered again, and has the id it was given then. One found among the dropped rows is
+    /// buffered under the id it had.
+    ///
+    /// Sequence numbers are assigned under the state lock, so the shard's rows are in
+    /// sequence order.
+    fn enqueue(&self, (hash, bytes): (ContentHash, Vec<u8>)) -> anyhow::Result<(u64, Option<u64>)> {
+        // How many writes the shard had finished when the hash was last looked up.
+        let mut looked_up_after = None;
+        loop {
+            let mut state = self.write_state.lock().expect("lock poisoned");
+            Self::check_error(&state)?;
+            state = self.queue_full_active_for_later_flush(state)?;
+            debug_assert!(!state.active_is_full());
 
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        if state.active_buffer.is_empty() {
-            state.unwritten_first_seqs.push_back(seq);
-        }
-        state.active_bytes += item.1.len();
-        state.active_buffer.push(item);
-        if !state.active_is_full() {
-            return Ok(seq);
-        }
+            let may_hold = state.filter.may_hold(hash);
+            let mut dropped_id = None;
+            if may_hold {
+                if let Some(id) = state.queued_id(hash) {
+                    // Later than the sequence number of the row waiting, so not covered
+                    // before that row commits.
+                    return Ok((id, Some(self.next_seq.fetch_add(1, Ordering::Relaxed))));
+                }
+                dropped_id = state.dropped_ids.remove(&hash);
+                if dropped_id.is_none() && looked_up_after != Some(state.writes_finished) {
+                    // The key file is read without the state lock. A row handed over
+                    // meanwhile is among those waiting when the lock is taken again, unless
+                    // a write finished in between and took it to the key file: then the
+                    // key file is read again.
+                    looked_up_after = Some(state.writes_finished);
+                    drop(state);
+                    if let Some(id) = self.find_stored(hash)? {
+                        return Ok((id, None));
+                    }
+                    continue;
+                }
+            }
 
-        drop(self.queue_full_active_for_later_flush(state)?);
-        Ok(seq)
+            let id = match dropped_id {
+                Some(id) => id,
+                None => {
+                    let id = state.next_id;
+                    state.next_id += 1;
+                    // The filter already answers "may hold" for the hash, as it does for a
+                    // dropped row whose id is no longer remembered and that is handed over
+                    // again. Adding it again would count towards the filter's next part.
+                    if !may_hold {
+                        state.filter.add(hash);
+                    }
+                    id
+                }
+            };
+            state.active_ids.insert(hash, id);
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            if state.active_buffer.is_empty() {
+                state.unwritten_first_seqs.push_back(seq);
+            }
+            state.active_bytes += bytes.len();
+            state.active_buffer.push(QueuedRow { hash, id, bytes });
+            if state.active_is_full() {
+                drop(self.queue_full_active_for_later_flush(state)?);
+            }
+            return Ok((id, Some(seq)));
+        }
+    }
+
+    /// The id of the committed row with this content hash, if there is one.
+    fn find_stored(&self, hash: ContentHash) -> anyhow::Result<Option<u64>> {
+        let lookup = self.conns.lookup.lock().expect("lock poisoned");
+        if lookup.is_autocommit() {
+            lookup.execute_batch("BEGIN")?;
+        }
+        let (key_lo, key_hi) = hash_parts(hash);
+        let started = Instant::now();
+        let id: Option<i64> = lookup
+            .prepare_cached(FIND_ID_SQL)?
+            .query_row(rusqlite::params![key_lo, key_hi], |row| row.get(0))
+            .optional()?;
+        if let Some(key_read_ahead) = &self.conns.key_read_ahead {
+            key_read_ahead.after_lookup(started.elapsed());
+        }
+        Ok(id.map(|id| id as u64))
     }
 
     fn oldest_unwritten_seq(&self) -> Option<u64> {
@@ -822,13 +1158,33 @@ impl ShardInner {
         if state.writing {
             self.stop_write.store(true, Ordering::Relaxed);
         }
-        for mut buffer in state.pending_buffers.drain(..) {
-            buffer.clear();
-            state.spare_buffers.push(buffer);
+        // A row dropped here is not written, so it is no longer a row waiting to be written.
+        // Its id is kept for when a row with its key is handed over again: rows committed
+        // before now may refer to it.
+        let dropped = state.active_buffer.len()
+            + state
+                .pending_buffers
+                .iter()
+                .map(|buffer| buffer.rows.len())
+                .sum::<usize>();
+        if state.dropped_ids.len() + dropped > MAX_DROPPED_ROWS_REMEMBERED {
+            state.dropped_ids.clear();
         }
+        for PendingBuffer { mut rows, ids } in state.pending_buffers.drain(..) {
+            move_ids(&mut state.dropped_ids, ids);
+            rows.clear();
+            state.spare_buffers.push(rows);
+        }
+        let active_ids = std::mem::take(&mut state.active_ids);
+        move_ids(&mut state.dropped_ids, active_ids);
         state.active_buffer.clear();
         state.active_bytes = 0;
         state.unwritten_first_seqs.clear();
+        // The ids of the rows in the write in progress are not kept. Those it has taken are
+        // found in the key file once it has committed; until then, a row handed over with the
+        // key of one of them takes a new id and is written under it as well. Those it has
+        // not taken are dropped, and take new ids if they are handed over again.
+        state.writing_ids = None;
         self.write_state_changed.notify_all();
     }
 
@@ -872,10 +1228,14 @@ impl ShardInner {
 
             while state.error.is_none() && !state.pending_buffers.is_empty() {
                 // Fetch a pending buffer for writing to the database.
-                let mut items = state
+                let PendingBuffer {
+                    rows: mut items,
+                    ids,
+                } = state
                     .pending_buffers
                     .pop_front()
                     .expect("writer was woken with no pending work");
+                state.writing_ids = Some(ids);
                 // One freed pending slot can only unblock one producer.
                 self.write_state_changed.notify_one();
                 drop(state);
@@ -896,6 +1256,9 @@ impl ShardInner {
                 items.clear();
                 state = self.write_state.lock().expect("lock poisoned");
                 state.spare_buffers.push(items);
+                // Committed rows are found in the key file.
+                state.writing_ids = None;
+                state.writes_finished += 1;
                 // A discard during the write already dropped this buffer's
                 // frontier entry, whether or not the write finished.
                 let discarded = self.stop_write.swap(false, Ordering::Relaxed);
@@ -912,7 +1275,7 @@ impl ShardInner {
         }
     }
 
-    fn write_items_impl(&self, items: &[(DataKey, Vec<u8>)]) -> anyhow::Result<()> {
+    fn write_items_impl(&self, items: &[QueuedRow]) -> anyhow::Result<()> {
         if items.is_empty() {
             return Ok(());
         }
@@ -921,10 +1284,11 @@ impl ShardInner {
         // Declared before the transaction, so released after it has committed.
         let _readers = self.conns.pause_readers()?;
         let tx = conn.transaction()?;
-        let first_id = self
-            .next_id
-            .fetch_add(items.len() as u64, Ordering::Relaxed);
-        insert_items(&tx, items, first_id, &self.stop_write)?;
+        insert_items(&tx, items, &self.stop_write)?;
+        // A key lookup's read transaction holds the shared lock on the key file, which the
+        // commit cannot be made under. Held until the commit is done.
+        let lookup = self.conns.lookup.lock().expect("lock poisoned");
+        ConnectionPool::end_read_transaction(&lookup)?;
         tx.commit()?;
         Ok(())
     }
@@ -981,6 +1345,8 @@ impl SqliteBackedPagableStorage {
                 )
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        // Every shard's connections are opened alike.
+        let max_row_bytes = max_row_bytes(&shards[0].inner.conns.get_readwrite())?;
 
         Ok(Self {
             shards,
@@ -988,6 +1354,7 @@ impl SqliteBackedPagableStorage {
             arcs: DeserializedArcCache::new(),
             storage_context: StorageContext::new(),
             busy_read_retries: AtomicU64::new(0),
+            max_row_bytes,
         })
     }
 
@@ -997,19 +1364,29 @@ impl SqliteBackedPagableStorage {
         self.busy_read_retries.load(Ordering::Relaxed)
     }
 
+    /// The shard that holds the rows whose content has this hash.
     #[inline]
-    fn shard_index(&self, key: &DataKey) -> usize {
-        (key.get() % self.shards.len() as u128) as usize
+    fn shard_of_content(&self, content: ContentHash) -> usize {
+        (content.get() % self.shards.len() as u128) as usize
     }
 
+    /// Where the row with this key is.
     #[inline]
-    fn shard_for(&self, key: &DataKey) -> &Shard {
-        &self.shards[self.shard_index(key)]
+    fn location_of(key: &DataKey) -> anyhow::Result<RowLocation> {
+        RowLocation::of_key(key)
+            .ok_or_else(|| anyhow::anyhow!("{key:?} is not the key of a row of this store"))
+    }
+
+    /// The shard that holds the row with this key.
+    #[cfg(test)]
+    fn shard_for(&self, key: &DataKey) -> anyhow::Result<&Shard> {
+        Ok(&self.shards[Self::location_of(key)?.shard])
     }
 
     fn fetch_data_read(&self, key: &DataKey) -> anyhow::Result<Arc<PagableData>> {
-        let shard = self.shard_for(key);
-        let (key_lo, key_hi) = data_key_parts(*key);
+        let location = Self::location_of(key)?;
+        let shard = &self.shards[location.shard];
+        let id = location.id.get() as i64;
         let read_once = || -> Result<Option<Vec<u8>>, (&'static str, rusqlite::Error)> {
             // No reader in time means a write batch has them all. That is the same wait,
             // for the same write, as SQLite's for the file's lock, and is reported as one.
@@ -1024,21 +1401,6 @@ impl SqliteBackedPagableStorage {
                 conn.execute_batch("BEGIN")
                     .map_err(|e| ("begin read transaction", e))?;
             }
-            let mut find_id = conn
-                .prepare_cached(FIND_ID_SQL)
-                .map_err(|e| ("prepare", e))?;
-            let key_read_ahead = shard.inner.conns.key_read_ahead.as_ref();
-            let started = key_read_ahead.map(|_| Instant::now());
-            let id: Option<i64> = find_id
-                .query_row(rusqlite::params![key_lo, key_hi], |row| row.get(0))
-                .optional()
-                .map_err(|e| ("find", e))?;
-            if let (Some(key_read_ahead), Some(started)) = (key_read_ahead, started) {
-                key_read_ahead.after_lookup(Instant::now().duration_since(started));
-            }
-            let Some(id) = id else {
-                return Ok(None);
-            };
             let mut fetch_value = conn
                 .prepare_cached(FETCH_VALUE_SQL)
                 .map_err(|e| ("prepare", e))?;
@@ -1076,15 +1438,24 @@ impl SqliteBackedPagableStorage {
         Self::decode_pagable_data(&bytes, key)
     }
 
-    fn encode_pagable_data(data: &PagableData) -> Vec<u8> {
-        let bytes_size = 8 + 8 + data.data.len() + data.arcs.len() * 16;
-        let mut bytes = Vec::with_capacity(bytes_size);
+    /// A row as stored: the lengths of its data and of its list of references, its check
+    /// byte, the data, then each reference ([`RowLocation::write_reference`]).
+    fn encode_pagable_data(data: &PagableData, check: u8) -> anyhow::Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(ROW_HEADER_LEN + data.data.len() + data.arcs.len() * 6);
         bytes.extend_from_slice(&(data.data.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&(data.arcs.len() as u64).to_le_bytes());
+        bytes.push(check);
         bytes.extend_from_slice(&data.data);
-        bytes.extend_from_slice(bytemuck::cast_slice(&data.arcs));
-        assert_eq!(bytes.len(), bytes_size);
-        bytes
+        for arc in &data.arcs {
+            RowLocation::of_key(arc)
+                .and_then(|location| location.write_reference(&mut bytes))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "a row refers to {arc:?}, which is not the key of a row of this store"
+                    )
+                })?;
+        }
+        Ok(bytes)
     }
 
     pub fn shrink_memory(&self) {
@@ -1097,47 +1468,70 @@ impl SqliteBackedPagableStorage {
                 let _unused = ConnectionPool::end_read_transaction(&conn);
                 let _unused = conn.execute_batch("PRAGMA shrink_memory;");
             }
+            if let Ok(conn) = shard.inner.conns.lookup.lock() {
+                let _unused = ConnectionPool::end_read_transaction(&conn);
+                let _unused = conn.execute_batch("PRAGMA shrink_memory;");
+            }
         }
     }
 
     fn decode_pagable_data(bytes: &[u8], key: &DataKey) -> anyhow::Result<Arc<PagableData>> {
-        if bytes.len() < 16 {
-            return Err(anyhow::anyhow!(
-                "corrupt sqlite entry for key {:?}: too short for header",
-                key
-            ));
+        let corrupt = |what: &str| anyhow::anyhow!("corrupt sqlite entry for key {key:?}: {what}");
+        if bytes.len() < ROW_HEADER_LEN {
+            return Err(corrupt("too short for header"));
         }
         let data_len = u64::from_le_bytes(bytes[..8].try_into()?) as usize;
         let arcs_len = u64::from_le_bytes(bytes[8..16].try_into()?) as usize;
-        let expected_len = arcs_len
-            .checked_mul(16)
-            .and_then(|v| v.checked_add(data_len))
-            .and_then(|v| v.checked_add(16))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "corrupt sqlite entry for key {:?}: length overflow (data_len={}, arcs_len={})",
-                    key,
-                    data_len,
-                    arcs_len
-                )
-            })?;
-        if bytes.len() < expected_len {
+        let check = bytes[16];
+        if RowLocation::of_key(key).is_none_or(|location| location.check != check) {
             return Err(anyhow::anyhow!(
-                "corrupt sqlite entry for key {:?}: expected {} bytes, got {}",
-                key,
-                expected_len,
-                bytes.len()
+                "the row read for key {key:?} is not the row the key names: its check byte is \
+                 {check:#04x}"
             ));
         }
-        let data = bytes[16..16 + data_len].to_vec();
+        let data_end = data_len
+            .checked_add(ROW_HEADER_LEN)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| corrupt("its data is longer than the entry"))?;
+        // A reference takes two bytes or more.
+        if arcs_len > (bytes.len() - data_end) / 2 {
+            return Err(corrupt("more references than bytes left for them"));
+        }
+        let data = bytes[ROW_HEADER_LEN..data_end].to_vec();
+        let mut at = data_end;
         let arcs = (0..arcs_len)
-            .map(|i| {
-                let offset = 16 + data_len + i * 16;
-                DataKey::from_stored_bytes(bytes[offset..offset + 16].try_into()?)
+            .map(|_| {
+                let location = RowLocation::read_reference(bytes, &mut at).ok_or_else(|| {
+                    corrupt("a reference is cut off or names no row of the store")
+                })?;
+                Ok(location.key())
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(Arc::new(PagableData { data, arcs }))
     }
+}
+
+/// Appends `value` in 7-bit groups, lowest first, each but the last with its top bit set.
+fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// Reads what [`put_varint`] wrote at `*at`, and moves `*at` past it.
+fn take_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in (0..u64::BITS).step_by(7) {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
 }
 
 #[async_trait::async_trait]
@@ -1169,11 +1563,25 @@ impl PagableStorage for SqliteBackedPagableStorage {
     }
 
     fn store_data_ticketed(&self, data: PagableData) -> anyhow::Result<(DataKey, WriteTicket)> {
-        let key = data.compute_key();
-        let bytes = Self::encode_pagable_data(&data);
-        let shard = self.shard_index(&key);
-        let seq = self.shards[shard].enqueue((key, bytes))?;
-        Ok((key, WriteTicket::new(shard, seq)))
+        // A row names the rows it refers to by their keys, and equal rows have one key, so
+        // this is a hash of all the row holds.
+        let content = data.content_hash();
+        let check = check_byte_of(content);
+        let bytes = Self::encode_pagable_data(&data, check)?;
+        if bytes.len() > self.max_row_bytes {
+            return Err(anyhow::anyhow!(
+                "A row of {} ({} bytes) is over the {} ({} bytes) that a row of the SQLite paging store can hold",
+                ByteSize::b(bytes.len() as u64).display().iec(),
+                bytes.len(),
+                ByteSize::b(self.max_row_bytes as u64).display().iec(),
+                self.max_row_bytes,
+            ));
+        }
+        let shard = self.shard_of_content(content);
+        let (id, seq) = self.shards[shard].enqueue((content, bytes))?;
+        let id = NonZeroU64::new(id).ok_or_else(|| anyhow::anyhow!("a row was given id 0"))?;
+        let ticket = seq.map_or(WriteTicket::DURABLE, |seq| WriteTicket::new(shard, seq));
+        Ok((RowLocation { shard, id, check }.key(), ticket))
     }
 
     fn commit_frontier(&self) -> CommitFrontier {
@@ -1211,6 +1619,16 @@ impl PagableStorage for SqliteBackedPagableStorage {
         Ok(())
     }
 
+    fn flush_within(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        std::thread::scope(|scope| {
+            for shard in &self.shards {
+                // A writer that has failed says so to the flush that waits for all of it.
+                scope.spawn(move || drop(shard.inner.flush_until(Some(deadline))));
+            }
+        });
+    }
+
     fn release_memory(&self) {
         for shard in &self.shards {
             shard.inner.release_memory();
@@ -1219,73 +1637,61 @@ impl PagableStorage for SqliteBackedPagableStorage {
     }
 }
 
-fn data_key_parts(key: DataKey) -> (i64, i64) {
-    ((key.get() as u64) as i64, ((key.get() >> 64) as u64) as i64)
+/// The two halves of a content hash, as the key file records them.
+fn hash_parts(hash: ContentHash) -> (i64, i64) {
+    (
+        (hash.get() as u64) as i64,
+        ((hash.get() >> 64) as u64) as i64,
+    )
 }
 
-/// Gives `items` the row ids from `first_id` on, in the order given, records each key with
-/// its row id, and writes the value of every key the shard did not already hold.
+/// The content hash that [`hash_parts`] gave these two halves for.
+fn hash_from_parts(key_lo: i64, key_hi: i64) -> anyhow::Result<ContentHash> {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&(key_lo as u64).to_ne_bytes());
+    bytes[8..].copy_from_slice(&(key_hi as u64).to_ne_bytes());
+    ContentHash::from_stored_bytes(bytes)
+}
+
+/// Writes `items` under their row ids, in the order given, and records with its row id each
+/// key that the shard did not already hold.
 ///
-/// Once `stop` is set no further key is recorded. The transaction stays committable either
-/// way.
+/// Once `stop` is set no further row is taken. The transaction stays committable either way.
 fn insert_items(
     tx: &rusqlite::Transaction<'_>,
-    items: &[(DataKey, Vec<u8>)],
-    first_id: u64,
+    items: &[QueuedRow],
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
-    let id = |i: usize| (first_id + i as u64) as i64;
-
     // Keys are content hashes. Recording them in key order writes each page of the key file
     // once, whatever order their values are in.
     let mut by_key: Vec<usize> = (0..items.len()).collect();
-    by_key.sort_unstable_by_key(|&i| items[i].0.get());
-    let mut is_new = vec![false; items.len()];
+    by_key.sort_unstable_by_key(|&i| items[i].hash.get());
+    let mut taken = vec![false; items.len()];
     let mut insert_key = tx.prepare_cached(INSERT_KEY_SQL)?;
     for i in by_key {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let (key_lo, key_hi) = data_key_parts(items[i].0);
-        is_new[i] = insert_key.execute(rusqlite::params![key_lo, key_hi, id(i)])? == 1;
+        let (key_lo, key_hi) = hash_parts(items[i].hash);
+        insert_key.execute(rusqlite::params![key_lo, key_hi, items[i].id as i64])?;
+        taken[i] = true;
     }
 
-    // Every key recorded above gets its value, `stop` or not: a later page-out skips a value
-    // whose key it finds, so a key without one would stay that way. Taking the keys back out
-    // instead is another pass over the key file, which costs more than writing the values.
+    // Every row taken above is written, `stop` or not: a later page-out takes a row whose key
+    // it finds for stored, so a key without its row would stay that way. Taking the keys back
+    // out instead is another pass over the key file, which costs more than writing the rows.
+    //
+    // That includes a row whose key was recorded with another row's id already. Its own id
+    // has been handed out, and an id handed out is one its row is stored under. It happens
+    // only to a row handed over while a write that a discard cut short was still committing
+    // a row equal to it.
     let mut insert_value = tx.prepare_cached(INSERT_VALUE_SQL)?;
-    for (i, (key, bytes)) in items.iter().enumerate() {
-        if is_new[i] {
-            insert_value
-                .execute(rusqlite::params![id(i), bytes])
-                .map_err(|error| insert_error(tx, error, key, bytes.len()))?;
+    for (row, taken) in items.iter().zip(taken) {
+        if taken {
+            insert_value.execute(rusqlite::params![row.id as i64, row.bytes])?;
         }
     }
     Ok(())
-}
-
-#[cold]
-fn insert_error(
-    conn: &Connection,
-    error: rusqlite::Error,
-    key: &DataKey,
-    value_bytes: usize,
-) -> anyhow::Error {
-    if matches!(
-        &error,
-        rusqlite::Error::SqliteFailure(sqlite_error, _)
-            if sqlite_error.code == rusqlite::ErrorCode::TooBig
-    ) && let Ok(limit) = conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)
-    {
-        return anyhow::Error::new(error).context(format!(
-            "SQLite rejected the page-out insert of {key:?}: its serialized value is {} ({} bytes); SQLITE_LIMIT_LENGTH is {} ({} bytes)",
-            ByteSize::b(value_bytes as u64).display().iec(),
-            value_bytes,
-            ByteSize::b(limit as u64).display().iec(),
-            limit,
-        ));
-    }
-    error.into()
 }
 
 #[cfg(test)]
@@ -1293,6 +1699,8 @@ mod tests {
     use std::path::PathBuf;
     use std::time::SystemTime;
     use std::time::UNIX_EPOCH;
+
+    use pagable::storage::data::ContentHash;
 
     use super::*;
 
@@ -1326,10 +1734,20 @@ mod tests {
         }
     }
 
+    /// The shard of the row with this key.
+    fn shard_id_of(key: DataKey) -> u128 {
+        RowLocation::of_key(&key).expect("the key of a row").shard as u128
+    }
+
+    /// The row id of the row with this key.
+    fn row_id_of(key: DataKey) -> i64 {
+        key.get() as u64 as i64
+    }
+
     fn data_in_shard(shard_id: u128, label: &str) -> PagableData {
         (0..10000)
             .map(|i| pagable_data(format!("{label}-{i}").as_bytes(), Vec::new()))
-            .find(|data| data.compute_key().get() % NUM_SHARDS as u128 == shard_id)
+            .find(|data| data.content_hash().get() % NUM_SHARDS as u128 == shard_id)
             .expect("fixture should find a key in the requested shard")
     }
 
@@ -1337,7 +1755,7 @@ mod tests {
         storage: &SqliteBackedPagableStorage,
         key: DataKey,
     ) -> anyhow::Result<()> {
-        let pool = &storage.shard_for(&key).inner.conns;
+        let pool = &storage.shard_for(&key)?.inner.conns;
         for _ in &pool.readers {
             storage.fetch_data_blocking(&key)?;
         }
@@ -1355,7 +1773,7 @@ mod tests {
         storage.flush()?;
         warm_retained_readers(&storage, warm)?;
 
-        let data = data_in_shard(warm.get() % NUM_SHARDS as u128, "pending");
+        let data = data_in_shard(shard_id_of(warm), "pending");
         let expected = data.data.clone();
         let key = storage.store_data(data)?;
         assert_eq!(storage.fetch_data_blocking(&key)?.data, expected);
@@ -1376,7 +1794,7 @@ mod tests {
         let warm = storage.store_data(pagable_data(b"concurrent warm", Vec::new()))?;
         storage.flush()?;
         warm_retained_readers(&storage, warm)?;
-        let shard = storage.shard_for(&warm);
+        let shard = storage.shard_for(&warm)?;
         shard.inner.write_state.lock().unwrap().max_rows = 1;
         let start = std::sync::Barrier::new(3);
 
@@ -1396,7 +1814,7 @@ mod tests {
                 })
                 .collect();
             start.wait();
-            let shard_id = warm.get() % NUM_SHARDS as u128;
+            let shard_id = shard_id_of(warm);
             let first = storage.store_data(data_in_shard(shard_id, "automatic first"))?;
             let second = storage.store_data(data_in_shard(shard_id, "automatic second"))?;
 
@@ -1414,11 +1832,10 @@ mod tests {
             );
             ShardInner::check_error(&state)?;
             drop(state);
-            let (key_lo, key_hi) = data_key_parts(first);
             assert_eq!(
                 shard.inner.conns.get_readwrite().query_row(
-                    "SELECT COUNT(*) FROM keys.pagable_keys WHERE key_lo=? AND key_hi=?",
-                    rusqlite::params![key_lo, key_hi],
+                    "SELECT COUNT(*) FROM pagable_data WHERE id=?",
+                    [row_id_of(first)],
                     |row| row.get::<_, usize>(0),
                 )?,
                 1,
@@ -1444,7 +1861,7 @@ mod tests {
         let fetched = storage.fetch_data_blocking(&key)?;
         assert_eq!(fetched.data, b"pending");
         assert_eq!(fetched.arcs, arcs);
-        assert_eq!(shard_row_count(storage.shard_for(&key))?, 1);
+        assert_eq!(shard_row_count(storage.shard_for(&key)?)?, 1);
         assert!(
             storage
                 .fetch_data_blocking(&DataKey::testing_new(123))
@@ -1459,7 +1876,7 @@ mod tests {
         let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
         let key = storage.store_data(pagable_data(b"pending failure", Vec::new()))?;
         storage
-            .shard_for(&key)
+            .shard_for(&key)?
             .inner
             .write_state
             .lock()
@@ -1473,6 +1890,48 @@ mod tests {
         Ok(())
     }
 
+    /// Has SQLite take records of at most `record_bytes` in every shard of `storage`, and
+    /// `storage` know it.
+    fn limit_record_bytes(
+        storage: &mut SqliteBackedPagableStorage,
+        record_bytes: i32,
+    ) -> anyhow::Result<()> {
+        for shard in &storage.shards {
+            shard
+                .inner
+                .conns
+                .get_readwrite()
+                .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, record_bytes)?;
+        }
+        storage.max_row_bytes = max_row_bytes(&storage.shards[0].inner.conns.get_readwrite())?;
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_refuses_a_row_over_the_length_limit_and_goes_on_writing() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("row_over_length_limit")?;
+        let mut storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        limit_record_bytes(&mut storage, 100_000)?;
+        let data_stored_as = |bytes: usize| vec![7; bytes - ROW_HEADER_LEN];
+
+        let before = storage.store_data(pagable_data(b"before", Vec::new()))?;
+        let over = data_stored_as(storage.max_row_bytes + 1);
+        let error = storage
+            .store_data(pagable_data(&over, Vec::new()))
+            .expect_err("SQLite does not take the row");
+        assert!(
+            format!("{error:#}").contains("(99985 bytes) is over the 97.6 KiB (99984 bytes)"),
+            "{error:#}"
+        );
+
+        let longest = data_stored_as(storage.max_row_bytes);
+        let longest_key = storage.store_data(pagable_data(&longest, Vec::new()))?;
+        storage.flush()?;
+        assert_eq!(storage.fetch_data_blocking(&before)?.data, b"before");
+        assert_eq!(storage.fetch_data_blocking(&longest_key)?.data, longest);
+        Ok(())
+    }
+
     /// A shard held exclusively, as it is while the writer commits, times a
     /// read out with a message that names the cause; the read succeeds once
     /// the lock is released.
@@ -1482,7 +1941,7 @@ mod tests {
         let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
         let key = storage.store_data(pagable_data(b"busy", Vec::new()))?;
         storage.flush()?;
-        let shard = storage.shard_for(&key);
+        let shard = storage.shard_for(&key)?;
         // The production timeout would make this test take that long.
         shard
             .inner
@@ -1565,7 +2024,7 @@ mod tests {
         let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
         let key = storage.store_data(pagable_data(b"waited", Vec::new()))?;
         storage.flush()?;
-        let shard = storage.shard_for(&key);
+        let shard = storage.shard_for(&key)?;
         shard
             .inner
             .conns
@@ -1596,7 +2055,7 @@ mod tests {
         let storage = Arc::new(SqliteBackedPagableStorage::try_new(&dir.path)?);
         let key = storage.store_data(pagable_data(b"retried", Vec::new()))?;
         storage.flush()?;
-        let shard = storage.shard_for(&key);
+        let shard = storage.shard_for(&key)?;
         shard
             .inner
             .conns
@@ -1666,7 +2125,278 @@ mod tests {
         Ok(())
     }
 
-    /// Discarding drops queued rows; a later page-out writes them afresh.
+    /// A store opened over the files of an earlier one holds that store's rows: a row equal to
+    /// one of them is that row, and is not written again.
+    #[test]
+    fn sqlite_reopened_store_does_not_store_a_row_again() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("reopened")?;
+        let key = {
+            let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+            let key = storage.store_data(data_in_shard(0, "row"))?;
+            storage.flush()?;
+            key
+        };
+
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let (again, ticket) = storage.store_data_ticketed(data_in_shard(0, "row"))?;
+        assert_eq!(again, key);
+        assert_eq!(ticket, WriteTicket::DURABLE, "the row is stored already");
+        assert_eq!(shard_row_count(&storage.shards[0])?, 1);
+        let (other, _) = storage.store_data_ticketed(data_in_shard(0, "other row"))?;
+        assert_ne!(other, key);
+        assert_eq!(shard_row_count(&storage.shards[0])?, 2);
+        assert_eq!(
+            storage.fetch_data_blocking(&key)?.data,
+            data_in_shard(0, "row").data
+        );
+        Ok(())
+    }
+
+    /// A row handed over while a row with its key waits to be written is that row: it has
+    /// the same id, and is committed when that row is.
+    #[test]
+    fn sqlite_row_handed_over_twice_before_its_write_is_one_row() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("handed_over_twice")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        let key = ContentHash::testing_new(1);
+
+        let (id, seq) = shard.enqueue((key, b"row".to_vec()))?;
+        let (again, again_seq) = shard.enqueue((key, b"row".to_vec()))?;
+        assert_eq!(again, id);
+        let ticket = WriteTicket::new(0, again_seq.expect("the row is not committed yet"));
+        assert!(again_seq > seq);
+        assert!(!storage.commit_frontier().covers(&ticket));
+
+        // A row handed over meanwhile takes the next id.
+        let (other, _) = shard.enqueue((ContentHash::testing_new(2), b"other".to_vec()))?;
+        assert_eq!(other, id + 1);
+
+        shard.flush()?;
+        assert!(storage.commit_frontier().covers(&ticket));
+        assert_eq!(shard_row_count(shard)?, 2);
+        Ok(())
+    }
+
+    /// A row handed over after a row with its key was committed is that row, and needs no
+    /// write waited for.
+    #[test]
+    fn sqlite_row_handed_over_after_its_write_is_committed_already() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("handed_over_after_commit")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        let key = ContentHash::testing_new(1);
+
+        let (id, _) = shard.enqueue((key, b"row".to_vec()))?;
+        shard.flush()?;
+        assert_eq!(shard.enqueue((key, b"row".to_vec()))?, (id, None));
+        assert!(
+            shard
+                .inner
+                .write_state
+                .lock()
+                .unwrap()
+                .active_buffer
+                .is_empty(),
+            "the row is not buffered again"
+        );
+        Ok(())
+    }
+
+    /// A write of more key file pages than the writer's page cache holds does not ask for the
+    /// lock that key lookups keep on the key file. It would wait `BUSY_TIMEOUT` for it, and
+    /// again for the next page.
+    #[test]
+    fn sqlite_write_larger_than_the_page_cache_does_not_wait_for_key_lookups() -> anyhow::Result<()>
+    {
+        static WAITS: AtomicUsize = AtomicUsize::new(0);
+        fn count_and_give_up(_waits_so_far: i32) -> bool {
+            WAITS.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+        const ROWS: usize = 20_000;
+        let key = |n: usize| ContentHash::compute(n, b"key", &[]);
+
+        let dir = TempStorageDir::new("write_during_lookups")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        {
+            let writer = shard.inner.conns.get_readwrite();
+            // Called whenever the writer finds a lock it needs held, in place of waiting.
+            writer.busy_handler(Some(count_and_give_up))?;
+            // A page cache of a few pages for each file, so that this write outgrows both.
+            writer.execute_batch("PRAGMA cache_size=16; PRAGMA keys.cache_size=16;")?;
+        }
+
+        let (id, _) = shard.enqueue((key(0), b"row".to_vec()))?;
+        shard.flush()?;
+        // Looks the key up, which leaves the lookup connection holding the key file's lock.
+        assert_eq!(shard.enqueue((key(0), b"row".to_vec()))?, (id, None));
+        assert!(!shard.inner.conns.lookup.lock().unwrap().is_autocommit());
+
+        for n in 1..ROWS {
+            shard.enqueue((key(n), vec![0u8; 100]))?;
+        }
+        assert_eq!(shard_row_count(shard)?, ROWS);
+        assert_eq!(
+            WAITS.load(Ordering::Relaxed),
+            0,
+            "the write asked for a lock that a key lookup held"
+        );
+        Ok(())
+    }
+
+    /// A row dropped before it was written has an id that nothing was written under. A row
+    /// handed over later with its key is that row, and is written under that id.
+    #[test]
+    fn sqlite_row_handed_over_after_a_discard_takes_its_id_back() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("handed_over_after_discard")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        let key = ContentHash::testing_new(1);
+
+        let (dropped, _) = shard.enqueue((key, b"row".to_vec()))?;
+        storage.discard_unwritten();
+        assert_eq!(shard_row_count(shard)?, 0);
+
+        let (id, seq) = shard.enqueue((key, b"row".to_vec()))?;
+        assert_eq!(id, dropped);
+        assert!(seq.is_some(), "the row is written this time");
+        assert_eq!(shard_row_count(shard)?, 1);
+        assert_eq!(shard.enqueue((key, b"row".to_vec()))?, (id, None));
+        Ok(())
+    }
+
+    /// A row committed before a discard may refer to a row the discard dropped. Stored
+    /// again, the dropped row has its key back, so the row that refers to it is the one
+    /// already stored, and is not written a second time.
+    #[test]
+    fn sqlite_row_that_refers_to_a_dropped_row_is_not_stored_twice() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("refers_to_dropped_row")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let child = storage.store_data(data_in_shard(0, "child"))?;
+        // In another shard than the child, so that it can be written and the child not.
+        let parent_data = || {
+            (0..100)
+                .map(|i| pagable_data(format!("parent {i}").as_bytes(), vec![child]))
+                .find(|data| data.content_hash().get() % NUM_SHARDS as u128 != 0)
+                .expect("fixture should find a parent outside shard 0")
+        };
+        let parent = storage.store_data(parent_data())?;
+        let parent_shard = storage.shard_for(&parent)?;
+        parent_shard.flush()?;
+        storage.discard_unwritten();
+        assert!(
+            storage.fetch_data_blocking(&child).is_err(),
+            "the child was dropped"
+        );
+
+        assert_eq!(storage.store_data(data_in_shard(0, "child"))?, child);
+        let (again, ticket) = storage.store_data_ticketed(parent_data())?;
+        assert_eq!(again, parent);
+        assert_eq!(ticket, WriteTicket::DURABLE, "the parent is stored already");
+        storage.flush()?;
+        assert_eq!(shard_row_count(parent_shard)?, 1);
+        assert_eq!(storage.fetch_data_blocking(&parent)?.arcs, vec![child]);
+        storage.fetch_data_blocking(&child)?;
+        Ok(())
+    }
+
+    /// A drop that would leave a shard remembering more rows than its limit forgets the rows
+    /// of earlier drops, which then take new ids.
+    #[test]
+    fn sqlite_discard_forgets_rows_of_earlier_drops_past_the_limit() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("forgets_earlier_drops")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        let earlier = |n: usize| ContentHash::compute(n, b"dropped earlier", &[]);
+        shard
+            .inner
+            .write_state
+            .lock()
+            .unwrap()
+            .dropped_ids
+            .extend((0..MAX_DROPPED_ROWS_REMEMBERED).map(|n| (earlier(n), n as u64 + 1000)));
+        let key = ContentHash::testing_new(1);
+
+        let (dropped, _) = shard.enqueue((key, b"row".to_vec()))?;
+        storage.discard_unwritten();
+        assert_eq!(shard.inner.write_state.lock().unwrap().dropped_ids.len(), 1);
+        let (id, _) = shard.enqueue((key, b"row".to_vec()))?;
+        assert_eq!(id, dropped);
+        let (id, _) = shard.enqueue((earlier(0), b"earlier".to_vec()))?;
+        assert_ne!(id, 1000);
+        Ok(())
+    }
+
+    /// A drop keeps the id map its rows already had, and adds the rows of a smaller drop to
+    /// it: the ids of a large drop are not copied into a second map.
+    #[test]
+    fn sqlite_discard_keeps_the_id_map_of_the_dropped_rows() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("keeps_id_map")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        let key = |n: usize| ContentHash::compute(n, b"dropped", &[]);
+        let rows = 100;
+        // Room that a map built for these rows alone would not have.
+        let capacity = {
+            let mut state = shard.inner.write_state.lock().unwrap();
+            state.active_ids.reserve(16 * rows);
+            state.active_ids.capacity()
+        };
+
+        let ids = (0..rows)
+            .map(|n| Ok(shard.enqueue((key(n), b"row".to_vec()))?.0))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        storage.discard_unwritten();
+        let (later, _) = shard.enqueue((key(rows), b"row".to_vec()))?;
+        storage.discard_unwritten();
+
+        {
+            let state = shard.inner.write_state.lock().unwrap();
+            assert_eq!(state.dropped_ids.len(), rows + 1);
+            assert_eq!(
+                state.dropped_ids.capacity(),
+                capacity,
+                "the map of the larger drop is the one kept"
+            );
+        }
+        for (n, id) in ids.into_iter().enumerate() {
+            assert_eq!(shard.enqueue((key(n), b"row".to_vec()))?.0, id, "row {n}");
+        }
+        assert_eq!(shard.enqueue((key(rows), b"row".to_vec()))?.0, later);
+        Ok(())
+    }
+
+    /// A flush with a deadline commits what is queued if the writer is done by then, and
+    /// otherwise returns with the rows still on their way. The writer cannot commit while
+    /// the test holds the connections that look keys up.
+    #[test]
+    fn sqlite_flush_within_gives_up_at_its_deadline() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("flush_within")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let (key, ticket) = storage.store_data_ticketed(pagable_data(b"queued", Vec::new()))?;
+
+        let lookups: Vec<_> = storage
+            .shards
+            .iter()
+            .map(|shard| shard.inner.conns.lookup.lock().expect("lock poisoned"))
+            .collect();
+        storage.flush_within(Duration::from_millis(50));
+        assert!(
+            !storage.commit_frontier().covers(&ticket),
+            "the writer is held up"
+        );
+        drop(lookups);
+
+        storage.flush_within(Duration::from_secs(60));
+        assert!(storage.commit_frontier().covers(&ticket));
+        assert_eq!(storage.fetch_data_blocking(&key)?.data, b"queued");
+        Ok(())
+    }
+
+    /// Discarding drops queued rows; a later page-out writes them afresh, under the keys they
+    /// had.
     #[test]
     fn sqlite_discard_drops_queued_rows() -> anyhow::Result<()> {
         let dir = TempStorageDir::new("discard")?;
@@ -1684,8 +2414,33 @@ mod tests {
         );
         let (again, _) = storage.store_data_ticketed(pagable_data(b"dropped", Vec::new()))?;
         storage.flush()?;
-        assert_eq!(again, key);
+        assert_eq!(again, key, "the row has the key it had");
         assert_eq!(storage.fetch_data_blocking(&key)?.data, b"dropped");
+        Ok(())
+    }
+
+    /// Rows that are dropped before they are written and handed over again, as a cancelled
+    /// page-out's are, do not make the filter larger each time.
+    #[test]
+    fn sqlite_rows_handed_over_again_after_a_discard_do_not_grow_the_filter() -> anyhow::Result<()>
+    {
+        let dir = TempStorageDir::new("discard_filter")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        let rows = 100;
+        for _ in 0..3 {
+            for n in 0..rows {
+                let key = ContentHash::compute(n, &[], &[]);
+                shard.enqueue((key, vec![0u8; 1]))?;
+            }
+            storage.discard_unwritten();
+        }
+        let state = shard.inner.write_state.lock().expect("lock poisoned");
+        assert_eq!(
+            rows,
+            state.filter.keys_added(),
+            "each key is added to the filter once, however often its row is dropped"
+        );
         Ok(())
     }
 
@@ -1710,10 +2465,11 @@ mod tests {
         arc.pagable_serialize(&mut serializer)?;
         let (data, arcs) = serializer.finish();
         let finished = ArcSerCache::new();
-        let (item_key, ticket) = storage
-            .page_out_item_ticketed(data, arcs, &finished, context)
+        let (item_key, ticket, _rows) = storage
+            .page_out_item_ticketed(data, arcs, &finished, context, &|| false)
             .map_err(|error| match error {
                 PageOutError::Failed(error) => error,
+                PageOutError::Cancelled => panic!("unexpected Cancelled"),
                 PageOutError::AlreadyFailed => anyhow::anyhow!("a fresh cache cannot have failed"),
             })?;
 
@@ -1747,6 +2503,12 @@ mod tests {
         let mut state = ShardWriteState {
             max_rows: 2,
             max_bytes: 100,
+            next_id: 1,
+            filter: KeyFilter::new(),
+            active_ids: RowIdsByHash::default(),
+            writing_ids: None,
+            writes_finished: 0,
+            dropped_ids: RowIdsByHash::default(),
             active_buffer: Vec::new(),
             active_bytes: 0,
             unwritten_first_seqs: VecDeque::new(),
@@ -1757,9 +2519,11 @@ mod tests {
             shutdown: false,
             error: None,
         };
-        state
-            .active_buffer
-            .push((DataKey::testing_new(1), Vec::new()));
+        state.active_buffer.push(QueuedRow {
+            hash: ContentHash::testing_new(1),
+            id: 1,
+            bytes: Vec::new(),
+        });
         state.active_bytes = 99;
         assert!(
             !state.is_full_at(2, 100),
@@ -1780,8 +2544,8 @@ mod tests {
             state.max_bytes = 19;
         }
 
-        shard.enqueue((DataKey::testing_new(1), vec![0u8; 7]))?;
-        shard.enqueue((DataKey::testing_new(2), vec![0u8; 11]))?;
+        shard.enqueue((ContentHash::testing_new(1), vec![0u8; 7]))?;
+        shard.enqueue((ContentHash::testing_new(2), vec![0u8; 11]))?;
 
         let state = shard.inner.write_state.lock().expect("lock poisoned");
         assert_eq!(
@@ -1791,7 +2555,7 @@ mod tests {
         );
         assert_eq!(2, state.active_buffer.len());
         drop(state);
-        shard.enqueue((DataKey::testing_new(3), vec![0u8; 1]))?;
+        shard.enqueue((ContentHash::testing_new(3), vec![0u8; 1]))?;
         let state = shard.inner.write_state.lock().unwrap();
         assert_eq!(
             0, state.active_bytes,
@@ -1809,6 +2573,13 @@ mod tests {
         let mut state = ShardWriteState {
             max_rows: DEFAULT_WRITE_BUFFER_ROWS,
             max_bytes: DEFAULT_WRITE_BUFFER_BYTES,
+            // The rows put in the buffer below have the ids before this one.
+            next_id: WRITE_BUFFER_PREALLOC_ROWS as u64 + 1,
+            filter: KeyFilter::new(),
+            active_ids: RowIdsByHash::default(),
+            writing_ids: None,
+            writes_finished: 0,
+            dropped_ids: RowIdsByHash::default(),
             active_buffer: Vec::with_capacity(WRITE_BUFFER_PREALLOC_ROWS),
             active_bytes: 0,
             unwritten_first_seqs: VecDeque::new(),
@@ -1820,10 +2591,13 @@ mod tests {
             error: None,
         };
 
-        state.active_buffer.extend(
-            (0..WRITE_BUFFER_PREALLOC_ROWS)
-                .map(|i| (DataKey::testing_new((i + 1) as u128), Vec::new())),
-        );
+        state
+            .active_buffer
+            .extend((1..=WRITE_BUFFER_PREALLOC_ROWS as u64).map(|id| QueuedRow {
+                hash: ContentHash::testing_new(u128::from(id)),
+                id,
+                bytes: Vec::new(),
+            }));
         state.active_bytes = 1;
         state.queue_active_for_later_flush();
 
@@ -1903,51 +2677,12 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_oversized_insert_reports_value_size_and_limit() -> anyhow::Result<()> {
-        const SQLITE_LENGTH_LIMIT: i32 = 256;
-        const VALUE_BYTES: usize = 512;
-
-        let mut conn = Connection::open_in_memory()?;
-        conn.execute_batch("ATTACH DATABASE ':memory:' AS keys;")?;
-        conn.execute_batch(CREATE_TABLES_SQL)?;
-        conn.set_limit(
-            rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
-            SQLITE_LENGTH_LIMIT,
-        )?;
-        let tx = conn.transaction()?;
-        let data_key = DataKey::testing_new(1);
-        let items = vec![(data_key, vec![0; VALUE_BYTES])];
-        let error = insert_items(&tx, &items, 1, &AtomicBool::new(false))
-            .expect_err("SQLite should reject a BLOB larger than SQLITE_LIMIT_LENGTH");
-        let message = format!("{error:#}");
-
-        assert!(
-            message.contains("its serialized value is 512 B (512 bytes)"),
-            "missing value size in error: {message}",
-        );
-        assert!(
-            message.contains(&format!("{data_key:?}")),
-            "missing data key in error: {message}",
-        );
-        assert!(
-            message.contains("SQLITE_LIMIT_LENGTH is 256 B (256 bytes)"),
-            "missing SQLite limit in error: {message}",
-        );
-        assert!(
-            message.contains("string or blob too big"),
-            "missing SQLite source error: {message}",
-        );
-        Ok(())
-    }
-
-    #[test]
     fn sqlite_sharded_storage_ignores_duplicate_keys() -> anyhow::Result<()> {
         let dir = TempStorageDir::new("duplicate_keys")?;
         let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
 
         let data = pagable_data(b"duplicate payload", vec![DataKey::testing_new(11)]);
-        let key = data.compute_key();
-        assert_eq!(key, storage.store_data(data)?);
+        let key = storage.store_data(data)?;
         assert_eq!(
             key,
             storage.store_data(pagable_data(
@@ -1967,6 +2702,171 @@ mod tests {
         let fetched = storage.fetch_data_blocking(&key)?;
         assert_eq!(b"duplicate payload", fetched.data.as_slice());
         assert_eq!(vec![DataKey::testing_new(11)], fetched.arcs);
+        Ok(())
+    }
+
+    /// A row refers to another by a few bytes, and reads back with the key it was given.
+    #[test]
+    fn sqlite_row_refers_to_another_by_its_shard_and_row_id() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("row_references")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let child = storage.store_data(pagable_data(b"child", Vec::new()))?;
+        let parent = storage.store_data(pagable_data(b"parent", vec![child, child]))?;
+        storage.flush()?;
+
+        let stored: Vec<u8> = storage
+            .shard_for(&parent)?
+            .inner
+            .conns
+            .get_readwrite()
+            .query_row(FETCH_VALUE_SQL, [row_id_of(parent)], |row| row.get(0))?;
+        // The header, the data, and for each reference to the first row of a shard a byte and
+        // that row's check byte.
+        assert_eq!(stored.len(), ROW_HEADER_LEN + b"parent".len() + 2 * 2);
+        let fetched = storage.fetch_data_blocking(&parent)?;
+        assert_eq!(fetched.data, b"parent");
+        assert_eq!(fetched.arcs, vec![child, child]);
+        assert_eq!(storage.fetch_data_blocking(&child)?.data, b"child");
+        Ok(())
+    }
+
+    /// A key carries a byte of the hash of its row's content. A key with the id of another
+    /// row does not read that row.
+    #[test]
+    fn sqlite_read_fails_for_a_key_that_names_another_row() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("check_byte")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let rows = (0..8)
+            .map(|i| {
+                let data = data_in_shard(0, &format!("row {i}"));
+                let check = check_byte_of(data.content_hash());
+                let key = storage.store_data(data)?;
+                let location = RowLocation::of_key(&key).expect("the key of a row");
+                assert_eq!((location.shard, location.check), (0, check));
+                Ok((key, check))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        storage.flush()?;
+        let (key, check) = rows[0];
+        let (other, _) = *rows
+            .iter()
+            .find(|(_, other_check)| *other_check != check)
+            .expect("eight rows do not all have one check byte");
+
+        let other_id = NonZeroU64::new(row_id_of(other) as u64).unwrap();
+        let error = storage
+            .fetch_data_blocking(
+                &RowLocation {
+                    shard: 0,
+                    id: other_id,
+                    check,
+                }
+                .key(),
+            )
+            .err()
+            .expect("the row with that id is another row");
+        assert!(
+            format!("{error:#}").contains("is not the row the key names"),
+            "{error:#}"
+        );
+        storage.fetch_data_blocking(&key)?;
+        storage.fetch_data_blocking(&other)?;
+        Ok(())
+    }
+
+    /// A reference survives being stored whatever the row id and shard.
+    #[test]
+    fn sqlite_references_round_trip() -> anyhow::Result<()> {
+        let key = DataKey::testing_new(1);
+        let arcs: Vec<DataKey> = [1, 127, 128, u64::from(u32::MAX), u64::MAX >> SHARD_BITS]
+            .into_iter()
+            .flat_map(|id| {
+                [(0, 0), (NUM_SHARDS - 1, u8::MAX)].map(|(shard, check)| {
+                    RowLocation {
+                        shard,
+                        id: NonZeroU64::new(id).unwrap(),
+                        check,
+                    }
+                    .key()
+                })
+            })
+            .collect();
+        // The check byte of `key`.
+        let stored = SqliteBackedPagableStorage::encode_pagable_data(
+            &pagable_data(b"data", arcs.clone()),
+            0,
+        )?;
+        let read = SqliteBackedPagableStorage::decode_pagable_data(&stored, &key)?;
+        assert_eq!(read.data, b"data");
+        assert_eq!(read.arcs, arcs);
+
+        assert!(
+            SqliteBackedPagableStorage::decode_pagable_data(&stored[..stored.len() - 1], &key)
+                .is_err(),
+            "an entry cut short is corrupt"
+        );
+        Ok(())
+    }
+
+    /// A row that refers to something that is not a row of the store is refused, not stored
+    /// with a reference to another row.
+    #[test]
+    fn sqlite_refuses_a_reference_that_is_not_a_row_of_the_store() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("foreign_reference")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let a_hash = DataKey::from_content_hash(ContentHash::compute(0, b"not a row", &[]));
+        assert!(
+            storage
+                .store_data(pagable_data(b"parent", vec![a_hash]))
+                .is_err()
+        );
+        assert!(storage.fetch_data_blocking(&a_hash).is_err());
+        Ok(())
+    }
+
+    /// Reading a row takes its value file alone.
+    #[test]
+    fn sqlite_reads_a_row_without_the_key_file() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("read_without_keys")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let key = storage.store_data(pagable_data(b"value", Vec::new()))?;
+        storage.flush()?;
+        storage
+            .shard_for(&key)?
+            .inner
+            .conns
+            .get_readwrite()
+            .execute("DELETE FROM keys.pagable_keys", [])?;
+        assert_eq!(storage.fetch_data_blocking(&key)?.data, b"value");
+        Ok(())
+    }
+
+    /// A row is written under its own id also when its key is recorded with another row's.
+    #[test]
+    fn sqlite_insert_writes_a_row_whose_key_is_recorded_already() -> anyhow::Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch("ATTACH DATABASE ':memory:' AS keys;")?;
+        conn.execute_batch(CREATE_TABLES_SQL)?;
+        let row_with_id = |id| {
+            [QueuedRow {
+                hash: ContentHash::testing_new(1),
+                id,
+                bytes: vec![1],
+            }]
+        };
+        let tx = conn.transaction()?;
+        insert_items(&tx, &row_with_id(1), &AtomicBool::new(false))?;
+        insert_items(&tx, &row_with_id(2), &AtomicBool::new(false))?;
+        tx.commit()?;
+
+        let ids = |table: &str| -> anyhow::Result<Vec<i64>> {
+            Ok(conn
+                .prepare(&format!("SELECT id FROM {table} ORDER BY id"))?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?)
+        };
+        assert_eq!(ids("pagable_data")?, [1, 2]);
+        assert_eq!(ids("keys.pagable_keys")?, [1]);
         Ok(())
     }
 
@@ -2111,16 +3011,19 @@ mod tests {
         let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
         let in_shard_0: Vec<PagableData> = (0..2000)
             .map(|i| pagable_data(format!("value-{i}").as_bytes(), Vec::new()))
-            .filter(|data| data.compute_key().get() % NUM_SHARDS as u128 == 0)
+            .filter(|data| data.content_hash().get() % NUM_SHARDS as u128 == 0)
             .collect();
         assert!(
             in_shard_0.len() > 50,
             "fixture should put many rows in shard 0"
         );
-        let handed_over: Vec<Vec<u8>> = in_shard_0
+        let handed_over = in_shard_0
             .iter()
-            .map(SqliteBackedPagableStorage::encode_pagable_data)
-            .collect();
+            .map(|data| {
+                let check = check_byte_of(data.content_hash());
+                SqliteBackedPagableStorage::encode_pagable_data(data, check)
+            })
+            .collect::<anyhow::Result<Vec<Vec<u8>>>>()?;
         for data in in_shard_0 {
             storage.store_data(data)?;
         }
@@ -2141,12 +3044,13 @@ mod tests {
         let mut conn = Connection::open_in_memory()?;
         conn.execute_batch("ATTACH DATABASE ':memory:' AS keys;")?;
         conn.execute_batch(CREATE_TABLES_SQL)?;
-        let items = vec![
-            (DataKey::testing_new(1), vec![1]),
-            (DataKey::testing_new(2), vec![2]),
-        ];
+        let items = [1, 2].map(|id| QueuedRow {
+            hash: ContentHash::testing_new(u128::from(id)),
+            id,
+            bytes: vec![id as u8],
+        });
         let tx = conn.transaction()?;
-        insert_items(&tx, &items, 1, &AtomicBool::new(true))?;
+        insert_items(&tx, &items, &AtomicBool::new(true))?;
         tx.commit()?;
 
         for table in ["keys.pagable_keys", "pagable_data"] {
@@ -2173,7 +3077,7 @@ mod tests {
         for shard_id in 0..NUM_SHARDS {
             let in_shard = keys
                 .iter()
-                .filter(|key| key.get() % NUM_SHARDS as u128 == shard_id as u128)
+                .filter(|key| shard_id_of(**key) == shard_id as u128)
                 .count();
             let value_file = Connection::open(dir.path.join(format!("pagable.{shard_id}.db")))?;
             let indexes: usize = value_file.query_row(
@@ -2242,15 +3146,9 @@ mod tests {
             ))?
         };
 
-        let shard_id = (key.get() % NUM_SHARDS as u128) as usize;
-        let path = dir.path.join(format!("pagable.{shard_id}.db"));
+        let path = dir.path.join(format!("pagable.{}.db", shard_id_of(key)));
         let conn = Connection::open(&path)?;
-        ConnectionPool::attach_key_file(&conn, &path)?;
-        let (key_lo, key_hi) = data_key_parts(key);
-        let id: i64 = conn.query_row(FIND_ID_SQL, rusqlite::params![key_lo, key_hi], |row| {
-            row.get(0)
-        })?;
-        let value: Vec<u8> = conn.query_row(FETCH_VALUE_SQL, [id], |row| row.get(0))?;
+        let value: Vec<u8> = conn.query_row(FETCH_VALUE_SQL, [row_id_of(key)], |row| row.get(0))?;
         let fetched = SqliteBackedPagableStorage::decode_pagable_data(&value, &key)?;
         assert_eq!(b"drop drains payload", fetched.data.as_slice());
         assert_eq!(vec![DataKey::testing_new(7)], fetched.arcs);

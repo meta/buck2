@@ -14,6 +14,13 @@ CompileArgsfile = record(
     file = field(Artifact),
     # This argsfile as a command form that would use the argsfile (includes dependent inputs).
     cmd_form = field(cmd_args),
+    # Response-file inputs needed to render a database, without the compiler's
+    # full runtime closure. The database provider still returns that closure.
+    compdb_cmd_form = field(cmd_args | None, None),
+    # `cmd_form`, with the header units of the preprocessor as dependent inputs too. For
+    # commands that load them, by also using a header units argsfile for the same preprocessor,
+    # whose own `cmd_form` leaves them out. None for argsfiles that are not `_mk_argsfiles`'s.
+    cmd_form_with_header_units = field(cmd_args | None, None),
     # Command form for the NVCC dry run: the argsfile, the argsfiles it
     # references and the header maps the flags name, but not the header trees
     # or other artifacts behind the flags. Only built for CUDA sources.
@@ -31,8 +38,8 @@ CompileArgsfile = record(
     # set's `args`, the target's own exported preprocessor first, then its dependencies', and its
     # `modular_args` when the set uses modules), `target` (`_target_compile_flags`, the include
     # directories and the `-include` of a prefix header or an uncompiled precompiled header). The
-    # file-prefix arguments (`-ffile-prefix-map`, `-fcoverage-prefix-map`, the symlink-tree header
-    # modes' last argsfile) are in no layer on purpose: they map the paths of this compile's own
+    # file-prefix arguments (`-ffile-prefix-map`, the symlink-tree header modes' last argsfile)
+    # are in no layer on purpose: they map the paths of this compile's own
     # symlink trees, which a compile run from elsewhere never sees. Kept for Xcode argsfiles
     # alone, for the `xcode-compiler-flags` sub-target; None otherwise.
     layers = field(dict[str, cmd_args] | None, None),

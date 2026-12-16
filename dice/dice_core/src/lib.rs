@@ -66,6 +66,7 @@ pub use crate::key_vec::KeyVec;
 pub use crate::slot::Claim;
 pub use crate::slot::Slot;
 pub use crate::slot::Window;
+pub use crate::state::Certs;
 pub use crate::state::CoreState;
 pub use crate::state::Lookup;
 pub use crate::write::WriteOutcome;

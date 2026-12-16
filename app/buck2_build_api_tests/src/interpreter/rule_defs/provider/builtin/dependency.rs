@@ -30,7 +30,7 @@ fn dependency_creator(builder: &mut GlobalsBuilder) {
         let c = BuildContext::from_context(eval)?;
         let label = match ParsedPattern::<ProvidersPatternExtra>::parse_precise(
             s,
-            c.build_file_cell().name(),
+            c.cell_name(),
             c.cell_resolver(),
             c.cell_info.cell_alias_resolver(),
         ) {

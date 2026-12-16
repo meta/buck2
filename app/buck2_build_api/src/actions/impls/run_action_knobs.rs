@@ -33,14 +33,13 @@ pub struct RunActionKnobs {
     /// Shares equal input directories between the actions of a command.
     pub action_paths_interner: DashMapDirectoryInterner<ActionDirectoryMember, TrackedFileDigest>,
 
-    /// Whether write actions ask the CAS for their content first and declare a CAS download
-    /// instead of a write when it is there.
+    /// Whether write actions ask the CAS for their content first, and make no write when it is
+    /// there.
     pub write_cas_probe: bool,
 
-    /// `buck2.defer_write_actions`: a write made here keeps its content off its output path
-    /// until something needs the file. The deferred core does that itself, at `declare_write`;
-    /// under the disk-state core the action keeps the content in the BlobStore's memory
-    /// (`buck2_action_impl`'s `produce::write_here`).
+    /// `buck2.defer_write_actions`: a write made here keeps its content off its output path,
+    /// in the BlobStore's memory, until something needs the file (`buck2_action_impl`'s
+    /// `produce::write_here`).
     pub defer_write_actions: bool,
 
     /// `write_actions.cache`.

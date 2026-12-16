@@ -92,11 +92,7 @@ async fn materialize_artifact_group(
 
         let re_use_case = invocation_re_use_case(ctx);
         let data = ctx.data();
-        let shared_data = Arc::new((
-            data.dupe(),
-            artifact_fs.dupe(),
-            ctx.per_transaction_data().get_materializer_handle(),
-        ));
+        let shared_data = Arc::new((data.dupe(), artifact_fs.dupe()));
 
         let mut materialize_futs = Vec::new();
 
@@ -119,18 +115,17 @@ async fn materialize_artifact_group(
                     let artifact_group = artifact_group.dupe();
 
                     async move {
-                        let (data, artifact_fs, materializer) = &*shared_data;
+                        let (data, artifact_fs) = &*shared_data;
 
                         let configuration_hash_path = artifact_fs
                             .resolve_build_configuration_hash_path(artifact.get_path())?;
 
                         // A content-based output lives at its content path; the configuration
-                        // path users know is a symlink to it, which nobody but this code
-                        // declares. The request then names the symlink, whose deps reach the
-                        // content path with the output's own value: a materializer that puts a
-                        // symlink's deps on disk by their values puts the output there, not a
-                        // stand-in for it. A projection knows only its part of the output, which
-                        // is the dep it carries, at the part's own path under the content path.
+                        // path users know is a symlink to it, which only this request asks for.
+                        // The request names the symlink, whose deps reach the content path with
+                        // the output's own value, so that the materializer puts the output
+                        // there. A projection knows only its part of the output, which is the
+                        // dep it carries, at the part's own path under the content path.
                         let artifacts = if artifact.get_path().is_content_based_path() {
                             let content_based_path = artifact_fs.resolve_build(
                                 artifact.get_path(),
@@ -153,13 +148,6 @@ async fn materialize_artifact_group(
                                 )?;
                             }
                             let symlink_value = builder.build(&configuration_hash_path)?;
-
-                            materializer
-                            .declare_copy(configuration_hash_path.clone(), symlink_value.dupe(), Vec::new())
-                            .await
-                            .buck_error_context(
-                                "Failed to declare configuration path to content-based path symlinks",
-                            )?;
                             vec![(configuration_hash_path, symlink_value)]
                         } else {
                             // A projection's value is its part of the output, which goes at
@@ -169,6 +157,7 @@ async fn materialize_artifact_group(
 
                         data.try_materialize_requested_artifact(
                             &artifact,
+                            &projected_path,
                             waiting_data,
                             force,
                             artifacts,

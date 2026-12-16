@@ -16,7 +16,6 @@ use std::fmt::Formatter;
 use std::time::Instant;
 
 use allocative::Allocative;
-use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
 use buck2_core::provider::label::ProvidersName;
 use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
@@ -25,18 +24,14 @@ use buck2_error::BuckErrorOptionContext;
 use buck2_error::conversion::from_any_with_tag;
 use buck2_error::internal_error;
 use buck2_execute::digest_config::DigestConfig;
-use buck2_hash::BuckMutInsertionSet;
 use buck2_interpreter::late_binding_ty::AnalysisContextReprLate;
 use buck2_interpreter::types::configured_providers_label::StarlarkConfiguredProvidersLabel;
-use buck2_settings::dice::HasBuckSettings;
-use buck2_util::late_binding::LateBinding;
 use derive_more::Display;
 use dice::DiceComputations;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::LateMemberTable;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkTypeExpr;
@@ -70,22 +65,6 @@ pub struct AnalysisActions<'v> {
     pub digest_config: DigestConfig,
 }
 
-/// What one `AnalysisActions::run_promises` call did.
-pub struct PromisesRun {
-    /// Timestamps around promise resolution.
-    pub split_instants: Option<AnalysisSplitInstants>,
-    /// The anon targets those promises requested, deduplicated, in first-request
-    /// order; empty when recording is off.
-    pub requested_anon_targets: Vec<BaseDeferredKey>,
-}
-
-impl PromisesRun {
-    /// Whether at least one promise batch was resolved.
-    pub fn resolved_any(&self) -> bool {
-        self.split_instants.is_some()
-    }
-}
-
 impl<'v> AnalysisActions<'v> {
     pub fn state(&self) -> buck2_error::Result<RefMut<'_, AnalysisRegistry<'v>>> {
         let state = self
@@ -99,45 +78,23 @@ impl<'v> AnalysisActions<'v> {
     }
 
     /// Resolves every pending promise (looping, since `promise.map` can enqueue more), then
-    /// asserts short paths and resolves consumer promise artifacts.
+    /// asserts short paths and resolves consumer promise artifacts. Returns the timestamps
+    /// around the resolution if any promise was resolved.
     pub async fn run_promises<'a, 'e: 'a>(
         &self,
         accessor: &mut dyn RunAnonPromisesAccessor<'v, 'a, 'e>,
-    ) -> buck2_error::Result<PromisesRun>
+    ) -> buck2_error::Result<Option<AnalysisSplitInstants>>
     where
         'v: 'a,
     {
         let pre_promises = Instant::now();
         let mut resolved_any = false;
-        let mut record_requested = None;
-        let mut requested_anon_targets: BuckMutInsertionSet<BaseDeferredKey> =
-            BuckMutInsertionSet::new();
         loop {
             // Bind first so the state borrow ends before the promises run.
             let promises = self.state()?.take_promises();
             let Some(promises) = promises else { break };
             resolved_any = true;
-            let record = match record_requested {
-                Some(record) => record,
-                None => {
-                    let record = accessor
-                        .with_dice(|dice| {
-                            async move {
-                                buck2_error::Ok(
-                                    dice.global_data()
-                                        .get_buck_settings()
-                                        .analysis
-                                        .record_requested_anon_targets(),
-                                )
-                            }
-                            .boxed_local()
-                        })
-                        .await?;
-                    record_requested = Some(record);
-                    record
-                }
-            };
-            requested_anon_targets.extend(promises.run_promises(accessor, record).await?);
+            promises.run_promises(accessor).await?;
         }
 
         accessor
@@ -145,13 +102,10 @@ impl<'v> AnalysisActions<'v> {
             .await?;
         let post_promises = Instant::now();
 
-        Ok(PromisesRun {
-            split_instants: resolved_any.then_some(AnalysisSplitInstants {
-                pre_promises,
-                post_promises,
-            }),
-            requested_anon_targets: requested_anon_targets.into_iter().collect(),
-        })
+        Ok(resolved_any.then_some(AnalysisSplitInstants {
+            pre_promises,
+            post_promises,
+        }))
     }
 
     // Called after `run_promises()` to assert short paths and resolve consumer's promise artifacts.
@@ -182,19 +136,18 @@ impl<'v> AnalysisActions<'v> {
     }
 }
 
-starlark::methods_static!(
-    ANALYSIS_ACTIONS_METHODS = |builder| {
-        (ANALYSIS_ACTIONS_METHODS_ACTIONS.get().unwrap())(builder);
-        (ANALYSIS_ACTIONS_METHODS_ANON_TARGET.get().unwrap())(builder);
-    }
-);
+/// The methods of `ctx.actions`. They are declared in crates that depend on this one; each adds
+/// its tables when it sets its late bindings.
+pub static ANALYSIS_ACTIONS_MEMBERS: LateMemberTable<AnalysisActions, 128> = LateMemberTable::new();
 
-#[starlark_value(type = "AnalysisActions", no_freeze)]
-impl<'v> StarlarkValue<'v> for AnalysisActions<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(ANALYSIS_ACTIONS_METHODS.methods())
-    }
-}
+/// Functions to allow users to interact with the Actions registry. Accessed via
+/// `ctx.actions.<function>`.
+///
+/// Actions take inputs and produce outputs, mostly using the `artifact` type. Most output filenames
+/// can either be artifacts created with `declare_output` or strings that are implicitly converted
+/// to output artifacts.
+#[starlark_value(type = "AnalysisActions", no_freeze, methods = ANALYSIS_ACTIONS_MEMBERS)]
+impl<'v> StarlarkValue<'v> for AnalysisActions<'v> {}
 
 #[derive(ProvidesStaticType, Debug, Trace, NoSerialize, Allocative)]
 pub struct AnalysisContext<'v> {
@@ -276,30 +229,21 @@ impl<'v> AnalysisContext<'v> {
     }
 }
 
-starlark::methods_static!(ANALYSIS_CONTEXT_METHODS = analysis_context_methods);
-
-#[starlark_value(type = "AnalysisContext", no_freeze)]
-impl<'v> StarlarkValue<'v> for AnalysisContext<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(ANALYSIS_CONTEXT_METHODS.methods())
-    }
-}
-
 /// The type used for defining rules, usually bound as `ctx`.
 /// Usually the sole argument to the `impl` argument of the `rule` function.
 ///
 /// ```python
-/// def _impl_my_rule(ctx: AnalysisContext) -> ["provider"]:
+/// def _impl_my_rule(ctx: AnalysisContext) -> list[Provider]:
 ///     return [DefaultInfo()]
 /// my_rule = rule(impl = _impl_my_rule, attrs = {})
 /// ```
-#[starlark_module]
-fn analysis_context_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "AnalysisContext", no_freeze)]
+impl<'v> StarlarkValue<'v> for AnalysisContext<'v> {
     /// Returns the attributes of the target as a Starlark struct with a field for each attribute, which varies per rule.
     /// As an example, given a rule with the `attrs` argument of `{"foo": attrs.string()}`, this field will be
     /// a `struct` containing a field `foo` of type string.
     #[starlark(attribute)]
-    fn attrs<'v>(this: &'v AnalysisContext<'v>) -> starlark::Result<ValueOf<'v, Struct<'v>>> {
+    fn attrs(this: &'v AnalysisContext<'v>) -> starlark::Result<ValueOf<'v, Struct<'v>>> {
         Ok(this.attrs.ok_or_else(|| {
             internal_error!("`attrs` is not available for `dynamic_output` or BXL")
         })?)
@@ -308,7 +252,7 @@ fn analysis_context_methods(builder: &mut MethodsBuilder) {
     /// Returns an `actions` value containing functions to define actual actions that are run.
     /// See the `actions` type for the operations that are available.
     #[starlark(attribute)]
-    fn actions<'v>(
+    fn actions(
         this: &'v AnalysisContext<'v>,
     ) -> starlark::Result<ValueTyped<'v, AnalysisActions<'v>>> {
         Ok(this.actions)
@@ -317,7 +261,7 @@ fn analysis_context_methods(builder: &mut MethodsBuilder) {
     /// Returns a `label` representing the target, or `None` if being invoked from a
     /// `dynamic_output` in Bxl.
     #[starlark(attribute)]
-    fn label<'v>(
+    fn label(
         this: &'v AnalysisContext<'v>,
     ) -> starlark::Result<NoneOr<ValueTyped<'v, StarlarkConfiguredProvidersLabel>>> {
         Ok(NoneOr::from_option(this.label))
@@ -327,7 +271,7 @@ fn analysis_context_methods(builder: &mut MethodsBuilder) {
     /// deps of that kind. The rule must set an appropriate value on `uses_plugins` in its
     /// declaration.
     #[starlark(attribute)]
-    fn plugins<'v>(
+    fn plugins(
         this: &'v AnalysisContext<'v>,
     ) -> starlark::Result<ValueTyped<'v, AnalysisPlugins<'v>>> {
         Ok(this.plugins.ok_or_else(|| {
@@ -336,14 +280,10 @@ fn analysis_context_methods(builder: &mut MethodsBuilder) {
     }
 }
 
-#[starlark_module]
-#[starlark_types(AnalysisContext<'_> as AnalysisContext, AnalysisActions<'_> as AnalysisActions)]
-pub(crate) fn register_analysis_context(builder: &mut GlobalsBuilder) {}
-
-pub static ANALYSIS_ACTIONS_METHODS_ACTIONS: LateBinding<fn(&mut MethodsBuilder)> =
-    LateBinding::new("ANALYSIS_ACTIONS_METHODS_ACTIONS");
-pub static ANALYSIS_ACTIONS_METHODS_ANON_TARGET: LateBinding<fn(&mut MethodsBuilder)> =
-    LateBinding::new("ANALYSIS_ACTIONS_METHODS_ANON_TARGET");
+pub(crate) fn register_analysis_context(builder: &mut GlobalsBuilder) {
+    builder.type_symbol::<AnalysisContext>();
+    builder.type_symbol::<AnalysisActions>();
+}
 
 pub(crate) fn init_analysis_context_ty() {
     AnalysisContextReprLate::init(AnalysisContext::starlark_type_repr(), |value| {

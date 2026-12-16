@@ -17,6 +17,7 @@ use buck2_action_metadata_proto::RemoteDepFile;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
+use buck2_error::ErrorTag;
 use buck2_events::dispatch::span_async;
 use buck2_execute::execute::action_digest::ActionDigest;
 use buck2_execute::execute::action_digest::ActionDigestKind;
@@ -150,6 +151,14 @@ async fn query_action_cache_and_download_result(
     }
 
     let response = match action_cache_response {
+        // A miss would hide that the cache cannot serve this build at all.
+        Err(e) if e.has_tag(ErrorTag::ReUnsupportedDigestFunction) => {
+            let stage = match cache_type {
+                CacheType::ActionCache => "action_cache",
+                CacheType::RemoteDepFileCache(_) => "remote_dep_file_cache",
+            };
+            return ControlFlow::Break(manager.error(stage, e));
+        }
         Err(_) => {
             // The action cache is best-effort: a failed query degrades to a
             // miss rather than failing the action, but not silently — the

@@ -33,6 +33,7 @@ def apple_asset_catalog_impl(ctx: AnalysisContext) -> list[Provider]:
         app_icon = StringWithSourceTarget(source = ctx.label, value = ctx.attrs.app_icon) if ctx.attrs.app_icon != None else None,
         dirs = ctx.attrs.dirs,
         launch_image = StringWithSourceTarget(source = ctx.label, value = ctx.attrs.launch_image) if ctx.attrs.launch_image != None else None,
+        postprocessor = ctx.attrs.postprocessor[RunInfo] if ctx.attrs.postprocessor else None,
     )
     graph = create_resource_graph(
         ctx = ctx,
@@ -62,22 +63,41 @@ def compile_apple_asset_catalog(ctx: AnalysisContext, specs: list[AppleAssetCata
     catalog = ctx.actions.declare_output("AssetCatalogCompiled", dir = True, has_content_based_path = False)
     processing_options = get_bundle_resource_processing_options(ctx)
     compilation_options = get_apple_asset_catalogs_compilation_options(ctx)
+    exec_group = get_resources_execution_group(ctx)
     command = _get_actool_command(ctx, single_spec, catalog.as_output(), plist.as_output(), compilation_options)
     ctx.actions.run(
         command,
         prefer_local = processing_options.prefer_local,
         prefer_remote = processing_options.prefer_remote,
         allow_cache_upload = processing_options.allow_cache_upload,
-        exec_group = get_resources_execution_group(ctx),
+        exec_group = exec_group,
         category = "apple_asset_catalog",
     )
+    if single_spec.postprocessor:
+        processed = ctx.actions.declare_output("AssetCatalogPostprocessed", dir = True, has_content_based_path = False)
+        ctx.actions.run(
+            cmd_args(single_spec.postprocessor, "--catalog", catalog, "--output", processed.as_output()),
+            prefer_local = processing_options.prefer_local,
+            prefer_remote = processing_options.prefer_remote,
+            allow_cache_upload = processing_options.allow_cache_upload,
+            exec_group = exec_group,
+            category = "apple_asset_catalog_postprocess",
+        )
+        catalog = processed
     return AppleAssetCatalogResult(compiled_catalog = catalog, catalog_plist = plist)
 
 def _merge_asset_catalog_specs(ctx: AnalysisContext, xs: list[AppleAssetCatalogSpec]) -> AppleAssetCatalogSpec:
     app_icon = _get_at_most_one_attribute(ctx, xs, "app_icon")
     launch_image = _get_at_most_one_attribute(ctx, xs, "launch_image")
     dirs = dedupe(flatten([x.dirs for x in xs]))
-    return AppleAssetCatalogSpec(app_icon = app_icon, dirs = dirs, launch_image = launch_image)
+    postprocessors = []
+    for x in xs:
+        if x.postprocessor and x.postprocessor not in postprocessors:
+            postprocessors.append(x.postprocessor)
+    if len(postprocessors) > 1:
+        fail("At most one asset catalog in the dependencies of `{}` can have a `postprocessor`, got {}".format(_get_target(ctx), len(postprocessors)))
+    postprocessor = postprocessors[0] if postprocessors else None
+    return AppleAssetCatalogSpec(app_icon = app_icon, dirs = dirs, launch_image = launch_image, postprocessor = postprocessor)
 
 def _get_at_most_one_attribute(ctx: AnalysisContext, xs: list[typing.Any], attr_name: str) -> [StringWithSourceTarget, None]:
     all_values = dedupe(filter(None, [getattr(x, attr_name) for x in xs]))

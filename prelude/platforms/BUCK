@@ -38,19 +38,21 @@ constraint_with_aliases(
     visibility = ["PUBLIC"],
 )
 
-prelude.constraint_setting(
+prelude.constraint(
     name = "runs_only",
+    default = "unspecified",
+    values = ["local", "remote", "unspecified"],
 )
 
-prelude.constraint_value(
+prelude.configuration_alias(
     name = "runs_only_local",
-    constraint_setting = ":runs_only",
+    actual = ":runs_only[local]",
     visibility = ["PUBLIC"],
 )
 
-prelude.constraint_value(
+prelude.configuration_alias(
     name = "runs_only_remote",
-    constraint_setting = ":runs_only",
+    actual = ":runs_only[remote]",
     visibility = ["PUBLIC"],
 )
 

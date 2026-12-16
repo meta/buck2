@@ -36,6 +36,7 @@ use crate::values::AllocStaticSimple;
 use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
 use crate::values::Value;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 
 /// The result of calling `type()` on booleans.
@@ -70,42 +71,71 @@ pub(crate) static VALUE_FALSE_TRUE: [&AllocStaticSimple<StarlarkBool>; 2] =
 
 #[starlark_value(type = BOOL_TYPE)]
 impl<'v> StarlarkType<'v> for bool {
-    fn collect_repr(&self, s: &mut String) {
+    /// [bool](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#bool
+    /// ): returns the truth value of any starlark value.
+    ///
+    /// ```
+    /// # starlark::assert::all_true(r#"
+    /// bool() == False
+    /// bool([]) == False
+    /// bool([1]) == True
+    /// bool(True) == True
+    /// bool(False) == False
+    /// bool(None) == False
+    /// bool(bool) == True
+    /// bool(1) == True
+    /// bool(0) == False
+    /// bool({}) == False
+    /// bool({1:2}) == True
+    /// bool(()) == False
+    /// bool((1,)) == True
+    /// bool("") == False
+    /// bool("1") == True
+    /// # "#);
+    /// ```
+    #[starlark(constructor, speculative_exec_safe)]
+    fn bool(#[starlark(require = pos, default = false)] x: Value) -> anyhow::Result<bool> {
+        Ok(x.to_bool())
+    }
+
+    fn collect_repr(this: Self, s: &mut String) {
         // The default writes the receiver's `Display`, which for a Rust `bool` is `true`.
         // repr() for bool is also quite hot, so optimise it
-        if *self {
+        if this {
             s.push_str("True")
         } else {
             s.push_str("False")
         }
     }
 
-    fn to_bool(&self) -> bool {
-        *self
+    fn to_bool(this: Self) -> bool {
+        this
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
-        hasher.write_u8(if *self { 1 } else { 0 });
+    fn write_hash(this: Self, hasher: &mut StarlarkHasher) {
+        hasher.write_u8(if this { 1 } else { 0 });
     }
 
-    fn get_hash(&self, _private: Private) -> crate::Result<StarlarkHashValue> {
+    fn get_hash(this: Self, _private: Private) -> crate::Result<StarlarkHashValue> {
         // These constants are just two random numbers.
-        Ok(StarlarkHashValue::new_unchecked(if *self {
+        Ok(StarlarkHashValue::new_unchecked(if this {
             0xa4acba08
         } else {
             0x71e8ba71
         }))
     }
 
-    fn compare(&self, other: bool) -> Ordering {
-        self.cmp(&other)
+    fn compare(this: Self, other: bool) -> Ordering {
+        this.cmp(&other)
     }
 }
 
-impl<'v> From<bool> for Value<'v> {
+impl<'v> From<bool> for ValueOfAndGet<'v, bool> {
     #[inline]
-    fn from(x: bool) -> Value<'v> {
-        Value::new_bool(x)
+    fn from(x: bool) -> ValueOfAndGet<'v, bool> {
+        // Indexing into a static keeps this branchless, as for `Value::new_bool`.
+        ValueOfAndGet::from_representation(VALUE_FALSE_TRUE[x as usize].at())
     }
 }
 

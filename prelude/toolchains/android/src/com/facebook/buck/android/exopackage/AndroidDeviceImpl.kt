@@ -152,13 +152,12 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
   private fun verifyInstalledApkMatches(apk: File, packageName: String) {
     val installed =
         try {
-          // By manifest digest rather than MD5, which reads the whole apk on the device and takes
-          // seconds for a large one. The digest is enough: on API 24+ the package manager verifies
-          // the v2 signature, which covers every byte of the apk's entries, META-INF/MANIFEST.MF
-          // and the .SF included (below API 24 it verifies v1, which ties each entry to the
-          // manifest and the manifest to the .SF). apksig signs v1 and v2 over the same entries,
-          // so an installed apk whose .SF names the local apk's manifest digest has the local
-          // apk's entries.
+          // Fast equality check to avoid reading and MD5-hashing the whole multi-GB apk on device.
+          // Android's package manager already verifies signatures at install time (v2/v3 on API
+          // 24+,
+          // covering every byte outside the APK Signing Block; v1 below API 24). Comparing the
+          // signing block MD5 (or v1 .SF manifest digest) checks whether the installed apk matches
+          // the local build — it is an install-skip / confirmation cache key, not a tamper check.
           compareInstalledApk(packageName, apk)
         } catch (e: AdbCommandFailedException) {
           throw AndroidInstallException.adbCommandFailedException(
@@ -204,6 +203,26 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
   override fun compareInstalledApk(packageName: String, apk: File): AndroidDevice.InstalledApk {
     val installed = readInstalledApk(packageName)
     val installedApkPath = installed.path ?: return AndroidDevice.InstalledApk.ABSENT
+    if (installed.signingBlockDigest != null) {
+      val localSigningBlockDigest =
+          try {
+            ContentDigests.getApkSigningBlockDigest(apk)
+          } catch (e: Exception) {
+            LOG.info("Could not read the local APK signing block digest: ${e.message}")
+            null
+          }
+      if (localSigningBlockDigest != null) {
+        LOG.info(
+            "Installed APK signing block digest: ${installed.signingBlockDigest}," +
+                " local: $localSigningBlockDigest",
+        )
+        return if (installed.signingBlockDigest.equals(localSigningBlockDigest, ignoreCase = true))
+            AndroidDevice.InstalledApk.SAME
+        else AndroidDevice.InstalledApk.DIFFERENT
+      } else {
+        LOG.info("Could not read the local APK signing block digest; falling back")
+      }
+    }
     if (installed.manifestDigest != null) {
       try {
         val localDigest = ContentDigests.getJarManifestDigest(apk.path)
@@ -216,8 +235,8 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
             "Could not read the local APK manifest digest; comparing content hashes: ${e.message}",
         )
       }
-    } else {
-      LOG.info("Could not read the installed APK manifest digest; comparing content hashes")
+    } else if (installed.signingBlockDigest == null) {
+      LOG.info("Could not read the installed APK signature digest; comparing content hashes")
     }
     val installedHash = getContentHash(installedApkPath)
     return if (installedHash.equals(ContentDigests.getContentHash(apk), ignoreCase = true))
@@ -225,43 +244,50 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
     else AndroidDevice.InstalledApk.DIFFERENT
   }
 
-  /** The base apk installed for a package, and the manifest digest from its signature file. */
-  private data class InstalledApkInfo(val path: String?, val manifestDigest: String?)
+  /**
+   * The base apk installed for a package, its v2/v3 APK Signing Block MD5 when available, and its
+   * v1 manifest digest when available.
+   */
+  private data class InstalledApkInfo(
+      val path: String?,
+      val signingBlockDigest: String?,
+      val manifestDigest: String?,
+  )
 
   /**
-   * The base apk installed for [packageName] and its manifest digest, read in one adb call. The
-   * path is null if the package is not installed; the digest is null whenever it cannot be read:
-   * API 27 and below ship no `unzip`, and an apk signed without v1 has no signature file. Throws
+   * The base apk installed for [packageName] and its signature digests, read in one adb call. Reads
+   * the MD5 of the v2/v3 APK Signing Block (located from the 22-byte EOCD using `cdSize`, so all
+   * arithmetic stays below 2^31 even on 32-bit `mksh` for >2 GiB APKs) and also reads the v1 `.SF`
+   * manifest digest when present so fallback to v1 stays available. The path is null if the package
+   * is not installed; both digests are null whenever neither can be read. Throws
    * [AdbCommandFailedException] if the read did not run.
    */
   private fun readInstalledApk(packageName: String): InstalledApkInfo {
     // Interpolated into a shell command.
     require(PACKAGE_NAME_PATTERN.matches(packageName)) { "Not a package name: $packageName" }
-    // `pm path` prints one `package:<path>` line per installed apk, base first, and nothing for a
-    // package that is not installed. Failing is the normal answer for an absent package, so the
-    // exit status says nothing; the output does.
-    val output = executeAdbShellCommand(
-        "for l in \$(pm path $packageName); do case \$l in package:*) p=\${l#package:}; break;; " +
-            "esac; done; echo path:\$p; [ -n \"\$p\" ] && " +
-            "e=\$(unzip -l \$p | grep -E -o 'META-INF/[A-Z]+\\.SF' | head -n 1) && " +
-            "[ -n \"\$e\" ] && unzip -p \$p \$e | " +
-            "grep -E 'SHA1-Digest-Manifest:|SHA-256-Digest-Manifest:'",
-        ignoreFailure = true,
-    )
+    val output =
+        executeAdbShellCommand(buildReadInstalledApkCommand(packageName), ignoreFailure = true)
     val lines = output.lineSequence().map { it.trim() }
     // The shell prints the line whether or not the package is installed, so without it adb never
     // ran the shell: the device is unreachable, not the package absent.
     // Sample output:
     // path:/data/app/~~Gh3MOkxaUsVYrhFZfl3NDA==/com.facebook.katana-zgS2JLHjTQj7ORFmV8IQzA==/base.apk
-    // SHA-256-Digest-Manifest: TeTQY5Ep68Fgo+lZsGuwXdTZ+Vae3HQo8ScyKH2fjB8=
+    // v2:0123456789abcdef0123456789abcdef
+    // (or SHA-256-Digest-Manifest: TeTQY5Ep68Fgo+lZsGuwXdTZ+Vae3HQo8ScyKH2fjB8=)
     val pathLine =
         lines.firstOrNull { it.startsWith("path:") }
             ?: throw AdbCommandFailedException(
                 "Could not read the installed apk of $packageName: \"$output\"",
             )
     val path = pathLine.removePrefix("path:").takeIf { it.isNotEmpty() }
+    val signingBlockDigest =
+        lines
+            .firstOrNull { it.startsWith("v2:") }
+            ?.removePrefix("v2:")
+            ?.trim()
+            ?.takeIf { it.matches(Regex("[0-9a-fA-F]{32}")) }
     // The first digest, as `ContentDigests.getJarManifestDigest` reads it locally.
-    val digest =
+    val manifestDigest =
         lines
             .firstOrNull {
               it.startsWith("SHA1-Digest-Manifest:") || it.startsWith("SHA-256-Digest-Manifest:")
@@ -269,7 +295,111 @@ class AndroidDeviceImpl(val serial: String, val adbUtils: AdbUtils) : AndroidDev
             ?.substringAfter(":")
             ?.trim()
             ?.takeIf { it.matches(Regex("[A-Za-z0-9+/]+={0,2}")) }
-    return InstalledApkInfo(path, digest)
+    return InstalledApkInfo(path, signingBlockDigest, manifestDigest)
+  }
+
+  /**
+   * Builds a single POSIX `sh` / Android `mksh` command that prints the base APK path (`path:...`),
+   * its v2/v3 APK Signing Block MD5 (`v2:...`) when present, and its v1 `.SF` manifest digest when
+   * present.
+   *
+   * APK layout at EOF (assuming ZIP comment length == 0):
+   * ```
+   *   [ZIP entries...]
+   *   [APK Signing Block: size1 (8B LE) | ID-value pairs | size2 (8B LE) | "APK Sig Block 42" (16B)]
+   *   [ZIP Central Directory: c bytes]
+   *   [ZIP EOCD: 22 bytes; bytes 0..3 = PK\x05\x06, bytes 12..15 = cdSize (c), bytes 20..21 = 0]
+   * ```
+   *
+   * Addressing from EOF via `cdSize` (`tail -c`) keeps all shell arithmetic below 2^31 on 32-bit
+   * `mksh` even for >2 GiB APKs. Uses `dd bs=1` instead of `head -c` for older Android toybox
+   * compatibility.
+   */
+  private fun buildReadInstalledApkCommand(packageName: String): String {
+    // 1. Resolve base APK path via `pm path` (prints `package:<path>` lines, base first; empty if
+    //    uninstalled). Always print `path:` so an unreachable device is distinguishable from
+    // absent.
+    val resolveApkPath = listOf(
+        "for l in \$(pm path $packageName); do case \$l in package:*) p=\${l#package:}; break;; esac; done",
+        "echo path:\$p",
+        "[ -n \"\$p\" ] || exit 0",
+    )
+
+    // 2. Read the 22-byte ZIP EOCD at EOF. Verify signature `PK\x05\x06` (80 75 5 6), zero ZIP
+    //    comment (bytes 21..22 == 0), and cdSize < 1 GiB (byte 16 < 64) to avoid 32-bit overflow.
+    val readEocd = "set -- \$(tail -c 22 \"\$p\" 2>/dev/null | od -An -v -tu1 2>/dev/null)"
+    val isValidEocd = listOf(
+        "[ \$# -eq 22 ]",
+        "[ \"\$1\" = 80 ]",
+        "[ \"\$2\" = 75 ]",
+        "[ \"\$3\" = 5 ]",
+        "[ \"\$4\" = 6 ]",
+        "[ \"\${21}\" = 0 ]",
+        "[ \"\${22}\" = 0 ]",
+        "[ \"\${16}\" -lt 64 ]",
+    )
+        .joinToString(" && ")
+
+    // 3. Read the 24-byte APK Signing Block footer immediately preceding the Central Directory
+    //    (c + 22 EOCD + 24 footer = c + 46 bytes from EOF). Verify upper 5 bytes of size2 are 0
+    //    and bytes 9..24 match ASCII "APK Sig Block 42".
+    val computeCdSize = "c=\$(( \${13} + \${14}*256 + \${15}*65536 + \${16}*16777216 ))"
+    val readSigFooter =
+        "set -- \$(tail -c \$((c + 46)) \"\$p\" 2>/dev/null | dd bs=1 count=24 2>/dev/null | od -An -v -tu1 2>/dev/null)"
+    val magicChecks =
+        "APK Sig Block 42".mapIndexed { idx, ch -> "[ \"\${${idx + 9}}\" = ${ch.code} ]" }
+    val isValidSigFooter =
+        (listOf(
+                "[ \$# -eq 24 ]",
+                "[ \"\$4\" = 0 ]",
+                "[ \"\$5\" = 0 ]",
+                "[ \"\$6\" = 0 ]",
+                "[ \"\$7\" = 0 ]",
+                "[ \"\$8\" = 0 ]",
+            ) + magicChecks)
+            .joinToString(" && ")
+
+    // 4. Parse trailing blockSize `s`, verify bounds [24..MAX_APK_SIGNING_BLOCK_BYTES], read the
+    //    8-byte leading size1 at (c + 22 + s + 8 = c + s + 30) bytes from EOF, and confirm
+    //    size1 == size2 (also guards against truncated files where `tail` would clamp to byte 0).
+    val computeBlockSize = "s=\$(( \$1 + \$2*256 + \$3*65536 ))"
+    val isValidBlockSize =
+        "[ \"\$s\" -ge 24 ] && [ \"\$s\" -le ${ContentDigests.MAX_APK_SIGNING_BLOCK_BYTES} ]"
+    val readLeadingSize =
+        "set -- \$(tail -c \$((c + s + 30)) \"\$p\" 2>/dev/null | dd bs=1 count=8 2>/dev/null | od -An -v -tu1 2>/dev/null)"
+    val leadingSizeMatches = listOf(
+        "[ \$# -eq 8 ]",
+        "[ \"\$4\" = 0 ]",
+        "[ \"\$5\" = 0 ]",
+        "[ \"\$6\" = 0 ]",
+        "[ \"\$7\" = 0 ]",
+        "[ \"\$8\" = 0 ]",
+        "[ \$(( \$1 + \$2*256 + \$3*65536 )) -eq \"\$s\" ]",
+    )
+        .joinToString(" && ")
+
+    // 5. Hash the exact (s + 8)-byte APK Signing Block with `md5sum` and emit `v2:<32-hex>`.
+    val hashSigningBlock = listOf(
+        "set -- \$(tail -c \$((c + s + 30)) \"\$p\" 2>/dev/null | dd bs=1 count=\$((s + 8)) 2>/dev/null | md5sum 2>/dev/null)",
+        "[ \"\${#1}\" -eq 32 ] && echo v2:\$1",
+    )
+        .joinToString("; ")
+
+    val readV2SigningBlockDigest =
+        "$readEocd; " +
+            "if $isValidEocd; then $computeCdSize; $readSigFooter; " +
+            "if $isValidSigFooter; then $computeBlockSize; " +
+            "if $isValidBlockSize; then $readLeadingSize; " +
+            "if $leadingSizeMatches; then $hashSigningBlock; " +
+            "fi; fi; fi; fi"
+
+    // 6. Also read the v1 META-INF/*.SF manifest digest when present so v1 fallback stays intact.
+    val readV1ManifestDigest = listOf(
+        "e=\$(unzip -l \"\$p\" 2>/dev/null | grep -E -o 'META-INF/[A-Z]+\\.SF' 2>/dev/null | head -n 1)",
+        "[ -n \"\$e\" ] && unzip -p \"\$p\" \"\$e\" 2>/dev/null | grep -E 'SHA1-Digest-Manifest:|SHA-256-Digest-Manifest:' 2>/dev/null",
+    )
+
+    return (resolveApkPath + readV2SigningBlockDigest + readV1ManifestDigest).joinToString("; ")
   }
 
   @Throws(Exception::class)

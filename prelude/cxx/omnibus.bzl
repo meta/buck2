@@ -71,9 +71,8 @@ load(
 load(
     ":symbols.bzl",
     "create_global_symbols_version_script",
-    "extract_global_syms",
     "extract_symbol_names",
-    "extract_undefined_syms",
+    "extract_symbol_names_pair",
     "get_undefined_symbols_args",
 )
 
@@ -324,32 +323,26 @@ def _create_root(
     )
     shared_library = link_result.linked_object
 
+    # Extract undefined and global symbols in a single action.
+    undefined_syms, global_syms = extract_symbol_names_pair(
+        ctx,
+        cxx_toolchain = toolchain_info,
+        output = shared_library.output,
+        # Don't extract weak-undefined symbols, as passing these back into
+        # the omnibus link via `-u` causes undefined sym link failures.
+        weak = False,
+        category_prefix = "omnibus",
+        # Same as above.
+        prefer_local = not anonymous,
+        allow_cache_upload = allow_cache_upload,
+        hash_counter = hash_counter,
+        anonymous = anonymous,
+    )
+
     return OmnibusRootProduct(
         shared_library = shared_library,
-        global_syms = extract_global_syms(
-            ctx,
-            cxx_toolchain = toolchain_info,
-            output = shared_library.output,
-            category_prefix = "omnibus",
-            # Same as above.
-            prefer_local = not anonymous,
-            allow_cache_upload = allow_cache_upload,
-            anonymous = anonymous,
-        ),
-        undefined_syms = extract_undefined_syms(
-            ctx,
-            cxx_toolchain = toolchain_info,
-            output = shared_library.output,
-            # Don't extract weak-undefined symbols, as passing these back into
-            # the omnibus link via `-u` causes undefined sym link failures.
-            weak = False,
-            category_prefix = "omnibus",
-            # Same as above.
-            prefer_local = not anonymous,
-            allow_cache_upload = allow_cache_upload,
-            hash_counter = hash_counter,
-            anonymous = anonymous,
-        ),
+        global_syms = global_syms,
+        undefined_syms = undefined_syms,
     )
 
 def _extract_global_symbols_from_link_args(

@@ -36,6 +36,10 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+blake3.workspace = true
+hex.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 
 [lints]

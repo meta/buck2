@@ -13,6 +13,7 @@ use buck2_artifact::artifact::build_artifact::BuildArtifact;
 use buck2_build_api::analysis::registry::AnalysisValueStorage;
 use buck2_build_api::analysis::registry::FrozenAnalysisValueStorage;
 use buck2_build_api::dynamic::storage::DYNAMIC_LAMBDA_PARAMS_STORAGES;
+use buck2_build_api::dynamic::storage::DynamicLambdaInputs;
 use buck2_build_api::dynamic::storage::DynamicLambdaParamStorages;
 use buck2_build_api::dynamic::storage::DynamicLambdaParamsStorage;
 use buck2_build_api::dynamic::storage::FrozenDynamicLambdaParamsStorage;
@@ -195,11 +196,30 @@ impl<'fv> FrozenDynamicLambdaParamsStorage<'fv> for FrozenDynamicLambdaParamsSto
         self.lambda_params
             .values()
             .flat_map(|v| {
-                v.outputs
+                v.outputs()
                     .iter()
                     .map(|a| a.as_ref().as_build_artifact().dupe())
             })
             .collect()
+    }
+
+    fn dynamic_lambda_inputs(
+        &self,
+        key: &DynamicLambdaResultsKey,
+    ) -> buck2_error::Result<DynamicLambdaInputs> {
+        let fields = self
+            .lambda_params
+            .get(key)
+            .with_internal_error(|| format!("missing lambda `{key}`"))?
+            .static_fields();
+        Ok(DynamicLambdaInputs {
+            artifacts: fields.artifact_values().to_vec(),
+            value_lambdas: fields
+                .dynamic_values()
+                .iter()
+                .map(|value| value.dynamic_lambda_results_key.dupe())
+                .collect(),
+        })
     }
 }
 

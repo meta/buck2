@@ -118,6 +118,7 @@ pub fn broadcast_shutdown(shutdown: &buck2_data::DaemonShutdown) {
     for cmd in ACTIVE_COMMANDS.lock().values() {
         cmd.notify_shutdown(shutdown.clone());
     }
+    crate::daemon::event_log::shutting_down(shutdown);
 }
 
 /// Allows interactions with commands found via active_commands().
@@ -330,7 +331,9 @@ impl ActiveCommand {
 }
 
 /// `cargo test` runs the tests of this crate on threads of one process, which has one registry
-/// of active commands. A test that registers a command holds this until the command is gone.
+/// of active commands and one list of the event logs that it is writing. A test that registers
+/// a command or a log holds this until the command or the log is gone. So does a test that
+/// broadcasts a shutdown, which is to all of them.
 #[cfg(test)]
 pub(crate) static REGISTRY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

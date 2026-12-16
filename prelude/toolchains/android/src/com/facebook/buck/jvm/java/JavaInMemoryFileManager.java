@@ -175,14 +175,19 @@ public class JavaInMemoryFileManager extends ForwardingJavaFileManager<StandardJ
       results.add(fromSuper);
     }
 
-    String packageDirPath = getPath(packageName) + '/';
-    for (String filepath : fileForOutputPaths.keySet()) {
+    String packageDirPath = packageName.isEmpty() ? "" : getPath(packageName) + '/';
+    for (Map.Entry<String, JarFileObject> entry : fileForOutputPaths.entrySet()) {
+      String filepath = entry.getKey();
+      JarFileObject fileObject = entry.getValue();
+      if (!kinds.contains(fileObject.getKind())) {
+        continue;
+      }
       if (recurse && filepath.startsWith(packageDirPath)) {
-        results.add(fileForOutputPaths.get(filepath));
+        results.add(fileObject);
       } else if (!recurse
           && filepath.startsWith(packageDirPath)
           && filepath.substring(packageDirPath.length()).indexOf('/') < 0) {
-        results.add(fileForOutputPaths.get(filepath));
+        results.add(fileObject);
       }
     }
 

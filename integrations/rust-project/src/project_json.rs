@@ -45,6 +45,8 @@ pub(crate) struct Crate {
     /// The path to the root module of the crate.
     pub(crate) root_module: PathBuf,
     pub(crate) edition: Edition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) version: Option<String>,
     pub(crate) deps: Vec<Dep>,
     /// Should this crate be treated as a member of
     /// current "workspace".

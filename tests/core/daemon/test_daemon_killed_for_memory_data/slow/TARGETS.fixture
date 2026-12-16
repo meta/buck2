@@ -1,0 +1,2 @@
+# The better part of a minute in the daemon while the package loads.
+SLOW = len([None for i in range(2000000000) if i < 0])

@@ -9,6 +9,7 @@
  */
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -26,14 +27,13 @@ use buck2_build_api::artifact_groups::ArtifactGroup;
 use buck2_build_api::interpreter::rule_defs::artifact::associated::AssociatedArtifacts;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact_like::StarlarkArtifactView;
 use buck2_build_signals::env::WaitingData;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::content_hash::ContentBasedPathHash;
 use buck2_error::BuckErrorContext;
 use buck2_error::internal_error;
 use buck2_execute::artifact_utils::ArtifactValueBuilder;
 use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::execute::command_executor::ActionExecutionTimingData;
-use buck2_execute::materialize::materializer::CopiedArtifact;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutInsertionSet;
@@ -46,7 +46,7 @@ use starlark::values::OwnedFrozen;
 use starlark::values::Value;
 use starlark::values::ValueError;
 use starlark::values::ValueOf;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::string::StarlarkStr;
 
 use crate::actions::impls::cas_probe;
@@ -85,10 +85,14 @@ pub(crate) enum DirActionCategory {
 }
 
 impl DirActionCategory {
-    fn as_str(self) -> &'static str {
+    fn category(self) -> Category {
+        static SYMLINKED_DIR: LazyLock<Category> =
+            LazyLock::new(|| Category::builtin("symlinked_dir"));
+        static ASSEMBLED_DIR: LazyLock<Category> =
+            LazyLock::new(|| Category::builtin("assembled_dir"));
         match self {
-            DirActionCategory::SymlinkedDir => "symlinked_dir",
-            DirActionCategory::AssembledDir => "assembled_dir",
+            DirActionCategory::SymlinkedDir => *SYMLINKED_DIR,
+            DirActionCategory::AssembledDir => *ASSEMBLED_DIR,
         }
     }
 }
@@ -136,7 +140,7 @@ impl UnregisteredAssembledDirAction {
     // Map each artifact into an optional tuple of (artifact, path) and associated_artifacts, then collect
     // them into an optional tuple of vector and an index set respectively
     fn unpack_args<'v>(
-        srcs: ValueOf<'v, DictType<StarlarkStr, StarlarkArtifactView<'v>>>,
+        srcs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkArtifactView<'v>>>,
         copy: CopyMode,
     ) -> buck2_error::Result<(
         Vec<(ArtifactGroup, Box<ForwardRelativePath>, CopyMode)>,
@@ -173,7 +177,7 @@ impl UnregisteredAssembledDirAction {
 
     pub(crate) fn new<'v>(
         copy: CopyMode,
-        srcs: ValueOf<'v, DictType<StarlarkStr, StarlarkArtifactView<'v>>>,
+        srcs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkArtifactView<'v>>>,
     ) -> buck2_error::Result<Self> {
         let (mut args, unioned_associated_artifacts) = Self::unpack_args(srcs, copy)
             // FIXME: This warning is talking about the Starlark-level argument name `srcs`.
@@ -281,8 +285,8 @@ impl Action for AssembledDirAction {
         self.output()
     }
 
-    fn category(&self) -> CategoryRef<'_> {
-        CategoryRef::unchecked_new(self.category.as_str())
+    fn category(&self) -> Category {
+        self.category.category()
     }
 
     fn identifier(&self) -> Option<&str> {
@@ -300,7 +304,6 @@ impl Action for AssembledDirAction {
             Some(&ContentBasedPathHash::for_output_artifact()),
         )?;
         let mut builder = ArtifactValueBuilder::new(fs, ctx.digest_config());
-        let mut srcs = Vec::new();
         let mut source_files = Vec::new();
 
         for (group, relative_dest, copy) in &self.args {
@@ -343,12 +346,6 @@ impl Action for AssembledDirAction {
                             ));
                         }
                     }
-                    srcs.push((
-                        src,
-                        relative_dest,
-                        dest_entry.map_dir(|d| d.as_immutable()),
-                        *executable_bit_override,
-                    ));
                 }
                 CopyMode::Symlink => {
                     builder.add_symlinked(value, src, temp_dest.as_ref())?;
@@ -368,68 +365,45 @@ impl Action for AssembledDirAction {
             }
             .as_ref(),
         )?;
-        let materializer = ctx.materializer();
-        let execution_kind = if materializer.is_disk_state() {
-            // The output's structure is in its value; copies of buck-out content are nothing to
-            // the core and symlinks copy nothing. Copied source files are not known to be in the
-            // CAS, and the probe a `copy` makes asks about them a file at a time: the files are
-            // action inputs the CAS usually has, while the directory assembled here is in the CAS
-            // only if some action uploaded it in this exact shape. The files the CAS lacks are
-            // made under their own paths, or uploaded, as a write's misses are; the rest is CAS
-            // content.
-            let files: Vec<SourceFile> = source_files
-                .iter()
-                .map(|(src, _, metadata, _)| (src.clone(), metadata.dupe()))
-                .collect();
-            let probed = if files.is_empty() {
-                None
-            } else {
-                cas_probe::missing(ctx, &files).await
-            };
-            let (uploadable, to_make): (bool, Vec<usize>) = match &probed {
-                Some((_, missing)) => (true, missing.clone()),
-                None => (false, (0..source_files.len()).collect()),
-            };
-            let copies: Vec<SourceCopy> = to_make
-                .into_iter()
-                .map(|i| {
-                    let (src, path, metadata, executable_bit_override) = &source_files[i];
-                    SourceCopy {
-                        src: src.clone(),
-                        dest: actual_output.join(path),
-                        value: ArtifactValue::file(metadata.dupe()),
-                        executable_bit_override: *executable_bit_override,
-                    }
-                })
-                .collect();
-            if copies.is_empty() {
-                if probed.is_some() {
-                    ActionExecutionKind::Deferred
-                } else {
-                    ActionExecutionKind::Simple
+        // The output's structure is in its value; the content of copied build artifacts is the
+        // store's or the CAS's already, and symlinks copy nothing. Copied source files are not
+        // known to be in the CAS, and the probe asks about them a file at a time: the files are
+        // action inputs the CAS usually has, while the directory assembled here is in the CAS
+        // only if some action uploaded it in this exact shape. The files the CAS lacks are made
+        // under their own paths, or uploaded, as a write's misses are.
+        let files: Vec<SourceFile> = source_files
+            .iter()
+            .map(|(src, _, metadata, _)| (src.clone(), metadata.dupe()))
+            .collect();
+        let probed = if files.is_empty() {
+            None
+        } else {
+            cas_probe::missing(ctx, &files).await
+        };
+        let (uploadable, to_make): (bool, Vec<usize>) = match &probed {
+            Some(missing) => (true, missing.clone()),
+            None => (false, (0..source_files.len()).collect()),
+        };
+        let copies: Vec<SourceCopy> = to_make
+            .into_iter()
+            .map(|i| {
+                let (src, path, metadata, executable_bit_override) = &source_files[i];
+                SourceCopy {
+                    src: src.clone(),
+                    dest: actual_output.join(path),
+                    value: ArtifactValue::file(metadata.dupe()),
+                    executable_bit_override: *executable_bit_override,
                 }
+            })
+            .collect();
+        let execution_kind = if copies.is_empty() {
+            if probed.is_some() {
+                ActionExecutionKind::Deferred
             } else {
-                produce::produce_copies(ctx, copies, uploadable).await?
+                ActionExecutionKind::Simple
             }
         } else {
-            // The deferred core is declared the copy, made when something needs the directory.
-            let srcs = srcs
-                .into_iter()
-                .map(
-                    |(src, relative_dest, dest_entry, executable_bit_override)| {
-                        CopiedArtifact::new(
-                            src,
-                            actual_output.join(relative_dest),
-                            dest_entry,
-                            executable_bit_override,
-                        )
-                    },
-                )
-                .collect_vec();
-            materializer
-                .declare_copy(actual_output, value.dupe(), srcs)
-                .await?;
-            ActionExecutionKind::Simple
+            produce::produce_copies(ctx, copies, uploadable).await?
         };
         Ok((
             ActionOutputs::from_single(self.output().get_path().dupe(), value),

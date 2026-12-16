@@ -60,7 +60,6 @@ use buck2_hash::BuckMutInsertionSet;
 use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
 use buck2_settings::dice::HasInvocationBuckSettings;
-use buck2_sketches::DependencyGraphSketch;
 use buck2_wrapper_common::invocation_id::TraceId;
 use derivative::Derivative;
 use dice::DiceComputations;
@@ -88,7 +87,6 @@ use crate::build::detailed_aggregated_metrics::types::ArtifactPathSketchResult;
 use crate::build::detailed_aggregated_metrics::types::DetailedAggregatedMetrics;
 use crate::build::detailed_aggregated_metrics::types::TopLevelTargetAggregatedData;
 use crate::build::graph_properties::GraphPropertiesOptions;
-use crate::build::sketch_impl::DEFAULT_SKETCH_VERSION;
 use crate::build::sketch_impl::VersionedSketcher;
 use crate::bxl::types::BxlFunctionLabel;
 
@@ -337,8 +335,7 @@ pub struct BuildReportCollector<'a> {
     exclude_action_error_diagnostics: bool,
     truncate_error_content: bool,
     graph_properties_opts: GraphPropertiesOptions,
-    total_configured_graph_sketch:
-        Option<VersionedSketcher<ConfiguredTargetLabel, DependencyGraphSketch>>,
+    total_configured_graph_sketch: Option<VersionedSketcher<ConfiguredTargetLabel>>,
     /// Set on every streaming line, never on the final report. Entries not in it read
     /// `IN_PROGRESS` rather than `SUCCESS`.
     finished_builds: Option<&'a FinishedBuilds>,
@@ -389,7 +386,7 @@ impl<'a> BuildReportCollector<'a> {
             truncate_error_content,
             graph_properties_opts,
             total_configured_graph_sketch: if graph_properties_opts.total_configured_graph_sketch {
-                Some(DEFAULT_SKETCH_VERSION.create_sketcher())
+                Some(VersionedSketcher::new())
             } else {
                 None
             },
@@ -934,7 +931,7 @@ impl<'a> BuildReportCollector<'a> {
                     }
 
                     if let Some(sketcher) = self.total_configured_graph_sketch.as_mut() {
-                        sketcher.merge(configured_graph_sketch)?;
+                        sketcher.merge(configured_graph_sketch);
                     }
                 }
 

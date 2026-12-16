@@ -29,6 +29,7 @@ use parking_lot::Mutex;
 #[derive(Debug, PartialEq)]
 enum KeyType {
     DoesNotReadOpaque,
+    ReadsOpaque,
     IsOpaque,
 }
 
@@ -62,6 +63,22 @@ struct IsOpaque;
 )]
 #[pagable_typetag(DiceKeyDyn)]
 struct DoesNotReadOpaque;
+
+/// Key which computes the opaque value and reads it.
+#[derive(
+    Debug,
+    derive_more::Display,
+    Copy,
+    Clone,
+    Dupe,
+    Eq,
+    PartialEq,
+    Hash,
+    Allocative,
+    Pagable
+)]
+#[pagable_typetag(DiceKeyDyn)]
+struct ReadsOpaque;
 
 /// Record computations, for test.
 struct ComputationsTracker {
@@ -127,6 +144,83 @@ impl Key for DoesNotReadOpaque {
     }
 }
 
+#[async_trait]
+impl Key for ReadsOpaque {
+    type Value = Arc<String>;
+
+    fn value_serialize() -> impl dice::ValueSerialize<Value = Self::Value> {
+        dice::NoValueSerialize::<Self::Value>::new()
+    }
+    async fn compute(
+        &self,
+        ctx: &mut DiceComputations,
+        _cancellations: &CancellationContext,
+    ) -> Self::Value {
+        ctx.global_data()
+            .get::<Arc<Mutex<ComputationsTracker>>>()
+            .unwrap()
+            .lock()
+            .computations
+            .push(KeyType::ReadsOpaque);
+
+        let opaque = ctx.compute_opaque(&IsOpaque).await.unwrap();
+        ctx.opaque_into_value(opaque).unwrap().dupe()
+    }
+
+    fn equality_behavior() -> EqualityBehavior<Self::Value> {
+        EqualityBehavior::Compare(|x, y| x == y)
+    }
+}
+
+fn transaction_data(number: i32) -> UserComputationData {
+    let mut dice_data = DiceData::new();
+    dice_data.set(number);
+    UserComputationData {
+        data: dice_data,
+        ..Default::default()
+    }
+}
+
+/// A key that reads the opaque value it computed depends on the opaque key.
+#[tokio::test]
+async fn key_reads_opaque() -> anyhow::Result<()> {
+    let tracker = Arc::new(Mutex::new(ComputationsTracker {
+        computations: Vec::new(),
+    }));
+
+    let dice = {
+        let mut builder = Dice::builder();
+        builder.set(tracker.dupe());
+        builder.build(DetectCycles::Enabled)
+    };
+    let root = dice.new_root().await;
+
+    let mut ctx = dice.updater_with_data(root, transaction_data(17));
+    assert_eq!(
+        "17",
+        &**ctx.existing_state().await.compute(&ReadsOpaque).await?
+    );
+    assert_eq!(
+        vec![KeyType::ReadsOpaque, KeyType::IsOpaque],
+        tracker.lock().computations
+    );
+
+    ctx.changed([IsOpaque])?;
+    let ctx = ctx.commit_with_data(transaction_data(18)).await;
+
+    tracker.lock().computations.clear();
+
+    // The opaque key is computed to find out whether what `ReadsOpaque` read has changed, and
+    // it has.
+    assert_eq!("18", &**ctx.compute(&ReadsOpaque).await?);
+    assert_eq!(
+        vec![KeyType::IsOpaque, KeyType::ReadsOpaque],
+        tracker.lock().computations
+    );
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn key_does_not_read_opaque() -> anyhow::Result<()> {
     let tracker = Arc::new(Mutex::new(ComputationsTracker {
@@ -142,15 +236,7 @@ async fn key_does_not_read_opaque() -> anyhow::Result<()> {
 
     // Part 1: compute key which requests on opaque key, but does not use it.
 
-    let mut dice_data = DiceData::new();
-    dice_data.set(17);
-    let mut ctx = dice.updater_with_data(
-        root,
-        UserComputationData {
-            data: dice_data,
-            ..Default::default()
-        },
-    );
+    let mut ctx = dice.updater_with_data(root, transaction_data(17));
 
     // Both keys are computed.
     assert_eq!(

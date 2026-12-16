@@ -81,6 +81,7 @@ use crate::configuration::resolved::MatchedConfigurationSettingKeysWithCfg;
 use crate::nodes::attributes::DEPS;
 use crate::nodes::attributes::EXECUTION_GROUP_PLATFORMS;
 use crate::nodes::attributes::EXECUTION_PLATFORM;
+use crate::nodes::attributes::INPUTS;
 use crate::nodes::attributes::ONCALL;
 use crate::nodes::attributes::PACKAGE;
 use crate::nodes::attributes::PLUGINS;
@@ -852,6 +853,11 @@ impl<'a> ConfiguredTargetNodeBodyRef<'a> {
                     })
                     .collect(),
             )),
+            INPUTS => Some(ConfiguredAttr::List(
+                self.inputs()
+                    .map(|p| ConfiguredAttr::String(StringLiteral(ArcStr::from(p.to_string()))))
+                    .collect(),
+            )),
             PACKAGE => Some(ConfiguredAttr::String(StringLiteral(ArcStr::from(
                 self.buildfile_path().to_string(),
             )))),
@@ -896,9 +902,22 @@ impl<'a> ConfiguredTargetNodeBodyRef<'a> {
     }
 
     pub fn special_attrs(self) -> impl Iterator<Item = (&'a str, ConfiguredAttr)> {
+        self.filter_special_attrs(|_| true)
+    }
+
+    /// Like [`special_attrs`](Self::special_attrs), but only builds the attributes whose name
+    /// passes `filter`.
+    pub(crate) fn filter_special_attrs(
+        self,
+        filter: impl Fn(&str) -> bool,
+    ) -> impl Iterator<Item = (&'a str, ConfiguredAttr)> {
+        let execution_group_platforms = filter(EXECUTION_GROUP_PLATFORMS)
+            .then(|| self.execution_group_platforms_as_attr())
+            .flatten();
         [
             TYPE,
             DEPS,
+            INPUTS,
             PACKAGE,
             ONCALL,
             TARGET_CONFIGURATION,
@@ -906,6 +925,7 @@ impl<'a> ConfiguredTargetNodeBodyRef<'a> {
             PLUGINS,
         ]
         .into_iter()
+        .filter(move |key| filter(key))
         .map(move |key| {
             (
                 key,
@@ -913,10 +933,7 @@ impl<'a> ConfiguredTargetNodeBodyRef<'a> {
                 self.special_attr_or_none(key).unwrap(),
             )
         })
-        .chain(
-            self.execution_group_platforms_as_attr()
-                .map(|v| (EXECUTION_GROUP_PLATFORMS, v)),
-        )
+        .chain(execution_group_platforms.map(|v| (EXECUTION_GROUP_PLATFORMS, v)))
     }
 
     /// Not implemented via [`Self::filter_attrs`]: the trivial filter would
@@ -991,21 +1008,12 @@ impl<'a> ConfiguredTargetNodeBodyRef<'a> {
         match coerced {
             Some(attr) => match attr.value.kind() {
                 CoercedAttrRefKind::String(v) | CoercedAttrRefKind::EnumVariant(v) => filter(v),
-                CoercedAttrRefKind::List(values)
-                    if values.iter().all(|v| {
-                        matches!(
-                            v.kind(),
-                            CoercedAttrRefKind::String(_) | CoercedAttrRefKind::EnumVariant(_)
-                        )
-                    }) =>
-                {
-                    attr.value.any_matches(filter)
-                }
-                _ => attr
-                    .configure(&self.attr_configuration_context())
-                    .expect_compatible("checked attr configuration in constructor")
-                    .value
-                    .any_matches(filter),
+                _ => attr.value.matches_configured(
+                    attr.attr.coercer(),
+                    &self.attr_configuration_context(),
+                    Some(attr.name),
+                    filter,
+                ),
             },
             None => match self.special_attr_or_none(key) {
                 Some(attr) => attr.any_matches(filter),

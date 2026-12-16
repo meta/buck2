@@ -36,6 +36,7 @@ XPluginsPluginUsageInfo = provider(
     fields = {
         "target": provider_field(Label),
         "usage_info": provider_field(Artifact),
+        "validate_definitions": provider_field(bool, default = False),
     }
 )
 

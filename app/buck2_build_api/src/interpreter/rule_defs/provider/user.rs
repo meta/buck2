@@ -11,7 +11,6 @@
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
-use std::hash::Hash;
 use std::sync::Arc;
 
 use allocative::Allocative;
@@ -32,13 +31,13 @@ use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
 use starlark::values::Value;
-use starlark::values::ValueTyped;
 use starlark::values::starlark_value;
 
 use crate::interpreter::rule_defs::provider::ProviderLike;
 use crate::interpreter::rule_defs::provider::StarlarkProvider;
 use crate::interpreter::rule_defs::provider::callable::UserProviderCallableData;
 use crate::interpreter::rule_defs::provider::callable::UserProviderCallableDataValue;
+use crate::interpreter::rule_defs::provider::write_provider_hash;
 
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = Input)]
@@ -103,28 +102,32 @@ impl<'v> Display for UserProvider<'v> {
 
 #[starlark_value(type = "Provider")]
 impl<'v> StarlarkValue<'v> for UserProvider<'v> {
-    fn dir_attr(&self) -> Vec<String> {
-        self.callable_data().fields.keys().cloned().collect()
+    fn dir_attr(this: &Self) -> Vec<String> {
+        this.callable_data().fields.keys().cloned().collect()
     }
 
-    fn get_attr(&self, attribute: &str, _heap: Heap<'v>) -> Option<Value<'v>> {
-        self.field(Hashed::new(attribute))
+    fn type_instance_id(this: &Self) -> Option<starlark::values::typing::TypeInstanceId> {
+        Some(this.callable_data().ty_provider_type_instance_id)
     }
 
-    fn get_attr_hashed(&self, attribute: Hashed<&str>, _heap: Heap<'v>) -> Option<Value<'v>> {
-        self.field(attribute)
+    fn get_attr(this: &Self, attribute: &str, _heap: Heap<'v>) -> Option<Value<'v>> {
+        this.field(Hashed::new(attribute))
     }
 
-    fn equals(&self, other: &Self) -> starlark::Result<bool> {
-        if self.callable_data().provider_id != other.callable_data().provider_id {
+    fn get_attr_hashed(this: &Self, attribute: Hashed<&str>, _heap: Heap<'v>) -> Option<Value<'v>> {
+        this.field(attribute)
+    }
+
+    fn equals(this: &Self, other: &Self) -> starlark::Result<bool> {
+        if this.callable_data().provider_id != other.callable_data().provider_id {
             return Ok(false);
         }
-        if self.attributes.len() != other.attributes.len() {
+        if this.attributes.len() != other.attributes.len() {
             // If provider ids are equal, then providers point to the same provider callable,
             // and lengths should be equal. So this code is unreachable.
             return Ok(false);
         }
-        for ((k1, v1), (k2, v2)) in self.iter_items().zip(other.iter_items()) {
+        for ((k1, v1), (k2, v2)) in this.iter_items().zip(other.iter_items()) {
             if k1 != k2 {
                 // If provider ids are equal, then providers point to the same provider callable,
                 // and keys should be equal. So this code is unreachable.
@@ -137,18 +140,13 @@ impl<'v> StarlarkValue<'v> for UserProvider<'v> {
         Ok(true)
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) -> starlark::Result<()> {
-        self.callable_data().provider_id.hash(hasher);
-        for (k, v) in self.iter_items() {
-            k.hash(hasher);
-            v.write_hash(hasher)?;
-        }
-        Ok(())
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) -> starlark::Result<()> {
+        write_provider_hash(&this.callable_data().provider_id, this.iter_items(), hasher)
     }
 
     #[starlark(implements = StarlarkProvider)]
-    fn provider(this: ValueTyped<'v, Self>) -> &'v dyn ProviderLike<'v> {
-        this.as_ref()
+    fn provider(this: &Self) -> &'v dyn ProviderLike<'v> {
+        this
     }
 }
 

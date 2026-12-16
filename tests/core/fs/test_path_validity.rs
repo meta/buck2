@@ -15,8 +15,6 @@ use buck2_e2e::golden::sanitize_stderr;
 use buck2_e2e::prelude::*;
 use buck2_e2e::utils::is_open_source;
 
-const SHOW_IGNORED_READS: (&str, &str) = ("BUCK2_SHOW_SOFT_ERRORS", "only=path_check_ignored_read");
-
 const CP_DEFS: &str = concat!(
     "def _impl(ctx):\n",
     "    return [DefaultInfo(default_output = ctx.actions.copy_file(\"out\", ctx.attrs.src))]\n",
@@ -132,81 +130,65 @@ async fn test_target_pattern_ignored(buck: &Buck) {
     );
 }
 
-#[buck_test(allow_soft_errors = true)]
+#[buck_test]
 async fn test_source_ignored(buck: &Buck) -> anyhow::Result<()> {
-    // Ignored source files named explicitly are read, with a soft error saying
-    // why the read will be refused.
+    // An ignored file is not read when a target names it as a source, whether it matches a
+    // pattern itself or is under a directory that does.
     fs::write(buck.cwd().join("ignored_src"), "HELLO\n")?;
     fs::write(buck.cwd().join("defs.bzl"), CP_DEFS)?;
     fs::write(
         buck.cwd().join("TARGETS.fixture"),
-        "load(\":defs.bzl\", \"cp\")\ncp(name = \"cp\", src = \"ignored_src\")\n",
+        concat!(
+            "load(\":defs.bzl\", \"cp\")\n",
+            "cp(name = \"matches\", src = \"ignored_src\")\n",
+            "cp(name = \"under\", src = \"ignored/inside/TARGETS.fixture\")\n",
+        ),
     )?;
-    let build = buck
-        .build(&["//:cp"])
-        .env(SHOW_IGNORED_READS.0, SHOW_IGNORED_READS.1);
-    // Open source buck2 does not load a package with a source that is ignored.
-    if is_open_source() {
-        build.await.expect_failure().assert_stderr_matches(
-            "Source file `ignored_src` does not exist as a member of package `root//`",
-        );
-        return Ok(());
+    for (target, why) in [
+        (
+            "//:matches",
+            "File `ignored_src` is ignored (`project.ignore` contains `ignored*`)",
+        ),
+        (
+            "//:under",
+            "File `ignored/inside/TARGETS.fixture` is ignored (`ignored` is ignored, \
+             `project.ignore` contains `ignored*`)",
+        ),
+    ] {
+        let res = buck.build(&[target]).await.expect_failure();
+        // Open source buck2 does not load a package with a source that is ignored.
+        let expected = if is_open_source() {
+            "does not exist as a member of package `root//`"
+        } else {
+            why
+        };
+        assert!(res.stderr.contains(expected), "{}", res.stderr);
     }
-    let res = build.await?;
-    assert!(
-        res.stderr
-            .contains("`ignored_src` matches the `project.ignore` pattern `ignored*`"),
-        "{}",
-        res.stderr
-    );
-    assert!(
-        res.stderr
-            .contains("reading ignored files will become an error"),
-        "{}",
-        res.stderr
-    );
     Ok(())
 }
 
 #[buck_test(allow_soft_errors = true)]
-async fn test_source_ignored_behind_symlink(buck: &Buck) -> anyhow::Result<()> {
-    // One report, naming the symlink, for an ignored source reached through it.
-    fs::create_dir(buck.cwd().join("real"))?;
-    fs::write(buck.cwd().join("real").join("f"), "HELLO\n")?;
-    fs::create_dir(buck.cwd().join("ignored_dir"))?;
-    symlink(
-        Path::new("..").join("real"),
-        buck.cwd().join("ignored_dir").join("link"),
-    )?;
-    fs::write(buck.cwd().join("defs.bzl"), CP_DEFS)?;
-    fs::write(
-        buck.cwd().join("TARGETS.fixture"),
-        "load(\":defs.bzl\", \"cp\")\ncp(name = \"cp\", src = \"ignored_dir/link/f\")\n",
-    )?;
-    let build = buck
-        .build(&["//:cp"])
-        .env(SHOW_IGNORED_READS.0, SHOW_IGNORED_READS.1);
-    if is_open_source() {
-        build.await.expect_failure().assert_stderr_matches(
-            "Source file `ignored_dir/link/f` does not exist as a member of package `root//`",
-        );
-        return Ok(());
+async fn test_owner_ignored(buck: &Buck) -> anyhow::Result<()> {
+    // Nothing owns an ignored path, whether it matches a pattern itself or is under a
+    // directory that does. It is an invalid path to ask about, like one that does not exist.
+    fs::write(buck.cwd().join("ignored_src"), "")?;
+    for (path, why) in [
+        (
+            "ignored_src",
+            "File `ignored_src` is ignored (`project.ignore` contains `ignored*`)",
+        ),
+        (
+            "ignored/inside/TARGETS.fixture",
+            "File `ignored/inside/TARGETS.fixture` is ignored (`ignored` is ignored, \
+             `project.ignore` contains `ignored*`)",
+        ),
+    ] {
+        let res = buck.uquery(&["owner(%s)", path]).await?;
+        assert_eq!(res.stdout, "", "{path}");
+        let log = buck.log(&["show"]).await?.stdout;
+        assert!(log.contains("owner_invalid_path"), "{path}");
+        assert!(log.contains(why), "{path}");
     }
-    let res = build.await?;
-    assert_eq!(
-        res.stderr
-            .matches("matches the `project.ignore` pattern")
-            .count(),
-        1,
-        "{}",
-        res.stderr
-    );
-    assert!(
-        res.stderr
-            .contains("`ignored_dir/link` is under `ignored_dir`"),
-        "{}",
-        res.stderr
-    );
     Ok(())
 }
 

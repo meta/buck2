@@ -3,3 +3,5 @@ enable_paging = true
 page_out_on_idle = true
 # Relax the disk-headroom gate so idle page-out always fires in the test.
 page_out_min_free_disk_gb = 0
+# The tests page on whatever volume their temporary directory is on.
+page_on_remote_volume = true

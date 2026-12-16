@@ -9,7 +9,7 @@
 load("@prelude//android/tools:jdk_system_image.bzl", "jdk_system_image")
 load("@prelude//nodejs:nodejs_toolchain.bzl", "system_nodejs_toolchain")
 load("@prelude//tests:test_toolchain.bzl", "noop_test_toolchain")
-load("@prelude//toolchains:android.bzl", "android_sdk_tools", "system_android_aidl_toolchain", "system_android_toolchain")
+load("@prelude//toolchains:android.bzl", "android_ndk_cxx_toolchain_attrs", "android_sdk_tools", "system_android_aidl_toolchain", "system_android_toolchain")
 load("@prelude//toolchains:cxx.bzl", "system_cxx_toolchain")
 load("@prelude//toolchains:dex.bzl", "system_dex_toolchain", "system_noop_dex_toolchain")
 load("@prelude//toolchains:erlang.bzl", "system_erlang_toolchain")
@@ -23,6 +23,7 @@ load(
     "system_java_lib",
     "system_java_tool",
     "system_prebuilt_jar_bootstrap_toolchain",
+    "system_prebuilt_jar_toolchain",
 )
 load("@prelude//toolchains:kotlin.bzl", "kotlincd_toolchain", "system_kotlin_bootstrap_toolchain")
 load("@prelude//toolchains:ocaml.bzl", "system_ocaml_toolchain")
@@ -82,14 +83,17 @@ def system_demo_toolchains():
         visibility = ["PUBLIC"],
     )
 
-    system_cxx_toolchain(
-        name = "cxx",
-        visibility = ["PUBLIC"],
-    )
+    # With `[android] ndk_path`, C and C++ code for Android apps builds with the NDK.
+    android_ndk_path = read_root_config("android", "ndk_path", None)
+    cxx_attrs = android_ndk_cxx_toolchain_attrs(android_ndk_path) if android_ndk_path else {}
+    system_cxx_toolchain(name = "cxx", visibility = ["PUBLIC"], **cxx_attrs)
 
+    # `[android] core_library_desugaring = true` lets Android apps call `java.*` APIs newer than
+    # their min SDK.
     system_dex_toolchain(
         name = "dex",
         android_sdk_tools_target = ":android_sdk_tools",
+        core_library_desugaring = read_root_config("android", "core_library_desugaring", "false") == "true",
         visibility = ["PUBLIC"],
     )
 
@@ -169,44 +173,27 @@ def system_demo_toolchains():
         ],
     )
 
-    java_home = read_root_config("java", "java_home", "/usr/local/java-runtime/impl/17")
-    system_java_tool(
-        name = "java_tool",
-        tool_name = java_home + "/bin/java",
-        visibility = ["PUBLIC"],
-    )
-
-    system_java_tool(
-        name = "javac_tool",
-        tool_name = java_home + "/bin/javac",
-        visibility = ["PUBLIC"],
-    )
-
-    system_java_tool(
-        name = "jar_tool",
-        tool_name = java_home + "/bin/jar",
-        visibility = ["PUBLIC"],
-    )
-
-    system_java_tool(
-        name = "jlink_tool",
-        tool_name = java_home + "/bin/jlink",
-        visibility = ["PUBLIC"],
-    )
-
-    system_java_tool(
-        name = "jmod_tool",
-        tool_name = java_home + "/bin/jmod",
-        visibility = ["PUBLIC"],
-    )
+    # The JDK in `[java] java_home`, else the one whose `java` is on `PATH`.
+    java_home = read_root_config("java", "java_home", None)
+    for tool in ["java", "javac", "jar", "jlink", "jmod"]:
+        system_java_tool(
+            name = tool + "_tool",
+            tool_name = java_home + "/bin/" + tool if java_home else tool,
+            java_home = java_home,
+            java_version = read_root_config("java", "buck2_java_version", "21"),
+            visibility = ["PUBLIC"],
+        )
 
     system_java_lib(
         name = "jrt_fs_jar",
-        jar = java_home + "/lib/jrt-fs.jar",
+        jar = java_home + "/lib/jrt-fs.jar" if java_home else None,
     )
 
     kotlincd_toolchain(
         name = "kotlin",
+        # KSP resolves JDK types, such as `java.lang.String` in Java class files, from this JDK.
+        # Android targets resolve them from `android.jar`.
+        java_binary_for_kotlincd = ":java_tool",
         visibility = ["PUBLIC"],
     )
 
@@ -225,8 +212,7 @@ def system_demo_toolchains():
         visibility = ["PUBLIC"],
     )
 
-    # TODO(ianc) Make this not a bootstrap toolchain
-    system_prebuilt_jar_bootstrap_toolchain(
+    system_prebuilt_jar_toolchain(
         name = "prebuilt_jar",
         java = ":java_tool",
         visibility = ["PUBLIC"],
@@ -234,6 +220,7 @@ def system_demo_toolchains():
 
     system_prebuilt_jar_bootstrap_toolchain(
         name = "prebuilt_jar_bootstrap",
+        generate_snapshot = True,
         java = ":java_tool",
         visibility = ["PUBLIC"],
     )

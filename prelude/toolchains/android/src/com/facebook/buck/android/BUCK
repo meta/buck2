@@ -68,6 +68,7 @@ MANIFEST_UTILS_SRCS = [
 buck_java_binary(
     name = "manifest_utils_binary",
     main_class = "com.facebook.buck.android.AndroidManifestReaderExecutableMain",
+    short_lived = True,
     visibility = [
         "PUBLIC",
     ],

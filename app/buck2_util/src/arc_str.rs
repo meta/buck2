@@ -20,6 +20,7 @@ pub use crate::arc_str::fat::ArcStr;
 pub use crate::arc_str::packed::PackedStr;
 pub use crate::arc_str::packed::PackedStringSlice;
 pub use crate::arc_str::packed::PackedStringSliceBuilder;
+pub use crate::arc_str::packed::sorted_prefix_range;
 pub use crate::arc_str::slice::ArcSlice;
 pub use crate::arc_str::string_like::ArcS;
 pub use crate::arc_str::string_like::StringInside;

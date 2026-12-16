@@ -1,0 +1,3 @@
+load("//:late.bzl", "late_value")
+
+late_value(name = "value")

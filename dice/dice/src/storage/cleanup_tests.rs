@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -176,6 +177,10 @@ impl PagableStorage for CacheRetainingStorage {
         self.inner.flush()
     }
 
+    fn flush_within(&self, timeout: Duration) {
+        self.inner.flush_within(timeout)
+    }
+
     fn release_memory(&self) {
         self.release_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.release_memory();
@@ -274,6 +279,8 @@ async fn backend_cleanup_bytes_are_counted_once_after_evicting_backed_values() -
             evictions: 1,
             values_evicted: 3,
             bytes_evicted: Some(12288),
+            values_first_evicted: 3,
+            bytes_first_evicted: Some(12288),
         },
         "backend cache bytes must not add graph values or eviction passes",
     );
@@ -289,6 +296,8 @@ async fn backend_cleanup_bytes_are_counted_once_after_evicting_backed_values() -
             evictions: 1,
             values_evicted: 0,
             bytes_evicted: Some(0),
+            values_first_evicted: 0,
+            bytes_first_evicted: Some(0),
         },
     );
     assert_eq!(backend.dropped_payloads(), 2);

@@ -10,6 +10,7 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use buck2_e2e::prelude::*;
 use buck2_e2e::utils::filter_events;
@@ -39,9 +40,28 @@ fn find_files(dir: &Path, name: &str, found: &mut Vec<PathBuf>) -> std::io::Resu
     Ok(())
 }
 
-// Running a test more than once reuses its key in the critical path graph, which is the
-// `critical_path_duplicate_key` soft error.
-#[buck_test(allow_soft_errors = true, meta_only = "remote execution")]
+/// Finds files in the output trees the runner reads, not the separate execution trees in v2.
+fn find_runner_outputs(buck: &Buck, name: &str) -> std::io::Result<Vec<PathBuf>> {
+    let test_root = buck.cwd().join("buck-out").join("v2").join("test");
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(test_root)? {
+        let entry = entry?;
+        let dir_name = entry.file_name();
+        let Some(dir_name) = dir_name.to_str() else {
+            continue;
+        };
+        let runner_root = matches!(
+            dir_name.strip_prefix('s').and_then(|name| name.split_once('-')),
+            Some((slot, "discovery" | "execution")) if slot.parse::<usize>().is_ok()
+        );
+        if runner_root && entry.file_type()?.is_dir() {
+            find_files(&entry.path(), name, &mut paths)?;
+        }
+    }
+    Ok(paths)
+}
+
+#[buck_test(meta_only = "remote execution")]
 async fn test_stable_action_digest_with_deterministic_paths(buck: &Buck) -> anyhow::Result<()> {
     let args = [
         "-c",
@@ -85,9 +105,7 @@ async fn test_stable_action_digest_with_deterministic_paths(buck: &Buck) -> anyh
     Ok(())
 }
 
-// Running a test more than once reuses its key in the critical path graph, which is the
-// `critical_path_duplicate_key` soft error.
-#[buck_test(allow_soft_errors = true, meta_only = "tpx")]
+#[buck_test(meta_only = "tpx")]
 async fn test_stress_runs_have_different_action_digests(buck: &Buck) -> anyhow::Result<()> {
     buck.test(&[
         "-c",
@@ -151,9 +169,7 @@ async fn test_remote_test_execution_cached(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-// Running a test more than once reuses its key in the critical path graph, which is the
-// `critical_path_duplicate_key` soft error.
-#[buck_test(allow_soft_errors = true, meta_only = "tpx")]
+#[buck_test(meta_only = "tpx")]
 async fn test_remote_test_execution_not_cached_for_stress_runs(buck: &Buck) -> anyhow::Result<()> {
     let args = [
         "-c",
@@ -307,9 +323,7 @@ async fn test_local_test_execution_not_uploaded_without_network_isolation(
     Ok(())
 }
 
-// Running a test more than once reuses its key in the critical path graph, which is the
-// `critical_path_duplicate_key` soft error.
-#[buck_test(allow_soft_errors = true, meta_only = "remote execution")]
+#[buck_test(meta_only = "remote execution")]
 async fn test_remote_test_execution_not_cached_with_no_remote_cache(
     buck: &Buck,
 ) -> anyhow::Result<()> {
@@ -383,13 +397,7 @@ async fn test_outputs_of_a_local_run_are_on_disk(buck: &Buck) -> anyhow::Result<
         "//:writes_output",
     ])
     .await?;
-    let mut paths = Vec::new();
-    find_files(
-        &buck.cwd().join("buck-out").join("v2").join("test"),
-        "written_by_test",
-        &mut paths,
-    )?;
-    let mut written = paths
+    let mut written = find_runner_outputs(buck, "written_by_test")?
         .iter()
         .map(std::fs::read_to_string)
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -402,13 +410,7 @@ const CODING_AGENT_METADATA: &str = "CODING_AGENT_METADATA";
 
 /// Takes the `CODING_AGENT_METADATA` values that local test runs recorded since the last call.
 fn take_recorded_coding_agent_metadata(buck: &Buck) -> anyhow::Result<Vec<String>> {
-    let mut paths = Vec::new();
-    find_files(
-        &buck.cwd().join("buck-out").join("v2").join("test"),
-        "coding_agent_metadata",
-        &mut paths,
-    )?;
-    let mut recorded = paths
+    let mut recorded = find_runner_outputs(buck, "coding_agent_metadata")?
         .iter()
         .map(|path| {
             let value = std::fs::read_to_string(path)?;
@@ -494,5 +496,110 @@ async fn test_test_env_overrides_the_clients_coding_agent_metadata(
     .env(CODING_AGENT_METADATA, "id=agent,session_id=first")
     .await?;
     assert_eq!(take_recorded_coding_agent_metadata(buck)?, ["id=rule"]);
+    Ok(())
+}
+
+/// Verifies that two concurrent `buck2 test` commands on one daemon targeting overlapping tests
+/// with different outputs both complete cleanly without deadlocking. A deterministic barrier
+/// runner completes session 1's `concurrent_a` and session 2's `concurrent_b` before either
+/// session executes the other target. Under Materializer v2, each `TestSession` materializes its
+/// runner-visible outputs into a session-scoped slot path, preventing cross-session `ReadLease`
+/// AB-BA cycles and keeping each session's outputs isolated from peer runs.
+#[buck_test(env = [("BUCK2_TEST_TPX_USE_TCP", "true")])]
+async fn test_concurrent_test_sessions_with_overlapping_targets(buck: &Buck) -> anyhow::Result<()> {
+    let mut buck = buck.clone();
+    let runner = std::env::var("TEST_BARRIER_RUNNER")
+        .map_err(|e| anyhow::anyhow!("`TEST_BARRIER_RUNNER` is not set: {e}"))?;
+    let runner = std::env::current_dir()?.join(runner);
+    buck.set_env("BUCK2_TPX", runner);
+
+    // Start the daemon and build both targets before launching the two concurrent test commands.
+    buck.build(&["//:concurrent_a", "//:concurrent_b"]).await?;
+
+    let barrier_dir = buck.cwd().join("barrier");
+    tokio::fs::create_dir_all(&barrier_dir).await?;
+    let barrier_arg = barrier_dir.to_string_lossy().into_owned();
+
+    let args1 = [
+        "-c",
+        "test.local_enabled=true",
+        "-c",
+        "test.remote_enabled=false",
+        "//:concurrent_a",
+        "//:concurrent_b",
+        "--",
+        "--first",
+        "concurrent_a",
+        "--second",
+        "concurrent_b",
+        "--role",
+        "1",
+        "--peer-role",
+        "2",
+        "--barrier-dir",
+        &barrier_arg,
+        "--verify-first-output-isolated",
+    ];
+    let args2 = [
+        "-c",
+        "test.local_enabled=true",
+        "-c",
+        "test.remote_enabled=false",
+        "//:concurrent_a",
+        "//:concurrent_b",
+        "--",
+        "--first",
+        "concurrent_b",
+        "--second",
+        "concurrent_a",
+        "--role",
+        "2",
+        "--peer-role",
+        "1",
+        "--barrier-dir",
+        &barrier_arg,
+        "--verify-first-output-isolated",
+    ];
+
+    let cmd1 = buck.test(&args1).spawn();
+    let cmd2 = buck.test(&args2).spawn();
+
+    let (res1, res2) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(cmd1.wait(), cmd2.wait())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Concurrent buck2 test commands timed out"))?;
+    res1?;
+    res2?;
+    Ok(())
+}
+
+/// Turn off soft-error escalation (`BUCK2_HARD_ERROR`) so this test passes only on a real hard error.
+#[buck_test(meta_only = "tpx", allow_soft_errors = true, skip_for_os = ["windows"])]
+async fn test_escaping_symlink_in_test_output_fails(buck: &Buck) -> anyhow::Result<()> {
+    let output = buck
+        .test(&[
+            "-c",
+            "test.local_enabled=true",
+            "-c",
+            "test.remote_enabled=false",
+            "//:escaping_symlink_output",
+        ])
+        .await
+        .expect_failure();
+    let combined = format!("{}\n{}", output.stdout, output.stderr);
+    assert!(
+        combined.contains("escapes the output directory"),
+        "Expected escaping symlink error in output, got:\n{combined}"
+    );
+
+    buck.test(&[
+        "-c",
+        "test.local_enabled=true",
+        "-c",
+        "test.remote_enabled=false",
+        "//:internal_symlink_output",
+    ])
+    .await?;
     Ok(())
 }

@@ -31,11 +31,6 @@ use buck2_interpreter::load_module::InterpreterCalculation;
 use buck2_node::nodes::configured::ConfiguredTargetNode;
 use buck2_node::nodes::configured_frontend::ConfiguredTargetNodeCalculation;
 use buck2_node::nodes::frontend::TargetGraphCalculation;
-use buck2_sketches::ActionGraphSketch;
-use buck2_sketches::ArtifactCountSketch;
-use buck2_sketches::ArtifactSizeSketch;
-use buck2_sketches::DependencyGraphSketch;
-use buck2_sketches::MemoryUsageSketch;
 use dice::CancellationContext;
 use dice::DiceComputations;
 use dice::DiceKeyDyn;
@@ -55,7 +50,6 @@ use crate::artifact_groups::ArtifactGroupValues;
 use crate::artifact_groups::calculation::ArtifactGroupCalculation;
 use crate::build::BuildProviderType;
 use crate::build::graph_properties::ConfiguredGraphPropertiesValues;
-use crate::build::sketch_impl::DEFAULT_SKETCH_VERSION;
 use crate::build::sketch_impl::MergeableGraphSketch;
 use crate::build::sketch_impl::Sketcher;
 use crate::build::sketch_impl::VersionedSketcher;
@@ -73,8 +67,8 @@ use crate::deferred::calculation::OwnedDeferredHolder;
 pub fn compute_action_graph_sketch<'a>(
     root_artifacts: impl IntoIterator<Item = &'a ArtifactGroup>,
     state: &buck2_hash::BuckMutMap<DeferredHolderKey, OwnedDeferredHolder>,
-) -> buck2_error::Result<(bool, MergeableGraphSketch<ActionKey, ActionGraphSketch>)> {
-    let mut sketcher = DEFAULT_SKETCH_VERSION.create_sketcher();
+) -> buck2_error::Result<(bool, MergeableGraphSketch<ActionKey>)> {
+    let mut sketcher = VersionedSketcher::new();
     let complete = compute_action_graph_sketch_impl(root_artifacts, state, &mut sketcher)?;
     Ok((complete, sketcher.into_mergeable_graph_sketch()))
 }
@@ -102,12 +96,8 @@ pub fn compute_configured_graph_sketch(
     node: ConfiguredTargetNode,
     compute_sketch: bool,
 ) -> ConfiguredGraphPropertiesValues {
-    let mut sketcher: Option<VersionedSketcher<ConfiguredTargetLabel, DependencyGraphSketch>> =
-        if compute_sketch {
-            Some(DEFAULT_SKETCH_VERSION.create_sketcher())
-        } else {
-            None
-        };
+    let mut sketcher: Option<VersionedSketcher<ConfiguredTargetLabel>> =
+        compute_sketch.then(VersionedSketcher::new);
     let size = compute_configured_graph_sketch_impl(&node, &mut sketcher);
     ConfiguredGraphPropertiesValues {
         configured_graph_size: size as _,
@@ -138,14 +128,14 @@ fn compute_configured_graph_sketch_impl<'a>(
 }
 
 type AnalysisHeapSketches = (
-    Option<MergeableGraphSketch<StarlarkEvalKind, MemoryUsageSketch>>,
-    Option<MergeableGraphSketch<StarlarkEvalKind, MemoryUsageSketch>>,
+    Option<MergeableGraphSketch<StarlarkEvalKind>>,
+    Option<MergeableGraphSketch<StarlarkEvalKind>>,
 );
 
 /// Holds optional size and count sketches for artifact paths.
 pub(crate) struct ArtifactPathSketches {
-    pub(crate) size: Option<MergeableGraphSketch<ProjectRelativePathBuf, ArtifactSizeSketch>>,
-    pub(crate) count: Option<MergeableGraphSketch<ProjectRelativePathBuf, ArtifactCountSketch>>,
+    pub(crate) size: Option<MergeableGraphSketch<ProjectRelativePathBuf>>,
+    pub(crate) count: Option<MergeableGraphSketch<ProjectRelativePathBuf>>,
 }
 
 impl ArtifactPathSketches {
@@ -176,12 +166,8 @@ pub(crate) fn compute_artifact_path_sketches(
     }
     let builder = builder.finalize()?;
 
-    let mut size_sketcher = sketch_size.then(|| {
-        DEFAULT_SKETCH_VERSION.create_sketcher::<ProjectRelativePathBuf, ArtifactSizeSketch>()
-    });
-    let mut count_sketcher = sketch_count.then(|| {
-        DEFAULT_SKETCH_VERSION.create_sketcher::<ProjectRelativePathBuf, ArtifactCountSketch>()
-    });
+    let mut size_sketcher = sketch_size.then(VersionedSketcher::<ProjectRelativePathBuf>::new);
+    let mut count_sketcher = sketch_count.then(VersionedSketcher::<ProjectRelativePathBuf>::new);
 
     compute_artifact_path_sketches_impl(&builder, size_sketcher.as_mut(), count_sketcher.as_mut());
 
@@ -346,9 +332,7 @@ fn collect_transitive_packages(root: &ConfiguredTargetNode) -> BuckMutSet<Packag
 
 #[async_trait]
 impl Key for LoadGraphPropertiesKey {
-    type Value = buck2_error::Result<
-        MaybeCompatible<MergeableGraphSketch<StarlarkEvalKind, MemoryUsageSketch>>,
-    >;
+    type Value = buck2_error::Result<MaybeCompatible<MergeableGraphSketch<StarlarkEvalKind>>>;
 
     async fn compute(
         &self,
@@ -361,7 +345,7 @@ impl Key for LoadGraphPropertiesKey {
             .require_compatible()?;
 
         let packages = collect_transitive_packages(configured_node);
-        let mut sketcher = DEFAULT_SKETCH_VERSION.create_sketcher();
+        let mut sketcher = VersionedSketcher::new();
 
         let pkg_results = ctx
             .try_compute_join(packages.iter(), async |ctx, pkg| {
@@ -436,8 +420,8 @@ fn gather_heap_graph_sketch(
     compute_retained: bool,
     compute_peak: bool,
 ) -> AnalysisHeapSketches {
-    let mut retained_sketcher = compute_retained.then(|| DEFAULT_SKETCH_VERSION.create_sketcher());
-    let mut peak_sketcher = compute_peak.then(|| DEFAULT_SKETCH_VERSION.create_sketcher());
+    let mut retained_sketcher = compute_retained.then(VersionedSketcher::new);
+    let mut peak_sketcher = compute_peak.then(VersionedSketcher::new);
 
     let mut visited = BuckMutSet::default();
     visited.insert(root);
@@ -482,7 +466,6 @@ mod tests {
     use buck2_artifact::artifact::build_artifact::BuildArtifact;
     use buck2_common::file_ops::metadata::FileMetadata;
     use buck2_core::category::Category;
-    use buck2_core::category::CategoryRef;
     use buck2_core::configuration::data::ConfigurationData;
     use buck2_core::deferred::key::DeferredHolderKey;
     use buck2_core::execution_types::executor_config::CommandExecutorConfig;
@@ -572,7 +555,7 @@ mod tests {
             Self {
                 inputs: BoxSliceSet::from(inputs),
                 outputs: BoxSliceSet::from(outputs),
-                category: Category::new("test".to_owned()).unwrap(),
+                category: Category::new("test").unwrap(),
                 identifier,
                 count_inputs_calls: false,
             }
@@ -601,8 +584,8 @@ mod tests {
             &self.outputs.as_slice()[0]
         }
 
-        fn category(&self) -> CategoryRef<'_> {
-            self.category.as_ref()
+        fn category(&self) -> Category {
+            self.category
         }
 
         fn identifier(&self) -> Option<&str> {
@@ -734,7 +717,6 @@ mod tests {
                 0,
                 0,
                 None,
-                Vec::new(),
                 RuleType::Forward,
             )
             .expect("test analysis should have valid providers"),
@@ -822,7 +804,6 @@ mod tests {
                 0,
                 0,
                 None,
-                Vec::new(),
                 RuleType::Forward,
             )
             .expect("test analysis should have valid providers"),

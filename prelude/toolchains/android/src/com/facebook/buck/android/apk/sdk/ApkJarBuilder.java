@@ -16,6 +16,7 @@ import com.facebook.buck.util.zip.CustomZipOutputStream;
 import com.facebook.buck.util.zip.DeflatedZipEntries;
 import com.facebook.buck.util.zip.ZipOutputStreams;
 import com.facebook.infer.annotation.Nullsafe;
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
@@ -47,6 +48,7 @@ import org.jetbrains.annotations.Nullable;
 public class ApkJarBuilder {
   private static final long DOS_FAKE_TIME;
   private static final int COMPRESSION_LEVEL = 4;
+  public static final int DEFAULT_COMPRESSION_THREADS = 4;
 
   /**
    * {@link java.util.zip.ZipEntry#setTime(long)} is timezone-sensitive. Use this value instead of a
@@ -68,6 +70,8 @@ public class ApkJarBuilder {
 
   public static final Set<String> ALLOWLISTED_META_INF_SERVICES_FILES =
       ImmutableSet.of(
+          "META-INF/services/androidx.xr.runtime.internal.PerceptionRuntimeFactory",
+          "META-INF/services/androidx.xr.runtime.internal.RenderingRuntimeFactory",
           "META-INF/services/kotlin.reflect.jvm.internal.impl.builtins.BuiltInsLoader",
           "META-INF/services/kotlin.reflect.jvm.internal.impl.km.internal.extensions.MetadataExtensions",
           "META-INF/services/kotlinx.coroutines.CoroutineExceptionHandler",
@@ -82,7 +86,7 @@ public class ApkJarBuilder {
   private final long mBudget;
   // An entry larger than this is deflated on the calling thread instead.
   private final int mMaxBufferedEntry;
-  @Nullable private final ExecutorService mPool;
+  private final ExecutorService mPool;
   private final ArrayDeque<PendingEntry> mPending = new ArrayDeque<>();
   private final Set<String> mNames = new HashSet<>();
   private long mPendingBytes;
@@ -128,21 +132,20 @@ public class ApkJarBuilder {
   }
 
   /**
-   * Creates a {@link ApkJarBuilder} with a given output stream.
+   * Creates a {@link ApkJarBuilder} with a given output stream and {@link
+   * #DEFAULT_COMPRESSION_THREADS} compression threads.
    *
    * @param out the {@link OutputStream} where to write the Jar archive.
    * @throws IOException
    */
   public ApkJarBuilder(OutputStream out, boolean packageMetaInfVersionFiles) throws IOException {
-    this(out, packageMetaInfVersionFiles, 0);
+    this(out, packageMetaInfVersionFiles, DEFAULT_COMPRESSION_THREADS);
   }
 
   /**
    * Creates a {@link ApkJarBuilder} that deflates entries on {@code compressionThreads} threads.
-   * The archive is byte-identical to the one written with no threads.
    *
-   * @param compressionThreads threads that deflate entries; 0 deflates every entry on the calling
-   *     thread
+   * @param compressionThreads positive number of threads that deflate entries
    */
   public ApkJarBuilder(OutputStream out, boolean packageMetaInfVersionFiles, int compressionThreads)
       throws IOException {
@@ -170,14 +173,13 @@ public class ApkJarBuilder {
       long budget,
       int maxBufferedEntry)
       throws IOException {
+    Preconditions.checkArgument(
+        compressionThreads >= 1, "compressionThreads must be positive: %s", compressionThreads);
     mOutputJar = ZipOutputStreams.newOutputStream(new BufferedOutputStream(out));
     mPackageMetaInfVersionFiles = packageMetaInfVersionFiles;
     mBudget = budget;
     mMaxBufferedEntry = maxBufferedEntry;
-    mPool =
-        compressionThreads > 0
-            ? Executors.newFixedThreadPool(compressionThreads, ApkJarBuilder::daemonThread)
-            : null;
+    mPool = Executors.newFixedThreadPool(compressionThreads, ApkJarBuilder::daemonThread);
   }
 
   private static Thread daemonThread(Runnable r) {
@@ -227,6 +229,20 @@ public class ApkJarBuilder {
     try (FileInputStream fis = new FileInputStream(inputFile)) {
       writeEntry(fis, entry, inputFile.length());
     }
+  }
+
+  /**
+   * Writes an entry from {@code input} without compressing it, using precomputed size and CRC-32.
+   */
+  public void writeStoredStream(InputStream input, String jarPath, long size, long crc)
+      throws IOException {
+    CustomZipEntry entry = new CustomZipEntry(jarPath);
+    entry.setTime(DOS_FAKE_TIME);
+    entry.setMethod(ZipEntry.STORED);
+    entry.setSize(size);
+    entry.setCompressedSize(size);
+    entry.setCrc(crc);
+    writeEntry(input, entry, size);
   }
 
   private long crc32(File inputFile) throws IOException {
@@ -321,9 +337,7 @@ public class ApkJarBuilder {
       Objects.requireNonNull(mOutputJar).close();
       mOutputJar = null;
     } finally {
-      if (mPool != null) {
-        mPool.shutdown();
-      }
+      mPool.shutdown();
     }
   }
 
@@ -339,9 +353,7 @@ public class ApkJarBuilder {
     }
     mPending.clear();
     mPendingBytes = 0;
-    if (mPool != null) {
-      mPool.shutdownNow();
-    }
+    mPool.shutdownNow();
     if (mOutputJar != null) {
       try {
         mOutputJar.close();
@@ -352,10 +364,11 @@ public class ApkJarBuilder {
   }
 
   /**
-   * Adds an entry to the output jar, and write its content from the {@link InputStream}
+   * Adds an entry to the output jar, and writes its content from the {@link InputStream}.
    *
-   * <p>With compression threads, the entry is read here and deflated on a worker. It is written
-   * once it and every entry before it are ready, so the archive keeps the order of the calls.
+   * <p>The entry is read here and deflated on a worker thread. It is written once it and every
+   * entry before it are ready, so the archive keeps the order of the calls. Entries exceeding
+   * {@code mMaxBufferedEntry} drain pending entries and stream on the calling thread.
    *
    * @param input The input stream from where to write the entry content.
    * @param entry the entry to write in the jar.
@@ -364,10 +377,6 @@ public class ApkJarBuilder {
    */
   private void writeEntry(InputStream input, CustomZipEntry entry, long sizeHint)
       throws IOException {
-    if (mPool == null) {
-      writeNow(input, entry);
-      return;
-    }
     // The output rejects a repeated name when the entry is written; reject it here, while the
     // caller that added it is still on the stack, rather than when the queue reaches it.
     if (!mNames.add(entry.getName())) {
@@ -390,11 +399,10 @@ public class ApkJarBuilder {
     PendingEntry p = new PendingEntry(entry, data.bytes, data.length);
     if (entry.getMethod() != ZipEntry.STORED) {
       p.deflated =
-          Objects.requireNonNull(mPool)
-              .submit(
-                  () ->
-                      DeflatedZipEntries.deflate(
-                          new ByteArrayInputStream(p.data, 0, p.length), COMPRESSION_LEVEL));
+          mPool.submit(
+              () ->
+                  DeflatedZipEntries.deflate(
+                      new ByteArrayInputStream(p.data, 0, p.length), COMPRESSION_LEVEL));
     }
     mPending.add(p);
     mPendingBytes += p.cost;
@@ -402,7 +410,7 @@ public class ApkJarBuilder {
     drain(mBudget);
   }
 
-  /** Writes an entry on the calling thread. */
+  /** Streams an entry that exceeds {@code mMaxBufferedEntry} on the calling thread. */
   private void writeNow(InputStream input, CustomZipEntry entry) throws IOException {
     if (entry.getMethod() != ZipEntry.STORED) {
       entry.setCompressionLevel(COMPRESSION_LEVEL);

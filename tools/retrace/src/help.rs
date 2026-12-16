@@ -15,6 +15,8 @@
 use std::fmt::Write;
 
 use crate::export::TOPICS;
+#[cfg(test)]
+use crate::sim::DEFAULT_CASCADE_STEPS;
 use crate::sim::MAX_CASCADE_STEPS;
 
 /// One command-line option.
@@ -69,6 +71,19 @@ const USAGE: &[&str] = &[
     "retrace [OPTIONS] <INPUT>",
     "retrace [OPTIONS] --last",
     "retrace ingest [--out=<DIR>] [--phases] <INPUT|--last>",
+    "retrace ctl [--window=<PID>] [--json] <COMMAND> [ARGS]",
+];
+
+/// The subcommands, each with what it is for.
+const COMMANDS: &[(&str, &str)] = &[
+    (
+        "ingest",
+        "Convert an event log into retrace's files without opening the window",
+    ),
+    (
+        "ctl",
+        "Look at a window that was started with --control, and drive it: see 'retrace ctl help'",
+    ),
 ];
 
 const INPUT_DETAILS: &str = "A buck2 event log (.pb.zst, .pb.gz, .pb, .proto, .json-lines[.zst|.gz]), a \
@@ -115,6 +130,16 @@ pub const SECTIONS: &[Section] = &[
             ),
             switch("--phases", "Print how long each conversion phase took"),
             with_details(
+                switch(
+                    "--no-cache",
+                    "Read an event log in one pass and write nothing",
+                ),
+                "Read an event log or a Command ID in one pass and write nothing: no converted \
+                 files are made, and the cache is neither read nor added to. For --json, --stats \
+                 and --summary, which print what they print without it. Not with a trace JSON, \
+                 --out, --graph or --action=action:N",
+            ),
+            with_details(
                 valued(
                     "--graph",
                     "=<PATH>",
@@ -145,9 +170,26 @@ pub const SECTIONS: &[Section] = &[
             with_details(
                 valued("--threads", "=<N>", "Trace-JSON parser workers"),
                 "Trace-JSON parser workers: 0 picks up to 16 within the available cores, 1 parses \
-                 inline. Converting an event log sizes its own pools. [default: 0]",
+                 inline. Converting an event log sizes its own pools. With --no-cache there is \
+                 no trace JSON: N is then the most threads that make and read the trace's rows \
+                 (twelve at most; 1 leaves them to the main thread), and the threads that \
+                 decode the event log are not counted. [default: 0]",
             ),
         ],
+    },
+    Section {
+        heading: "Window Options",
+        note: None,
+        opts: &[with_details(
+            switch(
+                "--control",
+                "Let a program on this machine look at the window and drive it",
+            ),
+            "Let a program that runs as you on this machine look at the window and drive it, \
+             with `retrace ctl`. The window says that it can be driven, and has a button that \
+             stops it. A program can do nothing through it that acts outside the window. \
+             `retrace ctl help` prints the manual.",
+        )],
     },
     Section {
         heading: "Analysis Options",
@@ -176,8 +218,9 @@ pub const SECTIONS: &[Section] = &[
                     "=<N>",
                     "With --json=cp-cascade: how many steps to take",
                 ),
-                "With --json=cp-cascade: how many steps to take, 1 to 20. Each step removes the \
-                 longest action on the current critical path and recomputes it. [default: 20]",
+                "With --json=cp-cascade: how many steps to take, 1 to 1000. Each step removes the \
+                 longest action on the current critical path and recomputes it, in a pass over \
+                 the whole graph. [default: 20]",
             ),
             with_details(
                 valued(
@@ -215,7 +258,10 @@ const HELP_OPT: (&str, &str, &str) = (
     "Print help (see a summary with '-h')",
 );
 
+const VERSION_OPT: (&str, &str) = ("-V, --version", "Print which build of retrace this is");
+
 const EXAMPLES: &[(&str, &str)] = &[
+    ("retrace", "From a terminal: pick a recent build"),
     (
         "retrace <command-id>",
         "Open a build in the timeline window",
@@ -321,11 +367,19 @@ pub fn render(long: bool, styled: bool) -> String {
     }
 
     let _ = writeln!(out, "\n{}", style.heading("Commands:"));
-    let _ = writeln!(
-        out,
-        "  {}  Convert an event log into retrace's files without opening the window",
-        style.literal("ingest")
-    );
+    let widest = COMMANDS
+        .iter()
+        .map(|(name, _)| name.len())
+        .max()
+        .unwrap_or(0);
+    for (name, what) in COMMANDS {
+        let _ = writeln!(
+            out,
+            "  {}{}  {what}",
+            style.literal(name),
+            " ".repeat(widest - name.len())
+        );
+    }
 
     let _ = writeln!(out, "\n{}", style.heading("Arguments:"));
     if long {
@@ -349,7 +403,7 @@ pub fn render(long: bool, styled: bool) -> String {
         .iter()
         .flat_map(|s| s.opts)
         .map(|o| 6 + opt_display(o).len())
-        .chain([2 + HELP_OPT.0.len()])
+        .chain([2 + HELP_OPT.0.len(), 2 + VERSION_OPT.0.len()])
         .max()
         .unwrap_or(0)
         + 2;
@@ -399,15 +453,24 @@ pub fn render(long: bool, styled: bool) -> String {
             " ".repeat(DETAIL_INDENT),
             HELP_OPT.2
         );
-    } else {
-        let pad = column.saturating_sub(2 + HELP_OPT.0.len());
         let _ = writeln!(
             out,
-            "  {}{}{}",
-            style.literal(HELP_OPT.0),
-            " ".repeat(pad),
-            HELP_OPT.1
+            "\n  {}\n{}{}",
+            style.literal(VERSION_OPT.0),
+            " ".repeat(DETAIL_INDENT),
+            VERSION_OPT.1
         );
+    } else {
+        for (flag, summary) in [(HELP_OPT.0, HELP_OPT.1), VERSION_OPT] {
+            let pad = column.saturating_sub(2 + flag.len());
+            let _ = writeln!(
+                out,
+                "  {}{}{}",
+                style.literal(flag),
+                " ".repeat(pad),
+                summary
+            );
+        }
     }
 
     if long {
@@ -475,5 +538,23 @@ mod tests {
         for flag in INGEST_FLAGS {
             assert!(has(flag), "{flag} is also a main flag");
         }
+    }
+
+    #[test]
+    fn the_cascade_flag_says_what_the_cascade_takes() {
+        let details = SECTIONS
+            .iter()
+            .flat_map(|section| section.opts)
+            .find(|opt| opt.flag == "--cascade-steps")
+            .and_then(|opt| opt.details)
+            .expect("the flag has details");
+        assert!(
+            details.contains(&format!("1 to {MAX_CASCADE_STEPS}.")),
+            "{details}"
+        );
+        assert!(
+            details.ends_with(&format!("[default: {DEFAULT_CASCADE_STEPS}]")),
+            "{details}"
+        );
     }
 }

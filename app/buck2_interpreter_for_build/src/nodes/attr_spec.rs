@@ -8,11 +8,9 @@
  * above-listed licenses.
  */
 
-use buck2_core::target::label::label::TargetLabelRef;
 use buck2_core::target::name::TargetNameRef;
 use buck2_error::BuckErrorContext;
 use buck2_error::internal_error;
-use buck2_hash::BuckMutMap;
 use buck2_hash::IntentionallyStdHashMap;
 use buck2_node::attrs::arena::AttrToken;
 use buck2_node::attrs::attr::Attribute;
@@ -29,6 +27,8 @@ use buck2_node::attrs::spec::internal::VISIBILITY_ATTRIBUTE;
 use buck2_node::attrs::spec::internal::WITHIN_VIEW_ATTRIBUTE;
 use buck2_node::attrs::spec::internal::attr_is_configurable;
 use buck2_node::attrs::values::UnsealedAttrValues;
+use buck2_node::visibility::VisibilityPatternList;
+use buck2_node::visibility::WithinViewSpecification;
 use starlark::docs::DocString;
 use starlark::eval::ParametersParser;
 use starlark::eval::ParametersSpec;
@@ -144,9 +144,7 @@ impl AttributeSpecExt for AttributeSpec {
         let (name, indices, mut attr_values) =
             self.start_parse(param_parser, arg_count, internals)?;
 
-        let target_label = TargetLabelRef::new(internals.buildfile_path().package(), name);
-
-        let mut default_allowed_deps = BuckMutMap::default();
+        let package = internals.buildfile_path().package();
 
         for (attr_name, attr_idx, attribute) in indices {
             let configurable = attr_is_configurable(attr_name);
@@ -160,7 +158,7 @@ impl AttributeSpecExt for AttributeSpec {
                 Some(v) => attribute
                     .coerce(attr_name, configurable, coercion_ctx, v)
                     .with_buck_error_context(|| {
-                        format!("Error coercing attribute `{attr_name}` of `{target_label}`",)
+                        format!("Error coercing attribute `{attr_name}` of `{package}:{name}`")
                     })?,
                 None => CoercedValue::Default,
             };
@@ -172,7 +170,6 @@ impl AttributeSpecExt for AttributeSpec {
 
             if let CoercedValue::Custom(v) = coerced {
                 internals.with_attr_arena_builder(|builder| attr_values.push(builder, attr_idx, v));
-                default_allowed_deps.insert(attr_name, attribute.default_allowed_deps());
             }
         }
 
@@ -186,24 +183,29 @@ impl AttributeSpecExt for AttributeSpec {
                     Some(within_view) => within_view,
                     _ => return Err(internal_error!("`within_view` coerced incorrectly")),
                 };
+                let within_view_cap = internals.super_package.within_view_cap();
+                if within_view == &WithinViewSpecification::PUBLIC
+                    && within_view_cap == &VisibilityPatternList::Public
+                {
+                    return Ok(());
+                }
                 for a in self.unsealed_attrs(
                     arena_builder,
                     &attr_values,
                     AttrInspectOptions::DefinedOnly,
                 ) {
-                    let default_deps = default_allowed_deps.get(&a.name).copied().flatten();
                     check_within_view(
                         a.value,
                         internals.buildfile_path().package(),
                         a.attr.coercer(),
                         within_view,
-                        internals.super_package.within_view_cap(),
-                        default_deps,
+                        within_view_cap,
+                        a.attr.default_allowed_deps(),
                     )
                     .with_buck_error_context(|| {
                         format!(
-                            "checking `within_view` for attribute `{}` of `{}`",
-                            a.name, target_label,
+                            "checking `within_view` for attribute `{}` of `{package}:{name}`",
+                            a.name,
                         )
                     })?;
                 }

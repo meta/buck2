@@ -1,0 +1,6 @@
+oncall("build_infra")
+
+export_file(
+    name = "TestAndroidManifest.xml",
+    visibility = ["PUBLIC"],
+)

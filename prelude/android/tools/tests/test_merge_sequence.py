@@ -62,3 +62,35 @@ class AssignNamesTest(unittest.TestCase):
         self.assertTrue(final["//:a"].startswith("libfoo"))
         self.assertTrue(final["//:d"].startswith("libfoo_1"))
         self.assertEqual(final["//:x"], "//:x")
+
+
+class DebugOutputTest(unittest.TestCase):
+    def test_entry_point_targets_are_listed_in_order(self) -> None:
+        # `//:a` is the only dependent of the `//:x` targets, which merge into another library.
+        deps = [f"//:x{i:02}" for i in range(40)]
+        graph = {Label("//:a"): _node("//:a", deps)}
+        graph.update({Label(d): _node(d, []) for d in deps})
+        sequence = [
+            MergeSequenceGroupSpec([("liba.so", ["^//:a$"]), ("libx.so", ["^//:x"])])
+        ]
+        modules = ApkModuleGraph({str(t): "dex" for t in graph})
+        _, names, final_lib_graph = get_native_linkables_by_merge_sequence(
+            graph, sequence, [], modules, False
+        )
+        entry_points = final_lib_graph.dump_entry_point_targets(names)
+        self.assertEqual([v for v in entry_points.values() if v], [deps])
+
+    def test_root_specs_are_listed_in_order(self) -> None:
+        specs = [(f"lib{i:02}.so", ["^//:a$"]) for i in range(40)]
+        graph = {Label("//:a"): _node("//:a", [])}
+        node_data, _, _ = get_native_linkables_by_merge_sequence(
+            graph,
+            [MergeSequenceGroupSpec(specs)],
+            [],
+            ApkModuleGraph({"//:a": "dex"}),
+            False,
+        )
+        self.assertEqual(
+            node_data[Label("//:a")].debug()["could_be_root_for"],
+            [name for name, _ in specs],
+        )

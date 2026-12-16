@@ -93,6 +93,59 @@ with open(sys.argv[2], "w") as out:
     )
     return [DefaultInfo(default_output = out)]
 
+def _unreachable_daemon_impl(ctx):
+    out = ctx.actions.declare_output("nested.txt", has_content_based_path = False)
+    script = ctx.actions.write(
+        "nested.py",
+        """
+import subprocess
+import sys
+
+nested = subprocess.run([sys.argv[1], "targets", "root//:trivial"], stderr=subprocess.PIPE, text=True)
+with open(sys.argv[2], "w") as out:
+    out.write(f"exit code: {nested.returncode}\\n{nested.stderr}")
+    """,
+        has_content_based_path = False,
+    )
+    ctx.actions.run(
+        ["python3", script, ctx.attrs.buck2_path, out.as_output()],
+        local_only = True,
+        category = "unreachable_daemon",
+    )
+    return [DefaultInfo(default_output = out)]
+
+def _platforms_without_network_impl(ctx):
+    return [
+        DefaultInfo(),
+        ExecutionPlatformRegistrationInfo(
+            platforms = [
+                ExecutionPlatformInfo(
+                    label = ctx.label.raw_target(),
+                    configuration = ConfigurationInfo(constraints = {}, values = {}),
+                    executor_config = CommandExecutorConfig(
+                        local_enabled = True,
+                        remote_enabled = False,
+                        network_access = "none",
+                    ),
+                ),
+            ],
+        ),
+    ]
+
+# Writes the exit code and stderr of a nested `buck2` to its output.
+nested_unreachable_daemon = rule(
+    impl = _unreachable_daemon_impl,
+    attrs = {
+        "buck2_path": attrs.string(),
+    },
+)
+
+# Actions run in a network namespace of their own, where the daemon's port cannot be reached.
+platforms_without_network = rule(
+    impl = _platforms_without_network_impl,
+    attrs = {},
+)
+
 nested_daemon_dir = rule(
     impl = _daemon_dir_impl,
     attrs = {

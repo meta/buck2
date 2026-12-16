@@ -46,12 +46,12 @@ use dupe::IterDupedExt;
 use either::Either;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
-use starlark::values::dict::DictRef;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::int::IntView;
-use starlark::values::list::ListRef;
+use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneType;
 use starlark::values::string::STRING_TYPE;
-use starlark::values::tuple::TupleRef;
+use starlark::values::tuple::StarlarkTuple;
 
 use crate::anon_target_attr::AnonTargetAttr;
 use crate::anon_targets::AnonAttrCtx;
@@ -321,9 +321,9 @@ enum AnyLiteral<'v> {
     None(NoneType),
     Bool(bool),
     Int(IntView<'v>),
-    Dict(DictRef<'v>),
-    Tuple(&'v TupleRef<'v>),
-    List(&'v ListRef<'v>),
+    Dict(StarlarkDict<'v>),
+    Tuple(StarlarkTuple<'v>),
+    List(StarlarkList<'v>),
     Str(&'v str),
 }
 
@@ -333,20 +333,20 @@ fn to_anon_target_any(value: Value, ctx: &AnonAttrCtx) -> buck2_error::Result<An
         Some(AnyLiteral::Bool(x)) => Ok(AnonTargetAttr::Bool(BoolLiteral(x))),
         Some(AnyLiteral::Int(x)) => Ok(AnonTargetAttr::Int(x.to_integer()?)),
         Some(AnyLiteral::Dict(x)) => Ok(AnonTargetAttr::Dict(
-            x.iter()
+            x.entries()
                 .map(|(k, v)| Ok((to_anon_target_any(k, ctx)?, to_anon_target_any(v, ctx)?)))
                 .collect::<buck2_error::Result<_>>()?,
         )),
         // TODO(wendyy) intern attr
         Some(AnyLiteral::Tuple(x)) => Ok(AnonTargetAttr::Tuple(TupleLiteral(
-            x.iter()
+            x.values()
                 .map(|v| to_anon_target_any(v, ctx))
                 .collect::<buck2_error::Result<Vec<_>>>()?
                 .into(),
         ))),
         // TODO(wendyy) intern attr
         Some(AnyLiteral::List(x)) => Ok(AnonTargetAttr::List(ListLiteral(
-            x.iter()
+            x.values()
                 .map(|v| to_anon_target_any(v, ctx))
                 .collect::<buck2_error::Result<Vec<_>>>()?
                 .into(),
@@ -371,11 +371,11 @@ fn to_anon_target_dict(
     ctx: &AnonAttrCtx,
     value: Value,
 ) -> buck2_error::Result<AnonTargetAttr> {
-    if let Some(dict) = DictRef::from_value(value) {
+    if let Some(dict) = StarlarkDict::from_value(value) {
         let mut res = Vec::with_capacity(dict.len());
         if dict_attr_type.sorted {
             // First sort the values
-            let mut items = dict.iter().collect::<Vec<_>>();
+            let mut items = dict.entries().collect::<Vec<_>>();
             // If two things are incompatible, just return Eq. The resulting order is undefined, but safely undefined.
             items.sort_by(|a, b| a.0.compare(b.0).unwrap_or(Ordering::Equal));
 
@@ -386,7 +386,7 @@ fn to_anon_target_dict(
                 ));
             }
         } else {
-            for (k, v) in dict.iter() {
+            for (k, v) in dict.entries() {
                 res.push((
                     dict_attr_type.key.coerce_item(ctx, k)?,
                     dict_attr_type.value.coerce_item(ctx, v)?,
@@ -425,10 +425,13 @@ fn to_anon_target_tuple(
     ctx: &AnonAttrCtx,
     value: Value,
 ) -> buck2_error::Result<AnonTargetAttr> {
-    let Some(items) = <Either<&TupleRef, &ListRef>>::unpack_value_opt(value) else {
+    let Some(tuple_or_list) = <Either<StarlarkTuple, StarlarkList>>::unpack_value_opt(value) else {
         return Err(AnonTargetCoercionError::type_error("tuple", value).into());
     };
-    let items = items.either(|tuple| tuple.content(), |list| list.content());
+    let items = match &tuple_or_list {
+        Either::Left(tuple) => tuple.content(),
+        Either::Right(list) => list.content(),
+    };
     // Use comparison rather than equality below. If the tuple is too short,
     // it is implicitly extended using None.
     if items.len() <= tuple_attr_type.xs.len() {
@@ -457,10 +460,13 @@ fn to_anon_target_list(
     ctx: &AnonAttrCtx,
     value: Value,
 ) -> buck2_error::Result<AnonTargetAttr> {
-    let Some(items) = <Either<&ListRef, &TupleRef>>::unpack_value_opt(value) else {
+    let Some(list_or_tuple) = <Either<StarlarkList, StarlarkTuple>>::unpack_value_opt(value) else {
         return Err(AnonTargetCoercionError::type_error("list", value).into());
     };
-    let items = items.either(|list| list.content(), |tuple| tuple.content());
+    let items = match &list_or_tuple {
+        Either::Left(list) => list.content(),
+        Either::Right(tuple) => tuple.content(),
+    };
     Ok(AnonTargetAttr::List(ListLiteral(
         // TODO(wendyy) intern attr
         items

@@ -299,11 +299,6 @@ impl ParamSpec {
         Self::new_parts([], [], None, named_only, None)
     }
 
-    /// `*args`.
-    pub(crate) fn args(ty: Ty) -> ParamSpec {
-        ParamSpec::new_parts([], [], Some(ty), [], None).expect("Cannot fail")
-    }
-
     /// `**kwargs`.
     pub fn kwargs(ty: Ty) -> ParamSpec {
         ParamSpec::new_parts([], [], None, [], Some(ty)).expect("Cannot fail")

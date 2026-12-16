@@ -18,6 +18,7 @@
 //! Instruction arguments.
 
 use std::fmt;
+use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fmt::Write;
@@ -57,12 +58,10 @@ use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::any_complex::StarlarkAnyComplex;
-use crate::values::function::NativeFunction;
 use crate::values::int::pointer_i32::PointerI32;
 use crate::values::layout::value_not_special::ValueNotSpecial;
 use crate::values::string::StarlarkStr;
 use crate::values::types::any_array::AnyArray;
-use crate::values::types::any_array::AnyArrayRegistered;
 use crate::values::types::known_methods::KnownMethod;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
 
@@ -407,7 +406,7 @@ macro_rules! impl_bc_instr_arg_for_value_typed {
     };
 }
 
-impl_bc_instr_arg_for_value_typed!(PointerI32, Def<'v>, NativeFunction<'v>);
+impl_bc_instr_arg_for_value_typed!(PointerI32, Def<'v>);
 
 impl<'v> BcInstrArg<'v> for ValueOf<'v, StarlarkStr> {
     fn fmt_append(
@@ -422,7 +421,7 @@ impl<'v> BcInstrArg<'v> for ValueOf<'v, StarlarkStr> {
     fn visit_jump_addr(_param: &Self, _ip: BcAddr, _consumer: &mut dyn FnMut(BcAddr)) {}
 }
 
-impl<'v, T: AnyArrayRegistered> BcInstrArg<'v> for ValueTyped<'v, AnyArray<T>> {
+impl<'v, T: Debug + 'static> BcInstrArg<'v> for ValueTyped<'v, AnyArray<T>> {
     fn fmt_append(
         param: &Self,
         _ip: BcAddr,
@@ -456,7 +455,7 @@ impl<'v> BcInstrArg<'v> for BcNativeFunction<'v> {
         end_arg: Option<&BcInstrEndArg<'v>>,
         f: &mut dyn Write,
     ) -> fmt::Result {
-        BcInstrArg::fmt_append(&param.fun(), ip, end_arg, f)
+        BcInstrArg::fmt_append(&param.to_value(), ip, end_arg, f)
     }
 
     fn visit_jump_addr(_param: &Self, _ip: BcAddr, _consumer: &mut dyn FnMut(BcAddr)) {}

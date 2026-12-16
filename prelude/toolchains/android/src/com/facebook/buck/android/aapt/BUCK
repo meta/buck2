@@ -57,6 +57,7 @@ buck_java_library(
 buck_java_binary(
     name = "mini_aapt_binary",
     main_class = "com.facebook.buck.android.aapt.MiniAaptExecutableMain",
+    short_lived = True,
     visibility = [
         "PUBLIC",
     ],

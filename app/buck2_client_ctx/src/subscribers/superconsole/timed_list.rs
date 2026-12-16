@@ -161,20 +161,17 @@ impl Component for TimedListBody<'_> {
 
         let spans = observer.spans();
 
-        let mut roots = spans.iter_roots();
-
         let mut builder = Table::new();
 
-        let mut first_not_rendered = None;
+        let total_roots = spans.roots_ongoing();
         let mut visible_roots = 0;
 
-        while let Some(root) = roots.next() {
+        for root in spans.iter_roots() {
             let rows = self.draw_root(&root)?;
-            let hidden_roots_after_this = roots.len();
+            let hidden_roots_after_this = total_roots - visible_roots - 1;
             let reserved_summary_rows = if hidden_roots_after_this > 0 { 1 } else { 0 };
 
             if builder.len() + rows.len() + reserved_summary_rows > max_lines {
-                first_not_rendered = Some(root);
                 break;
             }
 
@@ -182,13 +179,10 @@ impl Component for TimedListBody<'_> {
             visible_roots += 1;
         }
 
-        let more = roots.len() + first_not_rendered.map_or(0, |_| 1);
-
-        if more > 0 {
-            let total = visible_roots + more;
+        if total_roots > visible_roots {
             builder.rows.push(Row::Summary(SummaryRow {
                 visible_roots,
-                total_roots: total,
+                total_roots,
             }));
         }
 
@@ -358,6 +352,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
 
         let timed_list_state = SuperConsoleConfig {
@@ -446,6 +441,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
 
         let timed_list_state = SuperConsoleConfig {
@@ -508,6 +504,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
 
         // `max_lines` allows every root, but the terminal only has room for the header and two
@@ -652,6 +649,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
 
         let timed_list_state = SuperConsoleConfig {

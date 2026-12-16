@@ -8,14 +8,7 @@
  * above-listed licenses.
  */
 
-use buck2_build_api::interpreter::rule_defs::context::ANALYSIS_ACTIONS_METHODS_ACTIONS;
-
-use crate::context::copy::analysis_actions_methods_copy;
-use crate::context::download::analysis_actions_methods_download;
-use crate::context::dynamic_output::analysis_actions_methods_dynamic_output;
-use crate::context::run::analysis_actions_methods_run;
-use crate::context::unsorted::analysis_actions_methods_unsorted;
-use crate::context::write::analysis_actions_methods_write;
+use buck2_build_api::interpreter::rule_defs::context::ANALYSIS_ACTIONS_MEMBERS;
 
 pub(crate) mod assembled_dir;
 mod copy;
@@ -26,19 +19,14 @@ pub(crate) mod run;
 mod unsorted;
 mod write;
 
-/// Functions to allow users to interact with the Actions registry. Accessed via
-/// `ctx.actions.<function>`.
-///
-/// Actions take inputs and produce outputs, mostly using the `artifact` type. Most output filenames
-/// can either be artifacts created with `declare_output` or strings that are implicitly converted
-/// to output artifacts.
 pub(crate) fn init_analysis_action_methods_actions() {
-    ANALYSIS_ACTIONS_METHODS_ACTIONS.init(|methods| {
-        analysis_actions_methods_copy(methods);
-        analysis_actions_methods_download(methods);
-        analysis_actions_methods_dynamic_output(methods);
-        analysis_actions_methods_run(methods);
-        analysis_actions_methods_unsorted(methods);
-        analysis_actions_methods_write(methods);
-    });
+    // SAFETY: Late bindings are set as the program starts, before anything is evaluated.
+    unsafe {
+        ANALYSIS_ACTIONS_MEMBERS.extend(&copy::COPY_METHODS);
+        ANALYSIS_ACTIONS_MEMBERS.extend(&download::DOWNLOAD_METHODS);
+        ANALYSIS_ACTIONS_MEMBERS.extend(&dynamic_output::DYNAMIC_OUTPUT_METHODS);
+        ANALYSIS_ACTIONS_MEMBERS.extend(&run::RUN_METHODS);
+        ANALYSIS_ACTIONS_MEMBERS.extend(&unsorted::UNSORTED_METHODS);
+        ANALYSIS_ACTIONS_MEMBERS.extend(&write::WRITE_METHODS);
+    }
 }

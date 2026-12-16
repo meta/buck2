@@ -25,27 +25,94 @@ JvmLauncherRuntimeInfo = provider(
     },
 )
 
-def aot_jvm_args(aot_cache: Artifact | None, aot_mode: str = "on") -> list:
-    """JVM arguments that map `aot_cache`, a Java AOT cache trained through a launcher runtime."""
-    if not aot_cache:
-        return []
-    return ["-XX:AOTMode={}".format(aot_mode), cmd_args(aot_cache, format = "-XX:AOTCache={}")]
+# This file is the one place that defines the JVM arguments for Java AOT caches: the ones a JVM started from a
+# launcher runtime maps a cache with, the ones it trains a cache with, and how both follow from what the cache holds
+# (`JvmAotCacheInfo`). Compile actions, `jvm_aot_cache_test` and the training builds of
+# `xplat/buck2/platform/java/aot/update.sh` all take their arguments from `aot_jvm_args`.
 
-def in_aot_cache_arm(qualified_name: str, percent: int | None) -> bool:
-    """
-    Whether actions of the target `qualified_name` (`cell//path:name`, with or without a `[subtarget]`) get the AOT
-    cache when only `percent` percent of targets do, for an A/B comparison within the same builds. All of a target's
-    actions are in the same arm, and the split is stable across builds and hosts.
+JvmAotCacheInfo = provider(
+    doc = "A Java AOT cache trained through a launcher runtime. Provided by `jvm_aot_cache`.",
+    fields = {
+        "cache": provider_field(Artifact),
+        # Whether the cache holds training data (method profiles and compilation records). Caches are trained
+        # with or without it according to this field (see `aot_jvm_args`).
+        "training_data": provider_field(bool),
+    },
+)
 
-    A target is in the cache arm when `hash(name) % 100 < percent`. Starlark's `hash` of a string is Java's
-    `String.hashCode`, a signed 32-bit value, and Starlark's `%` takes the sign of the divisor, so the bucket is
-    always in [0, 100). To recompute the arm offline, use the same floored modulo: `Math.floorMod(name.hashCode(),
-    100)` in Java or `h % 100` in Python. Java's `%` keeps the dividend's sign and puts every target with a negative
-    hash in the cache arm.
+JvmAotTraining = record(
+    # The one target whose compile action records a cache. Other actions of a training build map no cache.
+    target = field(Label),
+    # Absolute path the training JVM writes the cache to.
+    output = field(str),
+)
+
+# How a compiler daemon's one-shot JVMs use a Java AOT cache. Each JVM compiler daemon's toolchain holds one.
+JvmAotConfig = record(
+    launcher_runtime = field(JvmLauncherRuntimeInfo),
+    # None: start from the launcher runtime without a cache.
+    cache = field(JvmAotCacheInfo | None, None),
+    # `-XX:AOTMode`: `on` fails a JVM that cannot map the cache, `auto` runs without it.
+    mode = field(str, "on"),
+    training = field(JvmAotTraining | None, None),
+)
+
+def aot_jvm_args(cache: JvmAotCacheInfo | None, mode: str = "on", training_output: str | None = None) -> list:
     """
-    if percent == None:
-        return True
-    return hash(qualified_name.split("[")[0]) % 100 < percent
+    JVM arguments for a JVM started from a launcher runtime (`JvmLauncherRuntimeInfo.java`): with `training_output`,
+    to train `cache` to that path, otherwise to map `cache` (or no cache when None). They go after every other JVM
+    argument, right before `-m`.
+
+    Training follows what `cache` declares it holds, so that the cache always matches the arguments JVMs map it
+    with:
+    - Without training data, the training JVM records only loaded and linked classes (`-XX:-AOTRecordTraining`;
+      the launcher runtime unlocks diagnostic options).
+    - JDK 25 does not clean archived training profiles of classes that are unloaded before the profile's method is
+      restored, and C1 crashes reading them. Compiler daemons load the same classes in several short-lived class
+      loaders, so JVMs that use a cache with training data, or no cache, run without class unloading. Without
+      training data that crash cannot happen, and JVMs keep class unloading: without it, compiled code of unloaded
+      classes is never freed, and a C1-only JVM fills its 48 MB code cache on larger compiles.
+      TODO(jselbo): drop `-XX:-ClassUnloading` once the JDK cleans those profiles.
+    """
+    training_data = cache.training_data if cache else True
+    args = ["-XX:-ClassUnloading"] if training_data else []
+    if training_output:
+        return args + ["-XX:AOTCacheOutput=" + training_output] + ([] if training_data else ["-XX:-AOTRecordTraining"])
+    if cache:
+        return args + ["-XX:AOTMode={}".format(mode), cmd_args(cache.cache, format = "-XX:AOTCache={}")]
+    return args
+
+# JVM arguments shared by Ksp2Runner actions and `:ksp2_aot_test` so the AOT cache is trained,
+# verified, and mapped with identical flags (KSP2 runs deep Kotlin Analysis API recursion).
+KSP2_RUNNER_JVM_ARGS = ["-XX:-MaxFDLimit", "-Xss2m"]
+
+KSP2_RUNNER_MAIN_CLASS = "com.facebook.buck.jvm.kotlin.ksp.runner.Ksp2Runner"
+
+def jvm_tool_command(
+    launcher_runtime: JvmLauncherRuntimeInfo,
+    tool_jar: Artifact,
+    main_class: str,
+    jvm_args: list = [],
+    aot_cache: JvmAotCacheInfo | None = None,
+    aot_mode: str = "on",
+    training_output: str | None = None,
+) -> (cmd_args, dict[str, typing.Any]):
+    """
+    Command and environment to run `main_class` from `tool_jar` through `launcher_runtime`, with
+    `aot_cache` if given (or recording a new cache to `training_output`). The jar is passed via
+    `BUCK_CLASSPATH` so the JVM's own classpath stays empty and an AOT cache trained in one
+    action maps in any other.
+    """
+    command = cmd_args(
+        launcher_runtime.java,
+        jvm_args,
+        aot_jvm_args(aot_cache, aot_mode, training_output),
+        "-m",
+        launcher_runtime.main_module,
+        main_class,
+        hidden = tool_jar,
+    )
+    return command, {"BUCK_CLASSPATH": tool_jar}
 
 def _jvm_launcher_runtime_impl(ctx: AnalysisContext) -> list[Provider]:
     java_toolchain = ctx.attrs._java_toolchain[JavaToolchainInfo]
@@ -67,6 +134,7 @@ def _jvm_launcher_runtime_impl(ctx: AnalysisContext) -> list[Provider]:
             image.as_output(),
         ]),
         category = "jvm_launcher_runtime",
+        prefer_remote = True,
     )
     java = RunInfo(
         args = cmd_args(
@@ -81,11 +149,6 @@ def _jvm_launcher_runtime_impl(ctx: AnalysisContext) -> list[Provider]:
             "-XX:+UnlockDiagnosticVMOptions",
             "-XX:-AOTAdapterCaching",
             "-XX:-AOTStubCaching",
-            # JDK 25 does not clean archived training profiles of classes that are unloaded before the
-            # profile's method is restored, and C1 crashes reading them. Compiler daemons load the same
-            # classes in several short-lived class loaders, and their JVMs are too short-lived for class
-            # unloading to matter. TODO(jselbo): drop once the JDK cleans those profiles.
-            "-XX:-ClassUnloading",
             hidden = image,
         ),
     )

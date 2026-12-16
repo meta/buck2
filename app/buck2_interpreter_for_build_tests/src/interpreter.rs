@@ -150,7 +150,7 @@ fn test_eval_build_file() {
 
     tester
         .add_import(
-            &ImportPath::testing_new_cross_cell("root", "imports", "one.bzl", "root"),
+            &ImportPath::testing_new("root//imports:one.bzl"),
             indoc!(
                 r#"
                     load("@root//:rules.bzl", "export_file")
@@ -262,9 +262,9 @@ fn test_find_imports() {
 
     assert_eq!(
         &[
-            "root//imports/one.bzl@cell1",
+            "root//imports/one.bzl",
             "cell1//one.bzl",
-            "cell2//two.bzl@cell1",
+            "cell2//two.bzl",
             "cell1//config/foo/other.bzl",
             "cell1//config/bar/three.bzl",
         ],

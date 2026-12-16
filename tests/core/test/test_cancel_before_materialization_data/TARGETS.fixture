@@ -1,0 +1,13 @@
+load(":python_test.bzl", "python_test")
+
+# Two tests that each sleep far past the test's `--overall-timeout`. Each script carries its own
+# token so the event log can tell their commands apart.
+python_test(
+    name = "sleeper_a",
+    script = "import time\n# sleeper_a_token\ntime.sleep(300)",
+)
+
+python_test(
+    name = "sleeper_b",
+    script = "import time\n# sleeper_b_token\ntime.sleep(300)",
+)

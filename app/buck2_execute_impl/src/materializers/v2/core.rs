@@ -34,12 +34,6 @@
 //! request wait for requests queued before it; the wait-for relation follows queue order and has
 //! no cycles. No acquisition is made while holding roots from an earlier request; anyone adding
 //! one has to redo this argument.
-//!
-//! What is here is the first step of the core: requests whose content is already on disk or in
-//! the CAS, the report, output preparation, and eager versions of the producer
-//! calls the transition still needs. Local copies from other tracked paths, clean-stale and the
-//! stash come in later steps; what is not supported yet fails with an error that names itself
-//! rather than doing something approximate.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -51,9 +45,10 @@ use std::time::Instant;
 use allocative::Allocative;
 use allocative::FlameGraphBuilder;
 use async_trait::async_trait;
+use buck2_common::cas_digest::CasDigestConfig;
+use buck2_common::cas_digest::file_digest_interner;
 use buck2_common::file_ops::metadata::FileDigest;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
-use buck2_common::init::DaemonStartupOptions;
 use buck2_common::io::fs::is_executable;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::fs::project::ProjectRoot;
@@ -79,19 +74,17 @@ use buck2_execute::blob_store::Origin;
 use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::directory::ActionDirectoryEntry;
 use buck2_execute::directory::ActionDirectoryMember;
-use buck2_execute::directory::ActionImmutableDirectory;
 use buck2_execute::directory::ActionSharedDirectory;
 use buck2_execute::directory::INTERNER;
 use buck2_execute::execute::blocking::BlockingExecutor;
+use buck2_execute::execute::blocking::testing::DummyBlockingExecutor;
 use buck2_execute::execute::clean_output_paths::cleanup_path;
 use buck2_execute::execute::readonly_outputs::make_output_paths_writable;
 use buck2_execute::execute::readonly_outputs::seal_files;
 use buck2_execute::materialize::materializer::ArtifactNotMaterializedReason;
 use buck2_execute::materialize::materializer::CasDownloadInfo;
 use buck2_execute::materialize::materializer::CleanStaleArtifactsArgs;
-use buck2_execute::materialize::materializer::CopiedArtifact;
 use buck2_execute::materialize::materializer::DeclareArtifactPayload;
-use buck2_execute::materialize::materializer::DeclareMatchOutcome;
 use buck2_execute::materialize::materializer::HeldContent;
 use buck2_execute::materialize::materializer::MaterializationError;
 use buck2_execute::materialize::materializer::MaterializationPurpose;
@@ -104,7 +97,6 @@ use buck2_execute::materialize::materializer::MaterializerIterItem;
 use buck2_execute::materialize::materializer::ReadLease;
 use buck2_execute::materialize::materializer::TrackedPaths;
 use buck2_execute::materialize::materializer::WriteLease;
-use buck2_execute::materialize::materializer::WriteRequest;
 use buck2_execute::re::manager::ReConnectionManager;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
@@ -112,6 +104,7 @@ use buck2_fs::fs_util::Linked;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::file_name::FileName;
+use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_hash::BuckMutSet;
 use buck2_util::future::join_all;
 use buck2_util::threads::thread_spawn;
@@ -128,21 +121,23 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::materializers::deferred::AccessTimesUpdates;
-use crate::materializers::deferred::DeferredMaterializerConfigs;
-use crate::materializers::deferred::MaterializeEntryError;
-use crate::materializers::deferred::MaterializerSizeStats;
-use crate::materializers::deferred::SharedMaterializingError;
-use crate::materializers::deferred::artifact_tree::ArtifactClassification;
-use crate::materializers::deferred::artifact_tree::ArtifactMaterializationMethod;
-use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
-use crate::materializers::deferred::artifact_tree::artifact_metadata_matches_entry;
-use crate::materializers::deferred::io_handler::DefaultIoHandler;
-use crate::materializers::deferred::io_handler::IoHandler;
 use crate::materializers::v2::clean_stale::Cleaner;
+use crate::materializers::v2::clean_stale_policy::CleanStaleConfig;
+use crate::materializers::v2::config::AccessTimesUpdates;
+use crate::materializers::v2::config::MaterializerConfigs;
+use crate::materializers::v2::entry::ArtifactClassification;
+use crate::materializers::v2::entry::ArtifactMetadata;
 use crate::materializers::v2::entry::DiskEntry;
+use crate::materializers::v2::entry::artifact_metadata_matches_entry;
 use crate::materializers::v2::index::DigestIndex;
+use crate::materializers::v2::io_handler::DefaultIoHandler;
+use crate::materializers::v2::io_handler::IoHandler;
+use crate::materializers::v2::io_handler::NoCasIoHandler;
+use crate::materializers::v2::symlink_targets::LinkTypes;
+use crate::materializers::v2::symlink_targets::PlannedRoots;
+use crate::materializers::v2::symlink_targets::Root;
 use crate::materializers::v2::task::Outcome;
+use crate::materializers::v2::task::SharedMaterializingError;
 use crate::materializers::v2::task::Task;
 use crate::materializers::v2::tree::DiskTree;
 use crate::materializers::v2::tree::Effects;
@@ -157,24 +152,6 @@ use crate::materializers::v2::tree::Want;
 use crate::materializers::v2::tree::WriteHold;
 use crate::sqlite::materializer_db::MaterializerState;
 use crate::sqlite::materializer_db::MaterializerStateSqliteDb;
-
-/// Rolls this implementation out to unshared daemons: one runs it when
-/// `buck2.materializer_v2_version` is set to at most this value, and the deferred materializer
-/// otherwise. Shared daemons always run it; see [`selected_by`].
-///
-/// Bump this with any fix that a rollback waited on. Setting the config above every version in
-/// the fleet rolls back; setting it to the fixed version then rolls out again to the binaries
-/// that have the fix, and to no others.
-pub const ROLLOUT_VERSION: u32 = 3;
-
-/// Whether a daemon started with these options runs this implementation rather than the deferred
-/// materializer: a shared daemon always does, an unshared one follows `ROLLOUT_VERSION`.
-pub fn selected_by(options: &DaemonStartupOptions) -> bool {
-    options.routing.is_shared()
-        || options
-            .materializer_v2_version
-            .is_some_and(|wanted| ROLLOUT_VERSION >= wanted)
-}
 
 /// How often buffered access-time bumps reach sqlite under `AccessTimesUpdates::Full`.
 const ACCESS_TIMES_FLUSH_PERIOD: Duration = Duration::from_secs(5);
@@ -199,6 +176,8 @@ pub struct DiskStateMaterializer<T: IoHandler + Allocative + 'static = DefaultIo
     materialize_final_artifacts: bool,
     /// Whether a reported root's files are made read-only (`buck2.readonly_outputs`).
     readonly_outputs: bool,
+    /// Whether a link's type, file or directory, is fixed when the link is made, as on Windows.
+    typed_links: bool,
     #[allocative(skip)]
     next_request: AtomicU64,
     #[allocative(skip)]
@@ -215,7 +194,7 @@ impl DiskStateMaterializer<DefaultIoHandler> {
         buck_out_path: ProjectRelativePathBuf,
         re_client_manager: Arc<ReConnectionManager>,
         blocking_executor: Arc<dyn BlockingExecutor>,
-        configs: DeferredMaterializerConfigs,
+        configs: MaterializerConfigs,
         sqlite_db: Option<MaterializerStateSqliteDb>,
         sqlite_state: Option<MaterializerState>,
         daemon_dispatcher: EventDispatcher,
@@ -227,8 +206,6 @@ impl DiskStateMaterializer<DefaultIoHandler> {
                 buck_out_path,
                 re_client_manager,
                 blocking_executor.dupe(),
-                // The report seals every root, whichever way it came to be on disk.
-                false,
             )),
             BlobStore::global(),
             blocking_executor,
@@ -240,6 +217,44 @@ impl DiskStateMaterializer<DefaultIoHandler> {
     }
 }
 
+impl DiskStateMaterializer<NoCasIoHandler> {
+    /// A materializer for the tests of what uses one: nothing persisted, a store of its own with
+    /// its stash under `fs`, and no CAS to download from. Must be called from within a tokio
+    /// runtime.
+    pub fn testing_new(fs: ProjectRoot) -> buck2_error::Result<Self> {
+        let buck_out_path = ProjectRelativePathBuf::unchecked_new("buck-out/v2".to_owned());
+        let blocking_executor: Arc<dyn BlockingExecutor> =
+            Arc::new(DummyBlockingExecutor { fs: fs.dupe() });
+        let store: &'static BlobStore = Box::leak(Box::new(BlobStore::new(file_digest_interner())));
+        store.attach_stash(
+            fs.resolve(&buck_out_path)
+                .join(ForwardRelativePath::unchecked_new("stash")),
+            CasDigestConfig::testing_default(),
+            blocking_executor.dupe(),
+        );
+        Self::new_with_io(
+            Arc::new(NoCasIoHandler::new(
+                fs,
+                DigestConfig::testing_default(),
+                buck_out_path,
+            )),
+            store,
+            blocking_executor,
+            MaterializerConfigs {
+                materialize_final_artifacts: true,
+                ttl_refresh_frequency: Duration::default(),
+                update_access_times: AccessTimesUpdates::Disabled,
+                clean_stale_config: CleanStaleConfig::default(),
+                readonly_outputs: false,
+                strict_leases: false,
+            },
+            None,
+            None,
+            EventDispatcher::null(),
+        )
+    }
+}
+
 impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
     /// Starts the processor thread. Must be called from within the daemon's tokio runtime, which
     /// is where the tasks that do IO run.
@@ -247,7 +262,7 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         io: Arc<T>,
         store: &'static BlobStore,
         blocking_executor: Arc<dyn BlockingExecutor>,
-        configs: DeferredMaterializerConfigs,
+        configs: MaterializerConfigs,
         mut sqlite_db: Option<MaterializerStateSqliteDb>,
         sqlite_state: Option<MaterializerState>,
         daemon_dispatcher: EventDispatcher,
@@ -264,10 +279,11 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         let mut entries_from_sqlite = 0;
         let mut refused = Vec::new();
         for entry in sqlite_state.into_iter().flatten() {
-            // Rows are trusted, as the deferred core trusts its own: what they say is on disk is
-            // tracked as such, and never checked against disk.
+            // Rows are trusted: what they say is on disk is tracked as such, and never checked
+            // against disk, link types included.
             let tracked = Tracked {
                 entry: DiskEntry::from_action(&entry.metadata),
+                links: entry.links,
                 last_access_time: entry.last_access_time,
                 classification: entry.classification,
             };
@@ -280,8 +296,9 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             }
         }
         if !refused.is_empty() {
-            // Rows that nest come from a table neither core wrote; they are dropped rather than
-            // crash every start, and the paths they named are materialized again when asked.
+            // Rows that nest come from a table this materializer did not write; they are dropped
+            // rather than crash every start, and the paths they named are materialized again when
+            // asked.
             buck2_core::soft_error!(
                 "disk_state_materializer_nested_rows",
                 internal_error!(
@@ -345,11 +362,27 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             blocking_executor,
             materialize_final_artifacts: configs.materialize_final_artifacts,
             readonly_outputs: configs.readonly_outputs,
+            typed_links: cfg!(windows),
             next_request: AtomicU64::new(0),
             shared,
             cleaner,
             entries_from_sqlite,
         })
+    }
+
+    /// Types links as Windows does, or not, whatever the platform.
+    #[cfg(test)]
+    pub(crate) fn type_links(&mut self, typed: bool) {
+        self.typed_links = typed;
+    }
+
+    /// The types `roots` gives the links of `root`, where links have types.
+    fn link_types(&self, roots: &PlannedRoots, root: &Root) -> LinkTypes {
+        if self.typed_links {
+            roots.link_types(&root.path, &root.entry)
+        } else {
+            LinkTypes::Untyped
+        }
     }
 
     /// Runs `f` on the processor thread with its state, and hands back what it returns.
@@ -408,6 +441,7 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         &self,
         guard: &RootGuard,
         entry: ArtifactMetadata,
+        links: LinkTypes,
         classification: ArtifactClassification,
     ) -> buck2_error::Result<()> {
         if self.readonly_outputs {
@@ -422,6 +456,7 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             hold,
             node: Tracked {
                 entry: DiskEntry::from_action(&entry),
+                links,
                 last_access_time: Timestamp::now(),
                 classification,
             },
@@ -445,6 +480,8 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         &self,
         granted: oneshot::Receiver<Granted>,
         root: &Root,
+        roots: Arc<PlannedRoots>,
+        links: LinkTypes,
         classification: ArtifactClassification,
         info: &Arc<CasDownloadInfo>,
         dispatcher: &EventDispatcher,
@@ -467,19 +504,33 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             }
             return Ok(held.into_guard());
         }
-        // A download of this very content that an earlier holder left running is taken over.
-        // Anything else running near the root is cancelled and waited for first: nothing may be
-        // writing there when this one does.
+        // A download of this very content that an earlier holder left running is taken over, if
+        // its link types serve this request's plan. Anything else running near the root is
+        // cancelled and waited for first: nothing may be writing there when this one does.
         let same = held.tasks.iter().position(|task| {
             task.root() == root.path
                 && !task.is_cancelled()
                 && artifact_metadata_matches_entry(task.entry(), &root.entry)
+                && task.links().serves(&links)
         });
         held.settle_except(same).await;
         if held.tasks.is_empty() {
+            // Only keep the request plan in the running download when Windows link creation
+            // actually needs it, so canceled downloads on Unix or link-free roots do not retain
+            // sibling roots in memory.
+            let download_roots = if !self.typed_links {
+                None
+            } else if matches!(&links, LinkTypes::Typed(typed) if !typed.is_empty()) {
+                Some(roots)
+            } else if contains_external_symlink(&root.entry) {
+                Some(Arc::default())
+            } else {
+                None
+            };
             held.tasks.push(Task::spawn(
                 root.path.clone(),
                 root.entry.dupe(),
+                links,
                 download_task(
                     self.io.dupe(),
                     self.blocking_executor.dupe(),
@@ -488,17 +539,24 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
                     self.sender.dupe(),
                     root.path.clone(),
                     root.entry.dupe(),
+                    download_roots,
                     exclusions,
                     info.dupe(),
                     dispatcher.dupe(),
                 ),
             ));
         }
+        let reported_links = held.tasks[0].links().dupe();
         match finished(held.finish().await) {
             Ok(()) => {
-                self.report(held.guard(), root.entry.dupe(), classification)
-                    .await
-                    .map_err(failed)?;
+                self.report(
+                    held.guard(),
+                    root.entry.dupe(),
+                    reported_links,
+                    classification,
+                )
+                .await
+                .map_err(failed)?;
                 Ok(held.into_guard())
             }
             Err(SharedMaterializingError::Error(e)) => Err(failed(e)),
@@ -544,6 +602,20 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         self.store
     }
 
+    /// Whether the tree has `value` at `path`.
+    #[cfg(test)]
+    pub(crate) async fn tracks(
+        &self,
+        path: &ProjectRelativePath,
+        value: &ArtifactValue,
+    ) -> buck2_error::Result<bool> {
+        let (path, entry) = (path.to_buf(), value.entry().dupe());
+        self.on_processor(move |processor| {
+            processor.tree.matches(&path, &entry, &LinkTypes::Untyped)
+        })
+        .await
+    }
+
     /// How many access-time bumps wait for a flush to sqlite.
     #[cfg(test)]
     pub(crate) async fn pending_access_times(&self) -> buck2_error::Result<usize> {
@@ -566,12 +638,18 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
     }
 
     /// Records content this daemon produced at the guard's root, an action's output: the stash
-    /// takes it first, since it is nowhere else, then it is reported as an intermediate output.
-    /// A download is reported through `report` alone: the CAS has it.
+    /// takes it first, since it is nowhere else, then it is reported as an intermediate output,
+    /// its links as the action typed them. A download is reported through `report` alone: the
+    /// CAS has it.
     async fn report_produced(&self, guard: &RootGuard, root: Root) -> buck2_error::Result<()> {
         self.stash(&root).await;
-        self.report(guard, root.entry, ArtifactClassification::IntermediateOnly)
-            .await
+        self.report(
+            guard,
+            root.entry,
+            LinkTypes::Untyped,
+            ArtifactClassification::IntermediateOnly,
+        )
+        .await
     }
 
     /// The roots behind a write lease this materializer handed out.
@@ -580,9 +658,7 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             .guard()
             .and_then(|guard| guard.downcast_ref::<Roots>())
             .ok_or_else(|| {
-                internal_error!(
-                    "The disk-state materializer was handed a write lease it did not grant"
-                )
+                internal_error!("The materializer was handed a write lease it did not grant")
             })
     }
 }
@@ -630,12 +706,6 @@ fn duplicate(error: &MaterializationError) -> MaterializationError {
         MaterializationError::NotFound { source } => MaterializationError::NotFound {
             source: source.clone(),
         },
-        MaterializationError::SqliteDbError { path, source } => {
-            MaterializationError::SqliteDbError {
-                path: path.clone(),
-                source: source.dupe(),
-            }
-        }
     }
 }
 
@@ -715,25 +785,50 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         let dispatcher = get_dispatcher();
 
         // One request for the inputs and the outputs, then one future per root.
+        let links: Vec<LinkTypes> = plan
+            .roots
+            .as_slice()
+            .iter()
+            .map(|root| self.link_types(&plan.roots, root))
+            .collect();
         let mut wants: Vec<(ProjectRelativePathBuf, Want)> = plan
             .roots
+            .as_slice()
             .iter()
-            .map(|root| (root.path.clone(), Want::Content(root.entry.dupe())))
+            .zip(&links)
+            .map(|(root, links)| {
+                (
+                    root.path.clone(),
+                    Want::Content(root.entry.dupe(), links.dupe()),
+                )
+            })
             .collect();
         let has_outputs = !outputs.is_empty();
         wants.extend(outputs.into_iter().map(|path| (path, Want::Write)));
         let (mut answers, withdraw) = self.acquire(wants)?;
-        let outputs = answers.split_off(plan.roots.len());
-        let inputs = join_all(plan.roots.iter().zip(answers).map(|(root, answer)| {
-            self.materialize_root(answer, root, classification, &info, &dispatcher)
-        }));
+        let outputs = answers.split_off(plan.roots.as_slice().len());
+        let answers = answers.into_iter().zip(links);
+        let inputs = join_all(plan.roots.as_slice().iter().zip(answers).map(
+            |(root, (answer, links))| {
+                self.materialize_root(
+                    answer,
+                    root,
+                    plan.roots.dupe(),
+                    links,
+                    classification,
+                    &info,
+                    &dispatcher,
+                )
+            },
+        ));
         let outputs = self.take_all(outputs);
         let (inputs, outputs) = futures::join!(inputs, outputs);
         let outputs = outputs?;
         withdraw.disarm();
 
-        let mut lease = Vec::with_capacity(plan.roots.len());
-        let mut failures: Vec<Option<MaterializationError>> = Vec::with_capacity(plan.roots.len());
+        let mut lease = Vec::with_capacity(plan.roots.as_slice().len());
+        let mut failures: Vec<Option<MaterializationError>> =
+            Vec::with_capacity(plan.roots.as_slice().len());
         for result in inputs {
             match result {
                 Ok(guard) => {
@@ -761,54 +856,6 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         })
     }
 
-    /// A copy of buck-out content is nothing to this core: the destination's value names the
-    /// same digests as the source's, and whoever needs the destination on disk materializes it
-    /// from them, out of the store or the CAS. Nor is a symlink to a source, which copies
-    /// nothing. A copy of a source file is the action's to make under `hold_or_take`
-    /// (`materialize::produce`), as a local run makes its outputs; it does not come here.
-    async fn declare_copy_impl(
-        &self,
-        _path: ProjectRelativePathBuf,
-        _value: ArtifactValue,
-        srcs: Vec<CopiedArtifact>,
-    ) -> buck2_error::Result<()> {
-        let buck_out = self.io.buck_out_path();
-        let copies_a_source_file =
-            |src: &&CopiedArtifact| !src.src.starts_with(buck_out) && has_files(&src.dest_entry);
-        if let Some(src) = srcs.iter().find(copies_a_source_file) {
-            return Err(internal_error!(
-                "A copy of `{}`, outside buck-out, was declared to the disk-state materializer, which makes no copies: the action produces it under `hold_or_take`",
-                src.src
-            ));
-        }
-        Ok(())
-    }
-
-    /// Nothing to record: content in the CAS is reached through `materialize`, which carries the
-    /// value, and the request's use case is what any download is attributed to.
-    async fn declare_cas_many_impl<'a, 'b>(
-        &self,
-        _info: Arc<CasDownloadInfo>,
-        _artifacts: Vec<DeclareArtifactPayload>,
-    ) -> buck2_error::Result<()> {
-        Ok(())
-    }
-
-    /// Not this core's: a write is the action's to make under `hold_or_take`
-    /// (`materialize::produce`), as a local run makes its outputs.
-    async fn declare_write<'a>(
-        &self,
-        _generate: Box<dyn FnOnce() -> buck2_error::Result<Vec<WriteRequest>> + Send + 'a>,
-    ) -> buck2_error::Result<Vec<ArtifactValue>> {
-        Err(internal_error!(
-            "A write was declared to the disk-state materializer, which makes no writes: the action produces it under `hold_or_take`"
-        ))
-    }
-
-    fn is_disk_state(&self) -> bool {
-        true
-    }
-
     /// Found content is backed from its path before it is handed out: a previous daemon's write
     /// or copy, whose store went with it.
     async fn hold_or_take(
@@ -829,32 +876,6 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         Ok(HeldContent::Found(ReadLease::new(Roots(vec![guard]))))
     }
 
-    /// A match is a use of the matched roots, as a read is: what a dep-file hit goes on relying
-    /// on stays active for the cleaner, as it does under the deferred core.
-    async fn declare_match(
-        &self,
-        artifacts: Vec<(ProjectRelativePathBuf, ArtifactValue)>,
-    ) -> buck2_error::Result<DeclareMatchOutcome> {
-        let all_match = self
-            .on_processor(move |processor| {
-                let all_match = artifacts
-                    .iter()
-                    .all(|(path, value)| processor.tree.matches(path, value.entry()));
-                if all_match {
-                    let now = Timestamp::now();
-                    let mut change = TreeChange::default();
-                    for (path, _) in &artifacts {
-                        change.touched.extend(processor.tree.touch(path, now));
-                    }
-                    processor.account(&change);
-                    processor.persist(change);
-                }
-                all_match
-            })
-            .await?;
-        Ok(all_match.into())
-    }
-
     async fn has_artifact_at(&self, path: ProjectRelativePathBuf) -> buck2_error::Result<bool> {
         self.on_processor(move |processor| processor.tracked_entry(&path).is_some())
             .await
@@ -867,15 +888,19 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         Ok(WriteLease::new(self.take_all_for_writing(paths).await?))
     }
 
-    /// Nothing to do: this core keeps no declarations for an unused lease to cost its paths.
-    async fn start_writing(&self, _lease: &WriteLease) -> buck2_error::Result<()> {
-        Ok(())
-    }
-
     async fn make_outputs_writable(
         &self,
+        lease: &WriteLease,
         paths: Vec<ProjectRelativePathBuf>,
     ) -> buck2_error::Result<()> {
+        let roots = self.roots_of(lease)?;
+        for path in &paths {
+            if !roots.at(path).is_some_and(RootGuard::holds_for_writing) {
+                return Err(internal_error!(
+                    "`{path}` is made writable without a write lease over it"
+                ));
+            }
+        }
         let fs = self.io.fs().dupe();
         self.blocking_executor
             .execute_io_inline(move || make_output_paths_writable(&fs, &paths))
@@ -887,7 +912,6 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         lease: &WriteLease,
         path: ProjectRelativePathBuf,
         value: ArtifactValue,
-        _from: Option<ProjectRelativePathBuf>,
         re_use_case: RemoteExecutorUseCase,
         cancellations: &CancellationContext,
     ) -> buck2_error::Result<()> {
@@ -906,6 +930,12 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         }
         // The download of a content root with nothing excluded and no report at its end: what is
         // there goes, and the content comes from a tracked path, the store or the CAS.
+        let single_root = self.typed_links.then(|| {
+            Arc::new(PlannedRoots::new(vec![Root {
+                path: path.clone(),
+                entry: entry.dupe(),
+            }]))
+        });
         download_task(
             self.io.dupe(),
             self.blocking_executor.dupe(),
@@ -914,6 +944,7 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
             self.sender.dupe(),
             path,
             entry,
+            single_root,
             Vec::new(),
             Arc::new(CasDownloadInfo::new_tracked(re_use_case)),
             get_dispatcher(),
@@ -925,29 +956,6 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
                 MaterializationError::NotFound { source }.into()
             }
         })
-    }
-
-    async fn publish(
-        &self,
-        _lease: &WriteLease,
-        src: ProjectRelativePathBuf,
-        _dest: ProjectRelativePathBuf,
-        _value: ArtifactValue,
-    ) -> buck2_error::Result<ReadLease> {
-        Err(internal_error!(
-            "`{src}` was published to the disk-state materializer, which keeps a local output where its run wrote it"
-        ))
-    }
-
-    /// Paths without values: `ensure_materialized`'s, for the previous outputs of an incremental
-    /// action. A root this core tracks is on disk, which is all the caller asks of it; one it
-    /// does not track it has no value to make, and the action starts from what is there, which
-    /// may be less than the deferred core would have given it (the plan's OQ-VALUE-STORE).
-    async fn materialize_many(
-        &self,
-        _artifact_paths: Vec<ProjectRelativePathBuf>,
-    ) -> buck2_error::Result<BoxStream<'static, Result<(), MaterializationError>>> {
-        Ok(futures::stream::empty().boxed())
     }
 
     async fn get_materialized_file_paths(
@@ -1034,18 +1042,6 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
                 .await;
         });
         Ok(UnboundedReceiverStream::new(stream).boxed())
-    }
-
-    /// TTLs are the standalone refresher's, not this core's.
-    async fn refresh_ttls(&self, _min_ttl: i64) -> buck2_error::Result<()> {
-        Ok(())
-    }
-
-    async fn get_ttl_refresh_log(&self) -> buck2_error::Result<String> {
-        Ok(
-            "The disk-state materializer does not refresh TTLs; the standalone refresher does"
-                .to_owned(),
-        )
     }
 
     async fn clean_stale_artifacts(
@@ -1152,7 +1148,7 @@ impl<T: IoHandler + Allocative> Drop for DiskStateMaterializer<T> {
         // end with the materializer's; it is told to. What it drops with its tree, the tasks and
         // IO of its roots, holds the tenant's disk lease, which the tenant's eviction waits for.
         // A guard that outlives it, a lease a shared engine still keeps, finds it stopped. The
-        // daemon exits without waiting for the thread, like the old core's.
+        // daemon exits without waiting for the thread.
         let _ignored = self.sender.send(Command::Abort);
         let _ignored = self.thread.take();
     }
@@ -1176,14 +1172,6 @@ impl std::fmt::Display for TrackedDisplay {
 }
 
 impl MaterializerEntry for TrackedDisplay {}
-
-/// One path with the entry that is, or is to be, there. Never a non-exhaustive directory: those
-/// are scaffolding around the roots inside them and are split up front.
-#[derive(Debug)]
-struct Root {
-    path: ProjectRelativePathBuf,
-    entry: ArtifactMetadata,
-}
 
 /// Splits `entry` at `path` into the roots it stands for: itself, unless it is a non-exhaustive
 /// directory, in which case each child in turn. Roots outside buck-out (a dep region rooted in a
@@ -1219,7 +1207,7 @@ fn split(
 
 /// A request's pairs as the roots the materializer works on.
 struct RequestPlan {
-    roots: Vec<Root>,
+    roots: Arc<PlannedRoots>,
     /// For each pair of the request, the indices of the roots it needs.
     pair_roots: Vec<Vec<usize>>,
 }
@@ -1275,13 +1263,16 @@ impl RequestPlan {
                 pair_roots[pair].push(root);
             }
         }
-        Self { roots, pair_roots }
+        Self {
+            roots: Arc::new(PlannedRoots::new(roots)),
+            pair_roots,
+        }
     }
 
     /// A plan that asks for nothing, for `pairs` pairs that all succeed.
     fn nothing(pairs: usize) -> Self {
         Self {
-            roots: Vec::new(),
+            roots: Arc::default(),
             pair_roots: vec![Vec::new(); pairs],
         }
     }
@@ -1300,13 +1291,14 @@ fn download_task<T: IoHandler>(
     sender: Sender,
     root: ProjectRelativePathBuf,
     entry: ArtifactMetadata,
+    roots: Option<Arc<PlannedRoots>>,
     exclusions: Vec<ProjectRelativePathBuf>,
     info: Arc<CasDownloadInfo>,
     dispatcher: EventDispatcher,
 ) -> impl for<'a> FnOnce(&'a CancellationContext) -> BoxFuture<'a, Result<(), SharedMaterializingError>>
 + Send {
-    // The requester's span is the materialization span's parent, as under the deferred core;
-    // the task runs under the requester's dispatcher with that span proxied in.
+    // The requester's span is the materialization span's parent: the task runs under the
+    // requester's dispatcher with that span proxied in.
     let parent_span = current_span();
     move |cancellations| {
         let scope = dispatcher.dupe();
@@ -1413,19 +1405,27 @@ fn download_task<T: IoHandler>(
             exclusions.extend(served);
             let delta = delta_entry(&entry, &root, &exclusions, io.digest_config())
                 .map_err(SharedMaterializingError::Error)?;
-            io.materialize_entry(
-                root,
-                Arc::new(ArtifactMaterializationMethod::CasDownload { info }),
-                delta,
-                dispatcher,
-                cancellations,
-            )
-            .await
-            .map_err(shared)
+            io.materialize_entry(root, info, delta, roots, dispatcher, cancellations)
+                .await
+                .map_err(SharedMaterializingError::from)
         };
         maybe_proxy_current_span(parent_span, move || with_dispatcher_async(scope, download))
             .boxed()
     }
+}
+
+/// Whether `entry` is, or contains, an external symlink.
+fn contains_external_symlink(entry: &ArtifactMetadata) -> bool {
+    let mut walk = unordered_entry_walk(entry.as_ref().map_dir(Directory::as_ref));
+    while let Some((_, entry)) = walk.next() {
+        if matches!(
+            entry,
+            DirectoryEntry::Leaf(ActionDirectoryMember::ExternalSymlink(_))
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A file a root needs on disk.
@@ -1497,17 +1497,6 @@ fn copy_from_disk(
     copied
 }
 
-/// Whether `entry` has a file anywhere in it.
-fn has_files(entry: &ActionDirectoryEntry<ActionImmutableDirectory>) -> bool {
-    let mut walk = unordered_entry_walk(entry.as_ref().map_dir(Directory::as_ref));
-    while let Some((_, entry)) = walk.next() {
-        if let DirectoryEntry::Leaf(ActionDirectoryMember::File(_)) = entry {
-            return true;
-        }
-    }
-    false
-}
-
 /// The files of `entry`, on disk under `root`, as the store wants them for insertion.
 fn files_to_insert(
     fs: &ProjectRoot,
@@ -1542,13 +1531,6 @@ fn started(
             "A materialization task was cancelled before it started"
         ))
     })
-}
-
-fn shared(e: MaterializeEntryError) -> SharedMaterializingError {
-    match e {
-        MaterializeEntryError::Error(e) => SharedMaterializingError::Error(e),
-        MaterializeEntryError::NotFound(e) => SharedMaterializingError::NotFound(e),
-    }
 }
 
 /// Removes what is at `root` and not in `entry`, leaving the excluded paths untouched. Without
@@ -1866,6 +1848,13 @@ enum Command {
     Sync(Box<dyn FnOnce(&mut Processor) + Send>),
     /// Ends the processor with whatever it holds: the materializer is gone.
     Abort,
+}
+
+/// The logical bytes of the tracked roots, by classification.
+#[derive(Allocative, Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MaterializerSizeStats {
+    pub(crate) final_output: u64,
+    pub(crate) intermediate_only: u64,
 }
 
 /// What the requesters read without asking the processor: the queue's depth, and the tracked
@@ -2319,6 +2308,7 @@ impl Processor {
                 table.insert_disk_entry(
                     path,
                     &tracked.entry,
+                    &tracked.links,
                     tracked.last_access_time,
                     tracked.classification,
                 )?;
@@ -2390,11 +2380,15 @@ impl Processor {
 mod tests {
     use buck2_common::file_ops::metadata::FileMetadata;
     use buck2_core::fs::project::ProjectRootTemp;
+    use buck2_execute::artifact_utils::ArtifactValueBuilder;
     use buck2_execute::directory::ActionDirectoryBuilder;
     use buck2_execute::directory::ActionDirectoryMember;
+    use buck2_execute::directory::new_symlink;
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 
     use super::*;
+    use crate::materializers::v2::symlink_targets::LinkType;
+    use crate::materializers::v2::tree_structure::materialize_dirs_and_syms;
 
     fn path(s: &str) -> ProjectRelativePathBuf {
         ProjectRelativePathBuf::unchecked_new(s.to_owned())
@@ -2509,9 +2503,173 @@ mod tests {
             ],
             &buck_out,
         );
-        let roots: Vec<&str> = plan.roots.iter().map(|root| root.path.as_str()).collect();
+        let roots: Vec<&str> = plan
+            .roots
+            .as_slice()
+            .iter()
+            .map(|root| root.path.as_str())
+            .collect();
         assert_eq!(roots, vec!["buck-out/d", "buck-out/e"]);
         assert_eq!(plan.pair_roots, vec![vec![0], vec![0], vec![1], vec![]]);
+    }
+
+    #[test]
+    fn test_link_type_follows_chains_to_a_directory() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let fs = temp.path();
+        let outer = path("buck-out/config/outer");
+        let middle = path("buck-out/config/middle");
+        let inner = path("buck-out/config/inner");
+        let target = path("buck-out/content/out");
+        let mut builder = ArtifactValueBuilder::new(fs, DigestConfig::testing_default());
+        builder.add_symlink(&middle, &outer)?;
+        builder.add_symlink(&inner, &middle)?;
+        builder.add_symlinked(
+            &ArtifactValue::new(dir(&[("child", "content")]), None),
+            target.clone(),
+            &inner,
+        )?;
+        let value = builder.build(&outer)?;
+        let plan = RequestPlan::new(&[(outer.clone(), value)], &path("buck-out"));
+
+        // Every hop of the chain infers a directory, without anything on disk.
+        for root in plan.roots.as_slice() {
+            if let DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(link)) = &root.entry {
+                assert_eq!(
+                    plan.roots
+                        .link_type(root.path.as_forward_relative_path(), link.target()),
+                    Some(LinkType::Directory),
+                    "{}",
+                    root.path
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_link_type_is_a_file_only_where_the_chain_ends_at_a_planned_file()
+    -> buck2_error::Result<()> {
+        let make_link = |p: &str, target: &str| -> buck2_error::Result<_> {
+            Ok((
+                path(p),
+                ArtifactValue::new(DirectoryEntry::Leaf(new_symlink(target)?), None),
+            ))
+        };
+        let plan = RequestPlan::new(
+            &[
+                make_link("buck-out/a", "b")?,
+                make_link("buck-out/b", "a")?,
+                make_link("buck-out/c", "missing")?,
+                make_link("buck-out/d", "payload")?,
+                make_link("buck-out/e", "../../outside")?,
+                make_link("buck-out/f", "d")?,
+                (
+                    path("buck-out/payload"),
+                    ArtifactValue::new(file("x"), None),
+                ),
+            ],
+            &path("buck-out"),
+        );
+        let roots = &plan.roots;
+        // A loop, a missing target and a target outside the plan leave the type to the disk.
+        let expected = [
+            ("buck-out/a", None),
+            ("buck-out/b", None),
+            ("buck-out/c", None),
+            ("buck-out/d", Some(LinkType::File)),
+            ("buck-out/e", None),
+            ("buck-out/f", Some(LinkType::File)),
+        ];
+        for (p, link_type) in expected {
+            let root = roots
+                .as_slice()
+                .iter()
+                .find(|root| root.path.as_str() == p)
+                .expect("every link is a root of the plan");
+            let DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(link)) = &root.entry else {
+                panic!("`{p}` is a link");
+            };
+            assert_eq!(
+                roots.link_type(root.path.as_forward_relative_path(), link.target()),
+                link_type,
+                "{p}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_planned_links_take_their_type_from_the_plan() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let fs = temp.path();
+        let mut builder = ActionDirectoryBuilder::empty_exhaustive();
+        for (p, entry) in [
+            ("out/child", file("content")),
+            ("payload.txt", file("payload")),
+            ("link", DirectoryEntry::Leaf(new_symlink("out")?)),
+            ("middle", DirectoryEntry::Leaf(new_symlink("link")?)),
+            (
+                "file_link",
+                DirectoryEntry::Leaf(new_symlink("payload.txt")?),
+            ),
+        ] {
+            builder
+                .insert(
+                    ForwardRelativePath::unchecked_new(p),
+                    entry.map_dir(|d| d.into_builder()),
+                )
+                .unwrap();
+        }
+        builder.mark_uniformly_exhaustive();
+        let entry: ArtifactMetadata = DirectoryEntry::Dir(
+            builder
+                .fingerprint(DigestConfig::testing_default().as_directory_serializer())
+                .shared(&*INTERNER),
+        );
+        let root = path("buck-out/x");
+        let roots = PlannedRoots::new(vec![Root {
+            path: root.clone(),
+            entry: entry.dupe(),
+        }]);
+        let dest = fs.resolve(&root);
+        let at = |name: &str| dest.join(ForwardRelativePath::unchecked_new(name));
+        // An older directory, which a reader may still hold, is where the plan puts a file.
+        std::fs::create_dir_all(at("payload.txt/old"))?;
+
+        materialize_dirs_and_syms(entry.as_ref(), &dest, Some((fs, &roots)))?;
+
+        // Every link keeps its target, though nothing it points at is on disk yet.
+        for (link, target) in [
+            ("link", "out"),
+            ("middle", "link"),
+            ("file_link", "payload.txt"),
+        ] {
+            assert_eq!(
+                std::fs::read_link(at(link))?.file_name(),
+                std::path::Path::new(target).file_name(),
+                "{link}"
+            );
+        }
+        // Only Windows records a link's type: the plan proves `link` and `middle`, through
+        // `link`, directory links, while `file_link` points at a file, whatever is there now.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            for (link, is_dir) in [("link", true), ("middle", true), ("file_link", false)] {
+                let file_type = std::fs::symlink_metadata(at(link))?.file_type();
+                assert_eq!(file_type.is_symlink_dir(), is_dir, "{link}");
+            }
+        }
+
+        // The directory link resolves once its target downloads, and the file link once its
+        // file replaces the older directory.
+        fs.write_file(path("buck-out/x/out/child"), "content", false)?;
+        assert_eq!(std::fs::read_to_string(at("link/child"))?, "content");
+        std::fs::remove_dir_all(at("payload.txt"))?;
+        fs.write_file(path("buck-out/x/payload.txt"), "payload", false)?;
+        assert_eq!(std::fs::read_to_string(at("file_link"))?, "payload");
+        Ok(())
     }
 
     #[test]

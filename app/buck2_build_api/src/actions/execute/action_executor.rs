@@ -359,20 +359,6 @@ pub struct CommandExecutionRef<'a> {
     pub incremental_kind: buck2_data::IncrementalKind,
 }
 
-pub(crate) const fn did_upload_from_upload_result(upload_result: buck2_data::UploadResult) -> bool {
-    matches!(upload_result, buck2_data::UploadResult::Uploaded)
-}
-
-impl CommandExecutionRef<'_> {
-    pub fn did_cache_upload(&self) -> bool {
-        did_upload_from_upload_result(self.cache_upload_result)
-    }
-
-    pub fn did_dep_file_cache_upload(&self) -> bool {
-        did_upload_from_upload_result(self.dep_file_cache_upload_result)
-    }
-}
-
 impl ActionExecutionKind {
     pub fn as_enum(&self) -> buck2_data::ActionExecutionKind {
         match self {

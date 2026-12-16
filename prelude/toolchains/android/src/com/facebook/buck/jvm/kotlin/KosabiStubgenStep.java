@@ -86,6 +86,8 @@ public class KosabiStubgenStep extends KotlincStep {
         kosabiJvmAbiGenEarlyTerminationMessagePrefix,
         compilationClasspath,
         ImmutableList.of(),
+        ImmutableList.of(),
+        ImmutableList.of(),
         verifySourceOnlyAbiConstraints,
         postKotlinCompilationFailureSteps,
         depTrackerPath,

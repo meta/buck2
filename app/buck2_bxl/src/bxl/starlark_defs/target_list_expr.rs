@@ -21,7 +21,6 @@ use buck2_core::configuration::compatibility::ResultMaybeCompatible;
 use buck2_core::global_cfg_options::GlobalCfgOptions;
 use buck2_core::pattern::pattern::ParsedPattern;
 use buck2_core::pattern::pattern_type::TargetPatternExtra;
-use buck2_core::provider::label::ConfiguredProvidersLabel;
 use buck2_core::target::label::label::TargetLabel;
 use buck2_error::BuckErrorContext;
 use buck2_hash::BuckMutInsertionSet;
@@ -42,10 +41,11 @@ use dupe::Dupe;
 use dupe::IterDupedExt;
 use either::Either;
 use starlark::values::Heap;
+use starlark::values::TypeOf;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
-use starlark::values::list::ListType;
+use starlark::values::list::StarlarkList;
 use starlark::values::string::StarlarkStr;
 
 use crate::bxl::starlark_defs::context::BxlContext;
@@ -144,14 +144,14 @@ pub(crate) enum ConfiguredTargetNodeArg<'v> {
 #[derive(UnpackValue)]
 pub(crate) enum TargetSetOrTargetList<'v> {
     TargetSet(ValueOf<'v, StarlarkTargetSet<TargetNode>>),
-    TargetList(ValueOf<'v, ListType<TargetNodeOrTargetLabelOrStr<'v>>>),
+    TargetList(ValueOf<'v, StarlarkList<'v, TypeOf<'v, TargetNodeOrTargetLabelOrStr<'v>>>>),
 }
 
 #[derive(UnpackValue)]
 pub(crate) enum ConfiguredTargetListArg<'v> {
     ConfiguredTargetSet(ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>),
     TargetSet(ValueOf<'v, StarlarkTargetSet<TargetNode>>),
-    TargetList(ValueOf<'v, ListType<ConfiguredTargetNodeArg<'v>>>),
+    TargetList(ValueOf<'v, StarlarkList<'v, TypeOf<'v, ConfiguredTargetNodeArg<'v>>>>),
 }
 
 #[derive(UnpackValue)]
@@ -163,7 +163,7 @@ pub(crate) enum TargetListExprArg<'v> {
 #[derive(UnpackValue)]
 pub(crate) enum ConfiguredTargetListExprArg<'v> {
     Target(ConfiguredTargetNodeArg<'v>),
-    List(ValueOf<'v, ConfiguredTargetListArg<'v>>),
+    List(ValueOf<'v, TypeOf<'v, ConfiguredTargetListArg<'v>>>),
 }
 
 impl<'v> TargetListExpr<'v, TargetNode> {
@@ -182,6 +182,10 @@ impl<'v> TargetListExpr<'v, TargetNode> {
         self,
         ctx: &mut DiceComputations<'_>,
     ) -> buck2_error::Result<Cow<'v, TargetSet<TargetNode>>> {
+        if let Self::TargetSet(targets) = self {
+            return Ok(targets);
+        }
+
         let set = ctx
             .try_compute_join(self.iter(), async |ctx, node_or_ref| {
                 node_or_ref.get_from_dice(ctx).await
@@ -256,12 +260,6 @@ impl<'v> TargetListExpr<'v, ConfiguredTargetNode> {
             ),
             _ => None,
         })
-    }
-
-    pub(crate) fn as_provider_labels(&self) -> Vec<ConfiguredProvidersLabel> {
-        self.iter()
-            .map(|e| ConfiguredProvidersLabel::default_for(e.node_ref().dupe()))
-            .collect()
     }
 
     pub(crate) async fn unpack_opt(
@@ -404,13 +402,13 @@ impl<'v> TargetListExpr<'v, ConfiguredTargetNode> {
     }
 
     async fn unpack_iterable(
-        value: ValueOf<'v, ConfiguredTargetListArg<'v>>,
+        value: ValueOf<'v, TypeOf<'v, ConfiguredTargetListArg<'v>>>,
         global_cfg_options: &GlobalCfgOptions,
         ctx: &BxlContext<'_>,
         dice: &mut DiceComputations<'_>,
         keep_going: bool,
     ) -> buck2_error::Result<TargetListExpr<'v, ConfiguredTargetNode>> {
-        match value.try_get()? {
+        match value.convert::<ConfiguredTargetListArg>()? {
             ConfiguredTargetListArg::ConfiguredTargetSet(s) => {
                 Ok(Self::TargetSet(Cow::Borrowed(s.as_ref())))
             }
@@ -539,7 +537,7 @@ impl<'v> TargetListExpr<'v, TargetNode> {
 
                 for item in items.iter() {
                     let item = item?;
-                    let unpacked = Self::unpack_literal(item.get(), ctx, dice).await?;
+                    let unpacked = Self::unpack_literal(item.convert()?, ctx, dice).await?;
 
                     match unpacked {
                         TargetListExpr::One(node) => resolved.push(node),
@@ -829,7 +827,7 @@ impl OwnedTargetListExprArg {
                 TargetSetOrTargetList::TargetList(list) => {
                     let owned_targets = list
                         .iter()
-                        .map(|item| buck2_error::Ok(OwnedTargetNodeArg::from_ref(&item?.get())))
+                        .map(|item| buck2_error::Ok(OwnedTargetNodeArg::from_ref(&item?.read())))
                         .collect::<buck2_error::Result<_>>()?;
                     OwnedTargetListExprArg::TargetList(owned_targets)
                 }
@@ -858,5 +856,52 @@ impl OwnedTargetListExprArg {
                 Ok(StarlarkTargetSet(result))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod resolved_set_tests {
+    use std::ptr;
+
+    use buck2_node::nodes::unconfigured::testing::TargetNodeExt;
+    use buck2_node::rule_type::RuleType;
+    use dice::DetectCycles;
+    use dice::Dice;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn resolved_target_sets_reuse_their_storage() -> buck2_error::Result<()> {
+        let dice = Dice::builder().build(DetectCycles::Disabled);
+        let transaction = dice.updater(dice.new_root().await).commit().await;
+        let mut targets = TargetSet::with_capacity(32);
+        targets.extend(["root//pkg:z", "root//pkg:a"].map(|label| {
+            TargetNode::testing_new(
+                TargetLabel::testing_parse(label),
+                RuleType::Forward,
+                Vec::new(),
+                None,
+            )
+        }));
+        let first_node = targets.get_index(0).unwrap() as *const TargetNode;
+
+        let borrowed = TargetListExpr::TargetSet(Cow::Borrowed(&targets))
+            .get(&mut transaction.ctx())
+            .await?;
+        assert!(ptr::eq(borrowed.as_ref(), &targets));
+        drop(borrowed);
+
+        let owned = TargetListExpr::TargetSet(Cow::Owned(targets))
+            .get(&mut transaction.ctx())
+            .await?;
+        assert_eq!(owned.get_index(0).unwrap() as *const TargetNode, first_node);
+        assert_eq!(
+            owned
+                .iter_names()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["root//pkg:z", "root//pkg:a"],
+        );
+        Ok(())
     }
 }

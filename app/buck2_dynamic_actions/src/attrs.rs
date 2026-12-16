@@ -34,9 +34,9 @@ use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::dict::DictRef;
-use starlark::values::list::ListRef;
-use starlark::values::tuple::TupleRef;
+use starlark::values::dict::StarlarkDict;
+use starlark::values::list::StarlarkList;
+use starlark::values::tuple::StarlarkTuple;
 use starlark::values::typing::TypeCompiled;
 
 use crate::dynamic_value::StarlarkDynamicValue;
@@ -332,18 +332,18 @@ impl<'v> DynamicAttrType<'v> {
                 Ok(DynamicAttrValue::Value(value))
             }
             DynamicAttrType::List(elem_ty) => {
-                let list = <&ListRef>::unpack_value_err(value)?;
+                let list = <StarlarkList>::unpack_value_err(value)?;
                 let mut res = Vec::with_capacity(list.len());
-                for elem in list.iter() {
+                for elem in list.values() {
                     res.push(elem_ty.coerce(elem)?);
                 }
                 Ok(DynamicAttrValue::List(res.into()))
             }
             DynamicAttrType::Dict(elem_ty) => {
                 let (key_ty, value_ty) = &**elem_ty;
-                let dict = DictRef::unpack_value_err(value)?;
+                let dict = <StarlarkDict>::unpack_value_err(value)?;
                 let mut res = BuckMutInsertionMap::with_capacity(dict.len());
-                for (key, value) in dict.iter_hashed() {
+                for (key, value) in dict.entries_hashed() {
                     if !key_ty.matches(key.into_key()) {
                         return Err(buck2_error!(
                             buck2_error::ErrorTag::Input,
@@ -357,7 +357,7 @@ impl<'v> DynamicAttrType<'v> {
                 Ok(DynamicAttrValue::Dict(res))
             }
             DynamicAttrType::Tuple(elem_tys) => {
-                let tuple = <&TupleRef>::unpack_value_err(value)?;
+                let tuple = <StarlarkTuple>::unpack_value_err(value)?;
                 if tuple.len() != elem_tys.len() {
                     return Err(buck2_error!(
                         buck2_error::ErrorTag::Input,
@@ -367,7 +367,7 @@ impl<'v> DynamicAttrType<'v> {
                     ));
                 }
                 let mut res = Vec::with_capacity(elem_tys.len());
-                for (elem, ty) in tuple.iter().zip(elem_tys.iter()) {
+                for (elem, ty) in tuple.values().zip(elem_tys.iter()) {
                     res.push(ty.coerce(elem)?);
                 }
                 Ok(DynamicAttrValue::Tuple(res.into()))

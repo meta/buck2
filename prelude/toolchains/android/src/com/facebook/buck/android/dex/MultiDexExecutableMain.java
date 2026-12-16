@@ -117,6 +117,10 @@ public class MultiDexExecutableMain {
   @Option(name = "--pre-dexed-inputs")
   private boolean preDexedInputs = false;
 
+  /** The jars of the desugared library, when the app uses core library desugaring. */
+  @Option(name = "--desugared-lib")
+  private List<String> desugaredLibraryJars = new ArrayList<>();
+
   public static void main(String[] args) throws IOException {
     MultiDexExecutableMain main = new MultiDexExecutableMain();
     CmdLineParser parser = new CmdLineParser(main);
@@ -158,6 +162,9 @@ public class MultiDexExecutableMain {
   private void run() throws IOException {
     Optional<Integer> minSdkVersion =
         Optional.ofNullable(minSdkVersionString).map(Integer::parseInt);
+    Optional<String> desugaredLibraryConfiguration =
+        DesugaredLibrary.readConfiguration(
+            desugaredLibraryJars.stream().map(Paths::get).collect(ImmutableList.toImmutableList()));
     Path d8OutputDir = Files.createTempDirectory(getScratchPath(), "d8_output_dir");
     Path canaryClassDirectory = Files.createTempDirectory(getScratchPath(), "canary_classes");
     ImmutableList<Path> filesToDex = readInputPaths(Paths.get(filesToDexList));
@@ -238,7 +245,8 @@ public class MultiDexExecutableMain {
                 Paths.get(androidJar),
                 primaryDexClasspath,
                 minSdkVersion,
-                D8_THREAD_COUNT);
+                D8_THREAD_COUNT,
+                desugaredLibraryConfiguration);
           } catch (CompilationFailedException e) {
             throw new IOException(e);
           }
@@ -274,7 +282,8 @@ public class MultiDexExecutableMain {
                 Paths.get(androidJar),
                 primaryDexClasspath,
                 minSdkVersion,
-                D8_THREAD_COUNT);
+                D8_THREAD_COUNT,
+                desugaredLibraryConfiguration);
           } catch (CompilationFailedException e) {
             throw new IOException(e);
           } catch (D8Utils.MultipleDexOutputException e) {
@@ -339,7 +348,8 @@ public class MultiDexExecutableMain {
               Paths.get(androidJar),
               classpath,
               minSdkVersion,
-              D8_THREAD_COUNT);
+              D8_THREAD_COUNT,
+              desugaredLibraryConfiguration);
     } catch (CompilationFailedException e) {
       throw new IOException(e);
     }
@@ -540,7 +550,8 @@ public class MultiDexExecutableMain {
           Optional.empty(),
           Paths.get(androidJar),
           ImmutableList.of(),
-          minSdkVersion);
+          minSdkVersion,
+          Optional.empty());
     } catch (CompilationFailedException e) {
       throw new IOException(e);
     }

@@ -13,10 +13,12 @@ use std::sync::Arc;
 
 use buck2_common::file_ops::trait_::DiceFileOps;
 use buck2_common::pattern::package_roots::collect_package_roots;
+use buck2_common::pattern::package_roots::collect_package_roots_with_listing;
 use buck2_common::pattern::resolve::ResolvedPattern;
 use buck2_core::package::PackageLabel;
 use buck2_core::package::PackageLabelWithModifiers;
 use buck2_core::pattern::pattern::Modifiers;
+use buck2_core::pattern::pattern::PackageSpec;
 use buck2_core::pattern::pattern::ParsedPattern;
 use buck2_core::pattern::pattern::ParsedPatternWithModifiers;
 use buck2_core::pattern::pattern_type::PatternType;
@@ -38,7 +40,6 @@ use crate::nodes::eval_result::EvaluationResult;
 use crate::nodes::frontend::TargetGraphCalculation;
 use crate::nodes::unconfigured::TargetNode;
 use crate::nodes::unconfigured::TargetNodeRef;
-use crate::super_package::SuperPackage;
 
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = Input)]
@@ -108,7 +109,7 @@ async fn resolve_patterns_and_load_buildfiles<'c, 'd, T: PatternType>(
         }
     }
 
-    collect_package_roots(&DiceFileOps(ctx), recursive_packages, |package| {
+    collect_package_roots_with_listing(ctx, recursive_packages, |package| {
         let package = package?;
         spec.add_package(package.dupe(), Modifiers::new(None));
         builder.load_package(package);
@@ -171,7 +172,6 @@ pub struct LoadedPatterns<T: PatternType> {
 
 pub struct PackageLoadedPatterns<T: PatternType> {
     targets: BTreeMap<(TargetName, T), TargetNode>,
-    super_package: SuperPackage,
 }
 
 impl<T: PatternType> PackageLoadedPatterns<T> {
@@ -189,10 +189,6 @@ impl<T: PatternType> PackageLoadedPatterns<T> {
 
     pub fn into_values(self) -> impl Iterator<Item = TargetNode> {
         self.targets.into_values()
-    }
-
-    pub fn super_package(&self) -> &SuperPackage {
-        &self.super_package
     }
 }
 
@@ -285,6 +281,7 @@ fn apply_spec<T: PatternType>(
     spec: ResolvedPattern<T>,
     load_results: BTreeMap<PackageLabel, buck2_error::Result<Arc<EvaluationResult>>>,
     skip_missing_targets: MissingTargetBehavior,
+    filter: Option<&(dyn Fn(TargetNodeRef<'_>) -> buck2_error::Result<bool> + Send + Sync)>,
 ) -> buck2_error::Result<LoadedPatterns<T>> {
     let mut all_targets: BTreeMap<_, buck2_error::Result<PackageLoadedPatterns<T>>> =
         BTreeMap::new();
@@ -295,7 +292,27 @@ fn apply_spec<T: PatternType>(
         };
         match result {
             Ok(res) => {
-                let (label_to_node, missing) = res.apply_spec(pkg_spec);
+                let (label_to_node, missing) = match (pkg_spec, filter) {
+                    (PackageSpec::All(), Some(filter)) => {
+                        let targets = res
+                            .targets()
+                            .values()
+                            .filter_map(|node| match filter(node) {
+                                Ok(true) => Some(Ok((
+                                    (node.label().name().to_owned(), T::default()),
+                                    node.to_owned(),
+                                ))),
+                                Ok(false) => None,
+                                Err(error) => Some(Err(error)),
+                            })
+                            .collect::<buck2_error::Result<BTreeMap<_, _>>>()?;
+                        if targets.is_empty() {
+                            continue;
+                        }
+                        (targets, None)
+                    }
+                    (pkg_spec, _) => res.apply_spec(pkg_spec),
+                };
                 if let Some(missing) = missing {
                     match skip_missing_targets {
                         MissingTargetBehavior::Fail => {
@@ -311,7 +328,6 @@ fn apply_spec<T: PatternType>(
                     package_with_modifiers,
                     Ok(PackageLoadedPatterns {
                         targets: label_to_node,
-                        super_package: res.super_package().dupe(),
                     }),
                 );
             }
@@ -331,6 +347,18 @@ pub async fn load_patterns<T: PatternType>(
     parsed_patterns: Vec<ParsedPattern<T>>,
     skip_missing_targets: MissingTargetBehavior,
 ) -> buck2_error::Result<LoadedPatterns<T>> {
+    load_patterns_with_filter(ctx, parsed_patterns, skip_missing_targets, None).await
+}
+
+/// Loads patterns with an optional filter for targets enumerated by package or recursive patterns.
+/// Explicit names use regular target lookup. Package errors remain in the results.
+/// Enumeration omits healthy packages with no matching targets when filtering.
+pub async fn load_patterns_with_filter<T: PatternType>(
+    ctx: &mut DiceComputations<'_>,
+    parsed_patterns: Vec<ParsedPattern<T>>,
+    skip_missing_targets: MissingTargetBehavior,
+    filter: Option<&(dyn Fn(TargetNodeRef<'_>) -> buck2_error::Result<bool> + Send + Sync)>,
+) -> buck2_error::Result<LoadedPatterns<T>> {
     ctx.with_linear_recompute(|ctx| {
         async move {
             let (spec, mut load_package_futs) =
@@ -342,7 +370,7 @@ pub async fn load_patterns<T: PatternType>(
                 results.insert(pkg, load_res);
             }
 
-            apply_spec(spec, results, skip_missing_targets)
+            apply_spec(spec, results, skip_missing_targets, filter)
         }
         .boxed()
     })
@@ -365,7 +393,7 @@ pub async fn load_patterns_with_modifiers<T: PatternType>(
                 results.insert(pkg, load_res);
             }
 
-            apply_spec(spec, results, skip_missing_targets)
+            apply_spec(spec, results, skip_missing_targets, None)
         }
         .boxed()
     })

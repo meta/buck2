@@ -1,0 +1,30 @@
+oncall("build_infra")
+
+# Moshi's KSP code generator, as `ksp("com.squareup.moshi:moshi-kotlin-codegen")` in Gradle.
+java_annotation_processor(
+    name = "moshi-kotlin-codegen",
+    processor_class = "KSP:com.squareup.moshi.kotlin.codegen.ksp.JsonClassSymbolProcessorProvider",
+    deps = ["//libs/com/squareup/moshi/moshi-kotlin-codegen:moshi-kotlin-codegen"],
+)
+
+kotlin_library(
+    name = "moshi",
+    srcs = glob(["src/main/kotlin/**/*.kt"]),
+    plugins = [":moshi-kotlin-codegen"],
+    visibility = ["PUBLIC"],
+    deps = ["//libs/com/squareup/moshi/moshi:moshi"],
+)
+
+robolectric_test(
+    name = "tests",
+    srcs = glob(["src/test/kotlin/**/*.kt"]),
+    language = "KOTLIN",
+    manifest = "//testing:TestAndroidManifest.xml",
+    robolectric_runtime_dependencies = ["//libs/org/robolectric/android-all-instrumented:android-all-instrumented"],
+    deps = [
+        ":moshi",
+        "//libs/com/squareup/moshi/moshi:moshi",
+        "//libs/junit/junit:junit",
+        "//libs/org/robolectric/robolectric:robolectric",
+    ],
+)

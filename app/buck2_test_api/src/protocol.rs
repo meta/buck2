@@ -74,6 +74,11 @@ pub trait TestOrchestrator: Send + Sync {
         // When true, disables test execution cache lookups even if the test rule
         // supports it.
         disable_test_execution_caching: bool,
+        // When the command waits for local permits, it goes behind waiting commands with a
+        // smaller value (ties keep arrival order). `None` bypasses the priority gate, so
+        // commands without a priority (including local build/link actions, cacheable listings,
+        // and tests missing a priority) are prioritized ahead of waiting prioritized commands.
+        local_priority: Option<u64>,
     ) -> buck2_error::Result<ExecuteResponse>;
 
     /// reports a test is done

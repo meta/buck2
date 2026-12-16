@@ -12,9 +12,11 @@ use std::future;
 use std::io;
 use std::io::Write;
 use std::marker::PhantomData;
+use std::mem;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -39,6 +41,7 @@ use buck2_certs::validate::validate_certs;
 use buck2_cli_proto::daemon_api_server::*;
 use buck2_cli_proto::*;
 use buck2_common::buckd_connection::BUCK_AUTH_TOKEN_HEADER;
+use buck2_common::buckd_connection::BUCK_DAEMON_EXITING_HEADER;
 use buck2_common::cancellation::CancellationScope;
 use buck2_common::ignores::ignore_set::IgnoreSet;
 use buck2_common::init::DaemonStartupConfig;
@@ -62,6 +65,7 @@ use buck2_events::BuckEvent;
 use buck2_events::Event;
 use buck2_events::daemon_id::DaemonId;
 use buck2_events::dispatch::EventDispatcher;
+use buck2_events::metadata::fog_template;
 use buck2_events::source::ChannelEventSource;
 use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::materialize::materializer::FinalArtifactMaterialization;
@@ -93,6 +97,7 @@ use buck2_server_ctx::streaming_request_handler::StreamingRequestHandler;
 use buck2_server_ctx::test_command::TEST_COMMAND;
 use buck2_server_starlark_debug::run::run_dap_server_command;
 use buck2_test::executor_launcher::get_all_test_executors;
+use buck2_util::system_stats::container_memory_hard_limit_bytes;
 use buck2_util::system_stats::container_memory_limit_bytes;
 use buck2_util::system_stats::num_cores;
 use buck2_util::system_stats::system_memory_stats;
@@ -127,6 +132,7 @@ use tonic::Code;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
+use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
 use tonic::service::InterceptorLayer;
 
@@ -138,12 +144,19 @@ use crate::command_observer::ObservedCommand;
 use crate::ctx::ServerCommandContext;
 use crate::daemon::crash::crash;
 use crate::daemon::dice::TenantDiceProvider;
+use crate::daemon::event_log::daemon_event_log;
+use crate::daemon::event_log::end_logs;
 use crate::daemon::multi_event_stream::MultiEventStream;
 use crate::daemon::server_allocative::spawn_allocative;
 use crate::daemon::state::DaemonState;
 use crate::daemon::state::Registrant;
+use crate::daemon::state::RegistrationFailure;
+use crate::daemon::state::ReservationFailure;
+use crate::daemon::state::TenantEviction;
+use crate::daemon::state::TenantReservation;
 use crate::file_status::file_status_command;
 use crate::hydration::hydration_command;
+use crate::memory_pressure_restart::wait_for_restart_reason;
 use crate::new_generic::new_generic_command;
 use crate::paging::EvictionGate;
 use crate::paging::cancel_active_page_out;
@@ -225,9 +238,9 @@ impl DaemonInactivityConfig {
 }
 
 #[derive(Allocative)]
-struct DaemonShutdown {
-    /// Whether a shutdown was triggered.
-    started: AtomicBool,
+pub(crate) struct DaemonShutdown {
+    /// The shutdown that was triggered, once one was.
+    triggered: OnceLock<buck2_data::DaemonShutdown>,
     /// This channel is used to trigger a graceful shutdown of the grpc server. After
     /// an item is sent on this channel, the server will start rejecting new requests
     /// and once current requests are finished the server will shutdown. The item is
@@ -245,7 +258,7 @@ impl DaemonShutdown {
     /// As we might be processing a `kill()` (or other) request, we cannot wait for the server to actually
     /// shutdown (as it will wait for current requests to finish), so this returns immediately.
     fn start_shutdown(&self, reason: buck2_data::DaemonShutdown, timeout: Option<Duration>) {
-        if self.started.swap(true, Ordering::Relaxed) {
+        if self.triggered.set(reason.clone()).is_err() {
             return;
         }
 
@@ -262,9 +275,25 @@ impl DaemonShutdown {
         let _ = self.shutdown_channel.unbounded_send(shutdown_deadline);
     }
 
-    /// Whether a shutdown was triggered. The daemon then takes no new commands.
-    fn has_started(&self) -> bool {
-        self.started.load(Ordering::Relaxed)
+    /// Fails once a shutdown was triggered: the daemon then takes no new commands.
+    fn check_not_triggered(&self) -> Result<(), DaemonShuttingDown> {
+        match self.triggered.get() {
+            Some(shutdown) => Err(DaemonShuttingDown(shutdown.clone())),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A shutdown was triggered, so the daemon takes no new commands. A command gets this error or
+/// is interrupted by the shutdown depending only on when it arrives, so both carry the same tag.
+#[derive(Debug, buck2_error::Error)]
+#[error("Failed to run command, `buckd` is shutting down soon! This happened because: {0}")]
+#[buck2(tag = InterruptedByDaemonShutdown)]
+struct DaemonShuttingDown(buck2_data::DaemonShutdown);
+
+impl From<DaemonShuttingDown> for Status {
+    fn from(error: DaemonShuttingDown) -> Self {
+        exiting_status(error.to_string())
     }
 }
 
@@ -292,11 +321,19 @@ impl BuckdServerInitPreferences {
         let Self {
             enable_trace_io,
             reject_materializer_state,
-            daemon_startup_config,
+            mut daemon_startup_config,
             daemon_originating_cgroup,
             in_process,
             ..
         } = self;
+        let hydration = &mut daemon_startup_config.startup_options.hydration;
+        if hydration.as_ref().is_some_and(|h| !h.page_on_remote_volume)
+            && buck2_data::FogVolumeType::from_template(fog_template().as_deref())
+                == Some(buck2_data::FogVolumeType::Remote)
+        {
+            tracing::info!("Paging disabled: Fog template indicates a remote root volume");
+            *hydration = None;
+        }
         (
             TenantStateInitPreferences {
                 enable_trace_io,
@@ -358,6 +395,16 @@ impl TenantStateInitPreferences {
                 .daemon_buck_settings()
                 .hydration
                 .key_read_ahead(),
+            projection_fingerprints: self
+                .daemon_startup_config
+                .daemon_buck_settings()
+                .hydration
+                .projection_fingerprints(),
+            compact_retained_memory: self
+                .daemon_startup_config
+                .daemon_buck_settings()
+                .hydration
+                .compact_retained_memory(),
         })?;
         let data = configure_dice_data_for_buck(DiceRootConfiguration {
             io,
@@ -414,6 +461,8 @@ pub(crate) struct BuckdServerData {
     start_time: prost_types::Timestamp,
     start_instant: Instant,
     daemon_shutdown: Arc<DaemonShutdown>,
+    /// This daemon runs as a thread inside its only client (`--no-buckd`).
+    in_process: bool,
     daemon_state: Arc<DaemonState>,
     #[allocative(skip)]
     cert_state: CertState,
@@ -430,22 +479,30 @@ pub(crate) struct BuckdServerData {
 /// How long a daemon that is restarting gives its commands to hear of it.
 const RESTART_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The most of the shutdown budget the daemon's final resource-control report may take.
+const SHUTDOWN_REPORT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// The shutdown of the daemon that this process runs. An in-process daemon's is not kept
 /// here: its client is the only one that could start another.
 static DAEMON_SHUTDOWN: Mutex<Weak<DaemonShutdown>> = Mutex::new(Weak::new());
 
-/// Shuts the daemon down for `error`, for its clients to start another. An in-process daemon
-/// is left running.
+/// Shuts the daemon down for `error`, for its clients to start another and run their commands
+/// again. An in-process daemon is left running.
 pub fn restart_daemon(error: &buck2_error::Error) {
     let Some(daemon_shutdown) = DAEMON_SHUTDOWN.lock().upgrade() else {
         return;
     };
-    let shutdown = buck2_data::DaemonShutdown {
+    daemon_shutdown.start_shutdown(restart_shutdown(error), Some(RESTART_TIMEOUT));
+}
+
+/// What a daemon that restarts for `error` tells its commands as it shuts down.
+fn restart_shutdown(error: &buck2_error::Error) -> buck2_data::DaemonShutdown {
+    buck2_data::DaemonShutdown {
         reason: format!("{error:#}"),
         callers: Vec::new(),
         error_tag: None,
-    };
-    daemon_shutdown.start_shutdown(shutdown, Some(RESTART_TIMEOUT));
+        restart_error: Some(Box::new(error.into())),
+    }
 }
 
 /// The BuckdServer implements the DaemonApi.
@@ -505,16 +562,74 @@ impl Drop for PendingRegistration {
     }
 }
 
-impl BuckdServer {
-    fn shutdown_after_final_tenant_eviction(&self) {
-        self.0.daemon_shutdown.start_shutdown(
+/// Why one registration of a tenant generation did not complete.
+enum Registration {
+    /// The daemon evicted the generation on its proxy's loss; the tenant is fine.
+    Evicted(buck2_error::Error),
+    Failed(Status),
+}
+
+impl From<Status> for Registration {
+    fn from(status: Status) -> Self {
+        Self::Failed(status)
+    }
+}
+
+impl From<RegistrationFailure> for Registration {
+    fn from(failure: RegistrationFailure) -> Self {
+        match failure {
+            RegistrationFailure::Evicted(error) => Self::Evicted(error),
+            RegistrationFailure::Failed(error) => {
+                Self::Failed(Status::failed_precondition(format!("{error:#}")))
+            }
+        }
+    }
+}
+
+/// The status for a failed reservation. A refusal because the daemon has committed to exit says so,
+/// so the client can wait for the daemon to be gone and start its own.
+fn registry_status(failure: ReservationFailure) -> Status {
+    let exiting = matches!(failure, ReservationFailure::Exiting);
+    let message = format!("{:#}", failure.into_error());
+    if exiting {
+        exiting_status(message)
+    } else {
+        Status::failed_precondition(message)
+    }
+}
+
+/// The status of a request refused because the daemon has committed to exit; see
+/// `BUCK_DAEMON_EXITING_HEADER`.
+fn exiting_status(message: String) -> Status {
+    let mut status = Status::failed_precondition(message);
+    status
+        .metadata_mut()
+        .insert(BUCK_DAEMON_EXITING_HEADER, MetadataValue::from_static("1"));
+    status
+}
+
+impl DaemonShutdown {
+    /// Starts the shutdown the registry decides on; see `DaemonStateData::on_exit_committed`.
+    pub(crate) fn start_after_final_tenant_eviction(&self) {
+        self.start_shutdown(
             buck2_data::DaemonShutdown {
                 reason: "The final tenant was evicted".to_owned(),
                 callers: Vec::new(),
                 error_tag: None,
+                restart_error: None,
             },
             None,
         );
+    }
+}
+
+impl BuckdServer {
+    /// Whether the daemon had committed to exit when the eviction completed. With other evictions
+    /// still draining then, the last of them decides and this is false; the callers treat a false
+    /// as "not yet", never as a promise that the daemon stays.
+    async fn exits_after(&self, eviction: &TenantEviction) -> bool {
+        eviction.completed.clone().await;
+        self.0.daemon_state.data().exiting()
     }
 
     /// The spec of the proxy for a tenant generation, from what is known before the tenant
@@ -559,15 +674,55 @@ impl BuckdServer {
     /// published before the tenant initializes, so that a `kill` that arrives during
     /// initialization reaches the tenant through the proxy as it does afterwards. Returns the
     /// generation and the proxy's connection record.
+    ///
+    /// A generation evicted on its proxy's loss while it registered says nothing against the
+    /// tenant: it is registered again, once, with a fresh generation. A second such eviction is
+    /// reported, so a tenant evicted on every registration is noticed. An eviction a `kill` or
+    /// `clean` asked for fails the registration, since it meant to stop the command.
     async fn register_tenant_with_proxy(
         &self,
         context: &ClientContext,
         reject_materializer_state: Option<SqliteIdentity>,
+        mut reservation: Option<TenantReservation>,
     ) -> Result<(u64, DaemonProcessInfo), Status> {
+        let mut first = None;
+        loop {
+            let error = match self
+                .register_tenant_generation(
+                    context,
+                    reject_materializer_state.clone(),
+                    reservation.take(),
+                )
+                .await
+            {
+                Ok(registered) => return Ok(registered),
+                Err(Registration::Failed(status)) => return Err(status),
+                Err(Registration::Evicted(error)) => error,
+            };
+            self.check_if_accepting_requests()?;
+            if let Some(first) = first {
+                return Err(Status::failed_precondition(format!(
+                    "Tenant was evicted during two registrations in a row: {error:#}; the first: {first:#}"
+                )));
+            }
+            tracing::info!("Registering again after an eviction by proxy loss: {error:#}");
+            first = Some(error);
+        }
+    }
+
+    async fn register_tenant_generation(
+        &self,
+        context: &ClientContext,
+        reject_materializer_state: Option<SqliteIdentity>,
+        reservation: Option<TenantReservation>,
+    ) -> Result<(u64, DaemonProcessInfo), Registration> {
         let data = self.0.daemon_state.data().clone();
-        let reservation = data
-            .reserve_tenant_for_client_context(context)
-            .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+        let reservation = match reservation {
+            Some(reservation) => reservation,
+            None => data
+                .reserve_tenant_for_client_context(context)
+                .map_err(registry_status)?,
+        };
         let generation = reservation.generation();
         let mut pending = PendingRegistration {
             server: Some(BuckdServer(self.0.dupe())),
@@ -592,27 +747,64 @@ impl BuckdServer {
             }
             Err(error) => {
                 pending.disarm();
+                // The eviction completes once the generation's state is released, and the
+                // reservation holds it.
+                drop(reservation);
                 self.evict_failed_registration(context, generation, false)
                     .await;
-                return Err(Status::internal(format!(
-                    "Launching tenant proxy: {error:#}"
-                )));
+                return Err(Status::internal(format!("Launching tenant proxy: {error:#}")).into());
             }
         };
+        let proxy_lost = reservation.proxy_lost();
         match data
             .register_reserved_tenant(reservation, reject_materializer_state)
             .await
         {
             Ok(generation) => {
                 pending.disarm();
+                // Read after the registrant has left; see `TenantReservation::proxy_lost`. The lost
+                // proxy is gone, so there is none to retire.
+                if proxy_lost.load(Ordering::SeqCst) {
+                    self.evict_failed_registration(context, generation, false)
+                        .await;
+                    let error = buck2_error!(
+                        ErrorTag::Environment,
+                        "Tenant proxy was lost as the registration completed"
+                    );
+                    return Err(Self::unless_client_evicted(
+                        RegistrationFailure::Evicted(error),
+                        &proxy_lost,
+                    ));
+                }
                 Ok((generation, published))
             }
-            Err(error) => {
+            Err(failure) => {
                 pending.disarm();
-                self.evict_failed_registration(context, generation, true)
+                let proxy_remains = matches!(failure, RegistrationFailure::Failed(_));
+                self.evict_failed_registration(context, generation, proxy_remains)
                     .await;
-                Err(Status::failed_precondition(format!("{error:#}")))
+                Err(Self::unless_client_evicted(failure, &proxy_lost))
             }
+        }
+    }
+
+    /// The failure of a registration overtaken by proxy loss, once the eviction completed. If a
+    /// client's command joined the eviction meanwhile, it stands against the registration, which is
+    /// not made again.
+    fn unless_client_evicted(
+        failure: RegistrationFailure,
+        proxy_lost: &AtomicBool,
+    ) -> Registration {
+        match failure {
+            RegistrationFailure::Evicted(error) if !proxy_lost.load(Ordering::SeqCst) => {
+                RegistrationFailure::Failed(
+                    error.context(
+                        "Tenant was evicted by a client's command during its registration",
+                    ),
+                )
+                .into()
+            }
+            failure => failure.into(),
         }
     }
 
@@ -632,16 +824,13 @@ impl BuckdServer {
             .0
             .daemon_state
             .data()
-            .evict_tenant_generation(context, Some(generation))
+            .evict_failed_tenant_generation(context, generation)
         {
             Ok(Some(eviction)) => {
-                eviction.completed.await;
-                daemon_exits = eviction.final_tenant;
-                if daemon_exits {
-                    self.shutdown_after_final_tenant_eviction();
-                }
+                daemon_exits = self.exits_after(&eviction).await;
             }
-            Ok(None) => {}
+            // Already completed and forgotten, so the answer is settled.
+            Ok(None) => daemon_exits = self.0.daemon_state.data().exiting(),
             Err(error) => {
                 tracing::warn!(generation, "Evicting a failed registration: {error:#}");
             }
@@ -694,18 +883,10 @@ impl BuckdServer {
                     &eviction,
                     super::proxies::PROXY_EVICTION_TIMEOUT,
                 );
-                let final_tenant = eviction.final_tenant;
                 let recovery_allowed = eviction.recovery_allowed.clone();
                 Ok(Some(super::proxies::ProxyEviction {
-                    final_tenant,
                     recovery_allowed,
-                    completed: async move {
-                        eviction.completed.await;
-                        if final_tenant {
-                            server.shutdown_after_final_tenant_eviction();
-                        }
-                    }
-                    .boxed(),
+                    completed: async move { server.exits_after(&eviction).await }.boxed(),
                 }))
             }),
             register_replacement: Arc::new(move |previous| {
@@ -734,7 +915,7 @@ impl BuckdServer {
                         return Ok(None);
                     }
                     let (_, published) = server
-                        .register_tenant_with_proxy(&context, None)
+                        .register_tenant_with_proxy(&context, None, None)
                         .await
                         .map_err(|status| {
                             buck2_error::buck2_error!(
@@ -807,12 +988,8 @@ impl BuckdServer {
         };
 
         let cert_state = CertState::new().await;
-        certs_validation_background_job(cert_state.dupe()).await;
-        #[cfg(unix)]
-        executable_cache::keep_cached_background_job()?;
-        // Keeps the variable in `buck2 help-env` on platforms without the job.
-        #[cfg(not(unix))]
-        buck2_core::buck2_env_name!("DOTSLASH_ARTIFACT_DIR");
+        certs_validation_background_job(&rt, cert_state.dupe());
+        buck2_test::command::pin_test_executor(buck2_settings::INTERNAL_DEFAULT_EXECUTOR);
 
         let inactivity_config = DaemonInactivityConfig::try_new(
             init_ctx
@@ -841,7 +1018,7 @@ impl BuckdServer {
 
         let auth_token = process_info.auth_token.clone();
         let daemon_shutdown = Arc::new(DaemonShutdown {
-            started: AtomicBool::new(false),
+            triggered: OnceLock::new(),
             shutdown_channel,
         });
         if !in_process {
@@ -857,6 +1034,7 @@ impl BuckdServer {
             },
             start_instant: Instant::now(),
             daemon_shutdown,
+            in_process,
             daemon_state: daemon_state.clone(),
             cert_state,
             inactivity_config: inactivity_config.clone(),
@@ -864,6 +1042,9 @@ impl BuckdServer {
             log_reload_handle,
             rt,
         }));
+        daemon_state
+            .data()
+            .on_exit_committed(Arc::downgrade(&api_server.0.daemon_shutdown));
 
         let (shutdown, shutdown_deadline) = server_shutdown_signal(
             command_receiver,
@@ -899,6 +1080,18 @@ impl BuckdServer {
         let shutdown_deadline = shutdown_deadline
             .await
             .unwrap_or_else(|_| tokio::time::Instant::now() + DEFAULT_KILL_TIMEOUT);
+        // The report gets a small slice of the budget, so that a stalled Scribe send cannot
+        // take the time the log flush and the DICE idle wait below are owed.
+        let report_deadline =
+            shutdown_deadline.min(tokio::time::Instant::now() + SHUTDOWN_REPORT_TIMEOUT);
+        if let Some(memory_tracker) = &daemon_state.data().memory_tracker
+            && timeout_at(report_deadline, memory_tracker.report_daemon_shutdown())
+                .await
+                .is_err()
+        {
+            eprintln!("timed out reporting the daemon's shutdown");
+        }
+        end_logs(shutdown_deadline).await;
         if timeout_at(shutdown_deadline, daemon_state.data().wait_for_dice_idle())
             .await
             .is_err()
@@ -970,10 +1163,14 @@ impl BuckdServer {
     /// The body of `run_streaming`, compiled once for all commands. `#[inline(never)]` keeps
     /// it from being inlined back into each command's `run_streaming` instantiation.
     #[inline(never)]
-    fn run_streaming_erased(
-        &self,
+    /// Starts `command` and returns the stream of its events. `observed_command` is the
+    /// caller's until the command's events are streamed: it is what observes the command
+    /// from the time that is started here, so that the caller can end it if this fails.
+    fn run_streaming_erased<'a>(
+        &'a self,
         command: Box<dyn ErasedStreamingCommand>,
-    ) -> BoxFuture<'_, buck2_error::Result<Response<ResponseStream>>> {
+        observed_command: &'a mut ObservedCommand,
+    ) -> BoxFuture<'a, buck2_error::Result<Response<ResponseStream>>> {
         Box::pin(async move {
             let command_start = Instant::now();
 
@@ -994,7 +1191,15 @@ impl BuckdServer {
 
             let daemon_state = self.0.daemon_state.dupe();
             let trace_id = client_ctx.trace_id.parse()?;
-            let (events, dispatch) = daemon_state.prepare_events(trace_id).await?;
+            let (event_log_sender, event_log_events) = client_ctx
+                .daemon_event_log
+                .as_ref()
+                .map(|_| daemon_event_log(soft_error_context.dupe()))
+                .unzip();
+            let event_log_flusher = event_log_sender.as_ref().map(|sender| sender.flusher());
+            let (events, dispatch) = daemon_state
+                .prepare_events(trace_id, event_log_sender)
+                .await?;
             let dispatch = dispatch.with_soft_error_context(soft_error_context);
             let ActiveCommand {
                 guard,
@@ -1014,21 +1219,23 @@ impl BuckdServer {
             let data = daemon_state.data();
             // Observed before the tenant is set up, so a command whose tenant fails to set up, or
             // whose client goes away meanwhile, is reported too.
-            let observed_command = ObservedCommand::start(
+            *observed_command = ObservedCommand::start(
                 dispatch.trace_id(),
                 client_ctx,
                 &data.tenant_paths_for_client_context(client_ctx)?,
                 &data.daemon_buck_settings().event_forwarding,
             )?;
-            let tenant = match data.tenant_for_client_context(client_ctx).await {
-                Ok(tenant) => tenant,
-                Err(e) => {
-                    let e = error_before_stream(self.0.cert_state.dupe(), e).await;
-                    observed_command.end(&error_to_command_result(e.dupe()));
-                    return Ok(error_to_response_stream(e));
-                }
-            };
+            let tenant = data.tenant_for_client_context(client_ctx).await?;
             let repo = tenant.repo.dupe();
+
+            if let Some(event_log_events) = event_log_events
+                && let Some(request) = &client_ctx.daemon_event_log
+                && let Some(event_log) = event_log_events
+                    .write(client_ctx, request, &repo.paths)
+                    .await?
+            {
+                dispatch.instant_event(event_log);
+            }
 
             // The total disk space on `buck-out`, effectively fixed for the daemon's life.
             // Captured here alongside `SystemInfo` and handed to this command's
@@ -1100,6 +1307,8 @@ impl BuckdServer {
                 },
                 num_cores: Some(num_cores() as u64),
                 container_memory_limit_bytes: container_memory_limit_bytes(),
+                fog_template: fog_template(),
+                container_memory_hard_limit_bytes: container_memory_hard_limit_bytes(),
             });
 
             // Fire off a snapshot before we start doing anything else. We use the metrics emitted here
@@ -1126,11 +1335,13 @@ impl BuckdServer {
                 )
             });
 
+            let in_process = self.0.in_process;
+            let daemon_age = command_start.duration_since(self.0.start_instant);
             let cancellation = tenant.cancellation.clone();
             let resp = streaming(
                 events,
                 state,
-                observed_command,
+                mem::take(observed_command),
                 dispatch.dupe(),
                 daemon_shutdown_channel,
                 &cancellation,
@@ -1170,7 +1381,51 @@ impl BuckdServer {
                                 total_disk_space_bytes,
                             )?;
 
-                            let res = command.run(&context, dispatch.dupe()).await;
+                            // A restart interrupts this command too, and its client runs it
+                            // again only where commands are restarted.
+                            let restart_reason = async {
+                                let settings = &context.buck_settings().daemon;
+                                if in_process
+                                    || !context.base_context.repo().restart_daemon_on_error
+                                    || !settings.daemon.restart_under_memory_pressure()
+                                {
+                                    return std::future::pending().await;
+                                }
+                                wait_for_restart_reason(
+                                    &settings.resource_control,
+                                    &settings.hydration,
+                                    daemon_age,
+                                    context.base_context.tenant.dice_manager.unsafe_dice(),
+                                    context.base_context.daemon.memory_tracker.as_ref(),
+                                )
+                                .await
+                            };
+                            let res = {
+                                let run = command.run(&context, dispatch.dupe());
+                                futures::pin_mut!(run);
+                                tokio::select! {
+                                    res = &mut run => res,
+                                    reason = restart_reason => {
+                                        // The restart usually takes this command with it
+                                        // before it reaches `finalize`, so the command sends
+                                        // its paging telemetry now, while its client still
+                                        // listens. A command that does finish first sends it
+                                        // again in `finalize`, and its client keeps the later.
+                                        context.emit_paging_summary().await;
+                                        let error = buck2_error!(
+                                            ErrorTag::DaemonRestartMemoryPressure,
+                                            "The buck2 daemon is restarting: {reason}"
+                                        );
+                                        let _reported = tag_error!(
+                                            "daemon_restart_memory_pressure",
+                                            error,
+                                            daemon_restart_requested: true,
+                                            task: false
+                                        );
+                                        run.await
+                                    }
+                                }
+                            };
 
                             // Build failures are reported inside a successful response, so the
                             // command's own result does not say whether a deferred read failed.
@@ -1216,6 +1471,10 @@ impl BuckdServer {
                         drop(version_control_revision_collector);
                         #[cfg(unix)]
                         drop(memory_reporter);
+                        // The result says how much of the event log the daemon has written.
+                        if let Some(event_log_flusher) = &event_log_flusher {
+                            event_log_flusher.flush().await;
+                        }
                         match result {
                             Ok(_) => dispatch.command_result(result_to_command_result(result)),
                             Err(e) => {
@@ -1275,11 +1534,18 @@ impl BuckdServer {
             _types: PhantomData,
         });
 
-        match self.run_streaming_erased(command).await {
+        let mut observed_command = ObservedCommand::default();
+        match self
+            .run_streaming_erased(command, &mut observed_command)
+            .await
+        {
             Ok(resp) => Ok(resp),
-            Err(e) => Ok(error_to_response_stream(
-                error_before_stream(self.0.cert_state.dupe(), e).await,
-            )),
+            Err(e) => {
+                let e = error_before_stream(self.0.cert_state.dupe(), e).await;
+                // The error is the result of a command that was observed to start.
+                observed_command.end(&error_to_command_result(e.dupe()));
+                Ok(error_to_response_stream(e))
+            }
         }
     }
 
@@ -1302,15 +1568,19 @@ impl BuckdServer {
     }
 
     /// Checks if the server is accepting requests.
-    #[allow(clippy::result_large_err)]
-    fn check_if_accepting_requests(&self) -> Result<(), Status> {
-        if self.0.daemon_shutdown.has_started() {
-            Err(Status::failed_precondition(
-                "Failed to run command, `buckd` is shutting down soon!",
-            ))
-        } else {
-            Ok(())
+    fn check_if_accepting_requests(&self) -> Result<(), DaemonShuttingDown> {
+        self.0.daemon_shutdown.check_not_triggered()?;
+        // The registry commits to exit before the shutdown is triggered, while its last eviction
+        // drains; a command that arrives in between is refused the same way.
+        if self.0.daemon_state.data().exiting() {
+            return Err(DaemonShuttingDown(buck2_data::DaemonShutdown {
+                reason: "The final tenant was evicted".to_owned(),
+                callers: Vec::new(),
+                error_tag: None,
+                restart_error: None,
+            }));
         }
+        Ok(())
     }
 
     fn note_command_activity(&self, activity: DaemonActivity) {
@@ -1380,6 +1650,8 @@ fn error_to_command_result(e: buck2_error::Error) -> CommandResult {
         result: Some(command_result::Result::Error(
             buck2_data::ErrorReport::from(&e),
         )),
+        event_log_size_bytes: None,
+        event_log_peak_queued_bytes: None,
     }
 }
 
@@ -1389,6 +1661,8 @@ fn result_to_command_result<R: Into<command_result::Result>>(
     match result {
         Ok(result) => CommandResult {
             result: Some(result.into()),
+            event_log_size_bytes: None,
+            event_log_peak_queued_bytes: None,
         },
         Err(e) => error_to_command_result(e),
     }
@@ -1613,7 +1887,7 @@ struct QueryCommandOptions {
 }
 
 impl OneshotCommandOptions for QueryCommandOptions {
-    fn pre_run(&self, _server: &BuckdServer) -> Result<(), Status> {
+    fn pre_run(&self, _server: &BuckdServer) -> Result<(), DaemonShuttingDown> {
         Ok(())
     }
 }
@@ -1669,7 +1943,7 @@ impl DaemonApi for BuckdServer {
 
         impl OneshotCommandOptions for KillRunCommandOptions {
             /// kill should be always available
-            fn pre_run(&self, _server: &BuckdServer) -> Result<(), Status> {
+            fn pre_run(&self, _server: &BuckdServer) -> Result<(), DaemonShuttingDown> {
                 Ok(())
             }
         }
@@ -1685,6 +1959,7 @@ impl DaemonApi for BuckdServer {
                 reason: req.reason,
                 callers: req.callers,
                 error_tag: None,
+                restart_error: None,
             };
 
             if self.0.daemon_state.data().routing().is_shared() {
@@ -2249,10 +2524,10 @@ impl DaemonApi for BuckdServer {
         let context = req
             .context
             .ok_or_else(|| Status::invalid_argument("missing tenant client context"))?;
-        // A rejected materializer database belongs to one generation of the tenant. That
-        // generation is evicted, bounded as a client's direct eviction is, so that the
-        // registration below creates one with a fresh database. The daemon keeps serving
-        // through the eviction even when the generation was its only tenant.
+        // A rejected materializer database belongs to one generation of the tenant. The generation
+        // is evicted and replaced in one step, so the daemon keeps serving even when it was the
+        // only tenant.
+        let mut reservation = None;
         if let Some(rejected) = &req.reject_materializer_state {
             let data = self.0.daemon_state.data();
             let current = data
@@ -2266,16 +2541,25 @@ impl DaemonApi for BuckdServer {
                     .ok()
                     .and_then(|metadata| metadata.materializer_state_identity)
                     .is_some_and(|identity| identity.to_string() == *rejected)
-                && let Some(eviction) = data
-                    .evict_tenant_generation_for_replacement(&context, generation)
-                    .map_err(|error| Status::internal(format!("{error:#}")))?
             {
-                super::proxies::arm_tenant_eviction_watchdog(&eviction, Duration::from_secs(10));
-                eviction.completed.await;
+                let (eviction, reserved) = data
+                    .replace_tenant_generation(&context, generation)
+                    .map_err(registry_status)?;
+                if let Some(eviction) = eviction {
+                    super::proxies::arm_tenant_eviction_watchdog(
+                        &eviction,
+                        Duration::from_secs(10),
+                    );
+                }
+                reservation = Some(reserved);
             }
         }
         let (generation, _) = self
-            .register_tenant_with_proxy(&context, req.reject_materializer_state.map(Into::into))
+            .register_tenant_with_proxy(
+                &context,
+                req.reject_materializer_state.map(Into::into),
+                reservation,
+            )
             .await?;
         let materializer_state_identity = self
             .0
@@ -2305,46 +2589,29 @@ impl DaemonApi for BuckdServer {
         let context = req
             .context
             .ok_or_else(|| Status::invalid_argument("missing tenant client context"))?;
-        let eviction = self
-            .0
-            .daemon_state
-            .data()
+        let data = self.0.daemon_state.data();
+        let eviction = data
             .evict_tenant_generation(&context, req.expected_generation)
             .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
-        let shutting_down = eviction
-            .as_ref()
-            .is_some_and(|eviction| eviction.final_tenant);
         // The watchdog stops the whole process tree, which is only a fallback for a shared
         // daemon; an unshared daemon's eviction is its shutdown.
         if let (Some(eviction), Some(timeout)) = (&eviction, timeout)
-            && self.0.daemon_state.data().routing().is_shared()
+            && data.routing().is_shared()
         {
             super::proxies::arm_tenant_eviction_watchdog(eviction, timeout);
         }
-        if shutting_down && req.expected_generation.is_none() && timeout.is_none() {
-            self.shutdown_after_final_tenant_eviction();
-        }
-        if shutting_down && (req.expected_generation.is_some() || timeout.is_some()) {
-            // A fenced or bounded eviction of the final tenant shuts the daemon down once the
-            // eviction completes, whether or not this request waits for it.
-            let completed = eviction.as_ref().map(|eviction| eviction.completed.clone());
-            let server = BuckdServer(self.0.dupe());
-            let shutdown = async move {
-                if let Some(completed) = completed {
-                    completed.await;
-                }
-                server.shutdown_after_final_tenant_eviction();
-            };
-            if req.wait_for_completion.unwrap_or(true) {
-                shutdown.await;
-            } else {
-                tokio::spawn(shutdown);
+        // Evicting the final tenant shuts the daemon down when the eviction completes, whether or
+        // not this request waits, unless a tenant registers first.
+        let shutting_down = match &eviction {
+            // Nothing to evict, or an eviction already completed: the answer is settled.
+            None => data.exiting(),
+            Some(eviction) if req.wait_for_completion.unwrap_or(true) => {
+                self.exits_after(eviction).await
             }
-        } else if req.wait_for_completion.unwrap_or(true)
-            && let Some(eviction) = &eviction
-        {
-            eviction.completed.clone().await;
-        }
+            // Before the eviction completes, only whether it can end the daemon is known. An
+            // eviction joined after completion is settled.
+            Some(eviction) => data.exiting() || (eviction.running() && eviction.empties_registry),
+        };
         Ok(Response::new(EvictTenantResponse {
             evicted: eviction.is_some(),
             generation: eviction.as_ref().map_or(0, |eviction| eviction.generation),
@@ -2372,13 +2639,11 @@ impl DaemonApi for BuckdServer {
             .data()
             .evict_project_tenants_for_client_context(&context, isolation)
             .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
-        if eviction.final_tenant {
-            self.shutdown_after_final_tenant_eviction();
-        }
         eviction.completed.await;
+        // The evictions have completed, so the answer is settled.
         Ok(Response::new(EvictProjectTenantsResponse {
+            shutting_down: self.0.daemon_state.data().exiting(),
             generations: eviction.generations,
-            shutting_down: eviction.final_tenant,
         }))
     }
 
@@ -2434,7 +2699,16 @@ impl DaemonApi for BuckdServer {
                 .trace_id
                 .parse()
                 .map_err(buck2_error::Error::from)?;
-            let (event_source, dispatcher) = self.0.daemon_state.prepare_events(trace_id).await?;
+            let (event_log_sender, event_log_events) = client_ctx
+                .daemon_event_log
+                .as_ref()
+                .map(|_| daemon_event_log(soft_error_context.dupe()))
+                .unzip();
+            let (event_source, dispatcher) = self
+                .0
+                .daemon_state
+                .prepare_events(trace_id, event_log_sender)
+                .await?;
             let dispatcher = dispatcher.with_soft_error_context(soft_error_context);
             let active_command = ActiveCommand::new(&dispatcher, client_ctx.sanitized_argv.clone());
             let tenant = self
@@ -2443,6 +2717,14 @@ impl DaemonApi for BuckdServer {
                 .data()
                 .tenant_for_client_context(client_ctx)
                 .await?;
+            if let Some(event_log_events) = event_log_events
+                && let Some(request) = &client_ctx.daemon_event_log
+                && let Some(event_log) = event_log_events
+                    .write(client_ctx, request, &tenant.repo.paths)
+                    .await?
+            {
+                dispatcher.instant_event(event_log);
+            }
             (event_source, dispatcher, active_command, tenant)
         };
 
@@ -2677,8 +2959,7 @@ impl DaemonApi for BuckdServer {
 
 /// Options to configure the execution of a oneshot command (i.e. what happens in `oneshot()`).
 trait OneshotCommandOptions: Send + Sync + 'static {
-    #[allow(clippy::result_large_err)]
-    fn pre_run(&self, server: &BuckdServer) -> Result<(), Status> {
+    fn pre_run(&self, server: &BuckdServer) -> Result<(), DaemonShuttingDown> {
         server.check_if_accepting_requests()
     }
 }
@@ -2723,8 +3004,7 @@ trait ErasedStreamingCommand: Send + 'static {
 
     fn build_options(&self) -> Option<&CommonBuildOptions>;
 
-    #[allow(clippy::result_large_err)]
-    fn pre_run(&self, server: &BuckdServer) -> Result<(), Status>;
+    fn pre_run(&self, server: &BuckdServer) -> Result<(), DaemonShuttingDown>;
 
     fn triggers_idle_page_out(&self) -> bool;
 
@@ -2774,7 +3054,7 @@ where
         self.req.build_options()
     }
 
-    fn pre_run(&self, server: &BuckdServer) -> Result<(), Status> {
+    fn pre_run(&self, server: &BuckdServer) -> Result<(), DaemonShuttingDown> {
         self.opts.pre_run(server)
     }
 
@@ -2910,73 +3190,12 @@ async fn inactivity_timeout(
         reason,
         callers: Vec::new(),
         error_tag: Some(ErrorTag::DaemonInactivityTimeout as i32),
+        restart_error: None,
     })
 }
 
-// Unix only: Windows refuses to delete an executable that is running.
-#[cfg(unix)]
-mod executable_cache {
-    use std::env;
-    use std::path::Path;
-    use std::time::Duration;
-    use std::time::SystemTime;
-
-    use buck2_core::buck2_env;
-    use buck2_core::soft_error;
-    use buck2_core::soft_error_or_panic;
-    use buck2_fs::async_fs_util;
-    use buck2_fs::paths::abs_path::AbsPathBuf;
-
-    /// The directory whose mtime the launcher that cached this binary reads to tell whether the
-    /// binary is in use.
-    fn cache_dir() -> buck2_error::Result<Option<AbsPathBuf>> {
-        let Some(dir) = buck2_env!("DOTSLASH_ARTIFACT_DIR")? else {
-            return Ok(None);
-        };
-        // Every descendant of a launched program inherits the variable, so it may name the
-        // directory of a different binary.
-        let holds_this_binary = env::current_exe().is_ok_and(|exe| exe.starts_with(Path::new(dir)));
-        if !holds_this_binary {
-            return Ok(None);
-        }
-        Ok(Some(AbsPathBuf::new(dir)?))
-    }
-
-    /// A cache cleaner that judges use by mtime takes a daemon no client has run through the
-    /// launcher for a while to be unused, and deletes the binary it is running.
-    pub(super) fn keep_cached_background_job() -> buck2_error::Result<()> {
-        let dir = match cache_dir() {
-            Ok(Some(dir)) => dir,
-            Ok(None) => return Ok(()),
-            Err(e) => {
-                soft_error!("daemon_executable_cache_dir_invalid", e);
-                return Ok(());
-            }
-        };
-
-        tokio::task::spawn(async move {
-            const INTERVAL: Duration = Duration::from_secs(60 * 60);
-            let mut reported = false;
-            loop {
-                tokio::time::sleep(INTERVAL).await;
-                let touched = async_fs_util::set_modified(&dir, SystemTime::now()).await;
-                if let Err(e) = touched
-                    && !reported
-                {
-                    reported = true;
-                    soft_error_or_panic!(
-                        "daemon_executable_cache_dir_touch_failed",
-                        e.categorize_internal()
-                    );
-                }
-            }
-        });
-        Ok(())
-    }
-}
-
-async fn certs_validation_background_job(cert_state: CertState) {
-    tokio::task::spawn(async move {
+fn certs_validation_background_job(rt: &Handle, cert_state: CertState) {
+    rt.spawn(async move {
         const CERTS_VALIDATION_INTERVAL: u64 = 60 * 60; // 1 hour
         loop {
             tokio::time::sleep(Duration::from_secs(CERTS_VALIDATION_INTERVAL)).await;
@@ -3174,6 +3393,54 @@ mod tests {
     use super::*;
     use crate::active_commands::ActiveCommandDropGuard;
     use crate::active_commands::REGISTRY_TEST_LOCK;
+
+    #[test]
+    fn test_restart_shuts_the_daemon_down_with_the_error_it_restarts_for() {
+        let tag = ErrorTag::DaemonRestartMemoryPressure;
+        let shutdown = restart_shutdown(&buck2_error!(tag, "memory pressure was 60%"));
+        assert_eq!(shutdown.reason, "memory pressure was 60%");
+        let error = shutdown.restart_error.expect("A restart reports its error");
+        // The report can append a backtrace when backtraces are enabled.
+        assert_eq!(
+            error.message.lines().next(),
+            Some("memory pressure was 60%")
+        );
+        assert!(error.tags.contains(&(tag as i32)), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn test_refuses_commands_once_a_shutdown_is_triggered() {
+        // Triggering a shutdown broadcasts it.
+        let _registry = REGISTRY_TEST_LOCK.lock().await;
+        let (shutdown_channel, _shutdown_rx) = mpsc::unbounded();
+        let daemon_shutdown = DaemonShutdown {
+            triggered: OnceLock::new(),
+            shutdown_channel,
+        };
+        assert!(daemon_shutdown.check_not_triggered().is_ok());
+
+        let shutdown = |reason: &str| buck2_data::DaemonShutdown {
+            reason: reason.to_owned(),
+            callers: vec!["sh".to_owned()],
+            ..Default::default()
+        };
+        daemon_shutdown.start_shutdown(shutdown("`buck2 clean` was invoked"), None);
+        // A daemon shuts down once, for the first reason.
+        daemon_shutdown.start_shutdown(shutdown("`buck2 kill` was invoked"), None);
+
+        let message = "Failed to run command, `buckd` is shutting down soon! \
+                       This happened because: `buck2 clean` was invoked, caller:\n  * sh";
+        let refused = || daemon_shutdown.check_not_triggered().unwrap_err();
+        assert_eq!(message, refused().to_string());
+        assert_eq!(
+            "INTERRUPTED_BY_DAEMON_SHUTDOWN",
+            buck2_error::Error::from(refused()).category_key()
+        );
+
+        let status = Status::from(refused());
+        assert_eq!(Code::FailedPrecondition, status.code());
+        assert_eq!(message, status.message());
+    }
 
     /// These tests drive the shutdown signal to completion inside the test binary, under
     /// `tokio::time::pause`. A watchdog would sleep against the wall clock the paused deadline has
@@ -3427,6 +3694,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_shutdown_custom_idle_timeout() {
+        // The idle timeout broadcasts a shutdown.
+        let _registry = REGISTRY_TEST_LOCK.lock().await;
         tokio::time::pause();
 
         let (_cmd_tx, cmd_rx) = mpsc::unbounded::<()>();
@@ -3466,6 +3735,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_shutdown_command_resets_idle_timer() {
+        // The idle timeout broadcasts a shutdown.
+        let _registry = REGISTRY_TEST_LOCK.lock().await;
         tokio::time::pause();
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded::<()>();
@@ -3685,6 +3956,8 @@ mod tests {
         fn body_result() -> CommandResult {
             CommandResult {
                 result: Some(command_result::Result::PingResponse(PingResponse::default())),
+                event_log_size_bytes: None,
+                event_log_peak_queued_bytes: None,
             }
         }
 

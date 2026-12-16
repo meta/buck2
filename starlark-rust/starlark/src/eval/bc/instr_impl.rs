@@ -19,7 +19,6 @@
 
 use std::cmp::Ordering;
 use std::marker;
-use std::ptr;
 
 use starlark_derive::StarlarkPagable;
 use starlark_syntax::eval_exception::EvalException;
@@ -66,6 +65,7 @@ use crate::eval::compiler::stmt::add_assign;
 use crate::eval::compiler::stmt::bit_or_assign;
 use crate::eval::compiler::stmt::possible_gc;
 use crate::eval::runtime::arguments::ResolvedArgName;
+use crate::eval::runtime::cheap_call_stack::FrameFunction;
 use crate::eval::runtime::frame_span::FrameSpan;
 use crate::eval::runtime::profile::instant::ProfilerInstant;
 use crate::eval::runtime::slots::LocalCapturedSlotId;
@@ -1243,7 +1243,7 @@ impl<'v> BcInstr<'v> for InstrIter {
         ),
     ) -> InstrControl<'v, 'b> {
         let over = frame.get_bc_slot(*over);
-        let iter = match over.get_ref().iterate(over, eval.heap()) {
+        let iter = match over.get_ref().iterate(eval.heap()) {
             Ok(iter) => iter,
             Err(e) => return InstrControl::Err(e),
         };
@@ -1486,9 +1486,11 @@ impl BcFrozenCallable for NativeCallable {
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
-        eval.with_call_stack(callable.to_value(), Some(location), |eval| {
-            callable.invoke(args, eval)
-        })
+        eval.with_call_stack(
+            FrameFunction::Value(callable.to_value()),
+            Some(location),
+            |eval| callable.invoke(args, eval),
+        )
     }
 }
 
@@ -1571,10 +1573,14 @@ impl<'v, A: BcCallArgsForDef> InstrNoFlowImpl<'v> for InstrCallFrozenDefImpl<A> 
     ) -> crate::Result<()> {
         eval.report_forward_progress()?;
         let arguments = A::pop_from_stack(args, frame);
-        let r = eval.with_call_stack(fun.to_value(), Some(&span.as_ref().value), |eval| {
-            fun.as_ref()
-                .invoke_with_args(fun.to_value(), &arguments, eval)
-        })?;
+        let r = eval.with_call_stack(
+            FrameFunction::Value(fun.to_value()),
+            Some(&span.as_ref().value),
+            |eval| {
+                fun.as_ref()
+                    .invoke_with_args(fun.to_value(), &arguments, eval)
+            },
+        )?;
         frame.set_bc_slot(*target, r);
         Ok(())
     }
@@ -1611,17 +1617,14 @@ fn call_maybe_known_method_common<'v>(
     span: &'v FrameSpan<'v>,
     target: BcSlotOut,
 ) -> crate::Result<()> {
-    if let Some(methods) = this.vtable().methods() {
-        // Instead of method lookup by name, we compare `Methods` pointers.
-        // If pointers are equal, getattr would return the same method
-        // we already have.
-        if ptr::eq(methods, known_method.type_methods) {
-            let r = eval.with_call_stack(known_method.to_value(), Some(span), |eval| {
-                known_method.invoke_method(this, arguments, eval)
-            })?;
-            frame.set_bc_slot(target, r);
-            return Ok(());
-        }
+    if known_method.is_method_of(this.vtable()) {
+        let r = eval.with_call_stack(
+            FrameFunction::Method(known_method.method()),
+            Some(span),
+            |eval| known_method.invoke_method(this, arguments, eval),
+        )?;
+        frame.set_bc_slot(target, r);
+        return Ok(());
     }
 
     call_method_common(eval, frame, this, symbol, arguments, span, target)

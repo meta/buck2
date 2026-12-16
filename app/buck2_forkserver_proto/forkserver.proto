@@ -108,6 +108,7 @@ message CollectedExecutionStats {
   optional uint64 cpu_instructions_kernel = 2;
   optional buck.data.CpuCounter userspace_events = 3;
   optional buck.data.CpuCounter kernel_events = 4;
+  optional string execution_isa = 5;
 }
 
 message ExitEvent {

@@ -1,3 +1,4 @@
+load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
 load("@prelude//toolchains/android/tools:build_rules.bzl", "buck_java_binary", "buck_kotlin_library", "buck_prebuilt_artifact", "buck_prebuilt_jar")
 load("@prelude//toolchains/android/tools/build_rules:fb_native.bzl", "fb_native")
 load("@prelude//utils:source_listing.bzl", "source_listing")
@@ -29,6 +30,7 @@ buck_kotlin_library(
 buck_java_binary(
     name = "cp_snapshot_generator_binary",
     main_class = "com.facebook.buck.jvm.kotlin.buildtools.snapshot.Main",
+    short_lived = True,
     visibility = ["PUBLIC"],
     deps = [
         ":cp_snapshot_generator_lib",
@@ -37,7 +39,7 @@ buck_java_binary(
 
 fb_native.alias(
     name = "cp_snapshot_generator",
-    actual = ":cp_snapshot_generator_prebuilt",
+    actual = ":cp_snapshot_generator_prebuilt" if is_full_meta_repo() else ":cp_snapshot_generator_binary",
     visibility = ["PUBLIC"],
 )
 
@@ -56,5 +58,7 @@ buck_prebuilt_artifact(
     name = "cp_snapshot_generator.jar",
     # @oss-disable[end= ]: cas_digest = snapshot_generator_digest(),
     oss_sha1 = "1bbf0a79f5c88a4bb316ebd98dfca7b615aae52a",
+    oss_sha256 = "a431403048a909e02d9d3f4cfba32a607a3e3feff288c70f5829ada2b4580c64",
+    oss_size_bytes = 60666465,
     oss_url = "https://github.com/facebook/buck2/releases/download/androidToolchain%2F2025-04-03/cp_snapshot_generator.jar",
 )

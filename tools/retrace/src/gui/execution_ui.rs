@@ -19,6 +19,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 
+use super::driver;
+use crate::drive::Outside;
 use crate::execution;
 use crate::execution::Command;
 use crate::execution::DetailReader;
@@ -507,7 +509,7 @@ impl ExecutionUi {
                 .clicked()
             {
                 if let Some(payload) = self.save_payload() {
-                    self.start_save(payload);
+                    self.start_save(ui.ctx(), payload);
                 }
             }
             if self.saving.is_some() { ui.spinner(); ui.weak("Save in progress…"); }
@@ -597,8 +599,14 @@ impl ExecutionUi {
         })
     }
 
-    fn start_fetch(&mut self, request: FetchRequest) {
+    fn start_fetch(&mut self, ctx: &egui::Context, request: FetchRequest) {
         if self.fetching.is_some() {
+            return;
+        }
+        // Looking a command up where it ran is a person's to ask for: a window in the hands of
+        // a program that drives it looks nothing up.
+        if let Err(refused) = driver::may(ctx, Outside::LookUp) {
+            self.notice = Some(refused.to_string());
             return;
         }
         if FETCH_BUSY
@@ -664,7 +672,7 @@ impl ExecutionUi {
                     })
                     .clicked()
                 {
-                    if let Some(request) = request { self.start_fetch(request); }
+                    if let Some(request) = request { self.start_fetch(ui.ctx(), request); }
                 }
                 if let Some(pending) = &self.fetching {
                     ui.spinner();
@@ -746,12 +754,17 @@ impl ExecutionUi {
             }
         }
         if let Some(payload) = save {
-            self.start_save(payload);
+            self.start_save(ui.ctx(), payload);
         }
         copied
     }
 
-    fn start_save(&mut self, payload: SavePayload) {
+    fn start_save(&mut self, ctx: &egui::Context, payload: SavePayload) {
+        // A file dialog is a person's to ask for, and so is the file it saves.
+        if let Err(refused) = driver::may(ctx, Outside::ChooseFile) {
+            self.notice = Some(refused.to_string());
+            return;
+        }
         let file_name = if matches!(&payload, SavePayload::Metadata(_)) {
             "retrace-fetched-metadata.txt".to_owned()
         } else {
@@ -1072,6 +1085,42 @@ mod tests {
         assert!(error.starts_with(&preview.text));
         assert!(preview.text.starts_with("important error: "));
         assert_eq!(preview.total_bytes, error.len() as u64);
+    }
+
+    /// The check that no lookup is under way comes after the refusal, and this test goes by
+    /// that: it says that one is under way, so that nothing is looked up whatever it finds.
+    #[test]
+    fn a_window_in_a_programs_hands_looks_no_command_up() {
+        use crate::drive::Refused;
+        use crate::gui::driver::Driver;
+
+        let trace = crate::parse::parse(&crate::testdata("smoke-trace.json")).unwrap();
+        let mut execution = ExecutionUi::new(&trace, &serde_json::json!({}));
+        let request = FetchRequest {
+            kind: FetchKind::ActionMetadata {
+                action_digest: "abc:12".into(),
+            },
+            use_case: None,
+        };
+        let ctx = egui::Context::default();
+        let driver = Driver::holding(&ctx);
+        FETCH_BUSY.store(true, Ordering::Release);
+
+        execution.start_fetch(&ctx, request.clone());
+        assert_eq!(
+            execution.notice,
+            Some(Refused(Outside::LookUp).to_string()),
+            "the refusal is said where the lookup's result would be"
+        );
+        assert!(execution.fetching.is_none());
+
+        // Out of the program's hands, a lookup gets as far as the check that none is under way.
+        driver.let_go();
+        execution.start_fetch(&ctx, request);
+        let said = execution.notice.as_deref().unwrap_or_default();
+        assert!(said.starts_with("Another metadata fetch"), "{said}");
+        assert!(execution.fetching.is_none());
+        FETCH_BUSY.store(false, Ordering::Release);
     }
 
     #[test]

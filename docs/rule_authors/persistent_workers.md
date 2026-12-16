@@ -3,12 +3,16 @@ id: persistent_workers
 title: Persistent Workers
 ---
 
+import { FbInternalOnly, OssOnly } from
+'docusaurus-plugin-internaldocs-fb/internal';
+
 Persistent workers are long-lived processes that Buck2 spawns once and reuses
 across multiple build actions, avoiding the overhead of repeatedly starting
 heavy processes like compilers. This is particularly useful for JVM-based tools
 where startup cost is significant. Workers are shared across actions within a
-single build command and are terminated when the command completes — they do not
-persist across separate invocations.
+single build command and are terminated when the command completes, unless
+[`buck2.persistent_workers_across_commands`](#keeping-workers-across-commands)
+keeps them for later commands.
 
 ## How worker identity works
 
@@ -179,6 +183,49 @@ For remote workers, command-line arguments must be passed via an argument file
 
 ## Configuration
 
+<FbInternalOnly>
+
 Workers can be enabled or disabled at the execution platform level via the
 `use_persistent_workers` attribute on `CommandExecutorConfig`, or globally via
 the `build.use_persistent_workers` buckconfig (defaults to `True`).
+
+</FbInternalOnly>
+
+<OssOnly>
+
+Workers are enabled at the execution platform level via the
+`use_persistent_workers` attribute on `CommandExecutorConfig`, which defaults to
+`False`. The execution platform that `buck2 init` configures,
+`prelude//platforms:default`, sets it from the `build.use_persistent_workers`
+buckconfig, which defaults to `True`, so an action whose `WorkerRunInfo` has a
+`worker` runs in that worker. An execution platform that you define must set
+`use_persistent_workers = True` itself, as `platforms/BUCK` does in
+[examples/persistent_worker](https://github.com/meta/buck2/tree/main/examples/persistent_worker);
+on one that leaves it unset, every action runs the fallback `exe` of its
+`WorkerRunInfo`. A project that configures no execution platforms at all, such
+as one made with `buck2 init --no-prelude`, runs its actions with workers
+enabled.
+
+</OssOnly>
+
+### Keeping workers across commands
+
+With `buck2.persistent_workers_across_commands = true`, a local worker outlives
+the command that started it and serves later commands of the same daemon, so
+they skip its startup and warm-up:
+
+```ini
+[buck2]
+persistent_workers_across_commands = true
+# Seconds a worker waits for its next action before it stops; the default is 900.
+persistent_worker_idle_timeout_s = 900
+```
+
+Across commands, a worker is identified by its command line, environment,
+`concurrency` and `streaming`, not by its `WorkerInfo` instance, so a target
+that is analyzed again keeps its worker. A worker whose input files changed
+since it started, for example a rebuilt tool jar, is replaced. So is a worker
+that failed to start, exited, or was still running a command when a cancellation
+or a timeout made Buck2 stop waiting for it: the next command starts a new one.
+
+An idle worker keeps its memory until it stops.

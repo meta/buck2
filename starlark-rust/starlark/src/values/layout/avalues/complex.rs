@@ -212,7 +212,7 @@ mod tests {
         }
     }
 
-    #[starlark_value(skip_vtable)]
+    #[starlark_value]
     impl<'v> StarlarkValue<'v> for FreezeDynamicValue<'v> {
         type Type = DynamicFreezeTargetView<'v>;
     }

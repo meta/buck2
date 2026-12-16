@@ -34,5 +34,6 @@ WrappedSwiftPCMCompiledInfo = provider(
     fields = {
         "clang_debug_info": provider_field(ArtifactTSet),
         "clang_deps": provider_field(SwiftCompiledModuleTset),  # Tset of `SwiftCompiledModuleInfo`
+        "dep_label": provider_field(Label),
     }
 )

@@ -17,7 +17,7 @@ pub struct Console {
     /// the console's own limit.
     #[setting(
         buckconfig_fallback = "ui.thread_line_limit",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     thread_line_limit: Option<u64>,
 }

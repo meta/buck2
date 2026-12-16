@@ -12,6 +12,7 @@ rust_library(
     ],
     unittests_miri = True,
     deps = [
+        "fbsource//third-party/rust:arc-swap",
         "fbsource//third-party/rust:dashmap",
         "fbsource//third-party/rust:derivative",
         "fbsource//third-party/rust:derive_more",

@@ -227,7 +227,11 @@ impl GlobSpec {
                     .filter(move |v| self.matches(v.as_str())),
             );
         }
-        Box::new(spec.files().filter(move |v| self.matches(v.as_str())))
+        Box::new(
+            spec.files()
+                .iter()
+                .filter(move |v| self.matches(v.as_str())),
+        )
     }
 }
 

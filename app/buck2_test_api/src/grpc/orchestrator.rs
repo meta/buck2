@@ -149,6 +149,7 @@ impl TestOrchestratorClient {
         executor_override: Option<ExecutorConfigOverride>,
         required_local_resources: RequiredLocalResources,
         disable_test_execution_caching: bool,
+        local_priority: Option<u64>,
     ) -> buck2_error::Result<ExecuteResponse> {
         let test_executable = TestExecutable {
             stage: ui_prints,
@@ -165,6 +166,7 @@ impl TestOrchestratorClient {
             executor_override,
             required_local_resources,
             disable_test_execution_caching,
+            local_priority,
         };
 
         let req: buck2_test_proto::ExecuteRequest2 = req
@@ -355,6 +357,7 @@ impl TestOrchestrator for TestOrchestratorClient {
         executor_override: Option<ExecutorConfigOverride>,
         required_local_resources: RequiredLocalResources,
         disable_test_execution_caching: bool,
+        local_priority: Option<u64>,
     ) -> buck2_error::Result<ExecuteResponse> {
         // Calls the inherent method (inherent methods take priority over trait methods).
         self.execute2(
@@ -368,6 +371,7 @@ impl TestOrchestrator for TestOrchestratorClient {
             executor_override,
             required_local_resources,
             disable_test_execution_caching,
+            local_priority,
         )
         .await
     }
@@ -453,6 +457,7 @@ where
                 executor_override,
                 required_local_resources,
                 disable_test_execution_caching,
+                local_priority,
             } = request
                 .into_inner()
                 .try_into()
@@ -479,6 +484,7 @@ where
                     executor_override,
                     required_local_resources,
                     disable_test_execution_caching,
+                    local_priority,
                 )
                 .await
                 .buck_error_context("Execution failed")?;

@@ -18,10 +18,7 @@ use derivative::Derivative;
 use derive_more::Display;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
@@ -31,7 +28,7 @@ use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::list::AllocList;
 use starlark::values::starlark_value;
-use starlark::values::tuple::TupleType;
+use starlark::values::tuple::StarlarkTuple;
 use starlark::values::typing::StarlarkCallable;
 
 /// A type that corresponds to a Rust promise.
@@ -68,7 +65,7 @@ enum PromiseValue<'v> {
     Resolved(Value<'v>),
     Map(
         ValueTyped<'v, StarlarkPromise<'v>>,
-        StarlarkCallable<'v, (Value<'static>,), Value<'static>>,
+        ValueOf<'v, StarlarkCallable<(Value<'static>,), Value<'static>>>,
     ),
     Join(PromiseJoin<'v>),
 }
@@ -157,7 +154,7 @@ impl<'v> StarlarkPromise<'v> {
     }
 
     fn apply(
-        f: StarlarkCallable<'v, (Value<'static>,), Value<'static>>,
+        f: ValueOf<'v, StarlarkCallable<(Value<'static>,), Value<'static>>>,
         x: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> buck2_error::Result<Value<'v>> {
@@ -166,7 +163,7 @@ impl<'v> StarlarkPromise<'v> {
 
     pub fn map(
         x: ValueTyped<'v, StarlarkPromise<'v>>,
-        f: StarlarkCallable<'v, (Value<'static>,), Value<'static>>,
+        f: ValueOf<'v, StarlarkCallable<(Value<'static>,), Value<'static>>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> buck2_error::Result<ValueTyped<'v, StarlarkPromise<'v>>> {
         match x.get() {
@@ -277,21 +274,16 @@ impl<'v> StarlarkPromise<'v> {
     }
 }
 
-starlark::methods_static!(PROMISE_METHODS = promise_methods);
-
 #[starlark_value(type = "Promise", no_freeze)]
 impl<'v> StarlarkValue<'v> for StarlarkPromise<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(PROMISE_METHODS.methods())
-    }
-}
-
-#[starlark_module]
-fn promise_methods(builder: &mut MethodsBuilder) {
     /// Given a promise, apply a function to the value it contains, producing a promise with the resulting value.
-    fn map<'v>(
+    #[starlark(method)]
+    fn map(
         this: ValueTyped<'v, StarlarkPromise<'v>>,
-        #[starlark(require = pos)] func: StarlarkCallable<'v, (Value<'static>,), Value<'static>>,
+        #[starlark(require = pos)] func: ValueOf<
+            'v,
+            StarlarkCallable<(Value<'static>,), Value<'static>>,
+        >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkPromise<'v>>> {
         Ok(StarlarkPromise::map(this, func, eval)?)
@@ -302,9 +294,10 @@ fn promise_methods(builder: &mut MethodsBuilder) {
     /// Given a series of promises, `p4 = p1.join(p2, p3)` will produce a promise
     /// where the value is promise that resolves to a tuple containing the three values,
     /// those from `p1`, `p2` and `p3` respectively.
-    fn join<'v>(
+    #[starlark(method)]
+    fn join(
         this: ValueTyped<'v, StarlarkPromise<'v>>,
-        #[starlark(args)] args: ValueOf<'v, TupleType<StarlarkPromise<'v>>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v, StarlarkPromise<'v>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkPromise<'v>>> {
         let mut promises = vec![this];
@@ -315,9 +308,9 @@ fn promise_methods(builder: &mut MethodsBuilder) {
     }
 }
 
-#[starlark_module]
-#[starlark_types(StarlarkPromise<'_> as Promise)]
-pub fn register_promise(globals: &mut GlobalsBuilder) {}
+pub fn register_promise(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkPromise>();
+}
 
 #[cfg(test)]
 mod tests {
@@ -325,9 +318,10 @@ mod tests {
     use buck2_error::buck2_error;
     use starlark::any::ProvidesStaticType;
     use starlark::environment::Module;
+    use starlark::starlark_module;
     use starlark::syntax::AstModule;
     use starlark::values::none::NoneType;
-    use starlark::values::tuple::TupleRef;
+    use starlark::values::tuple::StarlarkTuple;
 
     use super::*;
     use crate::file_type::StarlarkFileType;
@@ -446,7 +440,7 @@ f = e.map(lambda x: x.upper())
             let wants = &["test", "TEST", "TEST!", "Test", "more", "MORE"];
             for (want, got) in wants
                 .iter()
-                .zip(TupleRef::from_value(res).unwrap().content())
+                .zip(StarlarkTuple::from_value(res).unwrap().content())
             {
                 assert_eq!(
                     StarlarkPromise::from_value(*got)

@@ -19,14 +19,14 @@ pub struct Digest {
     /// `SHA256` in open source builds and `SHA1` in Meta-internal builds.
     #[setting(
         buckconfig_fallback = "buck2.digest_algorithms",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     algorithms: Option<String>,
     /// The algorithm source files are hashed with, one of `algorithms`; the
     /// first of them when unset.
     #[setting(
         buckconfig_fallback = "buck2.source_digest_algorithm",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     source_algorithm: Option<String>,
 }

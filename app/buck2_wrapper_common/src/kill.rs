@@ -38,19 +38,18 @@ pub fn process_exists(pid: Pid) -> buck2_error::Result<bool> {
 /// memory for seconds, and its file table with its locks last, during which `process_exists`
 /// still counts it. A caller that needs the process's locks waits for them separately.
 pub fn leader_exited(pid: Pid) -> buck2_error::Result<bool> {
-    if !process_exists(pid)? {
-        return Ok(true);
-    }
+    let gone = !process_exists(pid)?;
     #[cfg(target_os = "linux")]
     {
-        Ok(matches!(
-            get_sysinfo_status(pid),
-            Some(sysinfo::ProcessStatus::Zombie)
-        ))
+        Ok(gone
+            || matches!(
+                get_sysinfo_status(pid),
+                Some(sysinfo::ProcessStatus::Zombie)
+            ))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Ok(false)
+        Ok(gone)
     }
 }
 
@@ -410,7 +409,11 @@ pub fn get_sysinfo_status(pid: Pid) -> Option<sysinfo::ProcessStatus> {
     let mut system = System::new().expect("should be supported on this platform");
     // There is some bug in `sysinfo` so we have to use `refresh_processes_specifics`
     // instead of `refresh_process_specifics`, otherwise we not always get process info.
-    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
 
     let proc = system.process(pid)?;
     Some(proc.status())
@@ -535,17 +538,35 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn test_process_that_exited_does_not_exist() {
+        // 259 is also the exit code that Windows gives for a process that is running.
+        for exit_code in [0, 259] {
+            let mut command = background_command("cmd");
+            command.args(["/c", &format!("exit {exit_code}")]);
+            let mut child = command.spawn().unwrap();
+            let pid = Pid::from_u32(child.id()).unwrap();
+            assert_eq!(child.wait().unwrap().code(), Some(exit_code));
+            // `child` is a handle to the process, which keeps its PID in use.
+            assert!(!process_exists(pid).unwrap(), "exit code {exit_code}");
+        }
+    }
+
     #[test]
     fn test_process_exists_kill() {
         let mut command = if !cfg!(windows) {
             let mut command = background_command("sh");
-            command.args(["-c", "sleep 10000"]);
+            command.args(["-c", "exec sleep 10000"]);
             command
         } else {
             let mut command = background_command("powershell");
             command.args(["-c", "Start-Sleep -Seconds 10000"]);
             command
         };
+        command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
         let mut child = command.spawn().unwrap();
         let pid = Pid::from_u32(child.id()).unwrap();
         // TODO T187306095: we only check for existence once, because flakiness

@@ -252,6 +252,8 @@ impl RemoteEventSink {
                     Some(Data::ResourceControlEvent(..)) => true,
                     Some(Data::ActionDigestTrace(..)) => true,
                     Some(Data::BuckSettingsObserved(..)) => true,
+                    Some(Data::TopLevelTargetCriticalPath(..)) => true,
+                    Some(Data::DaemonStart(..)) => true,
                     None => false,
                     _ => false,
                 }
@@ -503,6 +505,24 @@ mod tests {
     }
 
     #[test]
+    fn test_top_level_target_critical_paths_are_sent() {
+        // Ingress fills the `buck2_top_level_target_critical_paths` table from these events.
+        let entry = buck2_data::buck_event::Data::Instant(InstantEvent {
+            data: Some(buck2_data::instant_event::Data::TopLevelTargetCriticalPath(
+                buck2_data::TopLevelTargetCriticalPath::default(),
+            )),
+        });
+        assert!(RemoteEventSink::should_send_event(
+            &SandcastleScheduleType::testing_empty(),
+            &entry,
+        ));
+        assert!(RemoteEventSink::should_send_event(
+            &SandcastleScheduleType::testing_new("diff"),
+            &entry,
+        ));
+    }
+
+    #[test]
     fn test_get_is_cache_hit() {
         // Case 1: Remote command with cache hit
         let details_cache_hit = CommandExecutionDetails {
@@ -738,5 +758,20 @@ mod tests {
             })),
             "a cache hit's worker details are cleared too"
         );
+    }
+
+    #[test]
+    fn test_should_send_daemon_start_event() {
+        let data = buck2_data::buck_event::Data::Instant(InstantEvent {
+            data: Some(buck2_data::instant_event::Data::DaemonStart(Box::default())),
+        });
+        assert!(RemoteEventSink::should_send_event(
+            &SandcastleScheduleType::testing_empty(),
+            &data,
+        ));
+        assert!(RemoteEventSink::should_send_event(
+            &SandcastleScheduleType::testing_new("diff"),
+            &data,
+        ));
     }
 }

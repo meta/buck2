@@ -695,6 +695,7 @@ size.
 | `requires_root_node_exists`        | `True`  | Fail if root targets don't exist in the graph |
 | `prohibit_file_duplicates`         | `False` | Error if duplicate source files appear in public nodes |
 | `link_execution_preference`        | `None`  | Control link execution location (local/remote) |
+| `prefer_compile_flavor`            | `None`  | Prefer the given transformation kind outputs (`optimized`, `debug`, `light_opt_exp`) for the group's members |
 
 ## The Per-Target Decision Logic
 

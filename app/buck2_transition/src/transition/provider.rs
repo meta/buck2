@@ -13,6 +13,7 @@ use std::fmt::Debug;
 use allocative::Allocative;
 use buck2_build_api_derive::internal_provider;
 use dupe::Dupe;
+use either::Either;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
 use starlark::starlark_module;
@@ -26,10 +27,10 @@ use starlark::values::StarlarkPagable;
 use starlark::values::Trace;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
+use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
 use starlark::values::typing::StarlarkCallable;
-use starlark::values::typing::StarlarkCallableChecked;
 use starlark::values::typing::StarlarkCallableParamSpec;
 
 use crate::transition::starlark::IMPL_ATTRS_PARAM;
@@ -66,11 +67,10 @@ impl StarlarkCallableParamSpec for TransitionImplParams {
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub(crate) struct TransitionInfo<'v> {
     pub(crate) r#impl:
-        ValueOf<'v, StarlarkCallable<'v, TransitionImplParams, ImplSingleReturnTy<'static>>>,
-    pub(crate) attrs: Option<ValueOf<'v, ListOrTupleType<StarlarkStr>>>,
+        ValueOf<'v, StarlarkCallable<TransitionImplParams, ImplSingleReturnTy<'static>>>,
+    pub(crate) attrs: ValueOf<'v, Either<NoneType, StarlarkListOrTuple<'v, StarlarkStr>>>,
 }
 
 /// A `TransitionInfo` kept alive by its owning frozen heap; usable across threads and awaits.
@@ -79,16 +79,19 @@ pub(crate) type OwnedTransitionInfo = OwnedFrozen<ValueTyped<'static, Transition
 #[starlark_module]
 fn transition_info_creator(globals: &mut GlobalsBuilder) {
     fn TransitionInfo<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallableChecked<
+        #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            TransitionImplParams,
-            ImplSingleReturnTy<'static>,
+            StarlarkCallable<TransitionImplParams, ImplSingleReturnTy<'static>>,
         >,
-        #[starlark(require = named)] attrs: Option<ValueOf<'v, ListOrTupleType<StarlarkStr>>>,
+        #[starlark(require = named, default = NoneType)] attrs: ValueOf<
+            'v,
+            Either<NoneType, StarlarkListOrTuple<'v, StarlarkStr>>,
+        >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, TransitionInfo<'v>>> {
+        r#impl.check_signature()?;
         Ok(heap.alloc(TransitionInfo {
-            r#impl: heap.alloc(r#impl.to_unchecked()),
+            r#impl: heap.alloc(r#impl),
             attrs,
         }))
     }
@@ -98,6 +101,6 @@ impl<'v> TransitionInfo<'v> {
     pub(crate) fn get_attrs_names(
         &self,
     ) -> Option<impl Iterator<Item = buck2_error::Result<&'v str>> + use<'v>> {
-        Some(self.attrs?.iter().map(|s| Ok(s?.as_str())))
+        Some(self.attrs.into_option()?.iter().map(|s| Ok(s?.as_str())))
     }
 }

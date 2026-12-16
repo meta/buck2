@@ -14,7 +14,6 @@ use async_trait::async_trait;
 use buck2_cli_proto::CounterWithExamples;
 use buck2_cli_proto::TestRequest;
 use buck2_cli_proto::TestSessionOptions;
-use buck2_cli_proto::test_executor::test_executor_error;
 use buck2_client_ctx::client_ctx::ClientCommandContext;
 use buck2_client_ctx::common::BuckArgMatches;
 use buck2_client_ctx::common::CommonBuildConfigurationOptions;
@@ -144,9 +143,14 @@ If any include pattern without a `!` prefix is present, regardless of whether ex
 
     #[clap(
         long = "build-filtered",
-        help = "Whether to build tests that are excluded via labels."
+        help = "Whether to build tests that are excluded by label or target."
     )]
     build_filtered_targets: bool, // TODO(bobyf) this flag should always override the buckconfig option when we use it
+
+    /// Exclude a fully qualified target from testing. Repeat for multiple targets.
+    /// Use `--build-filtered` to build excluded test targets.
+    #[clap(long, num_args = 1, value_name = "TARGET")]
+    exclude_targets: Vec<String>,
 
     /// Will allow tests that are compatible with RE (setup to run from the repo root and
     /// use relative paths) to run from RE.
@@ -323,6 +327,7 @@ impl StreamingCommand for TestCommand {
                     included_labels: self.include,
                     always_exclude: self.always_exclude,
                     build_filtered_targets: self.build_filtered_targets,
+                    excluded_targets: self.exclude_targets,
                     // we don't currently have a different flag for this, so just use the build one.
                     concurrency: self.build_opts.num_threads.unwrap_or(0),
                     build_opts: Some(self.build_opts.to_proto()),
@@ -436,11 +441,8 @@ impl StreamingCommand for TestCommand {
             ExitResult::from_command_result_errors(response.build_errors)
         } else {
             let mut errors = response.test_errors;
-            // Create an error if executor returned non-zero exit code.
             // Error is for tagging and categorization only, not shown to user.
-            if let Some(error) = test_executor_error(response.executor_exit_code, statuses) {
-                errors.push((&error).into());
-            }
+            errors.extend(response.executor_exit_code_error);
             // If exit code is set in response, it should be used and not derived from command errors.
             let exit_code = if let Ok(code) = response.executor_exit_code.try_into() {
                 match code {

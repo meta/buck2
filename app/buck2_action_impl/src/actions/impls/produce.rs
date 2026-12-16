@@ -11,21 +11,17 @@
 //! How content an action makes, a write or a copy of a source file, comes to be once the CAS
 //! probe has missed it: the way a run action's output does. Made here under a permit of the gate
 //! the hybrid executor runs local commands behind, held while it is made so that a burst counts
-//! as the load it is; uploaded and declared as CAS content when there is no permit to be had,
-//! since a burst of writes in a cold build is thousands of files nothing on this machine may
-//! ever read, and one write in a small build is quicker made than sent. "Here" is a declaration
-//! under the deferred core; under the disk-state core, `produce_locally`, which finds a previous
+//! as the load it is; uploaded when there is no permit to be had, since a burst of writes in a
+//! cold build is thousands of files nothing on this machine may ever read, and one write in a
+//! small build is quicker made than sent. "Here" is `produce_locally`, which finds a previous
 //! build's content on disk rather than make it again, or for a write under
 //! `defer_write_actions`, the BlobStore's memory, where the content waits, compressed, for
 //! something to ask for the file.
-
-use std::sync::Arc;
 
 use buck2_build_api::actions::ActionExecutionCtx;
 use buck2_build_api::actions::execute::action_executor::ActionExecutionKind;
 use buck2_build_api::actions::impls::write_action_cache_stats::WRITE_ACTION_CACHE_STATS;
 use buck2_build_api::actions::impls::write_action_cache_stats::WriteActionCacheStats;
-use buck2_common::cas_digest::CasDigestConfig;
 use buck2_common::file_ops::metadata::FileDigest;
 use buck2_common::file_ops::metadata::FileDigestConfig;
 use buck2_common::file_ops::metadata::FileMetadata;
@@ -38,7 +34,6 @@ use buck2_directory::directory::directory_iterator::DirectoryIterator;
 use buck2_directory::directory::directory_iterator::DirectoryIteratorPathStack;
 use buck2_directory::directory::entry::DirectoryEntry;
 use buck2_directory::directory::walk::unordered_entry_walk;
-use buck2_error::BuckErrorOptionContext;
 use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::blob_store::BlobStore;
 use buck2_execute::directory::ActionDirectoryBuilder;
@@ -48,8 +43,6 @@ use buck2_execute::directory::ActionSharedDirectory;
 use buck2_execute::execute::blobs::ActionBlobs;
 use buck2_execute::execute::clean_output_paths::cleanup_path;
 use buck2_execute::execute::low_pass_filter::LowPassFilterGuard;
-use buck2_execute::materialize::materializer::CasDownloadInfo;
-use buck2_execute::materialize::materializer::DeclareArtifactPayload;
 use buck2_execute::materialize::materializer::WriteRequest;
 use buck2_execute::materialize::produce::Produced;
 use buck2_execute::materialize::produce::produce_locally;
@@ -78,25 +71,16 @@ fn kind(produced: Produced) -> ActionExecutionKind {
     }
 }
 
-/// A write the CAS lacks: uploaded and declared as CAS content when there is no room for local
-/// work, else made here. Returns the value with `Simple` where the write was made here and
-/// `Deferred` where the CAS holds it, by upload, or the path held it already.
+/// A write the CAS lacks: uploaded when there is no room for local work, else made here.
+/// Returns the value with `Simple` where the write was made here and `Deferred` where the CAS
+/// holds it, by upload, or the path held it already.
 pub(crate) async fn produce_write(
     ctx: &dyn ActionExecutionCtx,
     request: WriteRequest,
 ) -> buck2_error::Result<(ArtifactValue, ActionExecutionKind)> {
     let permit = room(ctx);
     if permit.is_none() {
-        if let Some((value, info)) = upload_write(ctx, &request).await {
-            ctx.materializer()
-                .declare_cas_many(
-                    info,
-                    vec![DeclareArtifactPayload {
-                        path: request.path,
-                        artifact: value.dupe(),
-                    }],
-                )
-                .await?;
+        if let Some(value) = upload_write(ctx, &request).await {
             return Ok((value, ActionExecutionKind::Deferred));
         }
     }
@@ -105,35 +89,23 @@ pub(crate) async fn produce_write(
     Ok((value, kind(produced)))
 }
 
-/// A write made on this machine, whichever core: under the disk-state core, kept in memory
-/// (`defer_write`) or on disk now, found or made (`write_locally`); a declaration under the
-/// deferred core, written when something reads it, or at once, as that core's own
-/// `defer_write_actions` says.
+/// A write made on this machine: kept in memory (`defer_write`) or on disk now, found or made
+/// (`write_locally`).
 pub(crate) async fn write_here(
     ctx: &dyn ActionExecutionCtx,
     request: WriteRequest,
 ) -> buck2_error::Result<(ArtifactValue, Produced)> {
-    let materializer = ctx.materializer();
-    if materializer.is_disk_state() {
-        if ctx.run_action_knobs().defer_write_actions {
-            return defer_write(ctx, request);
-        }
-        return write_locally(
-            materializer,
-            ctx.blocking_executor(),
-            ctx.fs().fs(),
-            ctx.digest_config(),
-            request,
-        )
-        .await;
+    if ctx.run_action_knobs().defer_write_actions {
+        return defer_write(ctx, request);
     }
-    let value = materializer
-        .declare_write(Box::new(move || Ok(vec![request])))
-        .await?
-        .into_iter()
-        .next()
-        .internal_error("a write declares one value")?;
-    Ok((value, Produced::Made))
+    write_locally(
+        ctx.materializer(),
+        ctx.blocking_executor(),
+        ctx.fs().fs(),
+        ctx.digest_config(),
+        request,
+    )
+    .await
 }
 
 /// A write whose content goes into the BlobStore's memory, compressed, rather than to its path:
@@ -159,14 +131,14 @@ fn defer_write(
     Ok((value, Produced::Made))
 }
 
-/// Uploads a write's content and returns its value with the download info to declare it under.
-/// `None` where the executor configuration has no CAS to upload to, or where the upload failed,
-/// which is reported once: making the write here is the right fallback, but a CAS that refuses
-/// uploads would silently turn every busy write into a local one.
+/// Uploads a write's content and returns its value. `None` where the executor configuration has
+/// no CAS to upload to, or where the upload failed, which is reported once: making the write
+/// here is the right fallback, but a CAS that refuses uploads would silently turn every busy
+/// write into a local one.
 async fn upload_write(
     ctx: &dyn ActionExecutionCtx,
     request: &WriteRequest,
-) -> Option<(ArtifactValue, Arc<CasDownloadInfo>)> {
+) -> Option<ArtifactValue> {
     let cache = ctx.write_action_cache()?;
     let digest_config = ctx.digest_config();
     let digest =
@@ -179,14 +151,10 @@ async fn upload_write(
         return None;
     }
     WriteActionCacheStats::bump(&WRITE_ACTION_CACHE_STATS.uploaded);
-    let value = ArtifactValue::file(FileMetadata {
+    Some(ArtifactValue::file(FileMetadata {
         digest,
         is_executable: request.is_executable,
-    });
-    Some((
-        value,
-        Arc::new(CasDownloadInfo::new_uploaded(cache.use_case())),
-    ))
+    }))
 }
 
 /// A copy of a source the CAS lacks: `value` at `dest`, copied from `src`.
@@ -197,7 +165,7 @@ pub(crate) struct SourceCopy {
     pub(crate) executable_bit_override: Option<bool>,
 }
 
-/// Copies of sources the CAS lacks, under the disk-state core: each made here under a permit
+/// Copies of sources the CAS lacks: each made here under a permit
 /// while there is room for local work, the rest uploaded in one go, and what the CAS would not
 /// take made here after all. With `uploadable` false, where the CAS cannot be asked, everything
 /// is made here. Returns `Simple` where anything was made here, `Deferred` otherwise.
@@ -253,11 +221,22 @@ async fn copy_here(
         value,
         executable_bit_override,
     } = copy;
-    let (fs, entry, config) = (
-        ctx.fs().fs().dupe(),
-        value.entry().dupe(),
-        ctx.digest_config().cas_digest_config(),
-    );
+    let config = FileDigestConfig::source(ctx.digest_config().cas_digest_config());
+    copy_untracked(ctx, src, dest, value, executable_bit_override, config).await
+}
+
+/// `value` at `dest`, found there or copied from `src`, which holds it and which the
+/// materializer does not track: a source, or the offline cache. `config` is what hashed `value`
+/// from `src`.
+pub(crate) async fn copy_untracked(
+    ctx: &dyn ActionExecutionCtx,
+    src: ProjectRelativePathBuf,
+    dest: ProjectRelativePathBuf,
+    value: ArtifactValue,
+    executable_bit_override: Option<bool>,
+    config: FileDigestConfig,
+) -> buck2_error::Result<Produced> {
+    let (fs, entry) = (ctx.fs().fs().dupe(), value.entry().dupe());
     let make_at = dest.clone();
     produce_locally(
         ctx.materializer(),
@@ -269,7 +248,7 @@ async fn copy_here(
     .await
 }
 
-/// Copies the source entry at `src` to `dest`, the whole of it, with each file's content checked
+/// Copies the entry at `src` to `dest`, the whole of it, with each file's content checked
 /// against the digest the value claims: a source file the user changed since it was hashed fails
 /// the copy, and the action runs again on the file watcher's invalidation.
 fn copy_entry(
@@ -278,7 +257,7 @@ fn copy_entry(
     dest: &ProjectRelativePath,
     entry: &ActionDirectoryEntry<ActionSharedDirectory>,
     executable_bit_override: Option<bool>,
-    config: CasDigestConfig,
+    config: FileDigestConfig,
 ) -> buck2_error::Result<()> {
     cleanup_path(fs, dest)?;
     let (src, dest) = (fs.resolve(src), fs.resolve(dest));
@@ -293,11 +272,11 @@ fn copy_entry(
             DirectoryEntry::Dir(_) => fs_util::create_dir_all(&to)?,
             DirectoryEntry::Leaf(ActionDirectoryMember::File(file)) => {
                 fs_util::reflink_or_copy(&from, &to).categorize_internal()?;
-                let found = FileDigest::from_file(&to, FileDigestConfig::source(config))?;
+                let found = FileDigest::from_file(&to, config)?;
                 if &found != file.digest.data() {
                     return Err(buck2_error::buck2_error!(
                         buck2_error::ErrorTag::Input,
-                        "Source file `{from}` changed while it was being copied: expected {}, found {found}",
+                        "`{from}` changed while it was being copied: expected {}, found {found}",
                         file.digest.data()
                     ));
                 }

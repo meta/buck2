@@ -18,23 +18,26 @@
 //! use compact separators, and per-record key order is alphabetical —
 //! all shapes the readers are order- and whitespace-insensitive to.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
-use std::io::BufRead as _;
-use std::io::Seek as _;
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::atomic::AtomicBool;
 
 use buck2_data::local_command::EnvironmentRule;
+use fxhash::FxHashMap;
+use fxhash::FxHashSet;
 use serde_json::Value;
 use serde_json::json;
-use sha1::Digest as _;
 
+use crate::graph::UnwrittenRows;
 use crate::ingest::Staged;
+use crate::ingest::scan::ActionRec;
 use crate::ingest::scan::Scan;
 use crate::ingest::scan::StageDetails;
 use crate::ingest::scan::StageRec;
 use crate::ingest::scan::TsetDef;
+use crate::ingest::unwritten::InMemory;
 use crate::types::CaptureState;
 use crate::types::Finality;
 use crate::types::Outcome;
@@ -49,8 +52,6 @@ pub enum GraphOutcome {
 /// What one emission produced, for the CLI to print: the same status
 /// lines the converter printed, plus any warnings (stderr material).
 pub struct EmitSummary {
-    /// Exact generation stamped by this emission, even without a graph.
-    pub capture: String,
     pub status_lines: Vec<String>,
     pub warnings: Vec<String>,
     pub n_events: usize,
@@ -61,114 +62,26 @@ pub struct EmitSummary {
     pub dep_capture: CaptureState,
 }
 
-/// Bump the domain when the fingerprint's canonicalization changes.
-/// The fixed-width zero stamp is hashed in place of the final stamp,
-/// avoiding a circular hash. Every other emitted byte participates,
-/// including graph edges, capture counts/finality and schema fields.
-const CAPTURE_DOMAIN: &[u8] = b"retrace-artifact-pair-v1\0";
-const CAPTURE_PLACEHOLDER: &str = "retrace-v1-0000000000000000000000000000000000000000";
+/// A finished chunk of rows is longer than this, so the writer hands it to the file as it
+/// is, without copying it into its buffer first. Only the few rows written one at a time
+/// gather here.
+const ARTIFACT_BUFFER_BYTES: usize = 64 * 1024;
 
-struct ArtifactDigest {
-    bytes: u64,
-    digest: [u8; 20],
-}
-
-/// Hash while the buffered writer flushes; no second multi-GB read or
-/// duplicate JSON serialization is needed to identify a generation.
-struct HashedFile {
-    file: std::fs::File,
-    hash: sha1::Sha1,
-    bytes: u64,
-}
-
-impl std::io::Write for HashedFile {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.file.write(buf)?;
-        self.hash.update(&buf[..n]);
-        self.bytes += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
-}
-
-const ARTIFACT_BUFFER_BYTES: usize = 1024 * 1024;
-
-fn artifact_writer(path: &Path) -> anyhow::Result<std::io::BufWriter<HashedFile>> {
+fn artifact_writer(path: &Path) -> anyhow::Result<std::io::BufWriter<std::fs::File>> {
     artifact_writer_with_capacity(path, ARTIFACT_BUFFER_BYTES)
 }
 
 fn artifact_writer_with_capacity(
     path: &Path,
     capacity: usize,
-) -> anyhow::Result<std::io::BufWriter<HashedFile>> {
+) -> anyhow::Result<std::io::BufWriter<std::fs::File>> {
     let file = super::private_file(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-    let writer = HashedFile {
-        file,
-        hash: sha1::Sha1::new(),
-        bytes: 0,
-    };
-    Ok(std::io::BufWriter::with_capacity(capacity, writer))
+    Ok(std::io::BufWriter::with_capacity(capacity, file))
 }
 
-fn finish_artifact(mut w: std::io::BufWriter<HashedFile>) -> anyhow::Result<ArtifactDigest> {
+fn finish_artifact(mut w: std::io::BufWriter<std::fs::File>) -> anyhow::Result<()> {
     w.flush()?;
-    let w = w.into_inner().map_err(|e| e.into_error())?;
-    Ok(ArtifactDigest {
-        bytes: w.bytes,
-        digest: w.hash.finalize().into(),
-    })
-}
-
-fn capture_fingerprint(trace: &ArtifactDigest, graph: Option<&ArtifactDigest>) -> String {
-    let mut h = sha1::Sha1::new();
-    h.update(CAPTURE_DOMAIN);
-    h.update(b"trace\0");
-    h.update(trace.bytes.to_le_bytes());
-    h.update(trace.digest);
-    h.update(b"graph\0");
-    h.update([u8::from(graph.is_some())]);
-    if let Some(g) = graph {
-        h.update(g.bytes.to_le_bytes());
-        h.update(g.digest);
-    }
-    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    format!("retrace-v1-{hex}")
-}
-
-/// Only staged files are patched. A failed patch aborts emission, so
-/// the staging guards remove both outputs and neither is published.
-fn stamp_artifact(path: &Path, is_trace: bool, capture: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(capture.len() == CAPTURE_PLACEHOLDER.len());
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)?;
-    let mut r = std::io::BufReader::new(&mut f);
-    let mut header = Vec::new();
-    let mut offset = 0;
-    if is_trace {
-        offset = r.read_until(b'\n', &mut header)?;
-        header.clear();
-    }
-    r.read_until(b'\n', &mut header)?;
-    let needle = format!("\"capture\":\"{CAPTURE_PLACEHOLDER}\"");
-    let at = header
-        .windows(needle.len())
-        .position(|w| w == needle.as_bytes())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "{}: capture stamp missing from staged header",
-                path.display()
-            )
-        })?;
-    drop(r);
-    let at = offset + at + "\"capture\":\"".len();
-    f.seek(std::io::SeekFrom::Start(at as u64))?;
-    f.write_all(capture.as_bytes())?;
-    f.flush()?;
+    w.into_inner().map_err(|e| e.into_error())?;
     Ok(())
 }
 
@@ -274,14 +187,14 @@ fn insert_nonzero(map: &mut serde_json::Map<String, Value>, key: &str, v: i64) {
 /// A malformed or overflowing contribution invalidates that field's total,
 /// not unrelated measurements. `None` is sticky: later valid values cannot
 /// turn a partial total back into an apparently complete measurement.
-fn add_counter(sums: &mut HashMap<&'static str, Option<i64>>, key: &'static str, value: u64) {
+fn add_counter(sums: &mut FxHashMap<&'static str, Option<i64>>, key: &'static str, value: u64) {
     let total = sums.entry(key).or_insert(Some(0));
     *total = total.and_then(|sum| sum.checked_add(i64::try_from(value).ok()?));
 }
 
 fn emit_counters(
     out: &mut serde_json::Map<String, Value>,
-    sums: HashMap<&'static str, Option<i64>>,
+    sums: FxHashMap<&'static str, Option<i64>>,
     keep_zero: bool,
     invalid: &mut Vec<&'static str>,
 ) {
@@ -300,9 +213,8 @@ fn emit_counters(
 /// lane assigned by the packer.  The event OBJECT is not built until
 /// the moment it is written — 767k live `serde_json::Map`s cost 6 GiB
 /// on a real capture, and reordering a parallel vector of them is how
-/// the graph once mislabeled every row (coord L-122 §A/§B.4).  Lanes
-/// live in this side table indexed by emission entry, so nothing ever
-/// reorders per-action state.
+/// the graph once mislabeled every row.  Lanes live in this side table
+/// indexed by emission entry, so nothing ever reorders per-action state.
 struct EvSlot {
     ts: i64,
     dur: i64,
@@ -534,6 +446,189 @@ mod execution_tests {
             details: None,
             cache_timings_invalid: false,
         }
+    }
+
+    /// The actions of the demo log with the span `span` of one of its two actions (10, which
+    /// has no stages, or 20, which has) recorded a second time, as a scan gives them.
+    fn scan_with_a_repeated_span(name: &str, span: u64) -> Scan {
+        use buck2_cli_proto::command_progress::Progress;
+        use buck2_data::buck_event::Data;
+        let dir = crate::temp_path(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
+        crate::ingest::testlog::rewrite(&log, |records| {
+            let of_the_span = |record: &buck2_cli_proto::CommandProgress, start: bool| {
+                matches!(&record.progress, Some(Progress::Event(event))
+                    if event.span_id == span
+                        && matches!(event.data, Some(Data::SpanStart(_))) == start
+                        && matches!(event.data, Some(Data::SpanStart(_) | Data::SpanEnd(_))))
+            };
+            let start_at = records.iter().position(|r| of_the_span(r, true)).unwrap();
+            let end_at = records.iter().position(|r| of_the_span(r, false)).unwrap();
+            let again = [records[start_at].clone(), records[end_at].clone()];
+            records.splice(end_at + 1..end_at + 1, again);
+        });
+        let scan = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::ingest::scan::scan(
+                &crate::ingest::infer(&log).unwrap(),
+            ))
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        scan
+    }
+
+    #[test]
+    fn an_action_is_freed_once_its_row_is_made_and_keeps_what_the_graph_needs() {
+        struct Expected {
+            sid: u64,
+            stages: Vec<&'static str>,
+            name: String,
+            deps: (Vec<u64>, Vec<u128>, Vec<u64>),
+        }
+        for repeated in [10, 20] {
+            let mut scan = scan_with_a_repeated_span("emit-records", repeated);
+            // what the rows and the graph are to be given, read off the scan as it is
+            let mut met: FxHashMap<String, u32> = FxHashMap::default();
+            let ordinals: Vec<u32> = scan
+                .actions
+                .iter()
+                .map(|action| {
+                    let ordinal = met.entry(action.short().to_owned()).or_insert(0);
+                    *ordinal += 1;
+                    *ordinal
+                })
+                .collect();
+            let expected: Vec<Expected> = scan
+                .actions
+                .iter()
+                .zip(&ordinals)
+                .map(|(action, ordinal)| Expected {
+                    sid: action.sid,
+                    stages: scan
+                        .stages
+                        .get(&action.sid)
+                        .map(|stages| stages.iter().map(|stage| stage.name).collect())
+                        .unwrap_or_default(),
+                    name: display_name(action.short(), *ordinal),
+                    deps: (
+                        action.dep_span_ids.clone(),
+                        action.dep_action_keys.clone(),
+                        action.dep_tset_ids.clone(),
+                    ),
+                })
+                .collect();
+            let mut sids: Vec<u64> = expected.iter().map(|action| action.sid).collect();
+            sids.sort_unstable();
+            sids.dedup();
+            assert_eq!((sids, expected.len()), (vec![10, 20], 3), "two of one span");
+            for action in &expected {
+                assert_eq!(
+                    action.stages.is_empty(),
+                    action.sid == 10,
+                    "only 20 has stages"
+                );
+            }
+            assert!(ordinals.contains(&2), "the two of one span have one name");
+            assert!(expected.iter().any(|action| !action.deps.0.is_empty()));
+
+            let records = Records::take_from(&mut scan);
+            assert!(scan.actions.is_empty());
+            // The stages of a span that one action has went with the action; those of a
+            // span that two have stay where both find them.
+            let left: Vec<u64> = scan.stages.keys().copied().collect();
+            assert_eq!(left, if repeated == 20 { vec![20] } else { vec![] });
+
+            // The rows of two are made, the later one first. That of the second of the two
+            // that share a name never is.
+            for idx in (0..3).rev().filter(|idx| ordinals[*idx] == 1) {
+                let seen = records
+                    .row(idx, &scan, ordinals[idx], |action, stages| {
+                        let stages: Vec<_> = stages.iter().map(|stage| stage.name).collect();
+                        (action.sid, stages)
+                    })
+                    .unwrap();
+                assert_eq!(seen, (expected[idx].sid, expected[idx].stages.clone()));
+                // a row is made once: the action is gone
+                let again = records.row(idx, &scan, ordinals[idx], |_, _| ());
+                let error = again.unwrap_err().to_string();
+                assert_eq!(error, format!("the row of action {idx} was already made"));
+            }
+            let nodes: Vec<GraphNode> = records.into_graph_nodes(&ordinals).collect();
+            assert_eq!(nodes.len(), expected.len());
+            for (node, expected) in nodes.into_iter().zip(&expected) {
+                assert_eq!(node.name, expected.name);
+                let deps = (node.deps.span_ids, node.deps.keys, node.deps.tsets);
+                assert_eq!(deps, expected.deps, "{}", expected.name);
+            }
+        }
+    }
+
+    #[test]
+    fn two_actions_of_one_span_both_get_its_stages_in_their_rows() {
+        let dir = crate::temp_path("emit-repeated-span-out");
+        std::fs::create_dir_all(&dir).unwrap();
+        let trace = Staged::beside(dir.join("trace.json"));
+        for parallel in [
+            None,
+            Some(ParallelEmit {
+                workers: 2,
+                records_per_job: 1,
+                chunk_bytes: 64,
+            }),
+        ] {
+            let scan = scan_with_a_repeated_span("emit-repeated-span", 20);
+            emit_with_options(scan, &trace, None, false, parallel, None).unwrap();
+            let rows: Vec<Value> = std::fs::read_to_string(&trace.write_to)
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line.trim_end_matches(',')).ok())
+                .filter(|row: &Value| row["ph"] == "X")
+                .collect();
+            assert_eq!(rows.len(), 3);
+            let of_span_20: Vec<&Value> = rows
+                .iter()
+                .filter(|row| row["args"]["span_id"] == 20)
+                .collect();
+            assert_eq!(of_span_20.len(), 2, "{rows:?}");
+            assert!(
+                of_span_20[0]["args"]["stages"].is_object(),
+                "{}",
+                of_span_20[0]
+            );
+            assert_eq!(
+                of_span_20[0]["args"]["stages"],
+                of_span_20[1]["args"]["stages"]
+            );
+            std::fs::remove_file(&trace.write_to).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The viewer says where an action ran from the name its kind is given here, so every
+    /// kind that has a name has to be one the viewer knows.
+    #[test]
+    fn the_viewer_knows_where_an_action_of_every_named_kind_ran() {
+        // far more numbers than Buck2 has kinds
+        let named: Vec<String> = (1..1000)
+            .map(exec_kind_name)
+            .take_while(|name| !name.starts_with("kind_"))
+            .collect();
+        assert!(named.len() >= 13, "{named:?}");
+        for name in named {
+            assert_ne!(
+                crate::detail::Ran::of(&json!({"kind": name})),
+                crate::detail::Ran::Unknown,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            crate::detail::Ran::of(&json!({"kind": exec_kind_name(0)})),
+            crate::detail::Ran::Unknown,
+            "a kind that was not set says nothing"
+        );
     }
 
     #[test]
@@ -1442,12 +1537,12 @@ mod execution_tests {
     }
 
     #[test]
-    fn emit_summary_binds_the_exact_no_graph_capture() {
+    fn a_trace_with_no_graph_carries_the_stamp_it_was_given() {
         let (scan, dir) = wait_fixture("summary-capture", WaitStateCase::RemoteRetry);
         let trace = Staged::beside(dir.join("trace.json"));
         let summary = emit(scan, &trace, None, false).unwrap();
         let rows: Value = serde_json::from_slice(&std::fs::read(&trace.write_to).unwrap()).unwrap();
-        assert_eq!(rows[0]["args"]["capture"], summary.capture);
+        assert_eq!(rows[0]["args"]["capture"], TEST_CAPTURE);
         assert!(matches!(summary.graph, GraphOutcome::NotWritten));
     }
 
@@ -1881,8 +1976,8 @@ fn action_event(
     // happened).
     let mut invalid_counter_fields = Vec::new();
     {
-        let mut sums = HashMap::new();
-        let mut keeps = HashMap::new();
+        let mut sums = FxHashMap::default();
+        let mut keeps = FxHashMap::default();
         for s in stages {
             let Some(StageDetails::Upload(ru)) = &s.details else {
                 continue;
@@ -1915,7 +2010,7 @@ fn action_event(
     }
     if let Some(s) = stage_us(stages, &["ReSubmit"]) {
         re.insert("submit_us".to_owned(), json!(s));
-        let mut sums = HashMap::new();
+        let mut sums = FxHashMap::default();
         let mut permits_min: Option<u64> = None;
         for st in stages {
             let Some(StageDetails::Submit(rs)) = &st.details else {
@@ -2130,14 +2225,14 @@ fn display_name(short: &str, ordinal: u32) -> String {
 /// action record). Lets a viewer open those actions when there is no dependency graph.
 fn link_reported_path(
     profile: &mut crate::command_profile::CommandProfile,
-    actions: &[super::scan::ActionRec],
+    actions: &[Box<ActionRec>],
     slots: &[EvSlot],
     order: &[usize],
 ) {
     let Some(path) = profile.critical_path.as_mut() else {
         return;
     };
-    let position: HashMap<u64, u32> = order
+    let position: FxHashMap<u64, u32> = order
         .iter()
         .enumerate()
         .filter(|(_, k)| slots[**k].recipe)
@@ -2152,17 +2247,27 @@ fn link_reported_path(
     }
 }
 
-fn slot_event(e: &EvSlot, scan: &Scan, ctx: &EventCtx<'_>, ordinals: &[u32]) -> Value {
+/// The row of the slot `e`. The row of an action is made once: making it gives up all of
+/// the action that the graph is not worked out from.
+fn slot_event(
+    e: &EvSlot,
+    records: &Records,
+    scan: &Scan,
+    ctx: &EventCtx<'_>,
+    ordinals: &[u32],
+) -> anyhow::Result<Value> {
     if e.recipe {
-        let a = &scan.actions[e.idx];
-        Value::Object(action_event(
-            a,
-            scan.stages.get(&a.sid).map(Vec::as_slice).unwrap_or(&[]),
-            ctx,
-            &display_name(a.short(), ordinals[e.idx]),
-            e.idx + 1,
-            e.lane,
-        ))
+        let ordinal = ordinals[e.idx];
+        records.row(e.idx, scan, ordinal, |a, stages| {
+            Value::Object(action_event(
+                a,
+                stages,
+                ctx,
+                &display_name(a.short(), ordinal),
+                e.idx + 1,
+                e.lane,
+            ))
+        })
     } else {
         let p = &scan.phases[e.idx];
         let mut obj = json!({
@@ -2177,7 +2282,124 @@ fn slot_event(e: &EvSlot, scan: &Scan, ctx: &EventCtx<'_>, ordinals: &[u32]) -> 
         if !p.rule.is_empty() {
             obj["args"]["rule"] = json!(p.rule);
         }
-        obj
+        Ok(obj)
+    }
+}
+
+/// The actions of a scan while the rows of the trace are made of them.
+///
+/// The records of a large build are most of what a conversion holds, and a row is made of
+/// each of them once. So the thread that makes an action's row frees its record and its
+/// stages there and then, and keeps the little that the graph is worked out from
+/// ([`GraphNode`]). What the rows are read into can then grow into the room they leave.
+struct Records {
+    /// One for each action, by its place in the scan. Each is written once, by whichever
+    /// worker is given the action's row, while the other workers write theirs: a lock of
+    /// its own for each is what lets them do so through a shared reference, with no
+    /// `unsafe`. No worker ever waits for one.
+    cells: Vec<Mutex<Record>>,
+}
+
+enum Record {
+    /// An action whose row is yet to be made, and the stages of its span unless more than
+    /// one action has that span: those are left where the scan put them, for all of them.
+    Whole(Box<ActionRec>, Vec<StageRec>),
+    RowMade(Box<GraphNode>),
+}
+
+/// What the graph pass needs from one action: its name in the graph, and its dependencies.
+struct GraphNode {
+    name: String,
+    deps: DepRec,
+}
+
+impl GraphNode {
+    /// Takes the node out of `action`, which is `ordinal`th among the actions of its name.
+    fn of(action: &mut ActionRec, ordinal: u32) -> Self {
+        // An undeduplicated name is moved straight out of `full_target` rather than copied.
+        let name = if ordinal > 1 {
+            display_name(action.short(), ordinal)
+        } else {
+            let mut name = std::mem::take(&mut action.full_target);
+            name.drain(..action.short_at as usize);
+            name
+        };
+        GraphNode {
+            name,
+            deps: DepRec {
+                span_ids: std::mem::take(&mut action.dep_span_ids),
+                keys: std::mem::take(&mut action.dep_action_keys),
+                tsets: std::mem::take(&mut action.dep_tset_ids),
+            },
+        }
+    }
+}
+
+impl Records {
+    /// Takes the actions out of `scan`, each with the stages of its span.
+    fn take_from(scan: &mut Scan) -> Self {
+        let mut seen = FxHashSet::default();
+        seen.reserve(scan.actions.len());
+        let shared: FxHashSet<u64> = scan
+            .actions
+            .iter()
+            .filter(|action| !seen.insert(action.sid))
+            .map(|action| action.sid)
+            .collect();
+        drop(seen);
+        let cells = std::mem::take(&mut scan.actions)
+            .into_iter()
+            .map(|action| {
+                let stages = if shared.contains(&action.sid) {
+                    Vec::new()
+                } else {
+                    scan.stages.remove(&action.sid).unwrap_or_default()
+                };
+                Mutex::new(Record::Whole(action, stages))
+            })
+            .collect();
+        // what is left is the stages of the spans that are shared, or that no action has
+        scan.stages.shrink_to_fit();
+        Self { cells }
+    }
+
+    /// Makes the row of the action `idx` with `make`, which is given the action and the
+    /// stages of its span, and frees what only the row needed. `ordinal` is the action's
+    /// place among the actions of its name.
+    fn row<R>(
+        &self,
+        idx: usize,
+        scan: &Scan,
+        ordinal: u32,
+        make: impl FnOnce(&ActionRec, &[StageRec]) -> R,
+    ) -> anyhow::Result<R> {
+        // no two threads make the same row, so this is not waited for
+        let mut cell = self.cells[idx]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Record::Whole(action, own) = &mut *cell else {
+            anyhow::bail!("the row of action {idx} was already made");
+        };
+        let stages = if own.is_empty() {
+            scan.stages.get(&action.sid).map_or(&[][..], Vec::as_slice)
+        } else {
+            own
+        };
+        let made = make(action, stages);
+        let node = Box::new(GraphNode::of(action, ordinal));
+        *cell = Record::RowMade(node);
+        Ok(made)
+    }
+
+    /// What the graph is worked out from, action by action. `ordinals` are the actions'
+    /// places among the actions of their names, for one whose row was never made.
+    fn into_graph_nodes(self, ordinals: &[u32]) -> impl Iterator<Item = GraphNode> {
+        self.cells.into_iter().zip(ordinals).map(|(cell, ordinal)| {
+            match cell.into_inner().unwrap_or_else(PoisonError::into_inner) {
+                Record::RowMade(node) => *node,
+                Record::Whole(mut action, _) => GraphNode::of(&mut action, *ordinal),
+            }
+        })
     }
 }
 
@@ -2211,23 +2433,27 @@ struct ParallelEmitStats {
     oversized_records: usize,
 }
 
-enum EmitChunk {
-    Data { bytes: Vec<u8>, records: usize },
+/// What a worker hands on: `made` is what it made of a chunk of rows that was `bytes` long
+/// and held `records` rows.
+enum EmitChunk<M> {
+    Data {
+        made: M,
+        bytes: usize,
+        records: usize,
+    },
     Done,
     Failed(anyhow::Error),
 }
 
+/// Renders the rows of `range` and gives them to `send`, a chunk at a time with the number
+/// of rows in it.
 fn serialize_job(
     range: std::ops::Range<usize>,
     options: ParallelEmit,
     separator: &[u8],
     render: &impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()>,
-    tx: &std::sync::mpsc::SyncSender<EmitChunk>,
+    send: &mut dyn FnMut(Vec<u8>, usize) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let send = |bytes: Vec<u8>, records: usize| {
-        tx.send(EmitChunk::Data { bytes, records })
-            .map_err(|_| anyhow::anyhow!("parallel trace writer stopped"))
-    };
     let mut chunk = Vec::with_capacity(options.chunk_bytes);
     let mut records = 0;
     let mut row = Vec::new();
@@ -2258,21 +2484,27 @@ fn serialize_job(
     Ok(())
 }
 
-/// Fixed slots, not an unbounded completion-order map. Each worker has one
-/// queued output and one active chunk/record; the writer holds one more.
-/// Normal chunks are byte-capped and jobs are record-capped. A chunk may
-/// exceed the byte cap only when it consists of one oversized record. The
-/// current record's JSON object/scratch is additional per-worker memory;
-/// these bounds are not a claim about allocator overhead or process RSS.
+#[cfg(test)]
 fn write_parallel_records(
     w: &mut impl std::io::Write,
     count: usize,
     options: ParallelEmit,
     render: &(impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()> + Sync),
 ) -> anyhow::Result<ParallelEmitStats> {
-    // Every action/phase is followed by run_end, even without snapshots.
-    write_parallel_records_delimited(w, count, options, b",\n", render)
+    write_parallel_records_delimited(w, count, options, ROW_SEPARATOR, render)
 }
+
+/// What follows each row of an action or a phase in a trace. Every one of them is followed
+/// by run_end, even without snapshots.
+const ROW_SEPARATOR: &[u8] = b",\n";
+
+/// The rows of a trace that goes to no file, where there are no workers to make them: the
+/// caller makes them, a chunk at a time.
+const ON_THE_CALLER: ParallelEmit = ParallelEmit {
+    workers: 0,
+    records_per_job: 256,
+    chunk_bytes: 256 * 1024,
+};
 
 fn write_parallel_records_delimited(
     w: &mut impl std::io::Write,
@@ -2280,6 +2512,76 @@ fn write_parallel_records_delimited(
     options: ParallelEmit,
     separator: &[u8],
     render: &(impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()> + Sync),
+) -> anyhow::Result<ParallelEmitStats> {
+    let written = &mut |bytes: Vec<u8>| Ok(w.write_all(&bytes)?);
+    make_parallel_records(count, options, separator, render, &Ok, written, None)
+}
+
+impl ParallelEmitStats {
+    /// Counts a chunk of `records` rows that was `bytes` long.
+    fn count(&mut self, bytes: usize, records: usize, options: ParallelEmit) {
+        self.records += records;
+        self.chunks += 1;
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        self.max_chunk_bytes = self.max_chunk_bytes.max(bytes);
+        self.max_chunk_records = self.max_chunk_records.max(records);
+        self.oversized_records += usize::from(bytes > options.chunk_bytes);
+    }
+}
+
+/// Rows rendered a job at a time and taken in their order by the caller.
+///
+/// Each chunk of rendered rows is given to `make`, by the thread that rendered it, and
+/// `take` is given what that made of it, in the order of the rows, on the thread of the
+/// caller. For rows that go to a file, `make` hands the bytes on as they are and `take`
+/// writes them. `cancel` is looked at once for every job of rows.
+///
+/// With no workers in `options`, the caller renders the rows itself, in the same jobs.
+fn make_records<M: Send>(
+    count: usize,
+    options: ParallelEmit,
+    separator: &[u8],
+    render: &(impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()> + Sync),
+    make: &(impl Fn(Vec<u8>) -> anyhow::Result<M> + Sync),
+    take: &mut dyn FnMut(M) -> anyhow::Result<()>,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<ParallelEmitStats> {
+    if options.workers != 0 {
+        return make_parallel_records(count, options, separator, render, make, take, cancel);
+    }
+    anyhow::ensure!(
+        options.records_per_job != 0 && options.chunk_bytes != 0,
+        "invalid trace emission limits"
+    );
+    let mut stats = ParallelEmitStats::default();
+    for start in (0..count).step_by(options.records_per_job) {
+        super::check_cancel(cancel)?;
+        let job = start..start.saturating_add(options.records_per_job).min(count);
+        let taken = &mut |chunk: Vec<u8>, records: usize| {
+            stats.count(chunk.len(), records, options);
+            take(make(chunk)?)
+        };
+        serialize_job(job, options, separator, render, taken)?;
+    }
+    Ok(stats)
+}
+
+/// [`make_records`] by one worker or more.
+///
+/// Fixed slots, not an unbounded completion-order map. Each worker has one
+/// queued output and one active chunk/record; the caller holds one more.
+/// Normal chunks are byte-capped and jobs are record-capped. A chunk may
+/// exceed the byte cap only when it consists of one oversized record. The
+/// current record's JSON object/scratch is additional per-worker memory;
+/// these bounds are not a claim about allocator overhead or process RSS.
+fn make_parallel_records<M: Send>(
+    count: usize,
+    options: ParallelEmit,
+    separator: &[u8],
+    render: &(impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()> + Sync),
+    make: &(impl Fn(Vec<u8>) -> anyhow::Result<M> + Sync),
+    take: &mut dyn FnMut(M) -> anyhow::Result<()>,
+    cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<ParallelEmitStats> {
     anyhow::ensure!(
         (1..=64).contains(&options.workers)
@@ -2297,9 +2599,20 @@ fn write_parallel_records_delimited(
             let handle = std::thread::Builder::new()
                 .name(format!("retrace-emit-{worker}"))
                 .spawn_scoped(scope, move || {
+                    let mut send = |chunk: Vec<u8>, records: usize| {
+                        let bytes = chunk.len();
+                        let made = make(chunk)?;
+                        result_tx
+                            .send(EmitChunk::Data {
+                                made,
+                                bytes,
+                                records,
+                            })
+                            .map_err(|_| anyhow::anyhow!("parallel trace writer stopped"))
+                    };
                     while let Ok(range) = job_rx.recv() {
                         if let Err(error) =
-                            serialize_job(range, options, separator, render, &result_tx)
+                            serialize_job(range, options, separator, render, &mut send)
                         {
                             drop(result_tx.send(EmitChunk::Failed(error)));
                             break;
@@ -2325,27 +2638,26 @@ fn write_parallel_records_delimited(
                 tx.send(job_range(job))?;
             }
             for job in 0..jobs {
+                super::check_cancel(cancel)?;
                 let (tx, rx, _) = &workers[job % n_workers];
                 loop {
                     let message = rx.recv();
                     match message.map_err(|_| {
                         anyhow::anyhow!("parallel trace worker stopped before completing its job")
                     })? {
-                        EmitChunk::Data { bytes, records } => {
+                        EmitChunk::Data {
+                            made,
+                            bytes,
+                            records,
+                        } => {
                             anyhow::ensure!(
                                 records != 0
                                     && records <= options.records_per_job
-                                    && (bytes.len() <= options.chunk_bytes || records == 1),
+                                    && (bytes <= options.chunk_bytes || records == 1),
                                 "parallel trace chunk exceeds its bounds"
                             );
-                            w.write_all(&bytes)?;
-                            stats.records += records;
-                            stats.chunks += 1;
-                            stats.bytes = stats.bytes.saturating_add(bytes.len() as u64);
-                            stats.max_chunk_bytes = stats.max_chunk_bytes.max(bytes.len());
-                            stats.max_chunk_records = stats.max_chunk_records.max(records);
-                            stats.oversized_records +=
-                                usize::from(bytes.len() > options.chunk_bytes);
+                            take(made)?;
+                            stats.count(bytes, records, options);
                         }
                         EmitChunk::Done => break,
                         EmitChunk::Failed(error) => return Err(error),
@@ -2396,9 +2708,29 @@ struct GraphCtx<'a> {
     /// the log is known to be short of the whole capture
     gap_reason: Option<&'a str>,
     dep_capture: &'a Value,
-    by_sid: &'a HashMap<u64, usize>,
-    key_to_idx: &'a HashMap<u128, u32>,
+    by_sid: &'a FxHashMap<u64, usize>,
+    key_to_idx: &'a FxHashMap<u128, u32>,
     names: &'a [&'a str],
+}
+
+/// Where what is emitted goes.
+enum To<'a, 'm> {
+    /// Into the files of a conversion: the trace, and the graph where one is wanted.
+    Files {
+        trace: &'a Staged,
+        graph: Option<&'a Staged>,
+    },
+    /// Nowhere: the rows are read where they are made, into the loaded build.
+    Memory(&'a mut InMemory<'m>),
+}
+
+/// The rows of a graph, once they are worked out.
+enum GraphRowsTo<'a> {
+    File(&'a Path, Option<ParallelEmit>),
+    /// Handed to the loader as they are, under the name that stands for a path.
+    Memory(&'a str, &'a mut Option<UnwrittenRows>),
+    /// The graph is only worked out, for what that refuses and warns of.
+    Nowhere,
 }
 
 /// Emit the trace (and optionally the graph) for one scanned log.
@@ -2413,24 +2745,73 @@ pub(crate) fn emit(
     graph: Option<&Staged>,
     want_phases: bool,
 ) -> anyhow::Result<EmitSummary> {
-    emit_with_execution(scan, trace, graph, want_phases, None)
+    emit_with_execution(scan, trace, graph, want_phases, TEST_CAPTURE, None, None)
 }
 
+/// Emits a scanned log into `memory` and writes nothing: its rows are read where they are
+/// made, by the readers of a trace file and of a graph file. `capture` is the stamp of
+/// the conversion, as for [`emit_with_execution`], and `cancel` stops it.
+pub(super) fn emit_unwritten(
+    scan: Scan,
+    want_phases: bool,
+    capture: &str,
+    memory: &mut InMemory<'_>,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<EmitSummary> {
+    let want = memory.want();
+    let workers = match want.threads {
+        0 => crate::parallelism::trace_emit_workers(),
+        // one thread is the caller's own
+        1 => 0,
+        most => crate::parallelism::trace_emit_workers().min(most),
+    };
+    // The size asked for is a caller's, and each piece is allocated at its size: it only
+    // ever makes the pieces smaller.
+    let sized = |options: ParallelEmit| match want.chunk_bytes {
+        0 => options,
+        chunk_bytes => ParallelEmit {
+            chunk_bytes: chunk_bytes.min(options.chunk_bytes),
+            ..options
+        },
+    };
+    emit_with_options_and_execution(
+        scan,
+        To::Memory(memory),
+        want_phases,
+        // with no workers, the caller makes the rows in chunks of the same size
+        Some(sized(
+            parallel_emit_options(workers).unwrap_or(ON_THE_CALLER),
+        )),
+        None,
+        capture,
+        None,
+        cancel,
+    )
+}
+
+/// The stamp that the tests which emit a scan of their own give the conversion.
+#[cfg(test)]
+pub(crate) const TEST_CAPTURE: &str = "the-stamp-of-a-test";
+
+/// `capture` is the stamp of this conversion, which both files carry in their headers.
 pub(crate) fn emit_with_execution(
     scan: Scan,
     trace: &Staged,
     graph: Option<&Staged>,
     want_phases: bool,
+    capture: &str,
     execution: Option<&crate::execution::StoreInfo>,
+    cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<EmitSummary> {
     emit_with_options_and_execution(
         scan,
-        trace,
-        graph,
+        To::Files { trace, graph },
         want_phases,
         parallel_emit_options(crate::parallelism::trace_emit_workers()),
         parallel_emit_options(crate::parallelism::graph_emit_workers()),
+        capture,
         execution,
+        cancel,
     )
 }
 
@@ -2445,37 +2826,41 @@ fn emit_with_options(
 ) -> anyhow::Result<EmitSummary> {
     emit_with_options_and_execution(
         scan,
-        trace,
-        graph,
+        To::Files { trace, graph },
         want_phases,
         parallel,
         graph_parallel,
+        TEST_CAPTURE,
+        None,
         None,
     )
 }
 
 fn emit_with_options_and_execution(
     mut scan: Scan,
-    trace: &Staged,
-    graph: Option<&Staged>,
+    mut to: To<'_, '_>,
     want_phases: bool,
     parallel: Option<ParallelEmit>,
     graph_parallel: Option<ParallelEmit>,
+    capture: &str,
     execution: Option<&crate::execution::StoreInfo>,
+    cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<EmitSummary> {
+    // What the trace is called where it is spoken of: its file, or what stands for one.
+    let trace_label = match &to {
+        To::Files { trace, .. } => trace.publish_at.display().to_string(),
+        To::Memory(memory) => memory.label().to_owned(),
+    };
     let mut warnings = Vec::new();
     let root = scan
         .project_root
         .clone()
         .unwrap_or_else(|| scan.working_dir.clone());
     let run = scan.trace_id.clone();
-    let capture = CAPTURE_PLACEHOLDER;
     let dep_capture = scan.capture_state();
     let dep_capture_json = dep_capture.to_json();
-    let outcome = match scan.command_profile.result_outcome.as_deref() {
-        Some("success") => Outcome::Success,
-        Some("failed" | "tests-failed") => Outcome::Failed,
-        _ => match scan.build_errors {
+    let outcome = Outcome::from_recorded_result(scan.command_profile.result_outcome.as_deref())
+        .unwrap_or(match scan.build_errors {
             Some(n) => {
                 if n > 0 {
                     Outcome::Failed
@@ -2488,8 +2873,7 @@ fn emit_with_options_and_execution(
                 Some(false) => Outcome::Failed,
                 _ => Outcome::Unknown,
             },
-        },
-    };
+        });
     let empty: Vec<StageRec> = Vec::new();
 
     // Pass 1, scan order: the dedup ordinal behind each display name,
@@ -2497,9 +2881,9 @@ fn emit_with_options_and_execution(
     // and no finished name exists yet — the trace builds each name as
     // it writes it, and the 3.9M-entry table the graph needs is not
     // materialised until the records themselves have been freed.
-    let mut name_count: HashMap<&str, u32> = HashMap::new();
-    let mut by_sid: HashMap<u64, usize> = HashMap::new();
-    let mut key_to_idx: HashMap<u128, u32> = HashMap::new();
+    let mut name_count: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut by_sid: FxHashMap<u64, usize> = FxHashMap::default();
+    let mut key_to_idx: FxHashMap<u128, u32> = FxHashMap::default();
     let mut dup_ordinal: Vec<u32> = Vec::with_capacity(scan.actions.len());
     for (i, a) in scan.actions.iter().enumerate() {
         let n = name_count.entry(a.short()).or_insert(0);
@@ -2512,6 +2896,7 @@ fn emit_with_options_and_execution(
         }
         dup_ordinal.push(*n);
     }
+    drop(name_count);
 
     let kept_phases: Vec<usize> = if want_phases {
         (0..scan.phases.len())
@@ -2542,8 +2927,7 @@ fn emit_with_options_and_execution(
     }
     if slots.is_empty() && !scan.command_profile.has_evidence() {
         anyhow::bail!(
-            "{}: no completed actions or command-profile evidence were recorded",
-            trace.publish_at.display()
+            "{trace_label}: no completed actions or command-profile evidence were recorded"
         );
     }
     // Packing and file emission use the same stable timestamp order.
@@ -2596,7 +2980,25 @@ fn emit_with_options_and_execution(
     }
     sargs.insert("tool".to_owned(), json!("buck2"));
     sargs.insert("cwd".to_owned(), json!(scan.working_dir));
+    if let Some(user) = &scan.user {
+        sargs.insert("user".to_owned(), json!(user));
+    }
     sargs.insert("argv".to_owned(), json!(scan.argv));
+    // What it takes to run the command again: what was typed, where the checkout's root was,
+    // and the commit. Each only where the log says it.
+    if !scan.typed_argv.is_empty() && scan.typed_argv != scan.argv {
+        sargs.insert("typed".to_owned(), json!(scan.typed_argv));
+    }
+    if let Some(root) = &scan.project_root {
+        sargs.insert("project_root".to_owned(), json!(root));
+    }
+    if let Some((vcs, commit)) = scan.checkout.commit() {
+        sargs.insert("vcs".to_owned(), json!(vcs));
+        sargs.insert("commit".to_owned(), json!(commit));
+    }
+    if let Some(changes) = scan.checkout.local_changes {
+        sargs.insert("local_changes".to_owned(), json!(changes));
+    }
     if !scan.target_patterns.is_empty() {
         sargs.insert("targets".to_owned(), json!(scan.target_patterns));
     }
@@ -2620,7 +3022,7 @@ fn emit_with_options_and_execution(
         sargs.insert("file_watcher".to_owned(), json!(scan.file_watcher));
     }
     if !scan.file_changes.is_empty() {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let uniq: Vec<&String> = scan
             .file_changes
             .iter()
@@ -2694,10 +3096,13 @@ fn emit_with_options_and_execution(
         })
         .collect();
 
+    // From here on each action is freed as its row is made.
+    let records = Records::take_from(&mut scan);
+
     // Pass 2: write the trace, building each record at the moment it
     // is written and dropping it after.  Line-framed like the
     // converter's, but a closed JSON array (the readers accept both).
-    let trace_digest = {
+    {
         fn put<S: serde::Serialize>(
             w: &mut impl std::io::Write,
             v: &S,
@@ -2715,37 +3120,81 @@ fn emit_with_options_and_execution(
             cfgs: &scan.cfg_names,
             categories: &scan.category_names,
         };
-        let mut w = artifact_writer(&trace.write_to)?;
         let total = 2 + slots.len() + counters.len() + 1;
         let mut i = 0usize;
-        writeln!(w, "[")?;
-        put(&mut w, &run_start, &mut i, total)?;
-        put(&mut w, &command_profile, &mut i, total)?;
-        if let Some(options) = parallel {
-            let stats =
-                write_parallel_records(&mut w, order.len(), options, &|position, bytes| {
-                    let obj = slot_event(&slots[order[position]], &scan, &ectx, &dup_ordinal);
-                    serde_json::to_writer(bytes, &obj)?;
-                    Ok(())
-                })?;
-            i += stats.records;
-        } else {
-            for &k in &order {
-                let obj = slot_event(&slots[k], &scan, &ectx, &dup_ordinal);
-                put(&mut w, &obj, &mut i, total)?;
+        let row = |position: usize, bytes: &mut Vec<u8>| -> anyhow::Result<()> {
+            let slot = &slots[order[position]];
+            let obj = slot_event(slot, &records, &scan, &ectx, &dup_ordinal)?;
+            serde_json::to_writer(bytes, &obj)?;
+            Ok(())
+        };
+        match &mut to {
+            To::Files { trace, .. } => {
+                let mut w = artifact_writer(&trace.write_to)?;
+                writeln!(w, "[")?;
+                put(&mut w, &run_start, &mut i, total)?;
+                put(&mut w, &command_profile, &mut i, total)?;
+                if let Some(options) = parallel {
+                    let written = &mut |bytes: Vec<u8>| Ok(w.write_all(&bytes)?);
+                    let stats = make_records(
+                        order.len(),
+                        options,
+                        ROW_SEPARATOR,
+                        &row,
+                        &Ok,
+                        written,
+                        cancel,
+                    )?;
+                    i += stats.records;
+                } else {
+                    for &k in &order {
+                        let obj = slot_event(&slots[k], &records, &scan, &ectx, &dup_ordinal)?;
+                        put(&mut w, &obj, &mut i, total)?;
+                    }
+                }
+                for c in &counters {
+                    put(&mut w, c, &mut i, total)?;
+                }
+                put(&mut w, &run_end, &mut i, total)?;
+                writeln!(w, "]")?;
+                finish_artifact(w)?;
+            }
+            // The same text, in the same pieces a file would be written in: what comes
+            // before the actions' rows, those rows a chunk at a time, and what comes after.
+            To::Memory(memory) => {
+                let want = memory.want();
+                memory.expect(order.len());
+                let mut head = Vec::new();
+                writeln!(head, "[")?;
+                put(&mut head, &run_start, &mut i, total)?;
+                put(&mut head, &command_profile, &mut i, total)?;
+                memory.take(want.read(head))?;
+                let stats = make_records(
+                    order.len(),
+                    parallel.unwrap_or(ON_THE_CALLER),
+                    ROW_SEPARATOR,
+                    &row,
+                    &|rows| Ok(want.read(rows)),
+                    &mut |read| memory.take(read),
+                    cancel,
+                )?;
+                i += stats.records;
+                let mut tail = Vec::new();
+                for c in &counters {
+                    put(&mut tail, c, &mut i, total)?;
+                }
+                put(&mut tail, &run_end, &mut i, total)?;
+                writeln!(tail, "]")?;
+                memory.take(want.read(tail))?;
+                super::check_cancel(cancel)?;
+                memory.rows_end(&|| super::check_cancel(cancel))?;
             }
         }
-        for c in &counters {
-            put(&mut w, c, &mut i, total)?;
-        }
-        put(&mut w, &run_end, &mut i, total)?;
-        writeln!(w, "]")?;
-        finish_artifact(w)?
-    };
+    }
 
     let mut status_lines = vec![format!(
         "{}: {} actions ({} cache hits), span {:.2}s, {} lanes, {} snapshots, run {}",
-        trace.publish_at.display(),
+        trace_label,
         n_recipes,
         n_hits,
         (span_max.saturating_sub(span_min)) as f64 / 1e6,
@@ -2755,10 +3204,11 @@ fn emit_with_options_and_execution(
     )];
 
     let mut graph_outcome = GraphOutcome::NotWritten;
-    let mut graph_digest = None;
     let activity_scope = scan.capture_scope == crate::types::CaptureScope::CurrentActionAncestors;
     let has_structural_graph = activity_scope
-        || (scan.capture_schema == Some(super::scan::SUPPORTED_CAPTURE_SCHEMA)
+        || (scan
+            .capture_schema
+            .is_some_and(|schema| super::scan::SUPPORTED_CAPTURE_SCHEMAS.contains(&schema))
             && (!scan.structures.is_empty()
                 || !scan.tset_defs.is_empty()
                 || !scan.aliases.is_empty()));
@@ -2771,43 +3221,37 @@ fn emit_with_options_and_execution(
             "Command profile retained; action graph and action analyses are unavailable because no completed actions were recorded."
         }.to_owned());
     }
-    if let Some(gp) =
-        graph.filter(|_| (n_recipes != 0 || has_structural_graph) && scan.capture_started)
+    // Where the graph's rows go, where the log holds a graph to work out, and what the
+    // graph is called where it is spoken of.
+    let graph_to = match &mut to {
+        To::Files { graph, .. } => graph.map(|graph| {
+            (
+                GraphRowsTo::File(&graph.write_to, graph_parallel),
+                graph.publish_at.display().to_string(),
+            )
+        }),
+        To::Memory(memory) => Some(match memory.label_and_graph() {
+            (label, Some(rows)) => (GraphRowsTo::Memory(label, rows), label.to_owned()),
+            (label, None) => (GraphRowsTo::Nowhere, label.to_owned()),
+        }),
+    };
+    if let Some((graph_rows_to, graph_label)) =
+        graph_to.filter(|_| (n_recipes != 0 || has_structural_graph) && scan.capture_started)
     {
-        // Nothing below reads an action's names, timings or stages —
-        // only its three dependency channels — so the trace-only two
-        // thirds of the scan is released here rather than at the end
-        // of `emit`.  On a 3.9M-action capture that is ~5 GiB that
-        // would otherwise sit under the graph pass, which is the peak.
-        drop(name_count);
+        super::check_cancel(cancel)?;
+        // Nothing below reads an action's names, timings or stages, only its three
+        // dependency channels. The actions gave the rest up as their rows were made; what
+        // else only the trace needed is released here rather than at the end of `emit`.
         drop(slots);
         drop(order);
         drop(counters);
-        scan.stages = HashMap::new();
+        scan.stages = FxHashMap::default();
         scan.phases = Vec::new();
         scan.snapshots = Vec::new();
-        // The graph's node names are materialised here, in the same
-        // walk that releases the records: an undeduplicated name is
-        // moved straight out of `full_target` rather than copied.
-        let mut scan_names: Vec<String> = Vec::with_capacity(scan.actions.len());
-        let deps_of: Vec<DepRec> = std::mem::take(&mut scan.actions)
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut a)| {
-                scan_names.push(if dup_ordinal[i] > 1 {
-                    display_name(a.short(), dup_ordinal[i])
-                } else {
-                    let mut s = std::mem::take(&mut a.full_target);
-                    s.drain(..a.short_at as usize);
-                    s
-                });
-                DepRec {
-                    span_ids: a.dep_span_ids,
-                    keys: a.dep_action_keys,
-                    tsets: a.dep_tset_ids,
-                }
-            })
-            .collect();
+        let (scan_names, deps_of): (Vec<String>, Vec<DepRec>) = records
+            .into_graph_nodes(&dup_ordinal)
+            .map(|node| (node.name, node.deps))
+            .unzip();
         drop(dup_ordinal);
         let tset_defs = std::mem::take(&mut scan.tset_defs);
 
@@ -2845,21 +3289,20 @@ fn emit_with_options_and_execution(
             key_to_idx: &key_to_idx,
             names: &names,
         };
-        let (nodes, edges, digest) = write_full_graph(
+        let (nodes, edges) = write_full_graph(
             &ctx,
             deps_of,
             tset_defs,
             std::mem::take(&mut scan.structures),
             std::mem::take(&mut scan.aliases),
-            &gp.write_to,
+            graph_rows_to,
             &mut warnings,
-            graph_parallel,
+            cancel,
         )?;
-        graph_digest = Some(digest);
         graph_outcome = GraphOutcome::Written;
         status_lines.push(format!(
             "{}: {} dependency graph, {nodes} nodes, {edges} edges",
-            gp.publish_at.display(),
+            graph_label,
             if activity_scope {
                 // Complete for the actions that ran: only reused or source-only parts with
                 // nothing run below them are left out.
@@ -2870,14 +3313,7 @@ fn emit_with_options_and_execution(
         ));
     }
 
-    let capture = capture_fingerprint(&trace_digest, graph_digest.as_ref());
-    stamp_artifact(&trace.write_to, true, &capture)?;
-    if let Some(gp) = graph.filter(|_| graph_digest.is_some()) {
-        stamp_artifact(&gp.write_to, false, &capture)?;
-    }
-
     Ok(EmitSummary {
-        capture,
         status_lines,
         warnings,
         n_events,
@@ -2890,8 +3326,8 @@ fn emit_with_options_and_execution(
 }
 
 /// Keep fields in the alphabetical order previously produced by
-/// serde_json::Map: the exact serialized bytes participate in the capture
-/// fingerprint. Borrow dependency names instead of allocating a Value string
+/// serde_json::Map: a log converted again must give the same bytes, since it
+/// gets the same stamp. Borrow dependency names instead of allocating a Value string
 /// for every edge, and omit the join marker rather than emitting null.
 #[derive(serde::Serialize)]
 struct GraphRow<'a> {
@@ -2918,7 +3354,7 @@ fn write_graph_row(
 }
 
 /// The rows and names are immutable by this point. Only serialization is
-/// parallel; a single writer preserves row order, hashing and error handling.
+/// parallel; a single writer preserves row order and error handling.
 /// An unavailable bounded shared cache falls back to this ordinary encoding;
 /// never multiply the cache's storage budget by the worker count.
 fn write_parallel_graph_rows<'a>(
@@ -3262,27 +3698,28 @@ fn write_cached_graph_row<'a>(
 fn write_full_graph(
     ctx: &GraphCtx<'_>,
     deps_of: Vec<DepRec>,
-    mut tset_defs: HashMap<u64, TsetDef>,
-    mut structures: HashMap<u128, crate::ingest::scan::StructureDef>,
-    aliases: HashMap<u128, crate::ingest::scan::AliasDef>,
-    path: &Path,
+    mut tset_defs: FxHashMap<u64, TsetDef>,
+    mut structures: FxHashMap<u128, crate::ingest::scan::StructureDef>,
+    aliases: FxHashMap<u128, crate::ingest::scan::AliasDef>,
+    to: GraphRowsTo<'_>,
     warnings: &mut Vec<String>,
-    parallel: Option<ParallelEmit>,
-) -> anyhow::Result<(usize, usize, ArtifactDigest)> {
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<(usize, usize)> {
+    let parallel = match &to {
+        GraphRowsTo::File(_, parallel) => *parallel,
+        GraphRowsTo::Memory(..) | GraphRowsTo::Nowhere => None,
+    };
     // A projection's identity is its command-local integer id: that is
-    // what `dep_tset_ids` and `child_ids` join on, and the wire
-    // `display_key` is a rendering capped at 4 KiB that distinct
-    // projections under one deep dynamic-output chain share
-    // (`data.proto`: "Display only, never a join key").  Rows are named
+    // what `dep_tset_ids` and `child_ids` join on.  Rows are named
     // `tset:<id>`; the graph reader keys on the `tset:` prefix alone.
     // Split chunks of one definition were already unioned by id in the
     // scan, so nothing merges here.
     //
     // Ids are then mapped to dense `kid`s, because child references
     // repeat them millions of times on a real capture and an edge must
-    // cost 4 B (coord L-122 §B.1).  A referenced-but-undefined id gets
-    // a kid too, so it can be counted as dangling below.
-    fn kid_of(id: u64, kid_id: &mut Vec<u64>, id_key: &mut HashMap<u64, u32>) -> u32 {
+    // cost 4 B.  A referenced-but-undefined id gets a kid too, so it can
+    // be counted as dangling below.
+    fn kid_of(id: u64, kid_id: &mut Vec<u64>, id_key: &mut FxHashMap<u64, u32>) -> u32 {
         *id_key.entry(id).or_insert_with(|| {
             let kid = u32::try_from(kid_id.len()).expect("fewer than 4G distinct tset ids");
             kid_id.push(id);
@@ -3291,13 +3728,14 @@ fn write_full_graph(
     }
     // kid -> wire id; `id_key` is the inverse.
     let mut kid_id: Vec<u64> = Vec::new();
-    let mut id_key: HashMap<u64, u32> = HashMap::new();
+    let mut id_key: FxHashMap<u64, u32> = FxHashMap::default();
 
     // Both walks go through a sorted id list, never the map itself:
-    // HashMap iteration order would leak into the kid assignment, the
+    // FxHashMap iteration order would leak into the kid assignment, the
     // join-row worklist and ultimately the bytes of graph.json, and the
-    // artifact must hash identically run to run (it is how a rewrite of
-    // this function is proven to have moved nothing).
+    // artifact must be the same bytes run to run (the same log converted
+    // again gets the same stamp, and it is how a rewrite of this function
+    // is proven to have moved nothing).
     let mut def_ids: Vec<u64> = tset_defs.keys().copied().collect();
     def_ids.sort_unstable();
     for id in &def_ids {
@@ -3312,7 +3750,7 @@ fn write_full_graph(
     // A separate pass, not a continuation of the one above: a child
     // may carry a higher id than its parent, and a defined child must
     // keep the kid its own definition was given.
-    let mut defs: HashMap<u32, JoinDef> = HashMap::new();
+    let mut defs: FxHashMap<u32, JoinDef> = FxHashMap::default();
     for id in &def_ids {
         let def = tset_defs
             .remove(id)
@@ -3348,7 +3786,8 @@ fn write_full_graph(
         .collect();
     structure_keys.sort_unstable();
     let mut structure_inputs_omitted = Vec::with_capacity(structure_keys.len());
-    let mut structure_kids = HashMap::with_capacity(structure_keys.len());
+    let mut structure_kids =
+        FxHashMap::with_capacity_and_hasher(structure_keys.len(), Default::default());
     for (index, key) in structure_keys.iter().enumerate() {
         let kid = u32::try_from(
             defined_count
@@ -3375,14 +3814,14 @@ fn write_full_graph(
     }
     drop(structures);
 
-    let mut tset_name: HashMap<u32, String> = HashMap::new();
+    let mut tset_name: FxHashMap<u32, String> = FxHashMap::default();
     let mut named_order: Vec<u32> = Vec::new();
     fn tname(
         kid: u32,
         kid_id: &[u64],
         defined_count: usize,
         structure_keys: &[u128],
-        tset_name: &mut HashMap<u32, String>,
+        tset_name: &mut FxHashMap<u32, String>,
         named_order: &mut Vec<u32>,
     ) -> bool {
         if tset_name.contains_key(&kid) {
@@ -3434,7 +3873,7 @@ fn write_full_graph(
                 && !structure_kids.contains_key(&alias.canonical)
         })
         .count();
-    let mut undefined: HashSet<u32> = HashSet::new();
+    let mut undefined: FxHashSet<u32> = FxHashSet::default();
 
     // Keep every explicitly emitted canonical structure, not just bridges
     // reached from this command's executed actions. A no-touch command has
@@ -3462,11 +3901,14 @@ fn write_full_graph(
         }
     }
 
-    let mut seen_deps = HashSet::new();
+    let mut seen_deps = FxHashSet::default();
     // Consumed, not borrowed: each record's three channels are freed
     // as its row is built, so the resolved ids replace the raw ones
     // instead of stacking on top of them.
     for (i, a) in deps_of.into_iter().enumerate() {
+        if i & 0xfff == 0 {
+            super::check_cancel(cancel)?;
+        }
         let mut deps: Vec<u32> = Vec::new();
         for s in &a.span_ids {
             match ctx.by_sid.get(s) {
@@ -3521,14 +3963,19 @@ fn write_full_graph(
     // rows too. Dedup resolved nodes across channels without changing order;
     // raw-id sets also keep repeated unresolved references from inflating gaps.
     let mut queue: Vec<u32> = named_order.clone();
+    let mut joins = 0usize;
     while let Some(kid) = queue.pop() {
+        if joins & 0xfff == 0 {
+            super::check_cancel(cancel)?;
+        }
+        joins += 1;
         let m = defs
             .remove(&kid)
             .expect("each named definition is visited once");
         let mut deps: Vec<u32> = Vec::new();
-        let mut seen_sids: HashSet<u64> = HashSet::new();
-        let mut seen_keys: HashSet<u128> = HashSet::new();
-        let mut seen_children: HashSet<u32> = HashSet::new();
+        let mut seen_sids: FxHashSet<u64> = FxHashSet::default();
+        let mut seen_keys: FxHashSet<u128> = FxHashSet::default();
+        let mut seen_children: FxHashSet<u32> = FxHashSet::default();
         for s in &m.own_sids {
             if !seen_sids.insert(*s) {
                 continue;
@@ -3645,7 +4092,8 @@ fn write_full_graph(
             tset_name[&(id - n_act)].as_str()
         }
     };
-    let mut name_cache = node_id_space.and_then(|id_space| {
+    let to_a_file = matches!(to, GraphRowsTo::File(..));
+    let mut name_cache = node_id_space.filter(|_| to_a_file).and_then(|id_space| {
         graph_name_cache(
             id_space,
             ctx.names
@@ -3661,9 +4109,6 @@ fn write_full_graph(
         }
     }
 
-    // A collision on the staging name is a leftover from a dead
-    // process; it is refused, never truncated.
-    let mut w = artifact_writer(path)?;
     let mut header = json!({"graph": {
         "dir": ctx.root, "pid": PID, "makelevel": 0, "goals": ctx.goals,
         "kind": "full", "enc": 2, "run": ctx.trace_id, "capture": ctx.capture,
@@ -3683,6 +4128,33 @@ fn write_full_graph(
         header["graph"]["coverage"]["structural_rows"] = json!(structure_rows.len());
         header["graph"]["coverage"]["canonical_aliases"] = json!(alias_count);
     }
+    let counted = (rows.len() + structure_rows.len(), edges);
+    let path = match to {
+        GraphRowsTo::File(path, _) => path,
+        GraphRowsTo::Memory(label, unwritten) => {
+            // The rows as the file would have them, in its order: each is given to the
+            // loader and freed, so that the two tables are never both whole.
+            let names =
+                node_id_space.ok_or_else(|| anyhow::anyhow!("graph node index overflow"))?;
+            let header = serde_json::to_vec(&header)?;
+            let mut handed = UnwrittenRows::new(label, header, names, counted);
+            for (at, (target, deps, join)) in rows.into_iter().enumerate() {
+                if at & 0xffff == 0 {
+                    super::check_cancel(cancel)?;
+                }
+                handed.row(target, &deps, join, &nm)?;
+            }
+            for (target, deps, _) in structure_rows {
+                handed.row(target, &deps, true, &nm)?;
+            }
+            *unwritten = Some(handed);
+            return Ok(counted);
+        }
+        GraphRowsTo::Nowhere => return Ok(counted),
+    };
+    // A collision on the staging name is a leftover from a dead
+    // process; it is refused, never truncated.
+    let mut w = artifact_writer(path)?;
     writeln!(w, "{}", serde_json::to_string(&header)?)?;
     if let Some(options) = parallel {
         if let Some(cache) = &name_cache {
@@ -3725,8 +4197,8 @@ fn write_full_graph(
         serde_json::to_writer(&mut w, &row)?;
         w.write_all(b"\n")?;
     }
-    let digest = finish_artifact(w)?;
-    Ok((rows.len() + structure_rows.len(), edges, digest))
+    finish_artifact(w)?;
+    Ok(counted)
 }
 
 #[cfg(test)]
@@ -3761,8 +4233,8 @@ mod parallel_emit_tests {
             std::process::id(),
         ));
         std::fs::create_dir_all(&dir).expect("should create graph test directory");
-        let by_sid = HashMap::from([(10, 0), (11, 1)]);
-        let key_to_idx = HashMap::from([(100, 0)]);
+        let by_sid = FxHashMap::from_iter([(10, 0), (11, 1)]);
+        let key_to_idx = FxHashMap::from_iter([(100, 0)]);
         let ctx = GraphCtx {
             root: "/repo",
             trace_id: "fixture",
@@ -3774,6 +4246,60 @@ mod parallel_emit_tests {
             key_to_idx: &key_to_idx,
             names: &["producer", "other", "consumer"],
         };
+        // A caller that has said stop is heeded while the graph is worked out: where the
+        // actions' dependencies are resolved, and where the sets' are.
+        let no_deps = || DepRec {
+            span_ids: vec![],
+            keys: vec![],
+            tsets: vec![],
+        };
+        let one_set = || {
+            FxHashMap::from_iter([(
+                7,
+                TsetDef {
+                    own_keys: vec![],
+                    own_span_ids: vec![],
+                    child_ids: vec![],
+                    contents_omitted: false,
+                },
+            )])
+        };
+        // a capture of structure alone names its sets though no action refers to them
+        let structure_alone = json!({"structure": {}});
+        let no_names = GraphCtx {
+            names: &[],
+            dep_capture: &structure_alone,
+            ..ctx
+        };
+        let sets_only = || (&no_names, Vec::new(), one_set());
+        let actions_only = || {
+            (
+                &ctx,
+                vec![no_deps(), no_deps(), no_deps()],
+                FxHashMap::default(),
+            )
+        };
+        for stopped in [false, true] {
+            for (nth, (ctx, deps, defs)) in [actions_only(), sets_only()].into_iter().enumerate() {
+                let cancel = AtomicBool::new(stopped);
+                let result = write_full_graph(
+                    ctx,
+                    deps,
+                    defs,
+                    FxHashMap::default(),
+                    FxHashMap::default(),
+                    GraphRowsTo::Nowhere,
+                    &mut Vec::new(),
+                    Some(&cancel),
+                );
+                let said = result.map_err(|error| error.to_string());
+                if stopped {
+                    assert_eq!(said, Err("ingestion cancelled".to_owned()), "case {nth}");
+                } else {
+                    assert_eq!(said, Ok(([3, 1][nth], 0)), "case {nth}");
+                }
+            }
+        }
         // Fixed golden for the pre-dedup ordering, independent of the trace
         // stamp (unknown exits intentionally change trace serialization).
         let expected = concat!(
@@ -3804,7 +4330,7 @@ mod parallel_emit_tests {
                         tsets: if duplicates { vec![7, 7] } else { vec![7] },
                     },
                 ];
-                let defs = HashMap::from([
+                let defs = FxHashMap::from_iter([
                     (
                         7,
                         TsetDef {
@@ -3825,18 +4351,18 @@ mod parallel_emit_tests {
                     ),
                 ]);
                 let aliases =
-                    HashMap::from([(101, crate::ingest::scan::AliasDef { canonical: 100 })]);
+                    FxHashMap::from_iter([(101, crate::ingest::scan::AliasDef { canonical: 100 })]);
                 let staged = Staged::beside(dir.join("graph.json"));
                 let mut warnings = Vec::new();
-                let (nodes, edges, _) = write_full_graph(
+                let (nodes, edges) = write_full_graph(
                     &ctx,
                     deps,
                     defs,
-                    HashMap::new(),
+                    FxHashMap::default(),
                     aliases,
-                    &staged.write_to,
+                    GraphRowsTo::File(&staged.write_to, parallel),
                     &mut warnings,
-                    parallel,
+                    None,
                 )
                 .expect("resolved graph should emit");
                 assert_eq!((nodes, edges), (5, 5));
@@ -3847,6 +4373,215 @@ mod parallel_emit_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_graph_is_the_same_bytes_whatever_order_its_tables_hold_their_entries_in() {
+        // The tables that a graph is written from are hash tables, and the order in which
+        // a hash table gives its entries depends on its hash and its size. None of that
+        // may reach the file: the same entries, put into tables of another size in another
+        // order, write the same bytes.
+        let dir =
+            std::env::temp_dir().join(format!("retrace-graph-table-order-{}", std::process::id(),));
+        std::fs::create_dir_all(&dir).expect("should create graph test directory");
+        let actions = 40u64;
+        let names: Vec<String> = (0..actions).map(|i| format!("action {i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let tsets: Vec<(u64, TsetDef)> = (0..300u64)
+            .map(|i| {
+                let def = TsetDef {
+                    own_keys: vec![1_000 + u128::from(i % actions)],
+                    own_span_ids: vec![500 + (i * 7) % actions],
+                    child_ids: if i % 3 == 0 {
+                        vec![]
+                    } else {
+                        vec![i - 1, i / 2]
+                    },
+                    contents_omitted: false,
+                };
+                // ids spread widely, so that tables of different sizes order them apart
+                (i * 0x9e37_79b9 + 17, def)
+            })
+            .collect();
+        let tset_id = |i: u64| i * 0x9e37_79b9 + 17;
+        let tsets: Vec<(u64, TsetDef)> = tsets
+            .into_iter()
+            .map(|(id, mut def)| {
+                for child in &mut def.child_ids {
+                    *child = tset_id(*child);
+                }
+                (id, def)
+            })
+            .collect();
+        let aliases: Vec<(u128, crate::ingest::scan::AliasDef)> = (0..actions)
+            .map(|i| {
+                let canonical = 1_000 + u128::from(i);
+                (
+                    5_000 + u128::from(i) * 0x1_0000_0001,
+                    crate::ingest::scan::AliasDef { canonical },
+                )
+            })
+            .collect();
+        // Reused actions that the command did not run. Each has a row of its own, and is
+        // numbered by the place of its key among them all: in the order of their table,
+        // were the keys not sorted first.
+        let structure_key = |i: u64| 9_000 + u128::from(i) * 0x1_0000_0001;
+        let structures: Vec<(u128, crate::ingest::scan::StructureDef)> = (0..60u64)
+            .map(|i| {
+                let def = crate::ingest::scan::StructureDef {
+                    deps: TsetDef {
+                        own_keys: vec![1_000 + u128::from(i % actions)],
+                        own_span_ids: vec![500 + (i * 3) % actions],
+                        child_ids: vec![tset_id((i * 13) % 300)],
+                        contents_omitted: false,
+                    },
+                    inputs_omitted: i % 4 == 0,
+                };
+                (structure_key(i), def)
+            })
+            .collect();
+        // With no action, a capture of structure alone gives every set a row: the
+        // rows then come in the order of the sets' own table, were it not sorted first.
+        let structure_alone = json!({"structure": {}});
+        let no_capture = json!({});
+        let write = |reversed: bool,
+                     room: usize,
+                     parallel: Option<ParallelEmit>,
+                     with_actions: bool|
+         -> Vec<u8> {
+            fn table<K: std::hash::Hash + Eq, V>(
+                mut entries: Vec<(K, V)>,
+                reversed: bool,
+                room: usize,
+            ) -> FxHashMap<K, V> {
+                if reversed {
+                    entries.reverse();
+                }
+                let mut table = FxHashMap::with_capacity_and_hasher(room, Default::default());
+                table.extend(entries);
+                table
+            }
+            let actions = if with_actions { actions } else { 0 };
+            let names = &names[..actions as usize];
+            let by_sid = table(
+                (0..actions).map(|i| (500 + i, i as usize)).collect(),
+                reversed,
+                room,
+            );
+            let key_to_idx = table(
+                (0..actions)
+                    .map(|i| (1_000 + u128::from(i), i as u32))
+                    .collect(),
+                reversed,
+                room,
+            );
+            let ctx = GraphCtx {
+                root: "/repo",
+                trace_id: "fixture",
+                capture: "test-capture",
+                goals: &[],
+                gap_reason: None,
+                dep_capture: if with_actions {
+                    &no_capture
+                } else {
+                    &structure_alone
+                },
+                by_sid: &by_sid,
+                key_to_idx: &key_to_idx,
+                names,
+            };
+            let deps = (0..actions)
+                .map(|i| DepRec {
+                    span_ids: if i == 0 { vec![] } else { vec![500 + i - 1] },
+                    keys: vec![
+                        5_000 + u128::from((i * 3) % actions) * 0x1_0000_0001,
+                        structure_key((i * 7) % 60),
+                    ],
+                    tsets: vec![tset_id((i * 11) % 300), tset_id((i * 5) % 300)],
+                })
+                .collect();
+            let tset_defs = table(
+                tsets
+                    .iter()
+                    .map(|(id, def)| {
+                        let def = TsetDef {
+                            own_keys: def.own_keys.clone(),
+                            own_span_ids: def.own_span_ids.clone(),
+                            child_ids: def.child_ids.clone(),
+                            contents_omitted: def.contents_omitted,
+                        };
+                        (*id, def)
+                    })
+                    .collect(),
+                reversed,
+                room,
+            );
+            let aliases = table(
+                aliases
+                    .iter()
+                    .map(|(key, alias)| {
+                        let canonical = alias.canonical;
+                        (*key, crate::ingest::scan::AliasDef { canonical })
+                    })
+                    .collect(),
+                reversed,
+                room,
+            );
+            let structures = table(
+                structures
+                    .iter()
+                    .map(|(key, def)| {
+                        let def = crate::ingest::scan::StructureDef {
+                            deps: TsetDef {
+                                own_keys: def.deps.own_keys.clone(),
+                                own_span_ids: def.deps.own_span_ids.clone(),
+                                child_ids: def.deps.child_ids.clone(),
+                                contents_omitted: def.deps.contents_omitted,
+                            },
+                            inputs_omitted: def.inputs_omitted,
+                        };
+                        (*key, def)
+                    })
+                    .collect(),
+                reversed,
+                room,
+            );
+            let staged = Staged::beside(dir.join("graph.json"));
+            let mut warnings = Vec::new();
+            write_full_graph(
+                &ctx,
+                deps,
+                tset_defs,
+                structures,
+                aliases,
+                GraphRowsTo::File(&staged.write_to, parallel),
+                &mut warnings,
+                None,
+            )
+            .expect("graph should emit");
+            std::fs::read(&staged.write_to).expect("should read graph")
+        };
+        for with_actions in [true, false] {
+            let expected = write(false, 0, None, with_actions);
+            assert!(expected.len() > 10_000);
+            for (reversed, room) in [(true, 0), (false, 1 << 14), (true, 1 << 11)] {
+                for parallel in [None, Some(options(3, 5, 256))] {
+                    assert!(
+                        write(reversed, room, parallel, with_actions) == expected,
+                        "reversed {reversed}, room {room}, parallel {}, actions {with_actions}",
+                        parallel.is_some()
+                    );
+                }
+            }
+            // every reused action has its row
+            let text = String::from_utf8(expected).expect("should write a graph of text");
+            let rows_of_reused_actions = text
+                .lines()
+                .filter(|row| row.contains("\"t\":\"structure:"))
+                .count();
+            assert_eq!(rows_of_reused_actions, structures.len());
+        }
+        std::fs::remove_dir(&dir).expect("should remove the graph test directory, left empty");
     }
 
     #[test]
@@ -3904,6 +4639,64 @@ mod parallel_emit_tests {
             workers,
             records_per_job,
             chunk_bytes,
+        }
+    }
+
+    #[test]
+    fn rows_stop_at_the_next_job_once_the_caller_says_stop() {
+        // 40 rows in jobs of 5, made by the caller alone and by three workers
+        for workers in [0, 3] {
+            let cancel = AtomicBool::new(false);
+            let mut taken = Vec::new();
+            let result = make_records(
+                40,
+                // every row a chunk of its own
+                options(workers, 5, 1),
+                b"\n",
+                &|row, bytes| {
+                    bytes.extend_from_slice(row.to_string().as_bytes());
+                    Ok(())
+                },
+                &|chunk| Ok(String::from_utf8(chunk)?),
+                &mut |chunk: String| {
+                    taken.extend(chunk.lines().map(str::to_owned));
+                    // the caller says stop in the middle of the third job
+                    if taken.len() >= 12 {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(())
+                },
+                Some(&cancel),
+            );
+            let error = result.expect_err("should stop");
+            assert_eq!(
+                error.to_string(),
+                "ingestion cancelled",
+                "{workers} workers"
+            );
+            // the job that was being taken is finished, in order, and no other is begun
+            let expected: Vec<String> = (0..15).map(|row| row.to_string()).collect();
+            assert_eq!(taken, expected, "{workers} workers");
+
+            // and a caller that never says stop gets every row
+            let mut all = 0;
+            let stats = make_records(
+                40,
+                options(workers, 5, 1 << 10),
+                b"\n",
+                &|row, bytes| {
+                    bytes.extend_from_slice(row.to_string().as_bytes());
+                    Ok(())
+                },
+                &Ok,
+                &mut |chunk: Vec<u8>| {
+                    all += chunk.iter().filter(|byte| **byte == b'\n').count();
+                    Ok(())
+                },
+                Some(&AtomicBool::new(false)),
+            )
+            .expect("should make every row");
+            assert_eq!((all, stats.records), (40, 40), "{workers} workers");
         }
     }
 
@@ -4154,7 +4947,6 @@ mod parallel_emit_tests {
                 let actual = (
                     std::fs::read(&trace.write_to).unwrap(),
                     std::fs::read(&graph.write_to).unwrap(),
-                    summary.capture,
                 );
                 if let Some(expected) = &expected {
                     assert_eq!(
@@ -4208,12 +5000,12 @@ mod parallel_emit_tests {
                 cpu_us: 33,
             });
             let trace = Staged::beside(dir.join("trace.json"));
-            let summary = emit_with_options(scan, &trace, None, true, parallel, None).unwrap();
-            (std::fs::read(&trace.write_to).unwrap(), summary.capture)
+            emit_with_options(scan, &trace, None, true, parallel, None).unwrap();
+            std::fs::read(&trace.write_to).unwrap()
         };
         let expected = render(None);
-        let rows: Value = serde_json::from_slice(&expected.0).unwrap();
-        assert_eq!(rows[0]["args"]["capture"], expected.1);
+        let rows: Value = serde_json::from_slice(&expected).unwrap();
+        assert_eq!(rows[0]["args"]["capture"], TEST_CAPTURE);
         assert_eq!(
             rows.as_array()
                 .unwrap()
@@ -4408,7 +5200,7 @@ mod shared_graph_cache_tests {
 mod artifact_buffer_tests {
     use super::*;
 
-    fn emit_pair(capacity: Option<usize>, name_cache: bool) -> (Vec<u8>, Vec<u8>, String) {
+    fn emit_pair(capacity: Option<usize>, name_cache: bool) -> (Vec<u8>, Vec<u8>) {
         // Existing staging guards provide unique names and remove both test
         // files on drop; no process-global environment mutation is needed.
         let trace = Staged::beside(std::env::temp_dir().join("retrace-buffer-trace.json"));
@@ -4421,18 +5213,18 @@ mod artifact_buffer_tests {
         writeln!(tw, "[").unwrap();
         serde_json::to_writer(
             &mut tw,
-            &json!({"name": "run_start", "args": {"capture": CAPTURE_PLACEHOLDER}}),
+            &json!({"name": "run_start", "args": {"capture": TEST_CAPTURE}}),
         )
         .unwrap();
         tw.write_all(b"\n]\n").unwrap();
-        let trace_digest = finish_artifact(tw).unwrap();
+        finish_artifact(tw).unwrap();
 
         let mut gw = match capacity {
             Some(capacity) => artifact_writer_with_capacity(&graph.write_to, capacity),
             None => artifact_writer(&graph.write_to),
         }
         .unwrap();
-        let header = json!({"graph": {"capture": CAPTURE_PLACEHOLDER}});
+        let header = json!({"graph": {"capture": TEST_CAPTURE}});
         serde_json::to_writer(&mut gw, &header).unwrap();
         gw.write_all(b"\n").unwrap();
         gw.flush().unwrap();
@@ -4455,36 +5247,26 @@ mod artifact_buffer_tests {
             write_graph_row(&mut gw, &long, &[&long, "null", ""], true).unwrap();
             write_graph_row(&mut gw, "last", &[], false).unwrap();
         }
-        let graph_digest = finish_artifact(gw).unwrap();
-        for (path, digest) in [
-            (&trace.write_to, &trace_digest),
-            (&graph.write_to, &graph_digest),
-        ] {
-            let bytes = std::fs::read(path).unwrap();
-            assert_eq!(digest.bytes, bytes.len() as u64);
-            let expected: [u8; 20] = sha1::Sha1::digest(&bytes).into();
-            assert_eq!(digest.digest, expected);
-        }
-        let capture = capture_fingerprint(&trace_digest, Some(&graph_digest));
-        stamp_artifact(&trace.write_to, true, &capture).unwrap();
-        stamp_artifact(&graph.write_to, false, &capture).unwrap();
+        finish_artifact(gw).unwrap();
         (
             std::fs::read(&trace.write_to).unwrap(),
             std::fs::read(&graph.write_to).unwrap(),
-            capture,
         )
     }
 
     #[test]
-    fn artifact_bytes_flush_and_capture_are_independent_of_buffer_capacity() {
+    fn artifact_bytes_and_flush_are_independent_of_buffer_capacity() {
         let expected = emit_pair(None, false);
+        // The whole of both files, the rows longer than the buffer included.
+        assert!(expected.0.ends_with(b"\n]\n") && expected.1.ends_with(b"\"last\"}\n"));
+        assert!(expected.1.len() > 3 * 4096);
         for capacity in [1, 17, 4096, 1024 * 1024] {
             assert_eq!(emit_pair(Some(capacity), false), expected);
         }
     }
 
     #[test]
-    fn graph_name_cache_preserves_artifact_bytes_and_capture() {
+    fn graph_name_cache_preserves_artifact_bytes() {
         let expected = emit_pair(None, false);
         assert_eq!(emit_pair(None, true), expected);
         assert_eq!(emit_pair(Some(1024 * 1024), true), expected);

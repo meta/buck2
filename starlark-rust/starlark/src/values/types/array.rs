@@ -25,6 +25,7 @@ use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::mem;
+use std::mem::MaybeUninit;
 use std::ptr;
 use std::slice;
 
@@ -90,26 +91,47 @@ impl<'v> Debug for Array<'v> {
 // for pagable serialization via inventory::submit!.
 unsafe impl StaticValueRegistered for Array<'static> {}
 
-/// `Array` is not `Sync`, so wrap it into this struct to store it in static variable.
-/// Empty `Array` is logically `Sync`.
-pub(crate) struct ValueEmptyArray(AllocStaticSimple<Array<'static>>);
-unsafe impl Sync for ValueEmptyArray {}
+type EmptyArray = AllocStaticSimple<Array<'static>>;
 
-pub(crate) static VALUE_EMPTY_ARRAY: ValueEmptyArray =
-    ValueEmptyArray(AllocStaticSimple::alloc(unsafe { Array::new(0, 0) }));
+/// The array that every empty list points at.
+///
+/// It holds an [`EmptyArray`] as bytes, because of where that puts it. `Array` has interior
+/// mutability, and a static of such a type is placed in writable memory. Nothing writes to the
+/// empty array, but an append that predicts "there is room" starts on its stores before the
+/// capacity check resolves, and asking for a cache line in order to write to it takes the line
+/// from every core that is reading `len` and `capacity`. That costs percents of the daemon's
+/// CPU time on hosts with many cores, more or fewer depending on where the linker puts code.
+/// Bytes have no interior mutability, so this static is in read-only memory, where this was
+/// measured not to happen.
+#[repr(C, align(8))]
+pub(crate) struct ValueEmptyArray([MaybeUninit<u8>; mem::size_of::<EmptyArray>()]);
+
+const _: () = assert!(mem::align_of::<ValueEmptyArray>() >= mem::align_of::<EmptyArray>());
+
+pub(crate) static VALUE_EMPTY_ARRAY: ValueEmptyArray = unsafe {
+    // SAFETY: Any bytes are valid `MaybeUninit<u8>`s, and the two types have the same size.
+    mem::transmute::<EmptyArray, ValueEmptyArray>(AllocStaticSimple::alloc(Array::new(0, 0)))
+};
 
 // Manual registration for pagable serialization (can't use macro due to wrapper struct)
 inventory::submit! {
     crate::__derive_refs::StaticValueEntry::new(
         file!(),
         line!(),
-        || VALUE_EMPTY_ARRAY.0.unpack().to_value()
+        || VALUE_EMPTY_ARRAY.get().unpack().to_value()
     )
 }
 
 impl ValueEmptyArray {
+    fn get(&'static self) -> &'static EmptyArray {
+        // SAFETY: The static holds an `EmptyArray` and is aligned for one. Nothing writes to
+        // the empty array (see `Array::is_statically_allocated`), which is what makes a shared
+        // reference to it sound from any thread, `Array` not being `Sync`.
+        unsafe { &*(self as *const ValueEmptyArray as *const EmptyArray) }
+    }
+
     pub(crate) fn unpack<'v>(&'static self) -> ValueTyped<'v, Array<'v>> {
-        self.0.at()
+        self.get().at()
     }
 }
 
@@ -322,22 +344,22 @@ impl<'v> StarlarkValue<'v> for Array<'v> {
         true
     }
 
-    fn length(&self) -> i32 {
-        self.len() as i32
+    fn length(this: &Self) -> i32 {
+        this.len() as i32
     }
 
-    unsafe fn iter_next(&self, index: usize, _heap: Heap<'v>) -> Option<Value<'v>> {
-        debug_assert!(self.len() == 0 || self.iter_count_is_non_zero());
-        self.content().get(index).copied()
+    unsafe fn iter_next(this: &Self, index: usize, _heap: Heap<'v>) -> Option<Value<'v>> {
+        debug_assert!(this.len() == 0 || this.iter_count_is_non_zero());
+        this.content().get(index).copied()
     }
 
-    unsafe fn iter_stop(&self) {
-        self.dec_iter_count();
+    unsafe fn iter_stop(this: &Self) {
+        this.dec_iter_count();
     }
 
-    unsafe fn iter_size_hint(&self, index: usize) -> (usize, Option<usize>) {
-        debug_assert!(index <= self.len());
-        let rem = self.len() - index;
+    unsafe fn iter_size_hint(this: &Self, index: usize) -> (usize, Option<usize>) {
+        debug_assert!(index <= this.len());
+        let rem = this.len() - index;
         (rem, Some(rem))
     }
 }
@@ -355,6 +377,29 @@ impl<'v> Serialize for Array<'v> {
 mod tests {
     use crate::values::Heap;
     use crate::values::Value;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_array_is_in_read_only_memory() {
+        use crate::values::types::array::VALUE_EMPTY_ARRAY;
+        use crate::values::types::array::ValueEmptyArray;
+
+        let block = &VALUE_EMPTY_ARRAY as *const ValueEmptyArray as usize;
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let permissions = maps
+            .lines()
+            .find_map(|line| {
+                let (range, rest) = line.split_once(' ')?;
+                let (start, end) = range.split_once('-')?;
+                let start = usize::from_str_radix(start, 16).ok()?;
+                let end = usize::from_str_radix(end, 16).ok()?;
+                (start..end)
+                    .contains(&block)
+                    .then(|| rest.split(' ').next().unwrap())
+            })
+            .unwrap();
+        assert!(!permissions.contains('w'), "{permissions}");
+    }
 
     #[test]
     fn debug() {

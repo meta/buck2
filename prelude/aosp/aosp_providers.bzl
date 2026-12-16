@@ -8,6 +8,8 @@
 
 AospJarInfo = provider(
     fields = {
+        "compilation_deps": provider_field(list[Dependency] | None, default = None),
+        "compilation_jars": provider_field(list[Artifact] | None, default = None),
         # Optional ART profile source (a text HSPL class/method listing) for this jar.
         # When the jar is placed on an APEX systemserverclasspath, the APEX rule compiles
         # this against the jar with profman to produce a profile-guided .prof for

@@ -102,6 +102,49 @@ async fn test_rdeps(buck: &Buck) -> anyhow::Result<()> {
 }
 
 #[buck_test]
+async fn test_inputs_not_available(buck: &Buck) -> anyhow::Result<()> {
+    buck.aquery(&["inputs(//:test)"])
+        .await
+        .expect_failure()
+        .assert_exit_code(ExitCode::UserError)
+        .assert_stderr_matches("query function inputs not available in this context");
+    Ok(())
+}
+
+#[buck_test]
+async fn test_buildfile_not_available(buck: &Buck) -> anyhow::Result<()> {
+    buck.aquery(&["buildfile(//:test)"])
+        .await
+        .expect_failure()
+        .assert_exit_code(ExitCode::UserError)
+        .assert_stderr_matches("query function buildfile not available in this context");
+    Ok(())
+}
+
+#[buck_test]
+async fn test_docs_mark_unavailable_function(buck: &Buck) -> anyhow::Result<()> {
+    let docs = buck.docs(&["aquery", "--format", "markdown"]).await?.stdout;
+
+    assert!(
+        docs.contains(" - [inputs](#inputs): Not available in aquery."),
+        "aquery docs should mark `inputs` as not available:\n{docs}"
+    );
+    Ok(())
+}
+
+#[buck_test]
+async fn test_unavailable_function_fails_before_resolving_literals(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.aquery(&["inputs(//no/such/package:target)"])
+        .await
+        .expect_failure()
+        .assert_exit_code(ExitCode::UserError)
+        .assert_stderr_matches("query function inputs not available in this context");
+    Ok(())
+}
+
+#[buck_test]
 async fn test_bxl_aquery_target(buck: &Buck) -> anyhow::Result<()> {
     let stdout = buck.bxl(&["//:aquery.bxl:target"]).await?.stdout;
     golden(&stdout, "bxl_target.golden.json");

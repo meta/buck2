@@ -17,14 +17,15 @@ use buck2_build_api::interpreter::rule_defs::context::AnalysisActions;
 use buck2_error::internal_error;
 use buck2_hash::buck_mut_insertion_set;
 use dupe::OptionDupedExt;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::MemberTable;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
+use starlark::starlark_methods;
 use starlark::values::UnpackValue;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::dict::DictType;
+use starlark::values::dict::StarlarkDict;
 use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
 
 use crate::actions::impls::assembled_dir::UnregisteredAssembledDirAction;
@@ -36,7 +37,7 @@ fn create_dir_tree<'v>(
     eval: &mut Evaluator<'v, '_, '_>,
     this: &AnalysisActions<'v>,
     output: OutputArtifactArg<'v>,
-    srcs: ValueOf<'v, DictType<StarlarkStr, StarlarkArtifactView<'v>>>,
+    srcs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkArtifactView<'v>>>,
     copy: CopyMode,
     has_content_based_path: Option<bool>,
 ) -> buck2_error::Result<ValueTyped<'v, StarlarkDeclaredArtifact<'v>>> {
@@ -55,7 +56,7 @@ fn create_assembled_dir_tree<'v>(
     eval: &mut Evaluator<'v, '_, '_>,
     this: &AnalysisActions<'v>,
     output: OutputArtifactArg<'v>,
-    contents: ValueOf<'v, DictType<StarlarkStr, StarlarkAssembledDirEntry<'v>>>,
+    contents: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkAssembledDirEntry<'v>>>,
     has_content_based_path: Option<bool>,
 ) -> buck2_error::Result<ValueTyped<'v, StarlarkDeclaredArtifact<'v>>> {
     let entries = contents
@@ -121,17 +122,18 @@ fn copy_file_impl<'v>(
     ))
 }
 
-#[starlark_module]
-pub(crate) fn analysis_actions_methods_copy(methods: &mut MethodsBuilder) {
+#[starlark_methods]
+pub(crate) static COPY_METHODS: MemberTable<AnalysisActions> = {
     /// Copies the source `artifact` to the destination (which can be a string representing a
     /// filename or an output `artifact`) and returns the output `artifact`. The copy works for
     /// files or directories.
+    #[starlark(method)]
     fn copy_file<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] dest: OutputArtifactArg<'v>,
         #[starlark(require = pos)] src: StarlarkArtifactView<'v>,
-        #[starlark(require = named, default = NoneOr::None)] has_content_based_path: NoneOr<bool>,
-        #[starlark(require = named, default = NoneOr::None)] executable_bit_override: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] has_content_based_path: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] executable_bit_override: NoneOr<bool>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkDeclaredArtifact<'v>>> {
         // `copy_file` can copy either a file or a directory, even though its name has the word
@@ -152,11 +154,12 @@ pub(crate) fn analysis_actions_methods_copy(methods: &mut MethodsBuilder) {
     /// Creates a symlink to the source `artifact` at the destination (which can be a string
     /// representing a filename or an output `artifact`) and returns the output `artifact`. The
     /// symlink works for files or directories.
+    #[starlark(method)]
     fn symlink_file<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] dest: OutputArtifactArg<'v>,
         #[starlark(require = pos)] src: StarlarkArtifactView<'v>,
-        #[starlark(require = named, default = NoneOr::None)] has_content_based_path: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] has_content_based_path: NoneOr<bool>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkDeclaredArtifact<'v>>> {
         // `copy_file` can copy either a file or a directory, even though its name has the word
@@ -173,12 +176,13 @@ pub(crate) fn analysis_actions_methods_copy(methods: &mut MethodsBuilder) {
     }
 
     /// Make a copy of a directory.
+    #[starlark(method)]
     fn copy_dir<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] dest: OutputArtifactArg<'v>,
         #[starlark(require = pos)] src: StarlarkArtifactView<'v>,
-        #[starlark(require = named, default = NoneOr::None)] has_content_based_path: NoneOr<bool>,
-        #[starlark(require = named, default = NoneOr::None)] executable_bit_override: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] has_content_based_path: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] executable_bit_override: NoneOr<bool>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkDeclaredArtifact<'v>>> {
         Ok(copy_file_impl(
@@ -196,14 +200,15 @@ pub(crate) fn analysis_actions_methods_copy(methods: &mut MethodsBuilder) {
 
     /// Returns an `artifact` that is a directory containing symlinks.
     /// The srcs must be a dictionary of path (as string, relative to the result directory) to bound `artifact`, which will be laid out in the directory.
+    #[starlark(method)]
     fn symlinked_dir<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
         #[starlark(require = pos)] srcs: ValueOf<
             'v,
-            DictType<StarlarkStr, StarlarkArtifactView<'v>>,
+            StarlarkDict<'v, StarlarkStr, StarlarkArtifactView<'v>>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] has_content_based_path: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] has_content_based_path: NoneOr<bool>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkDeclaredArtifact<'v>>> {
         Ok(create_dir_tree(
@@ -218,15 +223,16 @@ pub(crate) fn analysis_actions_methods_copy(methods: &mut MethodsBuilder) {
 
     /// Returns an `artifact` which is a directory containing copied files.
     /// The srcs must be a dictionary of path (as string, relative to the result directory) to the bound `artifact`, which will be laid out in the directory.
+    #[starlark(method)]
     fn copied_dir<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
         #[starlark(require = pos)] srcs: ValueOf<
             'v,
-            DictType<StarlarkStr, StarlarkArtifactView<'v>>,
+            StarlarkDict<'v, StarlarkStr, StarlarkArtifactView<'v>>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] has_content_based_path: NoneOr<bool>,
-        #[starlark(require = named, default = NoneOr::None)] executable_bit_override: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] has_content_based_path: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] executable_bit_override: NoneOr<bool>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkDeclaredArtifact<'v>>> {
         Ok(create_dir_tree(
@@ -266,14 +272,15 @@ pub(crate) fn analysis_actions_methods_copy(methods: &mut MethodsBuilder) {
     ///     },
     /// )
     /// ```
+    #[starlark(method)]
     fn assembled_dir<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
         #[starlark(require = named)] contents: ValueOf<
             'v,
-            DictType<StarlarkStr, StarlarkAssembledDirEntry<'v>>,
+            StarlarkDict<'v, StarlarkStr, StarlarkAssembledDirEntry<'v>>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] has_content_based_path: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] has_content_based_path: NoneOr<bool>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkDeclaredArtifact<'v>>> {
         Ok(create_assembled_dir_tree(
@@ -284,4 +291,4 @@ pub(crate) fn analysis_actions_methods_copy(methods: &mut MethodsBuilder) {
             has_content_based_path.into_option(),
         )?)
     }
-}
+};

@@ -8,7 +8,7 @@
  * above-listed licenses.
  */
 
-@file:SuppressWarnings("PackageLocationMismatch")
+@file:Suppress("PackageLocationMismatch")
 
 package com.facebook
 
@@ -16,7 +16,6 @@ import com.facebook.buck.jvm.kotlin.compilerplugins.common.isStub
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.com.intellij.psi.PsiElement
-import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.psi.KtFile
 
@@ -32,8 +31,6 @@ internal class ComposeAbiEmulationStage : AbiGenStage {
 
   private var targetAnnotations: Map<PsiElement, ComposableTargetAnnotation> = emptyMap()
 
-  private val declaredSuperclasses = mutableMapOf<IrClass, IrClass?>()
-
   /**
    * Infers the applier annotations the Compose backend writes. Runs on the resolved FIR, before any
    * FIR cleanup rewrites function bodies. A failure leaves the stub without them, as before, and is
@@ -46,6 +43,8 @@ internal class ComposeAbiEmulationStage : AbiGenStage {
   ) {
     val stubPaths =
         sourceFiles.filter { it.isStub() }.map { it.viewProvider.virtualFile.path }.toSet()
+    // Kotlin 2.5 disables inference (ComposeInferenceCompat): nothing is recorded, so an empty
+    // diagnostic there proves nothing. Documented, not fixed, here.
     if (!COMPOSE_APPLIER_INFERENCE_SUPPORTED) return
     val output = analysisResults.outputs.lastOrNull() ?: return
     val files = analysisResults.outputs.flatMap { module -> module.fir }
@@ -82,16 +81,9 @@ internal class ComposeAbiEmulationStage : AbiGenStage {
         }
   }
 
-  /**
-   * The extension that records each class's superclass for the stability emulation. It is
-   * registered before the plugin IR extensions abi-gen runs, which can change the superclass.
-   */
-  fun createDeclaredSuperclassRecorder(): IrGenerationExtension =
-      DeclaredSuperclassRecorder(declaredSuperclasses)
-
   /** Create the IR generation extension to be registered during FIR-to-IR conversion. */
   fun createExtension(): IrGenerationExtension {
-    return ComposeAbiEmulationExtension(targetAnnotations, declaredSuperclasses)
+    return ComposeAbiEmulationExtension(targetAnnotations)
   }
 
   /**

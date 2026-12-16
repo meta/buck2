@@ -16,7 +16,6 @@ use buck2_core::pattern::pattern::ProvidersLabelWithModifiers;
 use buck2_core::pattern::pattern::TargetLabelWithExtra;
 use buck2_core::pattern::pattern_type::PatternType;
 use buck2_core::pattern::pattern_type::ProvidersPatternExtra;
-use buck2_core::provider::label::ProvidersLabel;
 use buck2_core::target::label::label::TargetLabel;
 use buck2_node::nodes::frontend::TargetGraphCalculation;
 use dice::DiceComputations;
@@ -81,23 +80,6 @@ pub async fn parse_and_resolve_patterns_with_modifiers_to_targets_from_cli_args<
         )
         .await?;
     resolve_patterns_to_targets(ctx, resolved_pattern).await
-}
-
-pub async fn parse_and_resolve_provider_labels_from_cli_args(
-    ctx: &mut DiceComputations<'_>,
-    target_patterns: &[String],
-    cwd: &ProjectRelativePath,
-) -> buck2_error::Result<Vec<ProvidersLabel>> {
-    let targets = parse_and_resolve_patterns_to_targets_from_cli_args::<ProvidersPatternExtra>(
-        ctx,
-        target_patterns,
-        cwd,
-    )
-    .await?;
-    Ok(targets
-        .into_iter()
-        .map(|t| t.into_providers_label())
-        .collect::<Vec<_>>())
 }
 
 pub async fn parse_and_resolve_provider_labels_with_modifiers_from_cli_args(

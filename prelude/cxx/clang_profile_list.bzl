@@ -13,7 +13,7 @@ ClangProfileListInfo = provider(
     }
 )
 
-def get_coverage_profile_list_artifact(dep: [Dependency, None]) -> [Artifact, None]:
+def get_coverage_profile_list_artifact(dep: Dependency | None) -> Artifact | None:
     """Extract the profile list artifact from a clang_profile_list dependency."""
     if dep == None:
         return None

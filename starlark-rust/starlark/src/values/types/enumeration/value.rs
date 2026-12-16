@@ -23,17 +23,15 @@ use derivative::Derivative;
 use dupe::Dupe;
 use starlark_derive::Freeze;
 use starlark_derive::Trace;
-use starlark_derive::starlark_module;
 use starlark_derive::starlark_value;
 use starlark_map::StarlarkHasher;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::environment::Methods;
-use crate::environment::MethodsBuilder;
 use crate::starlark_complex_value;
 use crate::typing::Ty;
 use crate::values::StarlarkPagable;
+use crate::values::StarlarkTypeExpr;
 use crate::values::StarlarkValue;
 use crate::values::UnpackValue;
 use crate::values::Value;
@@ -99,23 +97,31 @@ impl<'v> EnumValue<'v> {
     }
 }
 
-starlark::methods_static!(ENUM_VALUE_METHODS = enum_value_methods);
-
 #[starlark_value(type = EnumValue::TYPE)]
 impl<'v> StarlarkValue<'v> for EnumValue<'v> {
-    fn write_hash(&self, hasher: &mut StarlarkHasher) -> crate::Result<()> {
-        self.value.write_hash(hasher)
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) -> crate::Result<()> {
+        this.value.write_hash(hasher)
     }
 
-    fn get_methods() -> Option<&'static Methods>
-    where
-        Self: Sized,
-    {
-        Some(ENUM_VALUE_METHODS.methods())
+    fn value_ty(this: &Self) -> Ty {
+        match this.get_enum_type().ty_enum_data() {
+            Some(t) => t.ty_enum_value.dupe(),
+            None => Self::starlark_type_repr(),
+        }
     }
 
-    fn typechecker_ty(&self) -> Option<Ty> {
-        Some(self.get_enum_type().ty_enum_data()?.ty_enum_value.dupe())
+    fn type_instance_id(this: &Self) -> Option<TypeInstanceId> {
+        Some(this.id)
+    }
+
+    #[starlark(attribute)]
+    fn index(this: &EnumValue) -> starlark::Result<i32> {
+        Ok(this.index)
+    }
+
+    #[starlark(attribute)]
+    fn value(this: &EnumValue<'v>) -> starlark::Result<Value<'v>> {
+        Ok(this.value.to_value())
     }
 }
 
@@ -125,18 +131,5 @@ impl<'v> serde::Serialize for EnumValue<'v> {
         S: serde::Serializer,
     {
         self.value.serialize(serializer)
-    }
-}
-
-#[starlark_module]
-fn enum_value_methods(methods: &mut MethodsBuilder) {
-    #[starlark(attribute)]
-    fn index(this: &EnumValue) -> starlark::Result<i32> {
-        Ok(this.index)
-    }
-
-    #[starlark(attribute)]
-    fn value<'v>(this: &EnumValue<'v>) -> starlark::Result<Value<'v>> {
-        Ok(this.value.to_value())
     }
 }

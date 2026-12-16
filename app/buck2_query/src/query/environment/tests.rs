@@ -56,15 +56,15 @@ impl LabeledNode for TestTarget {
 impl QueryTarget for TestTarget {
     type Attr<'a> = TestTargetAttr;
 
-    fn inputs_for_each<E: From<buck2_error::Error>, F: FnMut(CellPath) -> Result<(), E>>(
+    fn inputs_for_each<F: FnMut(CellPath) -> buck2_error::Result<()>>(
         &self,
         _func: F,
-    ) -> Result<(), E> {
+    ) -> buck2_error::Result<()> {
         unimplemented!()
     }
 
     fn rule_type(&self) -> Cow<'_, str> {
-        unimplemented!()
+        Cow::Owned(format!("rule{}", self.id.0))
     }
 
     fn name(&self) -> Cow<'_, str> {
@@ -80,26 +80,26 @@ impl QueryTarget for TestTarget {
     }
 
     fn exec_deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
-        Box::new(std::iter::empty())
+        self.deps.iter()
     }
 
     fn target_deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
-        Box::new(std::iter::empty())
+        self.deps.iter()
     }
 
     fn configuration_deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
-        Box::new(std::iter::empty())
+        self.deps.iter()
     }
 
     fn toolchain_deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
-        Box::new(std::iter::empty())
+        self.deps.iter()
     }
 
     fn attr_any_matches(
         _attr: &Self::Attr<'_>,
-        _filter: &dyn Fn(&str) -> buck2_error::Result<bool>,
+        filter: &dyn Fn(&str) -> buck2_error::Result<bool>,
     ) -> buck2_error::Result<bool> {
-        unimplemented!()
+        filter("value")
     }
 
     fn special_attrs_for_each<
@@ -107,6 +107,7 @@ impl QueryTarget for TestTarget {
         F: FnMut(&str, &Self::Attr<'_>) -> Result<(), E>,
     >(
         &self,
+        _filter: &dyn Fn(&str) -> bool,
         _func: F,
     ) -> Result<(), E> {
         unimplemented!()
@@ -117,6 +118,7 @@ impl QueryTarget for TestTarget {
         F: FnMut(&str, &Self::Attr<'_>) -> Result<(), E>,
     >(
         &self,
+        _filter: &dyn Fn(&str) -> bool,
         _func: F,
     ) -> Result<(), E> {
         unimplemented!()
@@ -142,10 +144,10 @@ impl QueryTarget for TestTarget {
 
     fn map_any_attr<R, F: FnMut(Option<&Self::Attr<'_>>) -> R>(
         &self,
-        _key: &str,
-        _func: F,
+        key: &str,
+        mut func: F,
     ) -> buck2_error::Result<R> {
-        unimplemented!()
+        Ok(func((key == "attr").then_some(&TestTargetAttr)))
     }
 }
 
@@ -687,6 +689,7 @@ mod query_function_args {
     use crate::query::syntax::simple::eval::evaluator::QueryEvaluator;
     use crate::query::syntax::simple::eval::file_set::FileNode;
     use crate::query::syntax::simple::eval::literals::extract_target_literals;
+    use crate::query::syntax::simple::eval::regexes::COMPILED;
     use crate::query::syntax::simple::eval::values::QueryEvaluationValue;
     use crate::query::syntax::simple::functions::DefaultQueryFunctions;
     use crate::query::syntax::simple::functions::DefaultQueryFunctionsModule;
@@ -817,4 +820,131 @@ mod query_function_args {
         );
         Ok(())
     }
+
+    /// A regex in a traversal filter keeps the children it matches, for every node visited.
+    #[tokio::test]
+    async fn traversal_filter_with_a_regex() -> buck2_error::Result<()> {
+        let env = env();
+        assert_eq!(
+            eval(&env, "deps(set(1), 2, filter('[23]', first_order_deps()))").await?,
+            "[1, 2, 3]"
+        );
+        assert_eq!(
+            eval(&env, "deps(set(1), 2, filter('2', first_order_deps()))").await?,
+            "[1, 2]"
+        );
+        assert_eq!(
+            eval(&env, "deps(set(1), 2, filter('3', first_order_deps()))").await?,
+            "[1]"
+        );
+        let err = eval(&env, "deps(set(1), 2, filter('(', first_order_deps()))")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("Parsing error"), "{err:#}");
+        Ok(())
+    }
+
+    /// A traversal compiles its filter's regex once however many nodes it visits, and keeps
+    /// nothing for the next traversal; outside a filter every call compiles.
+    #[tokio::test]
+    async fn traversal_compiles_its_filter_regex_once() -> buck2_error::Result<()> {
+        let env = env();
+        // Every target has the rule type `rule<id>` and an attribute `attr = "value"`.
+        let filters = [
+            "filter('[23]', first_order_deps())",
+            "kind('rule[23]', first_order_deps())",
+            "attrregexfilter(attr, 'val', first_order_deps())",
+        ];
+        let mut cases = Vec::new();
+        for filter in filters {
+            for _ in 0..2 {
+                cases.push((format!("deps(set(1), 2, {filter})"), "[1, 2, 3]", 1));
+            }
+            cases.push((
+                format!("rdeps(set(1), set(3), 2, {filter})"),
+                "[1, 2, 3]",
+                1,
+            ));
+            cases.push((
+                format!("somepath(set(1), set(3), {filter})"),
+                "[1, 2, 3]",
+                1,
+            ));
+            cases.push((
+                format!("allpaths(set(1), set(3), {filter})"),
+                "[1, 2, 3]",
+                1,
+            ));
+        }
+        for call in [
+            "filter('[23]', set(1 2 3))",
+            "kind('rule[23]', set(1 2 3))",
+            "attrregexfilter(attr, 'val', set(2 3))",
+        ] {
+            cases.push((format!("{call} + {call}"), "[2, 3]", 2));
+        }
+        for (query, result, compiled) in cases {
+            let before = COMPILED.get();
+            assert_eq!(eval(&env, &query).await?, result, "{query}");
+            assert_eq!(COMPILED.get() - before, compiled, "{query}");
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn native_dependency_filters_keep_healthy_siblings() -> buck2_error::Result<()> {
+    use buck2_query_parser::parse_expr;
+
+    use crate::query::syntax::simple::functions::DefaultQueryFunctions;
+    use crate::query::syntax::simple::functions::DefaultQueryFunctionsModule;
+    use crate::query::syntax::simple::functions::helpers::CapturedExpr;
+
+    let env = env_with_dangling_deps(&[(0, &[9, 1]), (1, &[2]), (2, &[])]);
+    let roots = env.set("0")?;
+    let partial = PartialTestEnv(env);
+    let partial_functions = DefaultQueryFunctionsModule::<PartialTestEnv>::new();
+    let strict_functions = DefaultQueryFunctionsModule::<TestEnv>::new();
+    for name in [
+        "first_order_deps",
+        "exec_deps",
+        "target_deps",
+        "configuration_deps",
+        "toolchain_deps",
+    ] {
+        let expression = format!("{name}()");
+        let filter = parse_expr(&expression)?;
+        for depth in [QueryValueDepth::Unbounded, QueryValueDepth::Bounded(1)] {
+            let result = DefaultQueryFunctions::<PartialTestEnv>::new()
+                .deps(
+                    &partial,
+                    &partial_functions,
+                    &roots,
+                    depth,
+                    Some(&CapturedExpr { expr: &filter }),
+                )
+                .await?;
+            assert_eq!(
+                sorted_ids(&result),
+                if matches!(depth, QueryValueDepth::Unbounded) {
+                    vec![0, 1, 2]
+                } else {
+                    vec![0, 1]
+                }
+            );
+        }
+        assert!(
+            DefaultQueryFunctions::<TestEnv>::new()
+                .deps(
+                    &partial.0,
+                    &strict_functions,
+                    &roots,
+                    QueryValueDepth::Unbounded,
+                    Some(&CapturedExpr { expr: &filter }),
+                )
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
 }

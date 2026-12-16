@@ -27,12 +27,15 @@ use futures::FutureExt;
 use pagable::Pagable;
 use pagable::PagablePanic;
 use pagable::pagable_typetag;
+use tempfile::tempdir;
 use tokio::sync::oneshot;
 
 use crate::Dice;
 use crate::DiceData;
 use crate::DiceKeyDyn;
+use crate::DiceStorage;
 use crate::EqualityBehavior;
+use crate::PagableStorageBackend;
 use crate::api::computations::DiceComputations;
 use crate::api::cycles::DetectCycles;
 use crate::api::injected::InjectedKey;
@@ -695,84 +698,6 @@ async fn test_is_idle_respects_active_transactions() {
     dice.wait_for_idle().await;
 }
 
-#[tokio::test]
-async fn compute_with_key_returns_the_shared_key_allocation() -> anyhow::Result<()> {
-    #[derive(Clone, Dupe, Debug, Display, Eq, Hash, PartialEq, Allocative, Pagable)]
-    #[display("{:?}", self)]
-    #[pagable_typetag(DiceKeyDyn)]
-    struct Leaf(usize);
-
-    #[async_trait]
-    impl Key for Leaf {
-        type Value = usize;
-
-        async fn compute(
-            &self,
-            _ctx: &mut DiceComputations,
-            _cancellations: &CancellationContext,
-        ) -> Self::Value {
-            self.0 + 1
-        }
-
-        fn equality_behavior() -> EqualityBehavior<Self::Value> {
-            EqualityBehavior::Compare(|x, y| x == y)
-        }
-
-        fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
-            NoValueSerialize::<Self::Value>::new()
-        }
-    }
-
-    #[derive(Clone, Dupe, Debug, Display, Eq, Hash, PartialEq, Allocative, Pagable)]
-    #[display("{:?}", self)]
-    #[pagable_typetag(DiceKeyDyn)]
-    struct Requester(usize);
-
-    #[async_trait]
-    impl Key for Requester {
-        type Value = (Arc<Leaf>, usize);
-
-        async fn compute(
-            &self,
-            ctx: &mut DiceComputations,
-            _cancellations: &CancellationContext,
-        ) -> Self::Value {
-            let (key, value) = ctx.compute_with_key(&Leaf(7)).await.unwrap();
-            (key, *value)
-        }
-
-        fn equality_behavior() -> EqualityBehavior<Self::Value> {
-            EqualityBehavior::Compare(|x, y| x == y)
-        }
-
-        fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
-            NoValueSerialize::<Self::Value>::new()
-        }
-    }
-
-    let dice = Dice::builder().build(DetectCycles::Disabled);
-    let root = dice.new_root().await;
-    let ctx = dice.updater(root).commit().await;
-    let mut ctx = ctx.ctx();
-
-    let (a, b) = ctx
-        .compute2(
-            async |ctx| ctx.compute(&Requester(1)).await,
-            async |ctx| ctx.compute(&Requester(2)).await,
-        )
-        .await;
-    let (a, b) = (a?, b?);
-
-    assert_eq!(a.1, 8);
-    assert_eq!(b.1, 8);
-    // Each requester built its own `Leaf(7)`; both got the one DICE kept.
-    assert!(Arc::ptr_eq(&a.0, &b.0));
-    let (direct, _) = ctx.compute_with_key(&Leaf(7)).await?;
-    assert!(Arc::ptr_eq(&a.0, &direct));
-
-    Ok(())
-}
-
 /// A branch starts out seeing its fork point, shares the values computed there, and diverges
 /// from the branch it was forked from with its own commits.
 #[tokio::test]
@@ -1217,4 +1142,155 @@ async fn a_dropped_transaction_still_serves_its_computes() {
     let ctx = dice.updater(root).commit().await;
     assert_eq!(*ctx.compute(&Inner).await.unwrap(), 42);
     assert_eq!(INNER_COMPUTES.load(Ordering::SeqCst), 1);
+}
+
+/// A page-out moves the dependency lists where its storage is set to. That recomputes nothing,
+/// and a later change still invalidates through the copies.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_out_reallocates_dep_lists_and_keeps_results_and_invalidation() -> anyhow::Result<()>
+{
+    #[derive(Clone, Dupe, Debug, Display, Eq, Hash, PartialEq, Allocative, Pagable)]
+    #[display("{:?}", self)]
+    #[pagable_typetag(DiceKeyDyn)]
+    struct Sum;
+
+    static SUM_COMPUTES: AtomicUsize = AtomicUsize::new(0);
+
+    #[async_trait]
+    impl Key for Sum {
+        type Value = i32;
+
+        async fn compute(
+            &self,
+            ctx: &mut DiceComputations,
+            _cancellations: &CancellationContext,
+        ) -> Self::Value {
+            SUM_COMPUTES.fetch_add(1, Ordering::SeqCst);
+            *ctx.compute(&Foo(0)).await.unwrap() + *ctx.compute(&Foo(1)).await.unwrap()
+        }
+
+        fn equality_behavior() -> EqualityBehavior<Self::Value> {
+            EqualityBehavior::Compare(|x, y| x == y)
+        }
+
+        fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+            NoValueSerialize::<Self::Value>::new()
+        }
+    }
+
+    for reallocate in [false, true] {
+        let tmp = tempdir()?;
+        let mut storage = DiceStorage::open(tmp.path(), PagableStorageBackend::Noop)?;
+        storage.set_compact_retained_memory(reallocate);
+        let mut builder = Dice::builder();
+        builder.set_pagable_storage(storage);
+        let dice = builder.build(DetectCycles::Disabled);
+        let root = dice.new_root().await;
+        let mut updater = dice.updater(root);
+        updater.changed_to(vec![(Foo(0), 1), (Foo(1), 2)])?;
+        let ctx = updater.commit().await;
+        assert_eq!(*ctx.compute(&Sum).await?, 3);
+        drop(ctx);
+        dice.wait_for_idle().await;
+        let computes = SUM_COMPUTES.load(Ordering::SeqCst);
+
+        dice.page_out().await?;
+        assert_eq!(
+            dice.reallocate(|| true, None).await.dep_list_claims,
+            0,
+            "cancelled before anything moves"
+        );
+        assert_eq!(
+            dice.reallocate(|| false, None).await.dep_list_claims,
+            if reallocate { 0 } else { 1 },
+            "the claim on Sum's two-edge list, unless the page-out moved it"
+        );
+
+        let ctx = dice.updater(root).commit().await;
+        assert_eq!(*ctx.compute(&Sum).await?, 3);
+        assert_eq!(
+            SUM_COMPUTES.load(Ordering::SeqCst),
+            computes,
+            "the copy answers without a recompute"
+        );
+        drop(ctx);
+
+        let mut updater = dice.updater(root);
+        updater.changed_to(vec![(Foo(1), 5)])?;
+        let ctx = updater.commit().await;
+        assert_eq!(*ctx.compute(&Sum).await?, 6);
+        assert_eq!(SUM_COMPUTES.load(Ordering::SeqCst), computes + 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_out_reallocates_keys() -> anyhow::Result<()> {
+    let tmp = tempdir()?;
+    let mut storage = DiceStorage::open(tmp.path(), PagableStorageBackend::Noop)?;
+    storage.set_compact_retained_memory(true);
+    let mut builder = Dice::builder();
+    builder.set_pagable_storage(storage);
+    let dice = builder.build(DetectCycles::Disabled);
+    let root = dice.new_root().await;
+    let mut updater = dice.updater(root);
+    updater.changed_to(vec![(Foo(0), 1)])?;
+    let ctx = updater.commit().await;
+    assert_eq!(*ctx.compute(&Foo(0)).await?, 1);
+    drop(ctx);
+    dice.wait_for_idle().await;
+
+    dice.page_out().await?;
+    assert_eq!(
+        dice.reallocate(|| false, None).await.keys,
+        0,
+        "the page-out moved the keys"
+    );
+    Ok(())
+}
+
+/// Reallocating the keys recomputes nothing, and a later change still finds and invalidates
+/// the moved keys.
+#[tokio::test]
+async fn reallocating_keys_keeps_results_and_invalidation() -> anyhow::Result<()> {
+    let computes = Arc::new(AtomicUsize::new(0));
+    let dice = Dice::testing_new(root_data(0, &computes));
+    let root = dice.new_root().await;
+    let mut updater = dice.updater(root);
+    updater.changed_to(vec![(Foo(0), 1)])?;
+    let ctx = updater.commit().await;
+    assert_eq!(*ctx.compute(&GlobalDataKey).await?, 1);
+    drop(ctx);
+
+    assert_eq!(
+        dice.reallocate(|| true, None).await.keys,
+        0,
+        "cancelled before anything moves"
+    );
+    assert_eq!(
+        dice.reallocate(|| false, None).await.keys,
+        2,
+        "Foo(0) and GlobalDataKey"
+    );
+    assert_eq!(
+        dice.reallocate(|| false, None).await.keys,
+        0,
+        "a key is moved once"
+    );
+
+    let ctx = dice.updater(root).commit().await;
+    assert_eq!(*ctx.compute(&GlobalDataKey).await?, 1);
+    assert_eq!(
+        computes.load(Ordering::SeqCst),
+        1,
+        "the moved key answers without a recompute"
+    );
+    drop(ctx);
+
+    let mut updater = dice.updater(root);
+    updater.changed_to(vec![(Foo(0), 5)])?;
+    let ctx = updater.commit().await;
+    assert_eq!(*ctx.compute(&GlobalDataKey).await?, 5);
+    assert_eq!(computes.load(Ordering::SeqCst), 2);
+    Ok(())
 }

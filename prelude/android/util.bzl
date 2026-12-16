@@ -13,7 +13,8 @@ load(
 load("@prelude//utils:lazy.bzl", "lazy")
 
 def merge_linker_args_for_platform(merge_linker_args: dict[str, typing.Any], platform: str | None) -> dict[str, typing.Any]:
-    """The `native_library_merge_linker_args` entries for one platform.
+    """The `native_library_merge_linker_args` or `native_library_bolt_args`
+    entries for one platform.
 
     A key `<platform>:<soname>` (or `<platform>:<synthesized>`) applies only to
     that platform's libraries: its args follow the unscoped entry's, if any.

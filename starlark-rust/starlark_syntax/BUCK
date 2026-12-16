@@ -43,12 +43,16 @@ rust_library(
     rustc_flags = [
         "--cfg=rust_nightly",
     ],
+    test_compile_env = {
+        # Some of our tests include testcase files relative to CARGO_MANIFEST_DIR.
+        # This is a hack that allows both `cargo test` and `buck test` to work.
+        "CARGO_MANIFEST_DIR": "$(location :testcases)",
+    },
     test_deps = [
         "fbsource//third-party/rust:serde_json",
     ],
-    test_env = {
-        # Some of our tests include testcase files relative to CARGO_MANIFEST_DIR.
-        # This is a hack that allows both `cargo test` and `buck test` to work.
+    test_run_env = {
+        # The golden test template finds golden files relative to CARGO_MANIFEST_DIR at run time.
         "CARGO_MANIFEST_DIR": "$(location :testcases)",
     },
     unittests_miri = True,

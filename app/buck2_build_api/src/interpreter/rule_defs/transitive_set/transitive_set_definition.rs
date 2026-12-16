@@ -33,6 +33,7 @@ use starlark::typing::Ty;
 use starlark::typing::TyStarlarkValue;
 use starlark::typing::TyUser;
 use starlark::typing::TyUserParams;
+use starlark::values::EmptyDict;
 use starlark::values::Freeze;
 use starlark::values::FreezeError;
 use starlark::values::FreezeResult;
@@ -46,24 +47,20 @@ use starlark::values::StarlarkType;
 use starlark::values::StarlarkTypeExpr;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
-use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::dict::DictType;
-use starlark::values::list::ListType;
+use starlark::values::dict::StarlarkDict;
+use starlark::values::list::StarlarkList;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 use starlark::values::typing::StarlarkCallable;
-use starlark::values::typing::StarlarkCallableChecked;
 use starlark::values::typing::StarlarkCallableParamSpec;
 use starlark::values::typing::TypeInstanceId;
-use starlark::values::typing::TypeMatcherFactory;
 use strong_hash::StrongHash;
 
 use crate::interpreter::rule_defs::transitive_set::TransitiveSet;
 use crate::interpreter::rule_defs::transitive_set::TransitiveSetError;
-use crate::interpreter::rule_defs::transitive_set::transitive_set::TransitiveSetMatcher;
 use crate::interpreter::rule_defs::type_id_domain::Buck2TypeIdDomain;
 
 #[derive(Debug, buck2_error::Error)]
@@ -109,12 +106,11 @@ impl TransitiveSetProjectionKind {
 }
 
 /// The type of a projection: `def(value) -> cmd_args | json`.
-pub type Projection<'v> = StarlarkCallable<'v, (Value<'static>,), Value<'static>>;
+pub type Projection<'v> = StarlarkCallable<(Value<'static>,), Value<'static>>;
 /// A projection of a definition; `transitive_set()` checked its signature.
 pub type ProjectionCallable<'v> = ValueOf<'v, Projection<'v>>;
 /// The type of a reduction: `def(children, value) -> value`.
-pub type Reduction<'v> =
-    StarlarkCallable<'v, (ListType<Value<'static>>, Value<'static>), Value<'static>>;
+pub type Reduction<'v> = StarlarkCallable<(StarlarkList<'static>, Value<'static>), Value<'static>>;
 /// A reduction of a definition; `transitive_set()` checked its signature.
 pub type ReductionCallable<'v> = ValueOf<'v, Reduction<'v>>;
 
@@ -124,9 +120,10 @@ pub type ReductionCallable<'v> = ValueOf<'v, Reduction<'v>>;
 fn check_signature<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>(
     param: &str,
     name: &str,
-    callable: ValueOf<'v, StarlarkCallable<'v, P, R>>,
-) -> starlark::Result<ValueOf<'v, StarlarkCallable<'v, P, R>>> {
-    StarlarkCallableChecked::unpack(callable, callable.get())
+    callable: ValueOf<'v, StarlarkCallable<P, R>>,
+) -> starlark::Result<ValueOf<'v, StarlarkCallable<P, R>>> {
+    callable
+        .check_signature()
         .map_err(|e| e.with_context(format!("Invalid `{param}` entry `{name}`")))?;
     Ok(callable)
 }
@@ -291,11 +288,11 @@ impl<'v> TransitiveSetDefinitionView<'v> {
 #[starlark_value(type = "TransitiveSetDefinition")]
 impl<'v> StarlarkType<'v> for TransitiveSetDefinitionView<'v> {
     fn export_as(
-        &self,
+        this: Self,
         variable_name: &str,
         _: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<()> {
-        let TransitiveSetDefinitionView::Unfrozen(this) = self else {
+        let TransitiveSetDefinitionView::Unfrozen(this) = &this else {
             return Ok(());
         };
         // First export wins
@@ -306,17 +303,11 @@ impl<'v> StarlarkType<'v> for TransitiveSetDefinitionView<'v> {
             });
             let set_type_instance_id =
                 TypeInstanceId::from_identity(Buck2TypeIdDomain::TransitiveSet, &*id);
-            let set_ty = Ty::custom(TyUser::new(
+            let set_ty = Ty::user(TyUser::new(
                 variable_name.to_owned(),
                 TyStarlarkValue::new::<TransitiveSet>(),
                 set_type_instance_id,
-                TyUserParams {
-                    matcher: Some(TypeMatcherFactory::new(TransitiveSetMatcher {
-                        type_instance_id: set_type_instance_id,
-                    })),
-
-                    ..TyUserParams::default()
-                },
+                TyUserParams::default(),
             )?);
             buck2_error::Ok(TransitiveSetDefinitionExported {
                 id,
@@ -327,17 +318,17 @@ impl<'v> StarlarkType<'v> for TransitiveSetDefinitionView<'v> {
         Ok(())
     }
 
-    fn dir_attr(&self) -> Vec<String> {
+    fn dir_attr(_this: Self) -> Vec<String> {
         vec!["type".to_owned()]
     }
 
-    fn has_attr(&self, attribute: &str, _heap: Heap<'v>) -> bool {
+    fn has_attr(_this: Self, attribute: &str, _heap: Heap<'v>) -> bool {
         attribute == "type"
     }
 
-    fn get_attr(&self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
+    fn get_attr(this: Self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
         if attribute == "type" {
-            let typ = self
+            let typ = this
                 .exported()
                 .map_or("TransitiveSetDefinition", |exported| {
                     exported.id.name.as_str()
@@ -348,16 +339,16 @@ impl<'v> StarlarkType<'v> for TransitiveSetDefinitionView<'v> {
         }
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) -> starlark::Result<()> {
-        let exported = self
+    fn write_hash(this: Self, hasher: &mut StarlarkHasher) -> starlark::Result<()> {
+        let exported = this
             .exported()
             .internal_error("cannot hash a transitive_set_definition without id")?;
         exported.id.hash(hasher);
         Ok(())
     }
 
-    fn eval_type(&self) -> Option<Ty> {
-        self.exported().map(|exported| exported.set_ty.dupe())
+    fn eval_type(this: Self) -> Option<Ty> {
+        this.exported().map(|exported| exported.set_ty.dupe())
     }
 }
 
@@ -393,7 +384,7 @@ impl<'v> Serialize for FrozenTransitiveSetDefinition<'v> {
     }
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenTransitiveSetDefinition<'v> {
     type Type = TransitiveSetDefinitionView<'v>;
 }
@@ -466,20 +457,22 @@ impl<'v> TransitiveSetDefinitionLike<'v> for FrozenTransitiveSetDefinition<'v> {
 #[starlark_module]
 pub fn register_transitive_set(builder: &mut GlobalsBuilder) {
     fn transitive_set<'v>(
-        #[starlark(require = named)] args_projections: Option<
-            ValueOf<'v, DictType<StarlarkStr, Projection<'v>>>,
+        #[starlark(require = named, default = EmptyDict)] args_projections: ValueOf<
+            'v,
+            StarlarkDict<'v, StarlarkStr, Projection<'v>>,
         >,
-        #[starlark(require = named)] json_projections: Option<
-            ValueOf<'v, DictType<StarlarkStr, Projection<'v>>>,
+        #[starlark(require = named, default = EmptyDict)] json_projections: ValueOf<
+            'v,
+            StarlarkDict<'v, StarlarkStr, Projection<'v>>,
         >,
-        #[starlark(require = named)] reductions: Option<
-            ValueOf<'v, DictType<StarlarkStr, Reduction<'v>>>,
+        #[starlark(require = named, default = EmptyDict)] reductions: ValueOf<
+            'v,
+            StarlarkDict<'v, StarlarkStr, Reduction<'v>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, TransitiveSetDefinitionView<'v>>> {
         let projections: BuckMutInsertionMap<_, _> = args_projections
-            .into_iter()
-            .flat_map(|v| v.iter())
+            .iter()
             .map(|entry| {
                 let (k, v) = entry?;
                 Ok::<_, starlark::Error>((
@@ -490,36 +483,28 @@ pub fn register_transitive_set(builder: &mut GlobalsBuilder) {
                     },
                 ))
             })
-            .chain(
-                json_projections
-                    .into_iter()
-                    .flat_map(|v| v.iter())
-                    .map(|entry| {
-                        let (k, v) = entry?;
-                        Ok::<_, starlark::Error>((
-                            k.as_str().to_owned(),
-                            TransitiveSetProjectionSpec {
-                                kind: TransitiveSetProjectionKind::Json,
-                                projection: check_signature("json_projections", k.as_str(), v)?,
-                            },
-                        ))
-                    }),
-            )
+            .chain(json_projections.iter().map(|entry| {
+                let (k, v) = entry?;
+                Ok::<_, starlark::Error>((
+                    k.as_str().to_owned(),
+                    TransitiveSetProjectionSpec {
+                        kind: TransitiveSetProjectionKind::Json,
+                        projection: check_signature("json_projections", k.as_str(), v)?,
+                    },
+                ))
+            }))
             .collect::<starlark::Result<_>>()?;
 
-        let reductions = match reductions {
-            Some(reductions) => reductions
-                .iter()
-                .map(|entry| {
-                    let (k, v) = entry?;
-                    Ok::<_, starlark::Error>((
-                        k.as_str().to_owned(),
-                        check_signature("reductions", k.as_str(), v)?,
-                    ))
-                })
-                .collect::<starlark::Result<_>>()?,
-            None => BuckMutInsertionMap::new(),
-        };
+        let reductions = reductions
+            .iter()
+            .map(|entry| {
+                let (k, v) = entry?;
+                Ok::<_, starlark::Error>((
+                    k.as_str().to_owned(),
+                    check_signature("reductions", k.as_str(), v)?,
+                ))
+            })
+            .collect::<starlark::Result<_>>()?;
 
         let starlark_path: StarlarkPath = starlark_path_from_build_context(eval)?;
         Ok(eval.heap().alloc(TransitiveSetDefinition::new(

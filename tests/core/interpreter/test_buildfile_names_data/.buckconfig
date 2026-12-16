@@ -1,0 +1,6 @@
+[cells]
+  root = .
+  defaulted = defaulted
+
+[buildfile]
+  name = TARGETS.fixture,OTHER.fixture

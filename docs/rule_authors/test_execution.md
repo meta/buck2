@@ -13,12 +13,12 @@ Test execution in Buck2 is a collaboration with a separate test runner process.
 In its open-source build, Buck2 ships with a built-in simplistic test runner.
 
 This test runner receives the commands defined by `ExternalRunnerTestInfo` and
-simply executes them. Exit code zero means the test passed, and one means it
-failed.
+simply executes them. Exit code zero means the test passed, and any other exit
+code means it failed.
 
 Users can of course develop their own test runners. Look at
-`fbcode/buck2/app/buck2_test_runner` as a sample. For comparison, here's how
-it's used at Meta:
+[`app/buck2_test_runner`](https://github.com/meta/buck2/tree/main/app/buck2_test_runner)
+as a sample. For comparison, here's how it's used at Meta:
 
 </OssOnly>
 
@@ -275,7 +275,7 @@ opaque handles, and simple string arguments are passed as-is to the test runner.
 This means that the test runner would see the command described above as:
 
 ```python
-[ArgHandle(index = 0), Verbatim("foobar")]
+[ArgHandle(index = 0), Verbatim("run-tests")]
 ```
 
 When requesting execution from Buck2, the test runner can use the `ArgHandle`
@@ -354,7 +354,10 @@ Instead of `default_executor`, a rule with
 [execution groups](execution_groups.md) can pass `exec_group` to
 `ExternalRunnerTestInfo` or `InternalRunnerTestInfo` to run the test on the
 executor of that group. If both are set, `default_executor` wins. An executor
-override that the test runner picks still takes precedence over either.
+override that the test runner picks still takes precedence over either. Unlike
+`default_executor`, a group can also hold the tools that the test runs, so that
+they are configured for the machine that runs the test; see
+[Choosing a Test's Machine](execution_groups/test_machine.md).
 
 ## Working Directory
 

@@ -21,8 +21,22 @@ If you have any issues, please check [here](../../users/faq/meta_installation).
 
 ## Installing Buck2
 
-The latest set of `buck2` executables can be found under the
-[`latest` release page](https://github.com/facebook/buck2/releases/tag/latest).
+On Linux and macOS, install the latest prebuilt `buck2` with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/facebook/buck2/main/install.sh | sh
+```
+
+The script installs `buck2` into `~/.local/bin`, or into `BUCK2_INSTALL_DIR` if
+set, and tells you if that directory is not on your `PATH`. Set
+`BUCK2_VERSION` to a release tag to install that release instead of `latest`.
+It needs `curl` or `wget`, and `zstd` or Python 3.14+ to unpack the binary.
+
+On Windows, download `buck2-x86_64-pc-windows-msvc.exe.zst` (or the `aarch64`
+one) from the
+[`latest` release page](https://github.com/facebook/buck2/releases/tag/latest),
+unpack it with `zstd -d`, rename it to `buck2.exe` and put it on your `PATH`.
+That page has the executables for every supported platform.
 
 Additionally, for each bi-monthly release there is a
 [dotslash](https://dotslash-cli.com) file that is appropriate for committing to
@@ -37,11 +51,37 @@ Buck2 itself — see [Building from Source](#building-from-source) below.
 
 Buck2 currently requires a nightly Rust toolchain. The simplest setup is via
 [rustup](https://rustup.rs/), which provisions the right `rustc`/`cargo` for
-you. Once it's installed, build and install `buck2` directly from GitHub:
+you. Once it's installed, install the toolchain:
 
-```bash
-rustup install nightly-2026-08-15
-cargo +nightly-2026-08-15 install --git https://github.com/facebook/buck2.git buck2
+```sh
+rustup install nightly-2026-09-24
+```
+
+Before building, set the `RUSTFLAGS` environment variable. `--cfg tokio_unstable`
+enables the unstable Tokio features that Buck2 relies on.
+
+Linux
+
+```sh
+export RUSTFLAGS="--cfg tokio_unstable"
+```
+
+macOS
+
+```sh
+export RUSTFLAGS="--cfg tokio_unstable"
+```
+
+Windows PowerShell
+
+```powershell
+$Env:RUSTFLAGS="--cfg tokio_unstable"
+```
+
+Then, in the same shell, build and install `buck2` directly from GitHub:
+
+```sh
+cargo +nightly-2026-09-24 install --git https://github.com/facebook/buck2.git buck2
 ```
 
 This installs `buck2` into a suitable directory such as `$HOME/.cargo/bin`,

@@ -14,7 +14,7 @@
 
 -export([node_main/1, get_domain_type/0]).
 
--export_type([config/0]).
+-export_type([config/0, opt/0]).
 
 -include_lib("kernel/include/logger.hrl").
 
@@ -31,7 +31,7 @@
 
 -type opt() ::
     {multiply_timetraps, number() | infinity}
-    | {ct_hooks, [atom() | {atom(), [term()]}]}
+    | {ct_hooks, [atom() | {atom(), [term()]} | {atom(), [term()], integer()}]}
     | {output_dir, file:filename_all()}.
 
 -doc """

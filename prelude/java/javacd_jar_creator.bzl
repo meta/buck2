@@ -47,11 +47,12 @@ load(
     "encode_command",
     "generate_abi_jars",
     "get_abi_generation_mode",
+    "get_source_only_abi_compiling_deps",
     "prepare_cd_exe",
     "prepare_final_jar",
+    "select_small_action_jvm_args",
     "setup_dep_files",
 )
-load("@prelude//jvm:launcher_runtime.bzl", "JvmLauncherRuntimeInfo")
 load("@prelude//utils:expect.bzl", "expect")
 
 def create_jar_artifact_javacd(
@@ -119,6 +120,14 @@ def create_jar_artifact_javacd(
 
     compiling_deps_tset = get_compiling_deps_tset(actions, deps, [additional_classpath_entries] if additional_classpath_entries else [])
     full_library_compiler_depth = compiler_depth_for_action(label, "javacd_jar", compiling_deps_tset, identifier = actions_identifier)
+    source_only_abi_compiling_deps = (
+        get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps)
+        if abi_generation_mode == AbiGenerationMode("source_only")
+        else None
+    )
+    source_only_abi_classpath = (
+        cmd_args(source_only_abi_compiling_deps.project_as_args("source_only_abi_jars")) if source_only_abi_compiling_deps else cmd_args()
+    )
 
     track_class_usage = java_toolchain.track_class_usage and enable_depfiles
     define_javacd_action = partial(
@@ -158,6 +167,8 @@ def create_jar_artifact_javacd(
         classpath_jars_tag = library_classpath_jars_tag,
         source_only_abi_compiling_deps = None,
         track_class_usage = track_class_usage,
+        # Leave validation inputs untagged: javac's dep file cannot describe availability checks.
+        source_only_abi_classpath = source_only_abi_classpath,
     )
     proto, used_jars_json = define_javacd_action(
         category_prefix = "",
@@ -195,6 +206,7 @@ def create_jar_artifact_javacd(
             final_jar = final_jar_output.final_jar,
             compiling_deps_tset = compiling_deps_tset,
             source_only_abi_deps = source_only_abi_deps,
+            source_only_abi_compiling_deps = source_only_abi_compiling_deps,
             class_abi_jar = class_abi_jar,
             class_abi_output_dir = class_abi_output_dir,
             track_class_usage = track_class_usage,
@@ -211,6 +223,7 @@ def create_jar_artifact_javacd(
         result = make_compile_outputs(
             full_library = final_jar_output.final_jar,
             preprocessed_library = final_jar_output.preprocessed_jar,
+            compiler_deps = compiling_deps_tset,
             class_abi = class_abi,
             source_abi = source_abi,
             source_only_abi = source_only_abi,
@@ -237,6 +250,7 @@ def create_jar_artifact_javacd(
         result = make_compile_outputs(
             full_library = final_jar_output.final_jar,
             preprocessed_library = final_jar_output.preprocessed_jar,
+            compiler_deps = compiling_deps_tset,
             required_for_source_only_abi = required_for_source_only_abi,
             annotation_processor_output = output_paths.annotations,
             abi_jar_snapshot = full_jar_snapshot,
@@ -324,10 +338,17 @@ def _define_javacd_action(
         extra_jvm_args = java_toolchain.javacd_jvm_args,
         extra_jvm_args_target = java_toolchain.javacd_jvm_args_target,
         java_runtime_version = java_toolchain.java_runtime_version,
-        launcher_runtime = java_toolchain.javacd_launcher_runtime[JvmLauncherRuntimeInfo] if java_toolchain.javacd_launcher_runtime else None,
-        aot_cache = java_toolchain.javacd_aot_cache,
-        aot_mode = java_toolchain.javacd_aot_mode,
-        aot_cache_target_percent = java_toolchain.javacd_aot_cache_target_percent,
+        non_worker_jvm_args = select_small_action_jvm_args(
+            qualified_name = qualified_name,
+            srcs = srcs,
+            small_action_jvm_args = java_toolchain.javacd_small_action_jvm_args,
+            max_srcs = java_toolchain.javacd_small_action_max_srcs,
+            allowed_src_archives = java_toolchain.javacd_small_action_allowed_src_archives,
+            ab_target_percent = java_toolchain.javacd_small_action_ab_target_percent,
+            ab_max_srcs = java_toolchain.javacd_small_action_ab_max_srcs,
+            ab_salt = "javacd_jit:",
+        ),
+        aot = java_toolchain.javacd_aot,
     )
 
     post_build_params = {}
@@ -408,7 +429,7 @@ def _define_javacd_action(
         exe = exe,
         local_only = local_only,
         low_pass_filter = False,
-        weight = 2,
+        weight = 1,
         error_handler = java_toolchain.java_error_handler,
     )
 

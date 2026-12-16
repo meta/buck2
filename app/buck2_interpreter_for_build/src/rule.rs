@@ -54,6 +54,7 @@ use starlark::eval::ParametersSpec;
 use starlark::starlark_module;
 use starlark::typing::ParamSpec;
 use starlark::typing::Ty;
+use starlark::values::EmptyList;
 use starlark::values::Freeze;
 use starlark::values::FreezeError;
 use starlark::values::FreezeResult;
@@ -68,13 +69,14 @@ use starlark::values::Trace;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
-use starlark::values::dict::DictType;
-use starlark::values::list::ListType;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::dict::StarlarkDict;
+use starlark::values::list::StarlarkList;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
+use starlark::values::none::NoneOr;
+use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 use starlark::values::typing::StarlarkCallable;
-use starlark::values::typing::StarlarkCallableChecked;
 
 use crate::attrs::coerce::ctx::MemoizedCoercionCtx;
 use crate::attrs::starlark_attribute::StarlarkAttribute;
@@ -91,8 +93,8 @@ pub static NAME_ATTRIBUTE_FIELD: &str = "name";
 
 #[derive(Debug, ProvidesStaticType, Trace, NoSerialize, Allocative, Clone, Copy)]
 enum RuleImpl<'v> {
-    BuildRule(StarlarkCallable<'v, (Value<'static>,), ListType<Value<'static>>>),
-    BxlAnon(StarlarkCallable<'v, (Value<'static>, Value<'static>), ListType<Value<'static>>>),
+    BuildRule(ValueOf<'v, StarlarkCallable<(Value<'static>,), StarlarkList<'static>>>),
+    BxlAnon(ValueOf<'v, StarlarkCallable<(Value<'static>, Value<'static>), StarlarkList<'static>>>),
 }
 
 /// The callable that's returned from a `rule()` call. Once frozen, and called, it adds targets'
@@ -245,7 +247,7 @@ enum RuleError {
 impl<'v> StarlarkRuleCallable<'v> {
     fn new(
         implementation: RuleImpl<'v>,
-        attrs: ValueOf<'v, DictType<StarlarkStr, StarlarkAttribute>>,
+        attrs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkAttribute>>,
         cfg: Option<&dyn TransitionValue>,
         supports_incoming_transition: Option<bool>,
         doc: &str,
@@ -380,13 +382,14 @@ impl<'v> StarlarkRuleCallable<'v> {
 
     fn new_anon_impl(
         implementation: RuleImpl<'v>,
-        attrs: ValueOf<'v, DictType<StarlarkStr, StarlarkAttribute>>,
+        attrs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkAttribute>>,
         doc: &str,
         artifact_promise_mappings: ValueOf<
             'v,
-            DictType<
+            StarlarkDict<
+                'v,
                 StarlarkStr,
-                StarlarkCallable<'v, (Value<'static>,), ListType<Value<'static>>>,
+                StarlarkCallable<(Value<'static>,), StarlarkList<'static>>,
             >,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -415,14 +418,15 @@ impl<'v> StarlarkRuleCallable<'v> {
     }
 
     fn new_anon(
-        implementation: StarlarkCallable<'v, (Value<'static>,), ListType<Value<'static>>>,
-        attrs: ValueOf<'v, DictType<StarlarkStr, StarlarkAttribute>>,
+        implementation: ValueOf<'v, StarlarkCallable<(Value<'static>,), StarlarkList<'static>>>,
+        attrs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkAttribute>>,
         doc: &str,
         artifact_promise_mappings: ValueOf<
             'v,
-            DictType<
+            StarlarkDict<
+                'v,
                 StarlarkStr,
-                StarlarkCallable<'v, (Value<'static>,), ListType<Value<'static>>>,
+                StarlarkCallable<(Value<'static>,), StarlarkList<'static>>,
             >,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -437,18 +441,18 @@ impl<'v> StarlarkRuleCallable<'v> {
     }
 
     pub fn new_bxl_anon(
-        implementation: StarlarkCallable<
+        implementation: ValueOf<
             'v,
-            (Value<'static>, Value<'static>),
-            ListType<Value<'static>>,
+            StarlarkCallable<(Value<'static>, Value<'static>), StarlarkList<'static>>,
         >,
-        attrs: ValueOf<'v, DictType<StarlarkStr, StarlarkAttribute>>,
+        attrs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkAttribute>>,
         doc: &str,
         artifact_promise_mappings: ValueOf<
             'v,
-            DictType<
+            StarlarkDict<
+                'v,
                 StarlarkStr,
-                StarlarkCallable<'v, (Value<'static>,), ListType<Value<'static>>>,
+                StarlarkCallable<(Value<'static>,), StarlarkList<'static>>,
             >,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -721,8 +725,8 @@ impl<'v> StarlarkValue<'v> for StarlarkRuleCallable<'v> {
 
 #[derive(Debug, ProvidesStaticType, Allocative, Clone, Dupe, StarlarkPagable)]
 enum FrozenRuleImpl<'v> {
-    BuildRule(StarlarkCallable<'v, (Value<'static>,), ListType<Value<'static>>>),
-    BxlAnon(StarlarkCallable<'v, (Value<'static>, Value<'static>), ListType<Value<'static>>>),
+    BuildRule(ValueOf<'v, StarlarkCallable<(Value<'static>,), StarlarkList<'static>>>),
+    BxlAnon(ValueOf<'v, StarlarkCallable<(Value<'static>, Value<'static>), StarlarkList<'static>>>),
 }
 
 impl<'v> FrozenRuleImpl<'v> {
@@ -854,11 +858,11 @@ impl<'v> StarlarkRuleCallableView<'v> {
 #[starlark_value(type = "Rule")]
 impl<'v> StarlarkType<'v> for StarlarkRuleCallableView<'v> {
     fn export_as(
-        &self,
+        this: Self,
         variable_name: &str,
         _eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<()> {
-        if let StarlarkRuleCallableView::Unfrozen(this) = self {
+        if let StarlarkRuleCallableView::Unfrozen(this) = &this {
             *this.id.borrow_mut() = Some(StarlarkRuleType {
                 path: this.rule_path.clone(),
                 name: variable_name.to_owned(),
@@ -868,12 +872,11 @@ impl<'v> StarlarkType<'v> for StarlarkRuleCallableView<'v> {
     }
 
     fn invoke(
-        &self,
-        _me: Value<'v>,
+        this: Self,
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        let this = match self {
+        let this = match this {
             StarlarkRuleCallableView::Frozen(this) => this,
             StarlarkRuleCallableView::Unfrozen(_) => {
                 return Err(buck2_error::Error::from(RuleError::RuleCalledBeforeFreezing).into());
@@ -912,21 +915,21 @@ impl<'v> StarlarkType<'v> for StarlarkRuleCallableView<'v> {
         })
     }
 
-    fn documentation(&self) -> DocItem {
-        match self {
+    fn documentation(this: Self) -> DocItem {
+        match this {
             StarlarkRuleCallableView::Unfrozen(this) => this.documentation_impl(),
             StarlarkRuleCallableView::Frozen(this) => this.rule_docs.clone(),
         }
     }
 
-    fn typechecker_ty(&self) -> Option<Ty> {
-        match self {
-            StarlarkRuleCallableView::Unfrozen(this) => Some(this.ty.clone()),
-            StarlarkRuleCallableView::Frozen(this) => Some(this.ty.clone()),
+    fn value_ty(this: Self) -> Ty {
+        match this {
+            StarlarkRuleCallableView::Unfrozen(this) => this.ty.clone(),
+            StarlarkRuleCallableView::Frozen(this) => this.ty.clone(),
         }
     }
 
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         Ty::function(ParamSpec::kwargs(Ty::any()), Ty::none())
     }
 }
@@ -1012,53 +1015,85 @@ impl<'v> FrozenStarlarkRuleCallable<'v> {
     }
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenStarlarkRuleCallable<'v> {
     type Type = StarlarkRuleCallableView<'v>;
 }
 
 #[starlark_module]
-#[starlark_types(StarlarkRuleCallable<'_> as Rule)]
 pub fn register_rule_function(builder: &mut GlobalsBuilder) {
     /// Define a rule. As a simple example:
     ///
     /// ```python
     /// def _my_rule(ctx: AnalysisContext) -> list[Provider]:
-    ///     output = ctx.actions.write("hello.txt", ctx.attrs.contents, executable = ctx.attrs.exe)
-    ///     return [DefaultInfo(outputs = [output])]
+    ///     output = ctx.actions.write("hello.txt", ctx.attrs.contents, is_executable = ctx.attrs.exe)
+    ///     return [DefaultInfo(default_output = output)]
     ///
-    /// MyRule = rule(impl = _my_rule, attrs = {
+    /// my_rule = rule(impl = _my_rule, attrs = {
     ///     "contents": attrs.string(),
-    ///     "exe": attrs.option(attrs.bool(), default = False),
+    ///     "exe": attrs.bool(default = False),
     /// })
     /// ```
+    ///
+    /// A `BUCK` file that loads `my_rule` declares a target of the rule with
+    /// `my_rule(name = "hello", contents = "Hello")`.
+    ///
+    /// The arguments are:
+    ///
+    /// * `impl` - the function that implements the rule. It is called with the
+    ///   `AnalysisContext` of a target and returns the target's providers, which must include
+    ///   a `DefaultInfo`, or a promise of them.
+    /// * `attrs` - the attributes that a target of the rule takes: a dictionary from the name of
+    ///   each attribute to a value made with the functions of `attrs`.
+    /// * `cfg` - a transition that is applied to every target of the rule: the target is built
+    ///   in the configuration that the transition returns.
+    /// * `supports_incoming_transition` - gives targets of the rule an `incoming_transition`
+    ///   attribute, with which a target names the transition that is applied to it. A rule
+    ///   cannot have both this and `cfg`, and can have neither if it is a configuration rule
+    ///   or a toolchain rule.
+    /// * `doc` - the description of the rule in generated documentation.
+    /// * `is_configuration_rule` - the rule defines parts of configurations, as `constraint` and
+    ///   `platform` do. Its targets are analyzed without a configuration, so their attributes
+    ///   cannot use `select()`.
+    /// * `is_toolchain_rule` - the rule defines toolchains. Other targets depend on its targets
+    ///   through `attrs.toolchain_dep()`. A rule cannot be both a configuration rule and a
+    ///   toolchain rule.
+    /// * `uses_plugins` - the plugin kinds whose plugins the rule reads with `ctx.plugins`.
+    /// * `exec_groups` - the execution groups that the exec deps and actions of the rule can
+    ///   be put in.
     fn rule<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallableChecked<
+        #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            (AnalysisContextReprLate,),
-            Either<ListType<ProviderReprLate>, StarlarkPromise<'static>>,
+            StarlarkCallable<
+                (AnalysisContextReprLate,),
+                Either<StarlarkList<'static, ProviderReprLate>, StarlarkPromise<'static>>,
+            >,
         >,
-        #[starlark(require = named)] attrs: ValueOf<'v, DictType<StarlarkStr, StarlarkAttribute>>,
-        #[starlark(require = named)] cfg: Option<&'v dyn TransitionValue>,
-        #[starlark(require = named)] supports_incoming_transition: Option<bool>,
+        #[starlark(require = named)] attrs: ValueOf<
+            'v,
+            StarlarkDict<'v, StarlarkStr, StarlarkAttribute>,
+        >,
+        #[starlark(require = named, default = NoneType)] cfg: NoneOr<&'v dyn TransitionValue>,
+        #[starlark(require = named, default = NoneType)] supports_incoming_transition: NoneOr<bool>,
         #[starlark(require = named, default = "")] doc: &str,
         #[starlark(require = named, default = false)] is_configuration_rule: bool,
         #[starlark(require = named, default = false)] is_toolchain_rule: bool,
-        #[starlark(require = named, default = ValueOf::empty_list())] uses_plugins: ValueOf<
+        #[starlark(require = named, default = EmptyList)] uses_plugins: ValueOf<
             'v,
-            ListOrTupleType<StarlarkPluginKindView<'v>>,
+            StarlarkListOrTuple<'v, StarlarkPluginKindView<'v>>,
         >,
-        #[starlark(require = named, default = ValueOf::empty_list())] exec_groups: ValueOf<
+        #[starlark(require = named, default = EmptyList)] exec_groups: ValueOf<
             'v,
-            ListOrTupleType<StarlarkExecutionGroupView<'v>>,
+            StarlarkListOrTuple<'v, StarlarkExecutionGroupView<'v>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkRuleCallableView<'v>>> {
+        r#impl.check_signature()?;
         let rule = StarlarkRuleCallable::new(
-            RuleImpl::BuildRule(r#impl.to_unchecked().with_signature()),
+            RuleImpl::BuildRule(r#impl.with_signature()),
             attrs,
-            cfg,
-            supports_incoming_transition,
+            cfg.into_option(),
+            supports_incoming_transition.into_option(),
             doc,
             is_configuration_rule,
             is_toolchain_rule,
@@ -1080,18 +1115,21 @@ pub fn register_rule_function(builder: &mut GlobalsBuilder) {
     /// is a dict where the keys are the string name of the artifact, and the values are the callable functions that produce
     /// the artifact. This is only intended to be used with anon targets.
     fn anon_rule<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallable<
+        #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            (Value<'static>,),
-            ListType<Value<'static>>,
+            StarlarkCallable<(Value<'static>,), StarlarkList<'static>>,
         >,
-        #[starlark(require = named)] attrs: ValueOf<'v, DictType<StarlarkStr, StarlarkAttribute>>,
+        #[starlark(require = named)] attrs: ValueOf<
+            'v,
+            StarlarkDict<'v, StarlarkStr, StarlarkAttribute>,
+        >,
         #[starlark(require = named, default = "")] doc: &str,
         #[starlark(require = named)] artifact_promise_mappings: ValueOf<
             'v,
-            DictType<
+            StarlarkDict<
+                'v,
                 StarlarkStr,
-                StarlarkCallable<'v, (Value<'static>,), ListType<Value<'static>>>,
+                StarlarkCallable<(Value<'static>,), StarlarkList<'static>>,
             >,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -1100,4 +1138,6 @@ pub fn register_rule_function(builder: &mut GlobalsBuilder) {
             StarlarkRuleCallable::new_anon(r#impl, attrs, doc, artifact_promise_mappings, eval)?;
         Ok(eval.heap().alloc(rule))
     }
+
+    builder.type_symbol_as::<StarlarkRuleCallableView>("Rule");
 }

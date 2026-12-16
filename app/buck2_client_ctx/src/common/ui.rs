@@ -49,15 +49,6 @@ pub enum ConsoleType {
     Super,
 }
 
-impl ConsoleType {
-    /// Returns true if this console type may use a superconsole.
-    /// Used to decide whether to print Buck UI / Build ID at the end of a build,
-    /// since the superconsole's live area (which shows it during the build) gets cleared.
-    pub fn maybe_superconsole(self) -> bool {
-        matches!(self, ConsoleType::Super | ConsoleType::Auto)
-    }
-}
-
 /// Given a command name and the command arguments, create a default console /
 /// superconsole. Returns the chosen subscriber along with `used_superconsole`
 /// — `true` iff a superconsole was actually constructed (false for all

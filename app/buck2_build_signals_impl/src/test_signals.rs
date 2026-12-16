@@ -25,6 +25,8 @@ pub(crate) struct TestExecutionBuildSignalKey {
     pub(crate) suite: Arc<String>,
     pub(crate) testcases: Arc<Vec<String>>,
     pub(crate) variant: Option<Arc<String>>,
+    /// How many executions of the same testcases were reported before this one.
+    pub(crate) run: usize,
 }
 
 #[derive(Hash, Eq, PartialEq, Clone, Dupe, Debug)]

@@ -77,12 +77,16 @@ pub trait TypeIdDomain {
 pub enum StarlarkTypeIdDomain {
     /// A `record(...)` type.
     Record,
+    /// A record type that is declared in Rust.
+    DeclaredRecord,
     /// An `enum(...)` type.
     Enum,
-    /// The type-of-the-type `record[X]` (whose sole instance is the record type
+    /// An enum type that is declared in Rust.
+    DeclaredEnum,
+    /// The type-of-the-type `type[X]` (whose sole instance is the record type
     /// `X`). Has no identity of its own: `X`'s id is passed as the identity.
     RecordTypeOfType,
-    /// The type-of-the-type `enum[X]` (whose sole instance is the enum type
+    /// The type-of-the-type `type[X]` (whose sole instance is the enum type
     /// `X`). Has no identity of its own: `X`'s id is passed as the identity.
     EnumTypeOfType,
 }
@@ -91,7 +95,9 @@ impl TypeIdDomain for StarlarkTypeIdDomain {
     fn tag(&self) -> &'static str {
         match self {
             StarlarkTypeIdDomain::Record => "starlark.record",
+            StarlarkTypeIdDomain::DeclaredRecord => "starlark.declared_record",
             StarlarkTypeIdDomain::Enum => "starlark.enum",
+            StarlarkTypeIdDomain::DeclaredEnum => "starlark.declared_enum",
             StarlarkTypeIdDomain::RecordTypeOfType => "starlark.record_type_of_type",
             StarlarkTypeIdDomain::EnumTypeOfType => "starlark.enum_type_of_type",
         }

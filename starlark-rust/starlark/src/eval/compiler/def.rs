@@ -85,8 +85,6 @@ use crate::eval::runtime::params::spec::ParametersSpecPrototype;
 use crate::eval::runtime::profile::instant::ProfilerInstant;
 use crate::eval::runtime::slots::LocalSlotId;
 use crate::eval::runtime::slots::LocalSlotIdCapturedOrNot;
-use crate::register_starlark_any;
-use crate::register_starlark_any_complex;
 use crate::static_starlark_value;
 use crate::typing::ParamSpec;
 use crate::typing::Ty;
@@ -475,8 +473,6 @@ pub(crate) struct DefInfo<'f> {
     pub(crate) globals: ValueTyped<'f, StarlarkAny<Globals>>,
 }
 
-register_starlark_any_complex!(frozen DefInfo<'_>);
-
 /// A [`DefInfo`] as the value it is allocated as, at the brand of the heap it lives in.
 pub(crate) type DefInfoValue<'f> = FrozenValueTyped<'f, StarlarkAnyComplex<DefInfo<'f>>>;
 
@@ -737,48 +733,47 @@ impl<'v> Def<'v> {
     }
 }
 
-#[starlark_value(type = FUNCTION_TYPE, frozen_vtable, alloc = complex)]
+#[starlark_value(type = FUNCTION_TYPE, alloc = complex_and_frozen)]
 impl<'v> StarlarkValue<'v> for Def<'v> {
-    fn name_for_call_stack(&self, _me: Value<'v>) -> String {
-        self.def_info.value.name.as_str().to_owned()
+    fn name_for_call_stack(this: &Self) -> String {
+        this.def_info.value.name.as_str().to_owned()
     }
 
     fn invoke(
-        &self,
-        me: Value<'v>,
+        this: ValueTyped<'v, Self>,
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
-        self.invoke_impl(me, &args.0, eval)
+        this.invoke_impl(this.to_value(), &args.0, eval)
     }
 
-    fn documentation(&self) -> DocItem {
-        let mut parameter_types = vec![Ty::any(); self.parameters.len()];
-        for pt in self.def_info.value.parameter_types.iter() {
+    fn documentation(this: &Self) -> DocItem {
+        let mut parameter_types = vec![Ty::any(); this.parameters.len()];
+        for pt in this.def_info.value.parameter_types.iter() {
             // Local slot number for parameter is the same as parameter index.
             parameter_types[pt.slot.0 as usize] = pt.ty.as_ty().clone();
         }
 
-        let return_type = self.return_type.map_or(Ty::any(), |r| r.as_ty().clone());
+        let return_type = this.return_type.map_or(Ty::any(), |r| r.as_ty().clone());
 
         let function_docs = DocFunction::from_docstring(
             DocStringKind::Starlark,
-            self.parameters
+            this.parameters
                 .documentation(parameter_types, HashMap::new()),
             return_type,
-            self.def_info.value.docstring.as_ref().map(String::as_ref),
+            this.def_info.value.docstring.as_ref().map(String::as_ref),
         );
 
         DocItem::Member(DocMember::Function(function_docs))
     }
 
-    fn typechecker_ty(&self) -> Option<Ty> {
-        Some(self.def_info.value.ty.clone())
+    fn value_ty(this: &Self) -> Ty {
+        this.def_info.value.ty.clone()
     }
 
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
         // It's hard to come up with a good hash here, but let's at least make an effort.
-        self.def_info.value.name.write_hash(hasher)
+        this.def_info.value.name.write_hash(hasher)
     }
 }
 
@@ -789,6 +784,9 @@ impl<'v> Def<'v> {
             .unwrap_or(&self.def_info.value.stmt_compiled)
     }
 
+    // Never inlined, for the reason `run_block` is not: this is the part of the call of a `def`
+    // whose size follows the runtime type checks.
+    #[inline(never)]
     fn check_parameter_types(&self, eval: &mut Evaluator<'v, '_, '_>) -> crate::Result<()> {
         let start = if eval.typecheck_profile.enabled {
             Some(ProfilerInstant::now())
@@ -978,5 +976,3 @@ impl<'v> Def<'v> {
         }
     }
 }
-
-register_starlark_any!(CopySlotFromParent);

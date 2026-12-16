@@ -30,23 +30,22 @@ use crate::docs::DocItem;
 use crate::docs::DocMember;
 use crate::docs::DocParam;
 use crate::environment::GlobalsBuilder;
-use crate::environment::Methods;
-use crate::environment::MethodsBuilder;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::eval::runtime::params::display::PARAM_FMT_OPTIONAL;
+use crate::values::Absent;
 use crate::values::Heap;
 use crate::values::StarlarkValue;
 use crate::values::StringValue;
 use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
-use crate::values::dict::DictType;
+use crate::values::dict::StarlarkDict;
 use crate::values::list::AllocList;
-use crate::values::list::ListType;
+use crate::values::list::StarlarkList;
 use crate::values::none::NoneType;
 use crate::values::string::StarlarkStr;
-use crate::values::tuple::TupleType;
+use crate::values::tuple::StarlarkTuple;
 use crate::values::types::int::view::IntView;
 
 #[derive(
@@ -77,21 +76,20 @@ impl<'v> StarlarkValue<'v> for InputTypeRepr {}
 impl<'v> StarlarkValue<'v> for OutputTypeRepr {}
 
 #[starlark_module]
-#[starlark_types(InputTypeRepr as Input, OutputTypeRepr as Output)]
 fn globals(builder: &mut GlobalsBuilder) {
     #[allow(unused_variables)]
     fn simple<'v>(
         arg_int: i32,
         arg_bool: bool,
-        arg_vec: ValueOf<'v, ListType<StarlarkStr>>,
-        arg_dict: ValueOf<'v, DictType<StarlarkStr, (bool, IntView<'v>)>>,
+        arg_vec: ValueOf<'v, StarlarkList<'v, StarlarkStr>>,
+        arg_dict: ValueOf<'v, StarlarkDict<'v, StarlarkStr, (bool, IntView<'v>)>>,
     ) -> anyhow::Result<NoneType> {
         unimplemented!()
     }
 
     #[allow(unused_variables)]
     fn default_arg<'v>(
-        arg1: Option<Value<'v>>,
+        #[starlark(default = Absent)] arg1: Option<Value<'v>>,
         #[starlark(default = NoneType)] arg2: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<AllocList<Vec<String>>> {
@@ -100,7 +98,7 @@ fn globals(builder: &mut GlobalsBuilder) {
 
     #[allow(unused_variables)]
     fn args_kwargs<'v>(
-        #[starlark(args)] args: ValueOf<'v, TupleType<Value<'v>>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v>>,
         #[starlark(kwargs)] kwargs: Value<'v>,
     ) -> anyhow::Result<NoneType> {
         unimplemented!()
@@ -124,6 +122,9 @@ fn globals(builder: &mut GlobalsBuilder) {
     fn with_arguments(args: &Arguments) -> anyhow::Result<i32> {
         unimplemented!()
     }
+
+    builder.type_symbol_as::<InputTypeRepr>("Input");
+    builder.type_symbol_as::<OutputTypeRepr>("Output");
 }
 
 /// Test that a Rust starlark_module produces the right documentation.
@@ -175,18 +176,9 @@ def with_arguments(*args, **kwargs) -> int: pass
 #[display("obj")]
 struct Obj;
 
-starlark::methods_static!(OBJ_METHODS = object);
-
+/// These are where the module docs go
 #[starlark_value(type = "obj")]
 impl<'v> StarlarkValue<'v> for Obj {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(OBJ_METHODS.methods())
-    }
-}
-
-/// These are where the module docs go
-#[starlark_module]
-fn object(builder: &mut MethodsBuilder) {
     /// Docs for func1
     ///
     /// # Arguments
@@ -194,7 +186,8 @@ fn object(builder: &mut MethodsBuilder) {
     ///
     /// # Returns
     /// The string 'func1'
-    fn func1<'v>(this: Value<'v>, foo: &str) -> anyhow::Result<String> {
+    #[starlark(method)]
+    fn func1(this: &Obj, foo: &str) -> anyhow::Result<String> {
         let _ignore = (this, foo);
         Ok("func1".to_owned())
     }

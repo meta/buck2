@@ -168,6 +168,20 @@ impl Version {
         self.seq
     }
 
+    /// Encodes the version as one integer, which is never 0. For versions on the same chain,
+    /// the integers are ordered the way [`Self::cmp_on_chain`] orders the versions.
+    pub fn to_u64(self) -> u64 {
+        (self.branch.0 as u64) << 32 | self.seq.get() as u64
+    }
+
+    /// Decodes an integer that [`Self::to_u64`] returned. Panics on any other integer.
+    pub fn from_u64(v: u64) -> Self {
+        Version {
+            branch: BranchId((v >> 32) as u32),
+            seq: Seq(NonZeroU32::new(v as u32).expect("seqs start at 1")),
+        }
+    }
+
     /// The version at `seq` on the first root a state makes. Panics on 0.
     #[doc(hidden)]
     pub fn testing_new(seq: u32) -> Self {

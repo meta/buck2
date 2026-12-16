@@ -45,7 +45,8 @@ pub fn prelude_path(cell_resolver: &CellResolver) -> buck2_error::Result<Option<
         return Ok(None);
     };
     let prelude_file = CellRelativePath::unchecked_new("prelude.bzl");
-    Ok(Some(PreludePath(ImportPath::new_same_cell(
-        CellPath::new(prelude_cell, prelude_file),
-    )?)))
+    Ok(Some(PreludePath(ImportPath::new(CellPath::new(
+        prelude_cell,
+        prelude_file,
+    ))?)))
 }

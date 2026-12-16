@@ -39,7 +39,9 @@ use crate::values::FrozenHeap;
 use crate::values::Heap;
 use crate::values::StarlarkValue;
 use crate::values::UnpackValue;
+use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 
 /// Define the None type, use [`NoneType`] in Rust.
@@ -60,9 +62,23 @@ impl NoneType {
     pub const TYPE: &'static str = "NoneType";
 }
 
-/// Define the NoneType type
-#[starlark_value(type = NoneType::TYPE)]
+// Define the NoneType type
+// `alloc = by_hand`: there is one `None`, `VALUE_NONE`, and no other is allocated.
+#[starlark_value(type = NoneType::TYPE, alloc = by_hand)]
 impl<'v> StarlarkValue<'v> for NoneType {
+    type Get = ValueTyped<'v, NoneType>;
+
+    // A value is tested by comparing it with the one `None`, as `Value::is_none` does,
+    // without reading it.
+    #[inline(always)]
+    fn get(value: Value<'v>) -> Option<Self::Get> {
+        value.is_none().then(|| VALUE_NONE.at())
+    }
+
+    fn get_typed(this: ValueTyped<'v, Self>) -> ValueTyped<'v, NoneType> {
+        this
+    }
+
     fn is_special(_: Private) -> bool
     where
         Self: Sized,
@@ -70,24 +86,20 @@ impl<'v> StarlarkValue<'v> for NoneType {
         true
     }
 
-    fn to_bool(&self) -> bool {
+    fn to_bool(_this: &Self) -> bool {
         false
     }
-    fn write_hash(&self, hasher: &mut StarlarkHasher) {
+    fn write_hash(_this: &Self, hasher: &mut StarlarkHasher) {
         // just took the result of hash(None) in macos python 2.7.10 interpreter.
         hasher.write_u64(9_223_380_832_852_120_682);
     }
 
-    fn get_hash(&self, _private: Private) -> crate::Result<StarlarkHashValue> {
+    fn get_hash(_this: &Self, _private: Private) -> crate::Result<StarlarkHashValue> {
         // Just a random number.
         Ok(StarlarkHashValue::new_unchecked(0xf9c2263d))
     }
 
-    fn get_type_starlark_repr() -> Ty {
-        Ty::none()
-    }
-
-    fn eval_type(&self) -> Option<Ty> {
+    fn eval_type(_this: &Self) -> Option<Ty> {
         Some(Ty::none())
     }
 }
@@ -134,10 +146,7 @@ impl<'v> UnpackValue<'v> for NoneType {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(
-        _value: ValueOf<'v, NoneType>,
-        _get: ValueTyped<'v, NoneType>,
-    ) -> Result<Self, Infallible> {
+    fn unpack(_read: ValueOfAndGet<'v, NoneType>) -> Result<Self, Infallible> {
         Ok(NoneType)
     }
 }

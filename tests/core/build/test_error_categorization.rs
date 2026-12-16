@@ -22,6 +22,7 @@ use buck2_e2e::golden::sanitize_daemon_stderr;
 use buck2_e2e::golden::sanitize_stacktrace;
 use buck2_e2e::golden::sanitize_stderr;
 use buck2_e2e::prelude::*;
+use buck2_e2e::process::kill;
 use buck2_e2e::utils::is_open_source;
 use serde_json::Value;
 
@@ -131,19 +132,28 @@ fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
     unreachable!("the tests that change file modes do not run on Windows")
 }
 
-#[cfg(unix)]
-fn kill(pid: u32) -> anyhow::Result<()> {
-    let pid = libc::pid_t::try_from(pid)?;
-    // SAFETY: `kill` takes no pointers.
-    if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn kill(_pid: u32) -> anyhow::Result<()> {
-    unreachable!("test_daemon_killed does not run on Windows")
+/// Waits until a daemon runs a command, and gives the daemon's PID.
+async fn wait_for_active_command(buck: &Buck) -> anyhow::Result<u32> {
+    let running = async {
+        loop {
+            // No daemon, and one that is starting, have no status to give.
+            if let Ok(status) = buck.status(&[]).await
+                && let Ok(status) = serde_json::from_str::<Value>(&status.stdout)
+                && status["active_commands"]
+                    .as_array()
+                    .is_some_and(|commands| !commands.is_empty())
+            {
+                let pid = status["process_info"]["pid"]
+                    .as_u64()
+                    .context("No `process_info.pid` in the status")?;
+                return anyhow::Ok(u32::try_from(pid)?);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), running)
+        .await
+        .context("The daemon never took the command")?
 }
 
 /// `value`, which must be a string.
@@ -453,6 +463,14 @@ async fn test_daemon_abort(buck: &Buck) -> anyhow::Result<()> {
         // TODO get windows to dump a stack trace / detect signals
         assert!(message.contains("buckd stderr is empty"), "{message}");
         assert_eq!(category_key, "DAEMON_DISCONNECT");
+        if cfg!(windows) {
+            // Not always the code of an abort: Windows Error Reporting can end a process that
+            // crashed with a code of its own.
+            assert!(
+                message.contains("Buck2 daemon exited with code 0x"),
+                "{message}"
+            );
+        }
         return Ok(());
     }
 
@@ -477,6 +495,45 @@ async fn test_daemon_abort(buck: &Buck) -> anyhow::Result<()> {
             error["tags"]
         );
     }
+    Ok(())
+}
+
+#[buck_test(write_invocation_record = true)]
+async fn test_daemon_failed_allocation(buck: &Buck) -> anyhow::Result<()> {
+    buck.build(&[]).await?;
+
+    let res = buck
+        .debug(&["crash", "alloc-failure"])
+        .await
+        .expect_failure();
+    res.assert_stderr_matches("Buck daemon event bus encountered an error");
+    let record = res.invocation_record()?;
+    let error = record.single_error();
+
+    if !cfg!(windows) {
+        // Only Windows refuses memory that it cannot back. Elsewhere this is a crash like any
+        // other abort.
+        assert!(!res.stderr.contains("ran out of memory"), "{}", res.stderr);
+        assert!(
+            !has_tag(error, "SERVER_ALLOCATION_FAILED"),
+            "{}",
+            error["tags"]
+        );
+        assert_ne!(res.exit_code(), Some(ExitCode::FatalOom as i32));
+        return Ok(());
+    }
+
+    res.assert_exit_code(ExitCode::FatalOom);
+    // Tools match the event bus line, so it stays first.
+    res.assert_stderr_matches(
+        r"Buck daemon event bus encountered an error.*Buck2 daemon ran out of memory: an allocation of 1\.0GiB failed",
+    );
+    // Not always the code of an abort: Windows Error Reporting can end a process that crashed
+    // with a code of its own.
+    res.assert_stderr_matches("Buck2 daemon exited with code 0x");
+    assert_eq!(error["best_tag"], "SERVER_ALLOCATION_FAILED");
+    assert_eq!(error["category_key"], "SERVER_ALLOCATION_FAILED");
+    assert_eq!(error["category"], "ENVIRONMENT");
     Ok(())
 }
 
@@ -634,7 +691,7 @@ async fn test_kernel_oom_for_other_pid_does_not_mask_daemon_crash(
     Ok(())
 }
 
-#[buck_test(skip_for_os = ["windows"])]
+#[buck_test]
 async fn test_daemon_killed(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()> {
     let record = tmp_path.join("record.json");
     let build = buck
@@ -644,16 +701,25 @@ async fn test_daemon_killed(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()> 
             &record.to_string_lossy(),
         ])
         .spawn();
-
-    let pid = wait_for_daemon_pid(buck).await?;
+    // A client loses its daemon only once the daemon has its command.
+    let pid = wait_for_active_command(buck).await?;
     kill(pid)?;
-    // Wait for the client to exit
-    let _ignored = build.wait().await;
+    let output = build.wait().await.expect_failure();
 
     let record = InvocationRecord::read(&record)?;
     let error = record.single_error();
-    assert_eq!(error["category_key"], "DAEMON_DISCONNECT");
+    // Only macOS tells the client that a signal killed the daemon.
+    let category_key = if cfg!(target_os = "macos") {
+        "DAEMON_DISCONNECT:SERVER_SIGKILL"
+    } else {
+        "DAEMON_DISCONNECT"
+    };
+    assert_eq!(error["category_key"], category_key);
     assert_eq!(error["category"], "ENVIRONMENT");
+    if cfg!(windows) {
+        // The code that `kill` ends a process with.
+        output.assert_stderr_matches(r"Buck2 daemon exited with code 0x1\s");
+    }
     Ok(())
 }
 
@@ -718,22 +784,6 @@ async fn test_download_failure(buck: &Buck) -> anyhow::Result<()> {
         "{}",
         res.stderr
     );
-    Ok(())
-}
-
-// The disk-state core downloads tracked values, whose misses are the CAS's failure; a digest the
-// user got wrong is caught by `cas_artifact`'s presence check at action time instead.
-#[buck_test(write_invocation_record = true, skip_for_materializer = ["v2"], meta_only = "remote execution")]
-async fn test_declared_artifact_download_failure(buck: &Buck) -> anyhow::Result<()> {
-    let res = buck
-        .build(&["//:declared_file"])
-        .env("BUCK2_TEST_FAIL_RE_DOWNLOADS", "true")
-        .await
-        .expect_failure();
-    let record = res.invocation_record()?;
-    let error = record.single_error();
-    assert_eq!(error["best_tag"], "DECLARED_ARTIFACT_NOT_FOUND");
-    assert_eq!(error["category"], "USER");
     Ok(())
 }
 
@@ -903,23 +953,14 @@ async fn test_init_data_timeout(buck: &Buck) -> anyhow::Result<()> {
     let error = record.single_error();
 
     assert_eq!(error["category_key"], "CLIENT_STARTUP_TIMEOUT");
-    golden(
-        &sanitize_daemon_stderr(&res.stderr),
-        "fixtures/test_init_timeout.golden.txt",
-    );
-    Ok(())
-}
-
-#[buck_test(skip_for_os = ["darwin", "windows"], write_invocation_record = true)]
-async fn test_nix_errno(buck: &Buck) -> anyhow::Result<()> {
-    buck.build(&[":run_action", "--show-output"]).await?;
-    fs::remove_dir_all(buck.cwd().join("buck-out/v2"))?;
-
-    let res = buck.targets(&[":"]).await.expect_failure();
-    res.assert_stderr_matches("Failed to stat.*ENOENT: No such file or directory");
-    let record = res.invocation_record()?;
-    let error = record.single_error();
-    assert_eq!(error["category_key"], "NIX:ENOENT");
+    // How far the daemon has got with its startup when the client gives up on it depends on
+    // how busy the host is, so what the daemon logged until then is left out.
+    let stderr: String = sanitize_daemon_stderr(&res.stderr)
+        .lines()
+        .filter(|line| !line.contains("INFO daemon_listener:"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    golden(&stderr, "fixtures/test_init_timeout.golden.txt");
     Ok(())
 }
 

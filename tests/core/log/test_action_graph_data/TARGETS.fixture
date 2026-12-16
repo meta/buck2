@@ -30,3 +30,97 @@ copy(
     name = "copy_dyn",
     src = ":dyn",
 )
+
+constant(
+    name = "constant",
+    src = "constant_src.txt",
+)
+
+pass_on(
+    name = "pass_on",
+    dep = ":constant",
+)
+
+join(
+    name = "join",
+    src = "other.txt",
+    deps = [
+        ":pass_on",
+        ":copy",
+    ],
+)
+
+constant_in_dyn(
+    name = "constant_in_dyn",
+    src = "constant_src.txt",
+)
+
+pass_on(
+    name = "pass_on_alias",
+    dep = ":constant_in_dyn",
+)
+
+join(
+    name = "join_alias",
+    src = "other.txt",
+    deps = [":pass_on_alias"],
+)
+
+two_in_dyn(
+    name = "two_in_dyn",
+    dep = ":constant",
+)
+
+join_outputs(
+    name = "join_two",
+    src = "other.txt",
+    dep = ":two_in_dyn",
+)
+
+src_files(
+    name = "src_files",
+    src = "leaf_src.txt",
+)
+
+consume(
+    name = "consume_src",
+    dep = ":src_files",
+)
+
+copy(
+    name = "copy_dyn2",
+    src = ":dyn",
+)
+
+src_leaf(
+    name = "s1",
+    src = "leaf_src.txt",
+)
+
+leaf(
+    name = "mixed",
+    deps = [
+        ":s1",
+        ":l1",
+    ],
+)
+
+consume(
+    name = "consume_mixed",
+    dep = ":mixed",
+)
+
+dyn_value(name = "dyn_value")
+
+dyn_nested(name = "dyn_nested")
+
+dyn_constant(
+    name = "dyn_constant",
+    dep = ":constant",
+)
+
+join(
+    name = "join_dyn",
+    src = "other.txt",
+    deps = [":dyn_constant"],
+)

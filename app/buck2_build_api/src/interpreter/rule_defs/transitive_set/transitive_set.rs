@@ -31,16 +31,11 @@ use display_container::fmt_container;
 use display_container::iter_display_chain;
 use dupe::Dupe;
 use mini_vec::MiniBoxSlice;
-use pagable::Pagable;
-use pagable::pagable_typetag;
 use serde::Serialize;
 use serde::Serializer;
 use serde::ser::SerializeMap;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::type_matcher;
 use starlark::values::Deferred;
 use starlark::values::Freeze;
 use starlark::values::FreezeError;
@@ -58,9 +53,6 @@ use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::list::AllocList;
 use starlark::values::starlark_value;
-use starlark::values::typing::TypeInstanceId;
-use starlark::values::typing::TypeMatcher;
-use starlark::values::typing::TypeMatcherDyn;
 use strong_hash::StrongHash;
 
 use crate::actions::impls::json::JsonUnpack;
@@ -90,24 +82,6 @@ use crate::interpreter::rule_defs::transitive_set::transitive_set_iterator::Topo
 use crate::interpreter::rule_defs::transitive_set::transitive_set_iterator::TransitiveSetIteratorLike;
 use crate::interpreter::rule_defs::transitive_set::traversal::TransitiveSetOrdering;
 use crate::interpreter::rule_defs::transitive_set::traversal::TransitiveSetTraversal;
-
-#[derive(Clone, Debug, Allocative, Pagable)]
-#[pagable_typetag(TypeMatcherDyn)]
-pub(crate) struct TransitiveSetMatcher {
-    pub(crate) type_instance_id: TypeInstanceId,
-}
-
-#[type_matcher]
-impl TypeMatcher for TransitiveSetMatcher {
-    fn matches(&self, value: Value) -> bool {
-        let Some(tset) = ValueTyped::<TransitiveSet>::new(value) else {
-            return false;
-        };
-        let exported = &tset.definition.as_ref().exported;
-        // Ids, not pointers: page-in can leave two allocations of one logical definition alive.
-        exported.set_type_instance_id == self.type_instance_id
-    }
-}
 
 /// Compact bitfield for per-projection boolean flags, stored as a u64.
 #[derive(
@@ -506,12 +480,117 @@ fn hash_projections<'fv>(
 
 starlark_complex_value!(pub TransitiveSet);
 
-starlark::methods_static!(TRANSITIVE_SET_METHODS = transitive_set_methods);
-
 #[starlark_value(type = "TransitiveSet")]
 impl<'v> StarlarkValue<'v> for TransitiveSet<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(TRANSITIVE_SET_METHODS.methods())
+    // Ids, not pointers: page-in can leave two allocations of one logical definition alive.
+    fn type_instance_id(this: &Self) -> Option<starlark::values::typing::TypeInstanceId> {
+        Some(this.definition.as_ref().exported.set_type_instance_id)
+    }
+
+    #[starlark(method)]
+    fn project_as_json(
+        this: ValueTyped<'v, TransitiveSet<'v>>,
+        projection: &str,
+        #[starlark(require = named, default = "preorder")] ordering: &str,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, TransitiveSetJsonProjection<'v>>> {
+        let def = this.definition;
+
+        let index = def
+            .operations()
+            .get_index_of_projection(TransitiveSetProjectionKind::Json, projection)?;
+
+        Ok(heap.alloc(TransitiveSetJsonProjection {
+            transitive_set: this,
+            projection: index,
+            ordering: TransitiveSetOrdering::parse(ordering)?,
+        }))
+    }
+
+    #[starlark(method)]
+    fn project_as_args(
+        this: ValueTyped<'v, TransitiveSet<'v>>,
+        projection: &str,
+        #[starlark(require = named, default = "preorder")] ordering: &str,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, TransitiveSetArgsProjection<'v>>> {
+        let def = this.definition;
+
+        let index = def
+            .operations()
+            .get_index_of_projection(TransitiveSetProjectionKind::Args, projection)?;
+
+        Ok(heap.alloc(TransitiveSetArgsProjection {
+            transitive_set: this,
+            projection: index,
+            ordering: TransitiveSetOrdering::parse(ordering)?,
+        }))
+    }
+
+    #[starlark(method)]
+    fn reduce(
+        this: ValueTyped<'v, TransitiveSet<'v>>,
+        reduction: &str,
+    ) -> starlark::Result<Value<'v>> {
+        let def = this.definition;
+
+        let index = match def.operations().reductions.get_index_of(reduction) {
+            Some(index) => index,
+            None => {
+                return Err(
+                    buck2_error::Error::from(TransitiveSetError::ReductionDoesNotExist {
+                        reduction: reduction.into(),
+                        valid_reductions: def
+                            .operations()
+                            .reductions
+                            .keys()
+                            .map(String::from)
+                            .collect::<Vec<_>>(),
+                    })
+                    .into(),
+                );
+            }
+        };
+
+        Ok(this
+            .reductions
+            .get(index)
+            .copied()
+            .with_internal_error(|| format!("Missing reduction {index}"))?)
+    }
+
+    #[starlark(method)]
+    fn traverse(
+        this: ValueTyped<'v, TransitiveSet<'v>>,
+        #[starlark(require = named, default = "preorder")] ordering: &str,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, TransitiveSetTraversal<'v>>> {
+        Ok(heap.alloc(TransitiveSetTraversal {
+            inner: this,
+            ordering: TransitiveSetOrdering::parse(ordering)?,
+        }))
+    }
+
+    #[starlark(attribute)]
+    fn definition(
+        this: ValueTyped<'v, TransitiveSet<'v>>,
+    ) -> starlark::Result<FrozenValueTyped<'v, FrozenTransitiveSetDefinition<'v>>> {
+        Ok(this.definition())
+    }
+
+    #[starlark(attribute)]
+    fn value(this: ValueTyped<'v, TransitiveSet<'v>>) -> starlark::Result<Value<'v>> {
+        Ok(match this.node.as_ref() {
+            Some(node) => node.value,
+            None => Value::new_none(),
+        })
+    }
+
+    #[starlark(attribute)]
+    fn children(
+        this: ValueTyped<'v, TransitiveSet<'v>>,
+    ) -> starlark::Result<AllocList<Vec<Value<'v>>>> {
+        Ok(AllocList(this.children.read()?.to_vec()))
     }
 }
 
@@ -771,109 +850,5 @@ impl<'v> TransitiveSet<'v> {
             .flatten();
 
         Self::new(key, definition, value, children, eval).map_err(Into::into)
-    }
-}
-
-#[starlark_module]
-fn transitive_set_methods(builder: &mut MethodsBuilder) {
-    fn project_as_json<'v>(
-        this: ValueTyped<'v, TransitiveSet<'v>>,
-        projection: &str,
-        #[starlark(require = named, default = "preorder")] ordering: &str,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, TransitiveSetJsonProjection<'v>>> {
-        let def = this.definition;
-
-        let index = def
-            .operations()
-            .get_index_of_projection(TransitiveSetProjectionKind::Json, projection)?;
-
-        Ok(heap.alloc(TransitiveSetJsonProjection {
-            transitive_set: this,
-            projection: index,
-            ordering: TransitiveSetOrdering::parse(ordering)?,
-        }))
-    }
-
-    fn project_as_args<'v>(
-        this: ValueTyped<'v, TransitiveSet<'v>>,
-        projection: &str,
-        #[starlark(require = named, default = "preorder")] ordering: &str,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, TransitiveSetArgsProjection<'v>>> {
-        let def = this.definition;
-
-        let index = def
-            .operations()
-            .get_index_of_projection(TransitiveSetProjectionKind::Args, projection)?;
-
-        Ok(heap.alloc(TransitiveSetArgsProjection {
-            transitive_set: this,
-            projection: index,
-            ordering: TransitiveSetOrdering::parse(ordering)?,
-        }))
-    }
-
-    fn reduce<'v>(
-        this: ValueTyped<'v, TransitiveSet<'v>>,
-        reduction: &str,
-    ) -> starlark::Result<Value<'v>> {
-        let def = this.definition;
-
-        let index = match def.operations().reductions.get_index_of(reduction) {
-            Some(index) => index,
-            None => {
-                return Err(
-                    buck2_error::Error::from(TransitiveSetError::ReductionDoesNotExist {
-                        reduction: reduction.into(),
-                        valid_reductions: def
-                            .operations()
-                            .reductions
-                            .keys()
-                            .map(String::from)
-                            .collect::<Vec<_>>(),
-                    })
-                    .into(),
-                );
-            }
-        };
-
-        Ok(this
-            .reductions
-            .get(index)
-            .copied()
-            .with_internal_error(|| format!("Missing reduction {index}"))?)
-    }
-
-    fn traverse<'v>(
-        this: ValueTyped<'v, TransitiveSet<'v>>,
-        #[starlark(require = named, default = "preorder")] ordering: &str,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, TransitiveSetTraversal<'v>>> {
-        Ok(heap.alloc(TransitiveSetTraversal {
-            inner: this,
-            ordering: TransitiveSetOrdering::parse(ordering)?,
-        }))
-    }
-
-    #[starlark(attribute)]
-    fn definition<'v>(
-        this: ValueTyped<'v, TransitiveSet<'v>>,
-    ) -> starlark::Result<FrozenValueTyped<'v, FrozenTransitiveSetDefinition<'v>>> {
-        Ok(this.definition())
-    }
-
-    #[starlark(attribute)]
-    fn value<'v>(this: ValueTyped<'v, TransitiveSet<'v>>) -> starlark::Result<Value<'v>> {
-        Ok(match this.node.as_ref() {
-            Some(node) => node.value,
-            None => Value::new_none(),
-        })
-    }
-    #[starlark(attribute)]
-    fn children<'v>(
-        this: ValueTyped<'v, TransitiveSet<'v>>,
-    ) -> starlark::Result<AllocList<Vec<Value<'v>>>> {
-        Ok(AllocList(this.children.read()?.to_vec()))
     }
 }

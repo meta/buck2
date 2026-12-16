@@ -9,29 +9,45 @@
  */
 
 use std::io::Write;
+use std::time::Duration;
+use std::time::Instant;
 
 use buck2_e2e::prelude::*;
 use buck2_e2e::utils::random_string;
 
-async fn modify_genrule(buck: &Buck) -> anyhow::Result<()> {
+async fn build_writer(buck: &Buck) -> anyhow::Result<String> {
     let result = buck.build(&["//:writer"]).await?;
     let output = result.build_report()?.output_for_target("root//:writer")?;
-    assert_eq!(std::fs::read_to_string(output)?, "HELLO\n");
+    Ok(tokio::fs::read_to_string(output).await?)
+}
+
+async fn modify_genrule(
+    buck: &Buck,
+    stale_output_retry_window: Option<Duration>,
+) -> anyhow::Result<()> {
+    assert_eq!(build_writer(buck).await?, "HELLO\n");
 
     // Change "HELLO" in TARGETS to "GOODBYE"
     let targets = buck.cwd().join("TARGETS.fixture");
-    let content = std::fs::read_to_string(&targets)?;
-    std::fs::write(&targets, content.replace("HELLO", "GOODBYE"))?;
+    let content = tokio::fs::read_to_string(&targets).await?;
+    tokio::fs::write(&targets, content.replace("HELLO", "GOODBYE")).await?;
 
-    let result = buck.build(&["//:writer"]).await?;
-    let output = result.build_report()?.output_for_target("root//:writer")?;
-    assert_eq!(std::fs::read_to_string(output)?, "GOODBYE\n");
+    let deadline = stale_output_retry_window.map(|window| Instant::now() + window);
+    let interval = Duration::from_millis(200);
+    let mut output = build_writer(buck).await?;
+    while output == "HELLO\n"
+        && deadline.is_some_and(|deadline| Instant::now() + interval < deadline)
+    {
+        tokio::time::sleep(interval).await;
+        output = build_writer(buck).await?;
+    }
+    assert_eq!(output, "GOODBYE\n");
     Ok(())
 }
 
 #[buck_test(data_dir = "modify")]
 async fn test_modify_genrule(buck: &Buck) -> anyhow::Result<()> {
-    modify_genrule(buck).await
+    modify_genrule(buck, None).await
 }
 
 #[buck_test(data_dir = "modify")]
@@ -58,7 +74,9 @@ async fn test_modify_genrule_notify(buck: &Buck) -> anyhow::Result<()> {
         .open(buck.cwd().join(".buckconfig"))?
         .write_all(b"\n[buck2]\nfile_watcher = notify")?;
     buck.kill().await?; // Ensure the config gets picked up
-    modify_genrule(buck).await
+    // FSEvents may deliver the edit after the first post-edit build starts.
+    let retry_window = cfg!(target_os = "macos").then_some(Duration::from_secs(5));
+    modify_genrule(buck, retry_window).await
 }
 
 #[buck_test(data_dir = "modify")]

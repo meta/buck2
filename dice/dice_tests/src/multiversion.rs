@@ -243,3 +243,105 @@ async fn injected_key_returning_to_earlier_value_revalidates_dependents() {
     drop(updater.commit().await);
     assert_eq!(compute_dep_with_leaf(&dice, root, 3).await, vec![false]);
 }
+
+/// A root that holds a certificate of its own for a key, one that does not hold there any more,
+/// reuses the certificate another root holds for the key where that one holds.
+#[tokio::test]
+async fn root_with_own_certificate_reuses_what_another_root_certified() {
+    #[derive(Allocative, Clone, Debug, Display, Eq, PartialEq, Hash, Pagable)]
+    #[display("{:?}", self)]
+    #[pagable_typetag(DiceKeyDyn)]
+    struct Leaf;
+
+    #[async_trait]
+    impl InjectedKey for Leaf {
+        type Value = u32;
+
+        fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+            NoValueSerialize::<Self::Value>::new()
+        }
+
+        fn equality_behavior() -> EqualityBehavior<Self::Value> {
+            EqualityBehavior::Compare(|x, y| x == y)
+        }
+    }
+
+    /// A tenth of the leaf: the same for some leaves that differ.
+    #[derive(Allocative, Clone, Debug, Display, Eq, PartialEq, Hash, Pagable)]
+    #[display("Tenth")]
+    #[pagable_typetag(DiceKeyDyn)]
+    struct Tenth;
+
+    #[async_trait]
+    impl Key for Tenth {
+        type Value = u32;
+
+        fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+            NoValueSerialize::<Self::Value>::new()
+        }
+
+        async fn compute(
+            &self,
+            ctx: &mut DiceComputations,
+            _cancellations: &CancellationContext,
+        ) -> Self::Value {
+            *ctx.compute(&Leaf).await.unwrap() / 10
+        }
+
+        fn equality_behavior() -> EqualityBehavior<Self::Value> {
+            EqualityBehavior::Compare(|x, y| x == y)
+        }
+    }
+
+    #[derive(Allocative, Clone, Debug, Display, Eq, PartialEq, Hash, Pagable)]
+    #[display("Top")]
+    #[pagable_typetag(DiceKeyDyn)]
+    struct Top;
+
+    #[async_trait]
+    impl Key for Top {
+        type Value = u32;
+
+        fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+            NoValueSerialize::<Self::Value>::new()
+        }
+
+        async fn compute(
+            &self,
+            ctx: &mut DiceComputations,
+            _cancellations: &CancellationContext,
+        ) -> Self::Value {
+            *ctx.compute(&Tenth).await.unwrap()
+        }
+
+        // Without value equality, only a revalidation reports the key as reused.
+        fn equality_behavior() -> EqualityBehavior<Self::Value> {
+            EqualityBehavior::AlwaysUnequal
+        }
+    }
+
+    async fn compute_top_with_leaf(dice: &Arc<Dice>, root: BranchId, leaf: u32) -> Vec<bool> {
+        let recorder = Arc::new(ActivationRecorder::default());
+        let mut updater = dice.updater_with_data(
+            root,
+            UserComputationData {
+                activation_tracker: Some(recorder.dupe() as Arc<dyn ActivationTracker>),
+                ..Default::default()
+            },
+        );
+        updater.changed_to(vec![(Leaf, leaf)]).unwrap();
+        let ctx = updater.commit().await;
+        assert_eq!(*ctx.compute(&Top).await.unwrap(), leaf / 10);
+        drop(ctx);
+        recorder.reused_flags_for("Top")
+    }
+
+    let dice = Dice::builder().build(DetectCycles::Enabled);
+    let this = dice.new_root().await;
+    let other = dice.new_root().await;
+    assert_eq!(compute_top_with_leaf(&dice, this, 31).await, vec![false]);
+    assert_eq!(compute_top_with_leaf(&dice, other, 11).await, vec![false]);
+    // `Tenth` comes out here as it did at the other root, so the other root's certificate for
+    // `Top` holds here.
+    assert_eq!(compute_top_with_leaf(&dice, this, 12).await, vec![true]);
+}

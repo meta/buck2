@@ -9,6 +9,8 @@
  */
 
 use std::fmt;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -28,23 +30,32 @@ use crate::traits::StorageState;
 #[derive(Default)]
 pub struct DeferredReadFailures {
     failed: Mutex<Vec<String>>,
+    failed_reads: AtomicU64,
 }
 
 impl StorageState for DeferredReadFailures {}
 
 impl DeferredReadFailures {
-    /// Records that reading `what` failed with `error`, unless the failure is
-    /// transient.
+    /// Records that reading `what` failed with `error`. A transient failure is
+    /// counted and not kept.
     pub fn record_error(&self, what: impl fmt::Display, error: &anyhow::Error) {
+        self.failed_reads.fetch_add(1, Ordering::Relaxed);
         if is_transient_read_error(error) {
             return;
         }
         self.failed.lock().push(format!("{what}: {error:#}"));
     }
 
-    /// Every failure recorded so far.
+    /// Every failure recorded so far, without the transient ones.
     pub fn snapshot(&self) -> Vec<String> {
         self.failed.lock().clone()
+    }
+
+    /// How many reads have failed so far, transient or not. A host that reads
+    /// this before and after doing something learns whether a read failed
+    /// meanwhile, whatever became of the error the reader was given.
+    pub fn failed_reads(&self) -> u64 {
+        self.failed_reads.load(Ordering::Relaxed)
     }
 }
 
@@ -145,14 +156,17 @@ mod tests {
     }
 
     #[test]
-    fn transient_read_errors_are_not_recorded() {
+    fn transient_read_errors_are_counted_and_not_kept() {
         let failures = DeferredReadFailures::default();
+        assert_eq!(failures.failed_reads(), 0);
         failures.record_error("arc a", &timed_out().context("while restoring"));
         failures.record_error("arc b", &anyhow::Error::new(ReadRefused("refused")));
         assert!(failures.snapshot().is_empty(), "{:?}", failures.snapshot());
+        assert_eq!(failures.failed_reads(), 2);
 
         failures.record_error("arc c", &anyhow::anyhow!("no row"));
         assert_eq!(failures.snapshot(), ["arc c: no row"]);
+        assert_eq!(failures.failed_reads(), 3);
     }
 
     #[test]

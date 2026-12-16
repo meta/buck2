@@ -38,4 +38,18 @@ public class ApkSignerUtilsTest {
     Files.write(notAnApk.toPath(), "not a zip".getBytes(StandardCharsets.UTF_8));
     assertTrue(ApkSignerUtils.needsV1Signature(notAnApk));
   }
+
+  @Test
+  public void resolvesV1SigningPolicies() throws Exception {
+    File notAnApk = tmp.newFile("policy-test.apk");
+    Files.write(notAnApk.toPath(), "not a zip".getBytes(StandardCharsets.UTF_8));
+    assertTrue(ApkBuilderExecutableMain.resolveV1SigningEnabled("always", notAnApk));
+    assertTrue(ApkBuilderExecutableMain.resolveV1SigningEnabled("min-sdk", notAnApk));
+    assertFalse(ApkBuilderExecutableMain.resolveV1SigningEnabled("never", notAnApk));
+  }
+
+  @Test(expected = IllegalArgumentException.class)
+  public void rejectsUnknownV1SigningPolicy() {
+    ApkBuilderExecutableMain.validateV1SigningPolicy("unknown");
+  }
 }

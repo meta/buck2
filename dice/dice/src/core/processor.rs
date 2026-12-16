@@ -16,6 +16,7 @@ use crate::core::graph::ComputedValueUpdate;
 use crate::core::internals::ActorState;
 use crate::core::state::CoreStateHandle;
 use crate::core::state::QueueCounters;
+use crate::core::state::Reallocated;
 use crate::core::state::StateRequest;
 use crate::core::state::UnclaimedBranch;
 use crate::core::state::WeakCoreStateHandle;
@@ -213,6 +214,23 @@ impl StateProcessor {
                 resp.send(
                     self.state
                         .evict_backed(&keys, residency_cutoff, access_cutoff.as_ref()),
+                    replies,
+                );
+            }
+            StateRequest::Reallocate {
+                key_index,
+                cancelled,
+                scope,
+                resp,
+            } => {
+                let _scope = scope.map(|scope| scope());
+                let dep_list_claims = self.state.reallocate_dep_lists(cancelled);
+                let keys = key_index.reallocate(cancelled);
+                resp.send(
+                    Reallocated {
+                        dep_list_claims,
+                        keys,
+                    },
                     replies,
                 );
             }

@@ -32,7 +32,7 @@ fn a_new_root_starts_from_nothing() {
     assert!(s.parent(root).is_none());
     assert!(s.is_unknown_at(k(0), first));
     assert!(s.is_unknown_at(k(1), first));
-    assert_eq!(s.candidate_at(k(1), first), Some(c.revision));
+    assert_eq!(s.certs_at(k(1), first), [c.revision]);
 
     let v2 = s.assert_at(root, k(0), r(1));
     assert_eq!(s.write_checked(&c).installed, vec![root]);

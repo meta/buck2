@@ -32,7 +32,6 @@ use syn::parse::ParseStream;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
-use crate::module::parse::ModuleKind;
 use crate::module::parse::is_attribute_docstring;
 use crate::module::parse::is_mut_something;
 use crate::module::parse::is_ref_something;
@@ -54,10 +53,10 @@ use crate::util::GenericsUtil;
 
 #[derive(Default)]
 struct FnAttrs {
+    /// Marked `#[starlark(method)]`, as a method of a table of members is.
+    is_method: bool,
     is_attribute: bool,
-    as_type: Option<syn::Path>,
-    starlark_ty_custom_function: Option<Expr>,
-    special_builtin_function: Option<Expr>,
+    starlark_call_rule: Option<Expr>,
     speculative_exec_safe: bool,
     docstring: Option<String>,
     /// Rest attributes
@@ -208,29 +207,31 @@ fn parse_starlark_fn_attr(tokens: &Attribute, attrs: &mut FnAttrs) -> syn::Resul
 
             let ident = parser.parse::<Ident>()?;
             if ident == "as_type" {
-                parser.parse::<Token![=]>()?;
-                attrs.as_type = Some(parser.parse::<syn::Path>()?);
-                continue;
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "a function is not a type: the function that makes a value of a type is \
+                     the `#[starlark(constructor)]` of the type's `#[starlark_value]` block, \
+                     and `GlobalsBuilder::type_symbol` sets the global that is the type and \
+                     is called as it",
+                ));
             } else if ident == "attribute" {
                 attrs.is_attribute = true;
+                continue;
+            } else if ident == "method" {
+                attrs.is_method = true;
                 continue;
             } else if ident == "speculative_exec_safe" {
                 attrs.speculative_exec_safe = true;
                 continue;
-            } else if ident == "ty_custom_function" {
+            } else if ident == "call_rule" {
                 parser.parse::<Token![=]>()?;
-                attrs.starlark_ty_custom_function = Some(parser.parse::<Expr>()?);
-                continue;
-            } else if ident == "special_builtin_function" {
-                parser.parse::<Token![=]>()?;
-                attrs.special_builtin_function = Some(parser.parse::<Expr>()?);
+                attrs.starlark_call_rule = Some(parser.parse::<Expr>()?);
                 continue;
             }
             return Err(syn::Error::new(
                 ident.span(),
                 "Expecting \
-                    `#[starlark(as_type = ImplStarlarkValue)]`, \
-                    `#[starlark(ty_custom_function = MyTy)]`, \
+                    `#[starlark(call_rule = ..)]`, \
                     `#[starlark(attribute)]`, \
                     `#[starlark(speculative_exec_safe)]` attribute",
             ));
@@ -242,7 +243,7 @@ fn parse_starlark_fn_attr(tokens: &Attribute, attrs: &mut FnAttrs) -> syn::Resul
 }
 
 /// Parse `#[starlark(...)]` attribute.
-fn parse_fn_attrs(span: Span, xs: Vec<Attribute>) -> syn::Result<FnAttrs> {
+fn parse_fn_attrs(xs: Vec<Attribute>) -> syn::Result<FnAttrs> {
     let mut res = FnAttrs::default();
     for x in xs {
         if x.path().is_ident("starlark") {
@@ -261,9 +262,6 @@ fn parse_fn_attrs(span: Span, xs: Vec<Attribute>) -> syn::Result<FnAttrs> {
         } else {
             res.attrs.push(x);
         }
-    }
-    if res.is_attribute && res.as_type.is_some() {
-        return Err(syn::Error::new(span, "Can't be an attribute with a .type"));
     }
     Ok(res)
 }
@@ -303,21 +301,51 @@ fn is_anyhow_or_starlark_result(t: &Type) -> bool {
     matches!(t, GenericArgument::Type(_))
 }
 
-// Add a function to the `GlobalsModule` named `globals_builder`.
-pub(crate) fn parse_fun(func: ItemFn, module_kind: ModuleKind) -> syn::Result<StarStmt> {
+/// A function of a `MemberTable<T>`: a method or an attribute, marked as the one or the other,
+/// whose receiver is of the type `table_type`.
+pub(crate) fn parse_member(func: ItemFn, table_type: &Type) -> syn::Result<StarStmt> {
+    parse_fun_of(func, Some(table_type))
+}
+
+/// A function of a `#[starlark_module]` of globals.
+pub(crate) fn parse_fun(func: ItemFn) -> syn::Result<StarStmt> {
+    parse_fun_of(func, None)
+}
+
+/// `table_type` is the type of the table for a member of one, and `None` for a global.
+fn parse_fun_of(func: ItemFn, table_type: Option<&Type>) -> syn::Result<StarStmt> {
     parse_visibility(&func.vis)?;
 
     let sig_span = func.sig.span();
 
     let FnAttrs {
+        is_method,
         is_attribute,
-        as_type,
         speculative_exec_safe,
         docstring,
-        starlark_ty_custom_function,
-        special_builtin_function,
+        starlark_call_rule,
         attrs,
-    } = parse_fn_attrs(func.span(), func.attrs)?;
+    } = parse_fn_attrs(func.attrs)?;
+
+    match table_type {
+        None => {
+            if is_method {
+                return Err(syn::Error::new(
+                    sig_span,
+                    "`#[starlark(method)]` marks a method of a `#[starlark_methods]` table or of \
+                     a `#[starlark_value]` block; a `#[starlark_module]` holds globals",
+                ));
+            }
+        }
+        Some(_) => {
+            if is_method == is_attribute {
+                return Err(syn::Error::new(
+                    sig_span,
+                    "a member is marked `#[starlark(method)]` or `#[starlark(attribute)]`",
+                ));
+            }
+        }
+    }
 
     let has_v = parse_fn_generics(&func.sig.generics)?;
 
@@ -332,7 +360,7 @@ pub(crate) fn parse_fun(func: ItemFn, module_kind: ModuleKind) -> syn::Result<St
     let mut args: Option<RegularParams> = None;
     for (i, arg) in func.sig.inputs.into_iter().enumerate() {
         let span = arg.span();
-        let parsed_arg = parse_arg(arg, has_v, seen_star, module_kind, i)?;
+        let parsed_arg = parse_arg(arg, has_v, seen_star, table_type, i)?;
         match parsed_arg {
             StarArgOrSpecial::Heap(special) => {
                 if heap.is_some() {
@@ -375,19 +403,8 @@ pub(crate) fn parse_fun(func: ItemFn, module_kind: ModuleKind) -> syn::Result<St
                     return Err(syn::Error::new(span, "Duplicate `&Arguments` parameter"));
                 }
             },
-            StarArgOrSpecial::This(this_param) => {
-                let expecting_this = module_kind == ModuleKind::Methods && i == 0;
-                if !expecting_this {
-                    return Err(syn::Error::new(
-                        span,
-                        "Receiver parameter can be only first",
-                    ));
-                }
-                if this.is_some() {
-                    return Err(syn::Error::new(span, "Repeated `this` parameter"));
-                }
-                this = Some(this_param);
-            }
+            // Only the first parameter is parsed as a receiver.
+            StarArgOrSpecial::This(this_param) => this = Some(this_param),
         }
     }
 
@@ -418,10 +435,17 @@ pub(crate) fn parse_fun(func: ItemFn, module_kind: ModuleKind) -> syn::Result<St
                 "Attribute function must have `this` as the only parameter",
             ));
         };
-        if starlark_ty_custom_function.is_some() {
+        if starlark_call_rule.is_some() {
             return Err(syn::Error::new(
                 sig_span,
-                "Attribute function cannot types are not implemented",
+                "An attribute cannot have a `call_rule`",
+            ));
+        }
+        if speculative_exec_safe {
+            return Err(syn::Error::new(
+                sig_span,
+                "`speculative_exec_safe` says nothing on an attribute: an attribute is not read \
+                 at compile time",
             ));
         }
         Ok(StarStmt::Attr(StarAttr {
@@ -430,12 +454,11 @@ pub(crate) fn parse_fun(func: ItemFn, module_kind: ModuleKind) -> syn::Result<St
             heap,
             attrs,
             return_type,
-            speculative_exec_safe,
             body: *func.block,
             docstring,
         }))
     } else {
-        let is_method = module_kind == ModuleKind::Methods;
+        let is_method = table_type.is_some();
         if is_method && this.is_none() {
             return Err(syn::Error::new(
                 sig_span,
@@ -443,10 +466,10 @@ pub(crate) fn parse_fun(func: ItemFn, module_kind: ModuleKind) -> syn::Result<St
             ));
         }
 
-        if is_method && starlark_ty_custom_function.is_some() {
+        if is_method && starlark_call_rule.is_some() {
             return Err(syn::Error::new(
                 sig_span,
-                "Custom types are not implemented for methods",
+                "A method cannot have a `call_rule`",
             ));
         }
 
@@ -458,15 +481,13 @@ pub(crate) fn parse_fun(func: ItemFn, module_kind: ModuleKind) -> syn::Result<St
 
         let fun = StarFun {
             name: func.sig.ident,
-            as_type,
             attrs,
             this,
             args,
             heap,
             eval,
             return_type,
-            starlark_ty_custom_function,
-            special_builtin_function,
+            starlark_call_rule,
             speculative_exec_safe,
             body: *func.block,
             source,
@@ -497,7 +518,7 @@ fn resolve_args(args: &mut [StarArg]) -> syn::Result<StarFunSource> {
                 }
                 x.source = StarArgSource::Kwargs;
                 kwargs = true;
-            } else if optional == 0 && x.default.is_none() && !x.is_option() {
+            } else if optional == 0 && x.default.is_none() {
                 x.source = StarArgSource::Required(required);
                 required += 1;
             } else {
@@ -644,7 +665,11 @@ fn is_heap(param: &SimpleParam, attrs: &FnParamAttrs) -> syn::Result<Option<Spec
     }
 }
 
-fn parse_this_param(param: &SimpleParam, attrs: &FnParamAttrs) -> syn::Result<ThisParam> {
+fn parse_this_param(
+    param: &SimpleParam,
+    attrs: &FnParamAttrs,
+    table_type: &Type,
+) -> syn::Result<ThisParam> {
     let FnParamAttrs {
         default,
         this,
@@ -672,6 +697,7 @@ fn parse_this_param(param: &SimpleParam, attrs: &FnParamAttrs) -> syn::Result<Th
 
     Ok(ThisParam {
         param: param.clone(),
+        table_type: table_type.clone(),
     })
 }
 
@@ -706,10 +732,12 @@ fn parse_arg(
     x: FnArg,
     has_v: bool,
     seen_star: bool,
-    module_kind: ModuleKind,
+    table_type: Option<&Type>,
     param_index: usize,
 ) -> syn::Result<StarArgOrSpecial> {
-    let this = module_kind == ModuleKind::Methods && param_index == 0;
+    // The first parameter of a member is its receiver.
+    let this_of = table_type.filter(|_| param_index == 0);
+    let this = this_of.is_some();
 
     let span = x.span();
 
@@ -742,10 +770,11 @@ fn parse_arg(
         },
     }
 
-    if this {
+    if let Some(table_type) = this_of {
         return Ok(StarArgOrSpecial::This(parse_this_param(
             &param,
             &param_attrs,
+            table_type,
         )?));
     } else {
         if param_attrs.this {

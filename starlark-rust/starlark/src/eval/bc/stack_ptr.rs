@@ -24,7 +24,6 @@ use starlark_derive::StarlarkPagable;
 use starlark_derive::StarlarkPagableViaPagable;
 
 use crate as starlark;
-use crate::register_starlark_any;
 
 /// Index of the slot in the function frame.
 /// This can be both a local variable or a temporary.
@@ -224,5 +223,3 @@ impl BcSlotOut {
         self.0
     }
 }
-
-register_starlark_any!(BcSlotOut);

@@ -35,6 +35,7 @@ mod fbcode {
     use crate::EventSinkStats;
     use crate::EventSinkWithStats;
 
+    #[allow(clippy::empty_enums)]
     pub enum RemoteEventSink {}
 
     impl RemoteEventSink {

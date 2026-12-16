@@ -57,6 +57,9 @@ With `--git`, it also adds:
   ignore = .git
 ```
 
+[Setting Up a New Project](../getting_started/new_project.md) goes through
+this file section by section.
+
 The cells and aliases are what the prelude expects to find; the `none` cell
 exists only so that the prelude's references to Meta-internal cells resolve to
 an empty cell. `[build] execution_platforms` is what the
@@ -140,7 +143,7 @@ line; the one exception is a section header, where ` #` (a space followed by
 Buck2 does not define a list syntax; a value is a single string, and each key
 that holds a list splits it in its own way. Most of the keys that Buck2 itself
 reads as lists are comma-separated, and for most of those a space after a comma
-becomes part of the next item: write `BUCK.v2,BUCK`, not `BUCK.v2, BUCK`.
+becomes part of the next item: write `TARGETS,BUCK`, not `TARGETS, BUCK`.
 `[parser] target_platform_detector_spec`, shown above, is separated by
 whitespace instead. Keys read by Starlark code with `read_config` get the whole
 string and split it however they like; the prelude's keys are mostly
@@ -409,7 +412,7 @@ this section.
 
 ## [cell_aliases]
 
-Defines additional names for cells, so that `fbcode//foo:bar` below refers to
+Defines additional names for cells, so that `app//foo:bar` below refers to
 the same cell as `root//foo:bar`. The target of an alias is a name from
 `[cells]`. The root cell's aliases are available in every cell; another cell's
 `[cell_aliases]` add to them, and override them, for the build files in that
@@ -417,7 +420,7 @@ cell.
 
 ```ini
 [cell_aliases]
-    fbcode = root
+    app = root
 ```
 
 `[repository_aliases]` is additionally supported as a deprecated alternative

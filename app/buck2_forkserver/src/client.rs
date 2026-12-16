@@ -18,6 +18,7 @@ use buck2_core::tag_error;
 use buck2_error::BuckErrorContext;
 use buck2_execute_local::CommandResult;
 use buck2_execute_local::decode_command_event_stream;
+use buck2_grpc::take_error_tags;
 use buck2_resource_control::ActionFreezeEvent;
 use buck2_resource_control::ActionFreezeEventReceiver;
 use dupe::Dupe;
@@ -125,6 +126,10 @@ impl ForkserverClient {
             .clone()
             .run(stream)
             .await
+            .map_err(|mut status| {
+                let tags = take_error_tags(&mut status);
+                buck2_error::Error::from(status).tag(tags)
+            })
             .buck_error_context("Error dispatching command to Forkserver")?
             .into_inner();
         let stream = decode_event_stream(stream);

@@ -8,8 +8,7 @@
  * above-listed licenses.
  */
 
-@file:SuppressWarnings("PackageLocationMismatch")
-@file:Suppress("OPT_IN_USAGE_ERROR")
+@file:Suppress("PackageLocationMismatch", "OPT_IN_USAGE_ERROR")
 @file:OptIn(
     com.facebook.DeprecatedForRemovalCompilerApiCompat::class,
     com.facebook.DirectDeclarationsAccessCompat::class,
@@ -18,6 +17,7 @@
 package com.facebook
 
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.isStub
+import java.util.IdentityHashMap
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
@@ -50,7 +50,10 @@ internal class NonAbiDeclarationsStrippingIrExtension(
     private val sourceFiles: List<KtFile>,
     private val repairLog: AbiGenRepairLog,
     private val keptInlineBodies: Set<IrSimpleFunction>,
+    private val onMustKeepComputed: (Set<String>) -> Unit = {},
 ) : IrGenerationExtension {
+
+  private val shouldStripAnnotationCache = IdentityHashMap<IrClass, Boolean>()
 
   private companion object {
     // ACC_SYNTHETIC (ClassCodegen, FunctionCodegen), ACC_STRICT and ACC_SYNCHRONIZED
@@ -66,48 +69,39 @@ internal class NonAbiDeclarationsStrippingIrExtension(
 
   private fun shouldStripAnnotation(annotation: IrConstructorCall): Boolean {
     val annotationClass = annotation.symbol.owner.parent as? IrClass ?: return false
-    val annotationFqName = annotationClass.kotlinFqName.asString()
+    return shouldStripAnnotationCache.getOrPut(annotationClass) {
+      val annotationFqName = annotationClass.kotlinFqName.asString()
 
-    // Keep @Throws annotation in IR to generate bytecode throws clause for Java interop.
-    // The JVM backend (FunctionCodegen.getThrownExceptions) reads @Throws from IR annotations
-    // to generate the method's throws clause. If we strip it here, Java code cannot catch
-    // checked exceptions because the throws clause won't be in bytecode.
-    // Note: K2 JVM backend writes @Throws to both throws clause AND RuntimeInvisibleAnnotations.
-    // We strip it from RuntimeInvisibleAnnotations via bytecode post-processing (see
-    // ThrowsAnnotationStripper) to match K1 behavior and prevent Safe Kotlin errors.
-    if (annotationFqName == "kotlin.jvm.Throws" || annotationFqName == "kotlin.Throws") {
-      return false
-    }
-
-    // Keep @Transient and @Volatile in IR: the JVM backend (ClassCodegen.computeFieldFlags)
-    // derives ACC_TRANSIENT/ACC_VOLATILE from these IR annotations. The retention-based strip
-    // below cannot be trusted for them: deserialized stdlib annotation classes (origin
-    // IR_EXTERNAL_DECLARATION_STUB) report @Retention(SOURCE) for kotlin.jvm.Transient, so the
-    // SOURCE check misfires and the field loses its flag (location-style compare failure:
-    // access 1 vs 129). Proven by fixture compare/parcelableTransient.
-    if (annotationFqName == "kotlin.jvm.Transient" || annotationFqName == "kotlin.jvm.Volatile") {
-      return false
-    }
-
-    // Keep SOURCE-retention annotations that the JVM backend reads to shape bytecode; the
-    // retention strip below would otherwise change the emitted ABI.
-    if (annotationFqName in BACKEND_READ_SOURCE_ANNOTATIONS) {
-      return false
-    }
-
-    // Strip SOURCE retention annotations (not needed in ABI)
-    for (retentionAnnotation in annotationClass.annotations) {
-      val retentionClass = retentionAnnotation.symbol.owner.parent as? IrClass ?: continue
-      if (retentionClass.kotlinFqName.asString() == "kotlin.annotation.Retention") {
-        if (retentionAnnotation.valueArgumentsCount > 0) {
-          val arg = retentionAnnotation.getValueArgument(0)
-          if (arg is IrGetEnumValue && arg.symbol.owner.name.asString() == "SOURCE") {
-            return true
-          }
-        }
+      // Keep @Throws annotation in IR to generate bytecode throws clause for Java interop.
+      // The JVM backend (FunctionCodegen.getThrownExceptions) reads @Throws from IR annotations
+      // to generate the method's throws clause. If we strip it here, Java code cannot catch
+      // checked exceptions because the throws clause won't be in bytecode.
+      // Note: K2 JVM backend writes @Throws to both throws clause AND RuntimeInvisibleAnnotations.
+      // We strip it from RuntimeInvisibleAnnotations via bytecode post-processing (see
+      // ThrowsAnnotationStripper) to match K1 behavior and prevent Safe Kotlin errors.
+      if (annotationFqName == "kotlin.jvm.Throws" || annotationFqName == "kotlin.Throws") {
+        return@getOrPut false
       }
+
+      // Keep @Transient and @Volatile in IR: the JVM backend (ClassCodegen.computeFieldFlags)
+      // derives ACC_TRANSIENT/ACC_VOLATILE from these IR annotations. The retention-based strip
+      // below cannot be trusted for them: deserialized stdlib annotation classes (origin
+      // IR_EXTERNAL_DECLARATION_STUB) report @Retention(SOURCE) for kotlin.jvm.Transient, so the
+      // SOURCE check misfires and the field loses its flag (location-style compare failure:
+      // access 1 vs 129). Proven by fixture compare/parcelableTransient.
+      if (annotationFqName == "kotlin.jvm.Transient" || annotationFqName == "kotlin.jvm.Volatile") {
+        return@getOrPut false
+      }
+
+      // Keep SOURCE-retention annotations that the JVM backend reads to shape bytecode; the
+      // retention strip below would otherwise change the emitted ABI.
+      if (annotationFqName in BACKEND_READ_SOURCE_ANNOTATIONS) {
+        return@getOrPut false
+      }
+
+      // Strip SOURCE retention annotations (not needed in ABI)
+      annotation.hasSourceRetention()
     }
-    return false
   }
 
   // Check if an annotation contains error types in its arguments.
@@ -173,39 +167,73 @@ internal class NonAbiDeclarationsStrippingIrExtension(
           }
 
           override fun visitClass(declaration: IrClass) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            }
             super.visitClass(declaration)
           }
 
           override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            }
             declaration.valueParameters.forEach { param ->
-              param.annotations =
-                  param.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+              if (param.annotations.isNotEmpty()) {
+                param.annotations =
+                    param.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+              }
             }
             super.visitSimpleFunction(declaration)
           }
 
           override fun visitField(declaration: IrField) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            }
             super.visitField(declaration)
           }
 
           override fun visitProperty(declaration: IrProperty) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  if (declaration.origin == IrDeclarationOrigin.DELEGATED_MEMBER) {
+                    // A property delegated with `by` gets no annotations in the full compile:
+                    // fir2ir
+                    // drops them when it generates its accessor bodies
+                    // (Fir2IrDelegatedMembersGenerationStrategy.generateDelegatedPropertyBody),
+                    // which
+                    // it skips under SKIP_BODIES. The backend would otherwise write a
+                    // `$annotations`
+                    // method.
+                    emptyList()
+                  } else {
+                    // The JVM backend writes a `get<Name>$annotations` holder for every property
+                    // that has annotations left in IR (JvmPropertiesLowering), and codegen leaves
+                    // the
+                    // SOURCE ones out of the class file: a property annotated only with `@Suppress`
+                    // gets an empty holder in the full compile. Keep its SOURCE annotations so the
+                    // ABI has it too.
+                    declaration.annotations
+                        .filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+                        .ifEmpty { declaration.annotations.filter { !hasErrorType(it) } }
+                  }
+            }
             super.visitProperty(declaration)
           }
 
           override fun visitConstructor(declaration: IrConstructor) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            }
             declaration.valueParameters.forEach { param ->
-              param.annotations =
-                  param.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+              if (param.annotations.isNotEmpty()) {
+                param.annotations =
+                    param.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+              }
             }
             super.visitConstructor(declaration)
           }
@@ -243,6 +271,8 @@ internal class NonAbiDeclarationsStrippingIrExtension(
     // the annotation class's @Retention policy.
     stripSourceRetentionAnnotations(moduleFragment)
 
+    val mustKeepPrivateClassNames = collectMustKeepPrivateClassNames(moduleFragment)
+    onMustKeepComputed(mustKeepPrivateClassNames)
     moduleFragment.transform(
         NonAbiDeclarationsStrippingIrVisitor(
             pluginContext.irFactory,
@@ -250,7 +280,8 @@ internal class NonAbiDeclarationsStrippingIrExtension(
             pluginContext,
             repairLog,
             keptInlineBodies,
-            collectMustKeepPrivateClassNames(moduleFragment),
+            mustKeepPrivateClassNames,
+            dependenciesOfKeptInlineBodies(keptInlineBodies),
         ),
         null,
     )
@@ -265,6 +296,7 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     private val repairLog: AbiGenRepairLog,
     private val keptInlineBodies: Set<IrSimpleFunction>,
     private val mustKeepPrivateClassNames: Set<String>,
+    private val inlineBodyDependencies: KeptInlineBodyDependencies,
 ) : IrElementTransformerVoidCompat() {
 
   override fun visitFile(declaration: IrFile): IrFile {
@@ -284,12 +316,10 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     // dangle. Internal supertypes are kept because source-only ABI is consumed within the same
     // module, where internal types are accessible. Stripping them would cause Java consumers
     // to see "incompatible types" errors when a public class implements an internal interface.
-    // Members materialize from a wider set (areMembersAbsentFromAbi): a kept private interface
-    // stays a supertype, but the shell the ABI keeps carries none of its members.
     val supertypesWithoutAbiMembers =
         declaration.superTypes.filter { superType ->
           val superClass = superType.classOrNull?.owner ?: return@filter false
-          areMembersAbsentFromAbi(superClass)
+          isClassAbsentFromAbi(superClass)
         }
 
     declaration.superTypes =
@@ -318,19 +348,20 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
   // override the parent enum class's abstract methods (which themselves implement
   // a stripped private interface).
   private fun convertPublicFakeOverridesOfNonPublicMethods(irClass: IrClass) {
-    for (decl in irClass.declarations) {
+    // Snapshot: materialization may remove the declaration from the class (private
+    // implementers), which must not mutate the list under iteration.
+    for (decl in irClass.declarations.toList()) {
       if (decl !is IrSimpleFunction) continue
       if (!decl.isFakeOverride) continue
       if (!decl.visibility.isPublicAPI) continue
 
-      // Materialize only when the ABI drops the declaring class's members: the class is gone, or
-      // it is a kept private interface shell. If the class survives with its members -- any
-      // nested private class does -- the fake override still resolves, and emitting a body here
-      // would add a method the library jar does not have.
+      // Materialize only when the ABI drops the declaring class. If the class survives -- a kept
+      // private interface does, with its members -- the fake override still resolves, and
+      // emitting a body here would add a method the library jar does not have.
       val shouldMaterialize =
           decl.overriddenSymbols.any { overriddenSymbol ->
             val overriddenParent = overriddenSymbol.owner.parent as? IrClass
-            overriddenParent != null && areMembersAbsentFromAbi(overriddenParent)
+            overriddenParent != null && isClassAbsentFromAbi(overriddenParent)
           }
 
       if (shouldMaterialize) {
@@ -382,6 +413,16 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     // them would add methods the library jar does not have (and consumers flag the
     // mismatch). Leave the fake, which the backend skips as in the class ABI.
     if (decl.isAnyMethod()) return
+    // An effectively-private implementer (private, local, or nested in a private class)
+    // must never gain a materialized method: kotlinc emits nothing here. Leaving the
+    // fake in place is not enough — its super-implementation was abstracted with the
+    // shell, and the backend emits the orphaned fake. Remove it: the nest keeps the
+    // supertype edge and nothing else (T300416948).
+    val implementer = decl.parent as? IrClass
+    if (implementer != null && isClassEffectivelyPrivate(implementer)) {
+      implementer.declarations.remove(decl)
+      return
+    }
     decl.isFakeOverride = false
     // Keep the FIR modality: forcing FINAL breaks subclasses of open classes.
     decl.origin = IrDeclarationOrigin.DEFINED
@@ -397,7 +438,9 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
       irClass: IrClass,
       signatures: Set<MethodSignature>,
   ) {
-    for (decl in irClass.declarations) {
+    // Snapshot: materialization may remove the declaration from the class (private
+    // implementers), which must not mutate the list under iteration.
+    for (decl in irClass.declarations.toList()) {
       if (decl !is IrSimpleFunction) continue
       if (!decl.isFakeOverride) continue
       if (!decl.visibility.isPublicAPI) continue
@@ -427,24 +470,20 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     }
   }
 
-  // True when implementers must materialize fake overrides of this class's members: the class is
-  // absent from the ABI, or it is an interface under a private top-level class. A kept private
-  // interface stays a supertype, but the shell the ABI keeps carries none of its members.
-  private fun areMembersAbsentFromAbi(irClass: IrClass): Boolean {
-    if (isClassAbsentFromAbi(irClass)) {
-      return true
+  // True when no consumer can reference this class: it is private or local itself, or nested
+  // in a class that is. Unlike [isClassAbsentFromAbi] this ignores must-keep membership: a
+  // must-keep shell stays in the jar, but its private visibility still hides it (and anything
+  // nested in it) from consumers, so a materialized method on it would be a phantom no
+  // consumer resolves and no comparison sees.
+  private fun isClassEffectivelyPrivate(irClass: IrClass): Boolean {
+    var current: IrClass? = irClass
+    while (current != null) {
+      // Enum entries are transparent: their overrides stay reachable through the enum
+      // type, so they inherit the enum's effective visibility.
+      if (current.kind != ClassKind.ENUM_ENTRY && current.isPrivateOrLocal()) return true
+      current = current.parent as? IrClass
     }
-    if (irClass.kind != ClassKind.INTERFACE) {
-      return false
-    }
-    var current: IrClass = irClass
-    while (true) {
-      val outer = current.parent as? IrClass
-      if (outer == null) {
-        return current.visibility == DescriptorVisibilities.PRIVATE
-      }
-      current = outer
-    }
+    return false
   }
 
   override fun visitField(declaration: IrField): IrStatement {
@@ -614,13 +653,15 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     // drops them (keeping the shell); effective visibility drops them here too. Value,
     // enum, enum-entry and annotation classes keep the old behavior: backend lowerings
     // read their members (value-class lowering crashes once its fake-override equals is
-    // gone), and enum-entry overrides stay reachable through the enum type.
+    // gone), and enum-entry overrides stay reachable through the enum type. Interfaces keep
+    // their members too, as in the class ABI: implementers inherit them from the interface.
     val ownerIsPrivateNestedClass =
         this is IrClass &&
             parent is IrClass &&
             (visibility == DescriptorVisibilities.PRIVATE ||
                 visibility == DescriptorVisibilities.LOCAL) &&
             inlineClassRepresentation == null &&
+            kind != ClassKind.INTERFACE &&
             kind != ClassKind.ENUM_CLASS &&
             kind != ClassKind.ENUM_ENTRY &&
             kind != ClassKind.ANNOTATION_CLASS
@@ -630,7 +671,7 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     // class: its members are unreachable through the private owner, and keeping them leaks
     // `error/NonExistentClass` references into the ABI when their types don't resolve on
     // the ABI classpath. Nested classes still survive via the nested-class rule above, so
-    // the shell and its nests stay while the members go.
+    // the shell and its nests stay while the members go. Interfaces are exempt, as above.
     val ownerIsKeptPrivateShell =
         this is IrClass &&
             parent !is IrClass &&
@@ -638,6 +679,7 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
                 visibility == DescriptorVisibilities.LOCAL) &&
             isMustKeepPrivateClass() &&
             inlineClassRepresentation == null &&
+            kind != ClassKind.INTERFACE &&
             kind != ClassKind.ENUM_CLASS &&
             kind != ClassKind.ENUM_ENTRY &&
             kind != ClassKind.ANNOTATION_CLASS
@@ -685,17 +727,24 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
         return@removeAll true
       }
 
-      // A must-keep private class (named by kept sealed metadata or annotation literals) stays as a
-      // stub.
-      if (declaration.isMustKeepPrivateClass()) return@removeAll false
+      // A kept inline body reaches it through a synthetic accessor in the file facade.
+      if (declaration in inlineBodyDependencies.privateFileMembers) return@removeAll false
+
+      // A private inline function whose body a kept inline body inlines: the backend compiles it
+      // from its place in the class.
+      if (declaration in keptInlineBodies) return@removeAll false
 
       // Remove private/local members only (NOT internal - K1 kept internal in ABI)
-      declaration.isPrivateOrLocal()
+      if (!declaration.isPrivateOrLocal()) return@removeAll false
+
+      // A must-keep private class (named by kept sealed metadata or annotation literals) stays as a
+      // stub.
+      !declaration.isMustKeepPrivateClass()
     }
   }
 
   private fun IrDeclaration.isMustKeepPrivateClass(): Boolean {
-    if (this !is IrClass) return false
+    if (this !is IrClass || mustKeepPrivateClassNames.isEmpty()) return false
     // A must-keep private class must stay (as a stub): dropping it breaks consumers.
     return mustKeepPrivateClassNames.contains(this.kotlinFqName.asString())
   }
@@ -799,22 +848,6 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
         }
       }
     }
-    // Members of a kept-but-dropped interface cannot carry implementations: the JVM
-    // backend moves interface bodies to DefaultImpls and crashes on the emptied
-    // method. Abstract them; no consumer can implement the private interface anyway.
-    val ownerClass = declaration.parent as? IrClass
-    if (
-        ownerClass != null &&
-            ownerClass.kind == ClassKind.INTERFACE &&
-            ownerClass.isPrivateOrLocal() &&
-            mustKeepPrivateClassNames.contains(ownerClass.kotlinFqName.asString()) &&
-            !declaration.isFakeOverride &&
-            declaration.modality != Modality.ABSTRACT
-    ) {
-      declaration.modality = Modality.ABSTRACT
-      declaration.body = null
-      return super.visitSimpleFunction(declaration)
-    }
     if (!declaration.origin.isSynthetic) {
       if (declaration.modality == Modality.ABSTRACT || declaration.isFakeOverride) {
         // Bodiless in the full compilation too. With a body, the backend emits members the library
@@ -834,6 +867,21 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
       }
       // handles default values in functions like fun foo(x: Int = Something.SomeValue)
       regenerateDefaultParameterValues(declaration)
+      val parentClass = declaration.parent as? IrClass
+      if (
+          declaration in inlineBodyDependencies.copyCallsWithOmittedArguments &&
+              parentClass?.isData == true &&
+              declaration.valueParameters.any { it.defaultValue == null } &&
+              parentClass.declarations.none {
+                it is IrSimpleFunction && it.name.asString() == "copy\$default"
+              }
+      ) {
+        declaration.valueParameters.forEach { parameter ->
+          if (parameter.defaultValue == null) {
+            generateDefaultExpressionBody(parameter.type)?.let { parameter.defaultValue = it }
+          }
+        }
+      }
     } else if (declaration.body?.containsErrorExpression() == true) {
       // Synthetic dispatchers -- most commonly the `<fn>$default` overload generated for a
       // function/data-class member with default parameters -- keep a when/IrErrorExpression
@@ -906,7 +954,8 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
               }
       if (!isBodyWellFormed) {
         declaration.body =
-            createSuperDelegatingConstructorBody(declaration) ?: irFactory.createBlockBody(-1, -1)
+            createSuperDelegatingConstructorBody(declaration)
+                ?: createUndelegatableConstructorBody(declaration)
       }
       return super.visitConstructor(declaration)
     }
@@ -926,10 +975,41 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
             createValueClassDelegatingConstructorBody(declaration)
                 ?: irFactory.createBlockBody(-1, -1)
           } else {
-            createSuperDelegatingConstructorBody(declaration) ?: irFactory.createBlockBody(-1, -1)
+            createSuperDelegatingConstructorBody(declaration)
+                ?: createUndelegatableConstructorBody(declaration)
           }
     }
     return super.visitConstructor(declaration)
+  }
+
+  /**
+   * The stub body of a constructor whose superclass has no constructor (see
+   * [AbiGenRepairLog.undelegatableConstructors]): a delegation to `kotlin.Any` with an instance
+   * initializer. An empty body would be a bare RETURN, or crash InnerClassesLowering for an inner
+   * class; this one is well formed for both.
+   */
+  private fun createUndelegatableConstructorBody(constructor: IrConstructor): IrBody {
+    val ownerClass = constructor.parentAsClass
+    val superClass =
+        ownerClass.superTypes.firstNotNullOfOrNull { superType ->
+          superType.classOrNull?.owner?.takeIf { it.kind == ClassKind.CLASS }
+        }
+    repairLog.recordUndelegatableConstructor(
+        ownerClass.kotlinFqName.asString(),
+        superClass?.kotlinFqName?.asString() ?: "kotlin.Any",
+    )
+    val anyConstructor = irBuiltins.anyClass.owner.constructors.first()
+    val delegatingCall =
+        DeclarationIrBuilder(pluginContext, constructor.symbol)
+            .irDelegatingConstructorCall(
+                anyConstructor,
+            )
+    return irFactory.createBlockBody(-1, -1).apply {
+      statements.add(delegatingCall)
+      statements.add(
+          IrInstanceInitializerCallImpl(-1, -1, ownerClass.symbol, irBuiltins.unitType),
+      )
+    }
   }
 
   /**

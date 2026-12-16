@@ -6,7 +6,10 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-GoVersion = record(minor = field(int), patch = field(int))
+GoVersion = record(minor = field(int), patch = field(int), devel = field(bool, False))
+
+def go_version_at_least(version: GoVersion | None, minor: int) -> bool:
+    return version != None and (version.devel or version.minor >= minor)
 
 GoDistrInfo = provider(
     # @unsorted-dict-items
@@ -80,9 +83,12 @@ def evaluate_cgo_enabled(cgo_enabled: bool, override_cgo_enabled: bool | None = 
 # - "1.20"
 # - "1.22rc1" (for pre-release versions)
 # - "1.22.1" (for patch versions)
-# - "unknown" or "devel" (for development purposes)
+# - "devel" (newer than any release) or "unknown" (no version)
 def parse_go_version(version: str) -> GoVersion | None:
-    if version == "unknown" or version == "devel":
+    if version == "devel":
+        # The packages driver passes the minor to go/types; zero leaves it unspecified.
+        return GoVersion(minor = 0, patch = 0, devel = True)
+    if version == "unknown":
         return None
 
     version_parts = version.split(".")

@@ -1,0 +1,17 @@
+[cells]
+  root = .
+
+[cell_aliases]
+  prelude = root
+
+[buildfile]
+  name = TARGETS.fixture
+
+[build]
+  execution_platforms = root//:local
+
+[buck2]
+  materializations = deferred
+  sqlite_materializer_state = true
+  sqlite_materializer_state_version = 0
+  sqlite_dep_file_state = true

@@ -67,6 +67,10 @@ class KStub(val pkg: String?, val name: String) {
 
   var abstract: Boolean = false
 
+  // An ANNOTATION that `@OptIn` or `@SubclassOptInRequired` names: it renders with
+  // `@RequiresOptIn`, as the marker it stands for is declared.
+  var requiresOptIn: Boolean = false
+
   // A final CLASS renders without `open` on the class and on its non-override members.
   var isFinal: Boolean = false
 

@@ -9,6 +9,7 @@
  */
 
 pub mod storage {
+    mod key_filter;
     pub mod sled;
     pub mod sqlite;
 }

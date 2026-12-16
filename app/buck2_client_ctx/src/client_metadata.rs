@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use std::ffi::OsString;
 use std::sync::LazyLock;
 
 use buck2_core::buck2_env;
@@ -123,15 +124,19 @@ pub fn legacy_client_id_from_config_flags<'a>(
     Some(id.to_owned())
 }
 
-pub fn parse_client_metadata(value: &str) -> buck2_error::Result<ClientMetadata> {
+/// Whether `key` is a client metadata key: a snake_case identifier.
+fn is_valid_key(key: &str) -> bool {
     const REGEX_TEXT: &str = "^[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*$";
     static REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(REGEX_TEXT).unwrap());
+    REGEX.is_match(key)
+}
 
+pub fn parse_client_metadata(value: &str) -> buck2_error::Result<ClientMetadata> {
     let (key, value) = value
         .split_once('=')
         .ok_or_else(|| ClientMetadataError::InvalidFormat(value.to_owned()))?;
 
-    if !REGEX.is_match(key) {
+    if !is_valid_key(key) {
         return Err(ClientMetadataError::InvalidKey(key.to_owned()).into());
     }
 
@@ -139,6 +144,56 @@ pub fn parse_client_metadata(value: &str) -> buck2_error::Result<ClientMetadata>
         key: key.to_owned(),
         value: value.to_owned(),
     })
+}
+
+/// Adds the client metadata that the `client_metadata.env_vars` setting takes from the environment
+/// to `metadatas`, the metadata from `BUCK2_CLIENT_METADATA`: for each `NAME=key` entry in
+/// `entries` whose variable is set to a non-blank value, `key=<value>`, in place of any entry with
+/// the same key. The last entry for a key wins, so `--client-metadata` flags, which come after
+/// these, still override them. A malformed entry, or a variable that is set but not UTF-8, is an
+/// error.
+pub fn add_env_var_metadata(
+    metadatas: &mut Vec<ClientMetadata>,
+    entries: &[String],
+) -> buck2_error::Result<()> {
+    // Read with `std::env::var_os`, not `buck2_env!`: the settings name the variables, so they
+    // are not in the registry behind `buck2 help-env`.
+    add_env_var_metadata_with(metadatas, entries, |name| std::env::var_os(name))
+}
+
+fn add_env_var_metadata_with(
+    metadatas: &mut Vec<ClientMetadata>,
+    entries: &[String],
+    var: impl Fn(&str) -> Option<OsString>,
+) -> buck2_error::Result<()> {
+    let added: Vec<ClientMetadata> = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .split_once('=')
+                .filter(|(name, key)| !name.is_empty() && is_valid_key(key))
+                .ok_or_else(|| ClientMetadataError::InvalidEnvVarsEntry(entry.clone()))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter_map(|(name, key)| Some((name, key, var(name)?)))
+        .map(|(name, key, value)| {
+            let value = value
+                .into_string()
+                .map_err(|_| ClientMetadataError::EnvVarNotUtf8(name.to_owned()))?;
+            Ok((key, value))
+        })
+        .collect::<Result<Vec<_>, ClientMetadataError>>()?
+        .into_iter()
+        .filter(|(_, value)| !value.trim().is_empty())
+        .map(|(key, value)| ClientMetadata {
+            key: key.to_owned(),
+            value,
+        })
+        .collect();
+    metadatas.retain(|metadata| added.iter().all(|added| added.key != metadata.key));
+    metadatas.extend(added);
+    Ok(())
 }
 
 #[derive(Debug, buck2_error::Error)]
@@ -153,10 +208,25 @@ pub enum ClientMetadataError {
         "Invalid client metadata key: `{0}`. Client metadata keys must be snake_case identifiers."
     )]
     InvalidKey(String),
+
+    #[error(
+        "Invalid `client_metadata.env_vars` entry: `{0}`. Entries must be `NAME=key` pairs, where `key` is a snake_case identifier."
+    )]
+    InvalidEnvVarsEntry(String),
+
+    #[error(
+        "Environment variable `{0}`, which the `client_metadata.env_vars` setting names, is not valid UTF-8."
+    )]
+    EnvVarNotUtf8(String),
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt;
+
     use super::*;
 
     #[test]
@@ -177,6 +247,53 @@ mod tests {
             key: key.to_owned(),
             value: value.to_owned(),
         }
+    }
+
+    #[test]
+    fn test_env_var_metadata_takes_set_non_blank_variables() -> buck2_error::Result<()> {
+        let var = |name: &str| match name {
+            "SESSION" => Some(OsString::from("s1")),
+            "BLANK" => Some(OsString::from(" ")),
+            _ => None,
+        };
+        let mut metadatas = vec![metadata("id", "agent"), metadata("session", "stale")];
+        add_env_var_metadata_with(
+            &mut metadatas,
+            &["SESSION=session", "BLANK=blank", "UNSET=unset"].map(str::to_owned),
+            var,
+        )?;
+        // `SESSION` replaces the `session` entry; the blank and unset variables add nothing.
+        assert_eq!(
+            metadatas,
+            [metadata("id", "agent"), metadata("session", "s1")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_env_var_metadata_rejects_invalid_entries() {
+        for entry in ["SESSION", "=session", "SESSION=Session", "SESSION=a=b"] {
+            assert!(
+                add_env_var_metadata_with(&mut Vec::new(), &[entry.to_owned()], |_| None).is_err(),
+                "`{entry}` should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_env_var_metadata_rejects_values_that_are_not_utf8() {
+        #[cfg(unix)]
+        let not_utf8 = OsString::from_vec(vec![0xff]);
+        #[cfg(windows)]
+        let not_utf8 = OsString::from_wide(&[0xd800]);
+        let result =
+            add_env_var_metadata_with(&mut Vec::new(), &["SESSION=session".to_owned()], |_| {
+                Some(not_utf8.clone())
+            });
+        assert!(
+            result.is_err(),
+            "a value that is not UTF-8 should be rejected"
+        );
     }
 
     #[test]

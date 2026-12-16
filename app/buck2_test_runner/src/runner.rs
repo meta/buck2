@@ -203,6 +203,7 @@ impl Buck2TestRunner {
                 executor_override,
                 RequiredLocalResources { resources: vec![] },
                 false,
+                None,
             )
             .await
     }

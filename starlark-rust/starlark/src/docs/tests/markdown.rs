@@ -37,17 +37,17 @@ use crate::docs::multipage::DocModuleInfo;
 use crate::docs::multipage::render_markdown_multipage;
 use crate::environment::Globals;
 use crate::environment::GlobalsBuilder;
-use crate::environment::Methods;
-use crate::environment::MethodsBuilder;
+use crate::values::Absent;
+use crate::values::EmptyList;
 use crate::values::Heap;
 use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::ValueOf;
-use crate::values::dict::DictType;
-use crate::values::list::ListType;
+use crate::values::dict::StarlarkDict;
+use crate::values::list::StarlarkList;
 use crate::values::none::NoneType;
 use crate::values::string::StarlarkStr;
-use crate::values::tuple::TupleType;
+use crate::values::tuple::StarlarkTuple;
 use crate::values::types::int::view::IntView;
 
 fn docs_golden_test(test_file_name: &str, doc: DocItem) -> String {
@@ -120,11 +120,35 @@ struct Magic;
 starlark_simple_value!(Magic);
 
 #[starlark_value(type = "magic")]
-impl<'v> StarlarkValue<'v> for Magic {}
+impl<'v> StarlarkValue<'v> for Magic {
+    /// A function with only positional arguments.
+    ///
+    /// And a slightly longer description. With some example code:
+    ///
+    /// ```python
+    /// Magic(1)
+    /// ```
+    ///
+    /// And some assertions:
+    ///
+    /// ```rust
+    /// # starlark::assert::all_true(r#"
+    /// 1 == 1
+    /// # "#);
+    /// ```
+    #[starlark(constructor)]
+    fn Magic(
+        #[starlark(require = pos)] a1: i32,
+        #[starlark(require = pos, default = Absent)] a2: Option<i32>,
+        #[starlark(require = pos, default = 1)] step: i32,
+    ) -> anyhow::Result<String> {
+        let _ = (a1, a2, step);
+        Ok("func3".to_owned())
+    }
+}
 
 /// These are where the module docs go
 #[starlark_module]
-#[starlark_types(Obj as Obj)]
 fn module(builder: &mut GlobalsBuilder) {
     const MAGIC: i32 = 42;
 
@@ -144,37 +168,14 @@ fn module(builder: &mut GlobalsBuilder) {
         Ok("func2".to_owned())
     }
 
-    /// A function with only positional arguments.
-    ///
-    /// And a slightly longer description. With some example code:
-    ///
-    /// ```python
-    /// Magic(1)
-    /// ```
-    ///
-    /// And some assertions:
-    ///
-    /// ```rust
-    /// # starlark::assert::all_true(r#"
-    /// 1 == 1
-    /// # "#);
-    /// ```
-    #[starlark(as_type = Magic)]
-    fn Magic(
-        #[starlark(require = pos)] a1: i32,
-        #[starlark(require = pos)] a2: Option<i32>,
-        #[starlark(require = pos, default = 1)] step: i32,
-    ) -> anyhow::Result<String> {
-        let _ = (a1, a2, step);
-        Ok("func3".to_owned())
-    }
-
     fn with_defaults<'v>(
-        #[starlark(default = ValueOf::empty_list())] explicit_default: ValueOf<
+        #[starlark(default = EmptyList)] explicit_default: ValueOf<
             'v,
-            ListType<StarlarkStr>,
+            StarlarkList<'v, StarlarkStr>,
         >,
-        hidden_default: Option<ValueOf<'v, ListType<StarlarkStr>>>,
+        #[starlark(default = Absent)] hidden_default: Option<
+            ValueOf<'v, StarlarkList<'v, StarlarkStr>>,
+        >,
         #[starlark(default = "my_default")] string_default: &str,
     ) -> anyhow::Result<NoneType> {
         let _unused = (explicit_default, hidden_default, string_default);
@@ -191,6 +192,9 @@ fn module(builder: &mut GlobalsBuilder) {
         let _unused = (a, b, c, undocumented);
         Ok(ValueOf::alloc(heap, Magic))
     }
+
+    builder.type_symbol::<Magic>();
+    builder.type_symbol_as::<Obj>("Obj");
 }
 
 #[starlark_module]
@@ -200,14 +204,14 @@ fn submodule(builder: &mut GlobalsBuilder) {
     }
 
     fn starlark_args<'v>(
-        #[starlark(args)] args: ValueOf<'v, TupleType<StarlarkStr>>,
+        #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v, StarlarkStr>>,
     ) -> anyhow::Result<NoneType> {
         let _ignore = args;
         Ok(NoneType)
     }
 
     fn starlark_kwargs<'v>(
-        #[starlark(kwargs)] kwargs: ValueOf<'v, DictType<StarlarkStr, IntView<'v>>>,
+        #[starlark(kwargs)] kwargs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, IntView<'v>>>,
     ) -> anyhow::Result<NoneType> {
         let _ignore = kwargs;
         Ok(NoneType)
@@ -238,26 +242,17 @@ struct Obj;
 
 starlark_simple_value!(Obj);
 
-starlark::methods_static!(OBJ_METHODS = object);
-
+/// These are where the module docs go
 #[starlark_value(type = "obj")]
 impl<'v> StarlarkValue<'v> for Obj {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(OBJ_METHODS.methods())
-    }
-}
-
-/// These are where the module docs go
-#[starlark_module]
-fn object(builder: &mut MethodsBuilder) {
     /// Docs for attr1
     #[starlark(attribute)]
-    fn attr1<'v>(this: Value<'v>) -> starlark::Result<String> {
+    fn attr1(this: &Obj) -> starlark::Result<String> {
         Ok("attr1".to_owned())
     }
 
     #[starlark(attribute)]
-    fn attr2<'v>(this: Value<'v>) -> starlark::Result<String> {
+    fn attr2(this: &Obj) -> starlark::Result<String> {
         Ok("attr2".to_owned())
     }
 
@@ -268,18 +263,21 @@ fn object(builder: &mut MethodsBuilder) {
     ///
     /// # Returns
     /// The string 'func1'
-    fn func1<'v>(this: Value<'v>, foo: &str) -> anyhow::Result<String> {
+    #[starlark(method)]
+    fn func1(this: &Obj, foo: &str) -> anyhow::Result<String> {
         let _ignore = (this, foo);
         Ok("func1".to_owned())
     }
 
-    fn func2<'v>(this: Value<'v>) -> anyhow::Result<String> {
+    #[starlark(method)]
+    fn func2(this: &Obj) -> anyhow::Result<String> {
         let _ = this;
         Ok("func2".to_owned())
     }
 
     /// Needs to be escaped when rendered in markdown.
-    fn __exported__<'v>(this: Value<'v>) -> anyhow::Result<NoneType> {
+    #[starlark(method)]
+    fn __exported__(this: &Obj) -> anyhow::Result<NoneType> {
         let _ = this;
         Ok(NoneType)
     }
@@ -292,6 +290,45 @@ fn golden_docs_starlark() {
         DocItem::Module(assert::pass_module(STARLARK_CODE).documentation()),
     );
     assert!(!res.contains("_do_not_export"));
+}
+
+const RECORD_AND_ENUM_CODE: &str = r#"
+"""
+A module that makes a record type and an enum type.
+"""
+
+IpAddress = record(host = str, port = field(int, 80))
+
+Color = enum("red", "green")
+
+def connect(to: IpAddress, color: Color) -> None:
+    pass
+"#;
+
+/// The pages of a module that makes a record type and an enum type.
+#[test]
+fn golden_docs_record_and_enum() {
+    let module = assert::pass_module(RECORD_AND_ENUM_CODE).documentation();
+    let pages = render_markdown_multipage(
+        vec![DocModuleInfo {
+            module: &module,
+            name: "module".to_owned(),
+            page_path: "".to_owned(),
+        }],
+        None,
+        false,
+    );
+    assert_eq!(
+        vec!["", "Color", "IpAddress"],
+        pages.keys().sorted().collect::<Vec<_>>()
+    );
+    for (path, page) in pages {
+        let path = if path.is_empty() { "module" } else { &path };
+        golden_test_template(
+            &format!("src/docs/tests/golden/record_and_enum/{path}.golden.md"),
+            &page,
+        );
+    }
 }
 
 #[test]

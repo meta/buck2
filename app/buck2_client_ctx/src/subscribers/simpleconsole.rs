@@ -765,7 +765,7 @@ where
                             None => Cow::Borrowed(""),
                         };
 
-                        let remaining = match roots.len() {
+                        let remaining = match self.observer.spans().roots_ongoing() - 1 {
                             0 => String::new(),
                             x => format!(", and {x} other actions"),
                         };

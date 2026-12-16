@@ -12,21 +12,21 @@ license.workspace = true
 
 [dependencies]
 allocative_derive.workspace = true
-anyhow = { version = "1.0.104", optional = true }
-bumpalo = { version = "3.20.3", optional = true }
+anyhow = { version = "1.0.105", optional = true }
+bumpalo = { version = "3.20.4", optional = true }
 compact_str = { version = "0.10.0", optional = true }
 ctor.workspace = true
 dashmap = { version = "6.2.1", optional = true }
 either = { version = "1.19.0", optional = true }
 futures = { version = "0.3.34", optional = true }
-hashbrown = { version = "0.17.1", optional = true }
+hashbrown = { version = "0.17.2", optional = true }
 indexmap = { version = "2.14.2", optional = true }
 jiff = { version = "1.0.2", optional = true }
 num-bigint = { version = "0.5.1", optional = true }
 once_cell = { version = "1.21.4", optional = true }
 parking_lot = { version = "0.13.0", optional = true }
 prost-types = { version = "0.14.4", optional = true, default-features = false }
-serde_json = { version = "1.0.154", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 slab = { version = "0.4.12", optional = true }
 smallvec = { version = "1.16.5", optional = true }
 sorted_vector_map = { version = "0.2.1", optional = true }
@@ -166,7 +166,6 @@ wrong_self_convention = { level = "allow", priority = -2 }
 bare_trait_objects = { level = "warn", priority = -2 }
 dangling_pointers_from_temporaries = { level = "deny", priority = -2 }
 dead_code = { level = "warn" }
-dependency_on_unit_never_type_fallback = { level = "deny", priority = -2 }
 ellipsis_inclusive_range_patterns = { level = "warn", priority = -2 }
 incomplete_features = { level = "deny", priority = -2 }
 let_underscore_drop = { level = "warn" }

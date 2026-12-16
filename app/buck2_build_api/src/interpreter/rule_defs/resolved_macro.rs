@@ -24,8 +24,6 @@ use either::Either;
 use mini_vec::MiniBoxSlice;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::Methods;
-use starlark::environment::MethodsBuilder;
 use starlark::starlark_complex_value;
 use starlark::values::Freeze;
 use starlark::values::FrozenValueTyped;
@@ -33,7 +31,6 @@ use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
-use starlark::values::ValueTyped;
 use starlark::values::starlark_value;
 
 use crate::artifact_groups::ArtifactGroup;
@@ -316,32 +313,22 @@ impl<'v> CommandLineArgLike<'v> for ResolvedStringWithMacros<'v> {
     }
 }
 
-starlark::methods_static!(
-    RESOLVED_STRING_WITH_MACROS_METHODS = resolved_string_with_macros_methods
-);
-
 #[starlark_value(type = "ResolvedStringWithMacros")]
 impl<'v> StarlarkValue<'v> for ResolvedStringWithMacros<'v> {
-    fn get_methods() -> Option<&'static Methods> {
-        Some(RESOLVED_STRING_WITH_MACROS_METHODS.methods())
-    }
-
-    fn equals(&self, other: Either<&Self, &str>) -> bool {
+    fn equals(this: &Self, other: Either<&Self, &str>) -> bool {
         match other {
-            Either::Left(other) => *self == *other,
-            Either::Right(s) => self.downcast_str() == Some(s),
+            Either::Left(other) => *this == *other,
+            Either::Right(s) => this.downcast_str() == Some(s),
         }
     }
 
     #[starlark(implements = StarlarkCmdArgsLike)]
-    fn cmd_args_like(this: ValueTyped<'v, Self>) -> &'v dyn CommandLineArgLike<'v> {
-        this.as_ref()
+    fn cmd_args_like(this: &Self) -> &'v dyn CommandLineArgLike<'v> {
+        this
     }
-}
 
-#[starlark_module]
-fn resolved_string_with_macros_methods(builder: &mut MethodsBuilder) {
-    fn startswith<'v>(
+    #[starlark(method)]
+    fn startswith(
         this: &ResolvedStringWithMacros<'v>,
         #[starlark(require = pos)] prefix: &str,
     ) -> starlark::Result<bool> {
@@ -352,11 +339,9 @@ fn resolved_string_with_macros_methods(builder: &mut MethodsBuilder) {
     }
 }
 
-#[starlark_module]
-#[starlark_types(
-    ResolvedStringWithMacros<'static> as ResolvedStringWithMacros
-)]
-pub(crate) fn register_string_with_macros(globals: &mut GlobalsBuilder) {}
+pub(crate) fn register_string_with_macros(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<ResolvedStringWithMacros>();
+}
 
 #[cfg(test)]
 mod tests {

@@ -367,6 +367,42 @@ fn test_chunk_index_lookup_is_correct_and_fast() {
     );
 }
 
+/// A thread asks the chunks its last lookups found before it asks the index. It must not ask
+/// one that the index no longer holds.
+#[test]
+fn test_lookup_misses_once_the_heap_of_the_last_lookup_is_gone() {
+    let mut heaps = build_synthetic_heaps(2, 32);
+
+    let state = Arc::new(StarlarkSerState::new());
+    for (heap_ref, _, _) in &heaps {
+        state
+            .ensure_chunk_index_registered(heap_ref.heap_arc())
+            .expect("register chunk index");
+    }
+
+    let (heap_ref, heap_id, ptrs) = heaps.remove(0);
+    assert_eq!(state.lookup_ptr(ptrs[0]), Some((heap_id, 0)));
+    drop(heap_ref);
+    assert_eq!(state.lookup_ptr(ptrs[0]), None);
+}
+
+/// Nor may it ask one that another state's index holds.
+#[test]
+fn test_lookup_misses_in_a_state_other_than_the_one_of_the_last_lookup() {
+    let heaps = build_synthetic_heaps(1, 32);
+    let (heap_ref, heap_id, ptrs) = &heaps[0];
+
+    let state = Arc::new(StarlarkSerState::new());
+    state
+        .ensure_chunk_index_registered(heap_ref.heap_arc())
+        .expect("register chunk index");
+    assert_eq!(state.lookup_ptr(ptrs[0]), Some((*heap_id, 0)));
+
+    let other_state = Arc::new(StarlarkSerState::new());
+    assert_eq!(other_state.lookup_ptr(ptrs[0]), None);
+    assert_eq!(state.lookup_ptr(ptrs[1]), Some((*heap_id, 1)));
+}
+
 #[test]
 fn test_lookup_misses_when_ptr_not_in_any_chunk() {
     let heaps = build_synthetic_heaps(4, 32);

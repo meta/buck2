@@ -8,16 +8,23 @@
 FROM ubuntu:20.04
 
 ARG DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install --assume-yes --no-install-recommends \
-    ca-certificates \
-    g++ \
-    g++-aarch64-linux-gnu \
-    g++-riscv64-linux-gnu \
-    libc6-dev \
-    libc6-dev-arm64-cross \
-    libc6-dev-riscv64-cross \
-    make \
-    pkg-config \
+# `apt-get update` can exit 0 when it cannot reach the mirrors, which happens
+# for minutes at a time, and the install then finds no package.
+RUN for attempt in 1 2 3 4 5; do \
+        apt-get update && apt-get install --assume-yes --no-install-recommends \
+            ca-certificates \
+            g++ \
+            g++-aarch64-linux-gnu \
+            g++-riscv64-linux-gnu \
+            libc6-dev \
+            libc6-dev-arm64-cross \
+            libc6-dev-riscv64-cross \
+            make \
+            pkg-config \
+        && break; \
+        if [ "$attempt" = 5 ]; then exit 1; fi; \
+        sleep 60; \
+    done \
     && rm -rf /var/lib/apt/lists/*
 
 # Ubuntu 20.04's binutils (2.34) rejects the RISC-V ISA attributes current

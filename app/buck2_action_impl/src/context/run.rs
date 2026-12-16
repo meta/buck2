@@ -31,7 +31,7 @@ use buck2_build_api::interpreter::rule_defs::command_executor_config::parse_meta
 use buck2_build_api::interpreter::rule_defs::context::AnalysisActions;
 use buck2_build_api::interpreter::rule_defs::provider::builtin::run_info::RunInfo;
 use buck2_build_api::interpreter::rule_defs::provider::builtin::worker_run_info::WorkerRunInfo;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
 use buck2_core::execution_types::executor_config::ReGangWorker;
 use buck2_core::execution_types::executor_config::RemoteExecutorDependency;
@@ -47,15 +47,16 @@ use either::Either;
 use host_sharing::WeightClass;
 use host_sharing::WeightPercentage;
 use mini_vec::MiniBoxSlice;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::MemberTable;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
+use starlark::starlark_methods;
+use starlark::values::EmptyDict;
+use starlark::values::EmptyList;
 use starlark::values::StringValue;
 use starlark::values::ValueOf;
-use starlark::values::dict::DictRef;
-use starlark::values::dict::DictType;
-use starlark::values::list::ListType;
-use starlark::values::list_or_tuple::ListOrTupleType;
+use starlark::values::dict::StarlarkDict;
+use starlark::values::list::StarlarkList;
+use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
@@ -125,8 +126,8 @@ pub(crate) enum RunActionError {
     ExpectEligibleForDedupeWithIneligibleInput { input: ArtifactGroup },
 }
 
-#[starlark_module]
-pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
+#[starlark_methods]
+pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
     /// Run a command to produce one or more artifacts.
     ///
     /// * `arguments`: must be of type `cmd_args`, or a type convertible to such (such as a list of
@@ -140,7 +141,7 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
     ///   build that might be present on a disk; in which case, command from arguments should be
     ///   responsible for the cleanup (that is useful, for example, when an action is supporting
     ///   incremental mode and its outputs are based on result from a previous build)
-    /// * `metadata_env_var` and `meadata_path` should be used together: both set or both unset
+    /// * `metadata_env_var` and `metadata_path` should be used together: both set or both unset
     ///     * `metadata_path`: defines a path relative to the result directory for a file with
     ///       action metadata, which will be created right before the command will be run.
     ///     * Metadata contains the path relative to the Buck2 project root and hash digest for
@@ -158,10 +159,13 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
     ///       `ctx.actions.artifact_tag()`
     ///     * The tag should be used to mark both the potential inputs (via `tag.tag_artifacts()`)
     ///       and the depfile output that will list the actual inputs used
-    ///     * After execution, Buck2 reads the depfile and only tracks changes to inputs listed in it,
-    ///       rather than all tagged inputs
-    ///     * Depfiles must use Makefile syntax: `output: input1 input2 input3`
-    ///     * For complete documentation and examples, see [`ctx.actions.artifact_tag()`](../AnalysisActions#analysisactionsartifact_tag)
+    ///     * Buck2 then only tracks changes to the tagged inputs that the depfile lists, rather
+    ///       than to all tagged inputs
+    ///     * The depfile must list the tagged inputs that the command used, one project-relative
+    ///       path per line. This is not the Makefile syntax that compilers write with `-MD -MF`,
+    ///       which has to be converted first
+    ///     * For complete documentation and examples, see [Dep
+    ///       Files](https://buck2.build/docs/rule_authors/dep_files/)
     /// * `dep_file_fingerprints`: fingerprints returned alongside artifacts by `write` or
     ///   `write_json` with `dep_files_fingerprint_using_canonical_paths = True`. Their canonical contents contribute to
     ///   dep-file matching, and their referenced inputs are visited with their original tags.
@@ -256,70 +260,73 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
     ///
     /// Output artifacts must be declared locally (within the same analysis),
     /// and must not be already bound. Output artifacts become "bound" after this call.
+    #[starlark(method)]
     fn run<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] arguments: StarlarkCommandLineValueUnpack<'v>,
         #[starlark(require = named)] category: StringValue<'v>,
-        #[starlark(require = named, default = NoneOr::None)] identifier: NoneOr<StringValue<'v>>,
-        #[starlark(require = named)] env: Option<
-            ValueOf<'v, DictType<StarlarkStr, StarlarkCmdArgsLike>>,
+        #[starlark(require = named, default = NoneType)] identifier: NoneOr<StringValue<'v>>,
+        #[starlark(require = named, default = EmptyDict)] env: ValueOf<
+            'v,
+            StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>,
         >,
         #[starlark(require = named, default = false)] local_only: bool,
         #[starlark(require = named, default = false)] prefer_local: bool,
         #[starlark(require = named, default = false)] prefer_remote: bool,
         #[starlark(require = named, default = true)] low_pass_filter: bool,
         #[starlark(require = named, default = false)] always_print_stderr: bool,
-        #[starlark(require = named)] weight: Option<u32>,
-        #[starlark(require = named)] weight_percentage: Option<u32>,
-        #[starlark(require = named)] dep_files: Option<
-            ValueOf<'v, DictType<StarlarkStr, ArtifactTag>>,
+        #[starlark(require = named, default = NoneType)] weight: NoneOr<u32>,
+        #[starlark(require = named, default = NoneType)] weight_percentage: NoneOr<u32>,
+        #[starlark(require = named, default = EmptyDict)] dep_files: ValueOf<
+            'v,
+            StarlarkDict<'v, StarlarkStr, ArtifactTag>,
         >,
-        #[starlark(require = named, default = ValueOf::empty_list())]
-        dep_file_fingerprints: ValueOf<'v, ListOrTupleType<StarlarkDepFileFingerprint<'v>>>,
-        #[starlark(require = named)] metadata_env_var: Option<&str>,
-        #[starlark(require = named)] metadata_path: Option<&str>,
-        #[starlark(require = named, default = ValueOf::empty_list())]
-        incremental_metadata_ignore_tags: ValueOf<'v, ListOrTupleType<ArtifactTag>>,
+        #[starlark(require = named, default = EmptyList)] dep_file_fingerprints: ValueOf<
+            'v,
+            StarlarkListOrTuple<'v, StarlarkDepFileFingerprint<'v>>,
+        >,
+        #[starlark(require = named, default = NoneType)] metadata_env_var: NoneOr<&str>,
+        #[starlark(require = named, default = NoneType)] metadata_path: NoneOr<&str>,
+        #[starlark(require = named, default = EmptyList)] incremental_metadata_ignore_tags: ValueOf<
+            'v,
+            StarlarkListOrTuple<'v, ArtifactTag>,
+        >,
         // TODO(scottcao): Refactor `no_outputs_cleanup` to `outputs_cleanup`
         #[starlark(require = named, default = false)] no_outputs_cleanup: bool,
         #[starlark(require = named, default = false)] incremental_remote_outputs: bool,
-        #[starlark(require = named, default = NoneOr::None)] allow_cache_upload: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] allow_cache_upload: NoneOr<bool>,
         #[starlark(require = named, default = false)] allow_dep_file_cache_upload: bool,
         #[starlark(require = named, default = false)] allow_offline_output_cache: bool,
         #[starlark(require = named, default = false)] force_full_hybrid_if_capable: bool,
-        #[starlark(require = named)] exe: Option<
+        #[starlark(require = named, default = NoneType)] exe: NoneOr<
             Either<ValueOf<'v, WorkerRunInfo<'v>>, ValueOf<'v, RunInfo<'v>>>,
         >,
         #[starlark(require = named, default = false)] unique_input_inodes: bool,
-        #[starlark(require = named, default = NoneOr::None)] error_handler: NoneOr<
-            StarlarkCallable<'v>,
+        #[starlark(require = named, default = NoneType)] error_handler: NoneOr<
+            ValueOf<'v, StarlarkCallable>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
-        #[starlark(require = named, default = ValueOf::empty_list())]
-        remote_execution_dependencies: ValueOf<
+        #[starlark(require = named, default = EmptyList)] remote_execution_dependencies: ValueOf<
             'v,
-            ListType<DictType<StarlarkStr, StarlarkStr>>,
+            StarlarkList<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>,
         >,
-        #[starlark(require = named, default = ValueOf::empty_list())] re_gang_workers: ValueOf<
+        #[starlark(require = named, default = EmptyList)] re_gang_workers: ValueOf<
             'v,
-            ListType<DictType<StarlarkStr, StarlarkStr>>,
+            StarlarkList<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>,
         >,
-        #[starlark(default = NoneOr::None, require = named)] remote_execution_dynamic_image: NoneOr<
-            DictRef<'v>,
+        #[starlark(default = NoneType, require = named)] remote_execution_dynamic_image: NoneOr<
+            StarlarkDict<'v>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] timeout_seconds: NoneOr<u32>,
-        #[starlark(require = named, default = NoneOr::None)] meta_internal_extra_params: NoneOr<
-            DictRef<'v>,
+        #[starlark(require = named, default = NoneType)] timeout_seconds: NoneOr<u32>,
+        #[starlark(require = named, default = NoneType)] meta_internal_extra_params: NoneOr<
+            StarlarkDict<'v>,
         >,
-        #[starlark(require = named, default = ValueOf::empty_list())]
-        outputs_for_error_handler: ValueOf<
+        #[starlark(require = named, default = EmptyList)] outputs_for_error_handler: ValueOf<
             'v,
-            ListOrTupleType<StarlarkOutputArtifactView<'v>>,
+            StarlarkListOrTuple<'v, StarlarkOutputArtifactView<'v>>,
         >,
-        #[starlark(require = named, default = NoneOr::None)] expect_eligible_for_dedupe: NoneOr<
-            bool,
-        >,
-        #[starlark(require = named, default = NoneOr::None)] exec_group: NoneOr<
+        #[starlark(require = named, default = NoneType)] expect_eligible_for_dedupe: NoneOr<bool>,
+        #[starlark(require = named, default = NoneType)] exec_group: NoneOr<
             StarlarkExecutionGroupView<'v>,
         >,
     ) -> starlark::Result<NoneType> {
@@ -342,17 +349,18 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
 
         impl<'v> RunCommandArtifactVisitor<'v> {
             fn new(
-                dep_files: Option<ValueOf<'v, DictType<StarlarkStr, ArtifactTag>>>,
+                dep_files: ValueOf<'v, StarlarkDict<'v, StarlarkStr, ArtifactTag>>,
             ) -> buck2_error::Result<Self> {
-                let dep_file_artifact_tags = if let Some(dep_files) = dep_files {
+                // Without dep files no input is looked up in the set, which is most actions.
+                let dep_file_artifact_tags = if dep_files.dict().is_empty() {
+                    None
+                } else {
                     let mut tags = BuckMutInsertionSet::with_capacity(dep_files.dict().len());
                     for entry in dep_files.iter() {
                         let (_key, tag) = entry?;
                         tags.insert(tag.as_ref());
                     }
                     Some(tags)
-                } else {
-                    None
                 };
                 Ok(Self {
                     inner: SimpleCommandLineArtifactVisitor::new(),
@@ -446,7 +454,7 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
         }
 
         // TODO(nga): we should not accept output artifacts in worker.
-        let (starlark_exe, starlark_worker, starlark_remote_worker) = match exe {
+        let (starlark_exe, starlark_worker, starlark_remote_worker) = match exe.into_option() {
             Some(Either::Left(worker_run)) => {
                 let worker = worker_run.worker();
                 let remote_worker = worker_run.remote_worker();
@@ -462,7 +470,7 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
             None => (StarlarkCmdArgs::default(), None, None),
         };
 
-        let weight = match (weight, weight_percentage) {
+        let weight = match (weight.into_option(), weight_percentage.into_option()) {
             (None, None) => WeightClass::Permits(1),
             (Some(v), None) => {
                 if v == 0 {
@@ -482,15 +490,9 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
             }
         };
 
-        let starlark_env = match env {
-            None => None,
-            Some(env) => {
-                for entry in env.iter() {
-                    entry?.1.get().visit_artifacts(&mut artifact_visitor)?;
-                }
-                Some(env)
-            }
-        };
+        for entry in env.iter() {
+            entry?.1.get().visit_artifacts(&mut artifact_visitor)?;
+        }
 
         let RunCommandArtifactVisitor {
             inner: artifacts,
@@ -506,37 +508,35 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
         let mut dep_file_labels: BuckMutInsertionMap<ArtifactTag, Arc<str>> =
             BuckMutInsertionMap::new();
 
-        if let Some(dep_files) = dep_files {
-            for entry in dep_files.iter() {
-                let (key, tag) = entry?;
-                let key = key.as_str();
-                let tag = tag.as_ref();
-                let tagged = tagged_outputs.get(tag);
-                let count = tagged.map_or(0, |t| t.len());
+        for entry in dep_files.iter() {
+            let (key, tag) = entry?;
+            let key = key.as_str();
+            let tag = tag.as_ref();
+            let tagged = tagged_outputs.get(tag);
+            let count = tagged.map_or(0, |t| t.len());
 
-                if count != 1 {
+            if count != 1 {
+                return Err(
+                    buck2_error::Error::from(RunActionError::InvalidDepFileOutputs {
+                        key: (*key).to_owned(),
+                        count,
+                    })
+                    .into(),
+                );
+            }
+
+            match dep_file_labels.entry(tag.dupe()) {
+                small_map::Entry::Vacant(v) => {
+                    v.insert(Arc::from(key));
+                }
+                small_map::Entry::Occupied(o) => {
                     return Err(
-                        buck2_error::Error::from(RunActionError::InvalidDepFileOutputs {
-                            key: (*key).to_owned(),
-                            count,
+                        buck2_error::Error::from(RunActionError::ConflictingDepFiles {
+                            first: (**o.get()).to_owned(),
+                            second: (*key).to_owned(),
                         })
                         .into(),
                     );
-                }
-
-                match dep_file_labels.entry(tag.dupe()) {
-                    small_map::Entry::Vacant(v) => {
-                        v.insert(Arc::from(key));
-                    }
-                    small_map::Entry::Occupied(o) => {
-                        return Err(buck2_error::Error::from(
-                            RunActionError::ConflictingDepFiles {
-                                first: (**o.get()).to_owned(),
-                                second: (*key).to_owned(),
-                            },
-                        )
-                        .into());
-                    }
                 }
             }
         }
@@ -554,7 +554,7 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
             );
         }
 
-        let metadata_param = match (metadata_env_var, metadata_path) {
+        let metadata_param = match (metadata_env_var.into_option(), metadata_path.into_option()) {
             (Some(env_var), Some(path)) => {
                 let path: ForwardRelativePathBuf = path.to_owned().try_into()?;
                 this.state()?.claim_output_path(eval, &path)?;
@@ -598,17 +598,15 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
             })
             .collect::<buck2_error::Result<Vec<_>>>()?;
 
+        let action_category = Category::new(category.as_str())?;
+
         let starlark_values = heap.alloc(StarlarkRunActionValues {
             exe: heap.alloc_representation(starlark_exe),
             args: heap.alloc_representation(starlark_args),
             dep_file_fingerprints: MiniBoxSlice::from(dep_file_fingerprints),
-            env: starlark_env,
+            env,
             worker: starlark_worker,
             remote_worker: starlark_remote_worker,
-            category: {
-                CategoryRef::new(category.as_str())?;
-                category
-            },
             identifier: identifier.into_option(),
             outputs_for_error_handler: MiniBoxSlice::from(outputs_for_error_handler),
         });
@@ -662,6 +660,7 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
         }
 
         let action = UnregisteredRunAction {
+            category: action_category,
             executor_preference,
             always_print_stderr,
             weight,
@@ -735,4 +734,4 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
         )?;
         Ok(NoneType)
     }
-}
+};

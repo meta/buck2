@@ -15,6 +15,8 @@
 
 #![feature(once_cell_try)]
 
+use std::ffi::OsStr;
+use std::path::Path;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
@@ -97,6 +99,56 @@ pub fn settings_rollouts_filename(isolation_dir: &str) -> String {
 /// between isolation dirs.
 pub fn unidaemon_settings_rollouts_filename() -> String {
     format!("{SETTINGS_ROLLOUTS_DIR}/{UNIDAEMON_SETTINGS_ROLLOUTS_FILENAME}")
+}
+
+/// Whether this process is running in a Sandcastle CI job environment.
+///
+/// Shared between the wrapper (which decides whether to write job-scoped caches under
+/// `buck-out/.wrapper_cache`) and Buck2 (which decides whether to read them).
+pub fn is_sandcastle() -> bool {
+    is_sandcastle_from_env(
+        std::env::var_os("SANDCASTLE").as_deref(),
+        std::env::var_os("TW_JOB_USER").as_deref(),
+        std::env::var_os("SKYCASTLE_WORKFLOW_RUN_ID").as_deref(),
+    )
+}
+
+fn is_sandcastle_from_env(
+    sandcastle: Option<&OsStr>,
+    tw_job_user: Option<&OsStr>,
+    skycastle_workflow_run_id: Option<&OsStr>,
+) -> bool {
+    sandcastle == Some(OsStr::new("1"))
+        || tw_job_user == Some(OsStr::new("sandcastle"))
+        || skycastle_workflow_run_id.is_some()
+}
+
+/// The directory in a CI job's `buck-out`, next to the wrapper's cache, holding the job's
+/// settings rollout caches in the same layout as [`SETTINGS_ROLLOUTS_DIR`] under a home dir:
+/// one file per isolation dir under `isolation-dirs/`, plus `unidaemon`, plus the legacy
+/// [`SETTINGS_ROLLOUTS_FILENAME`]. In a CI job ([`is_sandcastle`]), when any of them exists,
+/// buck2 reads them in place of the home directory caches, which CI jobs can share.
+pub fn job_rollouts_dir(project_root: &Path) -> PathBuf {
+    project_root.join("buck-out").join(".wrapper_cache")
+}
+
+/// The settings rollouts file the wrapper writes for one CI job, in its `buck-out` next to the
+/// wrapper's cache. It holds the rollouts that never depend on the isolation dir, and seals
+/// the job's rollouts when it exists empty.
+pub fn job_settings_rollouts_path(project_root: &Path) -> PathBuf {
+    job_rollouts_dir(project_root).join(SETTINGS_ROLLOUTS_FILENAME)
+}
+
+/// The CI job's settings rollout cache path for invocations in `isolation_dir`, in its
+/// `buck-out` next to the wrapper's cache.
+pub fn job_isolation_dir_rollouts_path(project_root: &Path, isolation_dir: &str) -> PathBuf {
+    job_rollouts_dir(project_root).join(settings_rollouts_filename(isolation_dir))
+}
+
+/// The CI job's settings rollout cache path for a daemon shared between isolation dirs, in
+/// its `buck-out` next to the wrapper's cache.
+pub fn job_unidaemon_rollouts_path(project_root: &Path) -> PathBuf {
+    job_rollouts_dir(project_root).join(unidaemon_settings_rollouts_filename())
 }
 
 /// Returns the home directory used for Buck2 state.
@@ -457,6 +509,44 @@ mod tests {
             unidaemon_settings_rollouts_filename(),
             ".buck/bucksettings-rollouts/unidaemon"
         );
+        let project = Path::new("/repo");
+        assert_eq!(
+            job_isolation_dir_rollouts_path(project, "custom"),
+            PathBuf::from(
+                "/repo/buck-out/.wrapper_cache/.buck/bucksettings-rollouts/isolation-dirs/custom"
+            )
+        );
+        assert_eq!(
+            job_unidaemon_rollouts_path(project),
+            PathBuf::from("/repo/buck-out/.wrapper_cache/.buck/bucksettings-rollouts/unidaemon")
+        );
+        assert_eq!(
+            job_settings_rollouts_path(project),
+            PathBuf::from("/repo/buck-out/.wrapper_cache/.bucksettings.rollouts")
+        );
+    }
+
+    #[test]
+    fn test_is_sandcastle_from_env() {
+        for (sandcastle, tw_job_user, skycastle, expected) in [
+            (None, None, None, false),
+            (Some("1"), None, None, true),
+            (Some("0"), None, None, false),
+            (None, Some("sandcastle"), None, true),
+            (None, Some("other"), None, false),
+            (None, None, Some("12345"), true),
+            (None, None, Some(""), true),
+        ] {
+            assert_eq!(
+                is_sandcastle_from_env(
+                    sandcastle.map(OsStr::new),
+                    tw_job_user.map(OsStr::new),
+                    skycastle.map(OsStr::new),
+                ),
+                expected,
+                "SANDCASTLE={sandcastle:?}, TW_JOB_USER={tw_job_user:?}, SKYCASTLE_WORKFLOW_RUN_ID={skycastle:?}"
+            );
+        }
     }
 
     #[test]

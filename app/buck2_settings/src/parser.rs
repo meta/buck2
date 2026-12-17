@@ -36,6 +36,10 @@ use crate::path::SettingsSource as SettingsPathSource;
 #[cfg(fbcode_build)]
 use crate::path::isolation_dir_rollouts_path;
 #[cfg(fbcode_build)]
+use crate::path::job_rollout_candidates;
+#[cfg(fbcode_build)]
+use crate::path::present_job_rollout_candidates;
+#[cfg(fbcode_build)]
 use crate::path::rollouts_path;
 #[cfg(fbcode_build)]
 use crate::path::unidaemon_rollouts_path;
@@ -402,6 +406,38 @@ impl HomeRolloutCache {
     }
 }
 
+/// Which rollout caches this invocation may read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RolloutCacheSource {
+    /// Skip all rollout caches (e.g. under `BUCK2_TEST_E2E_DEFAULTS`).
+    Disabled,
+    /// Read only the home-directory rollout caches.
+    HomeOnly(HomeRolloutCache),
+    /// Read CI job rollout caches in `buck-out/.wrapper_cache` when any exists,
+    /// falling back to the home-directory caches otherwise.
+    JobOrHome(HomeRolloutCache),
+}
+
+impl RolloutCacheSource {
+    fn from_env(e2e_defaults: bool) -> Self {
+        Self::from_flags(
+            e2e_defaults,
+            buck2_wrapper_common::is_sandcastle(),
+            HomeRolloutCache::from_env(),
+        )
+    }
+
+    fn from_flags(e2e_defaults: bool, is_ci_job: bool, home_cache: HomeRolloutCache) -> Self {
+        if e2e_defaults {
+            Self::Disabled
+        } else if is_ci_job {
+            Self::JobOrHome(home_cache)
+        } else {
+            Self::HomeOnly(home_cache)
+        }
+    }
+}
+
 /// Candidate rollout cache paths in priority order for `home_dir`.
 #[cfg(fbcode_build)]
 fn home_rollout_candidates(
@@ -449,21 +485,44 @@ fn load_first_present_rollout(
 /// keys are skipped one by one. Both are reported and logged, not shown: the
 /// user cannot do anything about the wrapper's cache.
 ///
-/// Without an `isolation_dir` (a daemon shared between isolation dirs), reads
-/// the `unidaemon` cache, falling back to the legacy cache if `unidaemon` is
-/// absent. With an `isolation_dir`, reads that isolation dir's own cache,
-/// falling back to `unidaemon` and then the legacy cache when absent.
+/// In a CI job (`RolloutCacheSource::JobOrHome`), reads the job's own caches in
+/// its `buck-out` when the wrapper wrote any, in place of every home-directory
+/// cache below: those can be shared with other jobs. The job caches use the same
+/// layout and priority as the home ones. Outside CI (`RolloutCacheSource::HomeOnly`),
+/// ignores any job caches left in `buck-out` and reads only the home caches:
+/// without an `isolation_dir` (a daemon shared between isolation dirs), reads the
+/// `unidaemon` cache, falling back to the legacy cache if `unidaemon` is absent;
+/// with an `isolation_dir`, reads that isolation dir's own cache, falling back to
+/// `unidaemon` and then the legacy cache when absent.
 #[cfg(fbcode_build)]
 fn rollout_layer(
+    repo_root: &AbsPath,
     home_dir: Option<&AbsPath>,
     isolation_dir: Option<&FileName>,
-    cache: HomeRolloutCache,
+    source: RolloutCacheSource,
 ) -> RolloutLayer {
-    let Some(home_dir) = home_dir else {
-        return RolloutLayer::default();
+    let (probe_job, home_cache) = match source {
+        RolloutCacheSource::Disabled => return RolloutLayer::default(),
+        RolloutCacheSource::HomeOnly(cache) => (false, cache),
+        RolloutCacheSource::JobOrHome(cache) => (true, cache),
     };
-    let (path, loaded) =
-        load_first_present_rollout(&home_rollout_candidates(home_dir, isolation_dir, cache));
+    let job_candidates = if probe_job {
+        present_job_rollout_candidates(&job_rollout_candidates(repo_root, isolation_dir))
+    } else {
+        Vec::new()
+    };
+    let (path, loaded) = if !job_candidates.is_empty() {
+        load_first_present_rollout(&job_candidates)
+    } else {
+        let Some(home_dir) = home_dir else {
+            return RolloutLayer::default();
+        };
+        load_first_present_rollout(&home_rollout_candidates(
+            home_dir,
+            isolation_dir,
+            home_cache,
+        ))
+    };
     let selected = match loaded {
         Ok(Some(selected)) => selected,
         Ok(None) => {
@@ -518,9 +577,10 @@ fn rollout_layer(
 
 #[cfg(not(fbcode_build))]
 fn rollout_layer(
+    _repo_root: &AbsPath,
     _home_dir: Option<&AbsPath>,
     _isolation_dir: Option<&FileName>,
-    _cache: HomeRolloutCache,
+    _source: RolloutCacheSource,
 ) -> RolloutLayer {
     RolloutLayer::default()
 }
@@ -606,7 +666,7 @@ pub fn resolve_settings(
 ) -> buck2_error::Result<ResolvedSettings> {
     let repo_root = project_fs.root().as_abs_path();
     // Under the harness variable the command takes no home settings and no
-    // rollout cache; with no home, both are skipped below.
+    // rollout cache.
     let e2e_defaults = buck2_env!(
         crate::E2E_TEST_DEFAULTS_ENV_VAR,
         bool,
@@ -618,7 +678,7 @@ pub fn resolve_settings(
         repo_root,
         home_dir.as_deref(),
         isolation_dir,
-        HomeRolloutCache::from_env(),
+        RolloutCacheSource::from_env(e2e_defaults),
         settings_args,
     )
 }
@@ -657,7 +717,7 @@ pub(crate) fn resolve_settings_with_home(
         repo_root,
         home_dir,
         isolation_dir,
-        HomeRolloutCache::PerIsolationDir,
+        RolloutCacheSource::HomeOnly(HomeRolloutCache::PerIsolationDir),
         settings_args,
     )
 }
@@ -666,13 +726,13 @@ fn resolve_settings_with_home_and_cache(
     repo_root: &AbsPath,
     home_dir: Option<&AbsPath>,
     isolation_dir: Option<&FileName>,
-    home_rollout_cache: HomeRolloutCache,
+    rollout_cache: RolloutCacheSource,
     settings_args: &[toml::Table],
 ) -> buck2_error::Result<ResolvedSettings> {
     let (mut layers, mut reports) = parse_layers(
         repo_root,
         home_dir,
-        rollout_layer(home_dir, isolation_dir, home_rollout_cache),
+        rollout_layer(repo_root, home_dir, isolation_dir, rollout_cache),
     )?;
     for table in settings_args {
         reports.push(SettingsLayerReport {
@@ -846,6 +906,360 @@ mod tests {
             )
         }
 
+        fn parse_ci_settings_with_home(
+            repo_root: &AbsPath,
+            home_dir: Option<&AbsPath>,
+        ) -> buck2_error::Result<BuckSettings> {
+            Ok(resolve_settings_with_home_and_cache(
+                repo_root,
+                home_dir,
+                Some(default_isolation_dir()),
+                RolloutCacheSource::JobOrHome(HomeRolloutCache::PerIsolationDir),
+                &[],
+            )?
+            .settings)
+        }
+
+        #[test]
+        fn job_rollouts_file_replaces_the_home_rollouts() -> buck2_error::Result<()> {
+            let repo = ProjectRootTemp::new()?;
+            repo.write_file(
+                DOT_BUCKSETTINGS,
+                &format!("[log_download]\nlog_url = \"{REPO_URL}\"\n"),
+            );
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://home-rollout/\"").as_bytes(),
+            );
+            let repo_root = repo.path().root().as_abs_path();
+            let home_dir = home.path().root().as_abs_path();
+            let log_url = || -> buck2_error::Result<Option<String>> {
+                let settings = parse_ci_settings_with_home(repo_root, Some(home_dir))?;
+                settings.daemon.log_download.log_url(&mut NoBuckconfig)
+            };
+            assert_eq!(
+                log_url()?.as_deref(),
+                Some("https://home-rollout/"),
+                "Without a job file the home directory rollouts apply"
+            );
+
+            let job_file = buck2_wrapper_common::job_isolation_dir_rollouts_path(
+                repo_root.as_path(),
+                buck2_wrapper_common::DEFAULT_ISOLATION_DIR,
+            );
+            std::fs::create_dir_all(job_file.parent().expect("The job file has a parent"))
+                .expect("Creating the job directory should succeed");
+            std::fs::write(&job_file, b"").expect("Writing the job file should succeed");
+            assert_eq!(
+                log_url()?.as_deref(),
+                Some(REPO_URL),
+                "An empty job isolation-dir file applies no rollouts, whatever the home directory holds"
+            );
+
+            std::fs::write(
+                &job_file,
+                rollout_toml("log_url = \"https://job-rollout/\"").as_bytes(),
+            )
+            .expect("Writing the job file should succeed");
+            assert_eq!(log_url()?.as_deref(), Some("https://job-rollout/"));
+
+            // Without its own job cache, the default isolation dir falls back to the
+            // job's shared cache before any home cache.
+            std::fs::remove_file(&job_file)
+                .expect("Removing the job isolation file should succeed");
+            let job_shared = buck2_wrapper_common::job_unidaemon_rollouts_path(repo_root.as_path());
+            std::fs::create_dir_all(job_shared.parent().expect("The job file has a parent"))
+                .expect("Creating the job directory should succeed");
+            std::fs::write(
+                &job_shared,
+                rollout_toml("log_url = \"https://job-shared/\"").as_bytes(),
+            )
+            .expect("Writing the job shared file should succeed");
+            assert_eq!(log_url()?.as_deref(), Some("https://job-shared/"));
+            Ok(())
+        }
+
+        #[test]
+        fn job_legacy_rollouts_file_seals_the_job_rollouts() -> buck2_error::Result<()> {
+            let repo = ProjectRootTemp::new()?;
+            repo.write_file(
+                DOT_BUCKSETTINGS,
+                &format!("[log_download]\nlog_url = \"{REPO_URL}\"\n"),
+            );
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://home-rollout/\"").as_bytes(),
+            );
+            let repo_root = repo.path().root().as_abs_path();
+            let job_file = buck2_wrapper_common::job_settings_rollouts_path(repo_root.as_path());
+            std::fs::create_dir_all(job_file.parent().expect("The job file has a parent"))
+                .expect("Creating the job directory should succeed");
+            std::fs::write(&job_file, b"").expect("Writing the job file should succeed");
+
+            let settings =
+                parse_ci_settings_with_home(repo_root, Some(home.path().root().as_abs_path()))?;
+            assert_eq!(
+                settings
+                    .daemon
+                    .log_download
+                    .log_url(&mut NoBuckconfig)?
+                    .as_deref(),
+                Some(REPO_URL),
+                "An empty legacy job file seals the job, whatever the home directory holds"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn unprobeable_job_rollouts_file_falls_back_to_the_home_rollouts() -> buck2_error::Result<()>
+        {
+            let repo = ProjectRootTemp::new()?;
+            repo.write_file(
+                DOT_BUCKSETTINGS,
+                &format!("[log_download]\nlog_url = \"{REPO_URL}\"\n"),
+            );
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://home-rollout/\"").as_bytes(),
+            );
+            // A regular file where the job cache directory would be makes probing the
+            // job file error (ENOTDIR), rather than reporting it absent.
+            let cache_dir = repo
+                .path()
+                .root()
+                .as_abs_path()
+                .join("buck-out")
+                .join(".wrapper_cache");
+            std::fs::create_dir_all(cache_dir.parent().expect("buck-out has a parent"))
+                .expect("Creating buck-out should succeed");
+            std::fs::write(cache_dir.as_path(), b"not a directory")
+                .expect("Writing the cache path should succeed");
+
+            let settings = parse_ci_settings_with_home(
+                repo.path().root().as_abs_path(),
+                Some(home.path().root().as_abs_path()),
+            )?;
+            assert_eq!(
+                settings
+                    .daemon
+                    .log_download
+                    .log_url(&mut NoBuckconfig)?
+                    .as_deref(),
+                Some("https://home-rollout/"),
+                "A job file that cannot be probed must not fail settings resolution"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn blocked_job_isolation_dir_falls_back_to_the_job_shared_rollouts()
+        -> buck2_error::Result<()> {
+            let repo = ProjectRootTemp::new()?;
+            repo.write_file(
+                DOT_BUCKSETTINGS,
+                &format!("[log_download]\nlog_url = \"{REPO_URL}\"\n"),
+            );
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://home-rollout/\"").as_bytes(),
+            );
+            let repo_root = repo.path().root().as_abs_path();
+            // A regular file where the job `isolation-dirs` directory would be makes
+            // probing the isolation-dir cache error (ENOTDIR), rather than reporting
+            // it absent; the job's shared cache behind it is intact.
+            let job_shared = buck2_wrapper_common::job_unidaemon_rollouts_path(repo_root.as_path());
+            std::fs::create_dir_all(job_shared.parent().expect("The job file has a parent"))
+                .expect("Creating the job directory should succeed");
+            std::fs::write(
+                &job_shared,
+                rollout_toml("log_url = \"https://job-shared/\"").as_bytes(),
+            )
+            .expect("Writing the job shared file should succeed");
+            std::fs::write(
+                repo_root
+                    .join("buck-out/.wrapper_cache/.buck/bucksettings-rollouts/isolation-dirs")
+                    .as_path(),
+                b"not a directory",
+            )
+            .expect("Blocking the job isolation-dirs path should succeed");
+
+            let settings =
+                parse_ci_settings_with_home(repo_root, Some(home.path().root().as_abs_path()))?;
+            assert_eq!(
+                settings
+                    .daemon
+                    .log_download
+                    .log_url(&mut NoBuckconfig)?
+                    .as_deref(),
+                Some("https://job-shared/"),
+                "A blocked job isolation-dir path must not hide the job's shared cache"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn directory_at_job_rollouts_path_falls_back_to_the_home_rollouts()
+        -> buck2_error::Result<()> {
+            let repo = ProjectRootTemp::new()?;
+            repo.write_file(
+                DOT_BUCKSETTINGS,
+                &format!("[log_download]\nlog_url = \"{REPO_URL}\"\n"),
+            );
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://home-rollout/\"").as_bytes(),
+            );
+            let repo_root = repo.path().root().as_abs_path();
+            let job_file = buck2_wrapper_common::job_isolation_dir_rollouts_path(
+                repo_root.as_path(),
+                buck2_wrapper_common::DEFAULT_ISOLATION_DIR,
+            );
+            std::fs::create_dir_all(&job_file)
+                .expect("Creating a directory at the job file path should succeed");
+
+            let settings =
+                parse_ci_settings_with_home(repo_root, Some(home.path().root().as_abs_path()))?;
+            assert_eq!(
+                settings
+                    .daemon
+                    .log_download
+                    .log_url(&mut NoBuckconfig)?
+                    .as_deref(),
+                Some("https://home-rollout/"),
+                "A directory at a job cache path must not hide the home rollouts"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn non_ci_ignores_retained_job_rollouts() -> buck2_error::Result<()> {
+            let repo = ProjectRootTemp::new()?;
+            repo.write_file(
+                DOT_BUCKSETTINGS,
+                &format!("[log_download]\nlog_url = \"{REPO_URL}\"\n"),
+            );
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://home-rollout/\"").as_bytes(),
+            );
+            let repo_root = repo.path().root().as_abs_path();
+            let home_dir = home.path().root().as_abs_path();
+
+            let job_seal = buck2_wrapper_common::job_settings_rollouts_path(repo_root.as_path());
+            std::fs::create_dir_all(job_seal.parent().expect("The job file has a parent"))
+                .expect("Creating the job directory should succeed");
+            std::fs::write(&job_seal, b"").expect("Writing the empty job seal should succeed");
+
+            let settings = parse_settings_with_home(repo_root, Some(home_dir), &[])?;
+            assert_eq!(
+                settings
+                    .daemon
+                    .log_download
+                    .log_url(&mut NoBuckconfig)?
+                    .as_deref(),
+                Some("https://home-rollout/"),
+                "Outside CI, an empty retained job seal must not suppress home rollouts"
+            );
+
+            let job_file = buck2_wrapper_common::job_isolation_dir_rollouts_path(
+                repo_root.as_path(),
+                buck2_wrapper_common::DEFAULT_ISOLATION_DIR,
+            );
+            std::fs::create_dir_all(job_file.parent().expect("The job file has a parent"))
+                .expect("Creating the job directory should succeed");
+            std::fs::write(
+                &job_file,
+                rollout_toml("log_url = \"https://job-rollout/\"").as_bytes(),
+            )
+            .expect("Writing the job file should succeed");
+
+            let settings = parse_settings_with_home(repo_root, Some(home_dir), &[])?;
+            assert_eq!(
+                settings
+                    .daemon
+                    .log_download
+                    .log_url(&mut NoBuckconfig)?
+                    .as_deref(),
+                Some("https://home-rollout/"),
+                "Outside CI, a populated retained job cache must not override home rollouts"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn disabled_rollout_source_skips_job_and_home_rollouts() -> buck2_error::Result<()> {
+            let repo = ProjectRootTemp::new()?;
+            repo.write_file(
+                DOT_BUCKSETTINGS,
+                &format!("[log_download]\nlog_url = \"{REPO_URL}\"\n"),
+            );
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://home-rollout/\"").as_bytes(),
+            );
+            let repo_root = repo.path().root().as_abs_path();
+            let job_file = buck2_wrapper_common::job_isolation_dir_rollouts_path(
+                repo_root.as_path(),
+                buck2_wrapper_common::DEFAULT_ISOLATION_DIR,
+            );
+            std::fs::create_dir_all(job_file.parent().expect("The job file has a parent"))
+                .expect("Creating the job directory should succeed");
+            std::fs::write(
+                &job_file,
+                rollout_toml("log_url = \"https://job-rollout/\"").as_bytes(),
+            )
+            .expect("Writing the job file should succeed");
+
+            for home_dir in [None, Some(home.path().root().as_abs_path())] {
+                let resolved = resolve_settings_with_home_and_cache(
+                    repo_root,
+                    home_dir,
+                    Some(default_isolation_dir()),
+                    RolloutCacheSource::Disabled,
+                    &[],
+                )?;
+                assert_eq!(
+                    resolved
+                        .settings
+                        .daemon
+                        .log_download
+                        .log_url(&mut NoBuckconfig)?
+                        .as_deref(),
+                    Some(REPO_URL),
+                    "Disabled rollout source must skip both job and home caches"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn rollout_cache_source_selects_scope_from_flags() {
+            let per_dir = HomeRolloutCache::PerIsolationDir;
+            let legacy = HomeRolloutCache::LegacyOnly;
+            for (e2e_defaults, is_ci_job, home_cache, expected) in [
+                (true, false, per_dir, RolloutCacheSource::Disabled),
+                (true, true, per_dir, RolloutCacheSource::Disabled),
+                (true, true, legacy, RolloutCacheSource::Disabled),
+                (false, false, per_dir, RolloutCacheSource::HomeOnly(per_dir)),
+                (false, false, legacy, RolloutCacheSource::HomeOnly(legacy)),
+                (false, true, per_dir, RolloutCacheSource::JobOrHome(per_dir)),
+                (false, true, legacy, RolloutCacheSource::JobOrHome(legacy)),
+            ] {
+                assert_eq!(
+                    RolloutCacheSource::from_flags(e2e_defaults, is_ci_job, home_cache),
+                    expected,
+                    "e2e_defaults={e2e_defaults}, is_ci_job={is_ci_job}, home_cache={home_cache:?}"
+                );
+            }
+        }
+
         #[test]
         fn rollout_precedence() -> buck2_error::Result<()> {
             let repo = ProjectRootTemp::new()?;
@@ -949,7 +1363,7 @@ mod tests {
                 repo.path().root().as_abs_path(),
                 Some(home.path().root().as_abs_path()),
                 isolation_dir,
-                cache,
+                RolloutCacheSource::HomeOnly(cache),
                 &[],
             )?;
             let origin = resolved

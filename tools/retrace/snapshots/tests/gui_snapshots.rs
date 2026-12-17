@@ -2201,7 +2201,7 @@ window ends, and goes on on the line below.
 1. First.
 2. Second.
 
-    indented --code
+       indented --code
 
 ```
 fenced code
@@ -6836,7 +6836,7 @@ fn settings_in_use() -> retrace::config::Settings {
 
 /// A settings file of the test's own, in a directory that is removed when this is dropped.
 struct SettingsFile {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     file: PathBuf,
 }
 
@@ -6848,7 +6848,7 @@ impl SettingsFile {
         if let Some(text) = text {
             std::fs::write(&file, text).unwrap();
         }
-        Self { _dir: dir, file }
+        Self { dir, file }
     }
 
     /// Has the Preferences window of `ctx` save to this file and keep what it would put in use.
@@ -7379,6 +7379,43 @@ fn a_settings_file_with_an_error_cannot_be_saved_over() {
     snapshot(&mut h, "preferences_file_with_an_error");
 }
 
+/// A settings file that is read-only is left as it is, and the window says why.
+#[test]
+fn a_read_only_settings_file_is_left_alone_and_the_window_says_why() {
+    let text = "[cache]\nmax_gb = 5\n";
+    let mut settings = SettingsFile::new(None);
+    // in a directory whose name makes what the window says of the file several lines long
+    let long = "with-my-other-settings-".repeat(9);
+    settings.file = settings.dir.path().join(long).join("config.toml");
+    std::fs::create_dir_all(settings.file.parent().unwrap()).unwrap();
+    std::fs::write(&settings.file, text).unwrap();
+    let mut read_only = std::fs::metadata(&settings.file).unwrap().permissions();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&settings.file, read_only).unwrap();
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    type_in_place(&mut h, "Limit", "6");
+    click(&mut h, "Save");
+    h.get_by_label(&format!(
+        "The settings file could not be written: {}: it is read-only.",
+        settings.file.display()
+    ));
+    // all of it is in view, though it is longer than the window was made for
+    let said = h.get_by_label_contains("could not be written").rect();
+    let window = h
+        .get_by_role_and_label(egui::accesskit::Role::Window, gui::prefs_ui::TITLE)
+        .rect();
+    assert!(
+        window.contains_rect(said),
+        "{said:?} is not all in {window:?}"
+    );
+    assert_eq!(settings.text(), text);
+    assert!(settings_put_in_use().is_empty());
+    assert!(
+        is_offered(&h, "Save"),
+        "what was asked is still there to save"
+    );
+}
+
 /// A settings file that says what this retrace does not use is not a file with an error. The
 /// window shows what the rest of the file says and takes changes, says each thing that is not
 /// used, and a save leaves those lines as they are. Where the file gives a setting a number
@@ -7436,43 +7473,6 @@ fn the_preferences_say_nothing_of_a_settings_file_that_is_used_whole() {
     let h = preferences_over(ready_over("chain"), &settings);
     assert_eq!(h.get_by_label("Limit").value().as_deref(), Some("40"));
     assert!(h.query_by_label(gui::prefs_ui::NOT_USED).is_none());
-}
-
-/// A file that the change cannot safely be made to is left as it is, and the window says what
-/// to set by hand.
-#[test]
-fn a_save_that_cannot_be_made_says_what_to_set_by_hand() {
-    let text = "appearance = { row_height = 12.0 }\n";
-    let settings = SettingsFile::new(Some(text));
-    let mut h = preferences_over(ready_over("chain"), &settings);
-    assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("12"));
-    type_in_place(&mut h, "Row height", "20");
-    click(&mut h, "Save");
-    h.get_by_label(
-        "The settings file is written in a way that cannot be changed safely from here, so it \
-         is left as it is. To make the change, edit it by hand:\nIt already sets row_height of \
-         appearance, where this window cannot reach it. Change it there to 20.0.",
-    );
-    // all of it is in view, though it is longer than the window was made for
-    let said = h.get_by_label_contains("To make the change").rect();
-    let window = h
-        .get_by_role_and_label(egui::accesskit::Role::Window, gui::prefs_ui::TITLE)
-        .rect();
-    assert!(
-        window.contains_rect(said),
-        "{said:?} is not all in {window:?}"
-    );
-    assert_eq!(settings.text(), text);
-    assert!(settings_put_in_use().is_empty());
-    assert_eq!(
-        h.state().row_h,
-        11.0,
-        "the window keeps the row height it has"
-    );
-    assert!(
-        is_offered(&h, "Save"),
-        "what was asked is still there to save"
-    );
 }
 
 /// Shift+Esc closes the Preferences window with the other popups.

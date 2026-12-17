@@ -461,6 +461,7 @@ prost = { version = "0.14.6", default-features = false }
 prost-types = { version = "0.14.4", features = ["std"], default-features = false }
 protoc-bin-vendored = "3.3.0"
 psutil = "5.4.0"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 quick-xml = { version = "0.42.0", features = ["overlapped-lists", "serialize"] }
 quickcheck = "1.1"
 quickcheck_macros = "1.2.0"
@@ -541,6 +542,7 @@ tokio-rustls = { version = "0.26.6", features = ["logging", "ring", "tls12"], de
 tokio-stream = { version = "0.1.19", features = ["fs", "io-util", "net", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["full"] }
 toml = { version = "1.2.1", features = ["preserve_order"] }
+toml_edit = "0.25.19"
 tonic = { version = "0.14.9", features = ["codegen", "gzip", "tls-native-roots", "tls-ring", "tls-webpki-roots", "transport"] }
 tonic-prost = "0.14.9"
 tonic-prost-build = "0.14.9"

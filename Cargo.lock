@@ -9058,6 +9058,7 @@ dependencies = [
  "libc",
  "prost",
  "prost-types",
+ "pulldown-cmark",
  "rfd",
  "serde",
  "serde_json",
@@ -9066,6 +9067,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]
@@ -11074,6 +11076,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

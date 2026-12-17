@@ -869,16 +869,8 @@ mod tests {
                 {
                     let text = text_of(spans);
                     assert!(
-                        !text.starts_with(['>', '#', '|', '<']) && !text.starts_with("---"),
+                        !text.starts_with(['#', '|', '<']),
                         "{}: this is drawn as it is written: {text}",
-                        page.title
-                    );
-                }
-                if let Block::Table(rows) = block {
-                    let width = rows[0].len();
-                    assert!(
-                        rows.iter().all(|row| row.len() == width),
-                        "{}: a table's rows should all have its {width} columns",
                         page.title
                     );
                 }

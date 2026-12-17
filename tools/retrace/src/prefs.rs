@@ -22,8 +22,11 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
-use toml::Table;
-use toml::Value;
+use toml_edit::DocumentMut;
+use toml_edit::Item;
+use toml_edit::Table;
+use toml_edit::TableLike;
+use toml_edit::Value;
 
 use crate::config;
 use crate::config::Scheme;
@@ -136,30 +139,18 @@ impl Change {
         format!("{} = {}", self.key, self.value)
     }
 
-    /// The line that says it, in place of `line`, which said the setting until now: indented
-    /// as that one is, followed by the comment that follows its value, and ended as it is.
-    fn in_place_of(&self, line: &str) -> String {
-        let said = line.trim_end_matches(['\r', '\n']);
-        let ending = &line[said.len()..];
-        let indent = &said[..said.len() - said.trim_start().len()];
-        let comment = said
-            .split_once('=')
-            .map_or("", |(_, value)| comment_after(value));
-        format!("{indent}{}{comment}{ending}", self.line())
-    }
-
     /// What a person is to do to a settings file that says `says`, for it to say this setting.
     /// Lines to add are not given: where the file has the section in another form, a second
     /// heading for it is an error, and the whole file is then not read.
-    fn by_hand(&self, says: Option<&Table>) -> String {
+    fn by_hand(&self, says: Option<&DocumentMut>) -> String {
         let Self {
             section,
             key,
             value,
         } = self;
         let said = says
-            .and_then(|says| says.get(*section))
-            .and_then(|section| section.get(*key));
+            .and_then(|says| says.get(section))
+            .and_then(|section| section.get(key));
         match said {
             Some(_) => format!(
                 "It already sets {key} of {section}, where this window cannot reach it. \
@@ -173,117 +164,71 @@ impl Change {
     }
 }
 
-/// The comment that follows the value in `rest`, the part of a line after its `=`, with the
-/// space before it. A `#` inside a quoted value starts no comment.
-fn comment_after(rest: &str) -> &str {
-    let mut quote = None;
-    let mut escaped = false;
-    for (at, c) in rest.char_indices() {
-        match (quote, c) {
-            // only a string in double quotes has escapes
-            (Some('"'), '\\') if !escaped => {
-                escaped = true;
-                continue;
-            }
-            (Some(open), c) if c == open && !escaped => quote = None,
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '#') => return &rest[rest[..at].trim_end().len()..],
-            _ => {}
-        }
-        escaped = false;
-    }
-    ""
-}
-
-/// The name of the table that `line` heads, as `[name]` does. An array of tables, `[[name]]`,
-/// heads none: its second `]` is not what may follow a heading.
-fn section_of(line: &str) -> Option<&str> {
-    let rest = line.trim().strip_prefix('[')?;
-    let (name, after) = rest.split_once(']')?;
-    let after = after.trim_start();
-    (after.is_empty() || after.starts_with('#')).then(|| name.trim())
-}
-
-/// The key that `line` sets, where it sets one that is written without quotes.
-fn key_of(line: &str) -> Option<&str> {
-    let (key, _) = line.split_once('=')?;
-    let key = key.trim();
-    let bare = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
-    (!key.is_empty() && key.bytes().all(bare)).then_some(key)
-}
-
-/// `text`, the text of a settings file, with each of `changes` made. The line that says a
-/// setting is changed where there is one. Where there is none, a line is added to the
-/// setting's section, after the last setting there, and where there is no such section, the
-/// section is added at the end. Every other line is left byte for byte as it is.
-fn edited(text: &str, changes: &[Change]) -> String {
-    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
-    for change in changes {
-        let said = format!("{}{eol}", change.line());
-        let heading = lines
-            .iter()
-            .position(|line| section_of(line) == Some(change.section));
-        let Some(heading) = heading else {
-            if let Some(last) = lines.last_mut() {
-                if !last.ends_with('\n') {
-                    last.push_str(eol);
-                }
-                // an empty line sets the new section off from what is above it
-                if !last.trim().is_empty() {
-                    lines.push(eol.to_owned());
-                }
-            }
-            lines.push(format!("[{}]{eol}", change.section));
-            lines.push(said);
-            continue;
-        };
-        // the section runs to the next heading of any kind
-        let end = lines[heading + 1..]
-            .iter()
-            .position(|line| line.trim_start().starts_with('['))
-            .map_or(lines.len(), |next| heading + 1 + next);
-        let sets_it = (heading + 1..end).find(|at| key_of(&lines[*at]) == Some(change.key));
-        match sets_it {
-            Some(at) => lines[at] = change.in_place_of(&lines[at]),
-            None => {
-                // After the last setting, and not after a comment further down, which may be
-                // about the section that follows.
-                let after = (heading + 1..end)
-                    .rev()
-                    .find(|at| key_of(&lines[*at]).is_some())
-                    .unwrap_or(heading);
-                if !lines[after].ends_with('\n') {
-                    lines[after].push_str(eol);
-                }
-                lines.insert(after + 1, said);
-            }
-        }
-    }
-    lines.concat()
-}
-
-/// Whether `new`, the text of a settings file, says each of `changes` and everything else as
-/// `text` says it. A line that looks like a setting can be part of a value that goes on over
-/// several lines, and a change made there changes that value.
-fn says_only(new: &str, text: &str, changes: &[Change]) -> bool {
-    let (Ok(new), Ok(mut wanted)) = (new.parse::<Table>(), text.parse::<Table>()) else {
-        return false;
+/// The section of `file` that is called `name`, in whichever form the file has it, to set a
+/// setting in. A file that has no such section is given a heading for it at its end, set off
+/// by an empty line from what is above it. So is a file that has only tables inside the
+/// section: what is added reads as the section of a file that has only those.
+fn section_of<'f>(file: &'f mut DocumentMut, name: &str) -> Option<&'f mut dyn TableLike> {
+    let there = match file.get(name) {
+        Some(Item::Table(inside)) => !inside.is_implicit() || inside.is_dotted(),
+        said => said.is_some(),
     };
-    for change in changes {
-        let value = change.line().parse::<Table>();
-        let Some(value) = value.ok().and_then(|mut line| line.remove(change.key)) else {
-            return false;
-        };
-        let section = wanted
-            .entry(change.section)
-            .or_insert_with(|| Value::Table(Table::new()));
-        let Some(section) = section.as_table_mut() else {
-            return false;
-        };
-        section.insert(change.key.to_owned(), value);
+    if !there {
+        // what the file ends with, after all that it says, stays above the heading
+        let mut above = file.trailing().as_str()?.to_owned();
+        if !above.is_empty() && !above.ends_with('\n') {
+            above.push('\n');
+        }
+        let says_nothing = file.is_empty() && above.is_empty();
+        let set_off = above
+            .lines()
+            .next_back()
+            .is_some_and(|last| last.trim().is_empty());
+        if !says_nothing && !set_off {
+            above.push('\n');
+        }
+        file.set_trailing("");
+        let heading = file.entry(name).or_insert(Item::Table(Table::new()));
+        let heading = heading.as_table_mut()?;
+        // a section that was there only as what its tables are inside of has a heading now:
+        // the next setting goes under it, and nothing is put above it a second time
+        heading.set_implicit(false);
+        // after every table that the file has
+        heading.set_position(Some(isize::MAX));
+        heading.decor_mut().set_prefix(above);
     }
-    new == wanted
+    file.get_mut(name)?.as_table_like_mut()
+}
+
+/// `text`, the text of a settings file, with each of `changes` made, or `None` if one cannot
+/// be made. A setting that the file says is changed where it is said, in whatever form, and
+/// what stands around its value stays: the space, and the comment that follows it. One that
+/// the file does not say is added to its section, after what the section holds. Everything
+/// else is left as it is.
+fn edited(text: &str, changes: &[Change]) -> Option<String> {
+    let mut file: DocumentMut = text.parse().ok()?;
+    for change in changes {
+        let mut value: Value = change.value.parse().ok()?;
+        let section = section_of(&mut file, change.section)?;
+        match section.get_mut(change.key) {
+            Some(Item::Value(said)) => {
+                *value.decor_mut() = said.decor().clone();
+                *said = value;
+            }
+            // a table of that name, which no setting is
+            Some(_) => return None,
+            None => {
+                section.insert(change.key, Item::Value(value));
+            }
+        }
+    }
+    let new = file.to_string();
+    // `toml_edit` ends each line that it writes as Unix does
+    Some(if text.contains("\r\n") {
+        new.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        new
+    })
 }
 
 /// Why preferences were not saved. In every case the settings file is as it was.
@@ -371,23 +316,21 @@ pub fn unused(file: &Path) -> Vec<String> {
 
 /// Writes to the settings file `file` what makes `wanted` hold, of what differs from `before`,
 /// which is what the file said when the person began. Gives the settings the file then holds,
-/// to put in use. The file is written only if it then says what was asked, and everything else
-/// as it did: one that is not written as `edited` expects is left as it was.
+/// to put in use. The file is written only if it then says what was asked: one that would not
+/// is left as it was.
 pub fn save(file: &Path, before: &Prefs, wanted: &Prefs) -> Result<Settings, NotSaved> {
     let changes = wanted.changes(before);
     let (text, settings, _) = on_file(file)?;
     if changes.is_empty() {
         return Ok(settings);
     }
-    let new = edited(&text, &changes);
     let by_hand = || {
-        let says = text.parse::<Table>().ok();
+        let says = text.parse::<DocumentMut>().ok();
         let lines = changes.iter().map(|change| change.by_hand(says.as_ref()));
         NotSaved::NotEditable(lines.collect())
     };
-    let Ok((mut settings, _)) = config::parse(&new) else {
-        return Err(by_hand());
-    };
+    let new = edited(&text, &changes).ok_or_else(by_hand)?;
+    let (mut settings, _) = config::parse(&new).map_err(|_| by_hand())?;
     // what the file would now say of each setting that was to change
     let holds = wanted.changes(&Prefs::of(&settings));
     if changes.iter().any(|change| {
@@ -395,9 +338,6 @@ pub fn save(file: &Path, before: &Prefs, wanted: &Prefs) -> Result<Settings, Not
             .iter()
             .any(|still| (still.section, still.key) == (change.section, change.key))
     }) {
-        return Err(by_hand());
-    }
-    if !says_only(&new, &text, &changes) {
         return Err(by_hand());
     }
     write(file, &new).map_err(|e| NotSaved::NotWritten(e.to_string()))?;
@@ -564,6 +504,11 @@ mod tests {
         }
     }
 
+    /// `text` with `changes` made: a text of settings that they can be made to.
+    fn edited(text: &str, changes: &[Change]) -> String {
+        super::edited(text, changes).unwrap_or_else(|| panic!("no change is made to {text}"))
+    }
+
     #[test]
     fn the_built_in_settings_are_what_a_person_starts_from() {
         assert_eq!(
@@ -685,21 +630,6 @@ mod tests {
     }
 
     #[test]
-    fn a_comment_starts_at_a_hash_that_is_outside_quotes() {
-        assert_eq!(comment_after(" 12.0"), "");
-        assert_eq!(comment_after(" 12.0 # tall"), " # tall");
-        assert_eq!(comment_after(" 12.0# tall"), "# tall");
-        assert_eq!(comment_after(" \"a # b\""), "");
-        assert_eq!(comment_after(" \"a # b\"\t# c"), "\t# c");
-        assert_eq!(comment_after(" 'a # b' # c"), " # c");
-        // an escaped quote does not end the string, and a backslash in single quotes escapes
-        // nothing
-        assert_eq!(comment_after(r#" "a \" # b" # c"#), " # c");
-        assert_eq!(comment_after(r" 'a \' # c"), " # c");
-        assert_eq!(comment_after(r#" "a \\" # c"#), " # c");
-    }
-
-    #[test]
     fn a_setting_that_is_not_said_is_added_after_the_last_one_of_its_section() {
         let text = "[appearance]\n\
                     # how tall\n\
@@ -763,6 +693,14 @@ mod tests {
             edited("[cache]\n\n", &[change("colors", "scheme", "\"default\"")]),
             "[cache]\n\n[colors]\nscheme = \"default\"\n"
         );
+        // a comment that the file ends with stays where it is, above the section
+        assert_eq!(
+            edited(
+                "[cache]\nmax_gb = 5\n# the end",
+                &[change("colors", "scheme", "\"default\"")]
+            ),
+            "[cache]\nmax_gb = 5\n# the end\n\n[colors]\nscheme = \"default\"\n"
+        );
         // A table inside the section is not the section. What is added reads as the section
         // of a file that has only the table.
         let text = "[colors.class]\nobject = \"#010203\"\n";
@@ -815,22 +753,16 @@ mod tests {
              row_height_max = 4\n\
              row_height = 20.0\n"
         );
-        assert_eq!(section_of("[appearance]\n"), Some("appearance"));
+        // no change is made to a text that is not TOML, or where a table has the setting's
+        // name, and none is made of a value that is not TOML
+        let taller = [change("appearance", "row_height", "20.0")];
+        assert_eq!(super::edited("[appearance\n", &taller), None);
         assert_eq!(
-            section_of("  [ appearance ]  # the view\r\n"),
-            Some("appearance")
+            super::edited("[appearance.row_height]\nmost = 48\n", &taller),
+            None
         );
-        assert_eq!(section_of("[colors.class]\n"), Some("colors.class"));
-        assert_eq!(section_of("[[appearance]]\n"), None);
-        assert_eq!(section_of("[appearance] row_height = 3\n"), None);
-        assert_eq!(section_of("appearance = [1]\n"), None);
-        assert_eq!(key_of("row_height = 3\n"), Some("row_height"));
-        assert_eq!(key_of("  max-gb=3\n"), Some("max-gb"));
-        assert_eq!(key_of("# row_height = 3\n"), None);
-        assert_eq!(key_of("\"row_height\" = 3\n"), None);
-        assert_eq!(key_of("a.b = 3\n"), None);
-        assert_eq!(key_of("[appearance]\n"), None);
-        assert_eq!(key_of(" = 3\n"), None);
+        let tall = [change("appearance", "row_height", "tall")];
+        assert_eq!(super::edited("[appearance]\n", &tall), None);
     }
 
     #[test]
@@ -1035,106 +967,117 @@ mod tests {
         assert_eq!(save(&file, &builtin(), &builtin()).unwrap_err(), not_read);
     }
 
-    /// A file can say a setting in ways that changing one line does not reach. The file is
-    /// then not written, and the person is told what to do to it.
+    /// A file can say a setting in other ways than on a line of its own under the heading of
+    /// its section. The setting is changed where it is said, one that is not said is added to
+    /// the section in the form the file has it, and the rest of the file is as it was.
     #[test]
-    fn a_file_that_the_change_cannot_safely_be_made_to_is_left_as_it_is() {
+    fn a_setting_is_changed_or_added_in_whatever_form_the_file_has_its_section() {
         let wanted = Prefs {
             scheme: Scheme::Default,
             row_height: 20.0,
+            lane_gutter: false,
             ..builtin()
         };
-        for text in [
+        for (text, saved) in [
             // the setting by its whole name, outside its section
-            "appearance.row_height = 12.0\n",
-            // the section on one line
-            "appearance = { row_height = 12.0 }\n",
+            (
+                "appearance.row_height = 12.0\n[links]\n# the end\n",
+                "appearance.row_height = 20.0\nappearance.lane_gutter = false\n[links]\n\
+                 # the end\n",
+            ),
+            // the section on one line: the space that stood before its closing brace stays
+            // where it stood
+            (
+                "appearance = { row_height = 12.0 }\n",
+                "appearance = { row_height = 20.0 , lane_gutter = false }\n",
+            ),
             // the key in quotes
-            "[appearance]\n\"row_height\" = 12.0\n",
+            (
+                "[appearance]\n\"row_height\" = 12.0 # tall\n",
+                "[appearance]\n\"row_height\" = 20.0 # tall\nlane_gutter = false\n",
+            ),
             // a value that goes on over the next line
-            "[colors]\nscheme = \"\"\"\ncolor-vision-deficiency\"\"\"\n[appearance]\n\
-             row_height = 12.0\n",
+            (
+                "[colors]\nscheme = \"\"\"\ncolor-vision-deficiency\"\"\"\n[appearance]\n\
+                 row_height = 12.0\n",
+                "[colors]\nscheme = \"default\"\n[appearance]\nrow_height = 20.0\n\
+                 lane_gutter = false\n",
+            ),
         ] {
             let scratch = Scratch::new();
             let file = scratch.file(text);
             let before = read(&file).unwrap_or_else(|e| panic!("{text}: {e:?}"));
-            let not_saved = save(&file, &before, &wanted).unwrap_err();
-            assert!(
-                matches!(not_saved, NotSaved::NotEditable(_)),
-                "{text}: {not_saved:?}"
-            );
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{text}");
+            let settings =
+                save(&file, &before, &wanted).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), saved, "{text}");
+            assert_eq!(Prefs::of(&settings), wanted, "{text}");
         }
-
-        // What is to be done by hand, setting by setting.
-        let scratch = Scratch::new();
-        let file = scratch.file("appearance = { row_height = 12.0 }\n");
-        let before = read(&file).unwrap();
-        let wanted = Prefs {
-            row_height: 20.0,
-            lane_gutter: false,
-            cache_max_gb: 5.0,
-            ..before
-        };
-        let not_saved = save(&file, &before, &wanted).unwrap_err();
-        assert_eq!(
-            not_saved,
-            NotSaved::NotEditable(
-                [
-                    "It already sets row_height of appearance, where this window cannot reach \
-                     it. Change it there to 20.0.",
-                    "It does not set lane_gutter of appearance yet. Add lane_gutter = false to \
-                     its appearance settings.",
-                    "It does not set max_gb of cache yet. Add max_gb = 5.0 to its cache settings.",
-                ]
-                .map(str::to_owned)
-                .to_vec()
-            )
-        );
-        assert_eq!(
-            not_saved.says(),
-            "The settings file is written in a way that cannot be changed safely from here, so \
-             it is left as it is. To make the change, edit it by hand:\n\
-             It already sets row_height of appearance, where this window cannot reach it. \
-             Change it there to 20.0.\n\
-             It does not set lane_gutter of appearance yet. Add lane_gutter = false to its \
-             appearance settings.\n\
-             It does not set max_gb of cache yet. Add max_gb = 5.0 to its cache settings."
-        );
     }
 
-    /// A file that sets a setting where a line change does not reach it has its section in a
-    /// form that a heading for the section, added to it, makes an error of. What the person
-    /// is told is to change the setting where it is, and holds no heading to add.
+    /// A section that the file has only tables inside of gets one heading, however many of its
+    /// settings are added, and what the file ended with stays above that heading. Every line
+    /// that the file had is still there.
     #[test]
-    fn what_is_to_be_done_by_hand_adds_no_heading_to_a_file_that_has_the_section() {
-        for text in [
-            "appearance.row_height = 12.0\n",
-            "appearance = { row_height = 12.0 }\n",
-            "[appearance]\n\"row_height\" = 12.0\n",
+    fn settings_added_to_a_section_that_had_only_tables_keep_what_the_file_ended_with() {
+        let both = [
+            change("appearance", "row_height", "20.0"),
+            change("appearance", "lane_gutter", "false"),
+        ];
+        for (text, saved) in [
+            (
+                "[appearance.foo]\nx = 1\n# note\n",
+                "[appearance.foo]\nx = 1\n# note\n\n[appearance]\nrow_height = 20.0\n\
+                 lane_gutter = false\n",
+            ),
+            // two such tables, with a comment between them and one after
+            (
+                "[appearance.foo]\nx = 1\n# mid\n[appearance.bar]\ny = 2\n# end\n",
+                "[appearance.foo]\nx = 1\n# mid\n[appearance.bar]\ny = 2\n# end\n\n\
+                 [appearance]\nrow_height = 20.0\nlane_gutter = false\n",
+            ),
+            // a comment inside the table, and none after it
+            (
+                "[appearance.foo]\n# inside\nx = 1\n",
+                "[appearance.foo]\n# inside\nx = 1\n\n[appearance]\nrow_height = 20.0\n\
+                 lane_gutter = false\n",
+            ),
+            // lines that end as Windows ends them
+            (
+                "[appearance.foo]\r\nx = 1\r\n# note\r\n",
+                "[appearance.foo]\r\nx = 1\r\n# note\r\n\r\n[appearance]\r\n\
+                 row_height = 20.0\r\nlane_gutter = false\r\n",
+            ),
         ] {
-            let scratch = Scratch::new();
-            let file = scratch.file(text);
-            let before = read(&file).unwrap();
-            let wanted = Prefs {
-                row_height: 20.0,
-                ..before
-            };
-            let not_saved = save(&file, &before, &wanted).unwrap_err();
-            assert_eq!(
-                not_saved,
-                NotSaved::NotEditable(vec![
-                    "It already sets row_height of appearance, where this window cannot reach \
-                     it. Change it there to 20.0."
-                        .to_owned()
-                ]),
-                "{text}"
-            );
-            assert!(!not_saved.says().contains("[appearance]"), "{text}");
-            // a heading for the section with the setting under it, added to the file, is an
-            // error
-            let broken = format!("{text}[appearance]\nrow_height = 20.0\n");
-            assert!(config::parse(&broken).is_err(), "{text}");
+            assert_eq!(edited(text, &both), saved, "{text}");
+        }
+    }
+
+    /// A file whose last line is a comment with no end of line keeps that comment last where
+    /// the section is said by whole names, and a table that follows the section's own heading
+    /// keeps the comment after it.
+    #[test]
+    fn a_comment_that_ends_the_file_stays_where_it_is() {
+        let both = [
+            change("appearance", "row_height", "20.0"),
+            change("appearance", "lane_gutter", "false"),
+        ];
+        for (text, saved) in [
+            (
+                "appearance.row_height = 12.0 # x\n# end",
+                "appearance.row_height = 20.0 # x\nappearance.lane_gutter = false\n# end",
+            ),
+            (
+                "[appearance]\nrow_height = 12.0\n[appearance.foo]\nx = 1\n# end\n",
+                "[appearance]\nrow_height = 20.0\nlane_gutter = false\n[appearance.foo]\n\
+                 x = 1\n# end\n",
+            ),
+            (
+                "[appearance.foo]\nx = 1\n[appearance]\nrow_height = 12.0\n# end\n",
+                "[appearance.foo]\nx = 1\n[appearance]\nrow_height = 20.0\n\
+                 lane_gutter = false\n# end\n",
+            ),
+        ] {
+            assert_eq!(edited(text, &both), saved, "{text}");
         }
     }
 
@@ -1151,8 +1094,9 @@ mod tests {
             lane_gutter: false,
             ..before
         };
+        let not_saved = save(&file, &before, &wanted).unwrap_err();
         assert_eq!(
-            save(&file, &before, &wanted).unwrap_err(),
+            not_saved,
             NotSaved::NotEditable(
                 [
                     "It already sets row_height of appearance, where this window cannot reach \
@@ -1163,6 +1107,15 @@ mod tests {
                 .map(str::to_owned)
                 .to_vec()
             )
+        );
+        assert_eq!(
+            not_saved.says(),
+            "The settings file is written in a way that cannot be changed safely from here, so \
+             it is left as it is. To make the change, edit it by hand:\n\
+             It already sets row_height of appearance, where this window cannot reach it. \
+             Change it there to 1000.0.\n\
+             It does not set lane_gutter of appearance yet. Add lane_gutter = false to its \
+             appearance settings."
         );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     }
@@ -1177,8 +1130,7 @@ mod tests {
                                       [appearance]\n\
                                       row_height = 12.0\n";
 
-    /// The change would be made inside the value, and the setting would stay as it is: the
-    /// file is not written.
+    /// The setting is changed under the heading of its section, and the value is as it was.
     #[test]
     fn a_heading_inside_a_value_is_not_taken_for_the_section() {
         let scratch = Scratch::new();
@@ -1189,73 +1141,19 @@ mod tests {
             row_height: 20.0,
             ..before
         };
+        let settings = save(&file, &before, &wanted).unwrap();
         assert_eq!(
-            save(&file, &before, &wanted).unwrap_err(),
-            NotSaved::NotEditable(vec![
-                "It already sets row_height of appearance, where this window cannot reach it. \
-                 Change it there to 20.0."
-                    .to_owned()
-            ])
+            std::fs::read_to_string(&file).unwrap(),
+            HEADING_IN_A_VALUE.replace(
+                "{id}\"\"\"\n[appearance]\nrow_height = 12.0\n",
+                "{id}\"\"\"\n[appearance]\nrow_height = 20.0\n",
+            )
         );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), HEADING_IN_A_VALUE);
-    }
-
-    /// The file may come to say what is wanted while the window is open. A change that is
-    /// then made inside a value leaves the file saying what was asked, and saying something
-    /// else differently: it is not written.
-    #[test]
-    fn a_change_that_would_change_what_else_the_file_says_is_not_written() {
-        let scratch = Scratch::new();
-        let file = scratch.file(HEADING_IN_A_VALUE);
-        let before = read(&file).unwrap();
-        let meanwhile = HEADING_IN_A_VALUE.replace(
-            "{id}\"\"\"\n[appearance]\nrow_height = 12.0\n",
-            "{id}\"\"\"\n[appearance]\nrow_height = 20.0\n",
-        );
-        assert_ne!(meanwhile, HEADING_IN_A_VALUE);
-        std::fs::write(&file, &meanwhile).unwrap();
-        let wanted = Prefs {
-            row_height: 20.0,
-            ..before
-        };
-        let not_saved = save(&file, &before, &wanted).unwrap_err();
-        assert!(
-            matches!(not_saved, NotSaved::NotEditable(_)),
-            "{not_saved:?}"
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), meanwhile);
-        let (settings, _) = config::parse(&meanwhile).unwrap();
+        assert_eq!(settings.appearance.row_height, Some(20.0));
         assert_eq!(
             settings.links.build.as_deref(),
             Some("[appearance]\nrow_height = 12.0\nhttps://example.com/{id}")
         );
-    }
-
-    #[test]
-    fn a_file_says_only_what_it_said_and_what_was_changed() {
-        let text = "[appearance]\nrow_height = 12\n[cache]\nmax_gb = 5\n";
-        let taller = [change("appearance", "row_height", "20.0")];
-        assert!(says_only(
-            "# taller\n[cache]\nmax_gb = 5\n[appearance]\nrow_height = 20.0\n",
-            text,
-            &taller
-        ));
-        assert!(says_only(
-            "[appearance]\nrow_height = 12\n[cache]\nmax_gb = 5\n[colors]\nscheme = \"default\"\n",
-            text,
-            &[change("colors", "scheme", "\"default\"")]
-        ));
-        // the change is not made, something else is changed, something is added or gone, or
-        // the file has an error
-        for new in [
-            text,
-            "[appearance]\nrow_height = 20.0\n[cache]\nmax_gb = 6\n",
-            "[appearance]\nrow_height = 20.0\nlane_gutter = false\n[cache]\nmax_gb = 5\n",
-            "[appearance]\nrow_height = 20.0\n",
-            "[appearance\nrow_height = 20.0\n[cache]\nmax_gb = 5\n",
-        ] {
-            assert!(!says_only(new, text, &taller), "{new}");
-        }
     }
 
     /// A file that says what this retrace does not use is no file with an error: it is read,

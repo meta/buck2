@@ -12,7 +12,6 @@ pub mod data;
 pub mod handle;
 pub mod in_memory;
 pub mod noop;
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the next commit"))]
 pub(crate) mod overlap;
 pub mod support;
 pub mod traits;

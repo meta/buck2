@@ -22,6 +22,7 @@
 
 use std::any::TypeId;
 use std::sync::Arc;
+use std::time::Instant;
 
 use dupe::Dupe;
 
@@ -32,6 +33,8 @@ use crate::PagableDeserializerRecipe;
 use crate::PagableSerialize;
 use crate::PagableSerializer;
 use crate::storage::data::DataKey;
+use crate::storage::overlap::Helpers;
+use crate::storage::overlap::OverlapListLoads;
 
 /// Outcome of preparing an Arc payload for page-out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,6 +128,72 @@ pub fn deserialize_arc<'de, T: ArcErase, D: PagableDeserializer<'de> + ?Sized>(
 ) -> anyhow::Result<T> {
     let arc_box = deserializer.deserialize_arc(TypeId::of::<T>(), deserialize_erased::<T>)?;
     downcast_erased(&*arc_box)
+}
+
+/// [`deserialize_arc`] for a `Vec` of arcs, for the
+/// [`pagable_deserialize_vec`](PagableDeserialize::pagable_deserialize_vec) of an
+/// [`ArcErase`] type or of a wrapper around one.
+///
+/// Loads the same arcs as deserializing them in turn, and does just that until the list
+/// has taken long. What is then left of it is loaded on helper threads, so that loads
+/// waiting on storage overlap. Worth using where the arcs of the list have many arcs
+/// below them, as the nodes of a graph do.
+pub fn deserialize_arc_vec<'de, T: ArcErase, D: PagableDeserializer<'de> + ?Sized>(
+    deserializer: &mut D,
+) -> anyhow::Result<Vec<T>> {
+    let len = <usize as serde::Deserialize>::deserialize(deserializer.serde())?;
+    let started = Instant::now();
+    let mut arcs = Vec::with_capacity(len);
+    while arcs.len() < len {
+        arcs.push(deserialize_arc(deserializer)?);
+        deserialize_rest_on_helpers(started, deserializer, len, &mut arcs)?;
+    }
+    Ok(arcs)
+}
+
+/// Adds to `arcs` what is left of a list of `len` arcs that started loading at `started`,
+/// loaded on helper threads, if there are helpers for it yet ([`Helpers::for_list`]) and
+/// the arcs have stable keys to load them by. Otherwise consumes and adds nothing.
+// Not inlined, to keep what it needs out of the frame of `deserialize_arc_vec`, which is
+// on the stack once for each level of a nest of lists.
+#[inline(never)]
+fn deserialize_rest_on_helpers<'de, T: ArcErase, D: PagableDeserializer<'de> + ?Sized>(
+    started: Instant,
+    deserializer: &mut D,
+    len: usize,
+    arcs: &mut Vec<T>,
+) -> anyhow::Result<()> {
+    let left = len - arcs.len();
+    let enabled = || {
+        deserializer
+            .storage_context()
+            .get::<OverlapListLoads>()
+            .is_some()
+    };
+    let Some(helpers) = Helpers::for_list(started, left, enabled) else {
+        return Ok(());
+    };
+    let mut keys = Vec::with_capacity(left);
+    for _ in 0..left {
+        match deserializer.take_arc_key()? {
+            Some(key) => keys.push(key),
+            None if keys.is_empty() => return Ok(()),
+            None => return Err(anyhow::anyhow!("An arc slot after one with a key has none")),
+        }
+    }
+    let storage = deserializer.storage().dupe();
+    // Each load is the one `deserialize_arc` makes: an arc that is live is not read, and
+    // one that several threads ask for is read once.
+    let loaded = helpers.load_all(
+        left,
+        Box::new(move |index| {
+            storage.deserialize_arc_by_key(keys[index], TypeId::of::<T>(), deserialize_erased::<T>)
+        }),
+    )?;
+    for arc_box in &loaded {
+        arcs.push(downcast_erased(&**arc_box)?);
+    }
+    Ok(())
 }
 
 impl<T: ArcErase> ArcEraseDyn for T {

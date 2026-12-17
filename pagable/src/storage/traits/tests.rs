@@ -229,6 +229,12 @@ struct CountingStorage {
     /// Whether the ticket of a row says how many rows were stored up to it, in shard 0,
     /// rather than that the row has committed.
     queues: bool,
+    /// How long each `fetch_data_blocking` takes.
+    fetch_delay: Duration,
+    /// The threads that called `fetch_data_blocking`.
+    fetch_threads: Mutex<Vec<thread::ThreadId>>,
+    /// A key whose `fetch_data_blocking` fails.
+    failing_key: Mutex<Option<DataKey>>,
 }
 
 impl CountingStorage {
@@ -239,6 +245,9 @@ impl CountingStorage {
             store_count: AtomicUsize::new(0),
             keyed_while_visible: AtomicBool::new(false),
             queues: false,
+            fetch_delay: Duration::ZERO,
+            fetch_threads: Mutex::new(Vec::new()),
+            failing_key: Mutex::new(None),
         }
     }
 
@@ -276,6 +285,11 @@ impl PagableStorage for CountingStorage {
 
     fn fetch_data_blocking(&self, key: &DataKey) -> anyhow::Result<Arc<PagableData>> {
         self.fetch_count.fetch_add(1, Ordering::SeqCst);
+        self.fetch_threads.lock().push(thread::current().id());
+        thread::sleep(self.fetch_delay);
+        if *self.failing_key.lock() == Some(*key) {
+            return Err(anyhow::anyhow!("a fetch that fails"));
+        }
         self.inner.fetch_data_blocking(key)
     }
 
@@ -2390,4 +2404,186 @@ fn into_slot_chunks_returns_every_slot() {
 
     drop(chunks);
     assert!(arcs.iter().all(|arc| Arc::weak_count(arc) == 0));
+}
+
+/// An arc whose `Vec` is read with `deserialize_arc_vec`.
+struct ListedArc(Arc<Vec<u8>>);
+
+impl PagableSerialize for ListedArc {
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> crate::Result<()> {
+        self.0.pagable_serialize(serializer)
+    }
+}
+
+impl<'de> PagableDeserialize<'de> for ListedArc {
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> crate::Result<Self> {
+        Ok(Self(Arc::pagable_deserialize(deserializer)?))
+    }
+
+    fn pagable_deserialize_vec<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> crate::Result<Vec<Self>> {
+        Ok(crate::arc_erase::deserialize_arc_vec(deserializer)?
+            .into_iter()
+            .map(Self)
+            .collect())
+    }
+}
+
+/// Pages out a row holding `arcs` as a list and returns its key. The arcs are dropped, so
+/// that reading the row back reads theirs.
+fn page_out_listed_arcs(
+    storage: &CountingStorage,
+    arcs: Vec<Arc<Vec<u8>>>,
+) -> anyhow::Result<DataKey> {
+    let storage_context = storage.storage_context();
+    let mut ser = SerializerForPaging::new(storage_context);
+    arcs.into_iter()
+        .map(ListedArc)
+        .collect::<Vec<_>>()
+        .pagable_serialize(&mut ser)?;
+    let (data, arcs) = ser.finish();
+    let key = storage
+        .page_out_item(data, arcs, &ArcSerCache::new(), storage_context)
+        .map_err(|e| match e {
+            PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
+            PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
+        })?;
+    storage.flush()?;
+    Ok(key)
+}
+
+fn page_in_listed_arcs(
+    storage: &Arc<CountingStorage>,
+    key: DataKey,
+) -> anyhow::Result<Vec<Arc<Vec<u8>>>> {
+    let handle = PagableStorageHandle::new(storage.dupe() as Arc<dyn PagableStorage>);
+    let data = storage.fetch_data_blocking(&key)?;
+    let mut de = handle.root_deserializer(key, &data);
+    let listed: Vec<ListedArc> = PagableDeserialize::pagable_deserialize(&mut de)?;
+    Ok(listed.into_iter().map(|listed| listed.0).collect())
+}
+
+/// A list of arcs holds what reading its arcs in turn would, and reads each row once.
+// Under Miri every list gets helpers, because Miri's clock advances with every basic block.
+// Helpers park, and `parking_lot_core`'s wait queue casts integers to pointers.
+#[cfg(not(miri))]
+#[test]
+fn a_list_of_arcs_loads_each_arc_once_and_in_order() -> anyhow::Result<()> {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let mut arcs: Vec<_> = (0..8u8).map(|i| Arc::new(vec![i; 100])).collect();
+    arcs.push(arcs[3].dupe());
+    let key = page_out_listed_arcs(&storage, arcs)?;
+
+    let loaded = page_in_listed_arcs(&storage, key)?;
+
+    assert_eq!(
+        loaded.iter().map(|arc| arc[0]).collect::<Vec<_>>(),
+        [0, 1, 2, 3, 4, 5, 6, 7, 3]
+    );
+    assert!(Arc::ptr_eq(&loaded[3], &loaded[8]));
+    assert_eq!(
+        storage.fetch_count.load(Ordering::SeqCst),
+        1 + 8,
+        "the row of the list and one row for each arc"
+    );
+    Ok(())
+}
+
+/// A storage over `mem` whose rows take 5ms to fetch, holding a list of 32 arcs, and the
+/// key of the list.
+fn slow_list_of_arcs(
+    mem: &InMemoryPagableStorage,
+) -> anyhow::Result<(Arc<CountingStorage>, DataKey)> {
+    let storage = Arc::new(CountingStorage {
+        fetch_delay: Duration::from_millis(5),
+        ..CountingStorage::new(mem.handle())
+    });
+    let arcs = (0..32u8).map(|i| Arc::new(vec![i; 100])).collect();
+    let key = page_out_listed_arcs(&storage, arcs)?;
+    Ok((storage, key))
+}
+
+/// Once a list has been loading for long enough, helper threads load what is left of it.
+// Parks threads, and `parking_lot_core`'s wait queue casts integers to pointers.
+#[cfg(not(miri))]
+#[test]
+fn a_slow_list_of_arcs_is_left_to_helper_threads() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()?;
+    let _entered = runtime.enter();
+    let mem = InMemoryPagableStorage::new();
+    let (storage, key) = slow_list_of_arcs(&mem)?;
+    storage
+        .storage_context()
+        .get_or_init(|| crate::storage::OverlapListLoads);
+
+    let loaded = page_in_listed_arcs(&storage, key)?;
+
+    assert_eq!(
+        loaded.iter().map(|arc| arc[0]).collect::<Vec<_>>(),
+        (0..32u8).collect::<Vec<_>>()
+    );
+    let threads = storage.fetch_threads.lock();
+    assert_eq!(threads.len(), 1 + 32, "no row is read twice");
+    let caller = thread::current().id();
+    let by_caller = threads
+        .iter()
+        .take_while(|thread| **thread == caller)
+        .count();
+    assert!(by_caller >= 2, "the row of the list and its first arc");
+    assert!(by_caller < threads.len(), "only the caller read rows");
+    assert!(
+        !threads[by_caller..].contains(&caller),
+        "the caller read rows while its helpers did"
+    );
+    Ok(())
+}
+
+/// Without `OverlapListLoads` in the storage's state, a list stays with its reader.
+#[test]
+fn a_slow_list_of_arcs_stays_with_its_reader_where_lists_are_not_shared() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()?;
+    let _entered = runtime.enter();
+    let mem = InMemoryPagableStorage::new();
+    let (storage, key) = slow_list_of_arcs(&mem)?;
+
+    let loaded = page_in_listed_arcs(&storage, key)?;
+
+    assert_eq!(
+        loaded.iter().map(|arc| arc[0]).collect::<Vec<_>>(),
+        (0..32u8).collect::<Vec<_>>()
+    );
+    let caller = thread::current().id();
+    let threads = storage.fetch_threads.lock();
+    assert_eq!(*threads, vec![caller; 1 + 32]);
+    Ok(())
+}
+
+/// A list fails with the failure of an arc of it.
+// Parks threads under Miri, as `a_list_of_arcs_loads_each_arc_once_and_in_order` does.
+#[cfg(not(miri))]
+#[test]
+fn a_list_of_arcs_fails_when_an_arc_of_it_does() -> anyhow::Result<()> {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let arcs = (0..8u8).map(|i| Arc::new(vec![i; 100])).collect();
+    let key = page_out_listed_arcs(&storage, arcs)?;
+    let row = storage.fetch_data_blocking(&key)?;
+    *storage.failing_key.lock() = Some(row.arcs[5]);
+
+    let error = page_in_listed_arcs(&storage, key).expect_err("an arc of the list fails");
+
+    assert!(
+        format!("{error:#}").contains("a fetch that fails"),
+        "{error:#}"
+    );
+    Ok(())
 }

@@ -436,8 +436,8 @@ class ComposableTargetInference(
    *
    * A constructor has no applier of its own: the backend leaves its scheme's target `_`, as no call
    * it makes takes part in inference. A constructor whose every position declares its applier gets
-   * no default, as the backend writes no scheme for it: inference cannot change it. A value
-   * parameter the declaration's code never reads keeps `_`: nothing binds it.
+   * no default, as the backend writes no scheme for it: inference cannot change it. A position the
+   * declaration's code never reads, its extension receiver included, keeps `_`: nothing binds it.
    */
   fun defaultAnnotation(function: FirFunction): ComposableTargetAnnotation? =
       when (shapeOf(function)) {
@@ -454,8 +454,7 @@ class ComposableTargetInference(
           val positionTypes = positions.map { it.second }
           val read = readParameters(function)
           val parameters = positions.map { (parameter, type) ->
-            val unread = read != null && parameter is FirValueParameterSymbol && parameter !in read
-            parameterScheme(type, if (unread) Open(-1) else ui)
+            parameterScheme(type, if (read != null && parameter !in read) Open(-1) else ui)
           }
           val target = if (constructor) Open(-1) else ui
           when {
@@ -476,9 +475,10 @@ class ComposableTargetInference(
       }
 
   /**
-   * The value parameters [function]'s code reads: its body and its parameters' default values. Null
-   * when code elsewhere can read them too: a constructor's, through the class's initializers, and a
-   * bodyless member's, through the bodies that implement it.
+   * The parameters [function]'s code reads: its body and its parameters' default values, the
+   * extension receiver through `this`, written or implicit. Null when code elsewhere can read them
+   * too: a constructor's, through the class's initializers, and a bodyless member's, through the
+   * bodies that implement it.
    */
   private fun readParameters(function: FirFunction): Set<FirBasedSymbol<*>>? {
     if (function is FirConstructor || function.body == null) return null
@@ -486,10 +486,14 @@ class ComposableTargetInference(
     val visitor =
         object : FirVisitorVoid() {
           override fun visitElement(element: FirElement) {
-            if (element is FirPropertyAccessExpression) {
-              (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol?.let {
-                read += it
-              }
+            when (element) {
+              is FirPropertyAccessExpression ->
+                  (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol?.let {
+                    read += it
+                  }
+              is FirThisReceiverExpression ->
+                  element.calleeReference.boundSymbol?.let { read += it }
+              else -> {}
             }
             element.acceptChildren(this)
           }

@@ -256,8 +256,29 @@ impl<'c> UqueryEnvironment<'c> {
             .get_interpreter_results(target.pkg())
             .await
             .with_buck_error_context(|| format!("Error looking up `{target}`"))?;
-        Ok(package.resolve_target(target.name())?.to_owned())
+        let node = package.resolve_target(target.name())?.to_owned();
+        compute_deps_on_another_task(&node).await;
+        Ok(node)
     }
+}
+
+/// Has the deps of `node` computed on another task, unless the node has them already.
+///
+/// A node computes its deps from its attributes the first time they are asked for, and keeps
+/// them. A traversal asks for the deps of every node it visits, on the one task it runs on.
+/// In a package that was just loaded, or read back from the paging store, it would compute
+/// them one node after another, and look up no further nodes while it does.
+async fn compute_deps_on_another_task(node: &TargetNode) {
+    if node.as_ref().deps_are_computed() {
+        return;
+    }
+    let node = node.dupe();
+    // If the task fails, whoever asks for the deps next computes them, as before.
+    let _joined = tokio::task::spawn(async move {
+        // Asking for the deps is what computes them.
+        let _first = node.as_ref().deps().next();
+    })
+    .await;
 }
 
 #[async_trait]
@@ -831,6 +852,7 @@ pub(crate) async fn get_transitive_loads(
 mod known_target_tests {
     use buck2_node::nodes::unconfigured::testing::TargetNodeExt;
     use buck2_node::rule_type::RuleType;
+    use futures::FutureExt;
 
     use super::*;
 
@@ -889,5 +911,26 @@ mod known_target_tests {
         );
         assert!(env.known_target(parent).is_none());
         Ok(())
+    }
+
+    fn node_without_deps() -> TargetNode {
+        let label = TargetLabel::testing_parse("root//pkg:node");
+        TargetNode::testing_new(label, RuleType::Forward, Vec::new(), None)
+    }
+
+    #[tokio::test]
+    async fn the_deps_of_a_node_without_them_are_computed() {
+        let node = node_without_deps();
+        assert!(!node.as_ref().deps_are_computed());
+        compute_deps_on_another_task(&node).await;
+        assert!(node.as_ref().deps_are_computed());
+    }
+
+    #[test]
+    fn a_node_with_its_deps_starts_no_task() {
+        let node = node_without_deps();
+        assert_eq!(node.as_ref().deps().next(), None);
+        // Outside a runtime, starting a task would panic.
+        assert!(compute_deps_on_another_task(&node).now_or_never().is_some());
     }
 }

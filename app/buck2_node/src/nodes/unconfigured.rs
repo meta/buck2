@@ -820,6 +820,12 @@ impl<'a> TargetNodeRef<'a> {
             .map(|(d, k)| (d, *k))
     }
 
+    /// Whether this node's deps have been computed from its attributes, as the first call to
+    /// any of the accessors below does.
+    pub fn deps_are_computed(self) -> bool {
+        self.0.get().deps_cache.0.get().is_some()
+    }
+
     /// Returns all deps for this node that we know about after processing the build file
     pub fn deps(self) -> impl Iterator<Item = &'a TargetLabel> {
         let deps_cache = self.0.get().deps_cache();

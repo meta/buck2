@@ -45,6 +45,7 @@ pub use typetag::PagableRegisteredFor;
 pub use typetag::PagableTagged;
 pub use typetag::PagableTypeTag;
 
+pub mod alloc_counters;
 pub mod arc_erase;
 pub mod context;
 mod deferred_value;

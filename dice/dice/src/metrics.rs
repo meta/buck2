@@ -8,7 +8,6 @@
  * above-listed licenses.
  */
 
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -16,6 +15,8 @@ use std::thread;
 use std::thread::ThreadId;
 
 use derive_more::AddAssign;
+use pagable::alloc_counters::ThreadAllocCountersFn;
+use pagable::alloc_counters::thread_alloc_counters;
 
 /// Dice metrics.
 #[derive(Debug)]
@@ -48,18 +49,12 @@ pub struct PageInKeyTypeMetrics {
     pub restored_bytes: i64,
 }
 
-/// Reads the calling thread's cumulative `(allocated, deallocated)` byte totals.
-///
-/// Installed by the embedder, because the counters come from the allocator and
-/// dice stays allocator-agnostic. Without one, paging memory accounting is off and
-/// the totals stay zero.
-pub type ThreadAllocCountersFn = fn() -> Option<(u64, u64)>;
-
-static THREAD_ALLOC_COUNTERS: OnceLock<ThreadAllocCountersFn> = OnceLock::new();
-
-/// Enables paging memory accounting. Later calls are ignored.
+/// Enables paging memory accounting, with the reader of the allocator's per-thread
+/// counters. Installed by the embedder, because the counters come from the allocator
+/// and dice stays allocator-agnostic. Without one, paging memory accounting is off and
+/// the totals stay zero. Later calls are ignored.
 pub fn set_thread_alloc_counters(f: ThreadAllocCountersFn) {
-    let _ignored = THREAD_ALLOC_COUNTERS.set(f);
+    pagable::alloc_counters::set_thread_alloc_counters(f);
 }
 
 /// Whether the counters can actually be read, which is what separates a real
@@ -67,7 +62,7 @@ pub fn set_thread_alloc_counters(f: ThreadAllocCountersFn) {
 /// just checking one is installed, since an installed reader still yields
 /// nothing when the allocator does not supply the counters.
 pub(crate) fn thread_alloc_counters_available() -> bool {
-    THREAD_ALLOC_COUNTERS.get().and_then(|f| f()).is_some()
+    thread_alloc_counters().is_some()
 }
 
 /// Net memory movement on one thread across a window of work.
@@ -88,9 +83,7 @@ pub(crate) struct AllocWindow(Option<(ThreadId, u64, u64)>);
 impl AllocWindow {
     pub(crate) fn open() -> AllocWindow {
         AllocWindow(
-            THREAD_ALLOC_COUNTERS
-                .get()
-                .and_then(|f| f())
+            thread_alloc_counters()
                 .map(|(allocated, deallocated)| (thread::current().id(), allocated, deallocated)),
         )
     }
@@ -118,7 +111,7 @@ impl AllocWindow {
         if start_thread != thread::current().id() {
             return 0;
         }
-        let Some((end_alloc, end_dealloc)) = THREAD_ALLOC_COUNTERS.get().and_then(|f| f()) else {
+        let Some((end_alloc, end_dealloc)) = thread_alloc_counters() else {
             return 0;
         };
         // Same thread, so the allocator's counters have only grown. The casts fit

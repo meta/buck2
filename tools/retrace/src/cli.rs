@@ -98,18 +98,18 @@ pub struct Args {
     #[command(subcommand)]
     pub verb: Option<Verb>,
 
-    /// An event log, a Command ID or a trace JSON (see more with '--help')
+    /// An event log, a Command ID or a conversion (see more with '--help')
     #[arg(
         value_name = "INPUT",
         long_help = "A buck2 event log (.pb.zst, .pb.gz, .pb, .proto, .json-lines[.zst|.gz]), a \
-                     Command ID (the UUID buck2 prints), or a trace JSON retrace wrote earlier. \
-                     Event logs and Command IDs are converted first, and an unchanged conversion \
-                     is reused. Record the action graph with `buck2 build --log-action-graph`."
+                     Command ID (the UUID buck2 prints), or a conversion retrace made earlier \
+                     (<id>.retrace). Event logs and Command IDs are converted first, and an \
+                     unchanged conversion is reused. Record the action graph with \
+                     `buck2 build --log-action-graph`."
     )]
     pub input: Option<String>,
 
-    /// Inputs after the first, which are too many: they are read so that `main` can say how
-    /// a graph is named.
+    /// Inputs after the first, which are too many: they are read so that `main` can say so.
     #[arg(hide = true)]
     pub extra: Vec<String>,
 
@@ -132,7 +132,7 @@ pub struct Args {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Verb {
-    /// Convert an event log into retrace's files without opening the window
+    /// Convert an event log into a conversion file without opening the window
     #[command(override_usage = "retrace ingest [--out=<DIR>] [--phases] <INPUT|--last>")]
     Ingest(Ingest),
 
@@ -232,21 +232,11 @@ pub struct Source {
     #[arg(
         long,
         long_help = "Read an event log or a Command ID in one pass and write nothing: no \
-                     converted files are made, and the cache is neither read nor added to. For \
+                     conversion is made, and the cache is neither read nor added to. For \
                      --json, --stats and --summary, which print what they print without it. Not \
-                     with a trace JSON, --out, --graph or --action=action:N"
+                     with a conversion, --out or --action=action:N"
     )]
     pub no_cache: bool,
-
-    /// The dependency graph for a trace JSON
-    #[arg(
-        long,
-        require_equals = true,
-        value_name = "PATH",
-        value_parser = NonEmptyStringValueParser::new(),
-        long_help = "The dependency graph for a trace JSON [default: the <id>-graph.json beside it]"
-    )]
-    pub graph: Option<String>,
 
     /// Which run to analyze, by ID or position
     #[arg(
@@ -271,16 +261,15 @@ pub struct Source {
     )]
     pub max_input_bytes: Option<u64>,
 
-    /// Trace-JSON parser workers
+    /// With --no-cache: the most threads that make the trace's rows
     #[arg(
         long,
         require_equals = true,
         value_name = "N",
-        long_help = "Trace-JSON parser workers: 0 picks up to 16 within the available cores, 1 \
-                     parses inline. Converting an event log sizes its own pools. With --no-cache \
-                     there is no trace JSON: N is then the most threads that make and read the \
-                     trace's rows (twelve at most; 1 leaves them to the main thread), and the \
-                     threads that decode the event log are not counted. [default: 0]"
+        long_help = "With --no-cache: the most threads that make and read the trace's rows. 0 \
+                     picks up to twelve within the available cores, and 1 leaves the rows to the \
+                     main thread. The threads that decode the event log are not counted. Without \
+                     --no-cache it bounds nothing: a conversion sizes its own pools. [default: 0]"
     )]
     pub threads: Option<usize>,
 }
@@ -447,8 +436,8 @@ mod tests {
             .filter_map(|option| option.get_long())
             .map(|name| format!("--{name}"))
             .collect();
-        // the 22 of retrace, and clap's own for the help
-        assert_eq!(options.len(), 24, "{options:?}");
+        // the 21 of retrace, and clap's own for the help
+        assert_eq!(options.len(), 23, "{options:?}");
         for option in options {
             assert!(long.contains(&option), "{option} missing from --help");
             assert!(short.contains(&option), "{option} missing from -h");

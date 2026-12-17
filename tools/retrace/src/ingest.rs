@@ -8,29 +8,26 @@
  * above-listed licenses.
  */
 
-//! Build-log ingestion: a buck2 event log (or just its trace id) in,
-//! `-trace.json`, `-graph.json`, and `-execution.bin` artifacts on disk out.
+//! Build-log ingestion: a buck2 event log (or just its trace id) in, the
+//! conversion file `<Command ID>.retrace` on disk out (`crate::conversion`).
 //!
 //! This replaces the external converter step (`buck2 log show |
 //! trace-buck.py`): the log is decoded natively via `buck2_event_log`
 //! and the writer/reader pair now lives in one diff stack, so an
 //! encoding change is a co-edit instead of a cross-repo skew (the
-//! failure mode that motivated this module).  Writing durable artifacts
+//! failure mode that motivated this module).  Writing a durable file
 //! to disk is deliberate — buck2's own logs expire
 //! within days (locally only the newest few are kept; the uploaded
-//! copy has a TTL), while the emitted artifacts are the long-term record a
+//! copy has a TTL), while the conversion is the long-term record a
 //! later analysis or batch tool reads. Explicit ingestion always exports;
 //! viewer auto-open can reuse a completed conversion after validating its
-//! invocation header, source identity, options, and all three artifacts.
+//! invocation header, source identity and options against the file.
 //!
-//! Publication: every output is written to a uniquely named staging
-//! file beside its final name. After all three are complete, publish
-//! execution evidence first, then graph, then trace. A pre-publication
-//! refusal removes its staged files. Publication is not one atomic step:
-//! an I/O failure or concurrent reader can observe a partial generation.
-//! The graph/trace capture stamp (`graph::check_pair`) and execution-store
-//! identity checks refuse mismatched artifacts. Writers of the same command
-//! hold one cross-process lock through receipt publication.
+//! Publication: the file is written under a uniquely named staging name
+//! beside its final name, and gets that name by one rename once it is
+//! whole. A refusal before that removes what was staged, and leaves an
+//! earlier conversion of the command as it was. Writers of the same command
+//! hold one cross-process lock through publication.
 
 mod cache;
 mod compact;
@@ -47,17 +44,32 @@ pub(crate) mod unwritten;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr as _;
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use anyhow::Context as _;
 use buck2_common::invocation_roots::find_invocation_roots;
 use buck2_event_log::read::EventLogPathBuf;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::working_dir::AbsWorkingDir;
 
-pub(super) fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
+use self::unwritten::InMemory;
+use self::unwritten::Want;
+use crate::conversion::Build;
+use crate::conversion::Conversion;
+use crate::conversion::Note;
+use crate::conversion::Of;
+use crate::conversion::Writer;
+use crate::graph::Graph;
+use crate::graph::GraphLoadOpts;
+use crate::graph::UnwrittenRows;
+
+/// A new file that only its owner can read: where a log that is fetched is put.
+#[cfg(any(fbcode_build, all(test, unix)))]
+fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -183,14 +195,23 @@ fn download_staging_prefixes(id: &str) -> [String; 2] {
     [format!("{id}.pb.zst."), format!("{id}-download.stderr.")]
 }
 
+/// What the files of a conversion were called, after the Command ID, while a conversion was
+/// four files. An earlier retrace may have left them behind, whole or half written.
+const EARLIER_NAMES: [&str; 4] = [
+    "-trace.json",
+    "-graph.json",
+    "-execution.bin",
+    "-ingest-cache.json",
+];
+
 fn remove_orphaned_staging(out_dir: &Path, id: &str) {
-    let prefixes = [
-        "trace.json",
-        "graph.json",
-        "execution.bin",
-        "ingest-cache.json",
-    ]
-    .map(|name| format!("{id}-{name}."));
+    // a conversion file, the chunks of its per-action table until they are in it, and what
+    // an earlier retrace wrote in their place
+    let prefixes: Vec<String> = [".retrace", ".retrace-table"]
+        .iter()
+        .chain(&EARLIER_NAMES)
+        .map(|name| format!("{id}{name}."))
+        .collect();
     sweep_staging(out_dir, &prefixes);
 }
 
@@ -348,13 +369,11 @@ fn linked_id(arg: &str) -> Option<&str> {
         .find(|candidate| is_uuid(candidate))
 }
 
-/// The emitted pair plus what to tell the user.
+/// A conversion, and what to tell the user of it.
 #[derive(Debug)]
 pub struct IngestOutput {
-    pub trace_path: PathBuf,
-    /// where the graph sidecar is published; the file exists only when
-    /// this ingest produced a graph
-    pub graph_path: PathBuf,
+    /// The conversion file.
+    pub path: PathBuf,
     pub status_lines: Vec<String>,
     pub warnings: Vec<String>,
     pub outcome: crate::types::Outcome,
@@ -363,18 +382,28 @@ pub struct IngestOutput {
     /// conversion lets go of its own lock, so that nothing can remove the command between its
     /// conversion and its use. Dropping it lets the command go.
     pub viewing: Option<store::Viewing>,
+    /// The graph's rows as the text that a graph file of them holds, where this call
+    /// converted the log and the log holds a graph.
+    #[cfg(test)]
+    pub(crate) graph_text: Option<Vec<u8>>,
 }
 
 /// `out` with the hold on its command, taken under the conversion's own lock. A removal needs
 /// that lock first, so it cannot come between the conversion, or the check that an earlier
 /// one can be reused, and the hold. The lock is asked for so that no caller can be without it.
 fn held(mut out: IngestOutput, _locked: &WriterLock) -> IngestOutput {
-    out.viewing = store::Viewing::of_trace(&out.trace_path);
+    out.viewing = store::Viewing::of_conversion(&out.path);
     out
 }
 
-/// Resolve the source, decode, and write `<trace_id>-trace.json` +
-/// `<trace_id>-graph.json` under `out_dir`.
+/// Opens the conversion file at `path`, which this converter made: one of another version of
+/// the converter, or one that is not the file that was written, is refused with a sentence
+/// that says which.
+pub(crate) fn kept(path: &Path) -> anyhow::Result<Arc<Conversion>> {
+    Ok(Arc::new(Conversion::open(path, cache::CONVERSION_VERSION)?))
+}
+
+/// Resolve the source, decode, and write `<trace_id>.retrace` under `out_dir`.
 ///
 /// `from` is where the search for this checkout's logs starts, and it is
 /// an argument rather than the process's working directory because the
@@ -385,43 +414,57 @@ pub fn run(
     from: &Path,
     phases: bool,
 ) -> anyhow::Result<IngestOutput> {
-    run_with_cache(source, out_dir, from, phases, false, Fetch::Allowed, None)
+    let alone = Want::TRACE_ALONE;
+    run_keeping(
+        source,
+        out_dir,
+        from,
+        phases,
+        false,
+        Fetch::Allowed,
+        alone,
+        None,
+    )
+    .map(|(out, _build)| out)
 }
 
 /// Viewer auto-open: inspect only the invocation header before looking for
 /// an unchanged, previously completed conversion. Explicit `run` remains a
-/// force-export, and also records a receipt for a subsequent viewer open.
-pub fn run_cached(
-    source: &Source,
-    out_dir: &Path,
-    from: &Path,
-    phases: bool,
-) -> anyhow::Result<IngestOutput> {
-    run_with_cache(source, out_dir, from, phases, true, Fetch::Allowed, None)
-}
-
-/// [`run_cached`] for a window: `cancel` stops it, and `fetch` says whether a command with no
-/// log on this machine may have its log fetched.
-pub fn run_cached_cancellable(
+/// force-export, which a later open then finds.
+///
+/// The build comes back beside what the conversion has to say, as `want` asks for it. A
+/// log that is converted here is put together in memory by the conversion that writes its
+/// file, and nothing of its trace or its graph is read back. A conversion that is found
+/// is read from its file there and then: one that does not give its build is not found.
+/// One whose rows are over `want`'s limit on the size of an input is found and not read:
+/// why not comes back in place of its build.
+/// `fetch` says whether a command with no log on this machine may have its log fetched,
+/// and `cancel` stops the conversion.
+pub(crate) fn run_cached_keeping(
     source: &Source,
     out_dir: &Path,
     from: &Path,
     phases: bool,
     fetch: Fetch,
-    cancel: &AtomicBool,
-) -> anyhow::Result<IngestOutput> {
-    run_with_cache(source, out_dir, from, phases, true, fetch, Some(cancel))
+    want: Want<'_>,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<(IngestOutput, anyhow::Result<Build>)> {
+    run_keeping(source, out_dir, from, phases, true, fetch, want, cancel)
 }
 
-fn run_with_cache(
+/// Converts the log that `source` names into `out_dir`, unless `reuse` allows the use of a
+/// conversion that is found there. `want` is what comes back of the build beside what the
+/// conversion has to say.
+fn run_keeping(
     source: &Source,
     out_dir: &Path,
     from: &Path,
     phases: bool,
     reuse: bool,
     fetch: Fetch,
+    want: Want<'_>,
     cancel: Option<&AtomicBool>,
-) -> anyhow::Result<IngestOutput> {
+) -> anyhow::Result<(IngestOutput, anyhow::Result<Build>)> {
     check_cancel(cancel)?;
     sweep_abandoned_staging(out_dir);
     // A command named by its ID is locked before anything of it is read, and stays locked
@@ -437,25 +480,25 @@ fn run_with_cache(
         && let Source::TraceId(id) = source
         && let Some(lock) = &early_lock
     {
-        let cached = cache::lookup_id(id, out_dir, phases, cancel);
+        let cached = cache::lookup_id(id, out_dir, phases, want, cancel);
         check_cancel(cancel)?;
-        if let Some(out) = cached.ok().flatten() {
-            return Ok(held(out, lock));
+        if let Some((out, build)) = cached.ok().flatten() {
+            return Ok((held(out, lock), build));
         }
     }
     let log = resolve(source, out_dir, from, fetch, cancel)?;
     // A failed cache probe must not prevent normal ingestion. In particular,
-    // a missing receipt from an older version is not proof of an equivalent
-    // capture merely because the output names contain the same build UUID.
+    // a conversion from an older version is not proof of an equivalent
+    // capture merely because its name is the same build UUID.
     let id = command_of(&log, source)?;
     let writer_lock = match early_lock {
         Some(lock) => lock,
         None => WriterLock::acquire(out_dir, &id, "ingest", cancel)?,
     };
-    // Re-read identities and receipts after acquiring the cross-process lock.
+    // Re-read identities after acquiring the cross-process lock.
     let request = cache::Request::read_for_locked_run(&log, &id, cancel)?;
     remove_orphaned_staging(out_dir, &id);
-    let cache_miss = if reuse && !cache::has_receipt(out_dir, &id) {
+    let cache_miss = if reuse && !cache::kept_for_reuse(out_dir, &id) {
         eprintln!(
             "retrace: converting {} (first time this log has been opened)",
             log.path().display(),
@@ -464,12 +507,12 @@ fn run_with_cache(
     } else if reuse {
         let cached = request
             .as_ref()
-            .map(|r| cache::lookup(r, out_dir, phases, cancel));
+            .map(|r| cache::lookup(r, out_dir, phases, want, cancel));
         check_cancel(cancel)?;
         let reason = match cached {
-            Some(Ok(Some(out))) => return Ok(held(out, &writer_lock)),
+            Some(Ok(Some((out, build)))) => return Ok((held(out, &writer_lock), build)),
             Some(Err(error)) => format!("{error:#}"),
-            _ => "source identity unavailable or no reusable receipt".to_owned(),
+            _ => "source identity unavailable or no reusable conversion".to_owned(),
         };
         eprintln!(
             "retrace: converting {} (cache miss: {reason})",
@@ -484,8 +527,8 @@ fn run_with_cache(
     let source_run = id;
     let log_read = stamp::Log::read(log.path(), cancel)
         .map_err(|e| anyhow::anyhow!("{}: {e:#}", log.path().display()))?;
-    let execution = Staged::beside(crate::execution::store_path(out_dir, &source_run)?);
-    let mut execution_writer = crate::execution::DetailWriter::create(&execution.write_to)?;
+    let mut file = Writer::create(&cache::path(out_dir, &source_run))?;
+    let mut execution_writer = file.store()?;
     let scanned = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -500,6 +543,7 @@ fn run_with_cache(
         "event log was replaced during conversion"
     );
     let execution_info = execution_writer.finish()?;
+    file.stored(&execution_info)?;
     // The scan reopens the path after the lightweight header probe. A
     // replacement in between must not return another build to a UUID caller.
     if let Source::TraceId(id) = source {
@@ -513,65 +557,36 @@ fn run_with_cache(
     // A paused writer must not turn a partial read into a permanent cache
     // hit. A failed build with a complete Result is still cacheable.
     let cacheable = scanned.incomplete.is_none() && scanned.command_result_seen;
-    let trace_id = scanned.trace_id.clone();
-
-    let trace = Staged::beside(out_dir.join(format!("{}-trace.json", scanned.trace_id)));
-    let graph = Staged::beside(out_dir.join(format!("{}-graph.json", scanned.trace_id)));
-    let graph_path = graph.publish_at.clone();
     let incomplete = scanned.incomplete.clone();
+    let command_line = scanned.argv.clone();
     check_cancel(cancel)?;
     // The scan has read the log to its end: what is known of the log now is what was
     // converted.
     let emitted_capture = log_read.stamp(phases);
+    // the build is called by the file that it is also written to
+    let label = file.publish_at().display().to_string();
+    let mut memory = InMemory::beside(file, &label, want);
     let summary = emit::emit_with_execution(
         scanned,
-        &trace,
-        Some(&graph),
+        &mut memory,
         phases,
         &emitted_capture,
         Some(&execution_info),
         cancel,
     )?;
     check_cancel(cancel)?;
+    let (built, file) = memory.into_built()?;
+    let mut file = file.context("the rows of the trace went to no file")?;
     let mut status_lines = summary.status_lines;
     let mut warnings = summary.warnings;
-    crate::execution::stamp(
-        &execution.write_to,
-        &trace_id,
-        &emitted_capture,
-        &execution_info,
-    )?;
-    let execution_path = execution.publish()?;
+    let graph = match built.graph {
+        Some(rows) => keep_graph(rows, &mut file, cancel, &mut warnings)?,
+        None => None,
+    };
     status_lines.push(format!(
-        "{}: recorded command/output evidence ({} bytes; read on demand)",
-        execution_path.display(),
+        "{label}: recorded command/output evidence ({} bytes; read on demand)",
         execution_info.bytes
     ));
-    // The graph side settles first so that, once the trace is visible,
-    // the sidecar beside it is this ingest's.  A reader that opened the
-    // previous trace before this point can still meet the new sidecar;
-    // the capture stamp in both headers is what refuses that pair.
-    let remove_graph = matches!(summary.graph, emit::GraphOutcome::NotWritten);
-    match summary.graph {
-        emit::GraphOutcome::Written => {
-            graph.publish()?;
-        }
-        emit::GraphOutcome::NotWritten => {
-            drop(graph);
-        }
-    }
-    let trace_path = trace.publish()?;
-    if remove_graph {
-        match std::fs::remove_file(&graph_path) {
-            Ok(()) => status_lines.push(format!(
-                "{}: removed; it belonged to an earlier ingest of this build and this \
-                     one produced no graph",
-                graph_path.display()
-            )),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(anyhow::anyhow!("{}: {e}", graph_path.display())),
-        }
-    }
     say_of_the_log(
         incomplete,
         &summary.dep_capture,
@@ -579,45 +594,113 @@ fn run_with_cache(
         &mut status_lines,
         &mut warnings,
     );
-    let mut out = IngestOutput {
-        trace_path,
-        graph_path,
+    // A conversion that a later open may find says which log it is of. A log that changed
+    // while it was converted is not said to be that log.
+    let (log_of, log_changed) = match request.filter(|r| cacheable && r.trace_id == source_run) {
+        Some(request) if still_the_log(request.unchanged_cancellable(cancel), cancel)? => {
+            (serde_json::to_value(&request)?, false)
+        }
+        Some(_) => (serde_json::Value::Null, true),
+        None => (serde_json::Value::Null, false),
+    };
+    let of = Of {
+        conversion_version: cache::CONVERSION_VERSION,
+        run: source_run,
+        capture: emitted_capture,
+        phases,
+    };
+    let note = Note {
+        log: log_of,
+        command_line,
+        status_lines: status_lines.clone(),
+        warnings: warnings.clone(),
+        outcome: summary.outcome.as_str().to_owned(),
+        dep_capture: summary.dep_capture.to_json(),
+    };
+    let path = file.publish(&of, &note)?;
+    store::settle_earlier_conversions(out_dir, &of.run, &writer_lock);
+    if log_changed {
+        // The conversion succeeded. That a later open cannot find it is not a refusal.
+        warnings.push(
+            "could not record reusable conversion; next open may reconvert: source changed \
+             before cache publication"
+                .to_owned(),
+        );
+    }
+    // A cache miss describes this open, not the capture. Keep it visible to
+    // callers (including the GUI), but out of the file's note so a later
+    // cache hit cannot replay an obsolete conversion reason.
+    if let Some(reason) = cache_miss {
+        status_lines.insert(
+            0,
+            format!("retrace: generated fresh artifacts (cache miss: {reason})"),
+        );
+    }
+    let out = IngestOutput {
+        path,
         status_lines,
         warnings,
         outcome: summary.outcome,
         dep_capture: summary.dep_capture,
         viewing: None,
+        #[cfg(test)]
+        graph_text: graph.is_some().then_some(built.graph_text),
     };
-    if cacheable {
-        if let Some(request) = request.filter(|r| r.trace_id == trace_id) {
-            if let Err(e) = cache::record(
-                &request,
-                out_dir,
-                phases,
-                &out,
-                &emitted_capture,
-                &execution_info,
-                cancel,
-            ) {
-                check_cancel(cancel)?;
-                // The durable artifacts succeeded. Cache bookkeeping is an
-                // optimization and cannot turn that success into a refusal.
-                out.warnings.push(format!(
-                    "could not record reusable conversion; next open may reconvert: {e:#}"
-                ));
-            }
+    // The file is opened under the lock that it was written under: no other conversion of
+    // the command can have put another in its place. The build's rows are read again from
+    // it, and so is the per-action table, now that the conversion has let go of what it
+    // held.
+    let file = kept(&out.path)?;
+    let mut trace = built.trace;
+    trace.source = file.rows_source()?;
+    let table = match want.table {
+        true => Some(file.table(&trace, &|| check_cancel(cancel).is_err())?),
+        false => None,
+    };
+    let build = Build {
+        trace,
+        graph: graph.filter(|_| want.graph),
+        table,
+    };
+    Ok((held(out, &writer_lock), Ok(build)))
+}
+
+/// Makes the graph of the rows that a conversion handed over, and writes its tables to
+/// `file`. The file keeps the graph with its cycles, where it has any: whether to refuse
+/// them is for each load to say. Rows that make no graph leave the file without one, and
+/// `warnings` says why, in the words of a load that leaves a graph out. A stop is no such
+/// reason: it stops the conversion.
+fn keep_graph(
+    rows: UnwrittenRows,
+    file: &mut Writer,
+    cancel: Option<&AtomicBool>,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<Option<Graph>> {
+    let header = rows.header().to_vec();
+    let with_cycles = GraphLoadOpts {
+        repair_cycles: true,
+    };
+    match rows.into_graph(with_cycles, &|| check_cancel(cancel)) {
+        Ok(graph) => {
+            file.graph(&header, &graph)?;
+            Ok(Some(graph))
+        }
+        Err(error) => {
+            check_cancel(cancel)?;
+            warnings.push(format!("ignoring the dependency graph: {error:#}"));
+            Ok(None)
         }
     }
-    // A cache miss describes this open, not the capture. Keep it visible to
-    // callers (including the GUI), but out of the reusable receipt so a later
-    // cache hit cannot replay an obsolete conversion reason.
-    if let Some(reason) = cache_miss {
-        out.status_lines.insert(
-            0,
-            format!("retrace: generated fresh artifacts (cache miss: {reason})"),
-        );
-    }
-    Ok(held(out, &writer_lock))
+}
+
+/// Whether the log of a conversion that is made is still the file it was, where looking
+/// gave `looked`. A look that failed is taken for a log that changed, unless `cancel` is
+/// what failed it: that a later open cannot find the conversion is no reason to refuse it.
+fn still_the_log(
+    looked: anyhow::Result<bool>,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<bool> {
+    looked.or_else(|_| check_cancel(cancel).map(|()| false))
 }
 
 /// What a conversion says of its log beyond what the emission said: that the log is short
@@ -1229,6 +1312,40 @@ fn download(
     infer(&dst)
 }
 
+/// What a conversion gave, for a test to read.
+#[cfg(test)]
+impl IngestOutput {
+    /// The conversion file, opened.
+    pub(crate) fn file(&self) -> Arc<Conversion> {
+        kept(&self.path).expect("should open the conversion file")
+    }
+
+    /// The rows of the trace, as the text of a trace file.
+    pub(crate) fn rows_text(&self) -> String {
+        testlog::rows_text(&self.path)
+    }
+
+    /// The trace, as a load of the file gives it.
+    pub(crate) fn trace(&self) -> crate::types::Trace {
+        self.file().trace().expect("should read the trace")
+    }
+
+    /// The graph, as a load of the file that repairs no cycle gives it.
+    pub(crate) fn graph(&self) -> anyhow::Result<crate::graph::Graph> {
+        let graph = self.file().graph()?;
+        graph
+            .context("the conversion has no graph")?
+            .cycles_allowed(false)
+    }
+
+    /// The rows of the graph, as the text of a graph file. `None` where the log gave no
+    /// graph, and where this output is of a conversion that was found.
+    pub(crate) fn graph_rows_text(&self) -> Option<&str> {
+        let text = self.graph_text.as_deref()?;
+        Some(std::str::from_utf8(text).expect("the graph's rows should be text"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1334,7 +1451,7 @@ mod tests {
             };
             testlog::finished_log(&log, RUN_ID, &started, &end);
             let out = run(&Source::Path(log), &dir, &dir, false).unwrap();
-            let trace = crate::parse::parse(&out.trace_path.to_string_lossy()).unwrap();
+            let trace = out.trace();
             trace.runs[0].user.clone()
         };
         assert_eq!(ran_by(Some("someone")).as_deref(), Some("someone"));
@@ -1498,16 +1615,20 @@ mod tests {
         let (dir, _scratch) = crate::scratch_dir();
         let held = "11111111-1111-4111-8111-111111111111";
         let free = "22222222-2222-4222-8222-222222222222";
+        // of a conversion, of the chunks of its table, of a download, and of the trace file
+        // that an earlier retrace was writing
         let partials = |id: &str| {
             [
-                dir.join(format!("{id}-trace.json.1-2-3.partial")),
+                dir.join(format!("{id}.retrace.1-2-3.partial")),
+                dir.join(format!("{id}.retrace-table.1-2-4.partial")),
                 dir.join(format!("{id}.pb.zst.1-2-3.partial")),
+                dir.join(format!("{id}-trace.json.1-2-3.partial")),
             ]
         };
         for path in partials(held).iter().chain(&partials(free)) {
             std::fs::write(path, b"x").unwrap();
         }
-        let published = dir.join(format!("{free}-trace.json"));
+        let published = dir.join(format!("{free}.retrace"));
         std::fs::write(&published, b"x").unwrap();
         let _held = WriterLock::acquire(&dir, held, "ingest", None).unwrap();
         sweep_abandoned_staging_now(&dir);
@@ -1621,17 +1742,30 @@ mod tests {
     fn orphan_sweep_removes_only_the_locked_keys_regular_staging_files() {
         let (dir, _scratch) = crate::scratch_dir();
         let _lock = WriterLock::acquire(&dir, RUN_ID, "ingest", None).unwrap();
-        let stale = dir.join(format!("{RUN_ID}-trace.json.dead.partial"));
-        let other = dir.join("00000000-0000-0000-0000-000000000000-trace.json.dead.partial");
-        let published = dir.join(format!("{RUN_ID}-trace.json"));
-        let nested = dir.join(format!("{RUN_ID}-graph.json.directory.partial"));
-        for path in [&stale, &other, &published] {
+        // what a conversion leaves half written, and what an earlier retrace left
+        let stale = [
+            format!("{RUN_ID}.retrace.dead.partial"),
+            format!("{RUN_ID}.retrace-table.dead.partial"),
+            format!("{RUN_ID}-trace.json.dead.partial"),
+            format!("{RUN_ID}-graph.json.dead.partial"),
+            format!("{RUN_ID}-execution.bin.dead.partial"),
+            format!("{RUN_ID}-ingest-cache.json.dead.partial"),
+        ]
+        .map(|name| dir.join(name));
+        let other = dir.join("00000000-0000-0000-0000-000000000000.retrace.dead.partial");
+        let published = dir.join(format!("{RUN_ID}.retrace"));
+        let download = dir.join(format!("{RUN_ID}.pb.zst.dead.partial"));
+        let nested = dir.join(format!("{RUN_ID}.retrace.directory.partial"));
+        for path in stale.iter().chain([&other, &published, &download]) {
             std::fs::write(path, b"test").unwrap();
         }
         std::fs::create_dir(&nested).unwrap();
         remove_orphaned_staging(&dir, RUN_ID);
-        assert!(!stale.exists());
+        for path in &stale {
+            assert!(!path.exists(), "{}", path.display());
+        }
         assert!(other.exists() && published.exists() && nested.is_dir());
+        assert!(download.exists(), "a download is its own lock's to sweep");
     }
 
     #[test]
@@ -1681,7 +1815,7 @@ mod tests {
         let log = demo_log(&d, Some(1), true, true);
         std::fs::rename(log, logs.join(format!("stamp_build_{RUN_ID}_events.pb"))).unwrap();
         let out = by_id().unwrap();
-        assert!(out.trace_path.is_file());
+        assert!(out.path.is_file());
         assert_eq!(fetches(), before + 1, "a log that is here is not fetched");
     }
 
@@ -1931,52 +2065,53 @@ mod tests {
         assert_eq!(reference, testlog::emitted(lean, &d, false));
         // Public scan/emit intentionally support callers without an execution
         // store. Keep their exact parity oracle above, then compare production
-        // against the full three-artifact protocol rather than stripping new
-        // references, fingerprints, or graph content from either output.
+        // against the full protocol of a conversion file rather than stripping new
+        // references, fingerprints, or graph content from either output: the rows of
+        // the trace, the rows of the graph, and the store.
         let emit_with_details = |scan_phases, emit_phases, tag: &str| {
-            let trace = Staged::beside(d.join(format!("{tag}-trace.json")));
-            let graph = Staged::beside(d.join(format!("{tag}-graph.json")));
-            let execution = Staged::beside(d.join(format!("{tag}-execution.bin")));
-            let mut writer = crate::execution::DetailWriter::create(&execution.write_to).unwrap();
+            let mut file = Writer::create(&d.join(format!("{tag}.retrace"))).unwrap();
+            let mut writer = file.store().unwrap();
             let scanned = runtime
                 .block_on(scan::scan_with_details(&path, scan_phases, &mut writer))
                 .unwrap();
             let run = scanned.trace_id.clone();
             let info = writer.finish().unwrap();
+            file.stored(&info).unwrap();
             let capture = stamp::Log::read(path.path(), None)
                 .unwrap()
                 .stamp(emit_phases);
-            emit::emit_with_execution(
-                scanned,
-                &trace,
-                Some(&graph),
-                emit_phases,
-                &capture,
-                Some(&info),
-                None,
-            )
-            .unwrap();
-            crate::execution::stamp(&execution.write_to, &run, &capture, &info).unwrap();
+            let label = file.publish_at().display().to_string();
+            let mut memory = InMemory::beside(file, &label, Want::TRACE_ALONE);
+            let details = Some(&info);
+            emit::emit_with_execution(scanned, &mut memory, emit_phases, &capture, details, None)
+                .unwrap();
+            let (built, file) = memory.into_built().unwrap();
+            let of = Of {
+                conversion_version: cache::CONVERSION_VERSION,
+                run,
+                capture,
+                phases: emit_phases,
+            };
+            let published = file.unwrap().publish(&of, &Note::default()).unwrap();
+            let file = kept(&published).unwrap();
             (
-                std::fs::read(&trace.write_to).unwrap(),
-                std::fs::read(&graph.write_to).unwrap(),
-                std::fs::read(&execution.write_to).unwrap(),
+                file.rows_text().unwrap(),
+                built.graph_text,
+                file.store_bytes(),
+            )
+        };
+        let converted = |out: &IngestOutput| {
+            let file = out.file();
+            (
+                file.rows_text().unwrap(),
+                out.graph_text.clone().unwrap(),
+                file.store_bytes(),
             )
         };
         let production_reference = emit_with_details(true, false, "full-details-no-phases");
-        assert_eq!(
-            production_reference,
-            emit_with_details(false, false, "lean-details-no-phases")
-        );
+        assert!(production_reference == emit_with_details(false, false, "lean-details-no-phases"));
         let out = run(&Source::Path(log.clone()), &d, &d, false).unwrap();
-        assert_eq!(
-            production_reference,
-            (
-                std::fs::read(out.trace_path).unwrap(),
-                std::fs::read(out.graph_path).unwrap(),
-                std::fs::read(crate::execution::store_path(&d, RUN_ID).unwrap()).unwrap(),
-            )
-        );
+        assert!(production_reference == converted(&out));
 
         let with_phases = testlog::emitted(runtime.block_on(scan::scan(&path)).unwrap(), &d, true);
         let explicit = runtime
@@ -1986,14 +2121,7 @@ mod tests {
         assert_ne!(reference.0, with_phases.0);
         let production_with_phases = emit_with_details(true, true, "full-details-phases");
         let out = run(&Source::Path(log), &d, &d, true).unwrap();
-        assert_eq!(
-            production_with_phases,
-            (
-                std::fs::read(out.trace_path).unwrap(),
-                std::fs::read(out.graph_path).unwrap(),
-                std::fs::read(crate::execution::store_path(&d, RUN_ID).unwrap()).unwrap(),
-            )
-        );
+        assert!(production_with_phases == converted(&out));
     }
 
     #[test]
@@ -2036,7 +2164,7 @@ mod tests {
         let log = demo_log(&d, Some(1), true, true);
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
 
-        let tr = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
+        let tr = out.trace();
         assert!(tr.health.warnings.is_empty(), "{:?}", tr.health.warnings);
         assert_eq!(tr.acts.len(), 2);
         assert_eq!(tr.n_hits, 0);
@@ -2060,7 +2188,7 @@ mod tests {
         // cannot be what supplied this)
         assert_eq!(tr.run_targets(None), ["fbcode//demo/..."]);
 
-        let g = crate::graph::load_graph(out.graph_path.to_str().unwrap()).unwrap();
+        let g = out.graph().unwrap();
         assert_eq!(g.meta.enc, Some(2));
         assert_eq!(g.undefined_joins, 0);
         assert_eq!(g.undefined_deps, 0);
@@ -2092,7 +2220,7 @@ mod tests {
 
         // The race loser is recorded as an attempt, not a separate row,
         // and both it and the winner carry their client-clock start.
-        let raw = std::fs::read_to_string(&out.trace_path).unwrap();
+        let raw = out.rows_text();
         assert!(raw.contains("\"attempt_status\":[\"Cancelled\"]"));
         assert!(raw.contains("\"tries\":2"));
         assert!(raw.contains("\"elastic\":true"));
@@ -2153,7 +2281,7 @@ mod tests {
         let log = demo_log(&dir, Some(1), true, true);
         let original = run(&Source::Path(log.clone()), &dir, &dir, false)
             .expect("the ordinary log should ingest");
-        let expected = std::fs::read(&original.graph_path).expect("should read ordinary graph");
+        let expected = original.graph_text.expect("the ordinary log has a graph");
         testlog::rewrite_events(&log, |event| match &mut event.data {
             Some(Data::SpanEnd(end)) if event.span_id == 20 => {
                 if let Some(End::ActionExecution(action)) = &mut end.data {
@@ -2174,7 +2302,7 @@ mod tests {
         });
         let out = run(&Source::Path(log), &dir, &dir, false)
             .expect("duplicate dependencies should ingest");
-        let actual = std::fs::read(&out.graph_path).expect("should read deduplicated graph");
+        let actual = out.graph_text.expect("the log with duplicates has a graph");
         // The two logs differ, so their conversions' stamps do; nothing else may.
         let apart = |graph: &[u8]| {
             let end = graph
@@ -2208,7 +2336,7 @@ mod tests {
         let log = demo_log(&dir, Some(1), true, true);
         let original = run(&Source::Path(log.clone()), &dir, &dir, false)
             .expect("the ordinary log should ingest");
-        let expected = std::fs::read(&original.graph_path).expect("should read ordinary graph");
+        let expected = original.graph_text.expect("the ordinary log has a graph");
         testlog::rewrite(&log, |records| {
             let mut moved = Vec::new();
             let mut footer_at = None;
@@ -2261,7 +2389,7 @@ mod tests {
         });
         let out = run(&Source::Path(log.clone()), &dir, &dir, false)
             .expect("lambda inputs should ingest");
-        let actual = std::fs::read(&out.graph_path).expect("should read graph");
+        let actual = out.graph_text.clone().expect("the log has a graph");
         // The header line differs: it carries the capture counts, lambda inputs events included.
         let rows = |graph: &[u8]| -> (serde_json::Value, Vec<u8>) {
             let (header, rows) = graph.split_at(
@@ -2393,7 +2521,7 @@ mod tests {
         let (d, _scratch) = crate::scratch_dir();
         let log = demo_log(&d, Some(1), true, true);
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
-        let g = std::fs::read_to_string(&out.graph_path).unwrap();
+        let g = out.graph_rows_text().unwrap().to_owned();
         assert!(g.contains("\"tset:0\""), "{g}");
     }
 
@@ -2414,13 +2542,13 @@ mod tests {
                 // pin the shape the fixture promises: t1 + the eight
                 // defs, each its own row; t1->7, 7->{8,11,13,14},
                 // 8->9, 11->12, 14->15
-                let g = crate::graph::load_graph(out.graph_path.to_str().unwrap()).unwrap();
+                let g = out.graph().unwrap();
                 let cov = g.meta.coverage.as_ref().unwrap();
                 assert_eq!(cov.nodes, Some(9));
                 assert_eq!(cov.edges, Some(8));
                 assert_eq!(cov.dangling_tsets, Some(0));
             }
-            graphs.push(std::fs::read(&out.graph_path).unwrap());
+            graphs.push(out.graph_text.unwrap());
         }
         assert_eq!(graphs[0], graphs[1]);
         assert_eq!(graphs[1], graphs[2]);
@@ -2437,20 +2565,20 @@ mod tests {
         let stamp_of = |log: &Path, phases: bool| {
             let (o, _scratch) = crate::scratch_dir();
             let out = run(&Source::Path(log.to_owned()), &o, &o, phases).unwrap();
-            let tr = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
-            let g = crate::graph::load_graph(out.graph_path.to_str().unwrap()).unwrap();
+            let tr = out.trace();
+            let g = out.graph().unwrap();
             let capture = tr.runs[0].capture.clone().unwrap();
             assert!(stamp::is_stamp(&capture), "{capture}");
             assert_eq!(g.meta.capture.as_ref(), Some(&capture));
-            // the store beside the pair is this conversion's too
-            crate::execution::DetailReader::open(
-                &crate::execution::store_path(&o, RUN_ID).unwrap(),
-                RUN_ID,
-                &capture,
-                tr.runs[0].execution_store.as_ref().unwrap(),
-            )
-            .unwrap();
-            (capture, std::fs::read(&out.trace_path).unwrap())
+            // the store in the file is this conversion's too
+            out.file()
+                .store_of(
+                    RUN_ID,
+                    &capture,
+                    tr.runs[0].execution_store.as_ref().unwrap(),
+                )
+                .unwrap();
+            (capture, out.rows_text())
         };
         let first = stamp_of(&log, false);
         assert_eq!(
@@ -2500,10 +2628,8 @@ mod tests {
             ))),
             cache_timings_invalid: false,
         });
-        let trace = Staged::beside(d.join("timings-trace.json"));
-        emit::emit(scanned, &trace, None, false).unwrap();
-        let rows: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&trace.write_to).unwrap()).unwrap();
+        let (trace, _) = testlog::emitted(scanned, &d, false);
+        let rows: serde_json::Value = serde_json::from_slice(&trace).unwrap();
         let args = rows
             .as_array()
             .unwrap()
@@ -2534,8 +2660,7 @@ mod tests {
                 let log =
                     testlog::cached_execution_log(&d, kind, remote_cache_hit, with_local_attempt);
                 let out = run(&Source::Path(log), &d, &d, false).unwrap();
-                let rows: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(&out.trace_path).unwrap()).unwrap();
+                let rows: serde_json::Value = serde_json::from_str(&out.rows_text()).unwrap();
                 let args = rows
                     .as_array()
                     .unwrap()
@@ -2557,7 +2682,7 @@ mod tests {
                     assert!(args["stages"].get("execute_us").is_none());
                     assert!(args["stages"].get("execute_source").is_none());
                 }
-                let tr = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
+                let tr = out.trace();
                 let extras = crate::analyses::load_extras(&tr);
                 assert_eq!(extras.args[0].exec_us, None);
                 assert_eq!(
@@ -2577,8 +2702,7 @@ mod tests {
         let (d, _scratch) = crate::scratch_dir();
         let log = testlog::cached_execution_log(&d, 2, false, false);
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
-        let rows: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&out.trace_path).unwrap()).unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&out.rows_text()).unwrap();
         let args = rows
             .as_array()
             .unwrap()
@@ -2618,30 +2742,25 @@ mod tests {
     }
 
     #[test]
-    fn re_ingest_with_no_usable_graph_removes_the_earlier_sidecar() {
+    fn re_ingest_with_no_usable_graph_leaves_nothing_of_the_earlier_graph() {
         let (d, _scratch) = crate::scratch_dir();
         let first = demo_log(&d, Some(1), true, true);
         let out = run(&Source::Path(first), &d, &d, false).unwrap();
-        assert!(out.graph_path.exists());
+        assert!(out.file().graph().unwrap().is_some());
         // the same build id, ingested from a log with no dependency
-        // channels and no BuildGraphInfo: no graph can be written
+        // channels and no BuildGraphInfo: no graph can be made
         let second = cache_hit_log(&d);
-        let out = run(&Source::Path(second), &d, &d, false).unwrap();
-        assert!(!out.graph_path.exists(), "the stale sidecar is gone");
-        assert!(crate::graph::sibling_graph_path(out.trace_path.to_str().unwrap()).is_none());
+        let again = run(&Source::Path(second), &d, &d, false).unwrap();
+        assert_eq!(again.path, out.path, "one file a command");
         assert!(
-            out.status_lines
-                .iter()
-                .any(|s| s.contains("removed; it belonged to an earlier ingest")),
-            "{:?}",
-            out.status_lines
+            again.file().graph().unwrap().is_none(),
+            "the earlier conversion is gone whole, its graph with it"
         );
-        crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
+        again.trace();
     }
 
-    /// The mixed-generation case two renames alone cannot prevent: a
-    /// graph written from a torn copy of a build beside the trace of the
-    /// whole log.  The stamps differ, so the pair is refused.
+    /// A graph made from a torn copy of a build does not go with the trace
+    /// of the whole log: the stamps differ, so the pair is refused.
     #[test]
     fn a_torn_and_a_whole_copy_of_one_build_do_not_pair() {
         let (d1, _scratch1) = crate::scratch_dir();
@@ -2660,10 +2779,10 @@ mod tests {
             false,
         )
         .unwrap();
-        let tr = crate::parse::parse(whole.trace_path.to_str().unwrap()).unwrap();
-        let own = crate::graph::load_graph(whole.graph_path.to_str().unwrap()).unwrap();
+        let tr = whole.trace();
+        let own = whole.graph().unwrap();
         crate::graph::check_pair(&tr.runs[0], &own.meta).unwrap();
-        let other = crate::graph::load_graph(torn.graph_path.to_str().unwrap()).unwrap();
+        let other = torn.graph().unwrap();
         assert_ne!(own.meta.capture, other.meta.capture);
         let err = crate::graph::check_pair(&tr.runs[0], &other.meta).unwrap_err();
         assert!(format!("{err:#}").contains("different capture"), "{err:#}");
@@ -2681,7 +2800,7 @@ mod tests {
         let log = reorder_log(&d);
 
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
-        let raw = std::fs::read_to_string(&out.graph_path).unwrap();
+        let raw = out.graph_rows_text().unwrap().to_owned();
         let mut dep_rows = 0;
         for line in raw.lines().skip(1) {
             let v: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -2722,8 +2841,7 @@ mod tests {
             let out = run(&Source::Path(log), &dir, &dir, false)
                 .expect("unknown exit should not prevent ingestion");
             let rows: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(out.trace_path).expect("should read trace"))
-                    .expect("trace should be JSON");
+                serde_json::from_str(&out.rows_text()).expect("trace should be JSON");
             let rows = rows.as_array().expect("trace should be an array");
             let action = rows
                 .iter()
@@ -2752,8 +2870,7 @@ mod tests {
             }
         });
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
-        let rows: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(out.trace_path).unwrap()).unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&out.rows_text()).unwrap();
         let action = rows
             .as_array()
             .unwrap()
@@ -2790,7 +2907,7 @@ mod tests {
             },
         );
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
-        let graph = crate::graph::load_graph(out.graph_path.to_str().unwrap()).unwrap();
+        let graph = out.graph().unwrap();
         let coverage = graph.meta.coverage.unwrap();
         assert_eq!(coverage.dangling_tsets, Some(1));
         assert_eq!(coverage.dangling_deps, Some(0));
@@ -2816,16 +2933,12 @@ mod tests {
                 });
             });
             let out = run(&Source::Path(log), &d, &d, false).unwrap();
-            let graph = crate::graph::load_graph(out.graph_path.to_str().unwrap()).unwrap();
+            let graph = out.graph().unwrap();
             let coverage = graph.meta.coverage.unwrap();
             assert_eq!(coverage.action_rows, Some(2));
             assert_eq!(coverage.edges, Some(0));
             assert_eq!(coverage.dangling_deps, Some(if dangling { 2 } else { 0 }));
-            assert!(
-                !std::fs::read_to_string(out.graph_path)
-                    .unwrap()
-                    .contains("cp_chain")
-            );
+            assert!(!out.graph_rows_text().unwrap().contains("cp_chain"));
         }
     }
 
@@ -2942,8 +3055,7 @@ mod tests {
             }
         });
         let out = run(&Source::Path(log), &dir, &dir, false).unwrap();
-        let rows: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(out.trace_path).unwrap()).unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&out.rows_text()).unwrap();
         let header = rows
             .as_array()
             .unwrap()
@@ -3031,8 +3143,7 @@ mod tests {
         });
 
         let out = run(&Source::Path(log), &dir, &dir, false).unwrap();
-        let rows: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&out.trace_path).unwrap()).unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&out.rows_text()).unwrap();
         let header = rows
             .as_array()
             .unwrap()
@@ -3054,7 +3165,7 @@ mod tests {
         assert_eq!(header["args"]["project_root"], "/repo");
 
         // and the capture that is read back gives the commands
-        let trace = crate::parse::parse(&out.trace_path.to_string_lossy()).unwrap();
+        let trace = out.trace();
         let again = crate::rerun::Again::of(&trace.runs[0]).unwrap();
         assert_eq!(
             again.script(false),
@@ -3077,8 +3188,7 @@ mod tests {
         let (dir, _scratch) = crate::scratch_dir();
         let log = demo_log(&dir, Some(1), true, true);
         let out = run(&Source::Path(log), &dir, &dir, false).unwrap();
-        let rows: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&out.trace_path).unwrap()).unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&out.rows_text()).unwrap();
         let header = rows
             .as_array()
             .unwrap()
@@ -3088,7 +3198,7 @@ mod tests {
         for unsaid in ["commit", "vcs", "local_changes", "typed"] {
             assert!(header["args"].get(unsaid).is_none(), "{unsaid}");
         }
-        let trace = crate::parse::parse(&out.trace_path.to_string_lossy()).unwrap();
+        let trace = out.trace();
         let again = crate::rerun::Again::of(&trace.runs[0]).unwrap();
         assert_eq!(again.commit, None);
         assert_eq!(again.local_changes, None);
@@ -3107,7 +3217,7 @@ mod tests {
             }
         });
         let out = run(&Source::Path(log), &dir, &dir, false).unwrap();
-        let bytes = std::fs::read_to_string(out.trace_path).unwrap();
+        let bytes = out.rows_text();
         let rows: serde_json::Value = serde_json::from_str(&bytes).unwrap();
         let header = rows
             .as_array()
@@ -3206,11 +3316,11 @@ mod tests {
             "{:?}",
             out.status_lines
         );
-        let raw = std::fs::read_to_string(&out.trace_path).unwrap();
+        let raw = out.rows_text();
         assert!(raw.contains("\"exit\":null"), "{raw}");
         assert!(raw.contains("\"outcome\":\"unknown\""), "{raw}");
 
-        let tr = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
+        let tr = out.trace();
         let r = &tr.runs[0];
         assert!(r.ended);
         assert_eq!(r.result, None);
@@ -3275,7 +3385,7 @@ mod tests {
             "{:?}",
             out.status_lines
         );
-        let tr = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
+        let tr = out.trace();
         let r = &tr.runs[0];
         assert_eq!(
             r.outcome,
@@ -3294,7 +3404,7 @@ mod tests {
             "{:?}",
             tr.health.warnings
         );
-        let g = crate::graph::load_graph(out.graph_path.to_str().unwrap()).unwrap();
+        let g = out.graph().unwrap();
         let Some(CaptureState::Started(c)) = &g.meta.coverage.as_ref().unwrap().dep_capture else {
             panic!("{:?}", g.meta.coverage);
         };
@@ -3345,7 +3455,7 @@ mod tests {
             "its own trace id is not another command"
         );
         assert!(!c.is_complete() && c.omission_only());
-        let tr = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
+        let tr = out.trace();
         assert!(
             tr.health
                 .warnings
@@ -3380,7 +3490,7 @@ mod tests {
         assert_eq!(c.finality, Finality::Nonfinal);
         assert!(!c.is_complete());
         assert_eq!(c.declared.actions_recorded, c.observed.actions_recorded);
-        let tr = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
+        let tr = out.trace();
         assert!(
             tr.health.warnings.iter().any(|w| w.contains("nonfinal")),
             "{:?}",
@@ -3411,7 +3521,7 @@ mod tests {
             "{:?}",
             out.warnings
         );
-        let g = crate::graph::load_graph(out.graph_path.to_str().unwrap()).unwrap();
+        let g = out.graph().unwrap();
         assert_eq!(g.meta.coverage.as_ref().unwrap().dangling_tsets, Some(1));
     }
 
@@ -3428,12 +3538,12 @@ mod tests {
             "{:?}",
             out.status_lines
         );
-        let raw = std::fs::read_to_string(&out.trace_path).unwrap();
+        let raw = out.rows_text();
         assert!(
             raw.contains("\"dep_capture\":{\"state\":\"not-enabled\"}"),
             "{raw}"
         );
-        let tr = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
+        let tr = out.trace();
         assert_eq!(tr.runs[0].dep_capture, Some(CaptureState::NotEnabled));
         assert!(
             tr.health.warnings.iter().all(|w| !w.contains("capture")),
@@ -3454,16 +3564,122 @@ mod tests {
             "{err}"
         );
         // a refusal publishes nothing and stages nothing behind
-        let left: Vec<String> = std::fs::read_dir(&d)
+        let mut left: Vec<String> = std::fs::read_dir(&d)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert!(
-            left.iter().all(|n| !n.ends_with("-trace.json")
-                && !n.ends_with("-graph.json")
-                && !n.ends_with(".partial")),
-            "{left:?}"
+        left.sort();
+        assert_eq!(
+            left,
+            [format!("{RUN_ID}-ingest.lock"), "demo_events.pb".to_owned()],
+            "the log and the lock it was converted under"
         );
+    }
+
+    #[test]
+    fn the_local_cache_lists_a_converted_command_by_the_command_line_of_its_log() {
+        let (d, _scratch) = crate::scratch_dir();
+        let log = demo_log(&d, Some(1), true, true);
+        let out = run(&Source::Path(log), &d, &d, false).unwrap();
+        // as the header of the run has it, which is what the window shows of the build
+        let rows: serde_json::Value = serde_json::from_str(&out.rows_text()).unwrap();
+        let argv: Vec<String> = serde_json::from_value(rows[0]["args"]["argv"].clone())
+            .expect("the header of the run has the command line");
+        assert!(argv.len() > 1, "{argv:?}");
+        let listed = store::list(&d);
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].id.as_str(), &listed[0].args), (RUN_ID, &argv));
+    }
+
+    #[test]
+    fn a_stop_while_the_graph_is_made_for_the_file_stops_the_conversion() {
+        let (d, _scratch) = crate::scratch_dir();
+        let path = infer(&demo_log(&d, Some(1), true, true)).unwrap();
+        let handed_over = || {
+            let scanned = testlog::runtime().block_on(scan::scan(&path)).unwrap();
+            let file = Writer::create(&d.join("stopped.retrace")).unwrap();
+            let mut memory = InMemory::beside(file, "stopped", Want::TRACE_ALONE);
+            emit::emit_with_execution(scanned, &mut memory, false, "stamp", None, None).unwrap();
+            let (built, file) = memory.into_built().unwrap();
+            (built.graph.expect("the log has a graph"), file.unwrap())
+        };
+        let (rows, mut file) = handed_over();
+        let stop = AtomicBool::new(true);
+        let mut warnings = Vec::new();
+        let stopped = keep_graph(rows, &mut file, Some(&stop), &mut warnings).unwrap_err();
+        assert_eq!(stopped.to_string(), "ingestion cancelled");
+        drop(file);
+        assert!(
+            std::fs::read_dir(&d).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("retrace")),
+            "a conversion that is stopped leaves no file behind, whole or in part"
+        );
+        // the same rows, with nobody saying stop
+        let (rows, mut file) = handed_over();
+        stop.store(false, Ordering::Relaxed);
+        let graph = keep_graph(rows, &mut file, Some(&stop), &mut warnings).unwrap();
+        assert!(graph.is_some_and(|graph| graph.n_edges > 0));
+        assert_eq!(warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn rows_that_make_no_graph_leave_the_conversion_without_one_and_say_why() {
+        let (d, _scratch) = crate::scratch_dir();
+        // A row that depends on a target that no row defines, in a graph that is whole: the
+        // loader refuses it. No log gives such rows: the emission leaves out what refers to
+        // nothing before it hands the rows over.
+        let header = br#"{"graph":{"dir":"/repo","goals":[],"run":"r","enc":2,"kind":"full"}}"#;
+        let mut rows = UnwrittenRows::new("the build", header.to_vec(), 2, (1, 1));
+        let name = |number: u32| ["a", "b"][number as usize];
+        rows.row(0, &[1], false, &name).unwrap();
+        // a file as it is once its rows have ended
+        let mut file = Writer::create(&d.join("no-graph.retrace")).unwrap();
+        file.rows(b"[\n]\n").unwrap();
+        let no_rows = crate::parse::RowsRead::default();
+        let trace = crate::parse::trace_of_unwritten_rows("", no_rows, Vec::new(), 0, &|| Ok(()));
+        file.trace(&trace.unwrap()).unwrap();
+
+        let mut warnings = Vec::new();
+        let graph = keep_graph(rows, &mut file, None, &mut warnings).unwrap();
+        assert!(graph.is_none());
+        let [warning] = warnings.as_slice() else {
+            panic!("one warning: {warnings:?}");
+        };
+        assert!(
+            warning.starts_with(
+                "ignoring the dependency graph: the build: 0 tset join(s) and 1 dep target(s) \
+                 are referenced but never defined"
+            ),
+            "{warning}"
+        );
+        // and the file is published with no graph
+        let of = Of {
+            conversion_version: cache::CONVERSION_VERSION,
+            run: String::new(),
+            capture: String::new(),
+            phases: false,
+        };
+        let published = file.publish(&of, &Note::default()).unwrap();
+        assert!(kept(&published).unwrap().graph().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_looked_at_again_is_taken_for_one_that_changed() {
+        let failed = || Err(anyhow::anyhow!("file changed during cache validation"));
+        assert!(still_the_log(Ok(true), None).unwrap());
+        assert!(!still_the_log(Ok(false), None).unwrap());
+        assert!(
+            !still_the_log(failed(), None).unwrap(),
+            "the conversion is made: it is kept, and not for a later open to find"
+        );
+        let stop = AtomicBool::new(true);
+        let stopped = still_the_log(failed(), Some(&stop)).unwrap_err();
+        assert_eq!(stopped.to_string(), "ingestion cancelled");
+        stop.store(false, Ordering::Relaxed);
+        assert!(!still_the_log(failed(), Some(&stop)).unwrap());
     }
 
     #[test]
@@ -3476,7 +3692,7 @@ mod tests {
             "{:?}",
             out.warnings
         );
-        let g = crate::graph::load_graph(out.graph_path.to_str().unwrap()).unwrap();
+        let g = out.graph().unwrap();
         assert_eq!(g.meta.coverage.as_ref().unwrap().dangling_tsets, Some(1));
     }
 
@@ -3518,7 +3734,7 @@ mod tests {
         // the Result frame precedes the garbage: the outcome is known
         // while the capture is not complete
         assert_eq!(out.outcome, Outcome::Success);
-        let tr = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
+        let tr = out.trace();
         let Some(CaptureState::Started(c)) = &tr.runs[0].dep_capture else {
             panic!("{:?}", tr.runs[0].dep_capture);
         };
@@ -3568,12 +3784,12 @@ mod tests {
         let log = cache_hit_log(&d);
 
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
-        let raw = std::fs::read_to_string(&out.trace_path).unwrap();
+        let raw = out.rows_text();
         assert_eq!(raw.matches("\"hit\":true").count(), 1, "{raw}");
         assert!(raw.contains("\"hits\":1"), "{raw}");
         assert!(raw.contains("\"restored_bytes\":4096"), "{raw}");
 
-        let tr = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
+        let tr = out.trace();
         assert_eq!(tr.acts.len(), 2);
         assert_eq!(tr.n_hits, 1);
         assert_eq!(

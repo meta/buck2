@@ -12,14 +12,14 @@
 //! converter port.  Every record shape, gating rule and refusal here
 //! mirrors `trace-buck.py` (spec archived at
 //! `trace-runs/ingest-2026-09-05/recon/spec-converter.md`) so the
-//! emitted pair round-trips through `parse.rs`/`graph.rs` exactly the
-//! way converter output always has.  Where the two differ: the trace
+//! emitted rows read through `parse.rs`/`graph.rs` exactly the way
+//! converter output always has.  Where the two differ: the trace
 //! array is closed (valid JSON; the readers accept both), graph rows
-//! use compact separators, and per-record key order is alphabetical —
-//! all shapes the readers are order- and whitespace-insensitive to.
+//! as text use compact separators, and per-record key order is
+//! alphabetical — all shapes the readers are order- and
+//! whitespace-insensitive to.
 
 use std::io::Write as _;
-use std::path::Path;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
@@ -31,23 +31,16 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::graph::UnwrittenRows;
-use crate::ingest::Staged;
 use crate::ingest::scan::ActionRec;
 use crate::ingest::scan::Scan;
 use crate::ingest::scan::StageDetails;
 use crate::ingest::scan::StageRec;
 use crate::ingest::scan::TsetDef;
 use crate::ingest::unwritten::InMemory;
+use crate::ingest::unwritten::Want;
 use crate::types::CaptureState;
 use crate::types::Finality;
 use crate::types::Outcome;
-
-/// Whether the graph half of the pair was written.
-pub enum GraphOutcome {
-    Written,
-    /// the log carries nothing a graph can be built from
-    NotWritten,
-}
 
 /// What one emission produced, for the CLI to print: the same status
 /// lines the converter printed, plus any warnings (stderr material).
@@ -57,32 +50,8 @@ pub struct EmitSummary {
     pub n_events: usize,
     pub n_cache_hits: usize,
     pub lanes: usize,
-    pub graph: GraphOutcome,
     pub outcome: Outcome,
     pub dep_capture: CaptureState,
-}
-
-/// A finished chunk of rows is longer than this, so the writer hands it to the file as it
-/// is, without copying it into its buffer first. Only the few rows written one at a time
-/// gather here.
-const ARTIFACT_BUFFER_BYTES: usize = 64 * 1024;
-
-fn artifact_writer(path: &Path) -> anyhow::Result<std::io::BufWriter<std::fs::File>> {
-    artifact_writer_with_capacity(path, ARTIFACT_BUFFER_BYTES)
-}
-
-fn artifact_writer_with_capacity(
-    path: &Path,
-    capacity: usize,
-) -> anyhow::Result<std::io::BufWriter<std::fs::File>> {
-    let file = super::private_file(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-    Ok(std::io::BufWriter::with_capacity(capacity, file))
-}
-
-fn finish_artifact(mut w: std::io::BufWriter<std::fs::File>) -> anyhow::Result<()> {
-    w.flush()?;
-    w.into_inner().map_err(|e| e.into_error())?;
-    Ok(())
 }
 
 const PID: i64 = 1;
@@ -563,18 +532,17 @@ mod execution_tests {
     #[test]
     fn two_actions_of_one_span_both_get_its_stages_in_their_rows() {
         let (dir, _scratch) = crate::scratch_dir();
-        let trace = Staged::beside(dir.join("trace.json"));
         for parallel in [
-            None,
-            Some(ParallelEmit {
+            ON_THE_CALLER,
+            ParallelEmit {
                 workers: 2,
                 records_per_job: 1,
                 chunk_bytes: 64,
-            }),
+            },
         ] {
             let scan = scan_with_a_repeated_span(20);
-            emit_with_options(scan, &trace, None, false, parallel, None).unwrap();
-            let rows: Vec<Value> = std::fs::read_to_string(&trace.write_to)
+            let text = emitted_by(scan, &dir, false, parallel).unwrap().trace;
+            let rows: Vec<Value> = String::from_utf8(text)
                 .unwrap()
                 .lines()
                 .filter_map(|line| serde_json::from_str(line.trim_end_matches(',')).ok())
@@ -595,7 +563,6 @@ mod execution_tests {
                 of_span_20[0]["args"]["stages"],
                 of_span_20[1]["args"]["stages"]
             );
-            std::fs::remove_file(&trace.write_to).unwrap();
         }
     }
 
@@ -1501,11 +1468,10 @@ mod execution_tests {
     fn a_trace_with_no_graph_carries_the_stamp_it_was_given() {
         let scan = wait_fixture(WaitStateCase::RemoteRetry);
         let (dir, _scratch) = crate::scratch_dir();
-        let trace = Staged::beside(dir.join("trace.json"));
-        let summary = emit(scan, &trace, None, false).unwrap();
-        let rows: Value = serde_json::from_slice(&std::fs::read(&trace.write_to).unwrap()).unwrap();
+        let emitted = emitted(scan, &dir, false).unwrap();
+        let rows: Value = serde_json::from_slice(&emitted.trace).unwrap();
         assert_eq!(rows[0]["args"]["capture"], TEST_CAPTURE);
-        assert!(matches!(summary.graph, GraphOutcome::NotWritten));
+        assert!(emitted.graph.is_none());
     }
 
     #[test]
@@ -2395,6 +2361,10 @@ struct ParallelEmitStats {
     oversized_records: usize,
 }
 
+/// How a job of rows hands on what it made of a chunk of them: what it made, how many bytes
+/// of text the chunk is, and how many rows it holds.
+type HandOn<'a, M> = &'a mut dyn FnMut(M, usize, usize) -> anyhow::Result<()>;
+
 /// What a worker hands on: `made` is what it made of a chunk of rows that was `bytes` long
 /// and held `records` rows.
 enum EmitChunk<M> {
@@ -2407,15 +2377,20 @@ enum EmitChunk<M> {
     Failed(anyhow::Error),
 }
 
-/// Renders the rows of `range` and gives them to `send`, a chunk at a time with the number
-/// of rows in it.
+/// Renders the rows of `range` and gives them to `send`, a chunk at a time with its length
+/// and the number of rows in it.
+#[cfg(test)]
 fn serialize_job(
     range: std::ops::Range<usize>,
     options: ParallelEmit,
     separator: &[u8],
     render: &impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()>,
-    send: &mut dyn FnMut(Vec<u8>, usize) -> anyhow::Result<()>,
+    send: HandOn<'_, Vec<u8>>,
 ) -> anyhow::Result<()> {
+    let mut send = |chunk: Vec<u8>, records: usize| {
+        let bytes = chunk.len();
+        send(chunk, bytes, records)
+    };
     let mut chunk = Vec::with_capacity(options.chunk_bytes);
     let mut records = 0;
     let mut row = Vec::new();
@@ -2458,16 +2433,17 @@ fn write_parallel_records(
 
 /// What follows each row of an action or a phase in a trace. Every one of them is followed
 /// by run_end, even without snapshots.
-const ROW_SEPARATOR: &[u8] = b",\n";
+pub(super) const ROW_SEPARATOR: &[u8] = b",\n";
 
-/// The rows of a trace that goes to no file, where there are no workers to make them: the
-/// caller makes them, a chunk at a time.
+/// The rows of a trace where there are no workers to make them: the caller makes them, a job
+/// at a time.
 const ON_THE_CALLER: ParallelEmit = ParallelEmit {
     workers: 0,
     records_per_job: 256,
     chunk_bytes: 256 * 1024,
 };
 
+#[cfg(test)]
 fn write_parallel_records_delimited(
     w: &mut impl std::io::Write,
     count: usize,
@@ -2476,7 +2452,9 @@ fn write_parallel_records_delimited(
     render: &(impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()> + Sync),
 ) -> anyhow::Result<ParallelEmitStats> {
     let written = &mut |bytes: Vec<u8>| Ok(w.write_all(&bytes)?);
-    make_parallel_records(count, options, separator, render, &Ok, written, None)
+    let job =
+        |range, send: HandOn<'_, Vec<u8>>| serialize_job(range, options, separator, render, send);
+    make_parallel_records(count, options, &job, written, None)
 }
 
 impl ParallelEmitStats {
@@ -2491,25 +2469,24 @@ impl ParallelEmitStats {
     }
 }
 
-/// Rows rendered a job at a time and taken in their order by the caller.
+/// Rows made a job at a time and taken in their order by the caller.
 ///
-/// Each chunk of rendered rows is given to `make`, by the thread that rendered it, and
-/// `take` is given what that made of it, in the order of the rows, on the thread of the
-/// caller. For rows that go to a file, `make` hands the bytes on as they are and `take`
-/// writes them. `cancel` is looked at once for every job of rows.
+/// `job` is given the rows to make, on the thread that is to make them, and hands on what
+/// it makes of them a chunk at a time: what it made, how many bytes of text the chunk is
+/// (0 for rows that are never text) and how many rows it holds. `take` is given what was
+/// made, in the order of the rows, on the thread of the caller. The rows of a trace are
+/// handed on a job at a time. `cancel` is looked at once for every job of rows.
 ///
-/// With no workers in `options`, the caller renders the rows itself, in the same jobs.
+/// With no workers in `options`, the caller does the jobs itself.
 fn make_records<M: Send>(
     count: usize,
     options: ParallelEmit,
-    separator: &[u8],
-    render: &(impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()> + Sync),
-    make: &(impl Fn(Vec<u8>) -> anyhow::Result<M> + Sync),
+    job: &(impl Fn(std::ops::Range<usize>, HandOn<'_, M>) -> anyhow::Result<()> + Sync),
     take: &mut dyn FnMut(M) -> anyhow::Result<()>,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<ParallelEmitStats> {
     if options.workers != 0 {
-        return make_parallel_records(count, options, separator, render, make, take, cancel);
+        return make_parallel_records(count, options, job, take, cancel);
     }
     anyhow::ensure!(
         options.records_per_job != 0 && options.chunk_bytes != 0,
@@ -2518,12 +2495,12 @@ fn make_records<M: Send>(
     let mut stats = ParallelEmitStats::default();
     for start in (0..count).step_by(options.records_per_job) {
         super::check_cancel(cancel)?;
-        let job = start..start.saturating_add(options.records_per_job).min(count);
-        let taken = &mut |chunk: Vec<u8>, records: usize| {
-            stats.count(chunk.len(), records, options);
-            take(make(chunk)?)
+        let range = start..start.saturating_add(options.records_per_job).min(count);
+        let taken = &mut |made: M, bytes: usize, records: usize| {
+            stats.count(bytes, records, options);
+            take(made)
         };
-        serialize_job(job, options, separator, render, taken)?;
+        job(range, taken)?;
     }
     Ok(stats)
 }
@@ -2532,16 +2509,14 @@ fn make_records<M: Send>(
 ///
 /// Fixed slots, not an unbounded completion-order map. Each worker has one
 /// queued output and one active chunk/record; the caller holds one more.
-/// Normal chunks are byte-capped and jobs are record-capped. A chunk may
-/// exceed the byte cap only when it consists of one oversized record. The
-/// current record's JSON object/scratch is additional per-worker memory;
-/// these bounds are not a claim about allocator overhead or process RSS.
+/// Jobs are record-capped. The chunks of [`serialize_job`] are byte-capped
+/// too: one exceeds the byte cap only when it consists of one oversized
+/// record. The current record's JSON object/scratch is additional per-worker
+/// memory; these bounds are not a claim about allocator overhead or process RSS.
 fn make_parallel_records<M: Send>(
     count: usize,
     options: ParallelEmit,
-    separator: &[u8],
-    render: &(impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()> + Sync),
-    make: &(impl Fn(Vec<u8>) -> anyhow::Result<M> + Sync),
+    job: &(impl Fn(std::ops::Range<usize>, HandOn<'_, M>) -> anyhow::Result<()> + Sync),
     take: &mut dyn FnMut(M) -> anyhow::Result<()>,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<ParallelEmitStats> {
@@ -2561,9 +2536,7 @@ fn make_parallel_records<M: Send>(
             let handle = std::thread::Builder::new()
                 .name(format!("retrace-emit-{worker}"))
                 .spawn_scoped(scope, move || {
-                    let mut send = |chunk: Vec<u8>, records: usize| {
-                        let bytes = chunk.len();
-                        let made = make(chunk)?;
+                    let mut send = |made: M, bytes: usize, records: usize| {
                         result_tx
                             .send(EmitChunk::Data {
                                 made,
@@ -2573,9 +2546,7 @@ fn make_parallel_records<M: Send>(
                             .map_err(|_| anyhow::anyhow!("parallel trace writer stopped"))
                     };
                     while let Ok(range) = job_rx.recv() {
-                        if let Err(error) =
-                            serialize_job(range, options, separator, render, &mut send)
-                        {
+                        if let Err(error) = job(range, &mut send) {
                             drop(result_tx.send(EmitChunk::Failed(error)));
                             break;
                         }
@@ -2613,9 +2584,7 @@ fn make_parallel_records<M: Send>(
                             records,
                         } => {
                             anyhow::ensure!(
-                                records != 0
-                                    && records <= options.records_per_job
-                                    && (bytes <= options.chunk_bytes || records == 1),
+                                records != 0 && records <= options.records_per_job,
                                 "parallel trace chunk exceeds its bounds"
                             );
                             take(made)?;
@@ -2675,144 +2644,147 @@ struct GraphCtx<'a> {
     names: &'a [&'a str],
 }
 
-/// Where what is emitted goes.
-enum To<'a, 'm> {
-    /// Into the files of a conversion: the trace, and the graph where one is wanted.
-    Files {
-        trace: &'a Staged,
-        graph: Option<&'a Staged>,
-    },
-    /// Nowhere: the rows are read where they are made, into the loaded build.
-    Memory(&'a mut InMemory<'m>),
+/// Where the rows of a graph go once they are worked out. With nothing to take them, the
+/// graph is only worked out, for what that refuses and warns of.
+pub(super) struct GraphRowsTo<'a> {
+    /// Handed to the loader as they are, under the name that the graph is called by.
+    pub(super) memory: Option<(&'a str, &'a mut Option<UnwrittenRows>)>,
+    /// Written as the text of a graph file, for a test to read: the header line, and then
+    /// a row a line.
+    #[cfg(test)]
+    pub(super) text: Option<&'a mut Vec<u8>>,
 }
 
-/// The rows of a graph, once they are worked out.
-enum GraphRowsTo<'a> {
-    File(&'a Path, Option<ParallelEmit>),
-    /// Handed to the loader as they are, under the name that stands for a path.
-    Memory(&'a str, &'a mut Option<UnwrittenRows>),
-    /// The graph is only worked out, for what that refuses and warns of.
-    Nowhere,
-}
-
-/// Emit the trace (and optionally the graph) for one scanned log.
-///
-/// Takes the scan by value: the graph pass is the run's peak, and it
-/// only reaches it because everything the trace needed has been freed
-/// first.
-#[cfg(test)]
-pub(crate) fn emit(
-    scan: Scan,
-    trace: &Staged,
-    graph: Option<&Staged>,
-    want_phases: bool,
-) -> anyhow::Result<EmitSummary> {
-    emit_with_execution(scan, trace, graph, want_phases, TEST_CAPTURE, None, None)
-}
-
-/// Emits a scanned log into `memory` and writes nothing: its rows are read where they are
-/// made, by the readers of a trace file and of a graph file. `capture` is the stamp of
-/// the conversion, as for [`emit_with_execution`], and `cancel` stops it.
-pub(super) fn emit_unwritten(
-    scan: Scan,
-    want_phases: bool,
-    capture: &str,
-    memory: &mut InMemory<'_>,
-    cancel: Option<&AtomicBool>,
-) -> anyhow::Result<EmitSummary> {
-    let want = memory.want();
+/// How the rows of a trace are made where they are read as they are made: by how many
+/// workers, and how many rows to a job.
+fn unwritten_jobs(want: Want<'_>) -> ParallelEmit {
     let workers = match want.threads {
         0 => crate::parallelism::trace_emit_workers(),
         // one thread is the caller's own
         1 => 0,
         most => crate::parallelism::trace_emit_workers().min(most),
     };
-    // The size asked for is a caller's, and each piece is allocated at its size: it only
-    // ever makes the pieces smaller.
-    let sized = |options: ParallelEmit| match want.chunk_bytes {
+    // with no workers, the caller makes the rows in jobs of the same size
+    let options = parallel_emit_options(workers).unwrap_or(ON_THE_CALLER);
+    match want.chunk_rows {
         0 => options,
-        chunk_bytes => ParallelEmit {
-            chunk_bytes: chunk_bytes.min(options.chunk_bytes),
+        // The number asked for is a caller's: it only ever makes the jobs smaller.
+        rows => ParallelEmit {
+            records_per_job: rows.min(options.records_per_job),
             ..options
         },
-    };
-    emit_with_options_and_execution(
-        scan,
-        To::Memory(memory),
-        want_phases,
-        // with no workers, the caller makes the rows in chunks of the same size
-        Some(sized(
-            parallel_emit_options(workers).unwrap_or(ON_THE_CALLER),
-        )),
-        None,
-        capture,
-        None,
-        cancel,
-    )
+    }
 }
 
 /// The stamp that the tests which emit a scan of their own give the conversion.
 #[cfg(test)]
 pub(crate) const TEST_CAPTURE: &str = "the-stamp-of-a-test";
 
-/// `capture` is the stamp of this conversion, which both files carry in their headers.
-pub(crate) fn emit_with_execution(
+/// What a scan is emitted as, for a test to read.
+#[cfg(test)]
+pub(crate) struct Emitted {
+    /// The rows of the trace, as the text of a trace file.
+    pub(crate) trace: Vec<u8>,
+    /// The rows of the graph, as the text of a graph file, where the scan gives a graph.
+    pub(crate) graph: Option<Vec<u8>>,
+    pub(crate) summary: EmitSummary,
+}
+
+/// Emits `scan` as a conversion does, into a conversion file in `dir` that is gone again on
+/// return, and reads the rows of its trace back from that file.
+#[cfg(test)]
+pub(crate) fn emitted(
     scan: Scan,
-    trace: &Staged,
-    graph: Option<&Staged>,
+    dir: &std::path::Path,
+    want_phases: bool,
+) -> anyhow::Result<Emitted> {
+    emitted_by(scan, dir, want_phases, unwritten_jobs(Want::TRACE_ALONE))
+}
+
+/// [`emitted`], with the rows made as `options` says.
+#[cfg(test)]
+fn emitted_by(
+    scan: Scan,
+    dir: &std::path::Path,
+    want_phases: bool,
+    options: ParallelEmit,
+) -> anyhow::Result<Emitted> {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    use crate::conversion::Conversion;
+    use crate::conversion::Note;
+    use crate::conversion::Of;
+    use crate::conversion::Writer;
+
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let name = format!("emitted-{}.retrace", MADE.fetch_add(1, Ordering::Relaxed));
+    let file = Writer::create(&dir.join(name))?;
+    let label = file.publish_at().display().to_string();
+    let mut memory = InMemory::beside(file, &label, Want::TRACE_ALONE);
+    let summary = emit_with_options(
+        scan,
+        &mut memory,
+        want_phases,
+        options,
+        TEST_CAPTURE,
+        None,
+        None,
+    )?;
+    let (built, file) = memory.into_built()?;
+    let of = Of {
+        conversion_version: 0,
+        run: String::new(),
+        capture: TEST_CAPTURE.to_owned(),
+        phases: want_phases,
+    };
+    let path = file
+        .expect("should have the file back")
+        .publish(&of, &Note::default())?;
+    let trace = Conversion::open(&path, 0)?.rows_text()?;
+    std::fs::remove_file(path)?;
+    Ok(Emitted {
+        trace,
+        graph: built.graph.is_some().then_some(built.graph_text),
+        summary,
+    })
+}
+
+/// Emits a scanned log into `memory`: its rows are read where they are made, into what the
+/// readers of a trace file and of a graph file make of them, and go to the conversion file
+/// that `memory` writes, where it writes one. `capture` is the stamp of this conversion,
+/// which the trace and the graph carry in their headers, and `cancel` stops it.
+pub(super) fn emit_with_execution(
+    scan: Scan,
+    memory: &mut InMemory<'_>,
     want_phases: bool,
     capture: &str,
     execution: Option<&crate::execution::StoreInfo>,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<EmitSummary> {
-    emit_with_options_and_execution(
+    let parallel = unwritten_jobs(memory.want());
+    emit_with_options(
         scan,
-        To::Files { trace, graph },
+        memory,
         want_phases,
-        parallel_emit_options(crate::parallelism::trace_emit_workers()),
-        parallel_emit_options(crate::parallelism::graph_emit_workers()),
+        parallel,
         capture,
         execution,
         cancel,
     )
 }
 
-#[cfg(test)]
 fn emit_with_options(
-    scan: Scan,
-    trace: &Staged,
-    graph: Option<&Staged>,
-    want_phases: bool,
-    parallel: Option<ParallelEmit>,
-    graph_parallel: Option<ParallelEmit>,
-) -> anyhow::Result<EmitSummary> {
-    emit_with_options_and_execution(
-        scan,
-        To::Files { trace, graph },
-        want_phases,
-        parallel,
-        graph_parallel,
-        TEST_CAPTURE,
-        None,
-        None,
-    )
-}
-
-fn emit_with_options_and_execution(
     mut scan: Scan,
-    mut to: To<'_, '_>,
+    memory: &mut InMemory<'_>,
     want_phases: bool,
-    parallel: Option<ParallelEmit>,
-    graph_parallel: Option<ParallelEmit>,
+    options: ParallelEmit,
     capture: &str,
     execution: Option<&crate::execution::StoreInfo>,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<EmitSummary> {
     // What the trace is called where it is spoken of: its file, or what stands for one.
-    let trace_label = match &to {
-        To::Files { trace, .. } => trace.publish_at.display().to_string(),
-        To::Memory(memory) => memory.label().to_owned(),
-    };
+    let trace_label = memory.label().to_owned();
     let mut warnings = Vec::new();
     let root = scan
         .project_root
@@ -3061,9 +3033,9 @@ fn emit_with_options_and_execution(
     // From here on each action is freed as its row is made.
     let records = Records::take_from(&mut scan);
 
-    // Pass 2: write the trace, building each record at the moment it
-    // is written and dropping it after.  Line-framed like the
-    // converter's, but a closed JSON array (the readers accept both).
+    // Pass 2: the rows of the trace, each built at the moment it is taken and dropped
+    // after. In a file they are line-framed like the converter's, but a closed JSON
+    // array (the readers accept both).
     {
         fn put<S: serde::Serialize>(
             w: &mut impl std::io::Write,
@@ -3084,74 +3056,47 @@ fn emit_with_options_and_execution(
         };
         let total = 2 + slots.len() + counters.len() + 1;
         let mut i = 0usize;
-        let row = |position: usize, bytes: &mut Vec<u8>| -> anyhow::Result<()> {
-            let slot = &slots[order[position]];
-            let obj = slot_event(slot, &records, &scan, &ectx, &dup_ordinal)?;
-            serde_json::to_writer(bytes, &obj)?;
-            Ok(())
+        // What comes before the actions' rows and what comes after is the text a file
+        // holds, and the loaded build reads it as that text. The actions' rows are read as
+        // they are made, a job at a time: they are text only for a file.
+        let want = memory.want();
+        memory.expect(order.len());
+        let mut head = Vec::new();
+        writeln!(head, "[")?;
+        put(&mut head, &run_start, &mut i, total)?;
+        put(&mut head, &command_profile, &mut i, total)?;
+        memory.take_text(&head)?;
+        let to_a_file = memory.to_a_file();
+        let job = |range: std::ops::Range<usize>, send: HandOn<'_, _>| {
+            let rows = range.len();
+            let mut text = Vec::with_capacity(if to_a_file { options.chunk_bytes } else { 0 });
+            // each row with the place in `text` of its line, where it goes to a file
+            let made = range.map(|position| {
+                let slot = &slots[order[position]];
+                let row = slot_event(slot, &records, &scan, &ectx, &dup_ordinal)?;
+                let at = text.len();
+                if to_a_file {
+                    serde_json::to_writer(&mut text, &row)?;
+                    text.extend_from_slice(ROW_SEPARATOR);
+                }
+                anyhow::Ok((row, at..text.len()))
+            });
+            let read = want.read(made, to_a_file)?;
+            let bytes = text.len();
+            send((read, text), bytes, rows)
         };
-        match &mut to {
-            To::Files { trace, .. } => {
-                let mut w = artifact_writer(&trace.write_to)?;
-                writeln!(w, "[")?;
-                put(&mut w, &run_start, &mut i, total)?;
-                put(&mut w, &command_profile, &mut i, total)?;
-                if let Some(options) = parallel {
-                    let written = &mut |bytes: Vec<u8>| Ok(w.write_all(&bytes)?);
-                    let stats = make_records(
-                        order.len(),
-                        options,
-                        ROW_SEPARATOR,
-                        &row,
-                        &Ok,
-                        written,
-                        cancel,
-                    )?;
-                    i += stats.records;
-                } else {
-                    for &k in &order {
-                        let obj = slot_event(&slots[k], &records, &scan, &ectx, &dup_ordinal)?;
-                        put(&mut w, &obj, &mut i, total)?;
-                    }
-                }
-                for c in &counters {
-                    put(&mut w, c, &mut i, total)?;
-                }
-                put(&mut w, &run_end, &mut i, total)?;
-                writeln!(w, "]")?;
-                finish_artifact(w)?;
-            }
-            // The same text, in the same pieces a file would be written in: what comes
-            // before the actions' rows, those rows a chunk at a time, and what comes after.
-            To::Memory(memory) => {
-                let want = memory.want();
-                memory.expect(order.len());
-                let mut head = Vec::new();
-                writeln!(head, "[")?;
-                put(&mut head, &run_start, &mut i, total)?;
-                put(&mut head, &command_profile, &mut i, total)?;
-                memory.take(want.read(head))?;
-                let stats = make_records(
-                    order.len(),
-                    parallel.unwrap_or(ON_THE_CALLER),
-                    ROW_SEPARATOR,
-                    &row,
-                    &|rows| Ok(want.read(rows)),
-                    &mut |read| memory.take(read),
-                    cancel,
-                )?;
-                i += stats.records;
-                let mut tail = Vec::new();
-                for c in &counters {
-                    put(&mut tail, c, &mut i, total)?;
-                }
-                put(&mut tail, &run_end, &mut i, total)?;
-                writeln!(tail, "]")?;
-                memory.take(want.read(tail))?;
-                super::check_cancel(cancel)?;
-                memory.rows_end(&|| super::check_cancel(cancel))?;
-            }
+        let taken = &mut |(read, text): (_, Vec<u8>)| memory.take(read, &text);
+        let stats = make_records(order.len(), options, &job, taken, cancel)?;
+        i += stats.records;
+        let mut tail = Vec::new();
+        for c in &counters {
+            put(&mut tail, c, &mut i, total)?;
         }
+        put(&mut tail, &run_end, &mut i, total)?;
+        writeln!(tail, "]")?;
+        memory.take_text(&tail)?;
+        super::check_cancel(cancel)?;
+        memory.rows_end(&|| super::check_cancel(cancel))?;
     }
 
     let mut status_lines = vec![format!(
@@ -3165,7 +3110,6 @@ fn emit_with_options_and_execution(
         run,
     )];
 
-    let mut graph_outcome = GraphOutcome::NotWritten;
     let activity_scope = scan.capture_scope == crate::types::CaptureScope::CurrentActionAncestors;
     let has_structural_graph = activity_scope
         || (scan
@@ -3183,23 +3127,7 @@ fn emit_with_options_and_execution(
             "Command profile retained; action graph and action analyses are unavailable because no completed actions were recorded."
         }.to_owned());
     }
-    // Where the graph's rows go, where the log holds a graph to work out, and what the
-    // graph is called where it is spoken of.
-    let graph_to = match &mut to {
-        To::Files { graph, .. } => graph.map(|graph| {
-            (
-                GraphRowsTo::File(&graph.write_to, graph_parallel),
-                graph.publish_at.display().to_string(),
-            )
-        }),
-        To::Memory(memory) => Some(match memory.label_and_graph() {
-            (label, Some(rows)) => (GraphRowsTo::Memory(label, rows), label.to_owned()),
-            (label, None) => (GraphRowsTo::Nowhere, label.to_owned()),
-        }),
-    };
-    if let Some((graph_rows_to, graph_label)) =
-        graph_to.filter(|_| (n_recipes != 0 || has_structural_graph) && scan.capture_started)
-    {
+    if (n_recipes != 0 || has_structural_graph) && scan.capture_started {
         super::check_cancel(cancel)?;
         // Nothing below reads an action's names, timings or stages, only its three
         // dependency channels. The actions gave the rest up as their rows were made; what
@@ -3257,14 +3185,14 @@ fn emit_with_options_and_execution(
             tset_defs,
             std::mem::take(&mut scan.structures),
             std::mem::take(&mut scan.aliases),
-            graph_rows_to,
+            memory.graph(),
             &mut warnings,
             cancel,
         )?;
-        graph_outcome = GraphOutcome::Written;
+        // the graph is called what the trace is: one file holds both, or stands for both
         status_lines.push(format!(
             "{}: {} dependency graph, {nodes} nodes, {edges} edges",
-            graph_label,
+            trace_label,
             if activity_scope {
                 // Complete for the actions that ran: only reused or source-only parts with
                 // nothing run below them are left out.
@@ -3281,30 +3209,27 @@ fn emit_with_options_and_execution(
         n_events,
         n_cache_hits: n_hits,
         lanes,
-        graph: graph_outcome,
         outcome,
         dep_capture,
     })
 }
 
-/// Keep fields in the alphabetical order previously produced by
-/// serde_json::Map: a log converted again must give the same bytes, since it
-/// gets the same stamp. Borrow dependency names instead of allocating a Value string
-/// for every edge, and omit the join marker rather than emitting null.
-#[derive(serde::Serialize)]
-struct GraphRow<'a> {
-    d: &'a [&'a str],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    j: Option<u8>,
-    t: &'a str,
-}
-
+/// A row of a graph as a line of a graph file: its dependencies, the mark of a join where
+/// it is one, and its target, in that order.
+#[cfg(test)]
 fn write_graph_row(
     w: &mut impl std::io::Write,
     target: &str,
     deps: &[&str],
     join: bool,
 ) -> anyhow::Result<()> {
+    #[derive(serde::Serialize)]
+    struct GraphRow<'a> {
+        d: &'a [&'a str],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        j: Option<u8>,
+        t: &'a str,
+    }
     let row = GraphRow {
         d: deps,
         j: join.then_some(1),
@@ -3315,345 +3240,7 @@ fn write_graph_row(
     Ok(())
 }
 
-/// The rows and names are immutable by this point. Only serialization is
-/// parallel; a single writer preserves row order and error handling.
-/// An unavailable bounded shared cache falls back to this ordinary encoding;
-/// never multiply the cache's storage budget by the worker count.
-fn write_parallel_graph_rows<'a>(
-    w: &mut impl std::io::Write,
-    rows: &[(u32, Vec<u32>, bool)],
-    options: ParallelEmit,
-    name: &(impl Fn(u32) -> &'a str + Sync),
-) -> anyhow::Result<ParallelEmitStats> {
-    write_parallel_records_delimited(w, rows.len(), options, b"\n", &|i, bytes| {
-        let (target, deps, join) = &rows[i];
-        bytes.extend_from_slice(b"{\"d\":[");
-        for (i, dep) in deps.iter().enumerate() {
-            if i != 0 {
-                bytes.push(b',');
-            }
-            serde_json::to_writer(&mut *bytes, name(*dep))?;
-        }
-        bytes.extend_from_slice(if *join {
-            b"],\"j\":1,\"t\":"
-        } else {
-            b"],\"t\":"
-        });
-        serde_json::to_writer(&mut *bytes, name(*target))?;
-        bytes.push(b'}');
-        Ok(())
-    })
-}
-
-/// Populate actual join targets first, then action targets, in row order
-/// within each group. Short tset names must not be starved by earlier long
-/// action names. This is a cache-admission hypothesis, not measured frequency.
-/// The ID space can contain unnamed holes, so it must not drive name().
-/// Two selection passes still encode only actual targets, not every edge.
-/// Non-admitted names are skipped before serialization, rather than escaping
-/// them into a sink through the ordinary writer's fallback path.
-fn populate_graph_name_cache<'a>(
-    cache: &mut GraphNameCache,
-    rows: &[(u32, Vec<u32>, bool)],
-    name: &impl Fn(u32) -> &'a str,
-) -> anyhow::Result<()> {
-    let mut sink = std::io::sink();
-    for joins in [true, false] {
-        for (target, _, join) in rows {
-            if *join != joins {
-                continue;
-            }
-            let Some(_) = usize::try_from(*target)
-                .ok()
-                .and_then(|id| cache.index.get(id))
-            else {
-                continue;
-            };
-            if cache.encoded_name(*target)?.is_some() {
-                continue;
-            }
-            let remaining = cache
-                .arena
-                .len()
-                .checked_sub(cache.used)
-                .ok_or_else(|| anyhow::anyhow!("graph-name cache used bytes outside arena"))?;
-            let rendered = name(*target);
-            if !graph_name_fits_remaining(rendered.len(), remaining) {
-                continue;
-            }
-            cache.write_name(&mut sink, *target, || rendered)?;
-        }
-    }
-    Ok(())
-}
-
-fn graph_name_fits_remaining(name_len: usize, remaining: usize) -> bool {
-    name_len
-        .checked_mul(6)
-        .and_then(|maximum| maximum.checked_add(2))
-        .is_some_and(|maximum| maximum <= remaining)
-}
-
-/// All workers borrow the same completed cache. A miss retains the ordinary
-/// serde encoding, without cache mutation, locking or a per-worker copy.
-fn write_parallel_graph_rows_with_cache<'a>(
-    w: &mut impl std::io::Write,
-    rows: &[(u32, Vec<u32>, bool)],
-    options: ParallelEmit,
-    name: &(impl Fn(u32) -> &'a str + Sync),
-    cache: &GraphNameCache,
-) -> anyhow::Result<ParallelEmitStats> {
-    let encode = |bytes: &mut Vec<u8>, id: u32| -> anyhow::Result<()> {
-        if let Some(encoded) = cache.encoded_name(id)? {
-            bytes.extend_from_slice(encoded);
-        } else {
-            serde_json::to_writer(bytes, name(id))?;
-        }
-        Ok(())
-    };
-    write_parallel_records_delimited(w, rows.len(), options, b"\n", &|i, bytes| {
-        let (target, deps, join) = &rows[i];
-        bytes.extend_from_slice(b"{\"d\":[");
-        for (i, dep) in deps.iter().enumerate() {
-            if i != 0 {
-                bytes.push(b',');
-            }
-            encode(bytes, *dep)?;
-        }
-        bytes.extend_from_slice(if *join {
-            b"],\"j\":1,\"t\":"
-        } else {
-            b"],\"t\":"
-        });
-        encode(bytes, *target)?;
-        bytes.push(b'}');
-        Ok(())
-    })
-}
-
-const GRAPH_NAME_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
-
-/// Bound small graphs by their conservative encoded-name size plus the dense
-/// index. Overflow saturates at the caller's cap, never wraps or allocates.
-fn adaptive_graph_name_cache_budget(
-    maximum: usize,
-    id_space: usize,
-    name_lengths: impl IntoIterator<Item = usize>,
-) -> Option<usize> {
-    let maximum = maximum.min(GRAPH_NAME_CACHE_MAX_BYTES);
-    let index = id_space.checked_mul(std::mem::size_of::<EncodedGraphName>())?;
-    let available = maximum.checked_sub(index)?;
-    if available < 2 {
-        return None;
-    }
-    let mut encoded = 0usize;
-    for len in name_lengths {
-        let bound = len
-            .checked_mul(6)
-            .and_then(|n| n.checked_add(2))
-            .unwrap_or(available);
-        encoded = encoded.saturating_add(bound).min(available);
-        if encoded == available {
-            break;
-        }
-    }
-    (encoded >= 2).then_some(index + encoded)
-}
-
-/// Caching is optional: an oversized index or an allocation refusal leaves
-/// graph emission on the ordinary borrowed serializer.
-fn graph_name_cache(
-    id_space: usize,
-    name_lengths: impl IntoIterator<Item = usize>,
-) -> Option<GraphNameCache> {
-    let budget =
-        adaptive_graph_name_cache_budget(GRAPH_NAME_CACHE_MAX_BYTES, id_space, name_lengths)?;
-    GraphNameCache::new(budget, id_space).ok()
-}
-
-#[derive(Clone, Copy, Default)]
-struct EncodedGraphName {
-    offset: u32,
-    // A JSON string is at least two bytes, so zero means not cached.
-    len: u32,
-}
-
-/// A bounded serialization cache, not an additional artifact format. Only
-/// strings encoded by serde_json enter the arena. The dense index and byte
-/// arena never grow: the budget covers their Vec storage, not allocator
-/// bookkeeping or process RSS. Encoding writes directly into the unused arena
-/// slice without a temporary Vec or reallocations.
-struct GraphNameCache {
-    index: Vec<EncodedGraphName>,
-    arena: Vec<u8>,
-    used: usize,
-}
-
-impl GraphNameCache {
-    fn new(budget: usize, id_space: usize) -> Result<Self, &'static str> {
-        if budget > GRAPH_NAME_CACHE_MAX_BYTES {
-            return Err("budget exceeds cache limit");
-        }
-        let entry_size = std::mem::size_of::<EncodedGraphName>();
-        let index_bytes = id_space
-            .checked_mul(entry_size)
-            .ok_or("index size overflow")?;
-        if index_bytes > budget || budget - index_bytes < 2 {
-            return Err("index and encoded name do not fit");
-        }
-        let mut index = Vec::new();
-        index
-            .try_reserve_exact(id_space)
-            .map_err(|_| "index allocation failed")?;
-        let index_bytes = index
-            .capacity()
-            .checked_mul(entry_size)
-            .ok_or("index capacity overflow")?;
-        let remaining = budget
-            .checked_sub(index_bytes)
-            .ok_or("index capacity exceeds budget")?;
-        if remaining < 2 {
-            return Err("encoded name does not fit");
-        }
-        let mut arena = Vec::new();
-        arena
-            .try_reserve_exact(remaining)
-            .map_err(|_| "arena allocation failed")?;
-        if arena.capacity() > remaining {
-            return Err("arena capacity exceeds budget");
-        }
-        index.resize(id_space, EncodedGraphName::default());
-        arena.resize(remaining, 0);
-        Ok(Self {
-            index,
-            arena,
-            used: 0,
-        })
-    }
-
-    #[cfg(test)]
-    fn index_bytes(&self) -> usize {
-        self.index.capacity() * std::mem::size_of::<EncodedGraphName>()
-    }
-
-    /// Immutable lookup after population. Missing/out-of-index IDs use the
-    /// normal serializer; an inconsistent cached range remains an error.
-    fn encoded_name(&self, id: u32) -> anyhow::Result<Option<&[u8]>> {
-        let Some(entry) = usize::try_from(id).ok().and_then(|i| self.index.get(i)) else {
-            return Ok(None);
-        };
-        if entry.len == 0 {
-            return Ok(None);
-        }
-        let start = usize::try_from(entry.offset)?;
-        let end = start
-            .checked_add(usize::try_from(entry.len)?)
-            .ok_or_else(|| anyhow::anyhow!("graph-name cache offset overflow"))?;
-        let encoded = self
-            .arena
-            .get(..self.used)
-            .and_then(|used| used.get(start..end))
-            .ok_or_else(|| anyhow::anyhow!("graph-name cache offset outside arena"))?;
-        Ok(Some(encoded))
-    }
-
-    fn write_name<'a>(
-        &mut self,
-        w: &mut impl std::io::Write,
-        id: u32,
-        name: impl FnOnce() -> &'a str,
-    ) -> anyhow::Result<()> {
-        let idx = usize::try_from(id).ok();
-        let Some(entry) = idx.and_then(|i| self.index.get(i)).copied() else {
-            serde_json::to_writer(w, name())?;
-            return Ok(());
-        };
-        if entry.len != 0 {
-            let start = usize::try_from(entry.offset)?;
-            let end = start
-                .checked_add(usize::try_from(entry.len)?)
-                .ok_or_else(|| anyhow::anyhow!("graph-name cache offset overflow"))?;
-            let encoded = self
-                .arena
-                .get(..self.used)
-                .and_then(|used| used.get(start..end))
-                .ok_or_else(|| anyhow::anyhow!("graph-name cache offset outside arena"))?;
-            w.write_all(encoded)?;
-            return Ok(());
-        }
-        let name = name();
-        // Six bytes per input byte plus quotes bounds JSON string escaping.
-        // Large names remain on the normal streaming path without allocation.
-        let maximum = name.len().checked_mul(6).and_then(|n| n.checked_add(2));
-        if maximum.is_none_or(|n| n > self.arena.len()) {
-            serde_json::to_writer(w, name)?;
-            return Ok(());
-        }
-        let maximum = maximum.unwrap();
-        if maximum > self.arena.len() - self.used {
-            serde_json::to_writer(w, name)?;
-            return Ok(());
-        }
-        let start = self.used;
-        let bound_end = start
-            .checked_add(maximum)
-            .ok_or_else(|| anyhow::anyhow!("graph-name cache encoding bound overflow"))?;
-        let unused = self
-            .arena
-            .get_mut(start..bound_end)
-            .ok_or_else(|| anyhow::anyhow!("graph-name cache encoding bound outside arena"))?;
-        let mut cursor = std::io::Cursor::new(unused);
-        if serde_json::to_writer(&mut cursor, name).is_err() {
-            // An internal bounded-write refusal must not change the export.
-            // No index/used offset advances, so partial scratch is invisible.
-            serde_json::to_writer(w, name)?;
-            return Ok(());
-        }
-        let len = usize::try_from(cursor.position())?;
-        let end = start
-            .checked_add(len)
-            .ok_or_else(|| anyhow::anyhow!("graph-name cache size overflow"))?;
-        anyhow::ensure!(
-            end <= self.arena.len(),
-            "graph-name cache exceeds fixed arena"
-        );
-        let cached = EncodedGraphName {
-            offset: u32::try_from(start)?,
-            len: u32::try_from(len)?,
-        };
-        self.used = end;
-        self.index[idx.unwrap()] = cached;
-        w.write_all(&self.arena[start..end])?;
-        Ok(())
-    }
-}
-
-fn write_cached_graph_row<'a>(
-    w: &mut impl std::io::Write,
-    target: u32,
-    deps: &[u32],
-    join: bool,
-    cache: &mut GraphNameCache,
-    name: &impl Fn(u32) -> &'a str,
-) -> anyhow::Result<()> {
-    w.write_all(b"{\"d\":[")?;
-    for (i, &id) in deps.iter().enumerate() {
-        if i != 0 {
-            w.write_all(b",")?;
-        }
-        cache.write_name(w, id, || name(id))?;
-    }
-    w.write_all(if join {
-        b"],\"j\":1,\"t\":"
-    } else {
-        b"],\"t\":"
-    })?;
-    cache.write_name(w, target, || name(target))?;
-    w.write_all(b"}\n")?;
-    Ok(())
-}
-
-/// The recorded graph sidecar, including an explicitly scoped `enc:3` variant and
+/// The recorded graph, including an explicitly scoped `enc:3` variant and
 /// independent actions with no edges. This
 /// refuses per the corrupt-log contract: a dangling projection on a
 /// COMPLETE log is corruption; on a truncated one it is counted.
@@ -3667,10 +3254,6 @@ fn write_full_graph(
     warnings: &mut Vec<String>,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<(usize, usize)> {
-    let parallel = match &to {
-        GraphRowsTo::File(_, parallel) => *parallel,
-        GraphRowsTo::Memory(..) | GraphRowsTo::Nowhere => None,
-    };
     // A projection's identity is its command-local integer id: that is
     // what `dep_tset_ids` and `child_ids` join on.  Rows are named
     // `tset:<id>`; the graph reader keys on the `tset:` prefix alone.
@@ -3694,10 +3277,10 @@ fn write_full_graph(
 
     // Both walks go through a sorted id list, never the map itself:
     // FxHashMap iteration order would leak into the kid assignment, the
-    // join-row worklist and ultimately the bytes of graph.json, and the
-    // artifact must be the same bytes run to run (the same log converted
-    // again gets the same stamp, and it is how a rewrite of this function
-    // is proven to have moved nothing).
+    // join-row worklist and ultimately the order of the graph's rows, and
+    // the rows must be the same run to run (the same log converted again
+    // gets the same stamp, and it is how a rewrite of this function is
+    // proven to have moved nothing).
     let mut def_ids: Vec<u64> = tset_defs.keys().copied().collect();
     def_ids.sort_unstable();
     for id in &def_ids {
@@ -3747,6 +3330,7 @@ fn write_full_graph(
         .filter(|key| !ctx.key_to_idx.contains_key(key))
         .collect();
     structure_keys.sort_unstable();
+    #[cfg(test)]
     let mut structure_inputs_omitted = Vec::with_capacity(structure_keys.len());
     let mut structure_kids =
         FxHashMap::with_capacity_and_hasher(structure_keys.len(), Default::default());
@@ -3758,6 +3342,7 @@ fn write_full_graph(
         )?;
         structure_kids.insert(*key, kid);
         let def = structures.remove(key).expect("key came from this map");
+        #[cfg(test)]
         structure_inputs_omitted.push(def.inputs_omitted);
         let children = def
             .deps
@@ -4031,9 +3616,8 @@ fn write_full_graph(
         ));
     }
 
-    // Resolution is complete. Only rows, rendered names and coverage counts
-    // survive into serialization; release the graph-construction workspaces
-    // before allocating an optional bounded name cache.
+    // Resolution is complete. Only the rows, the rendered names and the coverage counts
+    // are handed on: the workspaces of the graph's construction are released first.
     let node_id_space = usize::try_from(n_act)
         .ok()
         .and_then(|n| n.checked_add(kid_id.len().max(defined_count + structure_keys.len())));
@@ -4054,22 +3638,6 @@ fn write_full_graph(
             tset_name[&(id - n_act)].as_str()
         }
     };
-    let to_a_file = matches!(to, GraphRowsTo::File(..));
-    let mut name_cache = node_id_space.filter(|_| to_a_file).and_then(|id_space| {
-        graph_name_cache(
-            id_space,
-            ctx.names
-                .iter()
-                .map(|name| name.len())
-                .chain(tset_name.values().map(String::len)),
-        )
-    });
-    if parallel.is_some() {
-        if let Some(cache) = &mut name_cache {
-            populate_graph_name_cache(cache, &rows, &nm)?;
-            populate_graph_name_cache(cache, &structure_rows, &nm)?;
-        }
-    }
 
     let mut header = json!({"graph": {
         "dir": ctx.root, "pid": PID, "makelevel": 0, "goals": ctx.goals,
@@ -4091,76 +3659,66 @@ fn write_full_graph(
         header["graph"]["coverage"]["canonical_aliases"] = json!(alias_count);
     }
     let counted = (rows.len() + structure_rows.len(), edges);
-    let path = match to {
-        GraphRowsTo::File(path, _) => path,
-        GraphRowsTo::Memory(label, unwritten) => {
-            // The rows as the file would have them, in its order: each is given to the
-            // loader and freed, so that the two tables are never both whole.
-            let names =
-                node_id_space.ok_or_else(|| anyhow::anyhow!("graph node index overflow"))?;
-            let header = serde_json::to_vec(&header)?;
-            let mut handed = UnwrittenRows::new(label, header, names, counted);
-            for (at, (target, deps, join)) in rows.into_iter().enumerate() {
-                if at & 0xffff == 0 {
-                    super::check_cancel(cancel)?;
-                }
-                handed.row(target, &deps, join, &nm)?;
-            }
-            for (target, deps, _) in structure_rows {
-                handed.row(target, &deps, true, &nm)?;
-            }
-            *unwritten = Some(handed);
-            return Ok(counted);
+    let header = serde_json::to_vec(&header)?;
+    #[cfg(test)]
+    if let Some(text) = to.text {
+        text.extend_from_slice(&header);
+        text.push(b'\n');
+        let mut names: Vec<&str> = Vec::new();
+        for (target, dependencies, join) in &rows {
+            names.clear();
+            names.extend(dependencies.iter().map(|&id| nm(id)));
+            write_graph_row(text, nm(*target), &names, *join)?;
         }
-        GraphRowsTo::Nowhere => return Ok(counted),
-    };
-    // A collision on the staging name is a leftover from a dead
-    // process; it is refused, never truncated.
-    let mut w = artifact_writer(path)?;
-    writeln!(w, "{}", serde_json::to_string(&header)?)?;
-    if let Some(options) = parallel {
-        if let Some(cache) = &name_cache {
-            write_parallel_graph_rows_with_cache(&mut w, &rows, options, &nm, cache)?;
-        } else {
-            write_parallel_graph_rows(&mut w, &rows, options, &nm)?;
+        // These rows say besides whether the recorder named the reused action without its
+        // inputs, because nothing that ran lies below it.
+        #[derive(serde::Serialize)]
+        struct StructureRow<'a> {
+            d: &'a [&'a str],
+            inputs_omitted: bool,
+            j: u8,
+            t: &'a str,
         }
-    } else {
-        let mut dn: Vec<&str> = Vec::new();
-        for (t, d, j) in &rows {
-            if let Some(cache) = &mut name_cache {
-                write_cached_graph_row(&mut w, *t, d, *j, cache, &nm)?;
-            } else {
-                dn.clear();
-                dn.extend(d.iter().map(|&x| nm(x)));
-                write_graph_row(&mut w, nm(*t), &dn, *j)?;
-            }
+        for (target, dependencies, _) in &structure_rows {
+            names.clear();
+            names.extend(dependencies.iter().map(|&id| nm(id)));
+            let row = StructureRow {
+                d: &names,
+                inputs_omitted: structure_inputs_omitted
+                    [(*target - n_act) as usize - defined_count],
+                j: 1,
+                t: nm(*target),
+            };
+            serde_json::to_writer(&mut *text, &row)?;
+            text.push(b'\n');
         }
     }
-    // These rows carry per-definition provenance, without becoming trace
-    // actions or measured work: whether the recorder named the reused action
-    // without its inputs because nothing that ran lies below it.
-    #[derive(serde::Serialize)]
-    struct StructureRow<'a> {
-        d: &'a [&'a str],
-        inputs_omitted: bool,
-        j: u8,
-        t: &'a str,
+    // What the loader is handed: the rows in the order that a graph file holds them. Each
+    // row is freed once it is given, so that the two tables are never both whole.
+    if let Some((label, unwritten)) = to.memory {
+        let names = node_id_space.ok_or_else(|| anyhow::anyhow!("graph node index overflow"))?;
+        let mut handed = UnwrittenRows::new(label, header, names, counted);
+        let rows = rows.into_iter().chain(structure_rows);
+        hand_over(&mut handed, rows, &nm, cancel)?;
+        *unwritten = Some(handed);
     }
-    let mut dependency_names = Vec::new();
-    for (target, deps, _) in &structure_rows {
-        dependency_names.clear();
-        dependency_names.extend(deps.iter().map(|&id| nm(id)));
-        let row = StructureRow {
-            d: &dependency_names,
-            inputs_omitted: structure_inputs_omitted[(*target - n_act) as usize - defined_count],
-            j: 1,
-            t: nm(*target),
-        };
-        serde_json::to_writer(&mut w, &row)?;
-        w.write_all(b"\n")?;
-    }
-    finish_artifact(w)?;
     Ok(counted)
+}
+
+/// Gives the loader `rows`, the rows of a graph in the order a file of them holds them.
+fn hand_over<'n>(
+    handed: &mut UnwrittenRows,
+    rows: impl Iterator<Item = (u32, Vec<u32>, bool)>,
+    name: &impl Fn(u32) -> &'n str,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<()> {
+    for (at, (target, dependencies, join)) in rows.enumerate() {
+        if at & 0xffff == 0 {
+            super::check_cancel(cancel)?;
+        }
+        handed.row(target, &dependencies, join, name)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4190,7 +3748,6 @@ mod parallel_emit_tests {
 
     #[test]
     fn resolved_graph_edges_are_unique_in_first_seen_order() {
-        let (dir, _scratch) = crate::scratch_dir();
         let by_sid = FxHashMap::from_iter([(10, 0), (11, 1)]);
         let key_to_idx = FxHashMap::from_iter([(100, 0)]);
         let ctx = GraphCtx {
@@ -4246,7 +3803,10 @@ mod parallel_emit_tests {
                     defs,
                     FxHashMap::default(),
                     FxHashMap::default(),
-                    GraphRowsTo::Nowhere,
+                    GraphRowsTo {
+                        memory: None,
+                        text: None,
+                    },
                     &mut Vec::new(),
                     Some(&cancel),
                 );
@@ -4269,67 +3829,65 @@ mod parallel_emit_tests {
             "{\"d\":[],\"j\":1,\"t\":\"tset:8\"}\n",
         );
         for duplicates in [false, true] {
-            for parallel in [None, Some(options(2, 1, 128))] {
-                let empty = || DepRec {
-                    span_ids: vec![],
-                    keys: vec![],
-                    tsets: vec![],
-                };
-                let deps = vec![
-                    empty(),
-                    empty(),
-                    DepRec {
-                        span_ids: if duplicates {
-                            vec![11, 10, 11]
-                        } else {
-                            vec![11, 10]
-                        },
-                        keys: if duplicates { vec![100, 101] } else { vec![] },
-                        tsets: if duplicates { vec![7, 7] } else { vec![7] },
+            let empty = || DepRec {
+                span_ids: vec![],
+                keys: vec![],
+                tsets: vec![],
+            };
+            let deps = vec![
+                empty(),
+                empty(),
+                DepRec {
+                    span_ids: if duplicates {
+                        vec![11, 10, 11]
+                    } else {
+                        vec![11, 10]
                     },
-                ];
-                let defs = FxHashMap::from_iter([
-                    (
-                        7,
-                        TsetDef {
-                            own_keys: if duplicates { vec![100, 101] } else { vec![] },
-                            own_span_ids: if duplicates { vec![10, 10] } else { vec![10] },
-                            child_ids: if duplicates { vec![8, 8] } else { vec![8] },
-                            contents_omitted: false,
-                        },
-                    ),
-                    (
-                        8,
-                        TsetDef {
-                            own_keys: vec![],
-                            own_span_ids: vec![],
-                            child_ids: vec![],
-                            contents_omitted: false,
-                        },
-                    ),
-                ]);
-                let aliases =
-                    FxHashMap::from_iter([(101, crate::ingest::scan::AliasDef { canonical: 100 })]);
-                let staged = Staged::beside(dir.join("graph.json"));
-                let mut warnings = Vec::new();
-                let (nodes, edges) = write_full_graph(
-                    &ctx,
-                    deps,
-                    defs,
-                    FxHashMap::default(),
-                    aliases,
-                    GraphRowsTo::File(&staged.write_to, parallel),
-                    &mut warnings,
-                    None,
-                )
-                .expect("resolved graph should emit");
-                assert_eq!((nodes, edges), (5, 5));
-                assert!(warnings.is_empty(), "{warnings:?}");
-                assert_eq!(
-                    std::fs::read(&staged.write_to).expect("should read graph"),
-                    expected.as_bytes()
-                );
-            }
+                    keys: if duplicates { vec![100, 101] } else { vec![] },
+                    tsets: if duplicates { vec![7, 7] } else { vec![7] },
+                },
+            ];
+            let defs = FxHashMap::from_iter([
+                (
+                    7,
+                    TsetDef {
+                        own_keys: if duplicates { vec![100, 101] } else { vec![] },
+                        own_span_ids: if duplicates { vec![10, 10] } else { vec![10] },
+                        child_ids: if duplicates { vec![8, 8] } else { vec![8] },
+                        contents_omitted: false,
+                    },
+                ),
+                (
+                    8,
+                    TsetDef {
+                        own_keys: vec![],
+                        own_span_ids: vec![],
+                        child_ids: vec![],
+                        contents_omitted: false,
+                    },
+                ),
+            ]);
+            let aliases =
+                FxHashMap::from_iter([(101, crate::ingest::scan::AliasDef { canonical: 100 })]);
+            let mut text = Vec::new();
+            let mut warnings = Vec::new();
+            let (nodes, edges) = write_full_graph(
+                &ctx,
+                deps,
+                defs,
+                FxHashMap::default(),
+                aliases,
+                GraphRowsTo {
+                    memory: None,
+                    text: Some(&mut text),
+                },
+                &mut warnings,
+                None,
+            )
+            .expect("resolved graph should emit");
+            assert_eq!((nodes, edges), (5, 5));
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(text, expected.as_bytes());
         }
     }
 
@@ -4337,9 +3895,8 @@ mod parallel_emit_tests {
     fn the_graph_is_the_same_bytes_whatever_order_its_tables_hold_their_entries_in() {
         // The tables that a graph is written from are hash tables, and the order in which
         // a hash table gives its entries depends on its hash and its size. None of that
-        // may reach the file: the same entries, put into tables of another size in another
-        // order, write the same bytes.
-        let (dir, _scratch) = crate::scratch_dir();
+        // may reach the rows: the same entries, put into tables of another size in another
+        // order, give the same rows.
         let actions = 40u64;
         let names: Vec<String> = (0..actions).map(|i| format!("action {i}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -4400,11 +3957,7 @@ mod parallel_emit_tests {
         // rows then come in the order of the sets' own table, were it not sorted first.
         let structure_alone = json!({"structure": {}});
         let no_capture = json!({});
-        let write = |reversed: bool,
-                     room: usize,
-                     parallel: Option<ParallelEmit>,
-                     with_actions: bool|
-         -> Vec<u8> {
+        let write = |reversed: bool, room: usize, with_actions: bool| -> Vec<u8> {
             fn table<K: std::hash::Hash + Eq, V>(
                 mut entries: Vec<(K, V)>,
                 reversed: bool,
@@ -4502,7 +4055,7 @@ mod parallel_emit_tests {
                 reversed,
                 room,
             );
-            let staged = Staged::beside(dir.join("graph.json"));
+            let mut text = Vec::new();
             let mut warnings = Vec::new();
             write_full_graph(
                 &ctx,
@@ -4510,24 +4063,24 @@ mod parallel_emit_tests {
                 tset_defs,
                 structures,
                 aliases,
-                GraphRowsTo::File(&staged.write_to, parallel),
+                GraphRowsTo {
+                    memory: None,
+                    text: Some(&mut text),
+                },
                 &mut warnings,
                 None,
             )
             .expect("graph should emit");
-            std::fs::read(&staged.write_to).expect("should read graph")
+            text
         };
         for with_actions in [true, false] {
-            let expected = write(false, 0, None, with_actions);
+            let expected = write(false, 0, with_actions);
             assert!(expected.len() > 10_000);
             for (reversed, room) in [(true, 0), (false, 1 << 14), (true, 1 << 11)] {
-                for parallel in [None, Some(options(3, 5, 256))] {
-                    assert!(
-                        write(reversed, room, parallel, with_actions) == expected,
-                        "reversed {reversed}, room {room}, parallel {}, actions {with_actions}",
-                        parallel.is_some()
-                    );
-                }
+                assert!(
+                    write(reversed, room, with_actions) == expected,
+                    "reversed {reversed}, room {room}, actions {with_actions}"
+                );
             }
             // every reused action has its row
             let text = String::from_utf8(expected).expect("should write a graph of text");
@@ -4537,7 +4090,6 @@ mod parallel_emit_tests {
                 .count();
             assert_eq!(rows_of_reused_actions, structures.len());
         }
-        std::fs::remove_dir(&dir).expect("should remove the graph test directory, left empty");
     }
 
     #[test]
@@ -4567,11 +4119,8 @@ mod parallel_emit_tests {
                     }],
                 );
             }
-            let trace = Staged::beside(dir.join("trace.json"));
-            emit(scan, &trace, None, false).expect("large counters should not overflow");
-            let rows: Value =
-                serde_json::from_slice(&std::fs::read(&trace.write_to).expect("should read trace"))
-                    .expect("trace should be JSON");
+            let emitted = emitted(scan, &dir, false).expect("large counters should not overflow");
+            let rows: Value = serde_json::from_slice(&emitted.trace).expect("trace should be JSON");
             let end = rows
                 .as_array()
                 .expect("trace should be an array")
@@ -4597,18 +4146,20 @@ mod parallel_emit_tests {
         for workers in [0, 3] {
             let cancel = AtomicBool::new(false);
             let mut taken = Vec::new();
+            let render = |row: usize, bytes: &mut Vec<u8>| {
+                bytes.extend_from_slice(row.to_string().as_bytes());
+                Ok(())
+            };
+            // every row a chunk of its own
+            let small = options(workers, 5, 1);
             let result = make_records(
                 40,
-                // every row a chunk of its own
-                options(workers, 5, 1),
-                b"\n",
-                &|row, bytes| {
-                    bytes.extend_from_slice(row.to_string().as_bytes());
-                    Ok(())
+                small,
+                &|range, send: HandOn<'_, Vec<u8>>| {
+                    serialize_job(range, small, b"\n", &render, send)
                 },
-                &|chunk| Ok(String::from_utf8(chunk)?),
-                &mut |chunk: String| {
-                    taken.extend(chunk.lines().map(str::to_owned));
+                &mut |chunk: Vec<u8>| {
+                    taken.extend(String::from_utf8(chunk)?.lines().map(str::to_owned));
                     // the caller says stop in the middle of the third job
                     if taken.len() >= 12 {
                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4629,15 +4180,13 @@ mod parallel_emit_tests {
 
             // and a caller that never says stop gets every row
             let mut all = 0;
+            let large = options(workers, 5, 1 << 10);
             let stats = make_records(
                 40,
-                options(workers, 5, 1 << 10),
-                b"\n",
-                &|row, bytes| {
-                    bytes.extend_from_slice(row.to_string().as_bytes());
-                    Ok(())
+                large,
+                &|range, send: HandOn<'_, Vec<u8>>| {
+                    serialize_job(range, large, b"\n", &render, send)
                 },
-                &Ok,
                 &mut |chunk: Vec<u8>| {
                     all += chunk.iter().filter(|byte| **byte == b'\n').count();
                     Ok(())
@@ -4659,56 +4208,22 @@ mod parallel_emit_tests {
     }
 
     #[test]
-    fn parallel_graph_rows_preserve_borrowed_and_cached_bytes() {
-        let names = [
-            "ordinary".to_owned(),
-            "quote\"\\\n\u{0}\u{1f600}".to_owned(),
-            "big".repeat(1000),
-        ];
-        let nm = |id: u32| names[id as usize].as_str();
-        let rows: Vec<_> = (0..37)
-            .map(|i| {
-                (
-                    i % 3,
-                    if i % 5 == 0 { vec![] } else { vec![2, 1, 0, 1] },
-                    i % 2 == 0,
-                )
+    fn rows_that_go_to_no_file_are_made_in_jobs_of_no_more_rows_than_asked_for() {
+        let jobs = |threads, chunk_rows| {
+            unwritten_jobs(Want {
+                threads,
+                chunk_rows,
+                ..Want::TRACE_ALONE
             })
-            .collect();
-        let mut expected = Vec::new();
-        let mut cached = Vec::new();
-        let mut cache = graph_name_cache(names.len(), names.iter().map(String::len)).unwrap();
-        for (t, d, j) in &rows {
-            write_graph_row(
-                &mut expected,
-                nm(*t),
-                &d.iter().map(|id| nm(*id)).collect::<Vec<_>>(),
-                *j,
-            )
-            .unwrap();
-            write_cached_graph_row(&mut cached, *t, d, *j, &mut cache, &nm).unwrap();
+        };
+        // the usual number, unless fewer are asked for
+        for (asked, rows) in [(0, 256), (1, 1), (100, 100), (usize::MAX, 256)] {
+            assert_eq!(jobs(0, asked).records_per_job, rows, "{asked} asked for");
+            // one thread is the caller, which makes the rows in jobs of the same size
+            let alone = jobs(1, asked);
+            assert_eq!((alone.workers, alone.records_per_job), (0, rows), "{asked}");
         }
-        assert_eq!(cached, expected);
-        for workers in [1, 2, 4, 16] {
-            for chunk_bytes in [1, 64, 4096, 64 * 1024] {
-                let mut actual = Vec::new();
-                let stats = write_parallel_graph_rows(
-                    &mut actual,
-                    &rows,
-                    options(workers, 3, chunk_bytes),
-                    &nm,
-                )
-                .unwrap();
-                assert_eq!(actual, expected);
-                assert_eq!(stats.records, rows.len());
-                assert_eq!(stats.bytes, expected.len() as u64);
-                assert!(stats.max_chunk_records <= 3);
-            }
-        }
-        let mut empty = Vec::new();
-        let stats = write_parallel_graph_rows(&mut empty, &[], options(4, 3, 64), &nm).unwrap();
-        assert_eq!(stats.records, 0);
-        assert!(empty.is_empty());
+        assert!(jobs(3, 0).workers <= 3);
     }
 
     #[test]
@@ -4853,28 +4368,14 @@ mod parallel_emit_tests {
         let runtime = crate::ingest::testlog::runtime();
         for phases in [false, true] {
             let mut expected = None;
-            for (trace_workers, graph_workers) in [(0, 0), (1, 1), (4, 4), (8, 4)] {
+            for workers in [0, 1, 4, 8] {
                 let scan = runtime
                     .block_on(crate::ingest::scan::scan_with_phases(&log, phases))
                     .unwrap();
-                let trace = Staged::beside(dir.join("trace.json"));
-                let graph = Staged::beside(dir.join("graph.json"));
-                let summary = emit_with_options(
-                    scan,
-                    &trace,
-                    Some(&graph),
-                    phases,
-                    parallel_emit_options(trace_workers),
-                    parallel_emit_options(graph_workers),
-                )
-                .unwrap();
-                assert!(matches!(summary.graph, GraphOutcome::Written));
-                let actual = (
-                    std::fs::read(&trace.write_to).unwrap(),
-                    std::fs::read(&graph.write_to).unwrap(),
-                );
-                let which =
-                    format!("trace={trace_workers}, graph={graph_workers}, phases={phases}");
+                let options = parallel_emit_options(workers).unwrap_or(ON_THE_CALLER);
+                let emitted = emitted_by(scan, &dir, phases, options).unwrap();
+                let actual = (emitted.trace, emitted.graph.expect("the log has a graph"));
+                let which = format!("workers={workers}, phases={phases}");
                 crate::ingest::testlog::assert_same(&mut expected, actual, &which);
             }
         }
@@ -4914,11 +4415,9 @@ mod parallel_emit_tests {
                 ul_bytes: 0,
                 cpu_us: 33,
             });
-            let trace = Staged::beside(dir.join("trace.json"));
-            emit_with_options(scan, &trace, None, true, parallel, None).unwrap();
-            std::fs::read(&trace.write_to).unwrap()
+            emitted_by(scan, &dir, true, parallel).unwrap().trace
         };
-        let expected = render(None);
+        let expected = render(ON_THE_CALLER);
         let rows: Value = serde_json::from_slice(&expected).unwrap();
         assert_eq!(rows[0]["args"]["capture"], TEST_CAPTURE);
         assert_eq!(
@@ -4938,244 +4437,10 @@ mod parallel_emit_tests {
             1
         );
         for workers in [1, 2, 4] {
-            for chunk_bytes in [1, 128, 4096] {
-                assert_eq!(render(Some(options(workers, 1, chunk_bytes))), expected);
+            for rows in [1, 2, 256] {
+                assert_eq!(render(options(workers, rows, 256 * 1024)), expected);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod shared_graph_cache_tests {
-    use super::*;
-
-    fn options(workers: usize, bytes: usize) -> ParallelEmit {
-        ParallelEmit {
-            workers,
-            records_per_job: 1,
-            chunk_bytes: bytes,
-        }
-    }
-
-    #[test]
-    fn shared_graph_cache_preload_skips_cached_invalid_and_nonadmitted_names() {
-        assert!(graph_name_fits_remaining(0, 2));
-        assert!(!graph_name_fits_remaining(0, 1));
-        assert!(graph_name_fits_remaining(1, 8));
-        assert!(!graph_name_fits_remaining(1, 7));
-        assert!(!graph_name_fits_remaining(usize::MAX, usize::MAX));
-        assert!(!graph_name_fits_remaining(usize::MAX / 6 + 1, usize::MAX));
-
-        let mut cache =
-            GraphNameCache::new(2 * std::mem::size_of::<EncodedGraphName>() + 8, 2).unwrap();
-        let calls = [std::cell::Cell::new(0), std::cell::Cell::new(0)];
-        let name = |id: u32| {
-            let counter = calls.get(id as usize).expect("out-of-index name rendered");
-            counter.set(counter.get() + 1);
-            "a"
-        };
-        let rows = vec![
-            (0, Vec::new(), false),
-            (0, Vec::new(), false),
-            (u32::MAX, Vec::new(), true),
-            (2, Vec::new(), false),
-            (1, Vec::new(), false),
-        ];
-        populate_graph_name_cache(&mut cache, &rows, &name).unwrap();
-        assert_eq!(calls.each_ref().map(std::cell::Cell::get), [1, 1]);
-        assert_eq!(cache.encoded_name(0).unwrap(), Some(b"\"a\"".as_slice()));
-        assert!(cache.encoded_name(1).unwrap().is_none());
-        assert_eq!(cache.used, 3);
-
-        // Preload must still validate cached ranges, not silently skip a
-        // corrupt entry merely because its length is nonzero.
-        cache.index[0].offset = u32::MAX;
-        assert!(populate_graph_name_cache(&mut cache, &rows, &name).is_err());
-        cache.index[0] = EncodedGraphName::default();
-        cache.used = cache.arena.len() + 1;
-        assert!(populate_graph_name_cache(&mut cache, &rows, &name).is_err());
-    }
-
-    #[test]
-    fn shared_graph_cache_preserves_bytes_holes_fallback_and_fixed_storage() {
-        // The row order puts a long action first, but admission reserves the
-        // short join first. The conservative encoding bound then leaves the
-        // action uncached without changing its eventual serialized bytes.
-        let priority_names = ["action-name-padding", "tset:7"];
-        let priority_rows = vec![(0, Vec::new(), false), (1, vec![0], true)];
-        let mut priority = GraphNameCache::new(
-            2 * std::mem::size_of::<EncodedGraphName>() + priority_names[0].len() * 6 + 2,
-            2,
-        )
-        .unwrap();
-        populate_graph_name_cache(&mut priority, &priority_rows, &|id| {
-            priority_names[id as usize]
-        })
-        .unwrap();
-        assert!(priority.encoded_name(1).unwrap().is_some());
-        assert!(priority.encoded_name(0).unwrap().is_none());
-
-        let large = "oversized\"\\\n".repeat(4096);
-        let name = |id| match id {
-            2 => "q\"",
-            7 => large.as_str(),
-            9 => "\u{00e9}\u{1f600}",
-            42 => "out-of-index fallback",
-            _ => panic!("attempt to render an ID-space hole"),
-        };
-        let rows = vec![
-            (2, vec![9, 2, 7, 42, 2], false),
-            (7, vec![2, 9], true),
-            (9, Vec::new(), false),
-        ];
-        let mut expected = Vec::new();
-        for (target, deps, join) in &rows {
-            let deps: Vec<_> = deps.iter().map(|&id| name(id)).collect();
-            write_graph_row(&mut expected, name(*target), &deps, *join).unwrap();
-        }
-        let index_bytes = 10 * std::mem::size_of::<EncodedGraphName>();
-        for extra in [2, 128, 4096] {
-            let budget = index_bytes + extra;
-            let mut cache = GraphNameCache::new(budget, 10).unwrap();
-            populate_graph_name_cache(&mut cache, &rows, &name).unwrap();
-            assert!(cache.encoded_name(0).unwrap().is_none());
-            assert!(cache.encoded_name(42).unwrap().is_none());
-            assert!(cache.encoded_name(7).unwrap().is_none());
-            if extra >= 128 {
-                assert_eq!(
-                    cache.encoded_name(2).unwrap().unwrap(),
-                    serde_json::to_vec(name(2)).unwrap()
-                );
-            }
-            let retained = cache.index_bytes() + cache.arena.capacity();
-            assert!(retained <= budget);
-            let pointers = (cache.index.as_ptr(), cache.arena.as_ptr());
-            let used = cache.used;
-            for workers in [1, 2, 4] {
-                for chunk_bytes in [1, 64, 4096] {
-                    let mut actual = Vec::new();
-                    let stats = write_parallel_graph_rows_with_cache(
-                        &mut actual,
-                        &rows,
-                        options(workers, chunk_bytes),
-                        &name,
-                        &cache,
-                    )
-                    .unwrap();
-                    assert_eq!(actual, expected);
-                    assert_eq!(stats.records, rows.len());
-                    assert_eq!(stats.bytes, expected.len() as u64);
-                    assert_eq!(cache.used, used);
-                    assert_eq!(cache.index_bytes() + cache.arena.capacity(), retained);
-                    assert_eq!((cache.index.as_ptr(), cache.arena.as_ptr()), pointers);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn shared_graph_cache_keeps_checked_ranges_and_writer_errors() {
-        let rows = vec![(0, vec![0], false)];
-        let mut cache = GraphNameCache::new(128, 1).unwrap();
-        populate_graph_name_cache(&mut cache, &rows, &|_| "name").unwrap();
-        let error = write_parallel_graph_rows_with_cache(
-            &mut crate::ingest::testlog::FailAfter::default(),
-            &rows,
-            options(2, 64),
-            &|_| panic!("cached name must not need the fallback"),
-            &cache,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("test write failure"));
-        cache.index[0].offset = u32::MAX;
-        assert!(cache.encoded_name(0).is_err());
-        assert!(
-            write_parallel_graph_rows_with_cache(
-                &mut Vec::new(),
-                &rows,
-                options(2, 64),
-                &|_| "name",
-                &cache,
-            )
-            .is_err()
-        );
-    }
-}
-
-#[cfg(test)]
-mod artifact_buffer_tests {
-    use super::*;
-
-    fn emit_pair(capacity: Option<usize>, name_cache: bool) -> (Vec<u8>, Vec<u8>) {
-        // Existing staging guards provide unique names and remove both test
-        // files on drop; no process-global environment mutation is needed.
-        let trace = Staged::beside(std::env::temp_dir().join("retrace-buffer-trace.json"));
-        let graph = Staged::beside(std::env::temp_dir().join("retrace-buffer-graph.json"));
-        let mut tw = match capacity {
-            Some(capacity) => artifact_writer_with_capacity(&trace.write_to, capacity),
-            None => artifact_writer(&trace.write_to),
-        }
-        .unwrap();
-        writeln!(tw, "[").unwrap();
-        serde_json::to_writer(
-            &mut tw,
-            &json!({"name": "run_start", "args": {"capture": TEST_CAPTURE}}),
-        )
-        .unwrap();
-        tw.write_all(b"\n]\n").unwrap();
-        finish_artifact(tw).unwrap();
-
-        let mut gw = match capacity {
-            Some(capacity) => artifact_writer_with_capacity(&graph.write_to, capacity),
-            None => artifact_writer(&graph.write_to),
-        }
-        .unwrap();
-        let header = json!({"graph": {"capture": TEST_CAPTURE}});
-        serde_json::to_writer(&mut gw, &header).unwrap();
-        gw.write_all(b"\n").unwrap();
-        gw.flush().unwrap();
-        let mut header_bytes = serde_json::to_vec(&header).unwrap();
-        header_bytes.push(b'\n');
-        assert_eq!(std::fs::read(&graph.write_to).unwrap(), header_bytes);
-
-        // This row exceeds the smaller tested buffers; the final smaller row
-        // also checks finish_artifact's buffered tail.
-        let long = "edge\"\\\n".repeat(4096);
-        if name_cache {
-            let names = [long.as_str(), "null", "", "last"];
-            let nm = |id: u32| names[id as usize];
-            let mut cache =
-                graph_name_cache(names.len(), names.iter().map(|name| name.len())).unwrap();
-            write_cached_graph_row(&mut gw, 0, &[0, 1, 2], true, &mut cache, &nm).unwrap();
-            write_cached_graph_row(&mut gw, 3, &[], false, &mut cache, &nm).unwrap();
-            assert_ne!(cache.index[0].len, 0);
-        } else {
-            write_graph_row(&mut gw, &long, &[&long, "null", ""], true).unwrap();
-            write_graph_row(&mut gw, "last", &[], false).unwrap();
-        }
-        finish_artifact(gw).unwrap();
-        (
-            std::fs::read(&trace.write_to).unwrap(),
-            std::fs::read(&graph.write_to).unwrap(),
-        )
-    }
-
-    #[test]
-    fn artifact_bytes_and_flush_are_independent_of_buffer_capacity() {
-        let expected = emit_pair(None, false);
-        // The whole of both files, the rows longer than the buffer included.
-        assert!(expected.0.ends_with(b"\n]\n") && expected.1.ends_with(b"\"last\"}\n"));
-        assert!(expected.1.len() > 3 * 4096);
-        for capacity in [1, 17, 4096, 1024 * 1024] {
-            assert_eq!(emit_pair(Some(capacity), false), expected);
-        }
-    }
-
-    #[test]
-    fn graph_name_cache_preserves_artifact_bytes() {
-        let expected = emit_pair(None, false);
-        assert_eq!(emit_pair(None, true), expected);
-        assert_eq!(emit_pair(Some(1024 * 1024), true), expected);
     }
 }
 
@@ -5271,277 +4536,6 @@ mod lane_order_tests {
                 })
                 .collect();
             assert_reference(&specs);
-        }
-    }
-}
-
-#[cfg(test)]
-mod graph_row_tests {
-    use super::*;
-
-    fn assert_legacy_bytes(target: &str, deps: &[&str], join: bool) -> Vec<u8> {
-        let legacy = if join {
-            json!({"t": target, "d": deps, "j": 1})
-        } else {
-            json!({"t": target, "d": deps})
-        };
-        let mut expected = serde_json::to_string(&legacy).unwrap().into_bytes();
-        expected.push(b'\n');
-
-        let mut actual = Vec::new();
-        write_graph_row(&mut actual, target, deps, join).unwrap();
-        assert_eq!(actual, expected);
-        actual
-    }
-
-    #[test]
-    fn action_and_join_rows_preserve_key_and_dependency_order() {
-        let deps = ["z", "a", "z", "null", "unknown", ""];
-        let action = assert_legacy_bytes("action", &deps, false);
-        assert_eq!(
-            action,
-            b"{\"d\":[\"z\",\"a\",\"z\",\"null\",\"unknown\",\"\"],\"t\":\"action\"}\n"
-        );
-        let join = assert_legacy_bytes("tset:42", &deps, true);
-        assert_eq!(
-            join,
-            b"{\"d\":[\"z\",\"a\",\"z\",\"null\",\"unknown\",\"\"],\"j\":1,\"t\":\"tset:42\"}\n"
-        );
-    }
-
-    #[test]
-    fn empty_graph_rows_preserve_empty_arrays_and_omit_absent_join_marker() {
-        assert_eq!(
-            assert_legacy_bytes("", &[], false),
-            b"{\"d\":[],\"t\":\"\"}\n"
-        );
-        assert_eq!(
-            assert_legacy_bytes("tset:0", &[], true),
-            b"{\"d\":[],\"j\":1,\"t\":\"tset:0\"}\n"
-        );
-    }
-
-    #[test]
-    fn graph_rows_preserve_json_escaping_and_unicode() {
-        let controls: String = (0u8..=31).map(char::from).collect();
-        let escaped = "quote\" backslash\\ slash/ <>& \u{00e9} \u{1f600} \u{2028}\u{2029}";
-        for join in [false, true] {
-            assert_legacy_bytes(&controls, &[escaped, &controls, ""], join);
-            assert_legacy_bytes(escaped, &[&controls, escaped], join);
-        }
-    }
-
-    #[test]
-    fn long_graph_rows_match_across_buffer_boundaries() {
-        let long_name = "long\"\\\n\u{1f600}".repeat(4096);
-        let owned: Vec<String> = (0..4096).map(|i| format!("dep-{i}\\\"")).collect();
-        let mut deps: Vec<&str> = owned.iter().map(String::as_str).collect();
-        deps.push(&long_name);
-        for join in [false, true] {
-            let expected = assert_legacy_bytes(&long_name, &deps, join);
-            let mut actual = Vec::new();
-            {
-                let mut w = std::io::BufWriter::with_capacity(17, &mut actual);
-                write_graph_row(&mut w, &long_name, &deps, join).unwrap();
-                w.flush().unwrap();
-            }
-            assert_eq!(actual, expected);
-        }
-    }
-
-    #[test]
-    fn first_use_admits_name_and_hits_skip_resolution() {
-        let mut cache = GraphNameCache::new(1024, 1).unwrap();
-        let name = "\"\\\n\u{0000}\u{1f600}";
-        let expected = serde_json::to_vec(name).unwrap();
-        let mut actual = Vec::new();
-        cache.write_name(&mut actual, 0, || name).unwrap();
-        assert_eq!(actual, expected);
-        assert_eq!(cache.used, expected.len());
-        assert_eq!(cache.index[0].offset, 0);
-        assert_eq!(cache.index[0].len as usize, expected.len());
-        cache
-            .write_name(&mut actual, 0, || panic!("a hit must not resolve the name"))
-            .unwrap();
-        assert_eq!(actual, expected.repeat(2));
-    }
-
-    #[test]
-    fn adaptive_cache_budget_bounds_small_graphs_and_saturates_overflow() {
-        let maximum = GRAPH_NAME_CACHE_MAX_BYTES;
-        assert_eq!(
-            adaptive_graph_name_cache_budget(maximum, 2, [3, 5]),
-            Some(68)
-        );
-        assert_eq!(
-            adaptive_graph_name_cache_budget(maximum, 2, [0, 0]),
-            Some(20)
-        );
-        assert_eq!(
-            adaptive_graph_name_cache_budget(128, 2, [usize::MAX]),
-            Some(128)
-        );
-        assert_eq!(
-            adaptive_graph_name_cache_budget(128, 2, [10, 10, 10]),
-            Some(128)
-        );
-        assert_eq!(
-            adaptive_graph_name_cache_budget(maximum, usize::MAX, [1]),
-            None
-        );
-        assert_eq!(adaptive_graph_name_cache_budget(8, 1, [0]), None);
-        assert_eq!(adaptive_graph_name_cache_budget(0, 0, [1]), None);
-        assert_eq!(adaptive_graph_name_cache_budget(maximum, 0, []), None);
-        assert!(GraphNameCache::new(0, 0).is_err());
-        assert!(GraphNameCache::new(8, 1).is_err());
-        assert!(GraphNameCache::new(4096, usize::MAX).is_err());
-        assert!(GraphNameCache::new(GRAPH_NAME_CACHE_MAX_BYTES + 1, 0).is_err());
-        let cache = graph_name_cache(2, [3, 5]).unwrap();
-        assert!(cache.index_bytes() + cache.arena.capacity() <= 68);
-    }
-
-    #[test]
-    fn production_cache_keeps_small_graphs_small_and_falls_back_for_large_ids() {
-        let names = ["small", "leaf"];
-        let nm = |id: u32| names[id as usize];
-        let expected = assert_legacy_bytes(names[0], &[names[1]], false);
-        let mut cache = graph_name_cache(names.len(), names.iter().map(|name| name.len())).unwrap();
-        assert!(cache.index_bytes() + cache.arena.capacity() <= 74);
-        let mut actual = Vec::new();
-        write_cached_graph_row(&mut actual, 0, &[1], false, &mut cache, &nm).unwrap();
-        assert_eq!(actual, expected);
-
-        for id_space in [
-            usize::MAX,
-            GRAPH_NAME_CACHE_MAX_BYTES / std::mem::size_of::<EncodedGraphName>(),
-        ] {
-            let mut actual = Vec::new();
-            let cache = graph_name_cache(id_space, names.iter().map(|name| name.len()));
-            assert!(cache.is_none());
-            if let Some(mut cache) = cache {
-                write_cached_graph_row(&mut actual, 0, &[1], false, &mut cache, &nm).unwrap();
-            } else {
-                write_graph_row(&mut actual, nm(0), &[nm(1)], false).unwrap();
-            }
-            assert_eq!(actual, expected);
-        }
-    }
-
-    #[test]
-    fn cached_and_uncached_rows_match_for_escapes_empty_names_and_duplicate_ids() {
-        let controls: String = (0u8..=31).map(char::from).collect();
-        let names = [
-            "target\"\\",
-            controls.as_str(),
-            "\u{00e9}\u{1f600}\u{2028}",
-            "",
-            "null",
-            "same",
-            "same",
-        ];
-        let nm = |id: u32| names[id as usize];
-        let deps = [6, 1, 2, 5, 3, 4, 1];
-        let dependency_names: Vec<_> = deps.iter().map(|&id| nm(id)).collect();
-        for join in [false, true] {
-            let expected = assert_legacy_bytes(nm(0), &dependency_names, join);
-            for budget in [0, 1, 4096] {
-                let mut cache = if budget == 0 {
-                    None
-                } else {
-                    GraphNameCache::new(budget, names.len()).ok()
-                };
-                let mut actual = Vec::new();
-                for _ in 0..2 {
-                    if let Some(cache) = &mut cache {
-                        write_cached_graph_row(&mut actual, 0, &deps, join, cache, &nm).unwrap();
-                    } else {
-                        write_graph_row(&mut actual, nm(0), &dependency_names, join).unwrap();
-                    }
-                }
-                assert_eq!(actual, expected.repeat(2));
-                if let Some(cache) = cache {
-                    assert!(cache.index.iter().any(|entry| entry.len != 0));
-                    assert!(cache.index_bytes() + cache.arena.capacity() <= budget);
-                    assert!(cache.used <= cache.arena.len());
-                }
-            }
-        }
-        let mut cache = GraphNameCache::new(1024, names.len()).unwrap();
-        let mut actual = Vec::new();
-        write_cached_graph_row(&mut actual, 3, &[], false, &mut cache, &nm).unwrap();
-        assert_eq!(actual, assert_legacy_bytes("", &[], false));
-    }
-
-    #[test]
-    fn exhausted_and_oversized_name_cache_falls_back_without_growing() {
-        let names: Vec<_> = (0..64).map(|i| format!("name-{i:04}")).collect();
-        let nm = |id: u32| names[id as usize].as_str();
-        let deps: Vec<u32> = (0..64).collect();
-        let dependency_names: Vec<_> = deps.iter().map(|&id| nm(id)).collect();
-        let expected = assert_legacy_bytes(nm(0), &dependency_names, true);
-        let mut cache = GraphNameCache::new(1024, names.len()).unwrap();
-        let capacities = (cache.index.capacity(), cache.arena.capacity());
-        let mut actual = Vec::new();
-        for _ in 0..2 {
-            write_cached_graph_row(&mut actual, 0, &deps, true, &mut cache, &nm).unwrap();
-        }
-        assert_eq!(actual, expected.repeat(2));
-        assert!(cache.index.iter().any(|entry| entry.len == 0));
-        assert!(cache.index.iter().any(|entry| entry.len != 0));
-        assert_eq!((cache.index.capacity(), cache.arena.capacity()), capacities);
-        assert!(cache.index_bytes() + cache.arena.capacity() <= 1024);
-
-        let long = "oversized\"\\\n".repeat(4096);
-        let names = ["small", long.as_str()];
-        let nm = |id: u32| names[id as usize];
-        let mut cache = GraphNameCache::new(1024, names.len()).unwrap();
-        let mut actual = Vec::new();
-        write_cached_graph_row(&mut actual, 1, &[0, 1, 0], false, &mut cache, &nm).unwrap();
-        assert_eq!(
-            actual,
-            assert_legacy_bytes(&long, &["small", &long, "small"], false)
-        );
-        assert_eq!(cache.index[1].len, 0);
-        assert_ne!(cache.index[0].len, 0);
-        assert!(cache.index_bytes() + cache.arena.capacity() <= 1024);
-    }
-
-    #[test]
-    fn name_cache_checks_ids_and_cached_offsets() {
-        let mut cache = GraphNameCache::new(1024, 1).unwrap();
-        let mut actual = Vec::new();
-        cache
-            .write_name(&mut actual, u32::MAX, || "outside\"")
-            .unwrap();
-        assert_eq!(actual, serde_json::to_vec("outside\"").unwrap());
-        assert_eq!(cache.used, 0);
-        cache.index[0] = EncodedGraphName {
-            offset: u32::MAX,
-            len: u32::MAX,
-        };
-        assert!(cache.write_name(&mut Vec::new(), 0, || "unused").is_err());
-    }
-
-    #[test]
-    fn cached_graph_rows_propagate_short_write_failures() {
-        use crate::ingest::testlog::FailAfter;
-        let long = "uncached".repeat(1024);
-        for second in ["cached\"\\\n", long.as_str()] {
-            let names = ["target", second];
-            let nm = |id: u32| names[id as usize];
-            let expected = assert_legacy_bytes(nm(0), &[second, second], true);
-            let mut cache = GraphNameCache::new(1024, names.len()).unwrap();
-            write_cached_graph_row(&mut Vec::new(), 0, &[1, 1], true, &mut cache, &nm).unwrap();
-            for limit in [0, 1, 9, expected.len() / 2, expected.len() - 1] {
-                let mut writer = FailAfter {
-                    remaining: limit,
-                    bytes: Vec::new(),
-                };
-                assert!(
-                    write_cached_graph_row(&mut writer, 0, &[1, 1], true, &mut cache, &nm).is_err()
-                );
-                assert_eq!(writer.bytes, expected[..limit]);
-            }
         }
     }
 }

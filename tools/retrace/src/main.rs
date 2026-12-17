@@ -15,6 +15,7 @@
 use retrace::analyses;
 use retrace::cli::Verb;
 use retrace::config;
+use retrace::conversion;
 use retrace::export;
 use retrace::loading;
 use retrace::parse;
@@ -68,8 +69,7 @@ fn can_open_window() -> bool {
 
 /// A bare `retrace` at a terminal: the window, offering the checkout's recent commands.
 fn open_empty_window() -> ! {
-    if let Err(e) =
-        retrace::gui::run_request(None, None, &parse::LoadOpts::default(), None, None, false)
+    if let Err(e) = retrace::gui::run_request(None, None, &parse::LoadOpts::default(), None, false)
     {
         eprintln!("retrace: {e:#}");
         usage_error();
@@ -369,7 +369,7 @@ fn main() {
         }
     }
     if !extra.is_empty() {
-        refuse("expected one input; name a graph with --graph=PATH");
+        refuse("expected one input");
     }
     let given = std::env::args_os().len() - 1;
     let path = match input {
@@ -388,16 +388,21 @@ fn main() {
         None => usage_error(),
     };
     // A positional that names a log (or a build id, or --last) gets
-    // ingested first; the produced trace then flows through the
-    // normal pipeline.  Status goes to stderr so --json stdout stays
-    // machine-readable.
+    // converted first, unless its conversion is found; the build then
+    // flows through the normal pipeline.  Status goes to stderr so
+    // --json stdout stays machine-readable.
     let ingest_source = if path.is_empty() {
         Some(retrace::ingest::Source::Last)
     } else {
         retrace::ingest::classify_source(&path)
     };
+    // What names no log is a build that is converted already: a conversion file, by its
+    // name. Nothing else is opened.
+    if ingest_source.is_none() && !conversion::is_named(std::path::Path::new(&path)) {
+        refuse(&loading::not_opened(&path));
+    }
     if ingest_source.is_none() && (source.phases || source.out.is_some()) {
-        refuse("--out and --phases apply to event logs / Command IDs, not trace JSON");
+        refuse("--out and --phases apply to event logs / Command IDs, not a conversion");
     }
     let mut opts = parse::LoadOpts::default();
     if let Some(bytes) = source.max_input_bytes {
@@ -462,7 +467,7 @@ fn main() {
     if source.no_cache {
         if ingest_source.is_none() {
             refuse(
-                "--no-cache applies to event logs and Command IDs; a trace file is read as it is",
+                "--no-cache applies to event logs and Command IDs; a conversion is read as it is",
             );
         }
         if !headless {
@@ -472,11 +477,6 @@ fn main() {
         }
         if source.out.is_some() {
             refuse("--no-cache writes no files, so --out has nothing to name; choose one of them");
-        }
-        if source.graph.is_some() {
-            refuse(
-                "--no-cache takes the dependency graph from the event log; --graph names a file to read instead",
-            );
         }
         if analysis
             .action
@@ -504,14 +504,9 @@ fn main() {
         if control {
             retrace::drive::ask_for_control();
         }
-        if let Err(e) = retrace::gui::run_request(
-            Some(request),
-            source.run,
-            &opts,
-            source.graph,
-            source.out,
-            source.phases,
-        ) {
+        if let Err(e) =
+            retrace::gui::run_request(Some(request), source.run, &opts, source.out, source.phases)
+        {
             refuse(&format!("{e:#}"));
         }
         return;
@@ -545,19 +540,21 @@ fn main() {
                 cache: &cache,
                 phases: source.phases,
                 cache_limit: config::cache_limit(),
+                fetch: retrace::ingest::Fetch::Allowed,
             },
             None => loading::Input::Trace(&path),
         },
-        graph: match source.graph.as_deref() {
-            Some(named) => loading::GraphFrom::File(named),
-            None if no_extras => loading::GraphFrom::Nowhere,
-            None => loading::GraphFrom::Beside,
+        graph: if no_extras {
+            loading::GraphFrom::Nowhere
+        } else {
+            loading::GraphFrom::Beside
         },
         extras: (json_want.is_some() && !no_extras) || output.stats,
         run: source.run.as_deref(),
         repair_cycles: source.repair_cycles,
         limits: &opts,
         cancel: None,
+        found: None,
     };
     // Status goes to stderr so that stdout stays what was asked for.
     let loaded = loading::load(&request, &mut |note| match note {

@@ -32,6 +32,9 @@ use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::MetadataExt as _;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt as _;
+use std::sync::Arc;
+
+use crate::conversion::Conversion;
 
 /// `Act::flags` bits.
 pub const F_FAILED: u8 = 1;
@@ -61,7 +64,7 @@ pub fn micros_value(v: &serde_json::Value) -> Option<i64> {
 /// A labelled group of rows: the buck2 daemon's packed concurrency lanes,
 /// or the trailing cache/phase rows. Content occupies `base..base+nrows`
 /// with no row reserved for the label, so a row index is a lane number.
-#[derive(Debug)]
+#[derive(Debug, bincode::Encode, bincode::Decode)]
 pub struct Band {
     pub base: u32,
     pub nrows: u32,
@@ -69,7 +72,7 @@ pub struct Band {
     pub gutter: String,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, bincode::Encode, bincode::Decode)]
 pub struct Act {
     pub ts: i64,  // us, rebased to trace start
     pub dur: i64, // us
@@ -95,7 +98,7 @@ pub struct Act {
     pub cache_bytes: Option<f64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, bincode::Encode, bincode::Decode)]
 pub struct Lane {
     pub start: u32,
     pub end: u32,
@@ -1191,6 +1194,13 @@ impl Trace {
         self.rows_are_in_a_file() || action.len != 0
     }
 
+    /// The conversion file that this trace was read from, or that its rows were written
+    /// to as they were made. What each action ran is a part of that file, and so is the
+    /// per-action table. `None` for a trace file, and for a build read in one pass.
+    pub(crate) fn conversion(&self) -> Option<&Arc<Conversion>> {
+        self.source.conversion.as_ref()
+    }
+
     /// A separate positional cursor over the parsed generation. A lazy
     /// consumer must also validate after reading, before publishing data.
     ///
@@ -1265,13 +1275,22 @@ impl SourceStamp {
 #[derive(Debug)]
 pub(crate) struct TraceSource {
     rows: Rows,
+    /// The conversion file that the rows are a part of, where they are a part of one.
+    conversion: Option<Arc<Conversion>>,
 }
 
 /// Where the rows of a trace can be read again.
 #[derive(Debug)]
 enum Rows {
-    /// The trace file, as it was when it was parsed.
-    File { file: File, stamp: SourceStamp },
+    /// The file that holds the trace, as it was when the trace was parsed. The trace is the
+    /// `len` bytes that start `at` bytes into it: all of a trace file, and a part of a
+    /// file that holds more.
+    File {
+        file: File,
+        stamp: SourceStamp,
+        at: u64,
+        len: u64,
+    },
     /// No file: the rows that were kept as text while the trace was made, one after another.
     Kept(Vec<u8>),
 }
@@ -1279,8 +1298,36 @@ enum Rows {
 impl TraceSource {
     pub(crate) fn new(file: File) -> io::Result<Self> {
         let stamp = SourceStamp::read(&file)?;
+        let (at, len) = (0, stamp.len);
         Ok(Self {
-            rows: Rows::File { file, stamp },
+            rows: Rows::File {
+                file,
+                stamp,
+                at,
+                len,
+            },
+            conversion: None,
+        })
+    }
+
+    /// The source of a trace whose rows are a part of the conversion file `conversion`,
+    /// which is open as `file`: the `len` bytes that start `at` bytes into it. A row's
+    /// place is counted from where the rows start.
+    pub(crate) fn part(
+        conversion: Arc<Conversion>,
+        file: File,
+        at: u64,
+        len: u64,
+    ) -> io::Result<Self> {
+        let stamp = SourceStamp::read(&file)?;
+        Ok(Self {
+            rows: Rows::File {
+                file,
+                stamp,
+                at,
+                len,
+            },
+            conversion: Some(conversion),
         })
     }
 
@@ -1288,6 +1335,7 @@ impl TraceSource {
     pub(crate) fn kept(rows: Vec<u8>) -> Self {
         Self {
             rows: Rows::Kept(rows),
+            conversion: None,
         }
     }
 
@@ -1300,7 +1348,7 @@ impl TraceSource {
 
     pub(crate) fn validate(&self) -> io::Result<()> {
         match &self.rows {
-            Rows::File { file, stamp } => {
+            Rows::File { file, stamp, .. } => {
                 if SourceStamp::read(file)? != *stamp {
                     return Err(io::Error::other(
                         "the parsed trace file changed; cached byte offsets are no longer valid",
@@ -1315,7 +1363,7 @@ impl TraceSource {
 
     fn len(&self) -> u64 {
         match &self.rows {
-            Rows::File { stamp, .. } => stamp.len,
+            Rows::File { len, .. } => *len,
             Rows::Kept(rows) => rows.len() as u64,
         }
     }
@@ -1332,10 +1380,17 @@ impl Read for TraceReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.source.validate()?;
         let n = match &self.source.rows {
-            #[cfg(unix)]
-            Rows::File { file, .. } => file.read_at(buf, self.pos)?,
-            #[cfg(windows)]
-            Rows::File { file, .. } => file.seek_read(buf, self.pos)?,
+            Rows::File { file, at, len, .. } => {
+                // no further than the trace goes, where the file goes on
+                let most = usize::try_from(len.saturating_sub(self.pos)).unwrap_or(usize::MAX);
+                let most = buf.len().min(most);
+                let buf = &mut buf[..most];
+                #[cfg(unix)]
+                let read = file.read_at(buf, at + self.pos)?;
+                #[cfg(windows)]
+                let read = file.seek_read(buf, at + self.pos)?;
+                read
+            }
             Rows::Kept(rows) => {
                 let from = usize::try_from(self.pos).map_or(rows.len(), |at| at.min(rows.len()));
                 let n = buf.len().min(rows.len() - from);

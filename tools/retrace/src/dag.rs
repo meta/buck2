@@ -1458,8 +1458,6 @@ mod tests {
     }
 
     const REPAIR: crate::graph::GraphLoadOpts = crate::graph::GraphLoadOpts {
-        max_input_bytes: crate::parse::DEFAULT_MAX_INPUT_BYTES,
-        quiet: true,
         repair_cycles: true,
     };
 
@@ -1542,19 +1540,13 @@ mod tests {
             "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[\"b\"]}\n{\"t\":\"tset:de",
         )
         .unwrap();
-        let g = crate::graph::load_graph_opts(&gp, &REPAIR_OFF_QUIET).unwrap();
+        let g = crate::graph::load_graph(&gp).unwrap();
         let (b, st) = build_full(&tr, &g, None).unwrap();
         assert_eq!((st.n_events, st.n_matched, st.n_named_only), (2, 1, 1));
         assert_eq!(b.dag.weight_us.len(), 3, "b, a, exit");
         assert_eq!(b.dag.cp, 15, "the edge a -> b still stitches");
         std::fs::remove_file(&gp).ok();
     }
-
-    const REPAIR_OFF_QUIET: crate::graph::GraphLoadOpts = crate::graph::GraphLoadOpts {
-        max_input_bytes: crate::parse::DEFAULT_MAX_INPUT_BYTES,
-        quiet: true,
-        repair_cycles: false,
-    };
 
     #[test]
     fn zero_weight_dead_end_is_not_a_cycle() {

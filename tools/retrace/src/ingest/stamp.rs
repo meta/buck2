@@ -35,6 +35,7 @@ const CONTEXT: &str = "retrace 2026-12 the stamp of a conversion of an event log
 const BLOCK_BYTES: usize = 4 << 20;
 
 /// Whether `text` has the shape of a stamp that this converter writes.
+#[cfg(test)]
 pub(super) fn is_stamp(text: &str) -> bool {
     text.strip_prefix(PREFIX).is_some_and(|hex| {
         hex.len() == 2 * blake3::OUT_LEN

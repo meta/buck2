@@ -19,6 +19,7 @@ path = "snapshots/tests/gui_snapshots.rs"
 allocative.workspace = true
 anyhow.workspace = true
 base64.workspace = true
+bincode.workspace = true
 blake3.workspace = true
 buck2_cli_proto.workspace = true
 buck2_common.workspace = true

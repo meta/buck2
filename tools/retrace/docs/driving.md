@@ -560,7 +560,8 @@ $ retrace ctl wait --for="dependency-model" --seconds=10
 
 `retrace ctl open WHAT`
 
-Opens a build in the window: the path of an event log or of a trace, or a
+Opens a build in the window: the path of an event log or of a conversion
+(`<Command ID>.retrace`), or a
 Command ID whose log is on this machine. It answers once the build is on
 screen, with what `state` answers: the worked example below has one. Opening
 an event log converts it, and retrace keeps the conversion in its local cache,
@@ -576,6 +577,8 @@ that is not done:
 
 - `names nothing to open`: it is neither a Command ID, nor a path that ends
   as the name of an event log does, nor the path of a file that is there.
+- `is not an event log, a Command ID or a .retrace file`: the file is there,
+  and is none that retrace opens. A trace JSON is such a file.
 - `is being opened: wait for it, then ask again`: the window is opening
   another build.
 - `the command is still being opened`: it has taken more than 120 seconds.

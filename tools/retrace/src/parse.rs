@@ -8,27 +8,22 @@
  * above-listed licenses.
  */
 
-//! Trace ingest: the writer's Chrome-trace-style action log (a
-//! line-framed JSON array — one record per line, tolerant of trailing
-//! commas and of a missing close bracket) into [`Trace`].
+//! The rows of a trace into [`Trace`]: Chrome-trace-style records of a build's
+//! actions, a row a line.
 //!
-//! Larger files are decoded within a hardware-aware thread budget: split
-//! into line-aligned chunks, one scoped thread per chunk, then an
-//! order-preserving merge. Single-chunk inputs parse inline. Per-chunk
-//! results carry chunk-local string-table ids and byte offsets that the
-//! merge rebases, so the output is bit-identical to a serial parse
-//! (there is a regression test pinning exactly that).
-//!
-//! Input is capped before any byte is read: `stat()` first, refuse over
-//! the (configurable) cap. A refusal after minutes of streaming taught
-//! that lesson; the cap exists to catch a mistaken input, not to define
-//! the supported scale.
+//! A conversion reads each row as it makes it (`ChunkOut::take_value`), and the
+//! few rows that are not of actions as the text it renders them into
+//! (`rows_of`): `trace_of_unwritten_rows` puts the trace together. The
+//! fixtures of the tests are traces as text (a line-framed JSON array — one
+//! record per line, tolerant of trailing commas and of a missing close bracket),
+//! which [`parse`] reads for them.
 
 use std::borrow::Cow;
 use std::io::Read as _;
 use std::time::Instant;
 
 use anyhow::Context as _;
+use serde::Deserialize as _;
 
 use crate::types::CaptureState;
 use crate::types::Outcome;
@@ -37,31 +32,27 @@ use crate::types::*;
 /// Default input cap. Above the validated multi-GB captures while still
 /// catching an obviously wrong input; `--max-input-bytes` moves or removes it.
 pub const DEFAULT_MAX_INPUT_BYTES: u64 = 32 << 30;
-/// The bytes of one batch that each decode thread gets. Every thread's share has to fit a
-/// batch's lines, and the whole batch is read before any of it is decoded, so a larger share
-/// only holds more of the file in memory at once.
-const BATCH_BYTES_PER_THREAD: usize = 8 << 20;
 /// Guard malformed measurements once, before arithmetic and display indexing.
 /// One year for a single action is well beyond a usable build capture.
 pub const MAX_DURATION_US: i64 = 366 * 24 * 60 * 60 * 1_000_000;
 const MAX_TIMESTAMP_US: i64 = 10_000 * 366 * 24 * 60 * 60 * 1_000_000;
 
+/// The limits that a build is loaded under.
 #[derive(Clone)]
 pub struct LoadOpts {
-    /// refuse inputs larger than this many bytes; 0 disables the cap
+    /// Refuse an input of more bytes than this; 0 is no limit. The input is the rows of a
+    /// conversion file, or the event log that is read in one pass.
     pub max_input_bytes: u64,
-    /// Decode-thread upper bound, also capped by available parallelism;
-    /// 0 selects the hardware-aware default (up to 16).
+    /// For an event log that is read in one pass (`loading::Input::LogInOnePass`): the
+    /// most threads that make and read its rows, also capped by the cores there are. 0
+    /// leaves it to the machine, and 1 is the caller alone. A conversion sizes its own
+    /// pools.
     pub threads: usize,
-    /// smallest input slice worth its own decode thread; 0 keeps the
-    /// 4 MiB default. Tests lower it so a KB-scale fixture still
-    /// exercises the multi-chunk decode-and-merge path.
-    ///
-    /// For an event log that is read in one pass (`loading::Input::LogInOnePass`) there is
-    /// no input to slice: this is then about how many bytes of rows a thread makes and
-    /// reads at a time, where that is less than the usual 256 KiB. A larger value is the
-    /// usual size.
-    pub min_chunk_bytes: usize,
+    /// For an event log whose rows are read where they are made (in one pass, or by its
+    /// conversion): the most rows that a thread makes and reads at a time, where that is
+    /// fewer than the usual 256. 0, or a larger number, is the usual number. Tests lower
+    /// it, so that a small log is read in several pieces.
+    pub chunk_rows: usize,
 }
 
 impl Default for LoadOpts {
@@ -69,7 +60,7 @@ impl Default for LoadOpts {
         LoadOpts {
             max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
             threads: 0,
-            min_chunk_bytes: 0,
+            chunk_rows: 0,
         }
     }
 }
@@ -313,16 +304,21 @@ struct ProfileRow {
 }
 
 /// What [`parse_chunk`] makes of one piece of a trace's text: whole rows, in their order.
+/// Rows that are read where they are made, with no text between, give the same
+/// ([`ChunkOut::take_value`]).
 #[derive(Default)]
 pub(crate) struct ChunkOut {
     /// `name`/`dir`/`why`/`run` hold CHUNK-LOCAL table ids. `off` is counted from the
     /// start of the file for a chunk of one, which knows where in the file it starts;
-    /// for a chunk of text that is in no file it is the row's place in that text.
+    /// for a chunk of text that is in no file it is the row's place in that text; for
+    /// rows read where they were made it is the place they were given, in the text they
+    /// were rendered into until [`ChunkOut::begins_at`] says where in a file that text
+    /// is; and a row that was read from no text has no place: its `off` and `len` are 0.
     acts: Vec<Act>,
     names: Vec<String>,
-    dirs: Vec<String>,
-    whys: Vec<String>,
-    run_ids: Vec<String>,
+    dirs: Intern,
+    whys: Intern,
+    run_ids: Intern,
     run_evts: Vec<RunEvt>,
     profile_rows: Vec<ProfileRow>,
     profile_limit_exceeded: bool,
@@ -333,6 +329,14 @@ pub(crate) struct ChunkOut {
 }
 
 impl ChunkOut {
+    /// A chunk that holds no row yet.
+    pub(crate) fn new() -> Self {
+        ChunkOut {
+            min_ts: i64::MAX,
+            ..Default::default()
+        }
+    }
+
     /// The chunk's action rows, in the order they were read.
     pub(crate) fn acts(&self) -> &[Act] {
         &self.acts
@@ -343,17 +347,117 @@ impl ChunkOut {
         &self.names[act.name as usize]
     }
 
-    /// Whether a command profile is among the chunk's rows. Such a row is read again from
-    /// the chunk's text: see [`RowsRead::take`].
-    pub(crate) fn has_profiles(&self) -> bool {
-        !self.profile_rows.is_empty() || self.profile_limit_exceeded
+    /// Reads `row`, the row of an action or a phase, straight off the value it was made as.
+    /// For a row as a conversion makes it, this gives what [`parse_chunk`] gives for the
+    /// row's text. The row's place is the one it is given here: its line is `len` bytes
+    /// of the text that the chunk's rows were rendered into, `off` bytes into it, or 0 and
+    /// 0 for a row that was not rendered. Says whether the row was taken: it is then the
+    /// last of the chunk's action rows.
+    ///
+    /// The header, the footer and the command profile of a run are not read this way:
+    /// their limits are held against their text ([`rows_of`]).
+    pub(crate) fn take_value(&mut self, row: &serde_json::Value, off: u64, len: usize) -> bool {
+        let repaired;
+        let read = match Row::deserialize(row) {
+            Ok(r) => Ok(r),
+            Err(error) => {
+                repaired = repair_optional_args_of(row.clone());
+                if let Some(repaired) = &repaired {
+                    self.rejected_fields += repaired.rejected_fields();
+                    Row::deserialize(&repaired.row)
+                } else {
+                    Err(error)
+                }
+            }
+        };
+        match read {
+            Ok(r) if r.ph == Some("X") => self.take_action(&r, off, len),
+            Ok(_) => false,
+            Err(_) => {
+                self.dropped += 1;
+                false
+            }
+        }
     }
 
-    /// Forgets where each row was in the chunk's text, for rows whose text is not kept.
-    pub(crate) fn forget_text(&mut self) {
-        for act in &mut self.acts {
-            (act.off, act.len) = (0, 0);
+    /// Says that the text the chunk's rows were rendered into begins `at` bytes into a
+    /// file: each row's place is from then on its place in that file. A row that was not
+    /// rendered has no place, and gets none.
+    pub(crate) fn begins_at(&mut self, at: u64) {
+        for act in self.acts.iter_mut().filter(|act| act.len != 0) {
+            act.off += at;
         }
+    }
+
+    /// Takes `r`, the row of an action or a phase: `len` bytes of the text it was read
+    /// from, `off` bytes into it, or 0 and 0 for a row that was read from no text. A row
+    /// that cannot be an action of the trace is counted as dropped. Says whether it was
+    /// taken.
+    fn take_action(&mut self, r: &Row<'_>, off: u64, len: usize) -> bool {
+        let (Some(ts), Some(name), Some(dur)) = (r.ts, r.name.as_deref(), r.dur) else {
+            self.dropped += 1;
+            return false;
+        };
+        if !(0..=MAX_DURATION_US).contains(&dur)
+            || !(0..=MAX_TIMESTAMP_US - MAX_DURATION_US).contains(&ts)
+            || len > u32::MAX as usize
+            || self.acts.len() >= u32::MAX as usize
+        {
+            self.dropped += 1;
+            return false;
+        }
+        if r.args
+            .as_ref()
+            .and_then(|a| a.failed.as_ref())
+            .is_some_and(|value| !value.is_boolean())
+        {
+            self.rejected_fields += 1;
+        }
+        let (kind, failed, hit) = match &r.args {
+            Some(a) => (
+                a.kind.as_deref(),
+                a.failed.as_ref().and_then(|value| value.as_bool()) == Some(true)
+                    || a.exit.unwrap_or(0) != 0
+                    || a.sig.unwrap_or(0) != 0,
+                a.cache.is_some(),
+            ),
+            None => (None, false, false),
+        };
+        let not_recipe = matches!(r.cat, Some("cache") | Some("phase"));
+        let (dir, why, run, cbytes) = match &r.args {
+            Some(a) => (
+                self.dirs.opt(a.dir.as_deref()),
+                self.whys.opt(a.why.as_deref()),
+                self.run_ids.opt(a.run.as_deref()),
+                a.cache.as_ref().and_then(|c| c.bytes),
+            ),
+            None => (NO_STR, NO_STR, NO_STR, None),
+        };
+        let color = classify(name, kind);
+        // cache/phase bookkeeping rows must not inflate span
+        if !not_recipe {
+            self.min_ts = self.min_ts.min(ts);
+            self.max_end = self.max_end.max(ts + dur);
+        }
+        self.names.push(name.to_owned());
+        self.acts.push(Act {
+            ts,
+            dur,
+            lane: 0,
+            color,
+            flags: (if failed { F_FAILED } else { 0 })
+                | (if hit { F_CACHE_HIT } else { 0 })
+                | (if not_recipe { F_NOT_RECIPE } else { 0 }),
+            name: (self.names.len() - 1) as u32,
+            off,
+            len: len as u32,
+            seq: 0, // assigned at merge: global file order
+            dir,
+            why,
+            run,
+            cache_bytes: cbytes,
+        });
+        true
     }
 }
 
@@ -409,8 +513,9 @@ impl RowsRead {
     }
 }
 
-/// Reads a piece of a trace's text that is whole rows and is in no file. Each action row's
-/// `off` is its place in `text`.
+/// Reads a piece of a trace's text that is whole rows and is in no file: the rows before
+/// those of the actions, or the rows after them. An action row among them would have its
+/// place in `text` as its `off`.
 pub(crate) fn rows_of(text: &[u8]) -> ChunkOut {
     parse_chunk(text, 0)
 }
@@ -423,9 +528,10 @@ pub(crate) struct KeptRow {
     pub(crate) text: Vec<u8>,
 }
 
-/// The trace of rows that were read where they were made, and are in no file. `label`
-/// stands where the path of a trace file would, and `kept` are the only rows that can be
-/// read again later.
+/// The trace of rows that were read where they were made. `label` is the path of the trace
+/// file they were also written to, or stands where it would. Of rows that are in no file,
+/// `kept` are the only ones that can be read again later; rows that are in a file have
+/// their places in it, and the trace is given that file as its source once it is whole.
 pub(crate) fn trace_of_unwritten_rows(
     label: &str,
     rows: RowsRead,
@@ -452,13 +558,7 @@ pub(crate) fn trace_of_unwritten_rows(
 }
 
 fn parse_chunk(buf: &[u8], base_off: u64) -> ChunkOut {
-    let mut out = ChunkOut {
-        min_ts: i64::MAX,
-        ..Default::default()
-    };
-    let mut dirs = Intern::default();
-    let mut whys = Intern::default();
-    let mut run_ids = Intern::default();
+    let mut out = ChunkOut::new();
     let mut pos = 0usize;
     while pos < buf.len() {
         let nl = buf[pos..].iter().position(|&b| b == b'\n');
@@ -488,7 +588,7 @@ fn parse_chunk(buf: &[u8], base_off: u64) -> ChunkOut {
                         repaired = repair_optional_args(s);
                         if let Some(repaired) = &repaired {
                             out.rejected_fields += repaired.rejected_fields();
-                            serde_json::from_str::<Row>(&repaired.text)
+                            serde_json::from_str::<Row>(&repaired.row)
                         } else {
                             Err(error)
                         }
@@ -496,73 +596,7 @@ fn parse_chunk(buf: &[u8], base_off: u64) -> ChunkOut {
                 };
                 match parsed {
                     Ok(r) if r.ph == Some("X") => {
-                        if let (Some(ts), Some(name), Some(dur)) = (r.ts, r.name.as_deref(), r.dur)
-                        {
-                            if !(0..=MAX_DURATION_US).contains(&dur)
-                                || !(0..=MAX_TIMESTAMP_US - MAX_DURATION_US).contains(&ts)
-                                || n > u32::MAX as usize
-                                || out.acts.len() >= u32::MAX as usize
-                            {
-                                out.dropped += 1;
-                                pos = end;
-                                continue;
-                            }
-                            if r.args
-                                .as_ref()
-                                .and_then(|a| a.failed.as_ref())
-                                .is_some_and(|value| !value.is_boolean())
-                            {
-                                out.rejected_fields += 1;
-                            }
-                            let (kind, failed, hit) = match &r.args {
-                                Some(a) => (
-                                    a.kind.as_deref(),
-                                    a.failed.as_ref().and_then(|value| value.as_bool())
-                                        == Some(true)
-                                        || a.exit.unwrap_or(0) != 0
-                                        || a.sig.unwrap_or(0) != 0,
-                                    a.cache.is_some(),
-                                ),
-                                None => (None, false, false),
-                            };
-                            let not_recipe = matches!(r.cat, Some("cache") | Some("phase"));
-                            let (dir, why, run, cbytes) = match &r.args {
-                                Some(a) => (
-                                    dirs.opt(a.dir.as_deref()),
-                                    whys.opt(a.why.as_deref()),
-                                    run_ids.opt(a.run.as_deref()),
-                                    a.cache.as_ref().and_then(|c| c.bytes),
-                                ),
-                                None => (NO_STR, NO_STR, NO_STR, None),
-                            };
-                            let color = classify(name, kind);
-                            // cache/phase bookkeeping rows must not
-                            // inflate span
-                            if !not_recipe {
-                                out.min_ts = out.min_ts.min(ts);
-                                out.max_end = out.max_end.max(ts + dur);
-                            }
-                            out.names.push(name.to_owned());
-                            out.acts.push(Act {
-                                ts,
-                                dur,
-                                lane: 0,
-                                color,
-                                flags: (if failed { F_FAILED } else { 0 })
-                                    | (if hit { F_CACHE_HIT } else { 0 })
-                                    | (if not_recipe { F_NOT_RECIPE } else { 0 }),
-                                name: (out.names.len() - 1) as u32,
-                                off: base_off + pos as u64,
-                                len: n as u32,
-                                seq: 0, // assigned at merge: global file order
-                                dir,
-                                why,
-                                run,
-                                cache_bytes: cbytes,
-                            });
-                        } else {
-                            out.dropped += 1;
-                        }
+                        out.take_action(&r, base_off + pos as u64, n);
                     }
                     Ok(r) if r.ph == Some("M") && r.cat == Some("run") => {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
@@ -600,29 +634,39 @@ fn parse_chunk(buf: &[u8], base_off: u64) -> ChunkOut {
         }
         pos = end;
     }
-    out.dirs = dirs.into_vals();
-    out.whys = whys.into_vals();
-    out.run_ids = run_ids.into_vals();
     out
 }
 
-/// Repaired text and disjoint rejection counts. RE markers remain in the text,
-/// so a decoder which counts those markers adds only `unmarked_rejections`.
-pub(crate) struct RepairedArgs {
-    pub text: String,
+/// A repaired row, as text or as a value, and disjoint rejection counts. RE markers
+/// remain in the row, so a decoder which counts those markers adds only
+/// `unmarked_rejections`.
+pub(crate) struct Repaired<R> {
+    pub row: R,
     pub unmarked_rejections: usize,
     marked_rejections: usize,
 }
 
-impl RepairedArgs {
+impl<R> Repaired<R> {
     fn rejected_fields(&self) -> usize {
         self.unmarked_rejections + self.marked_rejections
     }
 }
 
+/// [`repair_optional_args_of`] for a row that is text.
+pub(crate) fn repair_optional_args(text: &str) -> Option<Repaired<String>> {
+    let repaired = repair_optional_args_of(serde_json::from_str(text).ok()?)?;
+    Some(Repaired {
+        row: repaired.row.to_string(),
+        unmarked_rejections: repaired.unmarked_rejections,
+        marked_rejections: repaired.marked_rejections,
+    })
+}
+
 /// Recover malformed optional fields only on the slow error path. Ordinary
 /// records still use the borrowing typed decoder without a Value allocation.
-pub(crate) fn repair_optional_args(text: &str) -> Option<RepairedArgs> {
+pub(crate) fn repair_optional_args_of(
+    mut row: serde_json::Value,
+) -> Option<Repaired<serde_json::Value>> {
     use serde_json::Value;
     fn fields(value: &mut Value, strings: &[&str], numbers: &[&str], bools: &[&str]) -> usize {
         let Some(object) = value.as_object_mut() else {
@@ -646,7 +690,6 @@ pub(crate) fn repair_optional_args(text: &str) -> Option<RepairedArgs> {
         });
         removed
     }
-    let mut row: Value = serde_json::from_str(text).ok()?;
     let action_row = row.get("ph").and_then(Value::as_str) == Some("X");
     let mut numeric_normalized = false;
     for key in ["ts", "dur"] {
@@ -662,8 +705,8 @@ pub(crate) fn repair_optional_args(text: &str) -> Option<RepairedArgs> {
         }
     }
     let Some(args) = row.get_mut("args") else {
-        return numeric_normalized.then(|| RepairedArgs {
-            text: row.to_string(),
+        return numeric_normalized.then_some(Repaired {
+            row,
             unmarked_rejections: 0,
             marked_rejections: 0,
         });
@@ -781,8 +824,8 @@ pub(crate) fn repair_optional_args(text: &str) -> Option<RepairedArgs> {
             }
         }
     }
-    (removed != 0 || numeric_normalized).then(|| RepairedArgs {
-        text: row.to_string(),
+    (removed != 0 || numeric_normalized).then_some(Repaired {
+        row,
         unmarked_rejections: removed - marked_rejections,
         marked_rejections,
     })
@@ -938,182 +981,44 @@ fn attach_profiles(profiles: Profiles, runs: &mut [RunInfo]) -> Vec<String> {
     warnings
 }
 
-/// Line-aligned chunk boundaries: every chunk starts at 0 or just past a
-/// newline, so no line is ever split across threads.
-fn chunk_bounds(data: &[u8], want: usize) -> Vec<(usize, usize)> {
-    if data.is_empty() {
-        return Vec::new();
-    }
-    let mut cuts = vec![0usize];
-    for k in 1..want {
-        let target = data.len() * k / want;
-        let prev = *cuts.last().unwrap();
-        if target <= prev {
-            continue;
-        }
-        match data[target..].iter().position(|&b| b == b'\n') {
-            Some(i) if target + i + 1 < data.len() => cuts.push(target + i + 1),
-            _ => break,
-        }
-    }
-    cuts.push(data.len());
-    cuts.windows(2).map(|w| (w[0], w[1])).collect()
+/// Refuses the input called `path`, of `bytes` bytes, where that is more than `max` allows;
+/// a `max` of 0 allows any.
+pub(crate) fn check_input_bytes(path: &str, bytes: u64, max: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        max == 0 || bytes <= max,
+        "{path} is {bytes} bytes, over the {max} byte input cap; pass \
+         --max-input-bytes=N (0 = uncapped) if this is really the file you mean"
+    );
+    Ok(())
 }
 
+/// Test support: the trace of the trace JSON at `path`, read whole and on this thread. The
+/// fixtures of `testdata/` are such files, and so are the traces that tests write for
+/// themselves. Nothing that the program opens is read here: the trace of a build is put
+/// together where its rows are made (`trace_of_unwritten_rows`), or read from its
+/// conversion file.
 pub fn parse(path: &str) -> anyhow::Result<Trace> {
-    parse_opts(path, &LoadOpts::default())
-}
-
-pub fn parse_opts(path: &str, opts: &LoadOpts) -> anyhow::Result<Trace> {
-    parse_opts_with_threads(path, opts, crate::parallelism::trace_threads(opts.threads))
-}
-
-/// The shared viewer loader supplies a budget that already accounts for its
-/// overlapping graph work. Do not independently enlarge that allocation here.
-pub(crate) fn parse_opts_with_threads(
-    path: &str,
-    opts: &LoadOpts,
-    threads: usize,
-) -> anyhow::Result<Trace> {
-    parse_opts_with_threads_cancellable(
-        path,
-        opts,
-        threads,
-        &std::sync::atomic::AtomicBool::new(false),
-    )
-}
-
-pub(crate) fn parse_opts_with_threads_cancellable(
-    path: &str,
-    opts: &LoadOpts,
-    threads: usize,
-    cancelled: &std::sync::atomic::AtomicBool,
-) -> anyhow::Result<Trace> {
-    let check = || {
-        anyhow::ensure!(
-            !cancelled.load(std::sync::atomic::Ordering::Relaxed),
-            "trace parsing cancelled"
-        );
-        Ok(())
-    };
-    check()?;
     let file = std::fs::File::open(path).with_context(|| format!("open {path}"))?;
-    let meta = file.metadata().with_context(|| format!("stat {path}"))?;
-    if opts.max_input_bytes > 0 && meta.len() > opts.max_input_bytes {
-        anyhow::bail!(
-            "{path} is {} bytes, over the {} byte input cap; pass \
-             --max-input-bytes=N (0 = uncapped) if this is really the file you mean",
-            meta.len(),
-            opts.max_input_bytes
-        );
-    }
-    let t0 = Instant::now();
+    let started = Instant::now();
     let source = TraceSource::new(file).with_context(|| format!("identify {path}"))?;
-    use std::io::BufRead;
-    // Bound the input buffer independently of the capture's size. Parsed
-    // actions survive each batch; borrowed source bytes do not. A single
-    // oversized record may extend a batch, and is still checked by its reader.
-    let batch_bytes = threads.clamp(1, 16) * BATCH_BYTES_PER_THREAD;
-    let mut input = std::io::BufReader::with_capacity(1 << 20, source.reader());
+    let mut text = Vec::new();
+    source
+        .reader()
+        .read_to_end(&mut text)
+        .with_context(|| format!("read {path}"))?;
     let mut rows = RowsRead::default();
-    let mut offset = 0usize;
-    // One buffer for every batch. It grows as the first batch is read, so a two-line trace
-    // asks for no more than it holds; the batches after it are read into the same memory.
-    let mut data = Vec::new();
-    loop {
-        check()?;
-        data.clear();
-        input
-            .by_ref()
-            .take(batch_bytes as u64)
-            .read_to_end(&mut data)
-            .with_context(|| format!("read {path}"))?;
-        if data.is_empty() {
-            break;
-        }
-        if data.last() != Some(&b'\n') {
-            input
-                .read_until(b'\n', &mut data)
-                .with_context(|| format!("read {path}"))?;
-        }
-        if offset == 0 {
-            // The trace dialect is a line-framed JSON array; a graph sidecar is a
-            // single giant object. A mixed-up argument used to parse to an empty
-            // trace and panic downstream on the degenerate span, so refuse it
-            // here from the first non-whitespace byte.
-            let without_bom = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&data);
-            if without_bom
-                .iter()
-                .find(|b| !b.is_ascii_whitespace())
-                .is_some_and(|&b| b == b'{')
-            {
-                let head = String::from_utf8_lossy(&data[..data.len().min(512)]);
-                let kind = if head.contains("\"graph\"") {
-                    "a dependency-graph sidecar (trace-buck dialect, first key `graph`)"
-                } else if head.contains("\"header\"") {
-                    "a dependency-graph dump (raw buck2 dialect, first key `header`)"
-                } else {
-                    "a single JSON object, not the line-framed array traces use"
-                };
-                anyhow::bail!(
-                    "{path} looks like {kind}; pass the trace file as the \
-             positional argument and attach the graph with --graph={path}"
-                );
-            }
-            let first_line = without_bom
-                .split(|b| *b == b'\n')
-                .next()
-                .unwrap_or_default();
-            if std::str::from_utf8(first_line)
-                .is_ok_and(|s| s.trim().starts_with('[') && !matches!(s.trim(), "[" | "[]"))
-            {
-                anyhow::bail!(
-                    "{path}: expected a line-framed trace array (one event per line), not a single-line JSON array; export with retrace ingest"
-                );
-            }
-        }
-
-        // no point spinning threads for a few MB
-        let min_chunk = if opts.min_chunk_bytes > 0 {
-            opts.min_chunk_bytes
-        } else {
-            4 << 20
-        };
-        let want = threads.min(1 + data.len() / min_chunk).max(1);
-        let bounds = chunk_bounds(&data, want);
-        let data_ref: &[u8] = &data;
-        let batch: Vec<ChunkOut> = if bounds.len() <= 1 {
-            // One core or a small input: parse on the caller rather than adding
-            // a worker beside a coordinator that only waits for it.
-            bounds
-                .into_iter()
-                .map(|(a, b)| parse_chunk(&data_ref[a..b], (offset + a) as u64))
-                .collect()
-        } else {
-            std::thread::scope(|s| {
-                let handles: Vec<_> = bounds
-                    .iter()
-                    .map(|&(a, b)| {
-                        s.spawn(move || parse_chunk(&data_ref[a..b], (offset + a) as u64))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("decode thread panicked"))
-                    .collect()
-            })
-        };
-        rows.take(&data, offset, batch);
-        offset += data.len();
-        check()?;
-    }
-    let parse_ms = t0.elapsed().as_millis();
-    // Every chunk owns its names/metadata, and all borrowing workers have
-    // joined. Lazy detail reads use TraceSource, not this temporary Vec.
-    // Full parse wall time includes this release; the internal decode and
-    // index stopwatches intentionally do not include its intervening cost.
-    drop(data);
-    let trace = trace_from_chunks(path, source, rows.chunks, rows.profiles, parse_ms, &check)?;
+    rows.take(&text, 0, vec![parse_chunk(&text, 0)]);
+    let read_ms = started.elapsed().as_millis();
+    // the rows are read again later from the file, by their places
+    drop(text);
+    let trace = trace_from_chunks(
+        path,
+        source,
+        rows.chunks,
+        rows.profiles,
+        read_ms,
+        &|| Ok(()),
+    )?;
     trace
         .source
         .validate()
@@ -1152,12 +1057,12 @@ fn trace_from_chunks(
     let mut max_end = 0i64;
     for c in chunks {
         check()?;
-        let remap = |vals: &[String], it: &mut Intern| -> Vec<u32> {
-            vals.iter().map(|v| it.get_or(v)).collect()
+        let remap = |vals: Intern, it: &mut Intern| -> Vec<u32> {
+            vals.into_vals().iter().map(|v| it.get_or(v)).collect()
         };
-        let dmap = remap(&c.dirs, &mut dirs);
-        let wmap = remap(&c.whys, &mut whys);
-        let rmap = remap(&c.run_ids, &mut run_ids);
+        let dmap = remap(c.dirs, &mut dirs);
+        let wmap = remap(c.whys, &mut whys);
+        let rmap = remap(c.run_ids, &mut run_ids);
         let base = acts.len() as u32;
         for mut a in c.acts {
             a.seq = base + (a.name); // chunk-local name idx == chunk-local act idx
@@ -1480,15 +1385,6 @@ mod tests {
     }
 
     #[test]
-    fn trace_parse_cancellation_precedes_io() {
-        let cancelled = std::sync::atomic::AtomicBool::new(true);
-        let error =
-            parse_opts_with_threads_cancellable("not-present", &LoadOpts::default(), 1, &cancelled)
-                .unwrap_err();
-        assert!(error.to_string().contains("cancelled"));
-    }
-
-    #[test]
     fn run_selection_unifies_metadata_and_action_only_run_ids() {
         let (path, _scratch) = crate::scratch_path("mixed-run-metadata.json");
         std::fs::write(&path, concat!(
@@ -1518,27 +1414,17 @@ mod tests {
             "lifecycle":[{"kind":"command","start_offset_us":0,"duration_us":100}]}}})
     }
 
-    fn parse_profile_rows(rows: &[serde_json::Value], threads: usize) -> Trace {
-        let (path, _scratch) = crate::scratch_path("command-profile-initial-parse.json");
-        let text = format!(
-            "[\n{}\n]\n",
-            rows.iter()
-                .map(|r| serde_json::to_string(r).unwrap())
-                .collect::<Vec<_>>()
-                .join(",\n")
-        );
-        std::fs::write(&path, text).unwrap();
-        let trace = parse_opts_with_threads(
-            path.to_str().unwrap(),
-            &LoadOpts {
-                min_chunk_bytes: 1,
-                ..Default::default()
-            },
-            threads,
-        )
-        .unwrap();
+    /// The trace of `rows`, read as a conversion reads the rows that it has as text: in
+    /// `pieces` pieces of whole rows, one after another.
+    fn parse_profile_rows(rows: &[serde_json::Value], pieces: usize) -> Trace {
+        let lines: Vec<String> = rows.iter().map(|row| format!("{row},\n")).collect();
+        let mut read = RowsRead::default();
+        for piece in lines.chunks(lines.len().div_ceil(pieces)) {
+            let text = piece.concat();
+            read.take(text.as_bytes(), 0, vec![rows_of(text.as_bytes())]);
+        }
         // These tests inspect eagerly parsed fields only, not lazy readers.
-        trace
+        trace_of_unwritten_rows("command-profile-rows", read, Vec::new(), 0, &|| Ok(())).unwrap()
     }
 
     fn profile_trace_rows() -> Vec<serde_json::Value> {
@@ -1833,172 +1719,6 @@ mod tests {
         assert_eq!(tr.run_ids, vec!["aaaa-bbbb".to_owned()]);
     }
 
-    fn trace_state(tr: &Trace) -> serde_json::Value {
-        let Trace {
-            path: _,
-            source: _,
-            acts,
-            names,
-            lanes,
-            span,
-            t0_abs,
-            busy,
-            n_failed,
-            n_hits,
-            class_count,
-            class_time,
-            runs,
-            health,
-            parse_ms: _,
-            index_ms: _,
-            dirs,
-            whys,
-            run_ids,
-            bands,
-        } = tr;
-        serde_json::json!({
-            "acts": format!("{acts:?}"), "names": names, "lanes": format!("{lanes:?}"),
-            "span": span, "t0_abs": t0_abs, "busy": busy, "n_failed": n_failed,
-            "n_hits": n_hits, "class_count": class_count, "class_time": class_time,
-            "runs": format!("{runs:?}"), "health": format!("{health:?}"),
-            "dirs": dirs, "whys": whys, "run_ids": run_ids, "bands": format!("{bands:?}"),
-        })
-    }
-
-    #[test]
-    fn early_byte_release_preserves_parallel_trace_state_and_lazy_reads() {
-        fn lazy(tr: &Trace, act: &Act) -> serde_json::Value {
-            use std::io::Read as _;
-            use std::io::Seek as _;
-            let mut reader = tr.source_reader().unwrap();
-            reader.seek(std::io::SeekFrom::Start(act.off)).unwrap();
-            let mut bytes = vec![0; act.len as usize];
-            reader.read_exact(&mut bytes).unwrap();
-            tr.validate_source().unwrap();
-            serde_json::from_str(
-                String::from_utf8_lossy(&bytes)
-                    .trim_end()
-                    .trim_end_matches(','),
-            )
-            .unwrap()
-        }
-        for name in ["smoke-trace.json", "review-trace.json", "torn-trace.txt"] {
-            let path = fixture(name);
-            let opts = LoadOpts {
-                min_chunk_bytes: 64,
-                ..Default::default()
-            };
-            let serial = parse_opts_with_threads(&path, &opts, 1).unwrap();
-            for threads in [1, 4] {
-                let parsed = parse_opts_with_threads(&path, &opts, threads).unwrap();
-                assert_eq!(trace_state(&serial), trace_state(&parsed));
-                for act in &serial.acts {
-                    assert_eq!(lazy(&serial, act), lazy(&parsed, act));
-                }
-                parsed.validate_source().unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn a_trace_of_several_batches_is_read_once_and_in_order() {
-        // More than two batches for one thread, and the last one short: every batch is read
-        // into the memory of the one before it.
-        let rows = 5 * BATCH_BYTES_PER_THREAD / 2 / 100;
-        let mut text = String::with_capacity(rows * 110);
-        text.push_str("[\n");
-        for row in 0..rows {
-            text.push_str(&format!(
-                "{{\"ph\":\"X\",\"name\":\"action {row:>48}\",\"ts\":{},\"dur\":1,\"args\":{{\"run\":\"r\"}}}},\n",
-                1_000_000 + row
-            ));
-        }
-        text.push_str("{}\n]\n");
-        assert!(text.len() > 2 * BATCH_BYTES_PER_THREAD);
-        let (path, _scratch) = crate::scratch_path("several-batches-trace.json");
-        std::fs::write(&path, &text).expect("should write a trace of several batches");
-        for threads in [1, 3] {
-            let trace = parse_opts_with_threads(
-                path.to_str().expect("should name the trace"),
-                &LoadOpts::default(),
-                threads,
-            )
-            .expect("should parse a trace of several batches");
-            assert_eq!(trace.acts.len(), rows, "threads {threads}");
-            assert_eq!(trace.health.dropped, 0);
-            assert_eq!(trace.span, rows as i64);
-            let mut in_file_order: Vec<&Act> = trace.acts.iter().collect();
-            in_file_order.sort_unstable_by_key(|act| act.seq);
-            for (row, act) in in_file_order.iter().enumerate() {
-                assert_eq!(act.seq as usize, row);
-                assert_eq!(act.ts, row as i64);
-                assert_eq!(
-                    trace.names[act.name as usize],
-                    format!("action {row:>48}"),
-                    "threads {threads}"
-                );
-                // the row's own bytes are where the trace says they are
-                let at = act.off as usize;
-                assert!(text[at..at + act.len as usize].contains(&format!("action {row:>48}")));
-            }
-        }
-    }
-
-    #[test]
-    fn early_byte_release_preserves_input_cap_and_wrong_dialect_refusals() {
-        let (path, _scratch) = crate::scratch_path("early-drop-refusal.json");
-        std::fs::write(&path, "{\"graph\":{\"enc\":2}}\n").unwrap();
-        for max_input_bytes in [0, 1] {
-            let opts = LoadOpts {
-                max_input_bytes,
-                ..Default::default()
-            };
-            let p = path.to_str().unwrap();
-            let serial = parse_opts_with_threads(p, &opts, 1).err().unwrap();
-            let parallel = parse_opts_with_threads(p, &opts, 4).err().unwrap();
-            assert_eq!(format!("{serial:#}"), format!("{parallel:#}"));
-        }
-    }
-
-    #[test]
-    fn parallel_decode_is_bit_identical_to_serial() {
-        let p = fixture("smoke-trace.json");
-        let one = parse_opts_with_threads(
-            &p,
-            &LoadOpts {
-                threads: 1,
-                ..Default::default()
-            },
-            1,
-        )
-        .unwrap();
-        // the fixture is KB-scale, so the default 4 MiB chunk floor
-        // would collapse this back to one chunk; lowering the floor is
-        // what makes the multi-chunk decode-and-merge path real here
-        let four = parse_opts_with_threads(
-            &p,
-            &LoadOpts {
-                threads: 4,
-                min_chunk_bytes: 64,
-                ..Default::default()
-            },
-            4,
-        )
-        .unwrap();
-        assert_eq!(one.acts.len(), four.acts.len());
-        for (a, b) in one.acts.iter().zip(four.acts.iter()) {
-            assert_eq!(
-                (a.ts, a.dur, a.lane, a.color, a.flags, a.seq, a.off, a.len),
-                (b.ts, b.dur, b.lane, b.color, b.flags, b.seq, b.off, b.len)
-            );
-            assert_eq!(one.names[a.name as usize], four.names[b.name as usize]);
-        }
-        assert_eq!(one.names, four.names);
-        assert_eq!(one.dirs, four.dirs);
-        assert_eq!(one.span, four.span);
-        assert_eq!(one.busy, four.busy);
-    }
-
     #[test]
     fn torn_capture_counts_drops_and_warns() {
         let p = fixture("torn-trace.txt");
@@ -2200,19 +1920,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_array_is_framing_but_nonempty_single_line_arrays_are_refused() {
+    fn an_empty_array_is_framing_and_not_a_line_that_is_dropped() {
         for text in ["[]\n", "[\n]\n"] {
             let (path, _scratch) = tmp_file("empty-array-trace.json", text);
             let tr = parse(&path).expect("should accept an empty trace array");
             assert!(tr.acts.is_empty());
             assert_eq!(tr.health.dropped, 0);
         }
-        let (path, _scratch) = tmp_file(
-            "single-line-array-trace.json",
-            "[{\"ph\":\"X\",\"name\":\"a\",\"ts\":0,\"dur\":1}]\n",
-        );
-        let error = parse(&path).expect_err("should require one event per line");
-        assert!(error.to_string().contains("not a single-line JSON array"));
     }
 
     #[test]
@@ -2230,41 +1944,6 @@ mod tests {
         });
         assert_eq!(seen, [tr.lanes[0].start as usize]);
         assert_eq!(tr.names[tr.acts[seen[0]].name as usize], "A");
-    }
-
-    #[test]
-    fn graph_sidecar_as_trace_is_refused_with_directions() {
-        // trace-buck graph dialect
-        let (p, _scratch) = tmp_file("g1.json", "{\"graph\": {\"nodes\": []}}\n");
-        let err = format!("{:#}", parse(&p).unwrap_err());
-        assert!(err.contains("graph"), "{err}");
-        assert!(err.contains("--graph="), "{err}");
-        // raw buck2 graph dialect
-        let (p, _scratch) = tmp_file("g2.json", "{\"header\": {\"schema\": 1}}\n");
-        let err = format!("{:#}", parse(&p).unwrap_err());
-        assert!(err.contains("header"), "{err}");
-        assert!(err.contains("--graph="), "{err}");
-        // any other lone JSON object is still not a trace
-        let (p, _scratch) = tmp_file("g3.json", "  {\"something\": 1}\n");
-        let err = format!("{:#}", parse(&p).unwrap_err());
-        assert!(err.contains("single JSON object"), "{err}");
-    }
-
-    #[test]
-    fn input_cap_refuses_upfront_and_names_the_flag() {
-        let p = fixture("smoke-trace.json");
-        let err = format!(
-            "{:#}",
-            parse_opts(
-                &p,
-                &LoadOpts {
-                    max_input_bytes: 10,
-                    ..Default::default()
-                },
-            )
-            .unwrap_err()
-        );
-        assert!(err.contains("--max-input-bytes"), "{err}");
     }
 
     #[test]
@@ -2317,7 +1996,7 @@ mod tests {
         let fixed = repair_optional_args(text).unwrap();
         assert_eq!(fixed.rejected_fields(), 3);
         assert_eq!(fixed.unmarked_rejections, 2);
-        let value: serde_json::Value = serde_json::from_str(&fixed.text).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&fixed.row).unwrap();
         assert_eq!(value["args"]["failed"], 3);
         assert_eq!(value["args"]["re"]["iu_cas_call_us"], 12);
         assert_eq!(
@@ -2325,21 +2004,5 @@ mod tests {
             serde_json::json!(["iu_sem_wait_us"])
         );
         assert!(value["args"]["re"].get("iu_sem_wait_us").is_none());
-    }
-
-    #[test]
-    fn chunk_bounds_are_line_aligned_and_cover() {
-        let data = b"aaa\nbb\nccccc\nd\n";
-        for want in 1..6 {
-            let b = chunk_bounds(data, want);
-            assert_eq!(b[0].0, 0);
-            assert_eq!(b.last().unwrap().1, data.len());
-            for w in b.windows(2) {
-                assert_eq!(w[0].1, w[1].0);
-            }
-            for &(s, _) in &b[1..] {
-                assert_eq!(data[s - 1], b'\n', "chunk must start after a newline");
-            }
-        }
     }
 }

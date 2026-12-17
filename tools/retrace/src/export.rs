@@ -771,9 +771,8 @@ pub fn export(
                 {
                     Some(path) => reported_critical_path(tr, path),
                     None => refused(vec![
-                        "needs the dependency graph (a sibling *-graph.json, or --graph=); \
-                         an auto-discovered sidecar that failed to load was ignored with a \
-                         warning on stderr"
+                        "needs the dependency graph (recorded with --log-action-graph); a \
+                         graph that could not be used was left out with a warning on stderr"
                             .into(),
                     ]),
                 },
@@ -963,7 +962,7 @@ pub fn export(
             None => out.insert(
                 "whatif".into(),
                 refused(vec![
-                    "needs the dependency graph (a sibling *-graph.json, or --graph=)".into(),
+                    "needs the dependency graph (recorded with --log-action-graph)".into(),
                 ]),
             ),
             Some(_) => match stitch() {
@@ -1028,7 +1027,7 @@ pub fn export(
     if asked("cp-rank") {
         let v = match g {
             None => refused(vec![
-                "needs the dependency graph (a sibling *-graph.json, or --graph=)".into(),
+                "needs the dependency graph (recorded with --log-action-graph)".into(),
             ]),
             Some(_) => match stitch() {
                 None => refused(vec!["nothing to stitch for the selected run".into()]),
@@ -1199,7 +1198,7 @@ pub fn export(
         } else {
             match g {
                 None => refused(vec![
-                    "needs the dependency graph (a sibling *-graph.json, or --graph=)".into(),
+                    "needs the dependency graph (recorded with --log-action-graph)".into(),
                 ]),
                 Some(_) => match stitch() {
                     None => refused(vec!["nothing to stitch for the selected run".into()]),
@@ -1417,7 +1416,7 @@ pub fn export(
                 out.insert(
                     "blast".into(),
                     refused(vec![
-                        "needs the dependency graph (a sibling *-graph.json, or --graph=)".into(),
+                        "needs the dependency graph (recorded with --log-action-graph)".into(),
                     ]),
                 );
             }
@@ -2793,6 +2792,31 @@ mod tests {
         assert!(has_lim(
             &no_graph["cp_cascade"],
             "needs the dependency graph"
+        ));
+    }
+
+    /// What a topic that needs the dependency graph says where there is none is true of a
+    /// build that was read from its event log: it says what records a graph, and speaks of
+    /// no file to put beside a trace and of no option that names one.
+    #[test]
+    fn a_topic_that_needs_the_graph_says_what_records_one_and_speaks_of_no_file() {
+        let topics = ["critical-path", "whatif", "cp-rank", "cp-cascade", "blast"];
+        let no_graph = run_export(&fixture("smoke-trace.json"), None, &topics);
+        for topic in topics {
+            let topic = &no_graph[topic.replace('-', "_")];
+            assert_eq!(topic["status"], "refused", "{topic}");
+            let said = topic["limitations"].to_string();
+            assert!(
+                said.contains("needs the dependency graph (recorded with --log-action-graph)"),
+                "{said}"
+            );
+            for of_a_file in ["json", "--graph", "sidecar", "sibling", "file"] {
+                assert!(!said.contains(of_a_file), "{of_a_file}: {said}");
+            }
+        }
+        assert!(has_lim(
+            &no_graph["critical_path"],
+            "a graph that could not be used was left out with a warning on stderr"
         ));
     }
 

@@ -124,7 +124,7 @@ newest command the list has, even one that the box or a heading's filter leaves 
 the table. It says which command that is, and which machine it ran on when its log is
 not on this one. **Invocation by its ID** puts the keyboard in
 the box above the table. **Local log or trace file…** opens a file dialog for an event log
-or a trace; a dependency graph picked there opens the trace beside it. The dialog starts
+or a conversion (`.retrace`). The dialog starts
 in the log directory of the checkout, where the newest log is the last file.
 **New to retrace?** opens the Getting started page.
 
@@ -171,15 +171,12 @@ A no-touch build can still export a structural graph of its reused producers.
 Query-result stdout cannot be reconstructed from timing records. Dedicated
 test-result/discovery and BXL-specific views remain follow-up work.
 
-Ingesting writes `<id>-trace.json`, `<id>-execution.bin` (command/output
-evidence), and, when available, `<id>-graph.json` under `--out=DIR`.
-All are staged before publication, execution and graph before trace;
-the renames are not one atomic operation. A validation refusal publishes
-none of them. A publication I/O failure may leave a mixed generation,
-which the headers' stamps detect and refuse. Keep the
-execution store beside its trace when copying a converted capture.
-A build with no usable dependency graph gets a trace and execution store
-but no graph (an earlier graph for that build is removed). The viewer forms default to
+Ingesting writes one file under `--out=DIR`: `<id>.retrace`, the conversion of
+the log. It holds the build's rows, the command/output evidence, the tables that
+a load reads and, when available, the dependency graph. It is written under
+another name and gets its own by one rename once it is whole, so a file that has
+its name is whole; a validation refusal leaves none. It opens by its path, with
+no log beside it. The viewer forms default to
 `~/.cache/retrace` (never the
 working directory — `retrace --last` runs from inside a repo); the
 explicit `retrace ingest` verb defaults to `.`, like any exporter.
@@ -198,26 +195,34 @@ version stamped in the log and refuses unsupported versions by name. Logs
 without dependency capture still provide action or whole-command observations;
 they cannot supply an action dependency graph. No legacy converter is bundled.
 
-An already-converted trace works as before:
+A conversion opens by its path:
 
-    retrace build-trace.json       # sibling *-graph.json auto-detected
+    retrace <id>.retrace
+
+Nothing else is opened: of any other file, a trace JSON included, retrace says to
+give an event log, a Command ID or a `.retrace` file.
 
 Opening an event log again reuses its completed conversion: Retrace reads the
-invocation header to identify the build, then checks a small
-`<id>-ingest-cache.json` receipt before scanning any event records. The receipt
-binds the source file's identity/size/timestamps, `--phases`, converter version,
-and all artifacts' file identities and matching generation stamps. Status
+invocation header to identify the build, then checks the header and the note of
+`<id>.retrace` before scanning any event records. They name the source file's
+identity/size/timestamps, `--phases` and the converter version. Status
 explicitly says `converting` or `reusing cached conversion`; headless JSON
-stdout remains clean. Trace parsing, graph indexing and critical-path analysis
-still run on every launch; this is not a persisted in-memory viewer snapshot.
+stdout remains clean. The file's tables are read and the critical-path analysis
+runs on every launch; this is not a persisted in-memory viewer snapshot.
 
-Missing/changed outputs, changed inputs/options and unfinished or undecodable
-logs reconvert. Linux and macOS use file identity and change timestamps;
-other platforms fingerprint the source and all artifact contents before reuse,
-so validation there reads those files even on a cache hit. Hashing is cancellable.
-Older outputs without a receipt need one conversion to establish safe automatic
-reuse; opening their trace JSON directly still works. `retrace ingest LOG
---out=DIR` always reconverts and refreshes the receipt. These files have no
+A missing or cut conversion, one whose tables were changed, changed
+inputs/options and unfinished or undecodable logs reconvert. Linux and macOS use
+the source's file identity and change timestamps; other platforms fingerprint
+the source before reuse, so validation there reads it even on a cache hit.
+Hashing is cancellable. A conversion that another version of retrace made is not
+read: opened through its log it is converted again, and opened by its path it is
+refused with a sentence that says so. Its log may be gone by then, so a record
+that has to outlive an upgrade is the log itself. The four files that earlier
+versions kept a conversion in (`<id>-trace.json`, `<id>-graph.json`,
+`<id>-execution.bin`, `<id>-ingest-cache.json`) are removed from the local
+cache, with a line on stderr, the first time a command is opened into it; in a
+directory named with `--out=` they are left alone, and retrace opens none of
+them. `retrace ingest LOG --out=DIR` always reconverts. These files have no
 Retrace TTL and survive exiting or interrupting the viewer. The cache has a size
 limit: 20 GiB, unless the Preferences, or `[cache] max_gb` in the settings file,
 say otherwise (0 is no limit). When a command is opened into the cache and the
@@ -229,22 +234,23 @@ row shows that command in the window as the cache holds it, to see what it is
 before it is removed; the list stays up for the next one. An external
 cache cleaner may also remove them. A per-command writer lock
 serializes publication and cache validation across processes, and a lock on the
-whole cache lets one retrace at a time remove from it. Publication still
-uses multiple renames; matching generation stamps detect interrupted writes.
+whole cache lets one retrace at a time remove from it. Publication is one
+rename.
 
 `--no-cache` reads an event log or a Command ID in one pass and writes nothing:
-no converted files are made, the cache is neither read nor added to, and the log
+no conversion is made, the cache is neither read nor added to, and the log
 is read again the next time. It is for `--json`, `--stats` and `--summary`, which
-print what they print from converted files, except that the build is called by
-its event log, there being no trace file to call it by. A log that has to be
+print what they print from a conversion, except that the build is called by
+its event log, there being no file to call it by. A log that has to be
 downloaded goes to a directory of its own under the system's temporary
 directory, which is removed as soon as the log has been read. A retrace that is
 killed leaves that directory behind; the next `--no-cache` run that downloads a
 log removes it. It is quicker than converting a log that will be looked at once,
 and slower than opening one that is already converted. It is refused with a
-trace JSON, with `--out=` and `--graph=`, with `--action=action:N` (an action's
-detail is asked for by its exact name), with `retrace ingest`, and for the
-window, which opens converted files. `docs/contract.md` says what may differ.
+conversion, with `--out=`, with
+`--action=action:N` (an action's detail is asked for by its exact name), with
+`retrace ingest`, and for the window, which opens conversions.
+`docs/contract.md` says what may differ.
 
 Remote Command ID downloads and remote command-metadata lookup use Meta-only
 services and are disabled in open-source builds. Local logs, local Command ID
@@ -252,24 +258,20 @@ resolution, recorded command/output evidence, and all offline analyses remain
 available. See [integration boundaries](docs/integrations.md).
 
 The observed-activity and command/output schemas change the converter version, so an older
-cached conversion is rebuilt once when reopening its event log. An older
-trace JSON opened directly stays readable, with limited/missing interval or
-execution evidence rather than fabricated data.
+cached conversion is rebuilt once when reopening its event log.
 
-A build-ID open checks an existing receipt's unchanged local source before
-downloading another log copy. If that source has expired, direct trace-JSON
-opening still works independently of Buck's log retention; automatic reuse does
-not equate a bare UUID with a particular capture.
+A build-ID open checks that the local source its conversion names is unchanged
+before downloading another log copy. If that source has expired, opening the
+conversion by its path still works independently of Buck's log retention;
+automatic reuse does not equate a bare UUID with a particular capture.
 
 Results that depend on an incomplete capture or graph degrade to
 `partial`; independent trace-only results do not require a graph.
 `--json=health` carries the
 build's `outcome`, the capture's state and a `graph` block reconciling
 what the header declared with what loaded; `docs/contract.md` has the
-rules. A corrupt auto-detected sidecar downgrades to a warning; a corrupt
-`--graph=` argument refuses loudly. A sidecar written by another
-conversion of the same build (of another copy of its log, by another version of the
-converter, or with other options) is ignored with a warning: both headers carry the
+rules. A dependency graph that cannot be used is left out with a warning. The
+trace and the graph of a conversion carry the
 stamp of the conversion that wrote them, and `--json` prints it as `trace.capture`. An open trace retains
 its original file handle across atomic replacement; validation may require
 reopening after a replacement or in-place mutation, but never mixes new
@@ -312,30 +314,26 @@ Only `build` and `test` are run again: a second `run` or `install` does more tha
 
 ## Loading concurrency
 
-Ingestion parallelizes full protobuf decoding, independent action projection,
-and ordered JSON serialization with bounded queues. The viewer can parse its
-trace and graph concurrently, then preserves the usual run/pairing checks
-before constructing the critical path. Graph-file generation checks guard
-against adopting a sidecar that changed during speculative loading. `--summary`,
-`--stats` and `--json` parse the two files concurrently too, and print what
-they print reading the trace first. With `--no-cache` the threads that serialize
-the trace's rows read them too, each the rows it made, and the graph's rows go
-to the graph loader without being written. The cache format and capture-quality
-rules are unchanged.
+Converting an event log parallelizes full protobuf decoding, independent action
+projection, and the making of the trace's rows, with bounded queues. The threads
+that make the rows read them too, each the rows it made, and the rows go to the
+conversion file in their order. A thread of its own then puts the trace together
+and writes its tables while the graph's rows are worked out; those go to what
+makes the graph as numbers, never as text. The table that `--stats` and `--json`
+need is read from the file. With `--no-cache` nothing is written, and that table
+is made as the rows are. A conversion that is opened again, or by its path, is
+not parsed: the tables of its trace are read while a thread of its own reads
+those of its graph. The usual run/pairing checks come before the critical path
+is constructed.
 
 Worker counts adapt to available cores. The normal ceilings are four native
-decoders, twelve trace serializers, four graph serializers, sixteen graph
-parsers, and sixteen trace-JSON parsers. These pools do not all run at once.
-Overlapping trace/graph loading shares one budget, including its coordinating
-callers; small CPU allocations and small inputs use serial/inline paths. With
-fewer than four cores the two files are read one after the other. `--summary`,
-`--stats` and `--json` also read them one after the other on four or five
-cores when the graph file is under half of the trace's size: read at once,
-the trace would have a single thread there. Once both files are read,
+decoders and twelve threads that make the trace's rows; small CPU allocations
+use serial/inline paths. Once a trace and its graph are loaded,
 joining a large trace to its graph uses up to eight threads, and then one
 beside the caller; they are not part of the loading budget. `--threads=N` is
-an upper bound for trace-JSON parsing, also capped by hardware and the
-overlapping-load budget. `0` means automatic and `1` parses inline. It is not
+an upper bound for the threads that make the rows of `--no-cache`, also capped
+by hardware. `0` means automatic and `1` leaves the rows to the main thread.
+Without `--no-cache` it bounds nothing: a conversion sizes its own pools. It is not
 a native-ingest or process-wide thread-limit flag; `retrace ingest` does not
 accept it.
 
@@ -388,7 +386,7 @@ table row, including when the table is sorted.
 
 For reproducible headless analysis starting with no manual overrides:
 
-    retrace build-trace.json --json=cp-cascade --cascade-steps=20 --compact
+    retrace BUILD.pb.zst --json=cp-cascade --cascade-steps=20 --compact
 
 The default is 20 steps; `--cascade-steps` accepts 1–1000, and each step is a
 pass over the whole graph. `--topk` limits

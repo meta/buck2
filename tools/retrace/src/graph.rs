@@ -8,12 +8,18 @@
  * above-listed licenses.
  */
 
-//! Dependency-graph loading: the newline-delimited JSON the buck2
-//! importer writes with `--graph` — one header line, then one row per
-//! action (`{"t": name, "d": [dep names]}`) plus one zero-weight join
+//! The dependency graph of a build: one header, then one row per action (its
+//! name and the names of what it depends on) plus one zero-weight join
 //! row per referenced transitive-set projection or explicitly recorded
-//! available/reused artifact structure (`"j":1`). Structural rows are not
+//! available/reused artifact structure. Structural rows are not
 //! executions and carry their producer-reported `structure_reuse_kind`.
+//!
+//! The rows of a build come from what converts its event log, as numbers
+//! (`UnwrittenRows`), or the graph comes whole from the tables that a
+//! conversion file keeps (`Graph::of_saved`). The fixtures of the tests are
+//! graphs as text: newline-delimited JSON, a header line and then a row a
+//! line (`{"t": name, "d": [dep names]}`, with `"j":1` for a join).
+//! [`load_graph`] reads that text, for tests.
 //!
 //! Storage model: target names map to dense IDs (`targets` + `index`).
 //! Scan-order rows are temporary construction data for `pred_off`/`preds`;
@@ -21,19 +27,14 @@
 //! rows before cycle analysis and does not build a transpose. Tests retain
 //! both representations for independent structural checks.
 //!
-//! Row parsing avoids `serde_json::Value` entirely: rows are scanned by
-//! hand straight into interned ids (the graph of one large mobile app is
-//! 2.5 GB / 46.6M edges). The single header is rare, so it falls back to
-//! `serde_json`.
-//!
-//! Row grammar: a row is a JSON object. A line that is not JSON is a
+//! Row grammar of the text: a row is a JSON object. A line that is not JSON is a
 //! dropped line, and dropped lines are told apart by position: those
 //! followed by an accepted line are `dropped_interior`, the rest are
 //! the torn tail of a killed build. A line that is JSON but whose `t`
 //! is not a string, or whose `d`/`o` is not an array of strings, is a
 //! `bad_row`; a rejected line leaves no name behind. The row keys are
-//! read per occurrence in key order, and only until a `graph` or
-//! `graph_end` key has been seen.
+//! read per occurrence in the order the line has them, and only until a
+//! `graph` or `graph_end` key has been seen.
 //!
 //! Refusals (docs/contract.md): an unsupported encoding/scope (`enc:2` is
 //! full, `enc:3` is current-action ancestry), a second header (appended captures),
@@ -42,17 +43,13 @@
 //! dangling reference with no torn tail is corruption, while a torn
 //! tail degrades to counted dangling refs instead — and a dependency
 //! cycle: deleting rows from a real build graph cannot create one, so a
-//! cycle means the file is corrupt or two different actions share one
+//! cycle means the graph is corrupt or two different actions share one
 //! name. `GraphLoadOpts::repair_cycles` loads a cyclic graph anyway;
 //! the walks in `dag.rs` then drop and count each edge that closes a
 //! cycle, and every consumer must report the result as partial with no
 //! bound.
 
-use std::borrow::Cow;
-use std::io::BufRead;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use anyhow::Context as _;
@@ -62,8 +59,6 @@ use crate::types::CaptureScope;
 use crate::types::CaptureState;
 use crate::types::RunInfo;
 use crate::types::Trace;
-
-mod parallel;
 
 /// Header `coverage` block: the importer's own accounting, kept so
 /// analyses can reconcile what the loader saw against what the writer
@@ -110,8 +105,7 @@ pub fn check_pair(run: &RunInfo, g: &GraphMeta) -> anyhow::Result<()> {
     if let Some(gr) = g.run.as_deref().filter(|r| !r.is_empty()) {
         if !run.run.is_empty() && gr != run.run {
             anyhow::bail!(
-                "the graph is for build {gr}, the trace run is {}; pass --graph= for that run \
-                 or --run={gr}",
+                "the graph is for build {gr}, the trace run is {}; pass --run={gr}",
                 run.run
             );
         }
@@ -172,98 +166,41 @@ impl Rows {
     }
 }
 
-/// What a [`NameIndex`] keeps for one name.
-#[derive(Clone, Copy)]
-struct Named {
-    id: u32,
-    /// The earliest batch of the file that has added the name, counted from the start of the
-    /// file. Only a scan by several threads reads it.
-    met_in: u32,
-}
-
 /// Target names to their IDs.
-///
-/// A scan by one thread keeps one map. A scan by several threads spreads the names over
-/// [`NameIndex::SPREAD`] maps by a hash of the name, so that each thread can add names to a
-/// different map at the same moment.
+#[derive(Default, PartialEq, Eq)]
 pub struct NameIndex {
-    maps: Vec<FxHashMap<Arc<str>, Named>>,
+    ids: FxHashMap<Arc<str>, u32>,
 }
 
 impl NameIndex {
-    /// How many maps the threads of one scan share. A power of two.
-    const SPREAD: usize = 256;
-
-    fn single() -> Self {
-        Self {
-            maps: vec![FxHashMap::default()],
-        }
-    }
-
-    /// Which of `maps` maps holds `name`. `maps` is a power of two greater than one.
-    fn map_among(name: &str, maps: usize) -> usize {
-        use std::hash::Hasher as _;
-
-        // Each map places its entries by its own hash of the name. Starting this one from
-        // another state keeps the two apart: were they the same bits, the names of one map
-        // would all start their search in the same few places of its table.
-        let mut hasher = fxhash::FxHasher::default();
-        hasher.write_u64(0x9e37_79b9_7f4a_7c15);
-        hasher.write(name.as_bytes());
-        (hasher.finish() >> (u64::BITS - maps.trailing_zeros())) as usize
-    }
-
-    fn map_of(&self, name: &str) -> usize {
-        match self.maps.len() {
-            1 => 0,
-            maps => Self::map_among(name, maps),
-        }
-    }
-
     pub fn get(&self, name: &str) -> Option<u32> {
-        self.maps[self.map_of(name)].get(name).map(|named| named.id)
-    }
-
-    pub fn len(&self) -> usize {
-        self.maps.iter().map(FxHashMap::len).sum()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.maps.iter().all(FxHashMap::is_empty)
+        self.ids.get(name).copied()
     }
 
     fn insert(&mut self, name: Arc<str>, id: u32) {
-        let map = self.map_of(&name);
-        self.maps[map].insert(name, Named { id, met_in: 0 });
+        self.ids.insert(name, id);
     }
 
     fn remove(&mut self, name: &str) {
-        let map = self.map_of(name);
-        self.maps[map].remove(name);
+        self.ids.remove(name);
     }
 
     /// Gives every name the ID `renumbered` has for its present one, and forgets the names it
     /// has none for.
     fn renumber(&mut self, renumbered: impl Fn(u32) -> Option<u32>) {
-        for map in &mut self.maps {
-            map.retain(|_, named| match renumbered(named.id) {
-                Some(id) => {
-                    named.id = id;
-                    true
-                }
-                None => false,
-            });
-        }
+        self.ids.retain(|_, id| match renumbered(*id) {
+            Some(renumbered) => {
+                *id = renumbered;
+                true
+            }
+            None => false,
+        });
     }
 
     /// Every name with its ID, in the order of the names.
     fn sorted(&self) -> Vec<(&str, u32)> {
-        let mut names: Vec<(&str, u32)> = self
-            .maps
-            .iter()
-            .flatten()
-            .map(|(name, named)| (&**name, named.id))
-            .collect();
+        let mut names: Vec<(&str, u32)> =
+            self.ids.iter().map(|(name, id)| (&**name, *id)).collect();
         names.sort_unstable();
         names
     }
@@ -271,29 +208,12 @@ impl NameIndex {
     /// The name as the index holds it, with its ID.
     #[cfg(test)]
     fn held(&self, name: &str) -> Option<(&Arc<str>, u32)> {
-        self.maps[self.map_of(name)]
-            .get_key_value(name)
-            .map(|(name, named)| (name, named.id))
+        self.ids.get_key_value(name).map(|(name, id)| (name, *id))
     }
 }
 
-/// Two indexes are equal where they give the same names the same IDs, however many maps each
-/// spreads them over.
-impl PartialEq for NameIndex {
-    fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len()
-            && self
-                .maps
-                .iter()
-                .flatten()
-                .all(|(name, named)| other.get(name) == Some(named.id))
-    }
-}
-
-impl Eq for NameIndex {}
-
-/// The names in their own order: the order the maps hold them in differs from one scan of a
-/// file to the next.
+/// The names in their own order: the order the map holds them in differs from one load to
+/// the next.
 impl std::fmt::Debug for NameIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map().entries(self.sorted()).finish()
@@ -382,13 +302,127 @@ impl Graph {
     pub fn merged_has(&self, t: u32) -> bool {
         self.is_key.get(t as usize).copied().unwrap_or(false)
     }
+
+    /// This graph, unless it has a cycle and `repair_cycles` does not ask for it all the
+    /// same: see [`GraphLoadOpts::repair_cycles`].
+    pub(crate) fn cycles_allowed(self, repair_cycles: bool) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.targets_in_cycles == 0 || repair_cycles,
+            "{}: {} target(s) lie on a dependency cycle; a build graph is never cyclic, so the \
+             graph is corrupt or two different actions share one name (first: {}); rerun with \
+             --json, --stats or --summary plus --repair-cycles to analyse anyway with the cycle \
+             edges dropped and every result marked partial; the viewer window cannot repair \
+             cycles",
+            self.path,
+            self.targets_in_cycles,
+            self.cycle_samples.join(", ")
+        );
+        Ok(self)
+    }
 }
 
-/// The importer's sibling rule: the basename must contain the literal
-/// "trace"; EVERY occurrence is replaced by "graph". Returns the path
-/// only when the sibling actually exists. The converter names both
-/// halves `.json`; a second probe swaps the extension to `.jsonl`, the
-/// suffix the checked-in fixtures use for the line-delimited sidecar.
+/// What a conversion file keeps of a [`Graph`] besides its header line and its two tables of
+/// dependencies: the names in the order of their IDs, which of them a row defined and which
+/// are joins, how many rows there were, the six counts of what was wrong with the rows
+/// (dropped lines, those inside the file, bad rows, undefined joins, undefined dependencies,
+/// targets in cycles) and the samples of undefined names and of cycles.
+pub(crate) type SavedGraph = (
+    Vec<Arc<str>>,
+    Vec<bool>,
+    Vec<bool>,
+    usize,
+    [u64; 6],
+    Vec<String>,
+    Vec<String>,
+);
+
+impl Graph {
+    /// This graph as a conversion file keeps it, less `pred_off` and `preds`.
+    pub(crate) fn saved(&self) -> impl bincode::Encode + '_ {
+        (
+            &self.targets,
+            &self.is_key,
+            &self.is_join,
+            self.n_rows,
+            [
+                self.dropped_lines,
+                self.dropped_interior,
+                self.bad_rows,
+                self.undefined_joins,
+                self.undefined_deps,
+                self.targets_in_cycles,
+            ],
+            &self.undefined_samples,
+            &self.cycle_samples,
+        )
+    }
+
+    /// The graph that was kept as `saved` with its two tables of dependencies. `header` is
+    /// the header line its rows came with, read here as the loader reads it, and `path`
+    /// stands where the path of a graph file would. The index of the names is made again.
+    /// A graph with cycles is given as it is: whether to refuse it is the caller's to say.
+    ///
+    /// In a test build the graph has no rows in file order and no table of successors:
+    /// they are not kept.
+    pub(crate) fn of_saved(
+        path: &str,
+        header: &[u8],
+        saved: SavedGraph,
+        (pred_off, preds): (Vec<u32>, Vec<u32>),
+        started: Instant,
+    ) -> anyhow::Result<Graph> {
+        let mut meta = None;
+        parse_graph_header(path, header, &mut meta)?;
+        let meta = meta.with_context(|| format!("{path}: the graph's header is not one"))?;
+        let (targets, is_key, is_join, n_rows, counts, undefined_samples, cycle_samples) = saved;
+        let [
+            dropped_lines,
+            dropped_interior,
+            bad_rows,
+            undefined_joins,
+            undefined_deps,
+            targets_in_cycles,
+        ] = counts;
+        let mut index = NameIndex::default();
+        index.ids.reserve(targets.len());
+        for (id, name) in targets.iter().enumerate() {
+            index.insert(name.clone(), id as u32);
+        }
+        Ok(Graph {
+            path: path.to_owned(),
+            targets,
+            index,
+            is_key,
+            is_join,
+            pred_off,
+            n_edges: preds.len(),
+            preds,
+            #[cfg(test)]
+            succ_off: Vec::new(),
+            #[cfg(test)]
+            succs: Vec::new(),
+            n_rows,
+            #[cfg(test)]
+            rows: Rows::default(),
+            meta,
+            dropped_lines,
+            dropped_interior,
+            bad_rows,
+            undefined_joins,
+            undefined_deps,
+            undefined_samples,
+            targets_in_cycles,
+            cycle_samples,
+            load_ms: started.elapsed().as_millis(),
+        })
+    }
+}
+
+/// Test support: the graph JSON that goes with the trace JSON at `trace_path`, by their
+/// names, as the fixtures of `testdata/` are named. The basename must contain the literal
+/// "trace"; EVERY occurrence is replaced by "graph". Returns the path only when that file
+/// exists; a second probe swaps the extension to `.jsonl`, the suffix of the checked-in
+/// fixtures. Nothing that the program opens is found this way.
 pub fn sibling_graph_path(trace_path: &str) -> Option<String> {
     let p = std::path::Path::new(trace_path);
     let name = p.file_name()?.to_str()?;
@@ -406,173 +440,57 @@ pub fn sibling_graph_path(trace_path: &str) -> Option<String> {
     None
 }
 
-// ---------------------------------------------------------------- scanning
+// ---------------------------------------------------------------- reading a graph JSON
 
-#[inline]
-fn skip_ws(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-        i += 1;
-    }
-    i
-}
+/// The keys of a JSON object with their values, in the order its text has them. The names of
+/// a row are numbered in that order; a `serde_json::Value` of the whole line would give its
+/// keys in their own order instead.
+struct InOrder(Vec<(String, serde_json::Value)>);
 
-/// `b[i]` must be `"`. Returns `(content_start, content_end, next,
-/// escaped)`. A raw control character inside the string is a rejection;
-/// escapes are validated when the string is decoded.
-#[inline]
-fn json_str(b: &[u8], i: usize) -> Option<(usize, usize, usize, bool)> {
-    let mut j = i + 1;
-    let mut esc = false;
-    while j < b.len() {
-        match b[j] {
-            b'\\' => {
-                esc = true;
-                j += 2;
+impl<'de> serde::Deserialize<'de> for InOrder {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Pairs;
+
+        impl<'de> serde::de::Visitor<'de> for Pairs {
+            type Value = InOrder;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
             }
-            b'"' => return Some((i + 1, j, j + 1, esc)),
-            c if c < 0x20 => return None,
-            _ => j += 1,
-        }
-    }
-    None
-}
 
-fn hex4(raw: &[u8], at: usize) -> Option<u32> {
-    let hex = raw.get(at..at + 4)?;
-    if !hex.iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    u32::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
-}
-
-fn unescape(raw: &[u8]) -> Option<String> {
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0;
-    while i < raw.len() {
-        if raw[i] != b'\\' {
-            let s = i;
-            while i < raw.len() && raw[i] != b'\\' {
-                i += 1;
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<InOrder, A::Error> {
+                let mut pairs = Vec::new();
+                while let Some(pair) = map.next_entry()? {
+                    pairs.push(pair);
+                }
+                Ok(InOrder(pairs))
             }
-            out.push_str(std::str::from_utf8(&raw[s..i]).ok()?);
-            continue;
         }
-        i += 1;
-        let c = *raw.get(i)?;
-        i += 1;
-        match c {
-            b'"' => out.push('"'),
-            b'\\' => out.push('\\'),
-            b'/' => out.push('/'),
-            b'b' => out.push('\u{8}'),
-            b'f' => out.push('\u{c}'),
-            b'n' => out.push('\n'),
-            b'r' => out.push('\r'),
-            b't' => out.push('\t'),
-            b'u' => {
-                let cp = hex4(raw, i)?;
-                i += 4;
-                // surrogates only ever come as an escaped lead+trail
-                // pair; a lone one is rejected as serde_json rejects it
-                let cp = if (0xd800..0xdc00).contains(&cp) {
-                    if raw.get(i) != Some(&b'\\') || raw.get(i + 1) != Some(&b'u') {
-                        return None;
-                    }
-                    let lo = hex4(raw, i + 2)?;
-                    if !(0xdc00..0xe000).contains(&lo) {
-                        return None;
-                    }
-                    i += 6;
-                    0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)
-                } else if (0xdc00..0xe000).contains(&cp) {
-                    return None;
-                } else {
-                    cp
-                };
-                out.push(char::from_u32(cp)?);
-            }
-            _ => return None,
-        }
-    }
-    Some(out)
-}
 
-#[inline]
-fn decode(raw: &[u8], esc: bool) -> Option<Cow<'_, str>> {
-    if esc {
-        unescape(raw).map(Cow::Owned)
-    } else {
-        std::str::from_utf8(raw).ok().map(Cow::Borrowed)
+        from.deserialize_map(Pairs)
     }
 }
 
-/// Validates one JSON literal (`true`, `false`, `null` or a number)
-/// starting at `i`; returns the index just past it.
-fn scan_literal(b: &[u8], i: usize) -> Option<usize> {
-    for lit in [&b"true"[..], &b"false"[..], &b"null"[..]] {
-        if b.get(i..i + lit.len()) == Some(lit) {
-            return Some(i + lit.len());
-        }
-    }
-    let digits = |mut j: usize| {
-        while matches!(b.get(j), Some(b'0'..=b'9')) {
-            j += 1;
-        }
-        j
-    };
-    let mut j = i;
-    if b.get(j) == Some(&b'-') {
-        j += 1;
-    }
-    match *b.get(j)? {
-        b'0' => j += 1,
-        b'1'..=b'9' => j = digits(j),
-        _ => return None,
-    }
-    if b.get(j) == Some(&b'.') {
-        j += 1;
-        if !matches!(b.get(j), Some(b'0'..=b'9')) {
-            return None;
-        }
-        j = digits(j);
-    }
-    if matches!(b.get(j), Some(b'e' | b'E')) {
-        j += 1;
-        if matches!(b.get(j), Some(b'+' | b'-')) {
-            j += 1;
-        }
-        if !matches!(b.get(j), Some(b'0'..=b'9')) {
-            return None;
-        }
-        j = digits(j);
-    }
-    Some(j)
-}
-
-/// Skips one JSON value of any shape starting at `i` by handing it to
-/// serde_json, so a value the loader does not read gets the standard
-/// parser's validation (strings included). Returns the index just past
-/// it.
-fn skip_any(b: &[u8], i: usize) -> Option<usize> {
-    let mut it = serde_json::Deserializer::from_slice(&b[i..]).into_iter::<serde_json::Value>();
-    it.next()?.ok()?;
-    Some(i + it.byte_offset())
-}
-
+/// What a line of a graph JSON is.
 enum Rec {
     Header,
+    /// A footer, or a record of a kind that is not read.
     Unknown,
-    Row,
+    /// A row: its target, where it names one, its dependencies (those of `d`, then those of
+    /// `o`), and whether it is a join.
+    Row(Option<u32>, Vec<u32>, bool),
 }
 
 /// Why a line was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowErr {
-    /// not JSON (or trailing garbage after the object)
+    /// not a JSON object
     Malformed,
-    /// a read key had the wrong shape: `t` not a string, `d`/`o` not an
-    /// array of strings. Meaningful only once the caller has confirmed
-    /// the whole line is JSON
+    /// a key that is read has the wrong shape: `t` is not a string, or `d` or `o` is not
+    /// an array of strings
     Shape,
 }
 
@@ -585,7 +503,7 @@ impl Interner {
     fn new() -> Self {
         Self {
             targets: Vec::new(),
-            index: NameIndex::single(),
+            index: NameIndex::default(),
         }
     }
 
@@ -614,165 +532,65 @@ impl Interner {
     }
 }
 
-/// Hand-rolled one-pass object scan. Classifies the record and, for rows,
-/// interns `t`/`d`/`o` directly. The grammar is JSON's: what serde_json
-/// rejects, this rejects (the differential test below is the arbiter),
-/// and values under keys the loader does not read go through serde_json.
-fn scan_object(
-    b: &[u8],
-    it: &mut Interner,
-    dbuf: &mut Vec<u32>,
-    obuf: &mut Vec<u32>,
-    t_id: &mut Option<u32>,
-    j_flag: &mut bool,
-) -> Result<Rec, RowErr> {
-    use RowErr::Malformed;
-    let at = |i: usize| b.get(i).copied().ok_or(Malformed);
-    let mut i = skip_ws(b, 0);
-    if at(i)? != b'{' {
-        return Err(Malformed);
-    }
-    i += 1;
-    let mut saw_graph = false;
-    let mut saw_other = false;
-    let mut saw_row_key = false;
-    // Header/footer keys win over row fields regardless of JSON key order.
-    let mut shape = false;
-    // separator state: after `{` a key or `}`; after a value `,` or
-    // `}`; after `,` a key only
-    let mut need_sep = false;
-    let mut after_comma = false;
-    loop {
-        i = skip_ws(b, i);
-        match at(i)? {
-            b'}' if !after_comma => {
-                i += 1;
-                break;
-            }
-            b',' if need_sep => {
-                i += 1;
-                need_sep = false;
-                after_comma = true;
-                continue;
-            }
-            b'"' if !need_sep => {}
-            _ => return Err(Malformed),
-        }
-        let (ks, ke, next, kesc) = json_str(b, i).ok_or(Malformed)?;
-        i = skip_ws(b, next);
-        if at(i)? != b':' {
-            return Err(Malformed);
-        }
-        i = skip_ws(b, i + 1);
-        let key = decode(&b[ks..ke], kesc).ok_or(Malformed)?;
-        match key.as_ref() {
-            "graph" => {
-                saw_graph = true;
-                i = skip_any(b, i).ok_or(Malformed)?;
-            }
-            "graph_end" => {
-                // make-era completeness footer; buck imports never
-                // write one, but tolerate the record
-                saw_other = true;
-                i = skip_any(b, i).ok_or(Malformed)?;
-            }
-            "t" if !saw_graph && !saw_other => {
-                if at(i)? != b'"' {
-                    shape = true;
-                    i = skip_any(b, i).ok_or(Malformed)?;
-                } else {
-                    let (s, e, next, esc) = json_str(b, i).ok_or(Malformed)?;
-                    let name = decode(&b[s..e], esc).ok_or(Malformed)?;
-                    *t_id = Some(it.get_or(name.as_ref()));
-                    saw_row_key = true;
-                    i = next;
+/// Reads `line`, one line of a graph JSON, and numbers the names of its `t`, `d` and `o` in
+/// the order the line has them. A header or footer key wins over the row keys that follow
+/// it, and of a key that is written twice the last one counts: the names of what does not
+/// count are numbered all the same. So are those of a line that is rejected for its shape,
+/// which the caller forgets ([`Interner::rollback`]).
+fn read_line(line: &[u8], it: &mut Interner) -> Result<Rec, RowErr> {
+    use serde_json::Value;
+
+    let InOrder(pairs) = serde_json::from_slice(line).map_err(|_| RowErr::Malformed)?;
+    let (mut header, mut footer, mut shape, mut row) = (false, false, false, false);
+    let (mut target, mut join) = (None, false);
+    let (mut deps, mut others) = (Vec::new(), Vec::new());
+    for (key, value) in pairs {
+        match key.as_str() {
+            "graph" => header = true,
+            // the completeness footer of an early writer; none is written now
+            "graph_end" => footer = true,
+            _ if header || footer => {}
+            "t" => match value {
+                Value::String(name) => {
+                    target = Some(it.get_or(&name));
+                    row = true;
                 }
-            }
-            "j" if !saw_graph && !saw_other => {
-                // the writer emits `"j":1`; any other JSON value is a
-                // valid row that is not a join
-                match at(i)? {
-                    b'"' | b'[' | b'{' => {
-                        *j_flag = false;
-                        i = skip_any(b, i).ok_or(Malformed)?;
-                    }
-                    _ => {
-                        let end = scan_literal(b, i).ok_or(Malformed)?;
-                        *j_flag = matches!(&b[i..end], b"1" | b"true");
-                        i = end;
-                    }
-                }
-            }
-            "d" | "o" if !saw_graph && !saw_other => {
-                let into = if key.as_ref() == "d" {
-                    &mut *dbuf
-                } else {
-                    &mut *obuf
-                };
-                into.clear(); // duplicate key: last wins, like json.loads
-                saw_row_key = true;
-                if at(i)? != b'[' {
+                _ => shape = true,
+            },
+            // the writer emits `"j":1`; any other JSON value is a valid row that is not a join
+            "j" => join = value.as_u64() == Some(1) || value.as_bool() == Some(true),
+            "d" | "o" => {
+                let into = if key == "d" { &mut deps } else { &mut others };
+                into.clear();
+                row = true;
+                let Value::Array(names) = value else {
                     shape = true;
-                    i = skip_any(b, i).ok_or(Malformed)?;
-                    need_sep = true;
-                    after_comma = false;
                     continue;
-                }
-                let arr_start = i;
-                i += 1;
-                // the same separator state as the object
-                let mut need_sep = false;
-                let mut after_comma = false;
-                loop {
-                    i = skip_ws(b, i);
-                    match at(i)? {
-                        b']' if !after_comma => {
-                            i += 1;
-                            break;
-                        }
-                        b',' if need_sep => {
-                            i += 1;
-                            need_sep = false;
-                            after_comma = true;
-                        }
-                        b'"' if !need_sep => {
-                            let (s, e, next, esc) = json_str(b, i).ok_or(Malformed)?;
-                            let name = decode(&b[s..e], esc).ok_or(Malformed)?;
-                            into.push(it.get_or(name.as_ref()));
-                            i = next;
-                            need_sep = true;
-                            after_comma = false;
-                        }
-                        // an element that is not a string
-                        _ if !need_sep => {
-                            shape = true;
-                            into.clear();
-                            i = skip_any(b, arr_start).ok_or(Malformed)?;
-                            break;
-                        }
-                        _ => return Err(Malformed),
-                    }
+                };
+                for name in names {
+                    let Value::String(name) = name else {
+                        shape = true;
+                        into.clear();
+                        break;
+                    };
+                    into.push(it.get_or(&name));
                 }
             }
-            _ => i = skip_any(b, i).ok_or(Malformed)?,
+            _ => {}
         }
-        need_sep = true;
-        after_comma = false;
     }
-    if skip_ws(b, i) != b.len() {
-        return Err(Malformed); // trailing garbage: json.loads would reject too
-    }
-    Ok(if saw_graph {
-        Rec::Header
-    } else if saw_other {
-        Rec::Unknown
+    if header {
+        Ok(Rec::Header)
+    } else if footer {
+        Ok(Rec::Unknown)
     } else if shape {
-        return Err(RowErr::Shape);
-    } else if saw_row_key {
-        Rec::Row
+        Err(RowErr::Shape)
+    } else if row {
+        deps.extend(others);
+        Ok(Rec::Row(target, deps, join))
     } else {
-        Rec::Unknown
-    })
+        Ok(Rec::Unknown)
+    }
 }
 
 /// Targets on a dependency cycle, found once at load by an iterative
@@ -1086,6 +904,11 @@ impl UnwrittenRows {
         Ok(())
     }
 
+    /// The header line that the rows came with.
+    pub(crate) fn header(&self) -> &[u8] {
+        &self.header
+    }
+
     /// The graph, or why the rows do not make one: what loading the written file would
     /// have given. `check` is asked now and then whether to go on.
     pub(crate) fn into_graph<F: Fn() -> anyhow::Result<()>>(
@@ -1096,282 +919,80 @@ impl UnwrittenRows {
         drop(self.numbers);
         let is_header = parse_graph_header(&self.path, &self.header, &mut self.scanned.meta)?;
         anyhow::ensure!(is_header, "{}: the graph's header is not JSON", self.path);
-        graph_from_rows(
-            &self.path,
-            self.scanned,
-            opts,
-            check,
-            // rows that were never text have no lines to drop
-            &mut |_, _| {},
-            self.started,
-        )
+        graph_from_rows(&self.path, self.scanned, opts, check, self.started)
     }
 }
 
-fn scan_rows_serial<R: BufRead, F: Fn() -> anyhow::Result<()>>(
-    rd: &mut R,
-    path: &str,
-    check: &F,
-) -> anyhow::Result<GraphRows> {
-    let mut it = Interner::new();
-    let mut rows = Rows::default();
-    rows.off.push(0);
-    let mut meta: Option<GraphMeta> = None;
-    // a dropped line is interior once a later line is accepted;
-    // whatever is still pending at the end is the torn tail
-    let mut dropped_interior: u64 = 0;
-    let mut pending_drops: u64 = 0;
-    let mut bad_rows: u64 = 0;
-
-    let mut line: Vec<u8> = Vec::with_capacity(1 << 16);
-    let mut dbuf: Vec<u32> = Vec::new();
-    let mut obuf: Vec<u32> = Vec::new();
-
-    loop {
-        check()?;
-        line.clear();
-        match rd.read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => return Err(e).with_context(|| path.to_owned()),
-        }
-        let mut a = 0usize;
-        let mut z = line.len();
-        while a < z && matches!(line[a], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-            a += 1;
-        }
-        while z > a && matches!(line[z - 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-            z -= 1;
-        }
-        if a == z {
-            continue;
-        }
-        let b = &line[a..z];
-
-        dbuf.clear();
-        obuf.clear();
-        let mut t_id: Option<u32> = None;
-        let mut j_flag = false;
-        let mark = it.mark();
-        let kind = match scan_object(b, &mut it, &mut dbuf, &mut obuf, &mut t_id, &mut j_flag) {
-            Ok(k) => k,
-            Err(e) => {
-                it.rollback(mark);
-                // JSON of the wrong shape is a bad row; anything else is
-                // a dropped line whose position is settled by what follows
-                if e == RowErr::Shape && serde_json::from_slice::<serde_json::Value>(b).is_ok() {
-                    bad_rows += 1;
-                    dropped_interior += pending_drops;
-                    pending_drops = 0;
-                } else {
-                    pending_drops += 1;
-                }
-                continue;
-            }
-        };
-        dropped_interior += pending_drops;
-        pending_drops = 0;
-
-        match kind {
-            Rec::Header => {
-                if !parse_graph_header(path, b, &mut meta)? {
-                    pending_drops += 1;
-                }
-            }
-            Rec::Unknown => {}
-            Rec::Row => {
-                if meta.is_none() {
-                    // a row with no header above it means the head of the
-                    // file is gone; the no-header refusal below says so
-                    pending_drops += 1;
-                    continue;
-                }
-                let Some(t) = t_id else {
-                    bad_rows += 1;
-                    continue;
-                };
-                rows.t.push(t);
-                rows.j.push(j_flag);
-                rows.deps.extend_from_slice(&dbuf);
-                rows.deps.extend_from_slice(&obuf);
-                rows.off.push(end_of_row(path, rows.deps.len())?);
-            }
-        }
-    }
-
-    Ok(GraphRows {
-        it,
-        rows,
-        meta,
-        dropped_interior,
-        pending_drops,
-        bad_rows,
-    })
-}
-
+/// Test support: the dependency graph of the graph JSON at `path`, read whole and on this
+/// thread. The fixtures of `testdata/` are such files, and so are the graphs that tests
+/// write for themselves. Nothing that the program opens is read here: the graph of a build
+/// comes from its event log (`UnwrittenRows`) or from its conversion file
+/// (`Graph::of_saved`).
 pub fn load_graph(path: &str) -> anyhow::Result<Graph> {
     load_graph_opts(path, &GraphLoadOpts::default())
 }
 
-#[derive(Debug, Clone, Copy)]
+/// How a graph is made of its rows.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct GraphLoadOpts {
-    /// Refuse inputs larger than this many bytes; 0 disables the cap.
-    pub max_input_bytes: u64,
-    /// suppress the stderr dropped-line notice
-    pub quiet: bool,
     /// load a cyclic graph instead of refusing it; the walks then drop
     /// and count the edges that close a cycle, and every result built
     /// on the graph must be reported as partial with no bound
     pub repair_cycles: bool,
 }
 
-impl Default for GraphLoadOpts {
-    fn default() -> Self {
-        GraphLoadOpts {
-            max_input_bytes: crate::parse::DEFAULT_MAX_INPUT_BYTES,
-            quiet: false,
-            repair_cycles: false,
+/// Test support: [`load_graph`], with a cycle refused or repaired as `opts` say.
+pub fn load_graph_opts(path: &str, opts: &GraphLoadOpts) -> anyhow::Result<Graph> {
+    let started = Instant::now();
+    let text = std::fs::read(path).with_context(|| path.to_owned())?;
+    let mut read = GraphRows::new();
+    let lines = text.split(|byte| *byte == b'\n').map(<[u8]>::trim_ascii);
+    for line in lines.filter(|line| !line.is_empty()) {
+        let mark = read.it.mark();
+        let line_read = read_line(line, &mut read.it);
+        if line_read.as_ref().err() == Some(&RowErr::Malformed) {
+            read.pending_drops += 1;
+            continue;
+        }
+        // A line that is not JSON is inside the file once a line after it is JSON; what is
+        // still pending at the end is the torn tail.
+        read.dropped_interior += std::mem::take(&mut read.pending_drops);
+        match line_read {
+            Err(_) => {
+                read.it.rollback(mark);
+                read.bad_rows += 1;
+            }
+            Ok(Rec::Header) => {
+                parse_graph_header(path, line, &mut read.meta)?;
+            }
+            Ok(Rec::Unknown) => {}
+            // a row with no header above it means the head of the file is gone; the
+            // refusal of a file with no header says so
+            Ok(Rec::Row(..)) if read.meta.is_none() => read.pending_drops += 1,
+            Ok(Rec::Row(None, ..)) => read.bad_rows += 1,
+            Ok(Rec::Row(Some(target), deps, join)) => {
+                read.rows.t.push(target);
+                read.rows.j.push(join);
+                read.rows.deps.extend(deps);
+                read.rows.off.push(end_of_row(path, read.rows.deps.len())?);
+            }
         }
     }
-}
-
-pub fn load_graph_opts(path: &str, opts: &GraphLoadOpts) -> anyhow::Result<Graph> {
-    // The ordinary loader specializes the check to a statically empty body.
-    load_graph_checked(path, *opts, || Ok(()))
-}
-
-/// A refused trace can cancel its unused speculative graph. Unit fixtures
-/// without a shared viewer allocation use the standalone hardware budget.
-#[cfg(test)]
-pub(crate) fn load_graph_cancellable(path: &str, cancel: &AtomicBool) -> anyhow::Result<Graph> {
-    load_graph_cancellable_with_workers_and_limit(
-        path,
-        cancel,
-        crate::parallelism::graph_workers(),
-        crate::parse::DEFAULT_MAX_INPUT_BYTES,
-    )
-}
-
-/// Preserve the viewer request's input cap through both speculative and serial
-/// reads. Dependency loading and cycle refusal remain mandatory for the GUI.
-pub(crate) fn load_graph_cancellable_with_workers_and_limit(
-    path: &str,
-    cancel: &AtomicBool,
-    workers: usize,
-    max_input_bytes: u64,
-) -> anyhow::Result<Graph> {
-    // Hold speculative notices until the selected trace admits this load.
-    let opts = GraphLoadOpts {
-        max_input_bytes,
-        quiet: true,
-        ..Default::default()
-    };
-    load_graph_with_workers(
-        path,
-        opts,
-        || {
-            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "graph preload cancelled");
-            Ok(())
-        },
-        workers,
-    )
-}
-
-fn load_graph_checked<F: Fn() -> anyhow::Result<()>>(
-    path: &str,
-    opts: GraphLoadOpts,
-    check: F,
-) -> anyhow::Result<Graph> {
-    load_graph_with_workers(path, opts, check, crate::parallelism::graph_workers())
-}
-
-/// What a load has to say about the lines of its file that are not JSON.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DroppedLines {
-    pub(crate) dropped: u64,
-    pub(crate) interior: u64,
-}
-
-/// Loads a graph while its trace is being read. `stop` ends the load early. What the load
-/// would print about dropped lines is handed back instead, for [`dropped_line_notice`] to
-/// print once the trace is known to be good: a load on its own prints it before its
-/// refusals, so it is handed back beside a refusal too.
-pub(crate) fn load_graph_beside_trace(
-    path: &str,
-    opts: GraphLoadOpts,
-    workers: usize,
-    stop: &AtomicBool,
-) -> (anyhow::Result<Graph>, Option<DroppedLines>) {
-    let mut noted = None;
-    let graph = load_graph_noting(
-        path,
-        opts,
-        || {
-            anyhow::ensure!(!stop.load(Ordering::Relaxed), "graph load stopped");
-            Ok(())
-        },
-        workers,
-        &mut |dropped, interior| noted = Some(DroppedLines { dropped, interior }),
-    );
-    (graph, noted)
-}
-
-fn load_graph_with_workers<F: Fn() -> anyhow::Result<()>>(
-    path: &str,
-    opts: GraphLoadOpts,
-    check: F,
-    workers: usize,
-) -> anyhow::Result<Graph> {
-    load_graph_noting(path, opts, check, workers, &mut |dropped, interior| {
-        dropped_line_notice(path, dropped, interior)
-    })
-}
-
-/// `note` is given the count of dropped lines, and of those inside the file, at the point
-/// where a load that is not quiet prints its notice about them.
-fn load_graph_noting<F: Fn() -> anyhow::Result<()>>(
-    path: &str,
-    opts: GraphLoadOpts,
-    check: F,
-    workers: usize,
-    note: &mut dyn FnMut(u64, u64),
-) -> anyhow::Result<Graph> {
-    let GraphLoadOpts {
-        max_input_bytes, ..
-    } = opts;
-    let t_start = Instant::now();
-    let f = std::fs::File::open(path).with_context(|| path.to_owned())?;
-    let len = f.metadata().with_context(|| format!("stat {path}"))?.len();
-    if max_input_bytes > 0 && len > max_input_bytes {
-        anyhow::bail!(
-            "{path} is {len} bytes, over the {max_input_bytes} byte input cap; pass \
-             --max-input-bytes=N (0 = uncapped) if this is really the file you mean"
-        );
-    }
-    let mut rd = std::io::BufReader::with_capacity(1 << 20, f);
-
-    let scanned = if workers == 0 {
-        scan_rows_serial(&mut rd, path, &check)?
-    } else {
-        parallel::scan(&mut rd, path, parallel::Config::new(workers), &check)?
-    };
-    graph_from_rows(path, scanned, opts, &check, note, t_start)
+    graph_from_rows(path, read, *opts, &|| Ok(()), started)
 }
 
 /// The graph of the rows that were read. This is the second half of loading a graph, whatever
 /// its rows were read from: it says which names are defined and which are only referred to,
 /// refuses what the contract refuses, and lays the dependencies out target by target.
 ///
-/// `note` is as for [`load_graph_noting`], and `t_start` is when the load began.
+/// `t_start` is when the load began.
 fn graph_from_rows<F: Fn() -> anyhow::Result<()>>(
     path: &str,
     scanned: GraphRows,
     opts: GraphLoadOpts,
     check: &F,
-    note: &mut dyn FnMut(u64, u64),
     t_start: Instant,
 ) -> anyhow::Result<Graph> {
-    let GraphLoadOpts { quiet, .. } = opts;
     let GraphRows {
         mut it,
         mut rows,
@@ -1381,7 +1002,7 @@ fn graph_from_rows<F: Fn() -> anyhow::Result<()>>(
         bad_rows,
     } = scanned;
 
-    // Both scanners must fit the shared ID space before any ID is used.
+    // The names must fit the ID space before any ID is used.
     check_target_count(path, it.targets.len())?;
     let Some(meta) = meta else {
         anyhow::bail!("{path}: no graph header found — not a graph capture, or its head was lost");
@@ -1389,9 +1010,6 @@ fn graph_from_rows<F: Fn() -> anyhow::Result<()>>(
 
     let torn_tail = pending_drops;
     let dropped = dropped_interior + torn_tail;
-    if !quiet {
-        note(dropped, dropped_interior);
-    }
 
     let mut nt = it.targets.len();
     let mut is_key = vec![false; nt];
@@ -1446,7 +1064,7 @@ fn graph_from_rows<F: Fn() -> anyhow::Result<()>>(
         );
     }
 
-    // Scanner scratch may have interned names from ignored prefixes or an
+    // The reader of a line may have numbered names from ignored prefixes or an
     // overwritten JSON key. Only accepted target/dependency positions define
     // the graph's name universe. The ordinary path reuses the liveness marks
     // already needed above and does not rebuild either names or edges.
@@ -1549,19 +1167,8 @@ fn graph_from_rows<F: Fn() -> anyhow::Result<()>>(
     };
 
     let (targets_in_cycles, cycle_samples) = find_cycles(&pred_off, &preds, &it.targets, check)?;
-    if targets_in_cycles > 0 && !opts.repair_cycles {
-        anyhow::bail!(
-            "{path}: {targets_in_cycles} target(s) lie on a dependency cycle; a build graph is \
-             never cyclic, so the file is corrupt or two different actions share one name \
-             (first: {}); rerun with --json, --stats or --summary plus --repair-cycles to \
-             analyse anyway with the cycle edges dropped and every result marked partial; \
-             the viewer window cannot repair cycles",
-            cycle_samples.join(", ")
-        );
-    }
-
     let n_edges = preds.len();
-    Ok(Graph {
+    let graph = Graph {
         path: path.to_owned(),
         targets: it.targets,
         index: it.index,
@@ -1587,7 +1194,8 @@ fn graph_from_rows<F: Fn() -> anyhow::Result<()>>(
         targets_in_cycles,
         cycle_samples,
         load_ms: t_start.elapsed().as_millis(),
-    })
+    };
+    graph.cycles_allowed(opts.repair_cycles)
 }
 
 fn check_target_count(path: &str, n: usize) -> anyhow::Result<()> {
@@ -1598,16 +1206,6 @@ fn check_target_count(path: &str, n: usize) -> anyhow::Result<()> {
         u32::MAX - 1
     );
     Ok(())
-}
-
-pub(crate) fn dropped_line_notice(path: &str, dropped: u64, dropped_interior: u64) {
-    if dropped > 0 {
-        let torn_tail = dropped - dropped_interior;
-        eprintln!(
-            "{path}: skipped {dropped} line(s) that are not JSON ({dropped_interior} inside the \
-             file, {torn_tail} in a torn tail)"
-        );
-    }
 }
 
 // ---------------------------------------------------------------- tests
@@ -1631,40 +1229,6 @@ mod tests {
     }
 
     #[test]
-    fn input_cap_refuses_upfront_and_names_the_flag() {
-        let path = fixture("smoke-graph.jsonl");
-        let bytes = std::fs::metadata(&path)
-            .expect("should stat smoke graph")
-            .len();
-        for workers in [0, 2] {
-            let error = load_graph_with_workers(
-                &path,
-                GraphLoadOpts {
-                    max_input_bytes: 10,
-                    ..QUIET
-                },
-                || Ok(()),
-                workers,
-            )
-            .expect_err("should refuse graph larger than its cap");
-            assert!(format!("{error:#}").contains("--max-input-bytes"));
-            for max_input_bytes in [0, bytes] {
-                let graph = load_graph_with_workers(
-                    &path,
-                    GraphLoadOpts {
-                        max_input_bytes,
-                        ..QUIET
-                    },
-                    || Ok(()),
-                    workers,
-                )
-                .expect("should load an uncapped or exactly fitting graph");
-                assert_eq!(graph.n_rows, 4);
-            }
-        }
-    }
-
-    #[test]
     fn target_count_reserves_the_missing_id_sentinel() {
         check_target_count("test", u32::MAX as usize - 1)
             .expect("should accept the last supported target count");
@@ -1675,124 +1239,15 @@ mod tests {
 
     #[test]
     fn graph_names_share_allocations_with_the_lookup_index() {
-        let path = fixture("smoke-graph.jsonl");
-        for workers in [0, 2] {
-            let graph = load_graph_with_workers(&path, QUIET, || Ok(()), workers)
-                .expect("should load shared graph names");
-            for name in &graph.targets {
-                let (key, id) = graph
-                    .index
-                    .held(name.as_ref())
-                    .expect("should find every interned name in the index");
-                assert!(Arc::ptr_eq(name, key));
-                assert!(Arc::ptr_eq(name, &graph.targets[id as usize]));
-            }
+        let graph = load_graph(&fixture("smoke-graph.jsonl")).expect("should load the names");
+        for name in &graph.targets {
+            let (key, id) = graph
+                .index
+                .held(name.as_ref())
+                .expect("should find every interned name in the index");
+            assert!(Arc::ptr_eq(name, key));
+            assert!(Arc::ptr_eq(name, &graph.targets[id as usize]));
         }
-    }
-
-    #[test]
-    fn a_name_index_is_the_same_mapping_however_many_maps_hold_it() {
-        let names: Vec<Arc<str>> = (0..2000)
-            .map(|i| Arc::from(format!("cell//pkg{}:t{i} (compile)", i % 13)))
-            .collect();
-        let mut single = NameIndex::single();
-        let mut spread = NameIndex {
-            maps: (0..NameIndex::SPREAD)
-                .map(|_| FxHashMap::default())
-                .collect(),
-        };
-        assert!(single.is_empty() && spread.is_empty());
-        for (id, name) in names.iter().enumerate() {
-            single.insert(name.clone(), id as u32);
-            spread.insert(name.clone(), id as u32);
-        }
-        assert_eq!((single.len(), spread.len()), (2000, 2000));
-        assert_eq!(single, spread);
-        assert_eq!(format!("{single:?}"), format!("{spread:?}"));
-        for (id, name) in names.iter().enumerate() {
-            assert_eq!(spread.get(name), Some(id as u32));
-            let (held, held_id) = spread.held(name).expect("should hold every inserted name");
-            assert!(Arc::ptr_eq(held, name));
-            assert_eq!(held_id, id as u32);
-        }
-        assert_eq!(spread.get("cell//pkg0:never (compile)"), None);
-
-        // the odd IDs go; the even ones are halved
-        let halved = |id: u32| id.is_multiple_of(2).then_some(id / 2);
-        single.renumber(halved);
-        spread.renumber(halved);
-        assert_eq!(spread.len(), 1000);
-        assert_eq!(single, spread);
-        assert_eq!(spread.get(&names[10]), Some(5));
-        assert_eq!(spread.get(&names[11]), None);
-
-        spread.remove(&names[10]);
-        assert_eq!(spread.get(&names[10]), None);
-        assert_ne!(single, spread);
-        spread.insert(names[10].clone(), 6);
-        assert_ne!(
-            single, spread,
-            "the same names with another ID are not equal"
-        );
-    }
-
-    #[test]
-    fn the_names_of_one_map_start_their_search_all_over_its_table() {
-        use std::hash::BuildHasher as _;
-
-        // A map starts the search for a name at the low bits of its own hash of the name.
-        // Among the names that share one map, those bits have to take every value.
-        let own = fxhash::FxBuildHasher::default();
-        let mut starts = vec![[false; 32]; NameIndex::SPREAD];
-        let mut held = vec![0usize; NameIndex::SPREAD];
-        for i in 0..200_000 {
-            let name = format!(
-                "cell//some/package{}:target{i} (cxx_compile file{i}.cpp)",
-                i % 301
-            );
-            let map = NameIndex::map_among(&name, NameIndex::SPREAD);
-            starts[map][(own.hash_one(name.as_str()) & 31) as usize] = true;
-            held[map] += 1;
-        }
-        for (map, starts) in starts.iter().enumerate() {
-            assert!(
-                starts.iter().all(|&seen| seen),
-                "the names of map {map} start their search in only {} of 32 places",
-                starts.iter().filter(|&&seen| seen).count()
-            );
-        }
-        // about 781 names a map; none is left empty or holds several times its share
-        assert!(held.iter().all(|&n| (300..2000).contains(&n)), "{held:?}");
-    }
-
-    #[test]
-    fn cancellable_graph_loader_preserves_rows_indexes_and_refusals() {
-        let (path, _scratch) = crate::scratch_path("cancellable-graph.json");
-        let p = path.to_str().unwrap();
-        let cases = [
-            "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[\"b\"]}\n{\"t\":\"b\",\"d\":[]}\n",
-            "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[\"ghost\"]}\n{\"t\":",
-            "{\"graph\":{\"enc\":2}}\n{broken}\n{\"t\":\"a\",\"d\":[]}\n",
-            "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[\"a\"]}\n",
-            "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[\"ghost\"]}\n",
-            "{\"graph\":{\"enc\":2}}\n{\"graph\":{\"enc\":2}}\n",
-        ];
-        for body in cases {
-            std::fs::write(&path, body).unwrap();
-            let ordinary = load_graph_opts(p, &QUIET);
-            let cancellable = load_graph_cancellable(p, &AtomicBool::new(false));
-            match (ordinary, cancellable) {
-                (Ok(mut a), Ok(mut b)) => {
-                    a.load_ms = 0;
-                    b.load_ms = 0;
-                    assert_eq!(format!("{a:?}"), format!("{b:?}"));
-                }
-                (Err(a), Err(b)) => assert_eq!(format!("{a:#}"), format!("{b:#}")),
-                pair => panic!("loader parity failed: {pair:?}"),
-            }
-        }
-        let error = load_graph_cancellable(p, &AtomicBool::new(true)).unwrap_err();
-        assert!(error.to_string().contains("graph preload cancelled"));
     }
 
     #[test]
@@ -2000,12 +1455,6 @@ mod tests {
         }
     }
 
-    const QUIET: GraphLoadOpts = GraphLoadOpts {
-        max_input_bytes: crate::parse::DEFAULT_MAX_INPUT_BYTES,
-        quiet: true,
-        repair_cycles: false,
-    };
-
     /// `(t, deps, join)` as read from one accepted row.
     type RowRead = (Option<String>, Vec<String>, bool);
 
@@ -2039,11 +1488,11 @@ mod tests {
         Some(Some((t, deps, j)))
     }
 
-    /// The scanner agrees with serde_json on every row of a small corpus
-    /// and on every single-byte mutation of it, and a rejected row leaves
-    /// the interner as it found it.
+    /// The reader of a line reads what a `serde_json::Value` of the line holds, for every
+    /// row of a small corpus and for every single-byte mutation of it, and a rejected row
+    /// leaves the interner as it found it.
     #[test]
-    fn scanner_agrees_with_serde_json_on_mutated_rows() {
+    fn a_line_is_read_as_its_json_value_says_on_mutated_rows() {
         let bases: &[&[u8]] = &[
             br#"{"t":"w (genrule)","d":["y (rustc emit)","tset:0a1b2c3d4e5f"]}"#,
             br#"{"t":"tset:0a1b2c3d4e5f","d":["y (rustc emit)"],"j":1}"#,
@@ -2118,40 +1567,40 @@ mod tests {
         let mut n_accepted = 0;
         for b in &cases {
             let mark = it.mark();
-            let (mut dbuf, mut obuf) = (Vec::new(), Vec::new());
-            let mut t_id = None;
-            let mut j_flag = false;
-            let got = scan_object(b, &mut it, &mut dbuf, &mut obuf, &mut t_id, &mut j_flag);
+            let got = read_line(b, &mut it);
             let want = oracle(b);
             let shown = String::from_utf8_lossy(b);
             match (got, want) {
                 (Err(_), None) => {
                     it.rollback(mark);
                     assert_eq!(it.mark(), mark);
-                    assert_eq!(it.index.len(), mark, "{shown:?}");
+                    assert_eq!(it.index.ids.len(), mark, "{shown:?}");
                 }
                 (Ok(Rec::Header | Rec::Unknown), Some(None)) => {}
-                (Ok(Rec::Row | Rec::Unknown), Some(Some((t, deps, j)))) => {
+                // a record with none of the keys of a row
+                (Ok(Rec::Unknown), Some(Some((None, deps, _)))) if deps.is_empty() => {
+                    n_accepted += 1;
+                }
+                (Ok(Rec::Row(target, got_deps, join)), Some(Some((t, deps, j)))) => {
                     n_accepted += 1;
                     assert_eq!(
-                        t_id.map(|i| it.targets[i as usize].to_string()),
+                        target.map(|i| it.targets[i as usize].to_string()),
                         t,
                         "{shown:?}"
                     );
-                    let got_deps: Vec<String> = dbuf
+                    let got_deps: Vec<String> = got_deps
                         .iter()
-                        .chain(&obuf)
                         .map(|&i| it.targets[i as usize].to_string())
                         .collect();
                     assert_eq!(got_deps, deps, "{shown:?}");
-                    assert_eq!(j_flag, j, "{shown:?}");
+                    assert_eq!(join, j, "{shown:?}");
                 }
                 (got, want) => panic!(
-                    "{shown:?}: scanner {} vs serde {}",
+                    "{shown:?}: the reader {} vs serde {}",
                     match got {
                         Ok(Rec::Header) => "header",
                         Ok(Rec::Unknown) => "unknown",
-                        Ok(Rec::Row) => "row",
+                        Ok(Rec::Row(..)) => "row",
                         Err(RowErr::Malformed) => "malformed",
                         Err(RowErr::Shape) => "shape",
                     },
@@ -2165,12 +1614,79 @@ mod tests {
         assert!(n_accepted > 100, "{n_accepted}");
     }
 
+    /// The names of a graph are those of its rows' targets and dependencies, numbered in the
+    /// order the text first has them: a row is written target first, as the fixtures write
+    /// theirs. A header or footer key wins over the row keys of its line, and of a key that
+    /// is written twice the last one counts: the names of what does not count are numbered
+    /// all the same, and are not the graph's.
+    #[test]
+    fn names_are_numbered_as_the_text_has_them_and_only_those_of_rows_are_kept() {
+        let (p, _scratch) = tmp(
+            "names.json",
+            concat!(
+                r#"{"t":"before-header","d":["early"]}"#,
+                "\n",
+                r#"{"t":"header-prefix","d":["header-dep"],"graph":{"enc":2}}"#,
+                "\n",
+                r#"{"t":"late","d":["o2",3]}"#,
+                "\n",
+                r#"{"t":"a","t":"b","d":["x"],"d":["d1"],"o":["o2"],"j":1,"j":false}"#,
+                "\n",
+                r#"{"o":["o3"],"d":["early"],"t":"c"}"#,
+                "\n",
+                r#"{"t":"footer-prefix","graph_end":{},"d":["after-footer"]}"#,
+                "\n",
+                r#"{"t":"d1"}"#,
+                "\n",
+                r#"{"t":"o2"}"#,
+                "\n",
+                r#"{"t":"o3"}"#,
+                "\n",
+                r#"{"t":"early"}"#,
+                "\n",
+                r#"{"t":"late"}"#,
+                "\n",
+            ),
+        );
+        let g = load_graph(&p).unwrap();
+        // `early` was first met above the header, in a row that is dropped. `b` is met
+        // before what its row depends on, and `o3` before `c`, as their rows have them.
+        // `late` is last: the row of the wrong shape that named it first, and `o2` with
+        // it, left no name behind.
+        assert_eq!(
+            names(&g, &[0, 1, 2, 3, 4, 5, 6]),
+            ["early", "b", "d1", "o2", "o3", "c", "late"]
+        );
+        assert_eq!(g.n_targets(), 7);
+        // what `d` names comes before what `o` names, whichever is written first
+        let b = g.id("b").unwrap();
+        assert_eq!(names(&g, g.merged_deps(b)), ["d1", "o2"]);
+        assert_eq!(
+            names(&g, g.merged_deps(g.id("c").unwrap())),
+            ["early", "o3"]
+        );
+        assert!(!g.is_join[b as usize], "the last `j` counts");
+        for name in [
+            "before-header",
+            "header-prefix",
+            "header-dep",
+            "a",
+            "x",
+            "footer-prefix",
+            "after-footer",
+        ] {
+            assert!(g.id(name).is_none(), "{name}");
+        }
+        // the row above the header is as a line of a file whose head was lost
+        assert_eq!((g.dropped_lines, g.dropped_interior, g.bad_rows), (1, 1, 1));
+    }
+
     #[test]
     fn malformed_interior_row_is_counted_and_does_not_unlock_torn_tolerance() {
         let body =
             "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\" \"d\":[\"b\",]}\n{\"t\":\"b\",\"d\":[]}\n";
         let (p, _scratch) = tmp("interior.json", body);
-        let g = load_graph_opts(&p, &QUIET).unwrap();
+        let g = load_graph(&p).unwrap();
         assert_eq!(g.dropped_lines, 1);
         assert_eq!(g.dropped_interior, 1);
         assert_eq!(g.bad_rows, 0);
@@ -2182,7 +1698,7 @@ mod tests {
             "interior2.json",
             &format!("{body}{{\"t\":\"c\",\"d\":[\"tset:dead\"]}}\n"),
         );
-        let err = format!("{:#}", load_graph_opts(&p, &QUIET).unwrap_err());
+        let err = format!("{:#}", load_graph(&p).unwrap_err());
         assert!(
             err.contains("never defined") && err.contains("no torn tail"),
             "{err}"
@@ -2196,7 +1712,7 @@ mod tests {
             "{\"graph\":{\"enc\":2}}\n{\"t\":1,\"d\":[]}\n{\"t\":\"a\",\"d\":[1]}\n\
              {\"t\":\"b\",\"d\":[]}\n",
         );
-        let g = load_graph_opts(&p, &QUIET).unwrap();
+        let g = load_graph(&p).unwrap();
         assert_eq!(g.bad_rows, 2);
         assert_eq!(g.dropped_lines, 0);
         assert_eq!(g.rows.len(), 1);
@@ -2207,7 +1723,6 @@ mod tests {
     fn cyclic_graph_is_refused_by_default_and_counted_under_repair() {
         let repair = GraphLoadOpts {
             repair_cycles: true,
-            ..QUIET
         };
         let two = ["{\"t\":\"a\",\"d\":[\"b\"]}", "{\"t\":\"b\",\"d\":[\"a\"]}"];
         let self_loop = ["{\"t\":\"a\",\"d\":[\"a\"]}"];
@@ -2235,7 +1750,7 @@ mod tests {
                 }
                 let body = format!("{{\"graph\":{{\"enc\":2}}}}\n{}\n", rows.join("\n"));
                 let (p, _scratch) = tmp(&format!("cycle-{name}-{reversed}.json"), &body);
-                let err = format!("{:#}", load_graph_opts(&p, &QUIET).unwrap_err());
+                let err = format!("{:#}", load_graph(&p).unwrap_err());
                 assert!(
                     err.contains("dependency cycle")
                         && err.contains("--repair-cycles")
@@ -2246,6 +1761,11 @@ mod tests {
                 assert!(
                     !err.contains("c -> a"),
                     "{name}: a consumer is not a cycle edge"
+                );
+                // it is the graph that is said to be corrupt: a build has no file of it
+                assert!(
+                    err.contains("so the graph is corrupt") && !err.contains("file is corrupt"),
+                    "{name}: {err}"
                 );
                 let g = load_graph_opts(&p, &repair).unwrap();
                 assert_eq!(g.targets_in_cycles, n, "{name} reversed={reversed}");
@@ -2266,7 +1786,7 @@ mod tests {
             "torn.json",
             "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[\"tset:dead\"]}\n{\"t\":\"tset:de",
         );
-        let g = load_graph_opts(&p, &QUIET).unwrap();
+        let g = load_graph(&p).unwrap();
         assert_eq!(g.dropped_lines, 1);
         assert_eq!(g.dropped_interior, 0, "the drop is the torn tail");
         assert_eq!(g.undefined_joins, 1);
@@ -2389,7 +1909,6 @@ mod tests {
     fn rows_handed_over_make_the_graph_that_the_file_of_them_makes() {
         let repair = GraphLoadOpts {
             repair_cycles: true,
-            ..Default::default()
         };
         let mut refused = 0;
         for name in [

@@ -12,7 +12,7 @@ table of the checkout's recent commands.
 - **Latest invocation** opens the newest command the list has, and says which
   that is.
 - **Local log or trace file…** opens a file dialog, for an event log or a
-  trace. It starts in the checkout's log directory.
+  conversion (`.retrace`). It starts in the checkout's log directory.
 - Click a row to open that command.
 - Type in the box above the table to narrow it, by command line or Command ID.
 - The box also opens what is not in the table: paste a Command ID, a link with

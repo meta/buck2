@@ -12,10 +12,12 @@
 //! it was last used, and the removal of the ones nobody has open, one at a time or down to a
 //! size limit.
 //!
-//! A command's files are named by its Command ID: `<id>-trace.json`, `<id>-graph.json`,
-//! `<id>-execution.bin`, the `<id>-ingest-cache.json` receipt and a downloaded `<id>.pb.zst`.
-//! Its lock files (`<id>-*.lock`) are not counted and not removed: they hold nothing of the
-//! command, and a lock file that went away could be locked twice over.
+//! A command's files are named by its Command ID: its conversion, `<id>.retrace`, and a
+//! downloaded `<id>.pb.zst`. Its lock files (`<id>-*.lock`) are not counted and not removed:
+//! they hold nothing of the command, and a lock file that went away could be locked twice
+//! over. The four files that an earlier retrace kept a conversion in are of no use to this
+//! one: the local cache is cleared of them whenever its lock is taken, which the first
+//! conversion into it does.
 //!
 //! Removing a command takes its two writer locks, so that nothing a conversion or a download is
 //! writing is removed, and its viewer lock, which every window shares while it has the command
@@ -29,23 +31,20 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::fs::TryLockError;
-use std::io::BufRead as _;
-use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
-use serde::Deserialize;
-
 use super::WriterLock;
 use super::is_uuid;
+use crate::conversion::Conversion;
 
 /// The length of a Command ID, which the name of every file of a cached command starts with.
 const ID_LEN: usize = 36;
 
-/// How much of a trace is read for its header.
-const MAX_HEADER_BYTES: u64 = 4 * 1024 * 1024;
+/// What a command's conversion is called in the cache, after its Command ID.
+const CONVERSION: &str = ".retrace";
 
 /// What a command is held by: a conversion, a download, and the windows that have it on screen.
 const LOCKS: [&str; 3] = ["ingest", "download", VIEW];
@@ -79,6 +78,16 @@ impl CacheLock {
     /// file cannot be opened: there is then no directory, or nothing can be written to it, and
     /// so nothing to remove from it either.
     fn acquire(dir: &Path, patience: Option<Duration>) -> Option<Self> {
+        Self::acquire_converting(dir, patience, None)
+    }
+
+    /// [`Self::acquire`], for a retrace that is converting the command `converting`, and has
+    /// that command's lock on conversions.
+    fn acquire_converting(
+        dir: &Path,
+        patience: Option<Duration>,
+        converting: Option<&str>,
+    ) -> Option<Self> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -91,7 +100,11 @@ impl CacheLock {
         let started = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Some(Self(file)),
+                Ok(()) => {
+                    let lock = Self(file);
+                    lock.clear_out_earlier_conversions(dir, converting);
+                    return Some(lock);
+                }
                 Err(TryLockError::WouldBlock) => {
                     if patience.is_some_and(|patience| started.elapsed() >= patience) {
                         return None;
@@ -110,6 +123,83 @@ impl Drop for CacheLock {
     }
 }
 
+impl CacheLock {
+    /// Removes from the local cache what an earlier retrace kept conversions in, and says on
+    /// standard error how much that was. It is looked for whenever the cache's lock is
+    /// taken: the first time takes all of it but what a retrace has in use, which goes a
+    /// later time. A directory that was named with `--out=` is its owner's, and is left as
+    /// it is.
+    fn clear_out_earlier_conversions(&self, dir: &Path, converting: Option<&str>) {
+        if dir != super::default_out_dir() {
+            return;
+        }
+        let cleared = remove_earlier_conversions(dir, self, converting);
+        if cleared.files > 0 {
+            eprintln!(
+                "retrace: local cache: removed {} file(s) ({}) that an earlier retrace kept \
+                 conversions in; a log is converted again the next time it is opened",
+                cleared.files,
+                size(cleared.bytes)
+            );
+        }
+    }
+}
+
+/// Removes from the cache at `dir` the files that an earlier retrace kept conversions in:
+/// no retrace of today reads them. The files of a command that a retrace has on screen, or
+/// is writing, stay, and are counted as left: there is no telling an earlier retrace, which
+/// reads them, from this one. The caller's own lock on the conversions of the command
+/// `converting` is no such use.
+fn remove_earlier_conversions(dir: &Path, _cache: &CacheLock, converting: Option<&str>) -> Freed {
+    let mut earlier: BTreeMap<String, Vec<CacheFile>> = BTreeMap::new();
+    for file in files(dir, |_| true) {
+        if super::EARLIER_NAMES.contains(&file.rest.as_str()) {
+            earlier.entry(file.id.clone()).or_default().push(file);
+        }
+    }
+    let mut freed = Freed::default();
+    for (id, files) in earlier {
+        let mine = converting.is_some_and(|mine| mine.eq_ignore_ascii_case(&id));
+        let held: Option<Vec<WriterLock>> = LOCKS
+            .iter()
+            .filter(|purpose| !(mine && **purpose == LOCKS[0]))
+            .map(|purpose| WriterLock::try_acquire(dir, &id, purpose))
+            .collect();
+        if held.is_none() {
+            freed.left += files.iter().map(|file| file.bytes).sum::<u64>();
+            continue;
+        }
+        for file in files {
+            match std::fs::remove_file(dir.join(&file.name)) {
+                Ok(()) => {
+                    freed.bytes += file.bytes;
+                    freed.files += 1;
+                }
+                // a file that is gone already takes no room
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => freed.left += file.bytes,
+            }
+        }
+    }
+    freed
+}
+
+/// For a conversion of the command `id` into `dir` that has published its file, still has
+/// the command's lock on conversions, and has taken no hold on the command yet. This is
+/// when the local cache is cleared of what an earlier retrace kept conversions in, with
+/// this command's own: once the command is held to be shown, its earlier files would be
+/// taken for files in use.
+pub(super) fn settle_earlier_conversions(dir: &Path, id: &str, _converting: &WriterLock) {
+    // the lock file of a cache is not made in a directory that is somebody's own
+    if dir == super::default_out_dir() {
+        drop(CacheLock::acquire_converting(
+            dir,
+            Some(TRIM_PATIENCE),
+            Some(id),
+        ));
+    }
+}
+
 /// What the cache holds of one command.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -119,8 +209,8 @@ pub struct Entry {
     pub bytes: u64,
     /// When it was last converted, downloaded or opened.
     pub last_used: Option<SystemTime>,
-    /// Its command line, program name first, from the header of its trace. Empty when it has
-    /// no trace, or the header does not say.
+    /// Its command line, program name first, from the note of its conversion. Empty when it
+    /// has no conversion, or the note does not say.
     pub args: Vec<String>,
     /// Whether a retrace has it on screen, or is converting or downloading it. Such a command
     /// is not removed.
@@ -318,11 +408,11 @@ fn files(dir: &Path, wanted: impl Fn(&str) -> bool) -> Vec<CacheFile> {
 
 /// The commands in the cache at `dir`, in the order of their IDs, as far as the directory alone
 /// tells: no command lines, and nothing about who has a command open. With them, the names of
-/// their traces, by Command ID.
+/// their conversions, by Command ID.
 fn scan(dir: &Path) -> (Vec<Entry>, BTreeMap<String, String>) {
     let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
     let mut opened: BTreeMap<String, Option<SystemTime>> = BTreeMap::new();
-    let mut traces: BTreeMap<String, String> = BTreeMap::new();
+    let mut conversions: BTreeMap<String, String> = BTreeMap::new();
     for file in files(dir, |_| true) {
         if is_data(&file.rest) {
             let entry = entries.entry(file.id.clone()).or_insert_with(|| Entry {
@@ -334,8 +424,8 @@ fn scan(dir: &Path) -> (Vec<Entry>, BTreeMap<String, String>) {
             });
             entry.bytes += file.bytes;
             entry.last_used = entry.last_used.max(file.modified);
-            if file.rest == "-trace.json" {
-                traces.insert(file.id, file.name);
+            if file.rest == CONVERSION {
+                conversions.insert(file.id, file.name);
             }
         } else if file.rest == format!("-{VIEW}.lock") && file.bytes > 0 {
             // marked by a retrace that had a hold on the command: see `VIEW`
@@ -351,7 +441,7 @@ fn scan(dir: &Path) -> (Vec<Entry>, BTreeMap<String, String>) {
             entry
         })
         .collect();
-    (entries, traces)
+    (entries, conversions)
 }
 
 /// The commands in the cache at `dir`, in the order of their IDs. This waits for any retrace
@@ -360,9 +450,9 @@ pub fn list(dir: &Path) -> Vec<Entry> {
     // The lock comes first: what is listed is what is there once a retrace that was removing
     // has finished, not what was there before the wait for it.
     let lock = CacheLock::acquire(dir, None);
-    let (mut entries, traces) = scan(dir);
+    let (mut entries, conversions) = scan(dir);
     for entry in &mut entries {
-        entry.args = traces
+        entry.args = conversions
             .get(&entry.id)
             .map(|name| command_line(&dir.join(name)))
             .unwrap_or_default();
@@ -377,28 +467,10 @@ pub fn list(dir: &Path) -> Vec<Entry> {
     entries
 }
 
-/// The command line in the header of the trace at `path`. Empty if there is no reading it.
+/// The command line in the note of the conversion at `path`, whichever version of the
+/// converter made it. Empty if there is no reading it.
 fn command_line(path: &Path) -> Vec<String> {
-    #[derive(Deserialize)]
-    struct Header {
-        args: HeaderArgs,
-    }
-    #[derive(Deserialize)]
-    struct HeaderArgs {
-        #[serde(default)]
-        argv: Vec<String>,
-    }
-    let read = || -> Option<Vec<String>> {
-        let mut reader = std::io::BufReader::new(File::open(path).ok()?.take(MAX_HEADER_BYTES));
-        let mut line = String::new();
-        reader.read_line(&mut line).ok()?;
-        (line.trim() == "[").then_some(())?;
-        line.clear();
-        reader.read_line(&mut line).ok()?;
-        let header: Header = serde_json::from_str(line.trim().trim_end_matches(',')).ok()?;
-        Some(header.args.argv)
-    };
-    read().unwrap_or_default()
+    Conversion::note_at(path).map_or_else(|_| Vec::new(), |note| note.command_line)
 }
 
 /// Whether a retrace holds any of the locks of command `id`. Finding out takes each of them
@@ -453,13 +525,9 @@ fn remove_under(dir: &Path, id: &str, _cache: &CacheLock) -> Option<Freed> {
         WriterLock::try_acquire(dir, &id, LOCKS[1])?,
         WriterLock::try_acquire(dir, &id, LOCKS[2])?,
     ];
-    let mut data: Vec<CacheFile> = files(dir, |file_id| file_id == id)
+    let data = files(dir, |file_id| file_id == id)
         .into_iter()
-        .filter(|file| is_data(&file.rest))
-        .collect();
-    // The receipt goes first: what a removal that was cut short leaves behind is then a command
-    // to convert again, not one to trust.
-    data.sort_by_key(|file| file.rest != "-ingest-cache.json");
+        .filter(|file| is_data(&file.rest));
     let mut freed = Freed::default();
     for file in data {
         match std::fs::remove_file(dir.join(&file.name)) {
@@ -533,34 +601,34 @@ fn trim_with(
     removed
 }
 
-/// The Command ID of the cached command whose trace is at `trace`, if `trace` is a trace of the
-/// cache at `cache`. The trace is the cache's by whatever path it is named: a relative one, or
-/// one through a symbolic link. A window that showed such a trace without a hold would have it
-/// removed from under it.
-fn cached_id_in(trace: &Path, cache: &Path) -> Option<String> {
+/// The Command ID of the cached command whose conversion is at `file`, if `file` is a
+/// conversion of the cache at `cache`. The file is the cache's by whatever path it is named: a
+/// relative one, or one through a symbolic link. A window that showed such a conversion
+/// without a hold would have it removed from under it.
+fn cached_id_in(file: &Path, cache: &Path) -> Option<String> {
     // where the file really is; a path that cannot be followed is taken as it is written
-    let real = trace.canonicalize().unwrap_or_else(|_| trace.to_path_buf());
+    let real = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
     let (id, rest) = split(real.file_name()?.to_str()?)?;
     let dir = real.parent()?;
     let in_cache = dir == cache || cache.canonicalize().is_ok_and(|cache| dir == cache);
-    (rest == "-trace.json" && in_cache).then_some(id)
+    (rest == CONVERSION && in_cache).then_some(id)
 }
 
-/// Brings the local cache back under `limit` bytes after the command whose trace is at `trace`
-/// was opened into it, by removing the least recently used of its other commands. Does nothing
-/// when `trace` is not in the local cache: a directory named with `--out=` is its owner's to
-/// look after. `None` when there is nothing to say: the cache is under its limit, and nothing
-/// was removed or refused to be; or another retrace has the cache for longer than an open
-/// waits.
-pub fn keep_under(limit: u64, trace: &Path) -> Option<Removed> {
-    keep_under_in(limit, trace, &super::default_out_dir(), TRIM_PATIENCE)
+/// Brings the local cache back under `limit` bytes after the command whose conversion is at
+/// `file` was opened into it, by removing the least recently used of its other commands. Does
+/// nothing when `file` is not in the local cache: a directory named with `--out=` is its
+/// owner's to look after. `None` when there is nothing to say: the cache is under its limit,
+/// and nothing was removed or refused to be; or another retrace has the cache for longer than
+/// an open waits.
+pub fn keep_under(limit: u64, file: &Path) -> Option<Removed> {
+    keep_under_in(limit, file, &super::default_out_dir(), TRIM_PATIENCE)
 }
 
 /// [`keep_under`], for the cache at `cache`, waiting for its lock for as long as `patience`.
 /// Opening a command is not held up by a retrace that is busy removing from the cache: the
 /// limit is then left alone, and `None` comes back.
-fn keep_under_in(limit: u64, trace: &Path, cache: &Path, patience: Duration) -> Option<Removed> {
-    let id = cached_id_in(trace, cache)?;
+fn keep_under_in(limit: u64, file: &Path, cache: &Path, patience: Duration) -> Option<Removed> {
+    let id = cached_id_in(file, cache)?;
     let lock = CacheLock::acquire(cache, Some(patience))?;
     let removed = trim_with(cache, Some(limit), &[&id], |dir, id| {
         remove_under(dir, id, &lock)
@@ -576,22 +644,24 @@ fn keep_under_in(limit: u64, trace: &Path, cache: &Path, patience: Duration) -> 
 pub struct Viewing(File);
 
 impl Viewing {
-    /// Holds the command whose trace is at `trace`, when that is a command of the local cache.
-    pub fn of_trace(trace: &Path) -> Option<Self> {
-        Self::of_trace_in(trace, &super::default_out_dir())
+    /// Holds the command whose conversion is at `file`, when that is a command of the local
+    /// cache.
+    pub fn of_conversion(file: &Path) -> Option<Self> {
+        Self::of_conversion_in(file, &super::default_out_dir())
     }
 
-    /// [`Self::of_trace`], for the cache at `cache`.
-    fn of_trace_in(trace: &Path, cache: &Path) -> Option<Self> {
-        let id = cached_id_in(trace, cache)?;
-        // a trace that is not there has nothing to hold, and is no reason to make a lock file
-        if !trace.exists() {
+    /// [`Self::of_conversion`], for the cache at `cache`.
+    fn of_conversion_in(file: &Path, cache: &Path) -> Option<Self> {
+        let id = cached_id_in(file, cache)?;
+        // a conversion that is not there has nothing to hold, and is no reason to make a lock
+        // file
+        if !file.exists() {
             return None;
         }
         let held = Self::hold(cache, &id)?;
-        // A trace opened by its path has had no lock on it until now: a removal that had the
-        // command's locks a moment ago has taken the trace with it.
-        trace.exists().then_some(held)
+        // A conversion opened by its path has had no lock on it until now: a removal that had
+        // the command's locks a moment ago has taken the file with it.
+        file.exists().then_some(held)
     }
 
     /// Holds command `id` of the cache at `dir`. Opening a command counts as using it.
@@ -657,10 +727,7 @@ mod tests {
 
     /// A command of `bytes` bytes in all, last used `age` seconds ago.
     fn command(dir: &Path, id: &str, bytes: usize, age: u64) {
-        file(dir, &format!("{id}-trace.json"), bytes - 30, age + 5);
-        file(dir, &format!("{id}-graph.json"), 10, age + 5);
-        file(dir, &format!("{id}-execution.bin"), 10, age + 5);
-        file(dir, &format!("{id}-ingest-cache.json"), 10, age);
+        file(dir, &format!("{id}.retrace"), bytes, age);
         file(dir, &format!("{id}-ingest.lock"), 0, age);
     }
 
@@ -785,9 +852,9 @@ mod tests {
         file(&dir, &format!("{TEST}.pb.zst"), 250, 90);
         // none of these is part of a command
         file(&dir, &format!("{QUERY}-ingest.lock"), 0, 10);
-        file(&dir, &format!("{QUERY}-trace.json.1234.partial"), 400, 10);
+        file(&dir, &format!("{QUERY}.retrace.1234.partial"), 400, 10);
         file(&dir, "notes.txt", 7, 10);
-        std::fs::create_dir(dir.join(format!("{QUERY}-trace.json"))).unwrap();
+        std::fs::create_dir(dir.join(format!("{QUERY}.retrace"))).unwrap();
 
         let listed = list(&dir);
         assert_eq!(
@@ -815,20 +882,85 @@ mod tests {
     }
 
     #[test]
-    fn a_commands_line_comes_from_the_header_of_its_trace() {
+    fn what_an_earlier_retrace_kept_conversions_in_goes_unless_its_command_is_in_use() {
         let (dir, _scratch) = crate::scratch_dir();
-        let trace = |id: &str, text: &str| {
-            std::fs::write(dir.join(format!("{id}-trace.json")), text).unwrap();
+        // Three commands as an earlier retrace kept them, each with the log it downloaded,
+        // and the conversion that this retrace has made of the third.
+        let earlier = [
+            "-trace.json",
+            "-graph.json",
+            "-execution.bin",
+            "-ingest-cache.json",
+        ];
+        for id in [BUILD, TEST, QUERY] {
+            for name in earlier {
+                file(&dir, &format!("{id}{name}"), 250, 3600);
+            }
+            file(&dir, &format!("{id}.pb.zst"), 50, 3600);
+        }
+        command(&dir, QUERY, 500, 60);
+        // named as a trace and for no command
+        file(&dir, "notes-trace.json", 7, 10);
+        let has = |id: &str| {
+            earlier
+                .iter()
+                .filter(|name| dir.join(format!("{id}{name}")).exists())
+                .count()
         };
-        trace(
-            BUILD,
-            "[\n{\"args\":{\"argv\":[\"buck2\",\"build\",\"fbcode//demo:lib\"],\"run\":\"x\"},\"name\":\"run_start\"},\n{\"name\":\"later\"}\n]\n",
+        let cleared = |files, left| Freed {
+            bytes: 250 * files as u64,
+            files,
+            left,
+        };
+
+        // A directory that is not the local cache is its owner's: taking its lock leaves it
+        // as it is.
+        let lock = CacheLock::acquire(&dir, None).expect("should lock");
+        assert_eq!((has(BUILD), has(TEST), has(QUERY)), (4, 4, 4));
+
+        // A window of the earlier retrace still has one of the three on screen, and this
+        // retrace is converting another.
+        let on_screen = Viewing::hold(&dir, TEST).expect("should hold the command");
+        let converting = WriterLock::try_acquire(&dir, QUERY, "ingest").expect("should lock");
+        assert_eq!(
+            remove_earlier_conversions(&dir, &lock, None),
+            cleared(4, 2000)
         );
-        trace(
-            TEST,
-            "[\n{\"args\":{\"run\":\"x\"},\"name\":\"run_start\"}\n]\n",
+        assert_eq!((has(BUILD), has(TEST), has(QUERY)), (0, 4, 4));
+        // the conversion's own lock is no use of what it has just replaced
+        let mine = QUERY.to_ascii_uppercase();
+        assert_eq!(
+            remove_earlier_conversions(&dir, &lock, Some(&mine)),
+            cleared(4, 1000)
         );
-        trace(QUERY, "not a trace");
+        assert_eq!((has(TEST), has(QUERY)), (4, 0));
+        drop(converting);
+        drop(on_screen);
+        assert_eq!(remove_earlier_conversions(&dir, &lock, None), cleared(4, 0));
+        assert_eq!(remove_earlier_conversions(&dir, &lock, None), cleared(0, 0));
+        drop(lock);
+
+        // what is left: the logs, today's conversion, and the file that is no command's
+        assert_eq!(ids(&dir), [QUERY, BUILD, TEST]);
+        let bytes: Vec<u64> = list(&dir).iter().map(|entry| entry.bytes).collect();
+        assert_eq!(bytes, [550, 50, 50]);
+        assert!(dir.join("notes-trace.json").exists());
+        // And the locks of each command, as where a command is removed: also of the two
+        // that have no conversion of today.
+        for id in [BUILD, TEST, QUERY] {
+            let locks = LOCKS.map(|purpose| dir.join(format!("{id}-{purpose}.lock")).is_file());
+            assert_eq!(locks, [true; 3], "{id}");
+        }
+    }
+
+    #[test]
+    fn a_commands_line_comes_from_the_note_of_its_conversion() {
+        use crate::ingest::testlog::conversion_file;
+
+        let (dir, _scratch) = crate::scratch_dir();
+        conversion_file(&dir, BUILD, &["buck2", "build", "fbcode//demo:lib"], 0);
+        conversion_file(&dir, TEST, &[], 0);
+        std::fs::write(dir.join(format!("{QUERY}.retrace")), "not a conversion").unwrap();
         let listed = list(&dir);
         let args = |id: &str| -> Vec<String> {
             listed
@@ -839,8 +971,8 @@ mod tests {
                 .clone()
         };
         assert_eq!(args(BUILD), ["buck2", "build", "fbcode//demo:lib"]);
-        assert!(args(TEST).is_empty(), "a header with no command line");
-        assert!(args(QUERY).is_empty(), "a file that is not a trace");
+        assert!(args(TEST).is_empty(), "a note with no command line");
+        assert!(args(QUERY).is_empty(), "a file that is not a conversion");
     }
 
     #[test]
@@ -851,7 +983,7 @@ mod tests {
         file(&dir, &format!("{BUILD}.pb.zst"), 250, 3600);
         file(&dir, "notes.txt", 7, 10);
 
-        assert_eq!(remove(&dir, BUILD), freed(1250, 5));
+        assert_eq!(remove(&dir, BUILD), freed(1250, 2));
         assert_eq!(ids(&dir), [TEST]);
         let mut left: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -900,7 +1032,7 @@ mod tests {
         assert_eq!(remove(&dir, BUILD), None, "the second window still has it");
         drop(again);
         assert!(!in_use(BUILD));
-        assert_eq!(remove(&dir, BUILD), freed(1000, 4));
+        assert_eq!(remove(&dir, BUILD), freed(1000, 1));
     }
 
     #[test]
@@ -935,7 +1067,7 @@ mod tests {
         assert!(list(&dir)[0].in_use);
         assert_eq!(remove(&dir, BUILD), None);
         drop(converting);
-        assert_eq!(remove(&dir, BUILD), freed(1000, 4));
+        assert_eq!(remove(&dir, BUILD), freed(1000, 1));
     }
 
     #[test]
@@ -1015,7 +1147,7 @@ mod tests {
         // it: a person, or another program, has removed them.
         let removed = trim_with(&dir, Some(800), &[], |dir, id| {
             if id == BUILD {
-                assert_eq!(remove(dir, BUILD), freed(1000, 4), "the other removal");
+                assert_eq!(remove(dir, BUILD), freed(1000, 1), "the other removal");
             }
             remove(dir, id)
         });
@@ -1041,13 +1173,13 @@ mod tests {
         let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         command(&dir, TEST, 500, 60);
-        let trace = dir.join(format!("{TEST}-trace.json"));
+        let trace = dir.join(format!("{TEST}.retrace"));
         assert_eq!(
             keep_under(1, &trace),
             None,
             "a directory that is not the local cache is not trimmed"
         );
-        assert!(Viewing::of_trace(&trace).is_none());
+        assert!(Viewing::of_conversion(&trace).is_none());
         assert_eq!(ids(&dir).len(), 2);
         assert!(
             !dir.join(format!("{TEST}-view.lock")).exists(),
@@ -1056,12 +1188,9 @@ mod tests {
 
         let cached = super::super::default_out_dir();
         let cached_id = |name: String| cached_id_in(&cached.join(name), &cached);
-        assert_eq!(
-            cached_id(format!("{TEST}-trace.json")).as_deref(),
-            Some(TEST)
-        );
-        assert_eq!(cached_id(format!("{TEST}-graph.json")), None);
-        assert_eq!(cached_id("build-trace.json".to_owned()), None);
+        assert_eq!(cached_id(format!("{TEST}.retrace")).as_deref(), Some(TEST));
+        assert_eq!(cached_id(format!("{TEST}.pb.zst")), None);
+        assert_eq!(cached_id("build.retrace".to_owned()), None);
     }
 
     #[test]
@@ -1091,8 +1220,8 @@ mod tests {
         let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3 * 3600);
         // a newer command whose files were emptied by something else
-        file(&dir, &format!("{QUERY}-trace.json"), 0, 3600);
-        file(&dir, &format!("{QUERY}-graph.json"), 0, 3600);
+        file(&dir, &format!("{QUERY}.retrace"), 0, 3600);
+        file(&dir, &format!("{QUERY}.pb.zst"), 0, 3600);
         assert_eq!(
             remove_all(&dir),
             Removed {
@@ -1126,7 +1255,7 @@ mod tests {
         let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         command(&dir, TEST, 500, 60);
-        let opened = dir.join(format!("{TEST}-trace.json"));
+        let opened = dir.join(format!("{TEST}.retrace"));
         let patience = Duration::from_millis(50);
         // the other command is open in a window, so nothing can be removed
         let on_screen = Viewing::hold(&dir, BUILD).expect("should hold the command");
@@ -1210,12 +1339,12 @@ mod tests {
         });
         // long enough for a trim that did not wait to have removed what it wanted
         std::thread::sleep(Duration::from_millis(200));
-        let has = |id: &str| dir.join(format!("{id}-trace.json")).exists();
+        let has = |id: &str| dir.join(format!("{id}.retrace")).exists();
         assert!(
             has(BUILD) && has(TEST) && has(QUERY),
             "a trim should remove nothing while another retrace has the cache"
         );
-        assert_eq!(remove_under(&dir, BUILD, &other), freed(1000, 4));
+        assert_eq!(remove_under(&dir, BUILD, &other), freed(1000, 1));
         drop(other);
 
         let removed = waiting.join().expect("should finish");
@@ -1249,7 +1378,7 @@ mod tests {
              retrace that is removing"
         );
         // What that retrace removes while the listing waits is not in the listing.
-        assert_eq!(remove_under(&dir, TEST, &other), freed(500, 4));
+        assert_eq!(remove_under(&dir, TEST, &other), freed(500, 1));
         drop(other);
         let entries = listing
             .recv_timeout(Duration::from_secs(60))
@@ -1269,7 +1398,7 @@ mod tests {
         let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         command(&dir, TEST, 500, 60);
-        let opened = dir.join(format!("{TEST}-trace.json"));
+        let opened = dir.join(format!("{TEST}.retrace"));
         let patience = Duration::from_millis(50);
 
         let other = CacheLock::acquire(&dir, None).expect("should lock");
@@ -1280,7 +1409,7 @@ mod tests {
             "opening a command should not wait for as long as another retrace has the cache"
         );
         // not through a listing: that would wait for the lock this test has
-        let has = |id: &str| dir.join(format!("{id}-trace.json")).exists();
+        let has = |id: &str| dir.join(format!("{id}.retrace")).exists();
         assert!(has(BUILD) && has(TEST), "and nothing is removed meanwhile");
         drop(other);
 
@@ -1303,7 +1432,7 @@ mod tests {
         let cache_dir = dir.join("cache");
         std::fs::create_dir_all(cache_dir.join("sub")).unwrap();
         command(&cache_dir, BUILD, 1000, 3600);
-        let name = format!("{BUILD}-trace.json");
+        let name = format!("{BUILD}.retrace");
         let known = |trace: PathBuf| cached_id_in(&trace, &cache_dir);
 
         assert_eq!(known(cache_dir.join(&name)).as_deref(), Some(BUILD));
@@ -1336,26 +1465,26 @@ mod tests {
         // a trace with the right kind of name that is somewhere else
         std::fs::copy(cache_dir.join(&name), cache_dir.join("sub").join(&name)).unwrap();
         assert_eq!(known(cache_dir.join("sub").join(&name)), None);
-        assert_eq!(known(cache_dir.join(format!("{BUILD}-graph.json"))), None);
+        assert_eq!(known(cache_dir.join(format!("{BUILD}.pb.zst"))), None);
     }
 
     #[test]
     fn a_trace_is_held_by_its_path_only_while_it_is_there() {
         let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
-        let trace = dir.join(format!("{BUILD}-trace.json"));
-        let held = Viewing::of_trace_in(&trace, &dir).expect("should hold the command");
+        let trace = dir.join(format!("{BUILD}.retrace"));
+        let held = Viewing::of_conversion_in(&trace, &dir).expect("should hold the command");
         assert_eq!(remove(&dir, BUILD), None, "the command is held");
         drop(held);
 
         // a trace that is not there: no hold, and no lock file made for it
-        let missing = dir.join(format!("{TEST}-trace.json"));
-        assert!(Viewing::of_trace_in(&missing, &dir).is_none());
+        let missing = dir.join(format!("{TEST}.retrace"));
+        assert!(Viewing::of_conversion_in(&missing, &dir).is_none());
         assert!(!dir.join(format!("{TEST}-view.lock")).exists());
 
         // a trace that was removed a moment ago is not held either
-        assert_eq!(remove(&dir, BUILD), freed(1000, 4));
-        assert!(Viewing::of_trace_in(&trace, &dir).is_none());
+        assert_eq!(remove(&dir, BUILD), freed(1000, 1));
+        assert!(Viewing::of_conversion_in(&trace, &dir).is_none());
     }
 
     #[cfg(unix)]

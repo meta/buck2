@@ -642,13 +642,11 @@ mod tests {
     }
 
     /// A graph whose reading or joining stops says so in plain words, where the window says
-    /// why it has no graph. A graph that was given and cannot be used is not said to be
-    /// unreadable: it may have been read whole, and be another build's.
+    /// why it has no graph.
     #[test]
     fn a_graph_that_fails_is_told_of_in_plain_words() {
-        let fails = |joining: bool, given: bool| {
+        let fails = |joining: bool| {
             let mut app = without_a_graph(None);
-            app.graph_explicit = given;
             if joining {
                 app.gstate = GState::Building(Worker::channel().1);
             } else {
@@ -665,25 +663,16 @@ mod tests {
                 "joining the graph to the actions stopped before it was done",
             ),
         ] {
-            let beside = fails(joining, false);
+            let why = fails(joining);
             assert!(
-                beside.starts_with(&format!(
+                why.starts_with(&format!(
                     "Retrace has no dependency graph for this build (ignoring the graph beside \
                      this trace: {stopped}; "
                 )),
-                "{beside}"
+                "{why}"
             );
-            let given = fails(joining, true);
-            assert!(
-                given.starts_with(&format!(
-                    "Retrace could not use the dependency graph ({stopped}; "
-                )),
-                "{given}"
-            );
-            for why in [beside, given] {
-                for jargon in ["worker", "stderr", "DAG", "stitch", "without"] {
-                    assert!(!why.contains(jargon), "{jargon}: {why}");
-                }
+            for jargon in ["worker", "stderr", "DAG", "stitch", "without"] {
+                assert!(!why.contains(jargon), "{jargon}: {why}");
             }
         }
     }

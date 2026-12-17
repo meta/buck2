@@ -10,13 +10,12 @@
 
 //! Lazy, generation-bound command and output evidence. Large log strings are
 //! written once during ordered ingestion, never retained in the action graph.
-//! References in the trace address a sibling file, not paths supplied by logs.
+//! References in the trace address the store of its conversion file, not paths
+//! supplied by logs.
 
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::BufWriter;
-use std::io::Read as _;
-use std::io::Seek as _;
 use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt as _;
@@ -27,7 +26,6 @@ use std::os::unix::fs::OpenOptionsExt as _;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt as _;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -35,7 +33,8 @@ use serde::Serialize;
 
 use crate::types::Trace;
 
-const HEADER_BYTES: u64 = 512;
+/// How long the header of a store is: a writer leaves this much room for it.
+pub(crate) const HEADER_BYTES: u64 = 512;
 pub const PREVIEW_BYTES: usize = 64 * 1024;
 const METADATA_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RECORDS: usize = 32_768;
@@ -210,16 +209,6 @@ struct Header {
     store: StoreInfo,
 }
 
-pub fn store_path(directory: &Path, run: &str) -> anyhow::Result<PathBuf> {
-    let valid = run.len() == 36
-        && run.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        });
-    anyhow::ensure!(valid, "invalid execution-details build UUID");
-    Ok(directory.join(format!("{run}-execution.bin")))
-}
-
 /// Created beside its publication destination by ingest::Staged. Dropping
 /// that staging guard, rather than this writer, owns unsuccessful cleanup.
 pub struct DetailWriter {
@@ -230,12 +219,11 @@ pub struct DetailWriter {
 }
 
 impl DetailWriter {
-    pub fn create(path: &Path) -> anyhow::Result<Self> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut writer = BufWriter::with_capacity(1024 * 1024, options.open(path)?);
+    /// The writer of a store that is a part of a larger file: the store starts where `file`
+    /// writes next. The file's owner writes the store's [`header`] there once the store is
+    /// whole.
+    pub fn in_part(file: File) -> anyhow::Result<Self> {
+        let mut writer = BufWriter::with_capacity(1024 * 1024, file);
         writer.write_all(&[b' '; HEADER_BYTES as usize])?;
         Ok(Self {
             writer,
@@ -297,9 +285,9 @@ impl std::io::Write for DetailWriter {
     }
 }
 
-/// Writes the header, which says whose store this is: the run and the conversion's stamp,
-/// as the trace beside it has them. The body was written first, after room for the header.
-pub fn stamp(path: &Path, run: &str, capture: &str, info: &StoreInfo) -> anyhow::Result<()> {
+/// The header of a store, which says whose store it is: the run and the conversion's stamp,
+/// as the trace's rows have them. It is as long as the room a writer leaves for it.
+pub fn header(run: &str, capture: &str, info: &StoreInfo) -> anyhow::Result<Vec<u8>> {
     let header = Header {
         schema: *HEADER_SCHEMAS.end(),
         run: run.to_owned(),
@@ -313,6 +301,16 @@ pub fn stamp(path: &Path, run: &str, capture: &str, info: &StoreInfo) -> anyhow:
     );
     raw.resize(HEADER_BYTES as usize, b' ');
     raw[HEADER_BYTES as usize - 1] = b'\n';
+    Ok(raw)
+}
+
+/// Writes the [`header`] of a store that is the whole of the file at `path`, for a test of
+/// the store. The body was written first, after room for the header.
+#[cfg(test)]
+pub(crate) fn stamp(path: &Path, run: &str, capture: &str, info: &StoreInfo) -> anyhow::Result<()> {
+    use std::io::Seek as _;
+
+    let raw = header(run, capture, info)?;
     let mut file = OpenOptions::new().write(true).open(path)?;
     anyhow::ensure!(
         file.metadata()?.len() == info.bytes,
@@ -349,6 +347,10 @@ impl Stamp {
 pub struct DetailReader {
     file: Arc<File>,
     stamp: Stamp,
+    /// Where the store starts in `file`, and how long it is: a store in a file of its own
+    /// is all of the file.
+    at: u64,
+    bytes: u64,
 }
 
 #[derive(Debug)]
@@ -359,16 +361,45 @@ pub struct TextPreview {
 }
 
 impl DetailReader {
-    pub fn open(path: &Path, run: &str, capture: &str, info: &StoreInfo) -> anyhow::Result<Self> {
-        let mut file = File::open(path)?;
+    /// Opens a store that is the whole of the file at `path`, for a test of the store: the
+    /// store of a build is a part of its conversion file.
+    #[cfg(test)]
+    pub(crate) fn open(
+        path: &Path,
+        run: &str,
+        capture: &str,
+        info: &StoreInfo,
+    ) -> anyhow::Result<Self> {
+        let file = File::open(path)?;
+        let bytes = file.metadata()?.len();
+        Self::open_part(file, (0, bytes), run, capture, info)
+    }
+
+    /// Opens a store that is a part of `file`: the `bytes` bytes that start `at` bytes into
+    /// it. References count from where the store starts.
+    pub fn open_part(
+        file: File,
+        (at, bytes): (u64, u64),
+        run: &str,
+        capture: &str,
+        info: &StoreInfo,
+    ) -> anyhow::Result<Self> {
         let stamp = Stamp::read(&file)?;
         anyhow::ensure!(
-            stamp.bytes == info.bytes && stamp.bytes >= HEADER_BYTES,
+            bytes == info.bytes
+                && bytes >= HEADER_BYTES
+                && at.checked_add(bytes).is_some_and(|end| end <= stamp.bytes),
             "execution-details length mismatch; regenerate the conversion"
         );
-        let mut bytes = [0; HEADER_BYTES as usize];
-        file.read_exact(&mut bytes)?;
-        let header: Header = serde_json::from_slice(&bytes)?;
+        let out = Self {
+            file: Arc::new(file),
+            stamp,
+            at,
+            bytes,
+        };
+        let mut raw = [0; HEADER_BYTES as usize];
+        out.read_at(0, &mut raw)?;
+        let header: Header = serde_json::from_slice(&raw)?;
         anyhow::ensure!(
             HEADER_SCHEMAS.contains(&header.schema)
                 && header.run == run
@@ -376,10 +407,6 @@ impl DetailReader {
                 && header.store == *info,
             "execution details belong to a different capture; reopen or regenerate the conversion"
         );
-        let out = Self {
-            file: Arc::new(file),
-            stamp,
-        };
         out.validate()?;
         Ok(out)
     }
@@ -399,7 +426,7 @@ impl DetailReader {
                 && reference
                     .offset
                     .checked_add(reference.len)
-                    .is_some_and(|end| end <= self.stamp.bytes),
+                    .is_some_and(|end| end <= self.bytes),
             "execution-details reference is out of bounds"
         );
         Ok(())
@@ -408,9 +435,9 @@ impl DetailReader {
     fn read_at(&self, mut offset: u64, mut bytes: &mut [u8]) -> anyhow::Result<()> {
         while !bytes.is_empty() {
             #[cfg(unix)]
-            let n = self.file.read_at(bytes, offset)?;
+            let n = self.file.read_at(bytes, self.at + offset)?;
             #[cfg(windows)]
-            let n = self.file.seek_read(bytes, offset)?;
+            let n = self.file.seek_read(bytes, self.at + offset)?;
             anyhow::ensure!(n != 0, "execution details ended during a read");
             offset += n as u64;
             bytes = &mut bytes[n..];
@@ -618,17 +645,21 @@ pub fn load(trace: &Trace, record: &serde_json::Value) -> anyhow::Result<Option<
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("execution capture stamp missing"))?;
     trace.validate_source()?;
-    let path = store_path(
-        Path::new(&trace.path).parent().unwrap_or(Path::new(".")),
-        run,
-    )?;
-    let loaded = DetailReader::open(&path, run, capture, store)?.action(reference, span)?;
+    // the store is a part of the file that the rows are a part of
+    let file = trace
+        .conversion()
+        .ok_or_else(|| anyhow::anyhow!("execution details are kept in a conversion file"))?;
+    let reader = file.store_of(run, capture, store)?;
+    let loaded = reader.action(reference, span)?;
     trace.validate_source()?;
     Ok(Some(loaded))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Seek as _;
+    use std::path::PathBuf;
+
     use super::*;
 
     const RUN: &str = "06331c48-75f3-446b-8874-dc0769ab836b";
@@ -639,7 +670,7 @@ mod tests {
     /// dropped.
     fn fixture() -> (PathBuf, StoreInfo, DetailRef, DetailRef, tempfile::TempDir) {
         let (path, scratch) = crate::scratch_path("execution.bin");
-        let mut writer = DetailWriter::create(&path).unwrap();
+        let mut writer = DetailWriter::in_part(File::create(&path).unwrap()).unwrap();
         let text = writer
             .append_text(&format!("{}é", "x".repeat(PREVIEW_BYTES - 1)))
             .unwrap();
@@ -674,22 +705,24 @@ mod tests {
 
     #[test]
     fn production_load_requires_matching_run_capture_span_and_source_generation() {
+        use crate::ingest::testlog;
+
         let (dir, _scratch) = crate::scratch_dir();
-        let trace_file = dir.join("trace.json");
         let (path, info, reference, _, _made_in) = fixture();
-        std::fs::rename(path, store_path(&dir, RUN).unwrap()).unwrap();
-        std::fs::write(
-            &trace_file,
-            "[\n{\"ph\":\"X\",\"name\":\"action\",\"ts\":0,\"dur\":1}\n]\n",
-        )
-        .unwrap();
-        let mut trace = crate::parse::parse(trace_file.to_str().unwrap()).unwrap();
-        trace.runs.push(crate::types::RunInfo {
-            run: RUN.into(),
-            capture: Some(CAPTURE.into()),
-            execution_store: Some(info),
-            ..Default::default()
+        // the conversion file of a build of one action, with the store as a part of it
+        let rows = dir.join("rows.json");
+        let run_start = serde_json::json!({
+            "ph": "M", "cat": "run", "name": "run_start", "ts": 0, "pid": 1,
+            "args": {"v": 1, "run": RUN, "capture": CAPTURE, "execution_store": info},
         });
+        let action = serde_json::json!({
+            "ph": "X", "name": "action", "ts": 0, "dur": 1,
+            "args": {"run": RUN, "span_id": 42},
+        });
+        std::fs::write(&rows, format!("[\n{run_start},\n{action}\n]\n")).unwrap();
+        let trace_file = testlog::conversion_of(&rows, None, Some(&path), &dir.join("b.retrace"));
+        let mut trace = testlog::trace_of(&trace_file);
+        assert_eq!(trace.runs[0].execution_store, Some(info));
         let record = serde_json::json!({"args": {
             "run": RUN, "span_id": 42,
             "execution": {"schema": 1, "reference": reference}
@@ -716,6 +749,15 @@ mod tests {
         trace.runs[0].capture = Some("wrong-generation".into());
         assert!(load(&trace, &record).is_err());
         trace.runs[0].capture = Some(CAPTURE.into());
+        assert!(load(&trace, &record).is_ok());
+        // a trace that is of no conversion file has no store
+        let alone = crate::parse::parse(&rows.to_string_lossy()).unwrap();
+        let refused = load(&alone, &record).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "execution details are kept in a conversion file"
+        );
+        // the file is not the one that the trace was read from
         std::fs::write(&trace_file, "[]\n").unwrap();
         assert!(load(&trace, &record).is_err());
     }
@@ -819,7 +861,61 @@ mod tests {
         ] {
             assert!(reader.preview(bad, 10).is_err());
         }
-        assert!(store_path(Path::new("/tmp"), "../../escape").is_err());
+    }
+
+    #[test]
+    fn a_store_that_is_a_part_of_a_larger_file_reads_as_one_in_a_file_of_its_own() {
+        let (path, _scratch) = crate::scratch_path("larger.bin");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"what comes before the store").unwrap();
+        let at = file.stream_position().unwrap();
+        let mut writer = DetailWriter::in_part(file.try_clone().unwrap()).unwrap();
+        let text = writer.append_text("stderr").unwrap();
+        let attempt = writer
+            .append(&Record::Attempt(Attempt {
+                stderr: Output {
+                    state: OutputState::Recorded,
+                    content: Some(text),
+                    note: None,
+                },
+                ..Default::default()
+            }))
+            .unwrap();
+        let reference = writer
+            .append(&Record::Action(ActionManifest {
+                span_id: 42,
+                reports: vec![attempt],
+                observations: vec![],
+            }))
+            .unwrap();
+        let info = writer.finish().unwrap();
+        file.write_all(b"and what comes after it").unwrap();
+        file.seek(std::io::SeekFrom::Start(at)).unwrap();
+        file.write_all(&header(RUN, CAPTURE, &info).unwrap())
+            .unwrap();
+        drop(file);
+
+        let open = |at: u64, bytes: u64| {
+            let file = File::open(&path).unwrap();
+            DetailReader::open_part(file, (at, bytes), RUN, CAPTURE, &info)
+        };
+        let reader = open(at, info.bytes).unwrap();
+        assert_eq!(reader.action(reference, 42).unwrap().attempts.len(), 1);
+        assert_eq!(reader.preview(text, 100).unwrap().text, "stderr");
+        // a reference does not reach what comes after the store
+        let past = DetailRef {
+            offset: info.bytes - 1,
+            len: 2,
+        };
+        assert!(reader.preview(past, 10).is_err());
+        // a part that is not the store, and one that the file does not hold
+        assert!(open(at + 1, info.bytes).is_err());
+        assert!(open(at, info.bytes + 100).is_err());
+        assert!(open(at + 100, info.bytes).is_err());
     }
 
     #[test]

@@ -27,6 +27,7 @@ use std::borrow::Cow;
 use std::io::BufRead;
 
 use fxhash::FxHashMap;
+use serde::Deserialize as _;
 
 use crate::humanize::grouped;
 use crate::types::F_NOT_RECIPE;
@@ -242,7 +243,16 @@ pub fn classify_type(src: &str, name: &str) -> &'static str {
 /// Modern captures separate client input upload from worker output upload.
 /// Legacy result-stage and upload counters retain their ambiguous provenance;
 /// a name alone does not establish a client queue or network transfer.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Default,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    bincode::Encode,
+    bincode::Decode
+)]
 pub struct Stages {
     pub cache_query_us: i64,
     /// Client-observed acceptance of cached outputs, not historical execution.
@@ -360,7 +370,7 @@ pub fn hashing_composition_us(raw_us: i64, included_in_finalize: bool) -> i64 {
     if included_in_finalize { 0 } else { raw_us }
 }
 
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, bincode::Encode, bincode::Decode)]
 pub struct CacheHit {
     pub bytes: Option<i64>,
     pub restore_us: Option<i64>,
@@ -371,7 +381,16 @@ pub struct CacheHit {
 /// instrumented producer records inside the upload span, plus the
 /// input-digest classification. Present only on captures made with the
 /// round-3 instrumentation (2026-08-29).
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Default,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    bincode::Encode,
+    bincode::Decode
+)]
 pub struct UploadSub {
     /// waiting for the client-side upload permit (buck2's `cas_semaphore`)
     pub sem_wait_us: i64,
@@ -420,7 +439,7 @@ impl UploadSub {
     }
 }
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, bincode::Encode, bincode::Decode)]
 pub struct EvArgs {
     /// Whether this action's optional fields were successfully decoded.
     pub decoded: bool,
@@ -492,7 +511,7 @@ pub struct EvArgs {
 }
 
 /// The side of a hybrid race that buck2 cancelled when the other side finished.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bincode::Encode, bincode::Decode)]
 pub struct CancelledAttempt {
     /// `true` for the local attempt (`Local.*` stages), `false` for the remote one (`Re.*`).
     pub local: bool,
@@ -511,7 +530,7 @@ impl CancelledAttempt {
 }
 
 /// One discarded attempt of an action.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bincode::Encode, bincode::Decode)]
 pub struct Attempt {
     pub dur_recorded: bool,
     pub start_recorded: bool,
@@ -570,10 +589,11 @@ pub struct Extras {
 
 impl EvArgs {
     /// Gives every index this holds into `Extras::srcs` and `Extras::labels` its number in
-    /// other tables: `srcs[old]` and `labels[old]` are the new numbers. A field that holds
-    /// such an index has to be renumbered here.
-    fn renumber(&mut self, srcs: &[u32], labels: &[u32]) {
-        let src = |old: &mut u32| *old = srcs[*old as usize];
+    /// other tables: `src` and `label` give the new number of an old one, and are asked in
+    /// the order in which reading the row met the names. A field that holds such an index
+    /// has to be renumbered here.
+    fn renumber(&mut self, mut src: impl FnMut(u32) -> u32, label: impl FnOnce(u32) -> u32) {
+        let mut src = |old: &mut u32| *old = src(*old);
         if let Some(old) = &mut self.src {
             src(old);
         }
@@ -585,7 +605,7 @@ impl EvArgs {
         }
         self.attempt_status.iter_mut().for_each(src);
         if let Some(old) = &mut self.label {
-            *old = labels[*old as usize];
+            *old = label(*old);
         }
     }
 }
@@ -1210,13 +1230,53 @@ impl RowsForAnalyses {
                     // sanitize counts durable RE rejection markers, including
                     // those the repair just added. Count every field once.
                     self.rejected_fields += repaired.unmarked_rejections;
-                    serde_json::from_str::<JRow>(&repaired.text)
+                    serde_json::from_str::<JRow>(&repaired.row)
                 } else {
                     Err(error)
                 }
             }
         };
-        let mut r = parsed.ok()?;
+        self.row(parsed.ok()?, place, || {
+            // The same text the row was parsed from, repaired if it needed to be.
+            let text = repaired.as_ref().map_or(s, |fixed| fixed.row.as_str());
+            let row = serde_json::from_str::<serde_json::Value>(text).ok()?;
+            Some(row.get("args").cloned().unwrap_or(serde_json::Value::Null))
+        })
+    }
+
+    /// Reads `row`, the row of an action or a phase, straight off the value it was made as.
+    /// For a row as a conversion makes it, this gives what [`Self::line`] gives for the
+    /// row's text.
+    fn value<P>(
+        &mut self,
+        row: &serde_json::Value,
+        place: impl FnOnce() -> Option<P>,
+    ) -> Option<(P, EvArgs, Option<&'static str>)> {
+        let repaired;
+        let read = match JRow::deserialize(row) {
+            Ok(r) => Ok(r),
+            Err(error) => {
+                repaired = crate::parse::repair_optional_args_of(row.clone());
+                if let Some(repaired) = &repaired {
+                    self.rejected_fields += repaired.unmarked_rejections;
+                    JRow::deserialize(&repaired.row)
+                } else {
+                    Err(error)
+                }
+            }
+        };
+        // the header and the footer of a run are read from their text
+        self.row(read.ok()?, place, || None)
+    }
+
+    /// Takes the row `r`, whatever it was read from. `args` gives the whole of the row's
+    /// `args`, and is asked for a row of a run only.
+    fn row<P>(
+        &mut self,
+        mut r: JRow<'_>,
+        place: impl FnOnce() -> Option<P>,
+        args: impl FnOnce() -> Option<serde_json::Value>,
+    ) -> Option<(P, EvArgs, Option<&'static str>)> {
         if let Some(row_args) = &mut r.args {
             self.rejected_fields += row_args.sanitize(&mut self.numeric_total);
         }
@@ -1230,22 +1290,37 @@ impl RowsForAnalyses {
             let (entry, kind) = args_of_row(&r, name, &mut self.named);
             return Some((place, entry, kind));
         }
-        if r.ph == Some("M") && matches!(r.cat, Some("run" | "command-profile")) {
-            // The same text the row was parsed from, repaired if it needed to be.
-            let text = repaired.as_ref().map_or(s, |fixed| fixed.text.as_str());
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
-                self.meta.push(MetaRec {
-                    name: r.name.as_deref().unwrap_or("").to_owned(),
-                    ts: r.ts.unwrap_or(0),
-                    args: v.get("args").cloned().unwrap_or(serde_json::Value::Null),
-                });
-            }
+        if r.ph == Some("M")
+            && matches!(r.cat, Some("run" | "command-profile"))
+            && let Some(args) = args()
+        {
+            self.meta.push(MetaRec {
+                name: r.name.as_deref().unwrap_or("").to_owned(),
+                ts: r.ts.unwrap_or(0),
+                args,
+            });
         }
         None
     }
+
+    /// The piece that was read. `args` and `ty` are those of its action rows, in the rows'
+    /// order.
+    fn into_chunk(self, args: Vec<EvArgs>, ty: Vec<&'static str>) -> ChunkForAnalyses {
+        let (srcs, labels) = self.named.into_tables();
+        ChunkForAnalyses {
+            args,
+            ty,
+            srcs,
+            labels,
+            meta: self.meta,
+            seen: self.seen,
+            rejected_fields: self.rejected_fields,
+            numeric_total: self.numeric_total,
+        }
+    }
 }
 
-/// What the analyses keep of one piece of a trace's text, read where the text was made.
+/// What the analyses keep of one piece of a trace's rows, read where the rows were made.
 pub(crate) struct ChunkForAnalyses {
     /// One entry for each action row of the piece, in the rows' order.
     args: Vec<EvArgs>,
@@ -1259,48 +1334,179 @@ pub(crate) struct ChunkForAnalyses {
     numeric_total: i128,
 }
 
-/// Reads a piece of a trace's text, whole rows, for the analyses. `acts` are the action
-/// rows that the trace's own reader made of the same text, in order, each with its place
-/// in the text as its `off`.
-pub(crate) fn chunk_for_analyses(text: &[u8], acts: &[crate::types::Act]) -> ChunkForAnalyses {
-    let mut rows = RowsForAnalyses::default();
-    let mut args = vec![EvArgs::default(); acts.len()];
-    let mut ty = vec!["other"; acts.len()];
-    let mut next = 0;
-    let mut offset = 0u64;
-    for raw in text.split_inclusive(|byte| *byte == b'\n') {
-        let place = || {
-            while acts.get(next).is_some_and(|act| act.off < offset) {
-                next += 1;
-            }
-            acts.get(next)
-                .is_some_and(|act| act.off == offset)
-                .then_some(next)
-        };
-        if let Some((i, entry, kind)) = rows.line(raw, place) {
-            args[i] = entry;
-            if let Some(kind) = kind {
-                ty[i] = kind;
-            }
-        }
-        offset += raw.len() as u64;
+/// The kinds of thing built that [`classify_type`] tells apart. A conversion file keeps a
+/// kind as its place here, so a new kind goes at the end.
+const BUILD_TYPES: [&str; 7] = [
+    "generated",
+    "script",
+    "library",
+    "binary",
+    "archive",
+    "object",
+    "other",
+];
+
+/// A [`ChunkForAnalyses`] of action rows as a conversion file keeps it: the entries, the
+/// kind of thing each built, the chunk's two tables of names and its three counts.
+pub(crate) type SavedChunk = (
+    Vec<EvArgs>,
+    Vec<u8>,
+    Vec<String>,
+    Vec<String>,
+    usize,
+    usize,
+    i128,
+);
+
+impl ChunkForAnalyses {
+    /// This chunk as a conversion file keeps it. Rows of runs are not kept: a chunk of
+    /// action rows has none.
+    pub(crate) fn saved(&self) -> impl bincode::Encode + '_ {
+        let kinds: Vec<u8> = self
+            .ty
+            .iter()
+            .map(|kind| {
+                let place = BUILD_TYPES.iter().position(|known| known == kind);
+                place.expect("should be a kind that `classify_type` gives") as u8
+            })
+            .collect();
+        (
+            &self.args,
+            kinds,
+            &self.srcs,
+            &self.labels,
+            self.seen,
+            self.rejected_fields,
+            self.numeric_total,
+        )
     }
-    let (srcs, labels) = rows.named.into_tables();
-    ChunkForAnalyses {
-        args,
-        ty,
-        srcs,
-        labels,
-        meta: rows.meta,
-        seen: rows.seen,
-        rejected_fields: rows.rejected_fields,
-        numeric_total: rows.numeric_total,
+
+    /// The chunk that was kept as `saved`. `None` for what no chunk is kept as.
+    pub(crate) fn of_saved(saved: SavedChunk) -> Option<Self> {
+        let (args, kinds, srcs, labels, seen, rejected_fields, numeric_total) = saved;
+        let ty: Vec<&'static str> = kinds
+            .iter()
+            .map(|kind| BUILD_TYPES.get(usize::from(*kind)).copied())
+            .collect::<Option<_>>()?;
+        (ty.len() == args.len()).then_some(ChunkForAnalyses {
+            args,
+            ty,
+            srcs,
+            labels,
+            meta: Vec::new(),
+            seen,
+            rejected_fields,
+            numeric_total,
+        })
+    }
+}
+
+impl Extras {
+    /// This table of `tr`, less its rows of runs, as chunks of at most `rows` action rows in
+    /// the order of the trace's rows. An [`ExtrasFromChunks`] that takes what
+    /// [`chunk_for_analyses`] makes of `other_rows`, the text of the trace's rows that are
+    /// not rows of actions, and then these chunks, makes the table again.
+    pub(crate) fn chunks<'a>(
+        &'a self,
+        tr: &'a Trace,
+        rows: usize,
+        other_rows: &[u8],
+    ) -> impl Iterator<Item = ChunkForAnalyses> + 'a {
+        /// The number in a chunk's own table of the name that is `old` in `all`.
+        fn own(
+            old: u32,
+            numbers: &mut FxHashMap<u32, u32>,
+            names: &mut Vec<String>,
+            all: &[String],
+        ) -> u32 {
+            *numbers.entry(old).or_insert_with(|| {
+                names.push(all[old as usize].clone());
+                names.len() as u32 - 1
+            })
+        }
+        let mut in_row_order = vec![0u32; tr.acts.len()];
+        for (at, act) in tr.acts.iter().enumerate() {
+            in_row_order[act.seq as usize] = at as u32;
+        }
+        // A rejected field is counted once, in the rows it was read from.
+        let in_other_rows = chunk_for_analyses(other_rows).rejected_fields;
+        let mut rejected_fields = self.rejected_fields.saturating_sub(in_other_rows);
+        (0..in_row_order.len())
+            .step_by(rows.max(1))
+            .map(move |from| {
+                let acts = &in_row_order[from..in_row_order.len().min(from + rows.max(1))];
+                let (mut srcs, mut labels) = (Vec::new(), Vec::new());
+                let (mut src_numbers, mut label_numbers) =
+                    (FxHashMap::default(), FxHashMap::default());
+                let args: Vec<EvArgs> = acts
+                    .iter()
+                    .map(|&at| {
+                        let mut entry = self.args[at as usize].clone();
+                        entry.renumber(
+                            |old| own(old, &mut src_numbers, &mut srcs, &self.srcs),
+                            |old| own(old, &mut label_numbers, &mut labels, &self.labels),
+                        );
+                        entry
+                    })
+                    .collect();
+                ChunkForAnalyses {
+                    ty: acts.iter().map(|&at| self.ty[at as usize]).collect(),
+                    seen: args.iter().filter(|entry| entry.decoded).count(),
+                    args,
+                    srcs,
+                    labels,
+                    meta: Vec::new(),
+                    rejected_fields: std::mem::take(&mut rejected_fields),
+                    numeric_total: 0,
+                }
+            })
+    }
+}
+
+/// Reads, for the analyses, a piece of a trace's text that holds no row of an action: the
+/// rows before those of the actions, or the rows after them.
+pub(crate) fn chunk_for_analyses(text: &[u8]) -> ChunkForAnalyses {
+    let mut rows = RowsForAnalyses::default();
+    for raw in text.split_inclusive(|byte| *byte == b'\n') {
+        rows.line(raw, || None::<()>);
+    }
+    rows.into_chunk(Vec::new(), Vec::new())
+}
+
+/// The rows of actions and phases of one piece of a trace, read for the analyses where they
+/// are made: each straight off the value it was made as, with no text between.
+#[derive(Default)]
+pub(crate) struct ValuesForAnalyses {
+    rows: RowsForAnalyses,
+    args: Vec<EvArgs>,
+    ty: Vec<&'static str>,
+}
+
+impl ValuesForAnalyses {
+    /// Reads `row`. `taken` says whether the trace's own reader made an action row of it
+    /// (`parse::ChunkOut::take_value`): it then has an entry here, after those of the rows
+    /// before it.
+    pub(crate) fn take(&mut self, row: &serde_json::Value, taken: bool) {
+        let read = self.rows.value(row, || taken.then_some(()));
+        if taken {
+            let (entry, kind) = match read {
+                Some(((), entry, kind)) => (entry, kind),
+                None => (EvArgs::default(), None),
+            };
+            self.args.push(entry);
+            self.ty.push(kind.unwrap_or("other"));
+        }
+    }
+
+    /// What was read, once the last row of the piece is.
+    pub(crate) fn finish(self) -> ChunkForAnalyses {
+        self.rows.into_chunk(self.args, self.ty)
     }
 }
 
 /// The per-action table of a trace whose rows are read piece by piece where they are made.
-/// The pieces are taken in the order of the trace's text, and the table is the one that a
-/// read of the same text from a file gives.
+/// The pieces are taken in the order of the trace's rows, and the table is the one that a
+/// read of the same rows from a file gives.
 pub(crate) struct ExtrasFromChunks {
     started: std::time::Instant,
     /// The entries in the order of the rows.
@@ -1339,7 +1545,7 @@ impl ExtrasFromChunks {
         let srcs = numbers(chunk.srcs, &mut self.rows.named.srcs);
         let labels = numbers(chunk.labels, &mut self.rows.named.labels);
         for entry in &mut chunk.args {
-            entry.renumber(&srcs, &labels);
+            entry.renumber(|old| srcs[old as usize], |old| labels[old as usize]);
         }
         self.args.append(&mut chunk.args);
         self.ty.append(&mut chunk.ty);
@@ -1426,9 +1632,13 @@ fn each_row_once(tr: &Trace) -> bool {
     })
 }
 
-/// Re-read the trace file for the analysis-only args. One sequential
-/// pass with a narrow serde struct; rows are matched to `Trace::acts`
-/// by the byte offset the first parse recorded.
+/// The per-action table of a trace. A trace of a conversion file has it in that file, in
+/// chunks.
+///
+/// Test support: for a trace that [`crate::parse::parse`] read from a trace JSON, as the
+/// fixtures of the tests are, that file is read again for the analysis-only args: one
+/// sequential pass with a narrow serde struct; rows are matched to `Trace::acts` by the
+/// byte offset the first parse recorded. Nothing that the program opens is such a trace.
 ///
 /// A trace that is in no file was not read from one: its table is made while the trace is
 /// (`loading::load`), and asking here is refused in `Extras::source_error`.
@@ -1466,6 +1676,15 @@ fn load_extras_impl(tr: &Trace, cancel: &dyn Fn() -> bool) -> Extras {
             load_ms: t0.elapsed().as_millis(),
         }
     };
+    if let Some(file) = tr.conversion() {
+        return file.table(tr, cancel).unwrap_or_else(|error| {
+            failed(
+                vec![EvArgs::default(); n],
+                vec!["other"; n],
+                format!("{error:#}"),
+            )
+        });
+    }
     let mut args: Vec<EvArgs> = vec![EvArgs::default(); n];
     let mut ty: Vec<&'static str> = vec!["other"; n];
     if !tr.rows_are_in_a_file() {
@@ -2048,7 +2267,7 @@ pub fn overview_rows(
         },
         None => OverviewRow {
             key: "Action model CP",
-            value: "needs the dependency graph (a sibling *-graph.json, or --graph=); \
+            value: "needs the dependency graph (recorded with --log-action-graph); \
                     action timestamps alone do not establish dependencies"
                 .to_owned(),
             link: None,

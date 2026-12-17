@@ -592,7 +592,7 @@ impl Quality {
                 Vec::new(),
                 vec![format!(
                     "the graph is for build {graph_run}, the trace run is {trace_run}; pass \
-                     --graph= for that run or --run={graph_run}"
+                     --run={graph_run}"
                 )],
                 Value::Null,
             );

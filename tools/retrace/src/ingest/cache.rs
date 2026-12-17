@@ -11,34 +11,39 @@
 //! Reuse completed conversions without decoding the event stream again.
 //!
 //! A build UUID is only a lookup key: growing/torn copies of one build can
-//! carry different captures. The receipt binds the source file identity,
-//! conversion options/version and all published artifacts. Fast validation
-//! uses stat identity plus bounded generation-header reads on Unix; platforms
-//! without change-time identity conservatively hash the source and artifacts.
-//! Normal trace/graph readers
-//! still validate the contents and their pairing after a hit.
+//! carry different captures. A conversion file says which event log it is the
+//! conversion of: its note has the log's path and file identity, and its header
+//! the converter's version and options. Fast validation uses stat identity on
+//! Unix; platforms without change-time identity conservatively hash the source.
+//! A conversion that is found is read there and then, under the command's
+//! lock: a file that does not give the build it was written with is a miss
+//! like any other, and the log is converted again.
 //!
-//! Writers hold a per-key cross-process lock through receipt publication.
-//! The receipt is published last; a crash before that is a miss.
+//! Writers hold a per-key cross-process lock through publication. A file gets
+//! its name once it is whole; a crash before that is a miss.
 
+#[cfg(not(unix))]
 use std::fs::File;
-use std::io::BufRead as _;
+#[cfg(any(not(unix), test))]
 use std::io::Read;
-use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 use buck2_event_log::read::EventLogPathBuf;
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::Value;
 
 use super::IngestOutput;
-use super::Staged;
+use super::unwritten::Want;
+use crate::conversion;
+use crate::conversion::Build;
+use crate::conversion::Conversion;
+use crate::conversion::Note;
 use crate::types::CaptureState;
 use crate::types::Outcome;
 
@@ -46,8 +51,8 @@ use crate::types::Outcome;
 /// not. This is deliberately independent of GUI-only binary rebuilds.
 /// Version 19 stamps a conversion by its event log, and no longer hashes what it writes.
 pub(super) const CONVERSION_VERSION: u32 = 19;
-const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 
+#[cfg(not(unix))]
 fn content_digest(path: &Path, cancel: Option<&AtomicBool>) -> anyhow::Result<[u8; 20]> {
     super::check_cancel(cancel)?;
     let before = FileIdentity::read(path)?;
@@ -60,6 +65,7 @@ fn content_digest(path: &Path, cancel: Option<&AtomicBool>) -> anyhow::Result<[u
     Ok(digest)
 }
 
+#[cfg(any(not(unix), test))]
 fn digest_reader(reader: &mut impl Read, cancel: Option<&AtomicBool>) -> anyhow::Result<[u8; 20]> {
     use sha1::Digest as _;
 
@@ -110,43 +116,10 @@ impl FileIdentity {
     }
 }
 
-/// On platforms without change-time/inode metadata, length and mtime do not
-/// detect a same-sized replacement copied with preserved timestamps. Hash all
-/// generated files there, not just the source event log. Unix keeps the cheap
-/// metadata path. This private receipt shape can safely invalidate old receipts.
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct ArtifactIdentity {
-    metadata: FileIdentity,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    content_digest: Option<[u8; 20]>,
-}
-
-impl ArtifactIdentity {
-    fn read(path: &Path, cancel: Option<&AtomicBool>) -> anyhow::Result<Self> {
-        Self::read_with_policy(path, cancel, !cfg!(unix))
-    }
-
-    fn read_with_policy(
-        path: &Path,
-        cancel: Option<&AtomicBool>,
-        hash_contents: bool,
-    ) -> anyhow::Result<Self> {
-        super::check_cancel(cancel)?;
-        let metadata = FileIdentity::read(path)?;
-        let content_digest = hash_contents
-            .then(|| content_digest(path, cancel))
-            .transpose()?;
-        anyhow::ensure!(
-            FileIdentity::read(path)? == metadata,
-            "artifact changed during cache validation"
-        );
-        Ok(Self {
-            metadata,
-            content_digest,
-        })
-    }
-}
-
+/// An event log as a conversion is asked of it: where it is, which command it is of, and
+/// which file it is. On platforms without change-time/inode metadata, length and mtime do
+/// not detect a same-sized replacement copied with preserved timestamps, so the log's
+/// contents are hashed there. Unix keeps the cheap metadata path.
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Request {
     pub(super) trace_id: String,
@@ -159,7 +132,7 @@ pub(super) struct Request {
 impl Request {
     /// Called after the header's per-command lock is held. A source may have
     /// been replaced while waiting for that lock; never use another command's
-    /// receipt or publish its artifacts under the first command's lock.
+    /// conversion or publish its file under the first command's lock.
     pub(super) fn read_for_locked_run(
         log: &EventLogPathBuf,
         locked_run: &str,
@@ -216,7 +189,10 @@ impl Request {
         self.unchanged_cancellable(None).unwrap_or(false)
     }
 
-    fn unchanged_cancellable(&self, cancel: Option<&AtomicBool>) -> anyhow::Result<bool> {
+    pub(super) fn unchanged_cancellable(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> anyhow::Result<bool> {
         super::check_cancel(cancel)?;
         if FileIdentity::read(&self.source).ok().as_ref() != Some(&self.identity) {
             return Ok(false);
@@ -234,98 +210,26 @@ impl Request {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct Artifact {
-    identity: ArtifactIdentity,
-    capture: String,
+/// Where the conversion of the command `trace_id` is kept in `out_dir`.
+pub(super) fn path(out_dir: &Path, trace_id: &str) -> PathBuf {
+    out_dir.join(format!("{trace_id}.retrace"))
 }
 
-impl Artifact {
-    fn read(
-        path: &Path,
-        trace_id: &str,
-        is_trace: bool,
-        cancel: Option<&AtomicBool>,
-    ) -> anyhow::Result<Self> {
-        let identity = ArtifactIdentity::read(path, cancel)?;
-        let mut reader = std::io::BufReader::new(File::open(path)?.take(MAX_METADATA_BYTES + 1));
-        let mut line = String::new();
-        if is_trace {
-            reader.read_line(&mut line)?;
-            anyhow::ensure!(line.trim() == "[", "trace array header missing");
-            line.clear();
-        }
-        reader.read_line(&mut line)?;
-        anyhow::ensure!(
-            line.len() as u64 <= MAX_METADATA_BYTES,
-            "artifact header too large"
-        );
-        let v: Value = serde_json::from_str(line.trim().trim_end_matches(','))?;
-        let header = if is_trace {
-            anyhow::ensure!(
-                v["name"] == "run_start" && v["cat"] == "run",
-                "not a run header"
-            );
-            &v["args"]
-        } else {
-            &v["graph"]
-        };
-        anyhow::ensure!(
-            header["run"].as_str() == Some(trace_id),
-            "build UUID mismatch"
-        );
-        let capture = header["capture"]
-            .as_str()
-            .filter(|c| super::stamp::is_stamp(c))
-            .ok_or_else(|| anyhow::anyhow!("generation stamp missing"))?
-            .to_owned();
-        anyhow::ensure!(
-            FileIdentity::read(path)? == identity.metadata,
-            "artifact changed while reading its header"
-        );
-        Ok(Self { identity, capture })
+/// The conversion file of the command `trace_id` in `out_dir`, with its note.
+fn open(out_dir: &Path, trace_id: &str) -> anyhow::Result<(Conversion, Note)> {
+    let file = Conversion::open(&path(out_dir, trace_id), CONVERSION_VERSION)?;
+    let note = file.note()?;
+    Ok((file, note))
+}
+
+/// Whether `out_dir` holds a conversion of this build that was kept for a later open to
+/// find, whether or not it can still be read. One that says of no log that it is its
+/// conversion was not: the log was short of the whole build, or changed on the way.
+pub(super) fn kept_for_reuse(out_dir: &Path, trace_id: &str) -> bool {
+    match open(out_dir, trace_id) {
+        Ok((_, note)) => !note.log.is_null(),
+        Err(_) => path(out_dir, trace_id).exists(),
     }
-}
-
-#[derive(Deserialize, Serialize)]
-struct Receipt {
-    conversion_version: u32,
-    request: Request,
-    phases: bool,
-    trace: Artifact,
-    graph: Option<Artifact>,
-    execution: ExecutionArtifact,
-    status_lines: Vec<String>,
-    warnings: Vec<String>,
-    outcome: String,
-    dep_capture: Value,
-}
-
-#[derive(Deserialize, Serialize)]
-struct ExecutionArtifact {
-    identity: ArtifactIdentity,
-    store: crate::execution::StoreInfo,
-}
-
-fn receipt_path(out_dir: &Path, trace_id: &str) -> PathBuf {
-    out_dir.join(format!("{trace_id}-ingest-cache.json"))
-}
-
-/// Whether this build was converted into `out_dir` before (a receipt exists, valid or not).
-pub(super) fn has_receipt(out_dir: &Path, trace_id: &str) -> bool {
-    receipt_path(out_dir, trace_id).exists()
-}
-
-fn read_receipt(out_dir: &Path, trace_id: &str) -> anyhow::Result<Receipt> {
-    let mut raw = Vec::new();
-    File::open(receipt_path(out_dir, trace_id))?
-        .take(MAX_METADATA_BYTES + 1)
-        .read_to_end(&mut raw)?;
-    anyhow::ensure!(
-        raw.len() as u64 <= MAX_METADATA_BYTES,
-        "cache receipt too large"
-    );
-    Ok(serde_json::from_slice(&raw)?)
 }
 
 /// An explicit build ID may reuse a previously converted arbitrary local
@@ -335,160 +239,186 @@ pub(super) fn lookup_id(
     id: &str,
     out_dir: &Path,
     phases: bool,
+    want: Want<'_>,
     cancel: Option<&AtomicBool>,
-) -> anyhow::Result<Option<IngestOutput>> {
+) -> anyhow::Result<Option<(IngestOutput, anyhow::Result<Build>)>> {
     super::check_cancel(cancel)?;
     let id = id.to_ascii_lowercase();
     anyhow::ensure!(super::is_uuid(&id), "invalid build UUID");
-    let receipt = read_receipt(out_dir, &id)?;
-    if receipt.conversion_version != CONVERSION_VERSION
-        || receipt.phases != phases
-        || receipt.request.trace_id != id
-        || FileIdentity::read(&receipt.request.source).ok().as_ref()
-            != Some(&receipt.request.identity)
+    let (file, note) = open(out_dir, &id)?;
+    let of_log: Request = serde_json::from_value(note.log.clone())?;
+    if file.of().phases != phases
+        || of_log.trace_id != id
+        || FileIdentity::read(&of_log.source).ok().as_ref() != Some(&of_log.identity)
     {
         return Ok(None);
     }
     // read_cancellable validates source contents on non-Unix platforms. Do
     // not perform the same full hash once here and again while reading it.
-    let request = Request::read_cancellable(&super::infer(&receipt.request.source)?, cancel)?;
+    let request = Request::read_cancellable(&super::infer(&of_log.source)?, cancel)?;
     anyhow::ensure!(request.trace_id == id, "cached source build UUID mismatch");
-    lookup(&request, out_dir, phases, cancel)
+    found(&request, file, note, phases, want, cancel)
 }
 
+/// The conversion of the log `request` that is kept in `out_dir`, with its build as `want`
+/// asks for it, or with why it is not read: its rows are over `want`'s limit on the size
+/// of an input. An error says why the conversion that is there is not to be used.
 pub(super) fn lookup(
     request: &Request,
     out_dir: &Path,
     phases: bool,
+    want: Want<'_>,
     cancel: Option<&AtomicBool>,
-) -> anyhow::Result<Option<IngestOutput>> {
+) -> anyhow::Result<Option<(IngestOutput, anyhow::Result<Build>)>> {
     super::check_cancel(cancel)?;
-    let receipt = read_receipt(out_dir, &request.trace_id)?;
-    anyhow::ensure!(
-        receipt.conversion_version == CONVERSION_VERSION,
-        "conversion version changed (cached {}, current {CONVERSION_VERSION})",
-        receipt.conversion_version
-    );
-    anyhow::ensure!(receipt.request == *request, "source file identity changed");
-    anyhow::ensure!(receipt.phases == phases, "phase-export option changed");
-    let trace_path = out_dir.join(format!("{}-trace.json", request.trace_id));
-    let graph_path = out_dir.join(format!("{}-graph.json", request.trace_id));
-    if Artifact::read(&trace_path, &request.trace_id, true, cancel)? != receipt.trace {
-        anyhow::bail!("trace artifact changed");
-    }
-    match &receipt.graph {
-        Some(expected) => {
-            let graph = Artifact::read(&graph_path, &request.trace_id, false, cancel)?;
-            if &graph != expected || graph.capture != receipt.trace.capture {
-                anyhow::bail!("graph artifact changed or belongs to another generation");
-            }
-        }
-        None if graph_path.exists() => anyhow::bail!("unexpected graph sidecar"),
-        None => {}
-    }
-    let execution_path = crate::execution::store_path(out_dir, &request.trace_id)?;
-    if ArtifactIdentity::read(&execution_path, cancel)? != receipt.execution.identity {
-        anyhow::bail!("execution artifact changed");
-    }
-    crate::execution::DetailReader::open(
-        &execution_path,
-        &request.trace_id,
-        &receipt.trace.capture,
-        &receipt.execution.store,
-    )?;
-    if !request.unchanged_cancellable(cancel)? {
-        anyhow::bail!("source changed during cache validation");
-    }
-    let dep_capture = CaptureState::from_json(&receipt.dep_capture)
+    let (file, note) = open(out_dir, &request.trace_id)?;
+    found(request, file, note, phases, want, cancel)
+}
+
+/// Holds `file`, whose note is `note`, to the log `request` and to the options asked for,
+/// and reads its build.
+fn found(
+    request: &Request,
+    file: Conversion,
+    note: Note,
+    phases: bool,
+    want: Want<'_>,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<Option<(IngestOutput, anyhow::Result<Build>)>> {
+    let of_log: Request = serde_json::from_value(note.log)?;
+    anyhow::ensure!(of_log == *request, "source file identity changed");
+    anyhow::ensure!(file.of().phases == phases, "phase-export option changed");
+    anyhow::ensure!(file.of().run == request.trace_id, "build UUID mismatch");
+    // what each action ran is there, and is this conversion's
+    file.store()?;
+    let dep_capture = CaptureState::from_json(&note.dep_capture)
         .ok_or_else(|| anyhow::anyhow!("invalid cached capture state"))?;
-    let outcome = match receipt.outcome.as_str() {
+    let outcome = match note.outcome.as_str() {
         "success" => Outcome::Success,
         "failed" => Outcome::Failed,
         "unknown" => Outcome::Unknown,
         _ => return Ok(None),
     };
+    super::check_cancel(cancel)?;
     let mut status_lines = vec![format!(
         "retrace: reusing cached conversion for {} (event stream not decoded)",
         request.trace_id
     )];
-    status_lines.extend(receipt.status_lines);
-    Ok(Some(IngestOutput {
-        trace_path,
-        graph_path,
+    status_lines.extend(note.status_lines);
+    let out = IngestOutput {
+        path: PathBuf::from(file.path()),
         status_lines,
-        warnings: receipt.warnings,
+        warnings: note.warnings,
         outcome,
         dep_capture,
         viewing: None,
-    }))
-}
-
-pub(super) fn record(
-    request: &Request,
-    out_dir: &Path,
-    phases: bool,
-    out: &IngestOutput,
-    expected_capture: &str,
-    execution_info: &crate::execution::StoreInfo,
-    cancel: Option<&AtomicBool>,
-) -> anyhow::Result<()> {
-    let trace = Artifact::read(&out.trace_path, &request.trace_id, true, cancel)?;
-    anyhow::ensure!(
-        trace.capture == expected_capture,
-        "published artifacts are not this conversion's generation"
-    );
-    let graph = if out.graph_path.exists() {
-        let g = Artifact::read(&out.graph_path, &request.trace_id, false, cancel)?;
-        anyhow::ensure!(g.capture == trace.capture, "artifact generation mismatch");
-        Some(g)
-    } else {
-        None
+        #[cfg(test)]
+        graph_text: None,
     };
-    let execution_path = crate::execution::store_path(out_dir, &request.trace_id)?;
-    let execution = ExecutionArtifact {
-        identity: ArtifactIdentity::read(&execution_path, cancel)?,
-        store: execution_info.clone(),
+    // It is this log's conversion. Rows that are over the limit on the size of an input
+    // are not read, and neither are the file's tables. That is no reason to convert the
+    // log again: its rows would be as long.
+    if let Err(over) = conversion::check_rows_bytes(&file, want.max_input_bytes) {
+        return Ok(Some((out, Err(over))));
+    }
+    // Whoever waits is told that what is left is to read it, and told again if it cannot
+    // be read.
+    let reading = |now: bool| {
+        if let Some(told) = want.found {
+            told(now);
+        }
     };
-    crate::execution::DetailReader::open(
-        &execution_path,
-        &request.trace_id,
-        expected_capture,
-        execution_info,
-    )?;
-    anyhow::ensure!(
-        request.unchanged_cancellable(cancel)?,
-        "source changed before cache publication"
-    );
-    // Serialize by reference so bookkeeping never clones an action graph.
-    let receipt = serde_json::json!({
-        "conversion_version": CONVERSION_VERSION,
-        "request": request,
-        "phases": phases,
-        "trace": trace,
-        "graph": graph,
-        "execution": execution,
-        "status_lines": out.status_lines,
-        "warnings": out.warnings,
-        "outcome": out.outcome.as_str(),
-        "dep_capture": out.dep_capture.to_json(),
-    });
-    let staged = Staged::beside(receipt_path(out_dir, &request.trace_id));
-    let mut file = super::private_file(&staged.write_to)?;
-    serde_json::to_writer_pretty(&mut file, &receipt)?;
-    file.write_all(b"\n")?;
-    file.flush()?;
-    drop(file);
-    staged.publish()?;
-    Ok(())
+    reading(true);
+    let file = Arc::new(file);
+    let build = file
+        .build(want.graph, want.table, &|| {
+            super::check_cancel(cancel).is_err()
+        })
+        .inspect_err(|_| reading(false))?;
+    if !request.unchanged_cancellable(cancel)? {
+        reading(false);
+        anyhow::bail!("source changed during cache validation");
+    }
+    Ok(Some((out, Ok(build))))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::io::Write as _;
+
     use super::*;
+    use crate::ingest::Fetch;
     use crate::ingest::Source;
     use crate::ingest::run;
-    use crate::ingest::run_cached;
+    use crate::ingest::run_cached_keeping;
     use crate::ingest::testlog;
+
+    /// The whole build: what a load that reads everything asks for.
+    const ALL: Want<'static> = Want {
+        table: true,
+        graph: true,
+        ..Want::TRACE_ALONE
+    };
+
+    /// Converts the log, unless its conversion is found, and gives the whole build back.
+    fn run_cached_whole(
+        source: &Source,
+        out_dir: &Path,
+        from: &Path,
+        phases: bool,
+    ) -> anyhow::Result<(IngestOutput, Build)> {
+        let (out, build) =
+            run_cached_keeping(source, out_dir, from, phases, Fetch::Allowed, ALL, None)?;
+        Ok((out, build?))
+    }
+
+    /// Converts the log, unless its conversion is found.
+    fn run_cached(
+        source: &Source,
+        out_dir: &Path,
+        from: &Path,
+        phases: bool,
+    ) -> anyhow::Result<IngestOutput> {
+        run_cached_whole(source, out_dir, from, phases).map(|(out, _)| out)
+    }
+
+    /// The header of the conversion file at `path`.
+    fn header_of(path: &Path) -> serde_json::Value {
+        let bytes = std::fs::read(path).unwrap();
+        serde_json::from_slice(&bytes[..1024]).unwrap()
+    }
+
+    /// Writes the header of the conversion file at `path` again as `change` leaves it.
+    fn rewrite_header(path: &Path, change: impl FnOnce(&mut serde_json::Value)) {
+        let mut header = header_of(path);
+        change(&mut header);
+        let mut raw = serde_json::to_vec(&header).unwrap();
+        assert!(raw.len() < 1024, "the header should fit the room it has");
+        raw.resize(1024, b' ');
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[..1024].copy_from_slice(&raw);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Changes one byte in the middle of the part `part` of the conversion file at `path`,
+    /// and leaves the file as long as it was.
+    fn change_a_byte_of(path: &Path, part: &str) {
+        let part = &header_of(path)[part];
+        let at = part["at"].as_u64().unwrap() + part["len"].as_u64().unwrap() / 2;
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[at as usize] ^= 1;
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// The reason that `out` gives for having converted a log whose conversion was there.
+    fn miss(out: &IngestOutput) -> &str {
+        out.status_lines
+            .iter()
+            .find_map(|line| line.strip_prefix("retrace: generated fresh artifacts (cache miss: "))
+            .and_then(|reason| reason.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("no cache miss in {:?}", out.status_lines))
+    }
 
     fn reused(out: &IngestOutput) -> bool {
         out.status_lines
@@ -539,59 +469,6 @@ mod tests {
         assert_eq!(digest_reader(&mut &b"abc"[..], None).unwrap(), expected);
     }
 
-    #[test]
-    fn a_converted_file_is_known_only_by_a_stamp_of_this_converters_shape() {
-        let (d, _scratch) = crate::scratch_dir();
-        let id = testlog::RUN_ID;
-        let path = d.join("graph.json");
-        let stamped = |stamp: &str| {
-            let header = serde_json::json!({"graph": {"run": id, "capture": stamp}});
-            std::fs::write(&path, format!("{header}\n")).unwrap();
-            Artifact::read(&path, id, false, None)
-        };
-        let ours = format!("retrace-v2-{}", "5a".repeat(32));
-        assert_eq!(stamped(&ours).unwrap().capture, ours);
-        // as written before a conversion was stamped by its log
-        let earlier = format!("retrace-v1-{}", "5a".repeat(20));
-        for foreign in [earlier.as_str(), "", "retrace-v2-short"] {
-            let refusal = stamped(foreign).unwrap_err();
-            assert!(
-                refusal.to_string().contains("generation stamp missing"),
-                "{foreign}: {refusal}"
-            );
-        }
-    }
-
-    #[test]
-    fn conservative_artifact_identity_detects_preserved_metadata_edits() {
-        let (d, _scratch) = crate::scratch_dir();
-        let path = d.join("artifact.json");
-        let original = b"{\"run\":\"same\",\"capture\":\"same\"}\n{\"dur\":1}\n";
-        let changed = b"{\"run\":\"same\",\"capture\":\"same\"}\n{\"dur\":2}\n";
-        assert_eq!(original.len(), changed.len());
-        std::fs::write(&path, original).unwrap();
-        // Exercise the conservative policy on every test platform, not only
-        // where metadata lacks Unix change-time/inode identity.
-        let mut before = ArtifactIdentity::read_with_policy(&path, None, true).unwrap();
-        std::fs::write(&path, changed).unwrap();
-        File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(before.metadata.modified))
-            .unwrap();
-        let after = ArtifactIdentity::read_with_policy(&path, None, true).unwrap();
-        assert_eq!(before.metadata.bytes, after.metadata.bytes);
-        assert_eq!(before.metadata.modified, after.metadata.modified);
-        assert_ne!(before.content_digest, after.content_digest);
-        // Ignore richer Unix metadata for this assertion: the digest alone
-        // must reject the otherwise matching length/mtime/header replacement.
-        before.metadata = after.metadata.clone();
-        assert_ne!(before, after);
-        let cheap = ArtifactIdentity::read_with_policy(&path, None, false).unwrap();
-        assert!(cheap.content_digest.is_none());
-    }
-
     fn complete_no_graph_log(dir: &Path) -> PathBuf {
         use prost::Message as _;
         let path = testlog::cache_hit_log(dir);
@@ -634,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_miss_reason_is_returned_once_not_replayed_from_the_receipt() {
+    fn cache_miss_reason_is_returned_once_not_replayed_from_the_note() {
         let (d, _scratch) = crate::scratch_dir();
         let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
         let forced = run(&source, &d, &d, false).unwrap();
@@ -784,14 +661,14 @@ mod tests {
         use prost::Message as _;
 
         let (d, _scratch) = crate::scratch_dir();
-        let path = testlog::demo_log(&d, Some(1), true, true);
-        let log = super::super::infer(&path).unwrap();
+        let log_path = testlog::demo_log(&d, Some(1), true, true);
+        let log = super::super::infer(&log_path).unwrap();
         let locked_run = super::super::trace_id(&log).unwrap();
         let _writer = super::super::WriterLock::acquire(&d, &locked_run, "ingest", None).unwrap();
         let replacement_run = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
         let _other_writer =
             super::super::WriterLock::acquire(&d, replacement_run, "ingest", None).unwrap();
-        let live_staging = d.join(format!("{replacement_run}-trace.json.live.partial"));
+        let live_staging = d.join(format!("{replacement_run}.retrace.live.partial"));
         std::fs::write(&live_staging, b"another active generation").unwrap();
 
         // Deterministically model a source replacement between the initial
@@ -801,7 +678,7 @@ mod tests {
             ..Default::default()
         }
         .encode_length_delimited_to_vec();
-        std::fs::write(&path, replacement).unwrap();
+        std::fs::write(&log_path, replacement).unwrap();
         let error = Request::read_for_locked_run(&log, &locked_run, None).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("replaced while acquiring"), "{message}");
@@ -810,46 +687,249 @@ mod tests {
             std::fs::read(&live_staging).unwrap(),
             b"another active generation"
         );
-        assert!(!d.join(format!("{locked_run}-trace.json")).exists());
-        assert!(!d.join(format!("{replacement_run}-trace.json")).exists());
+        assert!(!path(&d, &locked_run).exists());
+        assert!(!path(&d, replacement_run).exists());
     }
 
     #[test]
-    fn completed_pair_reopens_without_replacing_either_artifact() {
+    fn a_kept_conversion_reopens_without_being_written_again() {
         let (d, _scratch) = crate::scratch_dir();
         let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
         let first = run_cached(&source, &d, &d, false).unwrap();
         assert!(!reused(&first));
-        let t = FileIdentity::read(&first.trace_path).unwrap();
-        let g = FileIdentity::read(&first.graph_path).unwrap();
-        let epath = crate::execution::store_path(&d, testlog::RUN_ID).unwrap();
-        let execution = FileIdentity::read(&epath).unwrap();
+        assert_eq!(first.path, path(&d, testlog::RUN_ID));
+        let written = FileIdentity::read(&first.path).unwrap();
         let second = run_cached(&source, &d, &d, false).unwrap();
         assert!(reused(&second), "{:?}", second.warnings);
-        assert_eq!(FileIdentity::read(&second.trace_path).unwrap(), t);
-        assert_eq!(FileIdentity::read(&second.graph_path).unwrap(), g);
-        assert_eq!(FileIdentity::read(&epath).unwrap(), execution);
+        assert_eq!(second.path, first.path);
+        assert_eq!(FileIdentity::read(&second.path).unwrap(), written);
         assert_eq!(first.dep_capture, second.dep_capture);
         assert_eq!(first.outcome, second.outcome);
+        assert_eq!(
+            second.status_lines[1..],
+            first.status_lines[..],
+            "a conversion that is found says what it said where it was made"
+        );
+        assert_eq!(second.warnings, first.warnings);
         // Explicit export is also the refresh operation.
         assert!(!reused(&run(&source, &d, &d, false).unwrap()));
+        assert_ne!(FileIdentity::read(&first.path).unwrap(), written);
     }
 
     #[test]
-    fn missing_or_changed_execution_details_reconvert_instead_of_hiding_evidence() {
+    fn a_conversion_is_all_that_its_directory_holds_of_a_command() {
+        let (d, _scratch) = crate::scratch_dir();
+        let (out, _scratch) = crate::scratch_dir();
+        let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
+        for cached in [true, false] {
+            if cached {
+                run_cached(&source, &out, &d, false).unwrap();
+            } else {
+                run(&source, &out, &d, false).unwrap();
+            }
+            let mut names: Vec<String> = std::fs::read_dir(&out)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    format!("{}-ingest.lock", testlog::RUN_ID),
+                    format!("{}.retrace", testlog::RUN_ID),
+                ],
+                "cached {cached}: one file, and the lock it was written under"
+            );
+        }
+    }
+
+    #[test]
+    fn a_conversion_that_is_cut_or_longer_than_it_was_is_converted_again() {
         let (d, _scratch) = crate::scratch_dir();
         let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
-        run_cached(&source, &d, &d, false).unwrap();
-        let path = crate::execution::store_path(&d, testlog::RUN_ID).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
+        let first = run_cached(&source, &d, &d, false).unwrap();
+        let whole = std::fs::metadata(&first.path).unwrap().len();
+
+        File::options()
+            .write(true)
+            .open(&first.path)
+            .unwrap()
+            .set_len(whole - 1)
+            .unwrap();
+        let again = run_cached(&source, &d, &d, false).unwrap();
+        assert!(!reused(&again));
+        assert!(
+            miss(&again).contains("this conversion is cut short"),
+            "{}",
+            miss(&again)
+        );
+        assert_eq!(std::fs::metadata(&first.path).unwrap().len(), whole);
         assert!(reused(&run_cached(&source, &d, &d, false).unwrap()));
-        std::fs::OpenOptions::new()
+
+        File::options()
             .append(true)
-            .open(&path)
+            .open(&first.path)
             .unwrap()
             .write_all(b"changed")
             .unwrap();
+        let again = run_cached(&source, &d, &d, false).unwrap();
+        assert!(!reused(&again));
+        assert!(
+            miss(&again).contains("this conversion was changed after it was written"),
+            "{}",
+            miss(&again)
+        );
+        assert!(reused(&run_cached(&source, &d, &d, false).unwrap()));
+
+        // A conversion that is gone is a first open again, and no miss.
+        std::fs::remove_file(&first.path).unwrap();
+        let again = run_cached(&source, &d, &d, false).unwrap();
+        assert!(!reused(&again));
+        assert!(
+            !again
+                .status_lines
+                .iter()
+                .any(|line| line.contains("cache miss")),
+            "{:?}",
+            again.status_lines
+        );
+    }
+
+    #[test]
+    fn a_conversion_with_a_changed_byte_in_a_part_that_is_decoded_is_converted_again() {
+        let (d, _scratch) = crate::scratch_dir();
+        let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
+        let first = run_cached(&source, &d, &d, false).unwrap();
+        let said = [
+            ("note", "the note"),
+            ("trace", "the tables of the trace"),
+            ("graph", "the tables of the graph"),
+            ("table", "the per-action table"),
+        ];
+        for (part, name) in said {
+            change_a_byte_of(&first.path, part);
+            let again = run_cached(&source, &d, &d, false).unwrap();
+            assert!(!reused(&again), "{part}");
+            let why = miss(&again);
+            assert!(
+                why.contains("this conversion was changed after it was written")
+                    && why.contains(name),
+                "{part}: {why}"
+            );
+            let (found, build) = run_cached_whole(&source, &d, &d, false).unwrap();
+            assert!(
+                reused(&found),
+                "{part}: the conversion that replaced it is whole"
+            );
+            assert!(build.graph.is_some() && build.table.is_some());
+        }
+        // A part that the load does not ask for is not read, and is no reason to convert.
+        change_a_byte_of(&first.path, "graph");
+        change_a_byte_of(&first.path, "table");
+        let trace_alone = Want::TRACE_ALONE;
+        let (found, build) =
+            run_cached_keeping(&source, &d, &d, false, Fetch::Allowed, trace_alone, None).unwrap();
+        assert!(reused(&found));
+        assert!(build.is_ok_and(|build| build.graph.is_none() && build.table.is_none()));
+        assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
+
+        // A row that is not an action's is read at every open, and is held to a hash as
+        // the parts above are. An action's row is read when it is asked for: a changed
+        // byte of one is not met by an open.
+        let change_a_byte_of_the_row_with = |text: &str| {
+            let rows = header_of(&first.path)["rows"]["at"].as_u64().unwrap() as usize;
+            let mut bytes = std::fs::read(&first.path).unwrap();
+            let mut rest = bytes[rows..].windows(text.len());
+            let at = rest.position(|part| part == text.as_bytes());
+            bytes[rows + at.expect("the rows hold it")] ^= 1;
+            std::fs::write(&first.path, bytes).unwrap();
+        };
+        change_a_byte_of_the_row_with("run_start");
+        let again = run_cached(&source, &d, &d, false).unwrap();
+        assert!(!reused(&again));
+        let why = miss(&again);
+        assert!(
+            why.contains("this conversion was changed after it was written")
+                && why.contains("the rows that are not rows of actions"),
+            "{why}"
+        );
+        assert!(reused(&run_cached(&source, &d, &d, false).unwrap()));
+        change_a_byte_of_the_row_with("t1 (rustc)");
+        let found = run_cached(&source, &d, &d, false).unwrap();
+        assert!(reused(&found), "an action's row is not read by an open");
+    }
+
+    #[test]
+    fn what_is_read_later_of_a_kept_build_comes_from_its_file() {
+        let (d, _scratch) = crate::scratch_dir();
+        let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
+        let out = run_cached(&source, &d, &d, false).unwrap();
+        let trace = out.trace();
+        // What an action ran: the store in the file is the only record of it.
+        let rows: serde_json::Value = serde_json::from_str(&out.rows_text()).unwrap();
+        let ran = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["args"].get("execution").is_some())
+            .expect("an action with a record of what it ran");
+        let record = crate::execution::load(&trace, ran).unwrap();
+        assert!(record.is_some(), "the record is read from the file");
+        // The per-action table: from the file's chunks. With a byte of them changed it is
+        // refused, where the rows, which are as they were, would still give it.
+        let table = crate::analyses::load_extras(&trace);
+        assert_eq!(table.source_error, None);
+        assert_eq!(table.args.len(), trace.acts.len());
+        change_a_byte_of(&out.path, "table");
+        let table = crate::analyses::load_extras(&out.trace());
+        let refused = table.source_error.expect("a changed table is not read");
+        assert!(refused.contains("the per-action table"), "{refused}");
+    }
+
+    #[test]
+    fn whoever_waits_is_told_that_a_conversion_is_found_and_if_it_cannot_be_read() {
+        let (d, _scratch) = crate::scratch_dir();
+        let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
+        let told = std::sync::Mutex::new(Vec::new());
+        let tell = |now: bool| told.lock().unwrap().push(now);
+        let want = Want {
+            found: Some(&tell),
+            ..ALL
+        };
+        let open = || {
+            let opened = run_cached_keeping(&source, &d, &d, false, Fetch::Allowed, want, None);
+            let (out, _) = opened.unwrap();
+            (reused(&out), std::mem::take(&mut *told.lock().unwrap()))
+        };
+        assert_eq!(open(), (false, vec![]), "a log with no conversion yet");
+        assert_eq!(
+            open(),
+            (true, vec![true]),
+            "its conversion is found, and read"
+        );
+        let conversion = path(&d, testlog::RUN_ID);
+        change_a_byte_of(&conversion, "trace");
+        assert_eq!(
+            open(),
+            (false, vec![true, false]),
+            "found, and then not to be read: the log is converted after all"
+        );
+    }
+
+    #[test]
+    fn a_store_that_is_not_this_conversions_is_converted_again() {
+        let (d, _scratch) = crate::scratch_dir();
+        let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
+        let first = run_cached(&source, &d, &d, false).unwrap();
+        // the store says in its own header, which is where it starts, whose it is
+        let store_at = header_of(&first.path)["store"]["at"].as_u64().unwrap() as usize;
+        let mut bytes = std::fs::read(&first.path).unwrap();
+        let run_at = bytes[store_at..]
+            .windows(testlog::RUN_ID.len())
+            .position(|window| window == testlog::RUN_ID.as_bytes())
+            .expect("the store's header should name the command");
+        bytes[store_at + run_at] ^= 1;
+        std::fs::write(&first.path, bytes).unwrap();
         assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
         assert!(reused(&run_cached(&source, &d, &d, false).unwrap()));
     }
@@ -863,16 +943,23 @@ mod tests {
         assert!(!reused(&run_cached(&source, &d, &d, true).unwrap()));
         assert!(reused(&run_cached(&source, &d, &d, true).unwrap()));
         let request = Request::read(&super::super::infer(&log).unwrap()).unwrap();
-        let path = receipt_path(&d, testlog::RUN_ID);
+        let path = path(&d, testlog::RUN_ID);
         for version in [CONVERSION_VERSION - 1, CONVERSION_VERSION + 1] {
-            let mut receipt: Value =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            receipt["conversion_version"] = serde_json::json!(version);
-            std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+            rewrite_header(&path, |header| {
+                header["of"]["conversion_version"] = serde_json::json!(version);
+            });
             let refreshed = run_cached(&source, &d, &d, true).unwrap();
             assert!(!reused(&refreshed));
-            let trace: Value =
-                serde_json::from_slice(&std::fs::read(&refreshed.trace_path).unwrap()).unwrap();
+            let why = miss(&refreshed);
+            assert!(
+                why.contains(&format!("was made by version {version} of the converter")),
+                "{why}"
+            );
+            assert_eq!(
+                header_of(&path)["of"]["conversion_version"],
+                CONVERSION_VERSION
+            );
+            let trace: serde_json::Value = serde_json::from_str(&refreshed.rows_text()).unwrap();
             let action = trace
                 .as_array()
                 .unwrap()
@@ -883,6 +970,19 @@ mod tests {
             assert!(action["args"]["activity"]["spans"].is_array());
             assert!(action["args"]["span_id"].as_u64().is_some());
         }
+        // a file of another format is no more this converter's than one of another version
+        let format = crate::conversion::FORMAT + 1;
+        rewrite_header(&path, |header| {
+            header["retrace_conversion"] = serde_json::json!(format);
+        });
+        let refreshed = run_cached(&source, &d, &d, true).unwrap();
+        assert!(!reused(&refreshed));
+        let why = miss(&refreshed);
+        assert!(
+            why.contains(&format!("is kept in format {format}")),
+            "{why}"
+        );
+        assert!(reused(&run_cached(&source, &d, &d, true).unwrap()));
         // Unix replacement changes inode identity even with preserved mtime.
         // Elsewhere byte-identical replacement may be reused, but changed
         // bytes must invalidate independently of their size and timestamps.
@@ -918,31 +1018,15 @@ mod tests {
     }
 
     #[test]
-    fn missing_changed_or_unreceipted_artifacts_reconvert() {
-        let (d, _scratch) = crate::scratch_dir();
-        let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
-        let first = run_cached(&source, &d, &d, false).unwrap();
-        std::fs::remove_file(&first.graph_path).unwrap();
-        assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&first.trace_path)
-            .unwrap()
-            .write_all(b" \n")
-            .unwrap();
-        assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
-        std::fs::remove_file(receipt_path(&d, testlog::RUN_ID)).unwrap();
-        assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
-        assert!(reused(&run_cached(&source, &d, &d, false).unwrap()));
-    }
-
-    #[test]
     fn incomplete_capture_is_not_cached_and_a_completed_replacement_is() {
         let (d, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&d, Some(1), true, false);
         let source = Source::Path(log);
-        assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
-        assert!(!receipt_path(&d, testlog::RUN_ID).exists());
+        let short = run_cached(&source, &d, &d, false).unwrap();
+        assert!(!reused(&short));
+        // its conversion is there, and says of no log that it is its conversion
+        assert!(short.path.is_file());
+        assert!(!kept_for_reuse(&d, testlog::RUN_ID));
         assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
         let complete = Source::Path(testlog::demo_log(&d, Some(1), true, true));
         assert!(!reused(&run_cached(&complete, &d, &d, false).unwrap()));
@@ -950,15 +1034,15 @@ mod tests {
     }
 
     #[test]
-    fn no_graph_capture_reuses_without_accepting_an_unrelated_sidecar() {
+    fn a_capture_with_no_graph_is_reused_with_none() {
         let (d, _scratch) = crate::scratch_dir();
         let source = Source::Path(complete_no_graph_log(&d));
-        let first = run_cached(&source, &d, &d, false).unwrap();
-        assert!(!first.graph_path.exists());
-        assert!(reused(&run_cached(&source, &d, &d, false).unwrap()));
-        std::fs::write(&first.graph_path, b"unrelated graph").unwrap();
-        assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
-        assert!(!first.graph_path.exists());
+        let (first, build) = run_cached_whole(&source, &d, &d, false).unwrap();
+        assert!(!reused(&first));
+        assert!(build.graph.is_none());
+        let (second, build) = run_cached_whole(&source, &d, &d, false).unwrap();
+        assert!(reused(&second));
+        assert!(build.graph.is_none());
     }
 
     #[test]
@@ -983,7 +1067,7 @@ mod tests {
         let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
         run_cached(&source, &d, &d, false).unwrap();
         // d is not a Buck checkout and has no UUID.pb.zst download. The
-        // receipt names the arbitrary local source from the first open.
+        // note names the arbitrary local source from the first open.
         let out = run_cached(&Source::TraceId(testlog::RUN_ID.to_owned()), &d, &d, false).unwrap();
         assert!(reused(&out));
         assert!(!d.join(format!("{}.pb.zst", testlog::RUN_ID)).exists());
@@ -1000,67 +1084,51 @@ mod tests {
         std::fs::copy(log, logs.join(format!("stamp_build_{wrong}_events.pb"))).unwrap();
         let error = run_cached(&Source::TraceId(wrong.to_owned()), &d, &d, false).unwrap_err();
         assert!(error.to_string().contains("requested build"), "{error:#}");
-        assert!(!d.join(format!("{wrong}-trace.json")).exists());
+        assert!(!path(&d, wrong).exists());
     }
 
     #[test]
-    fn corrupt_receipt_and_wrong_emitted_generation_cannot_become_hits() {
+    fn a_note_that_names_another_log_or_command_cannot_become_a_hit() {
         let (d, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&d, Some(1), true, true);
         let source = Source::Path(log.clone());
         let out = run_cached(&source, &d, &d, false).unwrap();
+        // The same conversion under the name of another command: neither a log of that
+        // command nor that command's ID finds it.
+        let other = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        std::fs::copy(&out.path, path(&d, other)).unwrap();
+        let by_id = lookup_id(other, &d, false, ALL, None);
+        assert!(!matches!(by_id, Ok(Some(_))), "found by the wrong ID");
         let request = Request::read(&super::super::infer(&log).unwrap()).unwrap();
-        let stored = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
-        let execution_info = stored.runs[0].execution_store.as_ref().unwrap();
+        let moved = Request {
+            trace_id: other.to_owned(),
+            ..request
+        };
+        let refusal = lookup(&moved, &d, false, ALL, None).err().unwrap();
         assert!(
-            record(
-                &request,
-                &d,
-                false,
-                &out,
-                "not-the-emitted-generation",
-                execution_info,
-                None,
-            )
-            .is_err()
+            refusal.to_string().contains("source file identity changed"),
+            "{refusal:#}"
         );
-        let receipt = receipt_path(&d, testlog::RUN_ID);
-        std::fs::write(&receipt, b"{torn receipt").unwrap();
-        assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
+        // the conversion itself is found by its own log and its own ID
         assert!(reused(&run_cached(&source, &d, &d, false).unwrap()));
-        // Receipt publication failure does not discard usable output.
-        std::fs::remove_file(&receipt).unwrap();
-        std::fs::create_dir(&receipt).unwrap();
-        let out = run_cached(&source, &d, &d, false).unwrap();
-        assert!(out.trace_path.is_file() && out.graph_path.is_file());
-        assert!(
-            out.warnings
-                .iter()
-                .any(|w| w.contains("could not record reusable conversion"))
-        );
-        crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
+        let by_id = lookup_id(testlog::RUN_ID, &d, false, ALL, None).unwrap();
+        assert!(by_id.is_some());
     }
 
     #[test]
-    fn same_uuid_different_capture_and_mixed_pair_cannot_reuse() {
+    fn the_same_command_id_from_another_log_cannot_reuse() {
         let (d, _scratch) = crate::scratch_dir();
         let (other, _other_scratch) = crate::scratch_dir();
         let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
-        let first = run_cached(&source, &d, &d, false).unwrap();
+        run_cached(&source, &d, &d, false).unwrap();
         let different = Source::Path(complete_no_graph_log(&other));
-        let second = run_cached(&different, &d, &other, false).unwrap();
+        let (second, build) = run_cached_whole(&different, &d, &other, false).unwrap();
         assert!(!reused(&second));
-        assert!(!second.graph_path.exists());
-        assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
-        // Pair a completed trace with the graph from an incomplete capture.
-        let torn = run(
-            &Source::Path(testlog::demo_log(&other, Some(1), true, false)),
-            &other,
-            &other,
-            false,
-        )
-        .unwrap();
-        std::fs::copy(torn.graph_path, &first.graph_path).unwrap();
-        assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
+        assert_eq!(miss(&second), "source file identity changed");
+        assert!(build.graph.is_none());
+        // the conversion is now the other log's, and the first log's is gone with its graph
+        let (again, build) = run_cached_whole(&source, &d, &d, false).unwrap();
+        assert!(!reused(&again));
+        assert!(build.graph.is_some());
     }
 }

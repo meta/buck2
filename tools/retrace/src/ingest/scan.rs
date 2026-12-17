@@ -2861,7 +2861,10 @@ mod execution_tests {
         for phases in [false, true] {
             for workers in [0, 1, 4] {
                 let staged = crate::ingest::Staged::beside(dir.join("execution.bin"));
-                let mut writer = execution::DetailWriter::create(&staged.write_to).unwrap();
+                let mut writer = execution::DetailWriter::in_part(
+                    std::fs::File::create(&staged.write_to).unwrap(),
+                )
+                .unwrap();
                 let scan = runtime
                     .block_on(scan_with_workers_and_details(
                         &log,
@@ -2940,7 +2943,9 @@ mod execution_tests {
         let log = fixture_log(&dir, false);
         let runtime = testlog::runtime();
         let staged = crate::ingest::Staged::beside(dir.join("failed.bin"));
-        let mut writer = execution::DetailWriter::create(&staged.write_to).unwrap();
+        let mut writer =
+            execution::DetailWriter::in_part(std::fs::File::create(&staged.write_to).unwrap())
+                .unwrap();
         writer.fail_writes_after(0);
         let error = runtime
             .block_on(scan_with_workers_and_details(
@@ -2977,7 +2982,9 @@ mod execution_tests {
         let mut expected = None;
         for workers in [0, 1, 4] {
             let staged = crate::ingest::Staged::beside(dir.join("prefix.bin"));
-            let mut writer = execution::DetailWriter::create(&staged.write_to).unwrap();
+            let mut writer =
+                execution::DetailWriter::in_part(std::fs::File::create(&staged.write_to).unwrap())
+                    .unwrap();
             let scan = runtime
                 .block_on(scan_with_workers_and_details(
                     &log,
@@ -3373,15 +3380,11 @@ mod tests {
                     assert_eq!(scan.integrity.alias_cycles, 1);
                 }
                 if matches!(case, StructureCase::Complete | StructureCase::NoTouch) {
-                    let trace = crate::ingest::Staged::beside(
-                        dir.join(format!("trace-{case:?}-{interface}.json")),
-                    );
-                    let graph = crate::ingest::Staged::beside(
-                        dir.join(format!("graph-{case:?}-{interface}.json")),
-                    );
-                    super::super::emit::emit(scan, &trace, Some(&graph), false).unwrap();
-                    let trace = crate::parse::parse(trace.write_to.to_str().unwrap()).unwrap();
-                    let graph = crate::graph::load_graph(graph.write_to.to_str().unwrap()).unwrap();
+                    let name = format!("{case:?}-{interface}");
+                    let (trace, graph, _) = testlog::emitted_files(scan, &dir, &name, false);
+                    let trace = crate::parse::parse(trace.to_str().unwrap()).unwrap();
+                    let graph = graph.expect("the capture gives a graph");
+                    let graph = crate::graph::load_graph(graph.to_str().unwrap()).unwrap();
                     if case == StructureCase::NoTouch {
                         let coverage = graph.meta.coverage.as_ref().unwrap();
                         assert_eq!(coverage.action_rows, Some(0));
@@ -3427,21 +3430,15 @@ mod tests {
                 assert_eq!(state.scope(), Some(CaptureScope::CurrentActionAncestors));
                 assert_eq!(state.is_complete(), Some(true), "{:?}", state.problems());
                 assert_eq!(state.to_json()["structure_wall_time_us"], 123);
-                let trace = crate::ingest::Staged::beside(
-                    dir.join(format!("activity-{empty}-{interface}-trace.json")),
-                );
-                let graph = crate::ingest::Staged::beside(
-                    dir.join(format!("activity-{empty}-{interface}-graph.json")),
-                );
-                let emitted = super::super::emit::emit(scan, &trace, Some(&graph), false).unwrap();
+                let name = format!("activity-{empty}-{interface}");
+                let (trace, graph, said) = testlog::emitted_files(scan, &dir, &name, false);
                 assert!(
-                    emitted
-                        .status_lines
-                        .iter()
+                    said.iter()
                         .any(|line| line.contains("actions-that-ran dependency graph"))
                 );
-                let trace = crate::parse::parse(trace.write_to.to_str().unwrap()).unwrap();
-                let graph = crate::graph::load_graph(graph.write_to.to_str().unwrap()).unwrap();
+                let trace = crate::parse::parse(trace.to_str().unwrap()).unwrap();
+                let graph = graph.expect("the capture gives a graph");
+                let graph = crate::graph::load_graph(graph.to_str().unwrap()).unwrap();
                 assert_eq!(graph.meta.enc, Some(3));
                 assert_eq!(graph.meta.kind, "current_action_ancestors");
                 assert_eq!(
@@ -3924,22 +3921,12 @@ mod tests {
                 assert!(cp.approximate_alignment);
                 let which = format!("interface={interface}, phases={phases}");
                 testlog::assert_same(&mut expected_profile, profile.clone(), &which);
-                let trace = crate::ingest::Staged::beside(
-                    dir.join(format!("{phases}-{interface}-trace.json")),
-                );
-                let graph = crate::ingest::Staged::beside(
-                    dir.join(format!("{phases}-{interface}-graph.json")),
-                );
-                let summary = super::super::emit::emit(scan, &trace, Some(&graph), phases).unwrap();
-                let graph_bytes = match summary.graph {
-                    super::super::emit::GraphOutcome::Written => {
-                        Some(std::fs::read(&graph.write_to).unwrap())
-                    }
-                    super::super::emit::GraphOutcome::NotWritten => None,
-                };
-                let bytes = (std::fs::read(&trace.write_to).unwrap(), graph_bytes);
+                let name = format!("{phases}-{interface}");
+                let (trace, graph, _) = testlog::emitted_files(scan, &dir, &name, phases);
+                let graph_bytes = graph.map(|graph| std::fs::read(graph).unwrap());
+                let bytes = (std::fs::read(&trace).unwrap(), graph_bytes);
                 testlog::assert_same(&mut expected_bytes, bytes, &which);
-                let parsed = crate::parse::parse(trace.write_to.to_str().unwrap()).unwrap();
+                let parsed = crate::parse::parse(trace.to_str().unwrap()).unwrap();
                 assert_eq!(parsed.runs.len(), 1);
                 assert_eq!(parsed.runs[0].outcome, crate::types::Outcome::Success);
                 // Emission links the reported action step (span 10) to the trace's only action.

@@ -2905,8 +2905,8 @@ const EXECUTION_STDERR_HEAD: &str = "captured stderr (ANSI stays text): \u{1b}[3
 /// injecting private GUI state. The directory they are in goes when this is dropped.
 struct ExecutionFixture {
     _directory: tempfile::TempDir,
+    /// The conversion file of the build.
     trace: PathBuf,
-    store: PathBuf,
     stderr_bytes: u64,
 }
 
@@ -2923,13 +2923,17 @@ impl ExecutionFixture {
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
         let directory = builder.tempdir().unwrap();
+        // What the actions ran, in a file of its own, and then the rows that point into it:
+        // the conversion file is made of the two.
+        let store = directory.path().join("execution.bin");
+        let rows = directory.path().join("execution-trace.json");
         let mut fixture = Self {
-            trace: directory.path().join("execution-trace.json"),
-            store: execution::store_path(directory.path(), EXECUTION_RUN).unwrap(),
+            trace: directory.path().join("execution.retrace"),
             _directory: directory,
             stderr_bytes: 0,
         };
-        let mut writer = execution::DetailWriter::create(&fixture.store).unwrap();
+        let mut writer =
+            execution::DetailWriter::in_part(std::fs::File::create(&store).unwrap()).unwrap();
         let stdout = writer.append_text(EXECUTION_STDOUT).unwrap();
         let mut stderr = EXECUTION_STDERR_HEAD.to_owned();
         while stderr.len() <= execution::PREVIEW_BYTES {
@@ -3013,7 +3017,6 @@ impl ExecutionFixture {
             }))
             .unwrap();
         let info = writer.finish().unwrap();
-        execution::stamp(&fixture.store, EXECUTION_RUN, EXECUTION_CAPTURE, &info).unwrap();
         let trace = format!(
             r#"[
 {{"ph":"M","cat":"run","name":"run_start","ts":1000000,"pid":1,"args":{{"v":1,"run":"{EXECUTION_RUN}","capture":"{EXECUTION_CAPTURE}","execution_store":{{"bytes":{bytes}}},"tool":"buck2","cwd":"/fixture","argv":["buck2","build","fbcode//fixture:one"]}}}},
@@ -3028,12 +3031,13 @@ impl ExecutionFixture {
             second_offset = second.offset,
             second_len = second.len,
         );
-        std::fs::write(&fixture.trace, trace).unwrap();
+        std::fs::write(&rows, trace).unwrap();
+        retrace::ingest::testlog::conversion_of(&rows, None, Some(&store), &fixture.trace);
         fixture
     }
 
     fn ready(&self) -> gui::Ready {
-        let mut tr = parse::parse(self.trace.to_str().unwrap()).unwrap();
+        let mut tr = retrace::ingest::testlog::trace_of(&self.trace);
         tr.parse_ms = 7;
         tr.index_ms = 3;
         let run = Some(EXECUTION_RUN.to_owned());
@@ -7642,28 +7646,23 @@ impl DemoCache {
         cache
     }
 
-    /// A command of `bytes` bytes in all, last written `age` seconds before [`demo_now`].
+    /// A command of `bytes` bytes in all, last written `age` seconds before [`demo_now`]:
+    /// its conversion, whose note has the command line `args`, or with none a file of that
+    /// name that is no conversion.
     fn command(&self, id: &str, args: Option<&[&str]>, bytes: usize, age: u64) {
-        let header = match args {
+        let conversion = self.dir.join(format!("{id}.retrace"));
+        match args {
             Some(args) => {
-                // none of the arguments needs escaping
-                let argv: Vec<String> = args.iter().map(|arg| format!("\"{arg}\"")).collect();
-                format!(
-                    "[\n{{\"args\":{{\"argv\":[{}],\"run\":\"{id}\"}},\"name\":\"run_start\"}},\n",
-                    argv.join(",")
-                )
+                let made =
+                    retrace::ingest::testlog::conversion_file(&self.dir, id, args, bytes as u64);
+                assert_eq!(made, conversion);
             }
-            None => "not a trace\n".to_owned(),
-        };
-        let trace = format!("{header}{}", " ".repeat(bytes / 2 - header.len()));
-        for (name, contents) in [
-            ("-trace.json", trace.into_bytes()),
-            ("-graph.json", vec![b' '; bytes / 2 - 64]),
-            ("-ingest-cache.json", vec![b' '; 64]),
-            ("-ingest.lock", Vec::new()),
-        ] {
-            let path = self.dir.join(format!("{id}{name}"));
-            std::fs::write(&path, contents).unwrap();
+            None => std::fs::write(&conversion, vec![b' '; bytes]).unwrap(),
+        }
+        assert_eq!(std::fs::metadata(&conversion).unwrap().len(), bytes as u64);
+        let lock = self.dir.join(format!("{id}-ingest.lock"));
+        std::fs::write(&lock, b"").unwrap();
+        for path in [conversion, lock] {
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(path)
@@ -7674,7 +7673,7 @@ impl DemoCache {
     }
 
     fn has(&self, id: &str) -> bool {
-        self.dir.join(format!("{id}-trace.json")).exists()
+        self.dir.join(format!("{id}.retrace")).exists()
     }
 }
 
@@ -7730,12 +7729,7 @@ fn the_local_cache_popup_lists_the_cache_and_removes_a_command() {
     h.get_by_label_contains("9.0 MiB");
 
     // Another retrace can take a command out of the cache while the popup still lists it.
-    for file in [
-        "-trace.json",
-        "-graph.json",
-        "-ingest-cache.json",
-        "-ingest.lock",
-    ] {
+    for file in [".retrace", "-ingest.lock"] {
         std::fs::remove_file(cache.dir.join(format!("{CACHED_TEST}{file}"))).unwrap();
     }
     click_and_settle(&mut h, &format!("Remove {CACHED_TEST}"));
@@ -7758,19 +7752,19 @@ fn the_local_cache_popup_opens_a_command_to_show_what_it_is() {
     let mut h = local_cache_harness(&cache);
     assert!(h.state().open.req.is_none());
     click(&mut h, &format!("Open {CACHED_TEST}"));
-    let trace = cache.dir.join(format!("{CACHED_TEST}-trace.json"));
+    let conversion = cache.dir.join(format!("{CACHED_TEST}.retrace"));
     assert!(
-        matches!(&h.state().open.req, Some(gui::open::Request::Trace(path)) if *path == trace),
-        "Open should ask for the trace the cache holds, with nothing converted or fetched"
+        matches!(&h.state().open.req, Some(gui::open::Request::Trace(path)) if *path == conversion),
+        "Open should ask for the conversion the cache holds, with nothing converted or fetched"
     );
     assert!(
         h.state().open.cache.is_some(),
         "the popup should stay open: the next command is looked at from it"
     );
 
-    // A command the cache has no trace of is opened by its Command ID.
+    // A command the cache has no conversion of is opened by its Command ID.
     h.state_mut().open.req = None;
-    std::fs::remove_file(cache.dir.join(format!("{CACHED_OLD}-trace.json"))).unwrap();
+    std::fs::remove_file(cache.dir.join(format!("{CACHED_OLD}.retrace"))).unwrap();
     click(&mut h, &format!("Open {CACHED_OLD}"));
     assert!(
         matches!(
@@ -7778,7 +7772,27 @@ fn the_local_cache_popup_opens_a_command_to_show_what_it_is() {
             Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(id), _))
                 if id == CACHED_OLD
         ),
-        "with no trace in the cache the command is opened by its Command ID"
+        "with no conversion in the cache the command is opened by its Command ID"
+    );
+
+    // So is a command whose conversion another version of the converter made: its file is
+    // listed, and is not opened as it is.
+    h.state_mut().open.req = None;
+    let mut bytes = std::fs::read(&conversion).unwrap();
+    let version = b"\"conversion_version\":";
+    let at = bytes
+        .windows(version.len())
+        .position(|part| part == version);
+    bytes[at.unwrap() + version.len()] += 1;
+    std::fs::write(&conversion, bytes).unwrap();
+    click(&mut h, &format!("Open {CACHED_TEST}"));
+    assert!(
+        matches!(
+            &h.state().open.req,
+            Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(id), _))
+                if id == CACHED_TEST
+        ),
+        "a conversion of another version is converted again from the command's log"
     );
 }
 
@@ -7788,7 +7802,7 @@ fn the_local_cache_popup_opens_a_command_to_show_what_it_is() {
 fn the_local_cache_popup_does_not_open_the_command_on_screen_over_itself() {
     let cache = DemoCache::new();
     let mut app = ready();
-    let on_screen = cache.dir.join(format!("{CACHED_BUILD}-trace.json"));
+    let on_screen = cache.dir.join(format!("{CACHED_BUILD}.retrace"));
     Arc::get_mut(&mut app.tr)
         .expect("nothing else should hold the trace before the window is drawn")
         .path = on_screen.display().to_string();

@@ -80,7 +80,7 @@ incomplete, its action-end, tset-definition, structure, alias and lambda-input c
 the stream, and nothing referenced is undefined. A trace converted before lambda inputs
 were counted has neither count of them, and is held to the other four.
 
-Retrace full sidecars retain `kind:"full", enc:2`. Activity sidecars use
+Retrace full graphs retain `kind:"full", enc:2`. Activity graphs use
 `kind:"current_action_ancestors", enc:3` and preserve scope in `dep_capture` metadata.
 Older readers reject `enc:3`; new readers reject inconsistent kind/encoding/scope.
 An intact scoped capture can have zero nodes on a no-touch command.
@@ -135,21 +135,27 @@ signal establishes an outcome. A retained terminal diagnostic is bounded to
 16 KiB and is not query stdout or a reconstructed test report. Converter cache
 versioning prevents reuse of older output with different outcome semantics.
 
-An ingest stages three artifacts beside their final names: the execution
-evidence store, dependency graph when available, and trace. After validation,
-publication renames them in that order: execution, graph, trace. A validation
-refusal leaves existing final artifacts unchanged and removes its staging files.
-When this conversion produces no graph, the earlier `-graph.json` for that
-command is removed after publishing the trace; status output records the removal.
-After successful publication, eligible completed conversions record a separate
-cache receipt. Failure to write that receipt may require reconversion next time;
-it does not invalidate the published evidence.
+An ingest stages one file beside its final name, `<Command ID>.retrace`: the
+execution evidence store, the rows of the trace, the tables that a load reads,
+the dependency graph when available, and a note of what the conversion had to
+say and which log it is of. After validation, publication is one rename. A
+validation refusal leaves an existing conversion unchanged and removes its
+staging file. A conversion that a later open of the same log may reuse names
+that log in its note; one of a log that was short of the whole build, or that
+changed while it was converted, names none and is converted again.
 
 A per-command writer lock serializes conversions of the same command in one
-output directory. A reader that starts after ingest returns sees matching
-artifacts. Readers already open during publication are not coordinated with the
-writer, and the renames are not one atomic transaction. A mixed trace/graph
-generation is caught by the
+output directory. A reader that starts after ingest returns sees one whole
+conversion. A reader that has the file open during publication goes on reading
+the file it opened. A file that is cut, that is longer than its header says, or
+whose tables are not the bytes that were written is not read: opened through
+its log it is converted again, and opened by its path it is refused. The same
+holds for a file of another format, and for one that another version of the
+converter made. It holds too for a file in which a row that is not the row of
+an action was changed: those rows are read at every open. The rows of actions,
+and the record of what each action ran, are read one at a time when one is
+asked for, and are not held to the bytes that were written.
+The trace and the graph of a conversion are held together by the
 `capture` stamp both headers carry. The stamp names the conversion, not the bytes
 it wrote: it is derived from the event log's own bytes, the converter's version and
 the options that change what is written. The same log converted again by the same
@@ -159,28 +165,24 @@ vouch for a converted file that was changed afterwards. `--json` prints it as
 `trace.capture` (null for a trace with none), so that a caller can tell whether it
 has already handled this log with this converter. The execution-store reader
 also verifies run, capture stamp and `StoreInfo` against the trace before exposing
-recorded commands or output streams. Publication I/O failure can leave a mixed
-generation between renames; identity checks detect it, but publication does not
-roll back already renamed artifacts. A trace
+recorded commands or output streams. A trace
 and a graph whose stamps differ, or of which only one is stamped, are
-refused as a pair: a discovered sidecar is ignored with a warning, an
-explicit `--graph=` refuses. Two unstamped files, written before the
-stamp existed, still load. A graph header naming a different run than
+refused as a pair: the graph is left out with a warning. A pair that
+carries no stamp at all still loads. A graph header naming a different run than
 the selected trace run is refused the same way.
 
 ### One pass, with nothing written (`--no-cache`)
 
 `--no-cache` reads an event log, or the log of a Command ID, straight into the
-loaded build. It writes no trace, no graph, no record of what each action ran,
-no receipt and no lock in the cache, and it neither reads the cache nor adds to
-it. The rows are the rows a conversion writes, read by the readers of the
-converted files, so `--json`, `--stats` and `--summary` print what they print
-from converted files, and refuse what they refuse. What may differ, and nothing
-else:
+loaded build. It writes no conversion and no lock in the cache, and it neither
+reads the cache nor adds to it. The rows are the rows a conversion writes, read
+as a conversion reads them where it makes them, only never written out as text;
+so `--json`, `--stats` and `--summary` print what they print from a conversion,
+and refuse what they refuse. What may differ, and nothing else:
 
 - What names the build. `trace.path` and `trace.graph.path` in `--json`, the
   first word of the two `--summary` lines and the `Trace file` row of the
-  overview name the event log in place of the converted files: by the path
+  overview name the event log in place of the conversion file: by the path
   that was given, where one was; by the log's own path for `--last` and for a
   Command ID whose log is in the checkout; and by the Command ID where the log
   had to be downloaded.
@@ -192,20 +194,14 @@ else:
   that names the record of what each action ran, are not printed.
 - The record of what each action ran is not made, so the rows do not point into
   one. Nothing that `--json`, `--stats` or `--summary` prints is read from it.
-- What `--max-input-bytes` is held against. It is held against the event log,
-  and then against the rows as they are made, which are the trace file a
-  conversion writes less each row's pointer into the record of what the action
-  ran (some 65 bytes a row, about a twentieth of the file). A build is refused
-  as soon as its rows pass the limit, without their size (`<log>: the trace is
-  over the N byte input cap`). So a limit refuses here what it refuses as a
-  converted file, but for a limit within that last twentieth of the file's
-  size. The dependency graph has no file to measure and is not held to the
-  limit, where a converted graph file over it is refused or left out.
+- What `--max-input-bytes` is held against: the event log, and nothing else.
+  The rows are never text, so they have no size to hold to the limit. A log
+  under the limit is read here even where a conversion of it writes rows over
+  the limit, which is refused. The dependency graph is of any size both ways:
+  a conversion keeps it as tables, not as text.
 
-Words that speak of files stay as they are. A dependency graph that cannot be
-used is left out with the warning of the converting way (`ignoring
-auto-discovered graph sidecar: ...`), and a cycle is still said to mean that
-"the file is corrupt", though no sidecar and no file exist: the graph goes
+A dependency graph that cannot be used is left out with the warning of the
+converting way (`ignoring the dependency graph: ...`): the graph goes
 through the same checks, and says the same.
 
 `trace.capture` is the stamp a conversion of the same log with the same options
@@ -220,11 +216,10 @@ retrace holds.
 
 It is refused, with exit code 2 and before anything is read:
 
-- with a trace JSON, which is read as it is;
+- with a conversion, which is read as it is;
 - with no `--json`, `--stats` or `--summary`: the window opens converted files;
 - with `--out=`, which names where files go, and with `retrace ingest`, which
   writes files;
-- with `--graph=`: the dependency graph is the event log's own;
 - with `--action=action:N`: one pass keeps the whole row of one action, found
   by its exact name, and `action:N` is a row number in a converted trace.
   `--action=<exact name>` works. A name that several actions share is refused
@@ -246,7 +241,7 @@ rows or unfinished run records: artifact health is checked independently.
   whose outcome the log does not record is reported as unknown, never
   as success.
 - `2` — refusal or usage error, with the reason on stderr: unreadable
-  or over-cap input, an unsupported-encoding, cyclic or corrupt graph, an
+  or over-cap input, an unsupported-encoding or corrupt graph, an
   ambiguous or unknown `--run`, an unknown `--json` topic. An ingest
   validation refusal publishes no new trace, graph or execution store; existing
   final artifacts remain intact. Publication I/O failures have the narrower

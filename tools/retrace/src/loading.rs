@@ -11,18 +11,17 @@
 //! One door to a build that is ready for the analyses, for the command line
 //! and for any other program that links retrace.
 //!
-//! [`load`] takes what names a build: a converted trace, or an event log, a
+//! [`load`] takes what names a build: a conversion file, or an event log, a
 //! Command ID or the newest local log. A log is converted into a cache first,
-//! or read in one pass with nothing written. `load` hands back the trace, the
-//! dependency graph where there is a usable one, and the per-action table the
-//! analyses read beside them.
+//! unless its conversion is found there, or read in one pass with nothing
+//! written. `load` hands back the trace, the dependency graph where there is a
+//! usable one, and the per-action table the analyses read beside them.
 //!
 //! `load` prints nothing. What a person would be told on the way is handed to
-//! the caller as it arises, in the order it arises. Two layers below it still
-//! write to stderr themselves where files are converted and read: the
-//! conversion of an event log into the cache says that it converts, and the
-//! reader of a graph file says how many of its lines were not JSON. A log
-//! that is read in one pass goes through neither.
+//! the caller as it arises, in the order it arises. One layer below it still
+//! writes to stderr itself: the conversion of an event log into the cache
+//! says that it converts. A log that is read in one pass does not go through
+//! it.
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -32,24 +31,28 @@ use thiserror::Error;
 
 use crate::analyses;
 use crate::analyses::Extras;
+use crate::conversion;
+use crate::conversion::Build;
 use crate::graph;
 use crate::graph::Graph;
 use crate::graph::GraphLoadOpts;
 use crate::ingest;
 use crate::ingest::store;
 use crate::ingest::unwritten;
+use crate::ingest::unwritten::Built;
 use crate::ingest::unwritten::Want;
-use crate::pair;
 use crate::parse;
 use crate::parse::LoadOpts;
 use crate::types::Trace;
 
 /// What names the build.
 pub enum Input<'a> {
-    /// A converted trace, by its path.
+    /// A converted build, by its path: a conversion file as a cache keeps it
+    /// (`<Command ID>.retrace`). Any other file is refused: see [`not_opened`].
     Trace(&'a str),
     /// An event log. It is converted into the directory `cache`, unless its conversion is
-    /// found there, unchanged.
+    /// found there, unchanged. A conversion that is made here hands the trace and the graph
+    /// over as it has them in memory; one that is found is read from its file.
     Log {
         source: &'a ingest::Source,
         /// Where the search for the checkout's own logs starts.
@@ -60,6 +63,8 @@ pub enum Input<'a> {
         /// Where `cache` is the local cache: the size to bring it back under once the
         /// command is in it.
         cache_limit: Option<u64>,
+        /// Whether a command that has no log on this machine may have its log fetched.
+        fetch: ingest::Fetch,
     },
     /// An event log, read in one pass. Nothing is written and no cache is looked at: the
     /// log is read again by every load. The loaded build is the one that `Log` gives, with
@@ -82,38 +87,38 @@ pub enum Input<'a> {
 }
 
 /// Where the dependency graph comes from.
-pub enum GraphFrom<'a> {
-    /// The graph beside the trace, where there is one. One that cannot be used is left out,
-    /// and a warning says why.
+pub enum GraphFrom {
+    /// The build's own graph, where it has one: the graph of the event log, or the one
+    /// that a conversion file holds. One that cannot be used is left out, and a warning
+    /// says why.
     Beside,
-    /// The graph at this path. One that cannot be used refuses the load.
-    File(&'a str),
     /// No graph is read.
     Nowhere,
 }
 
 pub struct Request<'a> {
     pub input: Input<'a>,
-    /// For a log that is read in one pass the graph is the log's own: `Beside` asks for
-    /// it, and a `File` is refused.
-    pub graph: GraphFrom<'a>,
+    pub graph: GraphFrom,
     /// Whether to read the per-action table that `--json` and `--stats` need.
     pub extras: bool,
     /// Which run of a trace that holds several: its Command ID, or its place among them.
     pub run: Option<&'a str>,
     /// Load a graph that has a cycle, with what every result then has to say about it.
     pub repair_cycles: bool,
-    /// The largest input that is read, the most threads that read it, and the smallest
-    /// piece of it that a thread reads. For a log that is read in one pass the input is
-    /// the log, the threads are those that make and read the rows, and the pieces are of
-    /// rows.
+    /// The largest input that is read and, for a log that is read in one pass, the most
+    /// threads that make and read its rows.
     pub limits: &'a LoadOpts,
     /// Set to stop the load, which then ends with [`LoadError::Cancelled`]. It is heeded
-    /// while an event log is converted or read in one pass: between the steps, and within
-    /// the long ones every few thousand records or rows. The longest stretch with no look
-    /// at it is where the rows are put in order, a few seconds for a build of millions of
-    /// actions. Reading converted files is not interrupted.
+    /// while an event log is converted or read in one pass, and while the graph is made
+    /// of what either has in memory: between the steps, and within the long ones every
+    /// few thousand records or rows. The longest stretch with no look at it is where the
+    /// rows are put in order, a few seconds for a build of millions of actions. Reading
+    /// a converted build is not interrupted.
     pub cancel: Option<&'a AtomicBool>,
+    /// Told `true` once the conversion of an event log is found in its cache and is about
+    /// to be read: nothing is converted from then on. Told `false` if that conversion
+    /// cannot be read after all, and the log is converted.
+    pub found: Option<&'a (dyn Fn(bool) + Sync)>,
 }
 
 /// Something a person would be told while a build is loaded.
@@ -152,16 +157,23 @@ pub enum LoadError {
 }
 
 /// A trace with its run settled, and what was read for it, before the graph is admitted.
-struct Read {
-    trace: Trace,
-    run: Option<String>,
+pub(crate) struct Read {
+    pub(crate) trace: Trace,
+    pub(crate) run: Option<String>,
     /// The graph, or why it cannot be used, where there is one.
-    graph: Option<anyhow::Result<Graph>>,
+    pub(crate) graph: Option<anyhow::Result<Graph>>,
     /// The per-action table, where it was made while the trace was.
-    table: Option<Extras>,
-    viewing: Option<store::Viewing>,
-    /// The graph is one the caller did not name.
-    discovered: bool,
+    pub(crate) table: Option<Extras>,
+    pub(crate) viewing: Option<store::Viewing>,
+}
+
+/// What is said of `what`, which was given to be opened and is not an event log, a Command
+/// ID or a conversion file by its name. Nothing else is opened: a trace JSON is not.
+pub fn not_opened(what: &str) -> String {
+    format!(
+        "{what} is not an event log, a Command ID or a .retrace file: give retrace one of \
+         those (it does not open a trace JSON)"
+    )
 }
 
 /// Loads the build that `request` names. `tell` is given, in order, what a person would be
@@ -170,13 +182,26 @@ pub fn load(request: &Request<'_>, tell: &mut dyn FnMut(Note)) -> Result<Loaded,
     load_noting(request, tell, &|| {})
 }
 
-/// [`load`]. `graph_asks` is called each time the making of a graph from the rows of one
+/// Reads the build that `request` names, and settles its run. The graph is not yet held to
+/// the trace: it comes back as it was read, or with why it could not be. `kept_at` is told
+/// where the conversion of an event log is once it is in its cache, made or found, and
+/// before its build is settled: a load that is refused from there on leaves it there.
+pub(crate) fn read(
+    request: &Request<'_>,
+    tell: &mut dyn FnMut(Note),
+    kept_at: &mut dyn FnMut(&Path),
+) -> Result<Read, LoadError> {
+    read_noting(request, tell, &|| {}, kept_at)
+}
+
+/// [`read`]. `graph_asks` is called each time the making of a graph from the rows of one
 /// pass asks whether to go on, before the answer is looked up.
-fn load_noting(
+fn read_noting(
     request: &Request<'_>,
     tell: &mut dyn FnMut(Note),
     graph_asks: &dyn Fn(),
-) -> Result<Loaded, LoadError> {
+    kept_at: &mut dyn FnMut(&Path),
+) -> Result<Read, LoadError> {
     let cancelled = || request.cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     // Whatever went wrong after the caller asked to stop is the stop, not a refusal.
     let refusal = |error: anyhow::Error| {
@@ -186,42 +211,67 @@ fn load_noting(
             LoadError::Refused(error)
         }
     };
-    // The trace at `path`, and the graph that the request asks for with it.
-    let read_files = |path: String, viewing: Option<store::Viewing>| {
-        // A conversion stops itself; a converted trace is not read for a caller that said
-        // stop.
+    let largest = request.limits.max_input_bytes;
+    // The build of a conversion file, with its run settled. The file's rows are what the
+    // limit on the size of an input is held against: they are the text of the build. A
+    // file that was there is held to it before it is read, and one that this load made is
+    // held to it here. Its graph has its cycles, and is refused here for them unless the
+    // request repairs them: the same file opens both ways.
+    let read_kept = |build: Build, viewing: Option<store::Viewing>| {
         if cancelled() {
             return Err(LoadError::Cancelled);
         }
-        let (graph_path, discovered) = match request.graph {
-            GraphFrom::Beside => (graph::sibling_graph_path(&path), true),
-            GraphFrom::File(graph) => (Some(graph.to_owned()), false),
-            GraphFrom::Nowhere => (None, true),
-        };
-        // The graph is read for the trace, and beside it where that is sooner. It is taken,
-        // and says what it has to say, only once the trace and the run are settled.
-        let (settled, graph_read) = pair::read(
-            &path,
-            request.limits,
-            request.run,
-            graph_path.as_deref(),
-            GraphLoadOpts {
-                max_input_bytes: request.limits.max_input_bytes,
-                repair_cycles: request.repair_cycles,
-                ..Default::default()
-            },
-        );
-        let (trace, run) = settled.map_err(refusal)?;
+        let Build {
+            trace,
+            graph,
+            table,
+        } = build;
+        if let Some(file) = trace.conversion() {
+            conversion::check_rows_bytes(file, largest).map_err(refusal)?;
+        }
+        let run = parse::select_trace_run(&trace, request.run).map_err(refusal)?;
         Ok(Read {
             trace,
             run,
-            graph: graph_read.map(pair::GraphRead::into_graph),
-            table: None,
+            graph: graph.map(|graph| graph.cycles_allowed(request.repair_cycles)),
+            table,
             viewing,
-            discovered,
         })
     };
-    let read = match &request.input {
+    // The build that was put together in one pass, with its run settled and its graph made
+    // of the rows it was handed.
+    let read_built = |built: Built| {
+        // the graph is not made for a caller that said stop on the way
+        if cancelled() {
+            return Err(LoadError::Cancelled);
+        }
+        let run = parse::select_trace_run(&built.trace, request.run).map_err(refusal)?;
+        // What a load of the written graph would have given, a refusal included.
+        let graph = built.graph.map(|rows| {
+            let opts = GraphLoadOpts {
+                repair_cycles: request.repair_cycles,
+            };
+            rows.into_graph(opts, &|| {
+                graph_asks();
+                anyhow::ensure!(!cancelled(), "graph load stopped");
+                Ok(())
+            })
+        });
+        // A stop while the graph was made is the stop. Without this the graph that was
+        // not made would pass for one that could not be used, and be left out.
+        if cancelled() {
+            return Err(LoadError::Cancelled);
+        }
+        Ok(Read {
+            trace: built.trace,
+            run,
+            graph,
+            table: built.table,
+            viewing: None,
+        })
+    };
+    let own_graph = matches!(request.graph, GraphFrom::Beside);
+    match &request.input {
         Input::LogInOnePass {
             source,
             from,
@@ -230,85 +280,68 @@ fn load_noting(
         } => {
             let want = Want {
                 table: request.extras,
-                graph: match request.graph {
-                    GraphFrom::Beside => true,
-                    GraphFrom::Nowhere => false,
-                    GraphFrom::File(named) => {
-                        return Err(LoadError::Refused(anyhow::anyhow!(
-                            "{named}: a build that is read in one pass has the dependency \
-                             graph of its event log; no other graph can be named for it"
-                        )));
-                    }
-                },
+                graph: own_graph,
                 keep: *keep,
                 threads: request.limits.threads,
-                chunk_bytes: request.limits.min_chunk_bytes,
+                chunk_rows: request.limits.chunk_rows,
+                max_input_bytes: largest,
+                found: None,
             };
-            let largest = request.limits.max_input_bytes;
-            let made = unwritten::run(source, from, *phases, want, largest, request.cancel)
-                .map_err(refusal)?;
+            let made =
+                unwritten::run(source, from, *phases, want, request.cancel).map_err(refusal)?;
             for warning in made.warnings {
                 tell(Note::Warning(warning));
             }
             for line in made.status_lines {
                 tell(Note::Status(line));
             }
-            // the graph is not made for a caller that said stop on the way
-            if cancelled() {
-                return Err(LoadError::Cancelled);
-            }
-            let run = parse::select_trace_run(&made.trace, request.run).map_err(refusal)?;
-            // What a load of the written graph would have given, a refusal included.
-            let graph = made.graph.map(|rows| {
-                let opts = GraphLoadOpts {
-                    repair_cycles: request.repair_cycles,
-                    ..Default::default()
-                };
-                rows.into_graph(opts, &|| {
-                    graph_asks();
-                    anyhow::ensure!(!cancelled(), "graph load stopped");
-                    Ok(())
-                })
-            });
-            // A stop while the graph was made is the stop. Without this the graph that was
-            // not made would pass for one that could not be used, and be left out.
-            if cancelled() {
-                return Err(LoadError::Cancelled);
-            }
-            Read {
-                trace: made.trace,
-                run,
-                graph,
-                table: made.table,
-                viewing: None,
-                // the caller named no graph
-                discovered: true,
-            }
+            read_built(made.build)
         }
-        // a trace of the local cache that is opened by its path is held too
-        Input::Trace(path) => read_files(
-            (*path).to_owned(),
-            store::Viewing::of_trace(Path::new(path)),
-        )?,
+        Input::Trace(path) if !conversion::is_named(Path::new(path)) => {
+            Err(LoadError::Refused(anyhow::anyhow!(not_opened(path))))
+        }
+        // a conversion of the local cache that is opened by its path is held too
+        Input::Trace(path) => {
+            let viewing = store::Viewing::of_conversion(Path::new(path));
+            let file = ingest::kept(Path::new(path)).map_err(refusal)?;
+            // by what its header says of them, before its tables are read
+            conversion::check_rows_bytes(&file, largest).map_err(refusal)?;
+            let build = file
+                .build(own_graph, request.extras, &cancelled)
+                .map_err(refusal)?;
+            read_kept(build, viewing)
+        }
         Input::Log {
             source,
             from,
             cache,
             phases,
             cache_limit,
+            fetch,
         } => {
-            let out = match request.cancel {
-                Some(cancel) => ingest::run_cached_cancellable(
-                    source,
-                    cache,
-                    from,
-                    *phases,
-                    ingest::Fetch::Allowed,
-                    cancel,
-                ),
-                None => ingest::run_cached(source, cache, from, *phases),
-            }
-            .map_err(refusal)?;
+            // A log that is converted here is put together in memory by the conversion
+            // that writes its file, and its trace and graph are not read back. The table
+            // is read from the file in either case.
+            let want = Want {
+                table: request.extras,
+                graph: own_graph,
+                keep: None,
+                // a conversion sizes its own pools
+                threads: 0,
+                chunk_rows: request.limits.chunk_rows,
+                max_input_bytes: largest,
+                found: request.found,
+            };
+            let converted = ingest::run_cached_keeping(
+                source,
+                cache,
+                from,
+                *phases,
+                *fetch,
+                want,
+                request.cancel,
+            );
+            let (out, build) = converted.map_err(refusal)?;
             for warning in out.warnings {
                 tell(Note::Warning(warning));
             }
@@ -316,15 +349,32 @@ fn load_noting(
                 tell(Note::Status(line));
             }
             if let Some(limit) = *cache_limit
-                && let Some(removed) = store::keep_under(limit, &out.trace_path)
+                && let Some(removed) = store::keep_under(limit, &out.path)
             {
                 tell(Note::Status(format!(
                     "retrace: {}",
                     store::trimmed_note(removed, limit)
                 )));
             }
+            kept_at(&out.path);
             // the conversion took the hold before it let go of its own lock
-            read_files(out.trace_path.to_string_lossy().into_owned(), out.viewing)?
+            read_kept(build.map_err(refusal)?, out.viewing)
+        }
+    }
+}
+
+/// [`load`]. `graph_asks` is as for [`read_noting`].
+fn load_noting(
+    request: &Request<'_>,
+    tell: &mut dyn FnMut(Note),
+    graph_asks: &dyn Fn(),
+) -> Result<Loaded, LoadError> {
+    let cancelled = || request.cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let refusal = |error: anyhow::Error| {
+        if cancelled() {
+            LoadError::Cancelled
+        } else {
+            LoadError::Refused(error)
         }
     };
     let Read {
@@ -333,32 +383,27 @@ fn load_noting(
         graph,
         table,
         viewing,
-        discovered,
-    } = read;
+    } = read_noting(request, tell, graph_asks, &mut |_| {})?;
 
-    // A graph that was found beside the trace must not take down analyses that never asked
-    // for a graph; one that was named is the caller's input and refuses loudly
-    // (docs/contract.md). Whether the two belong together is judged the same way.
-    let mut left_out = |trace: &mut Trace, said: String, error: anyhow::Error| {
+    // A graph that cannot be used must not take down the analyses that never asked for a
+    // graph: it is left out, and a warning says why (docs/contract.md). So is one that is
+    // not the graph of the trace's run.
+    let mut left_out = |trace: &mut Trace, said: &str, error: anyhow::Error| {
         tell(Note::Warning(format!("{said}: {error:#}")));
-        trace.health.graph_warning = Some(format!("auto-discovered graph rejected: {error:#}"));
+        trace.health.graph_warning = Some(format!("dependency graph rejected: {error:#}"));
     };
     let graph = match graph {
         Some(Ok(graph)) => match graph::check_trace_pair(&trace, run.as_deref(), &graph.meta) {
             Ok(()) => Some(graph),
-            Err(error) if discovered => {
-                let said = "ignoring the graph beside this trace".to_owned();
-                left_out(&mut trace, said, error);
+            Err(error) => {
+                left_out(&mut trace, "ignoring the graph beside this trace", error);
                 None
             }
-            Err(error) => return Err(refusal(error)),
         },
-        Some(Err(error)) if discovered => {
-            let said = "ignoring auto-discovered graph sidecar".to_owned();
-            left_out(&mut trace, said, error);
+        Some(Err(error)) => {
+            left_out(&mut trace, "ignoring the dependency graph", error);
             None
         }
-        Some(Err(error)) => return Err(refusal(error)),
         None => None,
     };
 
@@ -394,6 +439,7 @@ mod tests {
             repair_cycles: false,
             limits,
             cancel: None,
+            found: None,
         }
     }
 
@@ -403,25 +449,29 @@ mod tests {
         (result, notes)
     }
 
-    /// Puts what the fixture `name` holds at `to`, in place of what was there. A copy of the
-    /// file would be read-only where the fixture is, and could not be written over.
-    fn put(name: &str, to: &Path) {
-        let bytes = std::fs::read(fixture(name)).expect("should read the fixture");
-        std::fs::write(to, bytes).expect("should write what the fixture holds");
+    /// The conversion file, in `dir`, of the fixture `trace` and, where one is named, of the
+    /// fixture `graph`.
+    fn converted(dir: &Path, trace: &str, graph: Option<&str>) -> String {
+        let to = dir.join(Path::new(trace).with_extension("retrace"));
+        let graph = graph.map(fixture);
+        let graph = graph.as_deref().map(Path::new);
+        let file = testlog::conversion_of(fixture(trace).as_ref(), graph, None, &to);
+        file.to_string_lossy().into_owned()
     }
 
     #[test]
-    fn a_trace_is_loaded_with_the_graph_beside_it_and_what_was_asked_for() {
+    fn a_conversion_is_loaded_with_its_graph_and_what_was_asked_for() {
         let limits = LoadOpts::default();
-        let trace = fixture("smoke-trace.json");
+        let (dir, _scratch) = crate::scratch_dir();
+        let trace = converted(&dir, "smoke-trace.json", Some("smoke-graph.jsonl"));
         let (plain, notes) = loaded(&request(Input::Trace(&trace), &limits));
         let plain = plain.expect("should load the fixture");
-        assert_eq!(notes, Vec::new(), "a good pair has nothing to say");
+        assert_eq!(notes, Vec::new(), "a good build has nothing to say");
         assert_eq!(plain.trace.acts.len(), 4);
         assert_eq!(
             plain.graph.as_ref().map(|g| g.n_rows),
             Some(4),
-            "the graph beside the trace"
+            "the graph of the build"
         );
         assert_eq!(plain.run.as_deref(), Some("aaaa-bbbb"));
         assert!(plain.extras.args.is_empty(), "the table was not asked for");
@@ -442,28 +492,18 @@ mod tests {
         let (without_graph, notes) = loaded(&without_graph);
         assert!(without_graph.expect("should load").graph.is_none());
         assert_eq!(notes, Vec::new());
-
-        let named = fixture("smoke-graph.jsonl");
-        let named = Request {
-            graph: GraphFrom::File(&named),
-            ..request(Input::Trace(&trace), &limits)
-        };
-        assert!(loaded(&named).0.expect("should load").graph.is_some());
     }
 
     #[test]
-    fn a_graph_that_cannot_be_used_is_left_out_with_a_warning_or_refused_if_it_was_named() {
+    fn a_graph_that_cannot_be_used_is_left_out_with_a_warning() {
         let limits = LoadOpts::default();
-        // a trace of its own directory, with a graph of another run beside it
+        // a build whose graph is of another run
         let (dir, _scratch) = crate::scratch_dir();
-        let trace = dir.join("build-trace.json");
-        put("review-trace.json", &trace);
-        let beside = dir.join("build-graph.json");
-        put("review-mismatched-run-graph.jsonl", &beside);
-        let trace = trace.to_str().expect("should name the trace");
+        let graph = "review-mismatched-run-graph.jsonl";
+        let trace = converted(&dir, "review-trace.json", Some(graph));
 
-        let (found, notes) = loaded(&request(Input::Trace(trace), &limits));
-        let found = found.expect("a graph that was only found does not refuse the trace");
+        let (found, notes) = loaded(&request(Input::Trace(&trace), &limits));
+        let found = found.expect("a graph that cannot be used does not refuse the trace");
         assert!(found.graph.is_none());
         let [Note::Warning(warning)] = notes.as_slice() else {
             panic!("one warning, and nothing else: {notes:?}");
@@ -474,36 +514,24 @@ mod tests {
         );
         let kept = found.trace.health.graph_warning.as_deref();
         assert!(
-            kept.is_some_and(|w| w.starts_with("auto-discovered graph rejected: ")),
+            kept.is_some_and(|w| w.starts_with("dependency graph rejected: ")),
             "{kept:?}"
         );
 
-        let beside = beside.to_str().expect("should name the graph");
-        let named = Request {
-            graph: GraphFrom::File(beside),
-            ..request(Input::Trace(trace), &limits)
-        };
-        let (refused, notes) = loaded(&named);
-        let Err(LoadError::Refused(reason)) = refused else {
-            panic!("a named graph of another run refuses the load");
-        };
-        assert!(format!("{reason:#}").contains("the graph is for build"));
-        assert_eq!(notes, Vec::new(), "a refusal is not also a warning");
-
-        // a graph that cannot be read at all
-        put("review-cycle-graph.jsonl", Path::new(beside));
-        let (found, notes) = loaded(&request(Input::Trace(trace), &limits));
+        // a graph that has a cycle
+        let trace = converted(&dir, "review-trace.json", Some("review-cycle-graph.jsonl"));
+        let (found, notes) = loaded(&request(Input::Trace(&trace), &limits));
         assert!(found.expect("should load the trace").graph.is_none());
         let [Note::Warning(warning)] = notes.as_slice() else {
             panic!("one warning, and nothing else: {notes:?}");
         };
         assert!(
-            warning.starts_with("ignoring auto-discovered graph sidecar: "),
+            warning.starts_with("ignoring the dependency graph: "),
             "{warning}"
         );
         let repaired = Request {
             repair_cycles: true,
-            ..request(Input::Trace(trace), &limits)
+            ..request(Input::Trace(&trace), &limits)
         };
         let (repaired, _) = loaded(&repaired);
         let graph = repaired.expect("should load").graph;
@@ -513,16 +541,32 @@ mod tests {
     #[test]
     fn what_cannot_be_loaded_is_refused_with_its_reason() {
         let limits = LoadOpts::default();
-        let (missing, _) = loaded(&request(Input::Trace("no-such-trace.json"), &limits));
+        let (missing, _) = loaded(&request(Input::Trace("no-such-build.retrace"), &limits));
         let Err(refused) = missing else {
-            panic!("a trace that is not there cannot be loaded");
+            panic!("a conversion that is not there cannot be loaded");
         };
         assert!(matches!(refused, LoadError::Refused(_)));
         // The reason is the whole chain of causes, however it is printed.
-        assert!(refused.to_string().contains("open no-such-trace.json"));
+        assert!(refused.to_string().contains("open no-such-build.retrace"));
         assert!(refused.to_string().contains(": "), "{refused}");
 
-        let trace = fixture("smoke-trace.json");
+        // A file that is not named as a conversion is not opened, whatever it holds: a
+        // trace JSON is such a file.
+        let json = fixture("smoke-trace.json");
+        let Err(LoadError::Refused(reason)) = loaded(&request(Input::Trace(&json), &limits)).0
+        else {
+            panic!("a trace JSON is not opened");
+        };
+        assert_eq!(
+            reason.to_string(),
+            format!(
+                "{json} is not an event log, a Command ID or a .retrace file: give retrace \
+                 one of those (it does not open a trace JSON)"
+            )
+        );
+
+        let (dir, _scratch) = crate::scratch_dir();
+        let trace = converted(&dir, "smoke-trace.json", None);
         let no_such_run = Request {
             run: Some("not-a-run"),
             ..request(Input::Trace(&trace), &limits)
@@ -548,6 +592,7 @@ mod tests {
                     cache: &cache,
                     phases,
                     cache_limit: None,
+                    fetch: ingest::Fetch::Allowed,
                 },
                 &limits,
             )
@@ -556,7 +601,7 @@ mod tests {
         let first = first.expect("should convert and load the log");
         assert_eq!(first.run.as_deref(), Some(testlog::RUN_ID));
         assert!(first.graph.is_some(), "the log's own graph");
-        let trace = cache.join(format!("{}-trace.json", testlog::RUN_ID));
+        let trace = cache.join(format!("{}.retrace", testlog::RUN_ID));
         assert_eq!(first.trace.path, trace.to_string_lossy());
         // what the conversion had to say, as it said it
         let said: Vec<&str> = notes
@@ -597,6 +642,180 @@ mod tests {
     }
 
     #[test]
+    fn a_log_that_is_converted_and_one_that_is_found_give_the_build_of_the_same_file() {
+        let limits = LoadOpts::default();
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::many_actions_log(&dir);
+        let cache = dir.join("cache");
+        let source = ingest::Source::Path(log);
+        let of_log = Request {
+            extras: true,
+            ..request(
+                Input::Log {
+                    source: &source,
+                    from: &dir,
+                    cache: &cache,
+                    phases: false,
+                    cache_limit: None,
+                    fetch: ingest::Fetch::Allowed,
+                },
+                &limits,
+            )
+        };
+        // A graph that is made of the rows of one pass asks, as it is made, whether to go
+        // on. A conversion makes the graph for its file, and one that is found reads it
+        // from there: neither asks here.
+        let asked = std::cell::Cell::new(0);
+        let load = |request: &Request<'_>| {
+            asked.set(0);
+            let mut notes = Vec::new();
+            let build = load_noting(request, &mut |note| notes.push(note), &|| {
+                asked.set(asked.get() + 1)
+            });
+            let found = matches!(notes.first(), Some(Note::Status(line))
+                if line.starts_with("retrace: reusing cached conversion"));
+            (build.expect("should load the log"), found, asked.get())
+        };
+        let (first, found, asked_of_rows) = load(&of_log);
+        assert!(!found, "the log is converted");
+        assert_eq!(asked_of_rows, 0, "the graph is the one made for the file");
+        let (again, found, asked_of_rows) = load(&of_log);
+        assert!(found, "the conversion is found");
+        assert_eq!(asked_of_rows, 0, "the graph is read from the file");
+
+        // What was handed over is what the file gives: the same file is named, and every
+        // row is at the same place in it.
+        let run = first.run.as_deref().expect("the log names its command");
+        let file = cache.join(format!("{run}.retrace"));
+        assert!(first.trace.rows_are_in_a_file());
+        assert_eq!(first.trace.path, file.to_string_lossy());
+        assert_eq!(first.trace.path, again.trace.path);
+        let places = |build: &Loaded| -> Vec<(u32, u64, u32)> {
+            let acts = build.trace.acts.iter();
+            acts.map(|act| (act.seq, act.off, act.len)).collect()
+        };
+        assert_eq!(places(&first), places(&again));
+        assert!(places(&first).iter().all(|(_, _, len)| *len != 0));
+        // and the graph is called by the same file, with the edges that the file has
+        let graph = |build: &Loaded| {
+            let graph = build.graph.as_ref().expect("the log holds a graph");
+            (graph.path.clone(), graph.n_edges)
+        };
+        assert_eq!(graph(&first), graph(&again));
+        assert!(graph(&first).0 == first.trace.path && graph(&first).1 > 0);
+        // So the table can be read again later from the build that was handed over, as
+        // the window reads it for each analysis.
+        let later = analyses::load_extras(&first.trace);
+        assert_eq!(later.source_error, None);
+        assert_eq!(
+            format!("{:?}", later.args),
+            format!("{:?}", again.extras.args)
+        );
+        assert_eq!(
+            format!("{:?}", first.extras.args),
+            format!("{:?}", again.extras.args)
+        );
+
+        // The file by its path gives the same again, and needs no log.
+        let by_path = Request {
+            extras: true,
+            ..request(Input::Trace(&first.trace.path), &limits)
+        };
+        let (of_file, found, _) = load(&by_path);
+        assert!(
+            !found,
+            "nothing is said of a conversion that was not looked for"
+        );
+        assert_eq!(places(&of_file), places(&first));
+        assert_eq!(graph(&of_file), graph(&first));
+        assert_eq!(
+            format!("{:?}", of_file.extras.args),
+            format!("{:?}", first.extras.args)
+        );
+    }
+
+    #[test]
+    fn a_conversion_that_is_not_the_file_that_was_written_is_refused_by_its_path() {
+        let limits = LoadOpts::default();
+        let (dir, _scratch) = crate::scratch_dir();
+        let source = ingest::Source::Path(testlog::demo_log(&dir, Some(1), true, true));
+        let out = ingest::run(&source, &dir.join("out"), &dir, false).expect("should convert");
+        let path = out.path.to_string_lossy().into_owned();
+        let refused = || match loaded(&request(Input::Trace(&path), &limits)).0 {
+            Ok(_) => None,
+            Err(refused) => Some(refused.to_string()),
+        };
+        assert_eq!(refused(), None, "the file as it was written");
+
+        let whole = std::fs::read(&out.path).expect("should read the file");
+        std::fs::write(&out.path, &whole[..whole.len() - 1]).expect("should cut the file");
+        let why = refused().expect("a file that is cut is not read");
+        assert!(why.contains("this conversion is cut short"), "{why}");
+
+        std::fs::write(&out.path, b"[\n]\n").expect("should write another file");
+        let why = refused().expect("a file that is no conversion is not read");
+        assert!(
+            why.contains("this is not a conversion that retrace keeps"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn rows_over_the_limit_on_input_refuse_their_file_before_its_tables_are_read() {
+        let limits = LoadOpts::default();
+        let (dir, _scratch) = crate::scratch_dir();
+        let cache = dir.join("cache");
+        let source = ingest::Source::Path(testlog::demo_log(&dir, Some(1), true, true));
+        let of_log = || Input::Log {
+            source: &source,
+            from: &dir,
+            cache: &cache,
+            phases: false,
+            cache_limit: None,
+            fetch: ingest::Fetch::Allowed,
+        };
+        let (kept, _) = loaded(&request(of_log(), &limits));
+        let path = kept.expect("should convert the log").trace.path;
+        // One byte of the tables of the trace is changed: whoever reads them is refused.
+        let mut bytes = std::fs::read(&path).expect("should read the file");
+        let header: serde_json::Value = serde_json::from_slice(&bytes[..1024]).expect("a header");
+        let tables = header["trace"]["at"]
+            .as_u64()
+            .expect("where the tables are");
+        bytes[tables as usize] ^= 1;
+        std::fs::write(&path, &bytes).expect("should change the file");
+        let said = |input: Input<'_>, limits: &LoadOpts| match loaded(&request(input, limits)) {
+            (Err(LoadError::Refused(why)), notes) => (format!("{why:#}"), notes),
+            _ => panic!("the file should be refused"),
+        };
+        let (why, _) = said(Input::Trace(&path), &limits);
+        assert!(why.contains("the tables of the trace"), "{why}");
+
+        // A limit that the rows are over is held against what the header says of them. So
+        // the limit is what refuses the file, by its path and found in the cache, and the
+        // file is as it was: it is found, it is not read, and the log is not converted
+        // again.
+        let small = LoadOpts {
+            max_input_bytes: 16,
+            ..LoadOpts::default()
+        };
+        let (why, notes) = said(Input::Trace(&path), &small);
+        assert!(why.contains("over the 16 byte input cap"), "{why}");
+        assert_eq!(notes, Vec::new());
+        let (why, notes) = said(of_log(), &small);
+        assert!(why.contains("over the 16 byte input cap"), "{why}");
+        assert_eq!(
+            notes.first(),
+            Some(&Note::Status(format!(
+                "retrace: reusing cached conversion for {} (event stream not decoded)",
+                testlog::RUN_ID
+            )))
+        );
+        let left = std::fs::read(&path).expect("should read the file");
+        assert!(left == bytes, "the file was written again");
+    }
+
+    #[test]
     fn what_a_conversion_warns_of_is_told_before_what_it_did() {
         let limits = LoadOpts::default();
         let (dir, _scratch) = crate::scratch_dir();
@@ -613,6 +832,7 @@ mod tests {
             cache: &cache,
             phases: false,
             cache_limit: None,
+            fetch: ingest::Fetch::Allowed,
         };
         let (result, notes) = loaded(&request(input, &limits));
         assert!(result.is_ok(), "the readable part of the log is loaded");
@@ -646,6 +866,7 @@ mod tests {
                     cache: &cache,
                     phases: false,
                     cache_limit: None,
+                    fetch: ingest::Fetch::Allowed,
                 },
                 &limits,
             )
@@ -661,9 +882,9 @@ mod tests {
         stop.store(false, Ordering::Relaxed);
         assert!(loaded(&stopped).0.is_ok(), "the same request, not stopped");
 
-        // a converted trace is not read either
+        // a conversion is not read either
         stop.store(true, Ordering::Relaxed);
-        let trace = fixture("smoke-trace.json");
+        let trace = converted(&dir, "smoke-trace.json", None);
         let stopped = Request {
             cancel: Some(&stop),
             ..request(Input::Trace(&trace), &limits)
@@ -765,6 +986,7 @@ mod tests {
                     cache: &cache,
                     phases: false,
                     cache_limit: None,
+                    fetch: ingest::Fetch::Allowed,
                 },
                 &limits,
             )
@@ -807,7 +1029,7 @@ mod tests {
         for (kept, other, threads) in [(kept, other, 0), (other, kept, 1), (other, kept, 3)] {
             let pieces = LoadOpts {
                 threads,
-                min_chunk_bytes: usize::from(threads != 0),
+                chunk_rows: usize::from(threads != 0),
                 ..LoadOpts::default()
             };
             let (once, _) = loaded(&Request {
@@ -844,6 +1066,26 @@ mod tests {
         let (from_cache, from_one_pass) = (detail(&cached, kept), detail(&once, kept));
         assert!(from_cache["data"].is_object(), "{from_cache}");
         assert_eq!(from_one_pass, from_cache);
+        // The row that is kept is the line of the converted trace, byte for byte, less its
+        // pointer into the record of what the action ran, which one pass does not make.
+        let whole_row = |build: &Loaded| {
+            let acts = &build.trace.acts;
+            let act = acts
+                .iter()
+                .find(|act| build.trace.names[act.name as usize] == kept)
+                .expect("the trace has the action");
+            let mut row = vec![0; act.len as usize];
+            let mut rows = build.trace.source_reader().expect("should read the rows");
+            std::io::Seek::seek(&mut rows, std::io::SeekFrom::Start(act.off)).expect("its place");
+            std::io::Read::read_exact(&mut rows, &mut row).expect("should read the row");
+            String::from_utf8(row).expect("the row is text")
+        };
+        let line = whole_row(&cached);
+        let mut row: serde_json::Value =
+            serde_json::from_str(line.trim_end().trim_end_matches(',')).expect("a row");
+        let args = row["args"].as_object_mut().expect("the row has arguments");
+        assert!(args.remove("execution").is_some(), "{line}");
+        assert_eq!(whole_row(&once), format!("{row},\n"));
         // and that of another action says why it is not there
         let refused = detail(&once, other).to_string();
         assert!(
@@ -865,6 +1107,7 @@ mod tests {
                     cache: &many_cache,
                     phases: false,
                     cache_limit: None,
+                    fetch: ingest::Fetch::Allowed,
                 },
                 &limits,
             )
@@ -918,17 +1161,6 @@ mod tests {
             Err(LoadError::Cancelled) => panic!("should refuse, not stop"),
             Ok(_) => panic!("should refuse"),
         };
-
-        // a graph of the caller's own: the log's graph is the only one there is
-        let graph = fixture("smoke-graph.json");
-        let why = refused(&Request {
-            graph: GraphFrom::File(&graph),
-            ..request(in_one_pass(&source, &dir, None), &limits)
-        });
-        assert!(
-            why.starts_with(&graph) && why.contains("no other graph can be named"),
-            "{why}"
-        );
 
         // a log over the limit on the size of an input
         let small = LoadOpts {
@@ -1015,33 +1247,69 @@ mod tests {
         let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::many_actions_log(&dir);
         let source = ingest::Source::Path(log);
-        let stop = AtomicBool::new(false);
-        let stopped = Request {
-            cancel: Some(&stop),
-            ..request(in_one_pass(&source, &dir, None), &limits)
-        };
-        // the caller says stop the first time the making of the graph asks whether to go on
-        let asked = std::cell::Cell::new(0);
-        let mut notes = Vec::new();
-        let result = load_noting(&stopped, &mut |note| notes.push(note), &|| {
-            asked.set(asked.get() + 1);
-            stop.store(true, Ordering::Relaxed);
-        });
-        assert!(asked.get() >= 1, "the graph was begun");
-        assert!(matches!(result, Err(LoadError::Cancelled)));
-        let warned = notes.iter().any(|note| matches!(note, Note::Warning(_)));
-        assert!(
-            !warned,
-            "nothing is said of a graph that was left out: {notes:?}"
-        );
+        let cache = dir.join("cache");
+        // In one pass the caller says stop the first time the making of the graph asks
+        // whether to go on. A conversion has made the graph by the time it has anything to
+        // say: there the caller says stop as the first thing is said.
+        for one_pass in [true, false] {
+            let input = if one_pass {
+                in_one_pass(&source, &dir, None)
+            } else {
+                Input::Log {
+                    source: &source,
+                    from: &dir,
+                    cache: &cache,
+                    phases: false,
+                    cache_limit: None,
+                    fetch: ingest::Fetch::Allowed,
+                }
+            };
+            let stop = AtomicBool::new(false);
+            let stopped = Request {
+                cancel: Some(&stop),
+                ..request(input, &limits)
+            };
+            let asked = std::cell::Cell::new(0);
+            let mut notes = Vec::new();
+            let result = load_noting(
+                &stopped,
+                &mut |note| {
+                    if !one_pass {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    notes.push(note);
+                },
+                &|| {
+                    asked.set(asked.get() + 1);
+                    stop.store(true, Ordering::Relaxed);
+                },
+            );
+            assert_eq!(
+                asked.get() >= 1,
+                one_pass,
+                "the graph of one pass was begun"
+            );
+            assert!(matches!(result, Err(LoadError::Cancelled)));
+            let warned = notes.iter().any(|note| matches!(note, Note::Warning(_)));
+            assert!(
+                !warned,
+                "nothing is said of a graph that was left out: {notes:?}"
+            );
 
-        // the same request, with nobody saying stop: the graph is asked about, and made
-        stop.store(false, Ordering::Relaxed);
-        asked.set(0);
-        let whole = load_noting(&stopped, &mut |_| {}, &|| asked.set(asked.get() + 1))
-            .expect("should load");
-        assert!(asked.get() >= 1);
-        assert!(whole.graph.is_some());
+            // The same request, with nobody saying stop. One pass makes the graph of the
+            // log's rows again. The conversion was whole before the stop, and the cache has
+            // kept it: it is found, and its graph is read from its file.
+            stop.store(false, Ordering::Relaxed);
+            asked.set(0);
+            let mut notes = Vec::new();
+            let whole = load_noting(&stopped, &mut |note| notes.push(note), &|| {
+                asked.set(asked.get() + 1)
+            });
+            assert!(whole.expect("should load").graph.is_some());
+            let found = matches!(notes.first(), Some(Note::Status(line))
+                if line.starts_with("retrace: reusing cached conversion"));
+            assert_eq!((asked.get() >= 1, found), (one_pass, !one_pass));
+        }
     }
 
     #[test]
@@ -1073,16 +1341,16 @@ mod tests {
         let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::cyclic_log(&dir);
         let source = ingest::Source::Path(log);
-        let cache = dir.join("cache");
-        let both_ways = |repair_cycles: bool| {
+        let both_ways = |repair_cycles: bool, cache: &Path| {
             [
                 in_one_pass(&source, &dir, None),
                 Input::Log {
                     source: &source,
                     from: &dir,
-                    cache: &cache,
+                    cache,
                     phases: false,
                     cache_limit: None,
+                    fetch: ingest::Fetch::Allowed,
                 },
             ]
             .map(|input| {
@@ -1101,24 +1369,34 @@ mod tests {
             })
         };
 
-        // not asked to: the graph is left out, and a warning says that it has a cycle
-        for (build, warnings) in both_ways(false) {
-            assert!(build.graph.is_none());
-            assert!(build.trace.health.graph_warning.is_some());
-            let said = warnings.join("\n");
-            assert!(
-                said.contains("ignoring auto-discovered graph sidecar") && said.contains("cycle"),
-                "{said}"
-            );
+        let check = |repair_cycles: bool, cache: &Path| {
+            for (build, warnings) in both_ways(repair_cycles, cache) {
+                if repair_cycles {
+                    // asked to: the graph is there, and says how much of it is in a cycle
+                    assert_eq!(warnings, Vec::<String>::new());
+                    let graph = build.graph.expect("the graph was repaired");
+                    assert_eq!(graph.targets_in_cycles, 2, "both actions");
+                } else {
+                    // not asked to: the graph is left out, and a warning says that it has
+                    // a cycle
+                    assert!(build.graph.is_none());
+                    assert!(build.trace.health.graph_warning.is_some());
+                    let said = warnings.join("\n");
+                    assert!(
+                        said.contains("ignoring the dependency graph") && said.contains("cycle"),
+                        "{said}"
+                    );
+                }
+            }
+        };
+        // A cache converts the log the first time, and gives the graph as the conversion
+        // has it in memory; the second time it reads the graph from the conversion's file,
+        // which keeps the graph with its cycle. Either of the two may be the one that is
+        // asked to repair.
+        for (cache, repaired_first) in [("cache", false), ("cache-repaired-first", true)] {
+            let cache = dir.join(cache);
+            check(repaired_first, &cache);
+            check(!repaired_first, &cache);
         }
-        // asked to: the graph is there, and says how much of it is in a cycle
-        let in_cycles = both_ways(true).map(|(build, warnings)| {
-            assert_eq!(warnings, Vec::<String>::new());
-            build
-                .graph
-                .expect("the graph was repaired")
-                .targets_in_cycles
-        });
-        assert_eq!(in_cycles, [2, 2], "both actions, both ways");
     }
 }

@@ -31,19 +31,17 @@ The separate test-run output policy is not equivalent to build-action retention.
 
 ## Bounded, durable storage
 
-Native conversion writes a third artifact, `<build-id>-execution.bin`, beside
-`<build-id>-trace.json` and `<build-id>-graph.json`. Preserve all three when moving
-a converted capture. The original event log remains sufficient to regenerate them.
-Older traces without execution details remain readable; they cannot recover data
-discarded by their earlier converter without reconversion from the original log.
+Native conversion keeps an execution store as the first part of the conversion
+file, `<build-id>.retrace`, before the rows of the trace: moving the file moves
+all of it. The original event log remains sufficient to regenerate it.
 
-The execution file contains command metadata and output bytes; trace rows contain
+The execution store contains command metadata and output bytes; trace rows contain
 small offsets and lengths. Ingestion spills records during ordered reduction,
 not into a second full in-memory collection of command/output strings. The store's
 header names the conversion it belongs to by the stamp the trace carries. The reader checks
 the build, capture, declared size and file identity, and refuses mismatched or
-changed files. New conversions invalidate older cache receipts so that an old
-cached trace does not silently hide newly supported evidence.
+changed files. A conversion that an earlier converter made is not reused, so that an old
+cached conversion does not silently hide newly supported evidence.
 
 The popup loads bounded command metadata and reads at most 64 KiB for an output
 preview. Search and Copy explicitly operate on the preview when truncated. Save

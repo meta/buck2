@@ -33,14 +33,15 @@ use crate::command_line;
 use crate::config;
 use crate::drive::Outside;
 use crate::humanize;
+use crate::ingest;
 use crate::ingest::Source;
 use crate::ingest::store;
 
 /// What the popup is called, in its title bar and among the popups.
 pub(super) const KEY: &str = "Local cache";
 
-/// What a command's trace is called in the cache, after its Command ID.
-const TRACE: &str = "-trace.json";
+/// What a command's conversion is called in the cache, after its Command ID.
+const CONVERSION: &str = ".retrace";
 
 /// How big the popup starts out.
 const SIZE: [f32; 2] = [900.0, 480.0];
@@ -195,18 +196,20 @@ impl CacheView {
         self
     }
 
-    /// The trace the cache holds of command `id`. `None` when it holds none: a command that
-    /// was downloaded and not converted, or whose trace has been taken away.
-    fn trace_of(&self, id: &str) -> Option<PathBuf> {
-        let trace = self.dir.join(format!("{id}{TRACE}"));
-        trace.is_file().then_some(trace)
+    /// The conversion the cache holds of command `id`, where this retrace can open it.
+    /// `None` when it holds none that it can: a command that was downloaded and not
+    /// converted, one whose conversion has been taken away, and one whose conversion
+    /// another version of the converter made, or is not the file that was written.
+    fn conversion_of(&self, id: &str) -> Option<PathBuf> {
+        let file = self.dir.join(format!("{id}{CONVERSION}"));
+        ingest::kept(&file).is_ok().then_some(file)
     }
 
-    /// The Command ID of the command whose trace is at `trace`, when that is a trace of this
-    /// cache: the one a window has on screen is not opened over itself.
-    fn id_of(&self, trace: &Path) -> Option<String> {
-        let id = trace.file_name()?.to_str()?.strip_suffix(TRACE)?;
-        (trace.parent() == Some(self.dir.as_path())).then(|| id.to_owned())
+    /// The Command ID of the command whose conversion is at `file`, when that is a conversion
+    /// of this cache: the one a window has on screen is not opened over itself.
+    fn id_of(&self, file: &Path) -> Option<String> {
+        let id = file.file_name()?.to_str()?.strip_suffix(CONVERSION)?;
+        (file.parent() == Some(self.dir.as_path())).then(|| id.to_owned())
     }
 
     /// Takes a listing in, with what the list calls each of its commands.
@@ -546,17 +549,17 @@ pub fn window(app: &mut Ready, ctx: &egui::Context) {
         // read here, because a popup in a window of its own has the keyboard to itself
         escaped = ui.input(|i| i.key_pressed(egui::Key::Escape) && !i.modifiers.shift);
     });
-    // The trace as the cache holds it: nothing is converted or fetched to show it, and nothing
-    // is removed to make room for it, which would change the cache under whoever is clearing
-    // it out. A command the cache has no trace of is opened by its Command ID, which converts
-    // what the cache has of it.
-    let wanted = wanted.map(|id| view.trace_of(&id).ok_or(id));
+    // The conversion as the cache holds it: nothing is converted or fetched to show it, and
+    // nothing is removed to make room for it, which would change the cache under whoever is
+    // clearing it out. A command the cache has no conversion of that can be opened is
+    // opened by its Command ID, which converts its log.
+    let wanted = wanted.map(|id| view.conversion_of(&id).ok_or(id));
     if !open || escaped {
         app.open.cache = None;
     }
     if let Some(wanted) = wanted {
         let request = match wanted {
-            Ok(trace) => Request::Trace(trace),
+            Ok(file) => Request::Trace(file),
             Err(id) => Request::Ingest(Source::TraceId(id), typed_root(app)),
         };
         app.open.req = Some(request);
@@ -710,26 +713,36 @@ mod tests {
     }
 
     #[test]
-    fn a_command_is_opened_by_the_trace_the_cache_holds_of_it() {
+    fn a_command_is_opened_by_the_conversion_the_cache_holds_of_it() {
         let (dir, _scratch) = crate::scratch_dir();
-        let trace = dir.join("aaaa-bbbb-trace.json");
-        std::fs::write(&trace, "[]").unwrap();
+        let file = crate::ingest::testlog::conversion_file(&dir, "aaaa-bbbb", &[], 0);
         let view = popup_over(dir.clone());
-        assert_eq!(view.trace_of("aaaa-bbbb"), Some(trace.clone()));
+        assert_eq!(view.conversion_of("aaaa-bbbb"), Some(file.clone()));
         assert_eq!(
-            view.trace_of("cccc-dddd"),
+            view.conversion_of("cccc-dddd"),
             None,
-            "a command the cache has no trace of has none to open"
+            "a command the cache has no conversion of has none to open"
         );
 
-        // the command on screen is told from the others by where its trace is
-        assert_eq!(view.id_of(&trace), Some("aaaa-bbbb".to_owned()));
+        // the command on screen is told from the others by where its conversion is
+        assert_eq!(view.id_of(&file), Some("aaaa-bbbb".to_owned()));
         assert_eq!(
-            view.id_of(Path::new("/somewhere/else/aaaa-bbbb-trace.json")),
+            view.id_of(Path::new("/somewhere/else/aaaa-bbbb.retrace")),
             None,
-            "a trace outside the cache is none of its commands"
+            "a conversion outside the cache is none of its commands"
         );
-        assert_eq!(view.id_of(&dir.join("aaaa-bbbb-graph.json")), None);
+        assert_eq!(view.id_of(&dir.join("aaaa-bbbb.pb.zst")), None);
+
+        // The same file as another version of the converter would have left it: it is not
+        // opened as it is, so that its command is opened by its Command ID.
+        let mut bytes = std::fs::read(&file).unwrap();
+        let version = b"\"conversion_version\":";
+        let at = bytes
+            .windows(version.len())
+            .position(|part| part == version);
+        bytes[at.unwrap() + version.len()] += 1;
+        std::fs::write(&file, bytes).unwrap();
+        assert_eq!(view.conversion_of("aaaa-bbbb"), None);
     }
 
     #[test]

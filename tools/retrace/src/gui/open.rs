@@ -25,7 +25,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
-use std::io::Read as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -43,10 +42,12 @@ use super::widgets;
 use crate::analyses;
 use crate::command_line;
 use crate::config;
+use crate::conversion;
 use crate::drive::Outside;
 use crate::drive::Refused;
 use crate::humanize;
 use crate::ingest;
+use crate::loading;
 use crate::remote;
 use crate::types::Outcome;
 
@@ -65,8 +66,7 @@ const NO_CHECKOUT: &str = "no Buck checkout here, so there are no recent invocat
 const A_FILE: &str = "Local log or trace file\u{2026}";
 
 /// What the file dialog opens, for a hover.
-const A_FILE_OPENS: &str = "an event log, or a retrace `-trace.json`; the `-graph.json` beside a \
-                            trace is picked up too";
+const A_FILE_OPENS: &str = "an event log, or a conversion that retrace keeps (`.retrace`)";
 
 /// Why what opens the file dialog is off, for a hover: there is one dialog at a time.
 const DIALOG_UP: &str = "a file dialog is already open";
@@ -81,11 +81,11 @@ const ONLY_HOUSEKEEPING: &str = "only buck2's own housekeeping so far \u{2014} s
 
 /// What the menu asked for.
 pub enum Request {
-    /// A trace JSON already on disk. Its graph sidecar is discovered
-    /// beside it, the same way a command-line path is.
+    /// A conversion file on disk (`<Command ID>.retrace`), with the trace and the graph of
+    /// its build in it. Any other file is refused by the load, which says what is opened.
     Trace(PathBuf),
-    /// A log, a build id, or the newest local log. Ingest resolves it
-    /// and writes the trace/graph pair before the parse.
+    /// A log, a build id, or the newest local log. The load converts it, or finds its
+    /// conversion.
     ///
     /// The second field is the checkout to search for local logs. The
     /// menu resolves it and hands it over, because a window's working
@@ -1610,56 +1610,36 @@ impl Clock {
 }
 
 /// The last part of the names of the files the dialog offers first: event logs as buck2 names
-/// them, and traces.
-const PICKED_EXTENSIONS: [&str; 6] = ["zst", "gz", "pb", "proto", "json-lines", "json"];
+/// them, and conversions as retrace keeps them.
+const PICKED_EXTENSIONS: [&str; 6] = ["zst", "gz", "pb", "proto", "json-lines", "retrace"];
 
-/// What a file picked in the dialog opens as: an event log when its name is one's, and
-/// otherwise a trace. A dependency graph opens the trace it is beside. `root` is the checkout
-/// to go by. A file that does not begin as a trace does is neither, and is given back:
-/// [`neither`] says so of it.
+/// What a file picked in the dialog opens as: an event log when its name is one's, and a
+/// conversion when its name is one's. `root` is the checkout to go by. Any other file is
+/// not opened, and is given back: [`not_opened`] says so of it.
 fn picked_request(path: PathBuf, root: &Path) -> Result<Request, PathBuf> {
     if let Some(ingest::Source::Path(_)) = ingest::classify_source(&path.to_string_lossy()) {
         // the path as it was picked: a name that is not UTF-8 is the file's name all the same
         return Ok(Request::Ingest(ingest::Source::Path(path), root.to_owned()));
     }
-    let trace = trace_beside(&path).unwrap_or(path);
-    match begins_as_a_trace(&trace) {
-        Some(false) => Err(trace),
-        // a file that cannot be read is left to the load, which says why
-        Some(true) | None => Ok(Request::Trace(trace)),
+    // a file that is named as a conversion and is none is left to the load, which says why
+    if conversion::is_named(&path) {
+        return Ok(Request::Trace(path));
     }
+    Err(path)
 }
 
-/// The trace beside the dependency graph at `graph`, going by their names: `x-graph.json` and
-/// `x-graph.jsonl` are beside `x-trace.json`. `None` when the file is not named as a graph
-/// is, or has no trace beside it.
-fn trace_beside(graph: &Path) -> Option<PathBuf> {
-    let name = graph.file_name()?.to_str()?;
-    let command = name
-        .strip_suffix("-graph.json")
-        .or_else(|| name.strip_suffix("-graph.jsonl"))?;
-    let trace = graph.with_file_name(format!("{command}-trace.json"));
-    trace.is_file().then_some(trace)
-}
-
-/// Whether the file at `path` begins as a trace does: with the `[` that opens its list of
-/// events. `None` when the file cannot be read.
-fn begins_as_a_trace(path: &Path) -> Option<bool> {
-    let mut head = Vec::new();
-    let file = std::fs::File::open(path).ok()?;
-    file.take(4096).read_to_end(&mut head).ok()?;
-    let text = head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&head);
-    let begins = text.iter().find(|byte| !byte.is_ascii_whitespace());
-    Some(begins == Some(&b'['))
-}
-
-/// What the window says of a picked file that is neither an event log nor a trace.
-fn neither(file: &Path) -> String {
+/// What the window says of a picked file that is neither an event log nor a conversion. A
+/// JSON file, which a trace JSON is by its name, is told what is opened in its place.
+fn not_opened(file: &Path) -> String {
     let name = file.file_name().unwrap_or(file.as_os_str());
-    format!(
-        "{} is neither an event log nor a retrace trace.",
-        name.to_string_lossy()
-    )
+    let name = name.to_string_lossy();
+    if file
+        .extension()
+        .is_some_and(|last| last == "json" || last == "jsonl")
+    {
+        return loading::not_opened(&name);
+    }
+    format!("{name} is neither an event log nor a retrace trace.")
 }
 
 /// A file dialog that is up: it yields the picked file, or `None` if it was cancelled.
@@ -1736,7 +1716,7 @@ pub fn poll(app: &mut Ready) {
         None => {}
         Some(Some(p)) => match picked_request(p, &typed_root(app)) {
             Ok(request) => app.open.req = Some(request),
-            Err(file) => app.open.err = Some(neither(&file)),
+            Err(file) => app.open.err = Some(not_opened(&file)),
         },
         Some(None) => app.toast = Some(("open cancelled".to_owned(), Instant::now())),
     }
@@ -1956,7 +1936,7 @@ fn take_pick(chooser: &mut Chooser, root: &Path) -> Option<Request> {
     match picked_request(picked?, root) {
         Ok(request) => Some(request),
         Err(file) => {
-            chooser.not_opened = Some(neither(&file));
+            chooser.not_opened = Some(not_opened(&file));
             None
         }
     }
@@ -2528,8 +2508,9 @@ pub fn chooser_window(app: &mut Ready, ctx: &egui::Context) {
 }
 
 /// What the text in the box names outright, if anything: a Command ID or a link to one, an event
-/// log, or the path of a file to load as a trace. Text that names none of these only narrows the
-/// list. A file's bare name is not a path: see [`bare_file`].
+/// log, or the path of a file to load. Such a file is a conversion: of any other, the load says
+/// that it is not opened. Text that names none of these only narrows the list. A file's bare
+/// name is not a path: see [`bare_file`].
 pub(super) fn typed_request(text: &str, root: &Path) -> Option<Request> {
     if let Some(source) = ingest::classify_source(text) {
         return Some(Request::Ingest(source, root.to_owned()));
@@ -2538,7 +2519,7 @@ pub(super) fn typed_request(text: &str, root: &Path) -> Option<Request> {
         .then(|| Request::Trace(PathBuf::from(text)))
 }
 
-/// The file in `dir` that `text` is the bare name of, as a trace to load. A bare name may as
+/// The file in `dir` that `text` is the bare name of, as a file to load. A bare name may as
 /// well be a word to search the list for, so the chooser takes it for the file only when it
 /// finds no listed command.
 fn bare_file(text: &str, dir: &Path) -> Option<Request> {
@@ -2568,7 +2549,7 @@ mod tests {
         open.close_chooser();
         assert!(open.chooser.is_none());
 
-        let picked = PathBuf::from("/tmp/picked-trace.json");
+        let picked = PathBuf::from("/tmp/picked.retrace");
         dialog.send(Some(picked.clone())).unwrap();
         assert_eq!(
             take_picked(&mut open.picking),
@@ -2592,7 +2573,7 @@ mod tests {
         let chooser = open.chooser.as_mut().expect("should still be open");
         assert_eq!(chooser.text, "half a Command ID");
         assert!(chooser.focus, "the box should take the keyboard again");
-        let picked = PathBuf::from("/tmp/picked-trace.json");
+        let picked = PathBuf::from("/tmp/picked.retrace");
         dialog.send(Some(picked.clone())).unwrap();
         assert_eq!(
             take_picked(&mut chooser.picking),
@@ -2603,7 +2584,7 @@ mod tests {
 
     #[test]
     fn a_file_dialog_outlives_the_screen_it_was_opened_from() {
-        let picked = PathBuf::from("/tmp/picked-trace.json");
+        let picked = PathBuf::from("/tmp/picked.retrace");
         let dialog_on =
             |opened: fn(mpsc::Receiver<Option<PathBuf>>) -> (Chooser, Option<OpenState>)| {
                 let (dialog, picking) = mpsc::channel();
@@ -2611,7 +2592,7 @@ mod tests {
                 let mut open = OpenState::default();
                 open.inherit(start_screen, replaced);
                 dialog
-                    .send(Some(PathBuf::from("/tmp/picked-trace.json")))
+                    .send(Some(PathBuf::from("/tmp/picked.retrace")))
                     .unwrap();
                 take_picked(&mut open.picking)
             };
@@ -2720,7 +2701,7 @@ mod tests {
             Some(Request::Ingest(ingest::Source::Path(_), _))
         ));
 
-        let (trace, _scratch) = crate::scratch_path("typed-trace.json");
+        let (trace, _scratch) = crate::scratch_path("typed.retrace");
         std::fs::write(&trace, b"{}").unwrap();
         let typed = typed_request(&trace.to_string_lossy(), &root());
         assert!(matches!(typed, Some(Request::Trace(path)) if path == trace));
@@ -3914,17 +3895,17 @@ mod tests {
             picked_request(log.clone(), &root),
             Ok(Request::Ingest(ingest::Source::Path(path), from)) if path == log && from == root
         ));
-        let trace = PathBuf::from("/traces/9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94-trace.json");
+        let trace = PathBuf::from("/traces/9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94.retrace");
         assert!(matches!(
             picked_request(trace.clone(), &root),
             Ok(Request::Trace(path)) if path == trace
         ));
-        // A file is a file, whatever its name reads as: one named as a Command ID is loaded,
-        // and no command of that ID is looked for.
+        // A file is a file, whatever its name reads as: no command is looked for by the name
+        // of one that is named as a Command ID.
         let named_as_an_id = PathBuf::from("9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94");
         assert!(matches!(
             picked_request(named_as_an_id.clone(), &root),
-            Ok(Request::Trace(path)) if path == named_as_an_id
+            Err(path) if path == named_as_an_id
         ));
     }
 
@@ -3954,47 +3935,54 @@ mod tests {
     }
 
     #[test]
-    fn a_picked_dependency_graph_opens_the_trace_beside_it() {
+    fn a_picked_conversion_opens_as_the_file_it_is() {
         let (dir, _scratch) = crate::scratch_dir();
         let file = picked_files(&dir);
-        let trace = file("x-trace.json", b"[\n]\n");
-        let opens = |picked: PathBuf| match picked_request(picked, &root()) {
-            Ok(Request::Trace(trace)) => Ok(trace),
-            Ok(other) => panic!("{} is no event log", other.label()),
-            Err(neither) => Err(neither),
-        };
-        assert_eq!(opens(trace.clone()), Ok(trace.clone()));
-        assert_eq!(opens(file("x-graph.json", b"{}")), Ok(trace.clone()));
-        assert_eq!(opens(file("x-graph.jsonl", b"{}")), Ok(trace));
-        // a graph with no trace beside it is not a trace itself
-        let alone = file("y-graph.json", b"{\"graph\": {}}");
-        assert_eq!(opens(alone.clone()), Err(alone));
+        // a conversion is known by its name
+        let conversion = file("x.retrace", b"{\"retrace_conversion\":1}");
+        assert!(matches!(
+            picked_request(conversion.clone(), &root()),
+            Ok(Request::Trace(path)) if path == conversion
+        ));
     }
 
     #[test]
-    fn a_picked_file_that_is_neither_a_log_nor_a_trace_is_not_opened() {
+    fn a_picked_file_that_is_neither_a_log_nor_a_conversion_is_not_opened() {
         let (dir, _scratch) = crate::scratch_dir();
         let file = picked_files(&dir);
         let opens = |picked: &Path| picked_request(picked.to_owned(), &root()).is_ok();
         for (name, contents) in [
             ("notes.txt", &b"a list of things to do\n"[..]),
             ("logs.tar.gz", &[0x1f, 0x8b, 0x08, 0x00]),
-            ("one-object.json", b"  {\"header\": 1}"),
-            ("empty.json", b""),
+            // a trace JSON is not opened, whatever it is called, and neither is the graph
+            // JSON that went with one
+            ("x-trace.json", b"[\n]\n"),
+            ("x-graph.json", b"{\"graph\": {}}"),
+            ("saved", b"[\n]\n"),
         ] {
             assert!(!opens(&file(name, contents)), "{name}");
         }
-        // a trace is told by how it begins, whatever it is called
-        assert!(opens(&file("saved", b"[\n]\n")));
-        assert!(opens(&file("with-a-mark.json", b"\xef\xbb\xbf\n [\n]\n")));
-        // a file that is not there is left to the load, which says so
-        assert!(opens(&dir.join("gone.json")));
+        assert!(!opens(&dir.join("gone.json")));
+        // a file that is named as a conversion and is not there is left to the load, which
+        // says so
+        assert!(opens(&dir.join("gone.retrace")));
 
-        let said = neither(&dir.join("notes.txt"));
+        let said = not_opened(&dir.join("notes.txt"));
         assert_eq!(
             said,
             "notes.txt is neither an event log nor a retrace trace."
         );
+        // a JSON file is told what to give in its place
+        for name in ["x-trace.json", "x-graph.json", "x-graph.jsonl"] {
+            let said = not_opened(&dir.join(name));
+            assert_eq!(
+                said,
+                format!(
+                    "{name} is not an event log, a Command ID or a .retrace file: give retrace \
+                     one of those (it does not open a trace JSON)"
+                )
+            );
+        }
     }
 
     #[test]
@@ -4020,6 +4008,10 @@ mod tests {
         assert_eq!(picks(Some(notes)), (None, Some(said.to_owned())));
         // it stands until a dialog next ends, here with nothing picked
         assert_eq!(picks(None), (None, None));
+        // a trace JSON is not opened either: the chooser says what is
+        let json = picked_files(&dir)("x-trace.json", b"[\n]\n");
+        let said = loading::not_opened("x-trace.json");
+        assert_eq!(picks(Some(json)), (None, Some(said)));
     }
 
     #[test]
@@ -4065,10 +4057,14 @@ mod tests {
                 "{name} is an event log's name"
             );
         }
-        for name in logs.into_iter().chain(["a-trace.json"]) {
+        for name in logs.into_iter().chain(["a.retrace"]) {
             let last = name.rsplit('.').next().unwrap();
             assert!(PICKED_EXTENSIONS.contains(&last), "{name}");
         }
+        assert!(
+            !PICKED_EXTENSIONS.contains(&"json"),
+            "a trace JSON is not a file that the dialog opens"
+        );
     }
 
     #[test]
@@ -4478,7 +4474,7 @@ mod tests {
         // the spinner shows this string, so an empty one is a blank
         // screen with no clue what is happening
         for r in [
-            Request::Trace(PathBuf::from("/tmp/x-trace.json")),
+            Request::Trace(PathBuf::from("/tmp/x.retrace")),
             Request::Ingest(ingest::Source::Last, root()),
             Request::Ingest(ingest::Source::TraceId("abc".to_owned()), root()),
             Request::Ingest(ingest::Source::Path(PathBuf::from("/tmp/l.pb.zst")), root()),

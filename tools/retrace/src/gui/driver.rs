@@ -4994,6 +4994,7 @@ mod tests {
         "store::trim(",
         "store::keep_under",
         "ingest::run",
+        "loading::read",
         "rerun::runner",
         "runner.start",
         "remote::source",
@@ -5032,8 +5033,9 @@ mod tests {
         // The trim after an open is not refused: every open into the cache brings the cache
         // back under the limit that the person set.
         ("gui.rs", "store::keep_under", 1),
-        // the fetch of a log: not for a load a program began
-        ("gui.rs", "ingest::run", 1),
+        // the fetch of a log, where a build is read by way of its log: not for a load a
+        // program began
+        ("gui.rs", "loading::read", 1),
         // the window's title, and its popups' place among the windows
         ("gui.rs", "send_viewport_cmd", 2),
         ("gui/widgets.rs", "send_viewport_cmd", 1),
@@ -5059,19 +5061,12 @@ mod tests {
         // Outside::ChooseFile
         ("gui/execution_ui.rs", "rfd::", 1),
         ("gui/open.rs", "rfd::", 1),
-        // The start of a file that a file dialog picked is read, to say what kind of file it
-        // is. Nothing is written, and no dialog is shown in a program's hands.
-        ("gui/open.rs", "File::", 1),
-        ("gui/open.rs", "std::fs", 1),
         // The one file that the window writes: what an action ran, saved where a file dialog
         // says. No dialog is shown in a program's hands, so nothing is written.
         ("gui/execution_ui.rs", "std::io::Write", 1),
         ("gui/execution_ui.rs", ".write_all(", 1),
         ("gui/execution_ui.rs", "write_new_file", 1),
         ("gui/execution_ui.rs", ".copy_to(", 1),
-        // what a file is, to tell whether it has changed since it was read: nothing is
-        // written
-        ("gui/load_pipeline.rs", "std::fs", 1),
         // The socket that a program reaches the window through: its kind, the two ways to
         // start listening on it, and the caller that the thread which listens waits with. It
         // is this user's alone, and "Stop it" closes it.

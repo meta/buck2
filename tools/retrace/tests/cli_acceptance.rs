@@ -162,7 +162,7 @@ fn output_modes_refuse_conflicts_but_bench_can_extend_the_summary() {
             );
         }
     }
-    let trace = fixture("smoke-trace.json");
+    let (trace, _kept) = smoke();
     for flags in [vec!["--bench"], vec!["--summary", "--bench"]] {
         let mut args = vec![trace.as_str()];
         args.extend(flags);
@@ -197,6 +197,25 @@ fn stdout(o: &Output) -> String {
 
 fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// The conversion file, in `dir`, of the build whose trace JSON is at `trace` and whose graph
+/// JSON, where it has one, is at `graph`. The program opens conversions; the builds of these
+/// tests are written as the fixtures are, as JSON.
+fn converted(dir: &std::path::Path, trace: &str, graph: Option<&str>) -> String {
+    let name = std::path::Path::new(trace).with_extension("retrace");
+    let to = dir.join(name.file_name().expect("the trace is a file"));
+    retrace::ingest::testlog::conversion_of(trace.as_ref(), graph.map(AsRef::as_ref), None, &to)
+        .display()
+        .to_string()
+}
+
+/// The conversion file of the smoke fixture, with its graph, and the directory that keeps it.
+fn smoke() -> (String, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = fixture("smoke-graph.jsonl");
+    let file = converted(dir.path(), &fixture("smoke-trace.json"), Some(&graph));
+    (file, dir)
 }
 
 /// What a test asks of a run of the binary that has ended.
@@ -253,8 +272,9 @@ fn command_profile_json_exports_only_the_selected_runs_recorded_model() {
     }
     body.push_str("]\n");
     std::fs::write(&path, body).unwrap();
+    let conversion = converted(dir.path(), path.to_str().unwrap(), None);
     let output = run(&[
-        path.to_str().unwrap(),
+        &conversion,
         "--run=second",
         "--json=command-profile",
         "--compact",
@@ -338,7 +358,7 @@ fn usage_and_unknown_topic_refuse_with_2() {
     let o = run_env(&[], &[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-0")]).exited(2);
     assert!(stderr(&o).contains("Usage: retrace"));
 
-    let f = fixture("smoke-trace.json");
+    let (f, _kept) = smoke();
     let o = run(&[&f, "--json=nope"]).exited(2);
     assert!(stderr(&o).contains("invalid value 'nope' for '--json"));
     assert!(stderr(&o).contains("critical-path"), "lists the known set");
@@ -424,7 +444,7 @@ fn command_only_logs_open_and_export_without_synthetic_actions() {
         }
         let trace = dir
             .path()
-            .join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
+            .join(format!("{}.retrace", retrace::ingest::testlog::RUN_ID));
         run(&[
             trace.to_str().unwrap(),
             "--run=1",
@@ -462,7 +482,7 @@ fn command_only_logs_open_and_export_without_synthetic_actions() {
 
 #[test]
 fn cp_cascade_json_recomputes_the_chain_and_honors_the_step_limit() {
-    let f = fixture("smoke-trace.json");
+    let (f, _kept) = smoke();
     let one = run(&[&f, "--json=cp-cascade", "--cascade-steps=1", "--compact"]).json();
     let d = &one["cp_cascade"]["data"];
     assert_eq!(d["steps_completed"], 1);
@@ -490,7 +510,7 @@ fn cp_cascade_json_recomputes_the_chain_and_honors_the_step_limit() {
 
 #[test]
 fn cp_cascade_json_refuses_simulation_flags_instead_of_ignoring_them() {
-    let f = fixture("smoke-trace.json");
+    let (f, _kept) = smoke();
     for option in [
         "--simulate=z",
         "--scale=0.5",
@@ -504,9 +524,9 @@ fn cp_cascade_json_refuses_simulation_flags_instead_of_ignoring_them() {
 
 #[test]
 fn missing_file_and_cap_refuse_with_2() {
-    run(&["/nonexistent/trace.json", "--stats"]).exited(2);
+    run(&["/nonexistent/build.retrace", "--stats"]).exited(2);
 
-    let f = fixture("smoke-trace.json");
+    let (f, _kept) = smoke();
     let o = run(&[&f, "--stats", "--max-input-bytes=10"]).exited(2);
     assert!(
         stderr(&o).contains("--max-input-bytes"),
@@ -516,12 +536,12 @@ fn missing_file_and_cap_refuse_with_2() {
 
 #[test]
 fn stats_renders_the_overview_with_cp() {
-    let f = fixture("smoke-trace.json");
+    let (f, _kept) = smoke();
     let o = run(&[&f, "--stats"]).exited(0);
     let s = stdout(&o);
     // a failed BUILD is data, not a tool failure (exit stays 0)
     assert!(s.contains("exit 1 — FAILED"), "{s}");
-    // the sibling graph was auto-detected and stitched
+    // the graph that the build came with was stitched
     assert!(s.contains("1.3ms over 2 steps"), "{s}");
     assert!(s.contains("Action model CP"), "{s}");
     assert!(!s.contains("Serial chain"), "{s}");
@@ -540,7 +560,7 @@ fn stats_renders_the_overview_with_cp() {
 
 #[test]
 fn json_all_topics_carry_the_envelope() {
-    let f = fixture("smoke-trace.json");
+    let (f, _kept) = smoke();
     let v = run(&[&f, "--json", "--compact"]).json();
     let obj = v.as_object().unwrap();
     // every topic except the trace header carries the envelope
@@ -563,102 +583,73 @@ fn json_all_topics_carry_the_envelope() {
     assert!(v.get("serial_chain").is_none());
 }
 
+/// The program opens an event log, a Command ID or a conversion file. Anything else is
+/// refused in one sentence that says what to give, whatever was asked of it and before a
+/// window is opened: a trace JSON is such a file, and no graph can be named for a build.
 #[test]
-fn corrupt_graph_explicit_refuses_and_discovered_degrades() {
-    // a trace whose sibling graph has undefined refs and no torn lines
-    let dir = tempfile::tempdir().unwrap();
-    let t = dir.path().join("x-trace.json");
-    let g = dir.path().join("x-graph.json");
-    std::fs::write(
-        &t,
-        "[\n{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a\",\"ts\":0,\"dur\":5,\"args\":{}},\n",
-    )
-    .unwrap();
-    std::fs::write(
-        &g,
-        "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[\"tset:dead\"]}\n",
-    )
-    .unwrap();
-    // explicitly named: the user's input, loud refusal
-    let o = run(&[
-        t.to_str().unwrap(),
-        "--stats",
-        &format!("--graph={}", g.to_str().unwrap()),
-    ])
-    .exited(2);
+fn a_trace_json_is_refused_with_what_to_give_instead_and_no_graph_is_named() {
+    let trace = fixture("smoke-trace.json");
+    let said = |what: &str| {
+        format!(
+            "retrace: {what} is not an event log, a Command ID or a .retrace file: give \
+             retrace one of those (it does not open a trace JSON)"
+        )
+    };
+    for flags in [
+        &[][..],
+        &["--summary"],
+        &["--stats"],
+        &["--json=overview"],
+        &["--summary", "--no-cache"],
+        &["--summary", "--phases"],
+    ] {
+        let mut args = vec![trace.as_str()];
+        args.extend(flags);
+        let o = run(&args).exited(2);
+        assert_eq!(stderr(&o).trim_end(), said(&trace), "{flags:?}");
+        assert_eq!(stdout(&o), "", "{flags:?}");
+    }
+    // a file of any other kind, and one that is not there, are told the same
+    for what in [
+        fixture("smoke-graph.jsonl").as_str(),
+        "/nonexistent/trace.json",
+    ] {
+        let o = run(&[what, "--summary"]).exited(2);
+        assert_eq!(stderr(&o).trim_end(), said(what));
+    }
+
+    // a build has the graph that its conversion holds: none is named for it
+    let (kept, _dir) = smoke();
+    let graph = fixture("smoke-graph.jsonl");
+    let o = run(&[&kept, "--summary", &format!("--graph={graph}")]).exited(2);
     assert!(
-        stderr(&o).contains("refusing to emit a silently-holed graph"),
+        stderr(&o).contains("unexpected argument '--graph"),
         "{}",
         stderr(&o)
     );
-    // auto-discovered: graph-independent analyses keep working, with a
-    // warning naming what was skipped
-    let o = run(&[t.to_str().unwrap(), "--stats"]).exited(0);
-    assert!(
-        stderr(&o).contains("ignoring auto-discovered graph sidecar"),
-        "{}",
-        stderr(&o)
-    );
+    let o = run(&[&kept, &graph, "--summary"]).exited(2);
+    assert_eq!(stderr(&o).trim_end(), "retrace: expected one input");
+    let help = stdout(&run(&["--help"]));
+    assert!(!help.contains("--graph"), "{help}");
+    assert!(!help.contains("trace JSON"), "{help}");
 }
 
+/// What the reader of a graph found torn off its end is kept in the conversion file, and the
+/// summary says it.
 #[test]
-fn the_graph_beside_a_trace_speaks_once_the_trace_is_read_and_not_before() {
-    // The two files are read at the same time. What the graph's read has to say still comes
-    // after the trace is settled, and not at all where the trace is refused.
+fn the_summary_says_what_was_torn_off_the_graph_that_a_conversion_keeps() {
     let dir = tempfile::tempdir().unwrap();
-    let torn_graph = format!(
-        "{}{{\"t\":\"torn",
-        std::fs::read_to_string(fixture("smoke-graph.jsonl")).unwrap()
-    );
-    let notice = "skipped 1 line(s) that are not JSON (0 inside the file, 1 in a torn tail)";
-
-    let t = dir.path().join("good-trace.json");
-    std::fs::copy(fixture("smoke-trace.json"), &t).unwrap();
-    std::fs::write(dir.path().join("good-graph.json"), &torn_graph).unwrap();
-    for mode in ["--summary", "--stats", "--json=overview"] {
-        let o = run(&[t.to_str().unwrap(), mode]);
-        assert_eq!(o.status.code(), Some(0), "{mode}: {}", stderr(&o));
-        assert_eq!(
-            stderr(&o).matches(notice).count(),
-            1,
-            "{mode}: {}",
-            stderr(&o)
-        );
-    }
-    let o = run(&[t.to_str().unwrap(), "--summary"]);
+    let torn = dir.path().join("torn-graph.json");
+    let text = std::fs::read_to_string(fixture("smoke-graph.jsonl")).unwrap();
+    std::fs::write(&torn, format!("{text}{{\"t\":\"torn")).unwrap();
+    let t = converted(dir.path(), &fixture("smoke-trace.json"), torn.to_str());
+    let o = run(&[&t, "--summary"]).exited(0);
     assert!(
         stdout(&o).contains("4 nodes (1 joins) | 4 edges"),
         "{}",
         stdout(&o)
     );
     assert!(stdout(&o).contains("1 torn line(s)"), "{}", stdout(&o));
-
-    // a graph where the trace should be: refused, with not a word about the graph beside it
-    let t = dir.path().join("bad-trace.json");
-    std::fs::write(&t, &torn_graph).unwrap();
-    std::fs::write(dir.path().join("bad-graph.json"), &torn_graph).unwrap();
-    let o = run(&[t.to_str().unwrap(), "--summary"]).exited(2);
-    assert!(stderr(&o).contains("--graph="), "{}", stderr(&o));
-    assert!(!stderr(&o).contains("skipped"), "{}", stderr(&o));
-    assert_eq!(stderr(&o).lines().count(), 1, "{}", stderr(&o));
-
-    // several runs and no selection: refused once the trace is read, graph unheard
-    let t = dir.path().join("runs-trace.json");
-    std::fs::write(
-        &t,
-        concat!(
-            "[\n",
-            r#"{"ph":"X","name":"a","ts":0,"dur":1,"args":{"run":"r1"}},"#,
-            "\n",
-            r#"{"ph":"X","name":"b","ts":1,"dur":1,"args":{"run":"r2"}}"#,
-            "\n]\n"
-        ),
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("runs-graph.json"), &torn_graph).unwrap();
-    let o = run(&[t.to_str().unwrap(), "--summary"]).exited(2);
-    assert!(stderr(&o).contains("--run="), "{}", stderr(&o));
-    assert!(!stderr(&o).contains("skipped"), "{}", stderr(&o));
 }
 
 #[test]
@@ -680,15 +671,16 @@ fn run_selection_contract_at_the_cli() {
         ),
     )
     .unwrap();
-    let o = run(&[t.to_str().unwrap(), "--stats"]).exited(2);
+    let two = converted(dir.path(), t.to_str().unwrap(), None);
+    let o = run(&[&two, "--stats"]).exited(2);
     assert!(
         stderr(&o).contains("r2"),
         "candidates listed: {}",
         stderr(&o)
     );
 
-    let o = run(&[t.to_str().unwrap(), "--stats", "--run=r2"]).exited(0);
-    let o2 = run(&[t.to_str().unwrap(), "--stats", "--run=2"]).exited(0);
+    let o = run(&[&two, "--stats", "--run=r2"]).exited(0);
+    let o2 = run(&[&two, "--stats", "--run=2"]).exited(0);
     assert_eq!(
         stdout(&o),
         stdout(&o2),
@@ -697,16 +689,18 @@ fn run_selection_contract_at_the_cli() {
     // A selected run must not inherit the file-wide action count or
     // the first run's origin. All exported action timestamps share the
     // absolute client clock, including graph-based topics.
+    let graph = dir.path().join("two-graph.json");
     std::fs::write(
-        dir.path().join("two-graph.json"),
+        &graph,
         concat!(
             "{\"graph\":{\"kind\":\"full\",\"enc\":2,\"run\":\"r2\",\"coverage\":{\"nodes\":1,\"edges\":0,\"dangling_deps\":0,\"dangling_tsets\":0}}}\n",
             "{\"t\":\"b\",\"d\":[]}\n",
         ),
     )
     .unwrap();
+    let two = converted(dir.path(), t.to_str().unwrap(), graph.to_str());
     let value = run(&[
-        t.to_str().unwrap(),
+        &two,
         "--run=r2",
         "--json=longest,critical-path,cp-cascade,admission,top-memory",
         "--compact",
@@ -766,16 +760,18 @@ fn cached_result_stages_and_nested_timings_reach_cli_without_extending_the_path(
         .unwrap()
         .join(",\n");
     std::fs::write(&trace, format!("[\n{body}\n]\n")).unwrap();
+    let graph = dir.path().join("cache-graph.json");
     std::fs::write(
-        dir.path().join("cache-graph.json"),
+        &graph,
         concat!(
             "{\"graph\":{\"kind\":\"full\",\"enc\":2,\"run\":\"cached\",\"coverage\":{\"nodes\":1,\"edges\":0,\"dangling_deps\":0,\"dangling_tsets\":0}}}\n",
             "{\"t\":\"cached action\",\"d\":[]}\n",
         ),
     )
     .unwrap();
+    let conversion = converted(dir.path(), trace.to_str().unwrap(), graph.to_str());
     let value = run(&[
-        trace.to_str().unwrap(),
+        &conversion,
         "--json=critical-path,action-detail,stall",
         "--action=cached action",
         "--compact",
@@ -805,7 +801,7 @@ fn cached_result_stages_and_nested_timings_reach_cli_without_extending_the_path(
 }
 
 #[test]
-fn ingest_verb_exports_the_pair_and_the_pair_feeds_the_pipeline() {
+fn ingest_verb_makes_the_conversion_file_and_the_file_feeds_the_pipeline() {
     let d = tempfile::tempdir().unwrap();
     let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), true, true);
     let out_flag = format!("--out={}", d.path().display());
@@ -818,17 +814,42 @@ fn ingest_verb_exports_the_pair_and_the_pair_feeds_the_pipeline() {
         stdout(&o)
     );
 
-    let trace = d
-        .path()
-        .join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
-    let graph = d
-        .path()
-        .join(format!("{}-graph.json", retrace::ingest::testlog::RUN_ID));
-    assert!(trace.exists() && graph.exists());
+    // One file, and the lock it was written under: nothing else is made of the log.
+    let id = retrace::ingest::testlog::RUN_ID;
+    let conversion = d.path().join(format!("{id}.retrace"));
+    let mut made: Vec<String> = std::fs::read_dir(d.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with(id))
+        .collect();
+    made.sort();
+    assert_eq!(made, [format!("{id}-ingest.lock"), format!("{id}.retrace")]);
 
-    // The emitted pair drives the ordinary headless pipeline.
-    let v = run(&[&trace.display().to_string(), "--json=overview"]).json();
+    // The file drives the ordinary headless pipeline, with the graph that it holds, and
+    // needs no log to do it.
+    std::fs::remove_file(&log).unwrap();
+    let v = run(&[
+        &conversion.display().to_string(),
+        "--json=overview,critical-path",
+    ])
+    .json();
     assert!(v["overview"]["status"].is_string());
+    assert_eq!(v["critical_path"]["status"], "available");
+    assert_eq!(v["trace"]["path"], conversion.display().to_string());
+    assert_eq!(
+        v["trace"]["graph"]["path"],
+        conversion.display().to_string()
+    );
+
+    // it is converted already: there is nothing to convert it into, or to convert again
+    let conversion = conversion.display().to_string();
+    for option in [out_flag.as_str(), "--phases"] {
+        let o = run(&[&conversion, "--summary", option]).exited(2);
+        assert_eq!(
+            stderr(&o).trim_end(),
+            "retrace: --out and --phases apply to event logs / Command IDs, not a conversion"
+        );
+    }
 }
 /// Declared counts and the rows actually loaded remain visible together.
 #[test]
@@ -837,7 +858,8 @@ fn the_summary_line_reconciles_declared_counts() {
         fixture("review-trace.json"),
         fixture("review-declared-missing-graph.jsonl"),
     );
-    let o = run(&[&t, &format!("--graph={g}"), "--summary"]).exited(0);
+    let dir = tempfile::tempdir().unwrap();
+    let o = run(&[&converted(dir.path(), &t, Some(&g)), "--summary"]).exited(0);
     let s = stdout(&o);
     assert!(
         s.contains("declared 200 nodes / 100 edges — PARTIAL"),
@@ -845,11 +867,10 @@ fn the_summary_line_reconciles_declared_counts() {
     );
 }
 
-/// A graph that names another run is the user's input when passed
-/// explicitly (refused, exit 2) and a stray file when discovered
-/// (dropped with a warning; graph topics refuse, the rest run).
+/// A graph that names another run is dropped with a warning: the graph
+/// topics refuse, and the rest run.
 #[test]
-fn an_explicit_graph_for_another_run_exits_2_and_a_discovered_one_is_dropped_with_a_warning() {
+fn a_graph_for_another_run_is_dropped_with_a_warning() {
     let g = fixture("review-mismatched-run-graph.jsonl");
     let d = tempfile::tempdir().unwrap();
     let t = d.path().join("x-trace.json");
@@ -869,21 +890,7 @@ fn an_explicit_graph_for_another_run_exits_2_and_a_discovered_one_is_dropped_wit
     )
     .unwrap();
     let o = run(&[
-        t.to_str().unwrap(),
-        &format!("--graph={g}"),
-        "--json=critical-path",
-        "--compact",
-    ])
-    .exited(2);
-    assert!(
-        stderr(&o).contains("another-run") && stderr(&o).contains("trace-run"),
-        "{}",
-        stderr(&o)
-    );
-
-    std::fs::copy(&g, d.path().join("x-graph.jsonl")).unwrap();
-    let o = run(&[
-        t.to_str().unwrap(),
+        &converted(d.path(), t.to_str().unwrap(), Some(&g)),
         "--json=critical-path,overview",
         "--compact",
     ])
@@ -893,12 +900,17 @@ fn an_explicit_graph_for_another_run_exits_2_and_a_discovered_one_is_dropped_wit
         "{}",
         stderr(&o)
     );
+    assert!(
+        stderr(&o).contains("another-run") && stderr(&o).contains("trace-run"),
+        "{}",
+        stderr(&o)
+    );
     let v = o.json();
     assert_eq!(v["critical_path"]["status"], "refused");
     assert_eq!(v["overview"]["status"], "available");
 }
 
-/// A cyclic graph is refused unless repaired, and a repaired or
+/// A cyclic graph is left out unless repaired, and a repaired or
 /// malformed graph never yields an `available` critical path.
 #[test]
 fn cyclic_and_malformed_graphs_never_report_available() {
@@ -908,21 +920,18 @@ fn cyclic_and_malformed_graphs_never_report_available() {
         fixture("review-malformed-graph.jsonl"),
     );
     let topics = "--json=critical-path";
-    let o = run(&[&t, &format!("--graph={cyc}"), topics, "--compact"]).exited(2);
+    let dir = tempfile::tempdir().unwrap();
+    // the graph is left out, with a warning that says how to have it repaired
+    let cyclic = converted(dir.path(), &t, Some(&cyc));
+    let o = run(&[&cyclic, topics, "--compact"]).exited(0);
     assert!(
         stderr(&o).contains("dependency cycle") && stderr(&o).contains("--repair-cycles"),
         "{}",
         stderr(&o)
     );
+    assert_eq!(o.json()["critical_path"]["status"], "refused");
 
-    let v = run(&[
-        &t,
-        &format!("--graph={cyc}"),
-        "--repair-cycles",
-        topics,
-        "--compact",
-    ])
-    .json();
+    let v = run(&[&cyclic, "--repair-cycles", topics, "--compact"]).json();
     let cp = &v["critical_path"];
     assert_eq!(cp["status"], "partial", "{cp}");
     assert!(cp.get("bound").is_none(), "{cp}");
@@ -945,7 +954,8 @@ fn cyclic_and_malformed_graphs_never_report_available() {
 
     // the malformed row for `a` is dropped and leaves no name behind,
     // so `a` is an event without a graph node
-    let v = run(&[&t, &format!("--graph={mal}"), topics, "--compact"]).json();
+    let malformed = converted(dir.path(), &t, Some(&mal));
+    let v = run(&[&malformed, topics, "--compact"]).json();
     let cp = &v["critical_path"];
     assert_ne!(cp["status"], "available", "{cp}");
     let cov = cp["coverage"]
@@ -961,7 +971,7 @@ fn cyclic_and_malformed_graphs_never_report_available() {
 
     // the flag against a clean graph changes nothing
     {
-        let f = fixture("smoke-trace.json");
+        let (f, _kept) = smoke();
         let v = run(&[&f, "--repair-cycles", topics, "--compact"]).json();
         assert_eq!(v["critical_path"]["status"], "available");
     }
@@ -1004,10 +1014,10 @@ fn viewing_a_log_defaults_its_artifacts_to_the_cache_dir_not_cwd() {
         &[("XDG_CACHE_HOME", &cache.display().to_string())],
     )
     .exited(0);
-    let trace = cache
+    let conversion = cache
         .join("retrace")
-        .join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
-    assert!(trace.exists(), "expected {}", trace.display());
+        .join(format!("{}.retrace", retrace::ingest::testlog::RUN_ID));
+    assert!(conversion.exists(), "expected {}", conversion.display());
 }
 
 /// Opening a command into the local cache is when the cache is brought back under its limit:
@@ -1023,11 +1033,11 @@ fn opening_a_log_into_the_cache_trims_the_cache_to_its_limit() {
     let old = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
     let recent = "9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94";
     for (id, bytes, age) in [(old, 2 << 20, 30 * 24 * 3600), (recent, 1 << 10, 3600)] {
-        let trace = dir.join(format!("{id}-trace.json"));
-        std::fs::write(&trace, vec![b' '; bytes]).unwrap();
+        let conversion = dir.join(format!("{id}.retrace"));
+        std::fs::write(&conversion, vec![b' '; bytes]).unwrap();
         std::fs::File::options()
             .write(true)
-            .open(&trace)
+            .open(&conversion)
             .unwrap()
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
             .unwrap();
@@ -1043,7 +1053,7 @@ fn opening_a_log_into_the_cache_trims_the_cache_to_its_limit() {
             ],
         )
     };
-    let cached = |id: &str| dir.join(format!("{id}-trace.json")).exists();
+    let cached = |id: &str| dir.join(format!("{id}.retrace")).exists();
 
     // with no limit nothing goes, whatever the cache holds
     let o = open("0").exited(0);
@@ -1082,10 +1092,10 @@ fn opening_a_log_into_the_cache_trims_the_cache_to_its_limit() {
     let v = o.json();
     assert!(v["critical_path"]["status"].is_string());
 
-    // a trace of the cache that is opened by a relative path is held like any other
+    // a conversion of the cache that is opened by a relative path is held like any other
     let lock = dir.join(format!("{}-view.lock", retrace::ingest::testlog::RUN_ID));
     std::fs::remove_file(&lock).unwrap();
-    let relative = format!("./{}-trace.json", retrace::ingest::testlog::RUN_ID);
+    let relative = format!("./{}.retrace", retrace::ingest::testlog::RUN_ID);
     // Buck may supply a path to the binary that is relative to the checkout: resolve it before
     // the child is started somewhere else.
     Command::new(std::fs::canonicalize(bin()).unwrap())
@@ -1098,8 +1108,85 @@ fn opening_a_log_into_the_cache_trims_the_cache_to_its_limit() {
         .exited(0);
     assert!(
         lock.exists(),
-        "opening a trace of the cache by a relative path should take a hold on its command"
+        "opening a conversion of the cache by a relative path should take a hold on its command"
     );
+}
+
+/// The four files that an earlier retrace kept a conversion in are removed from the local
+/// cache, and said to be once, the first time a command is opened into it: those of other
+/// commands, and those of the command that is opened. A directory that was named with
+/// `--out=` is left as it is.
+#[test]
+fn what_an_earlier_retrace_kept_goes_from_the_local_cache_and_stays_in_an_out_directory() {
+    let d = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), true, true);
+    let cache = d.path().join("xdg-cache");
+    let local = cache.join("retrace");
+    let named = d.path().join("named-with-out");
+    let commands = [
+        "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a",
+        retrace::ingest::testlog::RUN_ID,
+    ];
+    let files = |dir: &std::path::Path| {
+        let earlier = [
+            "-trace.json",
+            "-graph.json",
+            "-execution.bin",
+            "-ingest-cache.json",
+        ];
+        commands
+            .iter()
+            .flat_map(|id| earlier.map(|name| dir.join(format!("{id}{name}"))))
+            .collect::<Vec<_>>()
+    };
+    for dir in [&local, &named] {
+        std::fs::create_dir_all(dir).unwrap();
+        for file in files(dir) {
+            std::fs::write(file, vec![b' '; 1 << 20]).unwrap();
+        }
+    }
+    let left = |dir: &std::path::Path| files(dir).iter().filter(|file| file.exists()).count();
+    // the limit that retrace comes with, so that an open looks at the cache
+    let config = d.path().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let open = |out: Option<&std::path::Path>| {
+        let out_flag = out.map(|out| format!("--out={}", out.display()));
+        let mut args = vec![log.to_str().unwrap(), "--json=critical-path"];
+        args.extend(out_flag.as_deref());
+        run_env(
+            &args,
+            &[
+                ("XDG_CACHE_HOME", &cache.display().to_string()),
+                ("RETRACE_CONFIG", &config.display().to_string()),
+            ],
+        )
+        .exited(0)
+    };
+    let said = "that an earlier retrace kept conversions in";
+
+    let o = open(Some(&named));
+    assert!(!stderr(&o).contains(said), "stderr: {}", stderr(&o));
+    assert_eq!((left(&named), left(&local)), (8, 8));
+    assert!(
+        !named.join("retrace-cache.lock").exists(),
+        "a directory of somebody's own gets no lock of a cache"
+    );
+
+    let o = open(None);
+    assert!(
+        stderr(&o).contains(
+            "retrace: local cache: removed 8 file(s) (8.0 MiB) that an earlier retrace kept \
+             conversions in; a log is converted again the next time it is opened"
+        ),
+        "stderr: {}",
+        stderr(&o)
+    );
+    assert_eq!((left(&named), left(&local)), (8, 0));
+    // stdout is still nothing but the JSON asked for
+    assert!(o.json()["critical_path"]["status"].is_string());
+
+    let o = open(None);
+    assert!(!stderr(&o).contains(said), "stderr: {}", stderr(&o));
 }
 
 #[test]
@@ -1136,10 +1223,9 @@ fn json_says_which_conversion_it_is_of_by_the_stamp_in_the_traces_header() {
             .unwrap_or_else(|| panic!("no stamp in {}", v["trace"]))
             .to_owned();
         // It is the one the converted trace carries.
-        let trace = std::fs::read_to_string(
-            out_dir.join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID)),
-        )
-        .unwrap();
+        let trace = retrace::ingest::testlog::rows_text(
+            &out_dir.join(format!("{}.retrace", retrace::ingest::testlog::RUN_ID)),
+        );
         let header = trace.lines().nth(1).unwrap();
         assert!(
             header.contains(&format!("\"capture\":\"{capture}\"")),
@@ -1156,14 +1242,15 @@ fn json_says_which_conversion_it_is_of_by_the_stamp_in_the_traces_header() {
     assert_ne!(capture_of("phases", &["--phases"]), first);
 
     // A trace that carries no stamp says so.
-    let v = run(&[&retrace::testdata("smoke-trace.json"), "--json=overview"]).json();
+    let (unstamped, _kept) = smoke();
+    let v = run(&[&unstamped, "--json=overview"]).json();
     assert!(v["trace"]["capture"].is_null(), "{}", v["trace"]);
     assert!(v["trace"].as_object().unwrap().contains_key("capture"));
 }
 
 #[test]
 #[cfg(unix)]
-fn reopening_a_log_reuses_the_pair_and_explicit_ingest_refreshes_it() {
+fn reopening_a_log_reuses_the_conversion_and_explicit_ingest_refreshes_it() {
     use std::os::unix::fs::MetadataExt;
     let d = tempfile::tempdir().unwrap();
     let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), true, true);
@@ -1172,30 +1259,28 @@ fn reopening_a_log_reuses_the_pair_and_explicit_ingest_refreshes_it() {
     let args = [&*log_arg, "--json=critical-path", &*out_flag];
     let first = run(&args).exited(0);
     assert!(stderr(&first).contains("converting"));
-    let trace = d
+    let conversion = d
         .path()
-        .join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
-    let graph = d
-        .path()
-        .join(format!("{}-graph.json", retrace::ingest::testlog::RUN_ID));
-    let stamp = |p: &std::path::PathBuf| {
-        let m = std::fs::metadata(p).unwrap();
+        .join(format!("{}.retrace", retrace::ingest::testlog::RUN_ID));
+    let stamp = || {
+        let m = std::fs::metadata(&conversion).unwrap();
         (m.modified().unwrap(), m.ino(), m.ctime(), m.ctime_nsec())
     };
-    let times = [&trace, &graph].map(stamp);
+    let written = stamp();
     let second = run(&args).exited(0);
     assert!(stderr(&second).contains("reusing cached conversion"));
     assert!(!stderr(&second).contains("retrace: converting"));
     assert_eq!(
-        [&trace, &graph].map(stamp),
-        times,
-        "a cache hit does not rewrite the artifact pair"
+        stamp(),
+        written,
+        "a cache hit does not write the conversion again"
     );
     let a = first.json();
     let b = second.json();
     assert_eq!(a["critical_path"]["data"], b["critical_path"]["data"]);
     let forced = run(&["ingest", &log_arg, &out_flag]).exited(0);
     assert!(!stdout(&forced).contains("reusing cached conversion"));
+    assert_ne!(stamp(), written, "an explicit ingest writes it again");
     let phases = run(&[&log_arg, "--json=critical-path", &out_flag, "--phases"]).exited(0);
     assert!(stderr(&phases).contains("converting"));
 }
@@ -1239,7 +1324,7 @@ fn ingest_refuses_flags_outside_its_own_set() {
 
 #[test]
 fn cp_rank_prices_an_exact_action_and_refuses_unmeasured_inputs() {
-    let trace = fixture("smoke-trace.json");
+    let (trace, _kept) = smoke();
     let value = run(&[
         &trace,
         "--json=cp-rank",
@@ -1277,7 +1362,7 @@ fn cp_rank_prices_an_exact_action_and_refuses_unmeasured_inputs() {
 
 #[test]
 fn blast_target_is_resolved_and_missing_targets_are_explicit_refusals() {
-    let trace = fixture("smoke-trace.json");
+    let (trace, _kept) = smoke();
     for target in ["fbcode//x:y", "x:y"] {
         let value = run(&[
             &trace,
@@ -1299,26 +1384,19 @@ fn blast_target_is_resolved_and_missing_targets_are_explicit_refusals() {
 
 #[test]
 fn action_detail_reads_one_record_without_loading_the_graph_or_all_extras() {
-    let source = fixture("activity-trace.json");
+    // A request that needs no graph must not read the one that the build comes with. This
+    // one has a cycle, which a request that reads it is warned of.
     let dir = tempfile::tempdir().unwrap();
-    let trace = dir.path().join("detail-trace.json");
-    std::fs::copy(source, &trace).unwrap();
-    // A graph-independent request must not even try this discovered
-    // sidecar. Asking for it explicitly still validates and refuses it.
-    let graph = dir.path().join("detail-graph.json");
-    std::fs::write(
-        &graph,
-        "{\"graph\":{\"enc\":2}}\n{\"t\":\"fallback (rustc)\",\"d\":[\"tset:dead\"]}\n",
-    )
-    .unwrap();
+    let graph = fixture("review-cycle-graph.jsonl");
+    let trace = converted(dir.path(), &fixture("activity-trace.json"), Some(&graph));
     let output = run(&[
-        trace.to_str().unwrap(),
+        &trace,
         "--json=action-detail",
         "--action=fallback (rustc)",
         "--compact",
     ])
     .exited(0);
-    assert!(!stderr(&output).contains("graph sidecar"));
+    assert!(!stderr(&output).contains("ignoring the dependency graph"));
     let value = output.json();
     assert!(value["trace"]["graph"].is_null());
     let detail = &value["action_detail"]["data"];
@@ -1327,7 +1405,7 @@ fn action_detail_reads_one_record_without_loading_the_graph_or_all_extras() {
 
     let index = detail["action_index"].as_u64().unwrap();
     let by_index = run(&[
-        trace.to_str().unwrap(),
+        &trace,
         "--json=action-detail",
         &format!("--action=action:{index}"),
         "--compact",
@@ -1335,15 +1413,14 @@ fn action_detail_reads_one_record_without_loading_the_graph_or_all_extras() {
     .json();
     assert_eq!(by_index["action_detail"], value["action_detail"]);
     // with no action named the topic is refused, and the run is not
-    let unnamed = run(&[trace.to_str().unwrap(), "--json=action-detail", "--compact"]).json();
+    let unnamed = run(&[&trace, "--json=action-detail", "--compact"]).json();
     assert_eq!(unnamed["action_detail"]["status"], "refused");
-    run(&[
-        trace.to_str().unwrap(),
-        "--json=action-detail",
-        "--action=fallback (rustc)",
-        &format!("--graph={}", graph.display()),
-    ])
-    .exited(2);
+    let with_the_graph = run(&[&trace, "--json=critical-path"]).exited(0);
+    assert!(
+        stderr(&with_the_graph).contains("ignoring the dependency graph"),
+        "{}",
+        stderr(&with_the_graph)
+    );
 }
 
 #[test]
@@ -1387,7 +1464,7 @@ fn last_and_command_id_resolve_a_local_log_from_inside_the_checkout() {
         let value = output.json();
         assert_eq!(value["command_profile"]["data"]["run"], RUN_ID);
         assert_eq!(value["command_profile"]["data"]["command_kind"], "aquery");
-        assert!(out.join(format!("{RUN_ID}-trace.json")).is_file());
+        assert!(out.join(format!("{RUN_ID}.retrace")).is_file());
         assert!(!stderr(&output).contains("downloading"));
     }
 }
@@ -1406,7 +1483,8 @@ fn admission_distinguishes_recorded_zero_from_an_unmeasured_action() {
         ),
     )
     .unwrap();
-    let value = run(&[trace.to_str().unwrap(), "--json=admission", "--compact"]).json();
+    let trace = converted(dir.path(), trace.to_str().unwrap(), None);
+    let value = run(&[&trace, "--json=admission", "--compact"]).json();
     let topic = &value["admission"];
     assert_eq!(topic["status"], "partial", "{value}");
     assert_eq!(topic["data"]["actions"], 1);
@@ -1439,11 +1517,9 @@ fn non_utf8_arguments_refuse_without_panicking() {
 
 #[test]
 fn findings_without_a_graph_keep_replay_unavailability_visible() {
-    let source = fixture("activity-trace.json");
     let dir = tempfile::tempdir().unwrap();
-    let trace = dir.path().join("activity-trace.json");
-    std::fs::copy(source, &trace).unwrap();
-    let value = run(&[trace.to_str().unwrap(), "--json=findings", "--compact"]).json();
+    let trace = converted(dir.path(), &fixture("activity-trace.json"), None);
+    let value = run(&[&trace, "--json=findings", "--compact"]).json();
     assert_eq!(value["findings"]["status"], "partial", "{value}");
     assert!(value["findings"]["data"]["base_cp_us"].is_null());
     assert!(
@@ -1462,7 +1538,7 @@ fn a_closed_stdout_exits_successfully_without_panicking() {
     use std::os::unix::net::UnixStream;
     use std::process::Stdio;
 
-    let trace = fixture("smoke-trace.json");
+    let (trace, _kept) = smoke();
     // Close the reader before spawning to avoid racing a short JSON
     // write. The real child sees EPIPE on its stdout descriptor.
     let (reader, writer) = UnixStream::pair().unwrap();
@@ -1819,7 +1895,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
 /// `--control` is for the window: with an output that opens none, it is a mistake.
 #[test]
 fn control_is_refused_where_no_window_opens() {
-    let trace = fixture("smoke-trace.json");
+    let (trace, _kept) = smoke();
     let output = run(&[&trace, "--control", "--summary"]).exited(2);
     // where no window can be driven at all, that is what it says
     let why = if cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -1863,6 +1939,7 @@ fn build_printed(o: &Output, places: &[String]) -> (Option<i32>, String, String)
         text.lines()
             .filter(|line| {
                 !line.starts_with("retrace: converting ")
+                    && !line.starts_with("retrace: reusing cached conversion ")
                     && !line.starts_with("retrace: reading the event log in one pass")
                     && !line.contains("recorded command/output evidence")
             })
@@ -1983,7 +2060,7 @@ fn no_cache_prints_what_the_converted_files_print_and_writes_nothing() {
     let out = only_started.join("converted");
     let out_flag = format!("--out={}", out.display());
     let places = [
-        out.join(format!("{id}-trace.json")).display().to_string(),
+        out.join(format!("{id}.retrace")).display().to_string(),
         log_arg.clone(),
     ];
     let once = run_apart(&only_started, &[&log_arg, "--summary", "--no-cache"]);
@@ -2001,30 +2078,94 @@ fn no_cache_prints_what_the_converted_files_print_and_writes_nothing() {
     assert_eq!(once, cached);
 
     // A limit on the input that the log is under and its converted trace is over refuses
-    // the build both ways.
+    // the converted trace. One pass holds the limit against the log alone: it reads the
+    // build, until the limit is under the log.
     let over = room("over-the-limit");
     let log = testlog::many_actions_log(&over);
     let log_arg = log.display().to_string();
     let out_flag = format!("--out={}", over.join("converted").display());
-    let limit = std::fs::metadata(&log).unwrap().len() + 1;
-    let limit_flag = format!("--max-input-bytes={limit}");
-    for (way, said) in [
-        (
-            "--no-cache",
-            format!(": the trace is over the {limit} byte input cap"),
-        ),
-        (
-            out_flag.as_str(),
-            format!("bytes, over the {limit} byte input cap"),
-        ),
+    let log_bytes = std::fs::metadata(&log).unwrap().len();
+    for (way, limit, refused) in [
+        ("--no-cache", log_bytes + 1, false),
+        ("--no-cache", log_bytes - 1, true),
+        (out_flag.as_str(), log_bytes + 1, true),
     ] {
+        let limit_flag = format!("--max-input-bytes={limit}");
         let o = run_apart(&over, &[&log_arg, "--summary", &limit_flag, way]);
-        assert_eq!(o.status.code(), Some(2), "{way}: {}", stderr(&o));
-        assert!(stderr(&o).contains(&said), "{way}: {}", stderr(&o));
-        assert_eq!(stdout(&o), "", "{way}");
+        let said = format!("bytes, over the {limit} byte input cap");
+        assert_eq!(stderr(&o).contains(&said), refused, "{way}: {}", stderr(&o));
+        assert_eq!(o.status.code(), Some(if refused { 2 } else { 0 }), "{way}");
+        assert_eq!(stdout(&o).is_empty(), refused, "{way}");
         // and without the limit, the same build is read
         let o = run_apart(&over, &[&log_arg, "--summary", way]);
         assert_eq!(o.status.code(), Some(0), "{way}: {}", stderr(&o));
+    }
+}
+
+#[test]
+fn a_log_prints_the_same_the_first_time_it_is_opened_and_every_time_after() {
+    use retrace::ingest::testlog;
+    let d = tempfile::tempdir().unwrap();
+    let room = |name: &str| {
+        let room = d.path().join(name);
+        std::fs::create_dir_all(&room).unwrap();
+        room
+    };
+    // A plain build, one of more actions than a thread makes rows of at a time, and one
+    // whose log is torn: its conversion is not kept, so it is converted each time.
+    let logs = [
+        (testlog::demo_log(&room("plain"), Some(1), true, true), true),
+        (testlog::many_actions_log(&room("many")), true),
+        (testlog::torn_log_with_start_stamp(&room("torn"), 1), false),
+    ];
+    for (log, kept) in &logs {
+        let room = log.parent().unwrap();
+        let log_arg = log.display().to_string();
+        let out = room.join("converted");
+        let out_flag = format!("--out={}", out.display());
+        for mode in [
+            &["--summary"][..],
+            &["--stats"],
+            &["--json", "--compact"],
+            // one action's whole row, which is read from the trace file by its place
+            &["--json=action-detail", "--action=action:2", "--compact"],
+        ] {
+            let mut args = vec![log_arg.as_str(), out_flag.as_str()];
+            args.extend_from_slice(mode);
+            // The first open converts the log, and prints what the conversion hands over
+            // as it has it in memory. The second reads the files of the conversion.
+            let first = run_apart(room, &args);
+            assert!(
+                stderr(&first).contains("retrace: converting "),
+                "{log_arg} {mode:?}: {}",
+                stderr(&first)
+            );
+            let again = run_apart(room, &args);
+            assert_eq!(
+                stderr(&again).contains("retrace: reusing cached conversion "),
+                *kept,
+                "{log_arg} {mode:?}: {}",
+                stderr(&again)
+            );
+            let mut places: Vec<String> = std::fs::read_dir(&out)
+                .unwrap()
+                .map(|e| e.unwrap().path().display().to_string())
+                .collect();
+            places.sort_by_key(|place| std::cmp::Reverse(place.len()));
+            places.push(log_arg.clone());
+            let (first, again) = (
+                build_printed(&first, &places),
+                build_printed(&again, &places),
+            );
+            assert_eq!(first.0, Some(0), "{log_arg} {mode:?}: {}", first.2);
+            assert!(
+                first.1.len() > 40,
+                "{log_arg} {mode:?} printed: {}",
+                first.1
+            );
+            assert_eq!(first, again, "{log_arg} {mode:?}");
+            std::fs::remove_dir_all(&out).unwrap();
+        }
     }
 }
 
@@ -2053,7 +2194,7 @@ fn no_cache_prints_the_stamp_and_the_action_that_a_conversion_does() {
 
     // one action's detail, asked for by its name
     let name = cached["trace"]["path"].as_str().unwrap();
-    let trace = std::fs::read_to_string(name).unwrap();
+    let trace = retrace::ingest::testlog::rows_text(std::path::Path::new(name));
     let row: serde_json::Value = trace
         .lines()
         .filter_map(|line| serde_json::from_str(line.trim_end_matches(',')).ok())
@@ -2072,8 +2213,6 @@ fn no_cache_refuses_what_it_cannot_do_and_says_why() {
     let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), true, true);
     let log_arg = log.display().to_string();
     let out_flag = format!("--out={}", d.path().join("converted").display());
-    let graph_flag = format!("--graph={}", fixture("smoke-graph.json"));
-    let trace = fixture("smoke-trace.json");
     // made before the listing, so that the two listings can be held equal
     run_apart(d.path(), &["--version"]);
     let before: Vec<_> = std::fs::read_dir(d.path())
@@ -2082,8 +2221,8 @@ fn no_cache_refuses_what_it_cannot_do_and_says_why() {
         .collect();
     for (args, why) in [
         (
-            &[trace.as_str(), "--summary", "--no-cache"][..],
-            "--no-cache applies to event logs and Command IDs; a trace file is read as it is",
+            &["a-kept.retrace", "--summary", "--no-cache"][..],
+            "--no-cache applies to event logs and Command IDs; a conversion is read as it is",
         ),
         (
             &[&log_arg, "--no-cache"],
@@ -2092,10 +2231,6 @@ fn no_cache_refuses_what_it_cannot_do_and_says_why() {
         (
             &[&log_arg, "--summary", "--no-cache", &out_flag],
             "--no-cache writes no files, so --out has nothing to name; choose one of them",
-        ),
-        (
-            &[&log_arg, "--summary", "--no-cache", &graph_flag],
-            "--no-cache takes the dependency graph from the event log; --graph names a file to read instead",
         ),
         (
             &[
@@ -2131,7 +2266,7 @@ fn no_cache_refuses_what_it_cannot_do_and_says_why() {
     let help = stdout(&run_apart(d.path(), &["--help"]));
     let said = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        said.contains("Not with a trace JSON, --out, --graph or --action=action:N"),
+        said.contains("Not with a conversion, --out or --action=action:N"),
         "{said}"
     );
     assert!(said.contains("For --json, --stats and --summary"), "{said}");

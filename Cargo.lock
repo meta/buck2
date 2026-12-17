@@ -9036,6 +9036,7 @@ dependencies = [
  "allocative",
  "anyhow",
  "base64 0.23.1",
+ "bincode",
  "blake3",
  "buck2_cli_proto",
  "buck2_common",

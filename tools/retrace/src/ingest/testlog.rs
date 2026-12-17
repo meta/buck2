@@ -782,6 +782,140 @@ pub(super) fn rewrite_action_ends(
     });
 }
 
+/// The rows of the trace that the conversion file at `conversion` holds, as the text of a
+/// trace file: for a test that reads what a conversion wrote.
+pub fn rows_text(conversion: &Path) -> String {
+    let file = super::kept(conversion).expect("should open the conversion file");
+    let text = file.rows_text().expect("should read the rows");
+    String::from_utf8(text).expect("the rows should be text")
+}
+
+/// A conversion file as a cache keeps it, `<id>.retrace` in `dir`, of a build of no actions
+/// whose note says that its command line was `command_line`. It is `bytes` bytes long,
+/// where a file of such a build can be: no shorter than it has to be. For a test of what is
+/// read of a conversion without its rows.
+pub fn conversion_file(dir: &Path, id: &str, command_line: &[&str], bytes: u64) -> PathBuf {
+    use crate::conversion::Note;
+    use crate::conversion::Of;
+    use crate::conversion::Writer;
+    use crate::parse;
+
+    let path = dir.join(format!("{id}.retrace"));
+    let no_rows = || parse::RowsRead::default();
+    let trace = parse::trace_of_unwritten_rows("", no_rows(), Vec::new(), 0, &|| Ok(()))
+        .expect("should make a trace of no rows");
+    let of = Of {
+        conversion_version: super::cache::CONVERSION_VERSION,
+        run: id.to_owned(),
+        capture: String::new(),
+        phases: false,
+    };
+    let note = Note {
+        command_line: command_line.iter().map(|word| (*word).to_owned()).collect(),
+        outcome: "unknown".to_owned(),
+        ..Note::default()
+    };
+    // written once to see how long it is with no rows to speak of, and then with rows
+    // that make up the difference: white space between the brackets of an empty trace
+    let mut padding = 0;
+    for _ in 0..2 {
+        let mut file = Writer::create(&path).expect("should start the conversion file");
+        let mut rows = b"[\n".to_vec();
+        rows.resize(rows.len() + padding, b' ');
+        rows.extend_from_slice(b"]\n");
+        file.rows(&rows).expect("should write the rows");
+        file.trace(&trace).expect("should write the trace's tables");
+        file.publish(&of, &note).expect("should publish the file");
+        let written = std::fs::metadata(&path).expect("should be there").len();
+        padding = usize::try_from(bytes.saturating_sub(written)).expect("should fit");
+        if padding == 0 {
+            break;
+        }
+    }
+    path
+}
+
+/// The conversion file, at `to`, of a build that is in files as the fixtures of `testdata/`
+/// are, for a test that gives such a build to what opens conversions.
+///
+/// Its rows are the text of the trace JSON at `trace`, so that every row is where the reader
+/// of that trace found it. Its tables are what the readers of the fixtures make of the trace
+/// and, where `graph` names one, of the graph JSON, which is kept with all that its reader
+/// found wrong with it: lines that are not JSON, rows of the wrong shape, names that no row
+/// defines, cycles. `store` names the record of what each action ran, in a file of its own
+/// as [`crate::execution::DetailWriter::in_part`] writes one. The file says that it is the
+/// conversion of the trace's first run.
+pub fn conversion_of(
+    trace: &Path,
+    graph: Option<&Path>,
+    store: Option<&Path>,
+    to: &Path,
+) -> PathBuf {
+    use std::io::Write as _;
+
+    use crate::conversion::Note;
+    use crate::conversion::Of;
+    use crate::conversion::Writer;
+    use crate::graph::GraphLoadOpts;
+
+    let read = crate::parse::parse(&trace.to_string_lossy()).expect("should read the trace");
+    let table = crate::analyses::load_extras(&read);
+    let mut file = Writer::create(to).expect("should start the conversion file");
+    if let Some(store) = store {
+        let store = std::fs::read(store).expect("should read the store");
+        let mut body = file.store().expect("should start the store");
+        // less the room that a store in a file of its own leaves for its header
+        body.write_all(&store[crate::execution::HEADER_BYTES as usize..])
+            .expect("should write the store");
+        let stored = body.finish().expect("should end the store");
+        file.stored(&stored).expect("should take the store");
+    }
+    let rows = std::fs::read(trace).expect("should read the text of the trace");
+    file.rows(&rows).expect("should write the rows");
+    file.table(&table, &read).expect("should write the table");
+    file.trace(&read)
+        .expect("should write the tables of the trace");
+    if let Some(graph) = graph {
+        let text = std::fs::read(graph).expect("should read the text of the graph");
+        // the line that the reader of a graph takes for its header
+        let header = text
+            .split(|byte| *byte == b'\n')
+            .find(|line| {
+                serde_json::from_slice::<serde_json::Value>(line)
+                    .is_ok_and(|line| line.get("graph").is_some())
+            })
+            .expect("a graph has a header line");
+        // With its cycles, as a conversion keeps a graph: whether they are refused is for
+        // the load to say.
+        let opts = GraphLoadOpts {
+            repair_cycles: true,
+        };
+        let read = crate::graph::load_graph_opts(&graph.to_string_lossy(), &opts)
+            .expect("should read the graph");
+        file.graph(header, &read)
+            .expect("should write the tables of the graph");
+    }
+    let run = read.runs.first();
+    let of = Of {
+        conversion_version: super::cache::CONVERSION_VERSION,
+        run: run.map(|run| run.run.clone()).unwrap_or_default(),
+        capture: run.and_then(|run| run.capture.clone()).unwrap_or_default(),
+        phases: false,
+    };
+    let note = Note {
+        outcome: "unknown".to_owned(),
+        ..Note::default()
+    };
+    file.publish(&of, &note).expect("should publish the file")
+}
+
+/// The trace of the conversion file at `conversion`, as a load of the file has it: for a
+/// test that needs the trace and nothing else of the build.
+pub fn trace_of(conversion: &Path) -> crate::types::Trace {
+    let file = super::kept(conversion).expect("should open the conversion file");
+    file.trace().expect("should read the trace")
+}
+
 /// A runtime to scan a log on, made as the conversion makes its own.
 #[cfg(test)]
 pub(super) fn runtime() -> tokio::runtime::Runtime {
@@ -791,23 +925,38 @@ pub(super) fn runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// What a scan is written as: the bytes of its trace and, where one is written, of its graph.
-/// The files are staged in `dir` and are gone again on return.
+/// What a scan is emitted as: the rows of its trace as the text of a trace file and, where it
+/// gives a graph, the rows of that as the text of a graph file. The conversion file that
+/// the rows go to on the way is made in `dir` and is gone again on return.
 #[cfg(test)]
 pub(super) fn emitted(
     scan: super::scan::Scan,
     dir: &Path,
     phases: bool,
 ) -> (Vec<u8>, Option<Vec<u8>>) {
-    use super::emit::GraphOutcome;
-    let trace = super::Staged::beside(dir.join("trace.json"));
-    let graph = super::Staged::beside(dir.join("graph.json"));
-    let summary = super::emit::emit(scan, &trace, Some(&graph), phases).unwrap();
-    let graph = match summary.graph {
-        GraphOutcome::Written => Some(std::fs::read(&graph.write_to).unwrap()),
-        GraphOutcome::NotWritten => None,
-    };
-    (std::fs::read(&trace.write_to).unwrap(), graph)
+    let emitted = super::emit::emitted(scan, dir, phases).unwrap();
+    (emitted.trace, emitted.graph)
+}
+
+/// Emits `scan` and writes what it is emitted as to the two files that the readers of JSON
+/// read: `<name>-trace.json` in `dir` and, where the scan gives a graph, `<name>-graph.json`
+/// beside it. With them, what the emission had to say.
+#[cfg(test)]
+pub(super) fn emitted_files(
+    scan: super::scan::Scan,
+    dir: &Path,
+    name: &str,
+    phases: bool,
+) -> (PathBuf, Option<PathBuf>, Vec<String>) {
+    let emitted = super::emit::emitted(scan, dir, phases).unwrap();
+    let trace = dir.join(format!("{name}-trace.json"));
+    std::fs::write(&trace, emitted.trace).unwrap();
+    let graph = emitted.graph.map(|text| {
+        let graph = dir.join(format!("{name}-graph.json"));
+        std::fs::write(&graph, text).unwrap();
+        graph
+    });
+    (trace, graph, emitted.summary.status_lines)
 }
 
 /// Asserts that `actual` is what the first call with this `expected` was given, so that a
@@ -2040,4 +2189,101 @@ pub fn command_profile_log(dir: &Path) -> PathBuf {
     let path = dir.join("command_profile_events.pb");
     std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
     path
+}
+
+/// A log of every kind that the functions of this file write, each in a directory of its
+/// own under `dir`, with the name of the function that wrote it: for a test that is to
+/// hold for whatever a conversion is of.
+#[cfg(test)]
+pub(crate) fn every_kind_of_log(dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    let mut made = 0;
+    let mut room = || {
+        made += 1;
+        let room = dir.join(format!("log-{made}"));
+        std::fs::create_dir_all(&room).expect("should make a directory for a log");
+        room
+    };
+    let start = Start {
+        args: &["buck2", "build", "//demo:lib"],
+        working_dir: "/repo",
+        at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(T0 as u64),
+        user: Some("someone"),
+    };
+    let id = "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83";
+    let named = |room: PathBuf| room.join(format!("20261120-090000_build_{id}_events.pb"));
+    let only_started = named(room());
+    invocation_only_log(&only_started, id, &start);
+    let finished = named(room());
+    let end = End {
+        succeeded: true,
+        bytes: 4096,
+    };
+    finished_log(&finished, id, &start, &end);
+    let whole = demo_log(&room(), Some(1), true, true);
+    // a log whose records were written anew, with its last record lost
+    let torn = demo_log(&room(), Some(1), true, true);
+    rewrite(&torn, |records| {
+        records.pop();
+    });
+    let nonfinal = DemoOpts {
+        footer: Some(FooterSpec {
+            nonfinal: true,
+            ..FooterSpec::exact(1, true)
+        }),
+        define_tset: true,
+        with_result: true,
+        with_start_stamp: true,
+        with_command_end: true,
+    };
+    let mut logs = vec![
+        (
+            "command_only_log",
+            command_only_log(&room(), CommandOnlyResult::Success, true),
+        ),
+        ("invocation_only_log", only_started),
+        ("finished_log", finished),
+        ("demo_log", demo_log(&room(), None, false, true)),
+        (
+            "demo_log_opts",
+            demo_log_opts(&room(), Some(9), true, true, false),
+        ),
+        ("demo_log_with", demo_log_with(&room(), nonfinal)),
+        ("zstd_copy", zstd_copy(&whole, true)),
+        ("rewrite", torn),
+        ("activity_log", activity_log(&room(), false)),
+        ("activity_log", activity_log(&room(), true)),
+        ("cache_hit_log", cache_hit_log(&room())),
+        ("local_cache_stage_log", local_cache_stage_log(&room())),
+        ("cache_stage_log", cache_stage_log(&room(), true)),
+        (
+            "cached_execution_log",
+            cached_execution_log(&room(), 2, true, false),
+        ),
+        (
+            "wait_state_log",
+            wait_state_log(&room(), WaitStateCase::RemoteRetry),
+        ),
+        ("reorder_log", reorder_log(&room())),
+        ("many_actions_log", many_actions_log(&room())),
+        ("cyclic_log", cyclic_log(&room())),
+        ("many_tsets_log", many_tsets_log(&room())),
+        (
+            "torn_log_with_start_stamp",
+            torn_log_with_start_stamp(&room(), 1),
+        ),
+        ("command_profile_log", command_profile_log(&room())),
+    ];
+    logs.extend(
+        [
+            StructureCase::Complete,
+            StructureCase::NoTouch,
+            StructureCase::MissingChunk,
+            StructureCase::AliasCycle,
+            StructureCase::Incomplete,
+            StructureCase::ContradictoryDefinition,
+            StructureCase::InputsOmitted,
+        ]
+        .map(|case| ("structural_log", structural_log(&room(), case))),
+    );
+    logs
 }

@@ -23,6 +23,12 @@ buck2_e2e_test(
 )
 
 buck2_e2e_test(
+    name = "test_prelude_python_typecheck",
+    srcs = ["test_prelude_python_typecheck.rs"],
+    data_dir = "test_prelude_python_typecheck_data",
+)
+
+buck2_e2e_test(
     name = "test_prelude_rules",
     srcs = ["test_prelude_rules.rs"],
     data_dir = "test_prelude_rules_data",

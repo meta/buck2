@@ -1,0 +1,35 @@
+load(":defs.bzl", "python_library")
+
+python_library(
+    name = "clean",
+    srcs = ["lib.py"],
+)
+
+python_library(
+    name = "validated_with_errors",
+    srcs = ["lib.py"],
+    report = "errors",
+    typing_validation = True,
+)
+
+python_library(
+    name = "depends_on_validated_with_errors",
+    srcs = ["lib.py"],
+    deps = [":validated_with_errors"],
+)
+
+python_library(
+    name = "checker_fails",
+    srcs = ["lib.py"],
+    report = "fail",
+)
+
+python_library(
+    name = "analysis_fails",
+    srcs = ["lib.py"],
+    analysis_fails = True,
+)
+
+python_library(
+    name = "no_srcs",
+)

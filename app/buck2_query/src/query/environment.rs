@@ -18,10 +18,9 @@ use buck2_core::cells::cell_path::CellPath;
 use buck2_core::configuration::compatibility::MaybeCompatible;
 use buck2_core::package::PackageLabel;
 use buck2_error::BuckErrorContext;
+use buck2_util::future::try_join_all;
 use dupe::Dupe;
 use dupe::OptionDupedExt;
-use futures::stream::FuturesUnordered;
-use futures::stream::TryStreamExt;
 
 use crate::query::graph::async_bfs::async_bfs_find_path;
 use crate::query::graph::graph::Graph;
@@ -327,27 +326,22 @@ pub trait QueryEnvironment: Send + Sync {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut futs = target_tests
+        let lookups: Vec<_> = target_tests
             .into_iter()
             .flat_map(|(target, tests)| {
                 tests.into_iter().map(move |test| async move {
-                    let test = self.get_node(&test).await.with_buck_error_context(|| {
+                    self.get_node(&test).await.with_buck_error_context(|| {
                         format!(
                             "Error getting test of target {}",
                             LabeledNode::node_key(target),
                         )
-                    })?;
-                    buck2_error::Ok(test)
+                    })
                 })
             })
-            .collect::<FuturesUnordered<_>>();
+            .collect();
 
-        let mut ret = TargetSet::new();
-        while let Some(test) = futs.try_next().await? {
-            ret.insert(test);
-        }
-
-        Ok(ret)
+        // In the order of the tests, whichever lookup finishes first.
+        Ok(try_join_all(lookups).await?.into_iter().collect())
     }
 
     async fn testsof_with_default_target_platform(
@@ -366,30 +360,24 @@ pub trait QueryEnvironment: Send + Sync {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut futs = target_tests
+        let lookups: Vec<_> = target_tests
             .into_iter()
             .flat_map(|(target, tests)| {
                 tests.into_iter().map(move |test| async move {
-                    let test = self
-                        .get_node_for_default_configured_target(&test)
+                    self.get_node_for_default_configured_target(&test)
                         .await
                         .with_buck_error_context(|| {
                             format!(
                                 "Error getting test of target {}",
                                 LabeledNode::node_key(target),
                             )
-                        })?;
-                    buck2_error::Ok(test)
+                        })
                 })
             })
-            .collect::<FuturesUnordered<_>>();
+            .collect();
 
-        let mut ret = Vec::new();
-        while let Some(test) = futs.try_next().await? {
-            ret.push(test);
-        }
-
-        Ok(ret)
+        // In the order of the tests, whichever lookup finishes first.
+        try_join_all(lookups).await
     }
 
     async fn deps(

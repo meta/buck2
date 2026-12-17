@@ -91,6 +91,13 @@ impl QueryTarget for TestTarget {
         self.deps.iter()
     }
 
+    /// The deps stand in for the tests.
+    fn tests<'a>(
+        &'a self,
+    ) -> buck2_error::Result<Option<impl Iterator<Item = Self::Key> + Send + 'a>> {
+        Ok(Some(self.deps.iter().copied()))
+    }
+
     fn toolchain_deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
         self.deps.iter()
     }
@@ -153,6 +160,8 @@ impl QueryTarget for TestTarget {
 
 struct TestEnv {
     graph: BuckMutMap<TestTargetId, TestTarget>,
+    /// A node whose lookup finishes after the lookups that start with it.
+    slow: Option<TestTargetId>,
 }
 
 impl NodeLookup<TestTarget> for TestEnv {
@@ -185,6 +194,9 @@ impl QueryEnvironment for TestEnv {
         &self,
         node_ref: &<Self::Target as LabeledNode>::Key,
     ) -> buck2_error::Result<Self::Target> {
+        if self.slow == Some(*node_ref) {
+            tokio::task::yield_now().await;
+        }
         <Self as NodeLookup<TestTarget>>::get(self, node_ref)
     }
 
@@ -287,6 +299,7 @@ impl TestEnvBuilder {
                     (id, TestTarget { id, deps })
                 })
                 .collect(),
+            slow: None,
         }
     }
 }
@@ -471,6 +484,24 @@ async fn test_rdeps() -> buck2_error::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_testsof_keeps_the_order_of_the_tests() -> buck2_error::Result<()> {
+    let mut env = TestEnvBuilder::default();
+    env.edge(1, 2);
+    env.edge(1, 3);
+    let mut env = env.build();
+    env.slow = Some(TestTargetId(2));
+
+    let tests = env.testsof(&env.set("1")?).await?;
+    let tests: Vec<_> = tests.iter().map(|test| test.id.0).collect();
+    assert_eq!(
+        tests,
+        [2, 3],
+        "The lookup of 2 finishes after that of 3, and 2 is still the first test"
+    );
+    Ok(())
+}
+
 /// `TestEnv` with `allow_partial_graph` on, as `buck2 uquery --allow-partial-graph` sets it.
 struct PartialTestEnv(TestEnv);
 
@@ -552,6 +583,7 @@ fn env_with_dangling_deps(nodes: &[(u64, &[u64])]) -> TestEnv {
                 (id, TestTarget { id, deps })
             })
             .collect(),
+        slow: None,
     }
 }
 

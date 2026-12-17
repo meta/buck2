@@ -498,20 +498,11 @@ impl WhatRanOutputWriter for OutputFormatWithWriter<'_> {
                             CommandReproducer::ReDeduplicated(..) => Some("deduplicated"),
                             _ => None,
                         };
-                        if re_execute.persistent_worker {
-                            JsonReproducer::ReWorker {
-                                digest: &re_execute.action_digest,
-                                platform_properties: into_index_map(&re_execute.platform),
-                                action_key: re_execute.action_key.as_deref(),
-                                not_run,
-                            }
-                        } else {
-                            JsonReproducer::Re {
-                                digest: &re_execute.action_digest,
-                                platform_properties: into_index_map(&re_execute.platform),
-                                action_key: re_execute.action_key.as_deref(),
-                                not_run,
-                            }
+                        JsonReproducer::Re {
+                            digest: &re_execute.action_digest,
+                            platform_properties: into_index_map(&re_execute.platform),
+                            action_key: re_execute.action_key.as_deref(),
+                            not_run,
                         }
                     }
                     CommandReproducer::LocalExecute(local_execute) => JsonReproducer::Local {
@@ -650,15 +641,6 @@ mod json_reproducer {
         },
         LocalDepFileCache,
         Re {
-            digest: &'a str,
-            platform_properties: BuckMutInsertionMap<&'a str, &'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            action_key: Option<&'a str>,
-            /// Why the remote execution service did not run the command, if it did not.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            not_run: Option<&'static str>,
-        },
-        ReWorker {
             digest: &'a str,
             platform_properties: BuckMutInsertionMap<&'a str, &'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]

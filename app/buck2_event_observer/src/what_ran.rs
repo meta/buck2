@@ -470,12 +470,7 @@ impl fmt::Display for WhatRanCommandConsoleFormat<'_> {
 }
 
 fn executor_with_platform(execute: &buck2_data::ReExecute, outcome: &str) -> String {
-    let exec = if execute.persistent_worker {
-        "re_worker"
-    } else {
-        "re"
-    };
-    let exec = format!("{exec}{outcome}");
+    let exec = format!("re{outcome}");
 
     if let Some(platform) = &execute.platform {
         let platform = platform
@@ -515,7 +510,6 @@ mod tests {
             }),
             action_key: None,
             use_case: "".to_owned(),
-            persistent_worker: false,
             has_affinity_sketch: false,
         };
         let result = executor_with_platform(&execute, "");

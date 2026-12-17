@@ -215,7 +215,6 @@ impl ReExecutor {
             self.re_client.get_session_id().await.ok(),
             self.re_client.use_case,
             platform,
-            false,
         );
 
         let response =
@@ -396,7 +395,6 @@ impl ReExecutor {
             self.re_client.get_session_id().await.ok(),
             self.re_client.use_case,
             platform,
-            false,
         );
         let manager = manager.with_execution_kind(CommandExecutionKind::Remote {
             details: details.clone(),

@@ -122,13 +122,9 @@ impl CommandExecutionKind {
                 buck2_data::ActionExecutionKind::LocalWorker
             }
             Self::Remote {
-                details,
                 origin: RemoteExecutionOrigin::Executed,
                 ..
-            } => match details.persistent_worker {
-                false => buck2_data::ActionExecutionKind::Remote,
-                true => buck2_data::ActionExecutionKind::RemoteWorker,
-            },
+            } => buck2_data::ActionExecutionKind::Remote,
             Self::Remote {
                 origin: RemoteExecutionOrigin::ServedFromCache,
                 ..
@@ -299,7 +295,6 @@ pub struct RemoteCommandExecutionDetails {
     pub session_id: Option<String>,
     pub use_case: RemoteExecutorUseCase,
     pub platform: RePlatform,
-    pub persistent_worker: bool,
 }
 
 impl RemoteCommandExecutionDetails {
@@ -309,7 +304,6 @@ impl RemoteCommandExecutionDetails {
         session_id: Option<String>,
         use_case: RemoteExecutorUseCase,
         platform: &RE::Platform,
-        persistent_worker: bool,
     ) -> Self {
         Self {
             action_digest,
@@ -317,7 +311,6 @@ impl RemoteCommandExecutionDetails {
             session_id,
             use_case,
             platform: platform_to_proto(platform),
-            persistent_worker,
         }
     }
 
@@ -329,7 +322,6 @@ impl RemoteCommandExecutionDetails {
             },
             use_case: self.use_case.to_string(),
             platform: Some(self.platform.clone()),
-            persistent_worker: self.persistent_worker,
         })
     }
 }

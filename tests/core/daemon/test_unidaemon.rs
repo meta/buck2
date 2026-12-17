@@ -23,6 +23,8 @@ use buck2_e2e::BuckProcess;
 use buck2_e2e::prelude::*;
 use buck2_e2e::process::Signal;
 use buck2_e2e::process::daemon_is_alive;
+#[cfg(target_os = "linux")]
+use buck2_e2e::process::disable_core_dump;
 use buck2_e2e::process::send_signal;
 use buck2_e2e::utils::file_id;
 use buck2_e2e::utils::filter_events;
@@ -904,7 +906,15 @@ async fn unidaemon_proxy_loss_retires_then_recovers_generation(
         wait_for_marker(&tmp_path.join("old.started"), &mut writer).await?;
         let writer_pid = pid_file(&tmp_path.join("old.started.pid"))?;
         match failure {
-            "crash" => kill_process(old, Signal::Abort)?,
+            "crash" => {
+                // An aborted process keeps its liveness link until its core has been written,
+                // which can take seconds. The proxy is kept from writing one where the host
+                // permits that, and is waited for.
+                #[cfg(target_os = "linux")]
+                disable_core_dump(old)?;
+                kill_process(old, Signal::Abort)?;
+                wait_for_terminated(old, THIRTY_SECONDS).await?;
+            }
             "killed" => kill_process(old, Signal::Kill)?,
             _ => touch(&close)?,
         }

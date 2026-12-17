@@ -123,6 +123,41 @@ pub fn send_signal(pid: u32, signal: Signal) -> anyhow::Result<()> {
     }
 }
 
+/// Asks the kernel not to dump the core of the process `pid` when a signal ends it, and says
+/// whether it will comply: for a test that ends a process that way on purpose. A process that
+/// dumps core keeps its files and sockets open until the dump is done, which can take seconds.
+///
+/// The kernel skips the dump for a soft core size limit of 1; with 0 it still pipes the core to
+/// a handler that `kernel.core_pattern` names. The answer is `false` where the limit may not be
+/// set to 1: a hard limit of 0 cannot be raised without a privilege.
+#[cfg(target_os = "linux")]
+pub fn disable_core_dump(pid: u32) -> anyhow::Result<bool> {
+    anyhow::ensure!(pid != 0, "`0` is not a pid");
+    let raw = libc::pid_t::try_from(pid).with_context(|| format!("`{pid}` is not a pid"))?;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a live `rlimit` for `prlimit` to write the current limit to.
+    let read = unsafe { libc::prlimit(raw, libc::RLIMIT_CORE, std::ptr::null(), &mut limit) };
+    if read == 0 && limit.rlim_max == 0 {
+        return Ok(false);
+    }
+    if read == 0 {
+        limit.rlim_cur = 1;
+        // SAFETY: `limit` is a live `rlimit` for `prlimit` to read, and it is given no place to
+        // write the old limit to.
+        if unsafe { libc::prlimit(raw, libc::RLIMIT_CORE, &limit, std::ptr::null_mut()) } == 0 {
+            return Ok(true);
+        }
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EPERM) {
+        return Ok(false);
+    }
+    Err(error).with_context(|| format!("Setting the core size limit of process {pid}"))
+}
+
 #[cfg(unix)]
 impl BuckProcess {
     /// Sends `signal` to the process, which must not have been waited for.

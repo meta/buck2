@@ -334,7 +334,9 @@ def _write_syms_file(
     """
     Take a list of objects and append a suffix to all  defined symbols.
     """
-    nm = cxx_toolchain.binary_utilities_info.nm
+    toolchain = _group_toolchain_info or cxx_toolchain
+    nm = toolchain.binary_utilities_info.nm
+    exec_group = MultiArchFatCompile if _group_toolchain_info else None
     symbols_file = ctx.actions.declare_output(name, has_content_based_path = True)
 
     objects_argsfile = ctx.actions.write(name + ".py_objects_argsfile", objects, has_content_based_path = True)
@@ -388,6 +390,7 @@ def _write_syms_file(
         env = script_env,
         category = "write_syms_file",
         identifier = "{}_write_syms_file".format(symbols_file.basename),
+        exec_group = exec_group,
     )
 
     return symbols_file

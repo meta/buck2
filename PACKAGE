@@ -24,6 +24,12 @@ rust_package_local.set_rustc_flags(
         # `#[inline]`, which opts them out of sharing.
         "-Zshare-generics=yes",
     ]
+    # ThinLTO builds are the release builds. One codegen unit per crate makes the daemon
+    # faster, and `rustc` about twice as slow on the largest crates.
+    + select({
+        "DEFAULT": [],
+        "ovr_config//build_mode/constraints:lto[thin]": ["-Ccodegen-units=1"],
+    })
     # LeakSanitizer runs at the exit of every process that links the address sanitizer's
     # runtime, and rustc is not told of that runtime, so `cfg(sanitize = "address")` is false
     # there. `#[cfg(lsan)]` is how code in this tree tells the leak checker of memory that is

@@ -156,6 +156,7 @@ impl DiceEngineConfiguration {
                 self.pagable_storage_backend,
                 SqliteOptions {
                     key_read_ahead: self.key_read_ahead,
+                    ..Default::default()
                 },
             )
             .map_err(|e| {

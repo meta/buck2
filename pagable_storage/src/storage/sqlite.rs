@@ -52,6 +52,8 @@ use crate::storage::key_filter::KeyFilter;
 
 const NUM_SHARDS: usize = 10;
 const _: () = assert!(NUM_SHARDS <= WriteTicket::MAX_SHARDS);
+/// The page size of the value files and of the key files.
+const PAGE_SIZE: usize = 8192;
 /// A stored row starts with the lengths of its data and of its list of references, and its
 /// check byte.
 const ROW_HEADER_LEN: usize = 17;
@@ -282,6 +284,10 @@ const CREATE_TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS pagable_data (
         id INTEGER NOT NULL,
         PRIMARY KEY (key_hi, key_lo)
     ) WITHOUT ROWID;";
+const CREATE_LONG_ROW_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS long_rows.pagable_data (
+        id INTEGER PRIMARY KEY,
+        value BLOB NOT NULL
+    );";
 
 /// More than the header SQLite puts before a row's value to make the record it stores.
 const RECORD_HEADER_ALLOWANCE: usize = 16;
@@ -409,6 +415,8 @@ pub struct SqliteOptions {
     /// A shard's key file is read into the page cache whole once key lookups in it have
     /// started going to disk.
     pub key_read_ahead: bool,
+    /// Each shard has a second value file beside its first.
+    pub long_row_files: bool,
 }
 
 /// SQLite-backed storage backend for pagable data.
@@ -667,6 +675,11 @@ fn key_file_path(path: &Path) -> PathBuf {
     path.with_extension("keys.db")
 }
 
+/// Where the second value file of the shard whose value file is `path` lives.
+fn long_row_file_path(path: &Path) -> PathBuf {
+    path.with_extension("long.db")
+}
+
 /// Creates a shard's key file, asking the file system not to compress it.
 ///
 /// A key file is hashes, which hardly compress, and a key lookup wants one page of it.
@@ -741,7 +754,7 @@ fn set_no_copy_on_write(_file: &File) -> io::Result<()> {
 }
 
 impl ConnectionPool {
-    fn open(path: &Path, num_readers: usize, key_read_ahead: bool) -> anyhow::Result<Self> {
+    fn open(path: &Path, num_readers: usize, options: SqliteOptions) -> anyhow::Result<Self> {
         let writer = Connection::open(path)?;
         Self::init_pragmas(&writer)?;
         Self::init_writer_pragmas(&writer)?;
@@ -749,6 +762,10 @@ impl ConnectionPool {
         Self::attach_key_file(&writer, path)?;
         Self::keep_key_pages_until_commit(&writer)?;
         writer.execute_batch(CREATE_TABLES_SQL)?;
+        if options.long_row_files {
+            Self::attach_long_row_file(&writer, path)?;
+            writer.execute_batch(CREATE_LONG_ROW_TABLE_SQL)?;
+        }
 
         // Readers load the schema with their first statement and keep it. One
         // that loaded it before the table existed, or that first loads it while
@@ -764,6 +781,9 @@ impl ConnectionPool {
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             Self::init_pragmas(&reader)?;
+            if options.long_row_files {
+                Self::attach_long_row_file(&reader, path)?;
+            }
             reader.prepare_cached(FETCH_VALUE_SQL)?;
             readers.push(parking_lot::Mutex::new(reader));
         }
@@ -782,7 +802,8 @@ impl ConnectionPool {
             readers,
             next_reader: AtomicUsize::new(0),
             read_timeout_ms: AtomicU64::new(BUSY_TIMEOUT.as_millis() as u64),
-            key_read_ahead: key_read_ahead
+            key_read_ahead: options
+                .key_read_ahead
                 .then(|| File::open(key_file_path(path)).map(KeyReadAhead::new))
                 .transpose()?,
         })
@@ -796,11 +817,27 @@ impl ConnectionPool {
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("key file path {key_file:?} is not UTF-8"))?;
         conn.execute("ATTACH DATABASE ?1 AS keys", [key_file])?;
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "PRAGMA keys.synchronous=OFF;
             PRAGMA keys.journal_mode=OFF;
-            PRAGMA keys.page_size=8192;",
-        )?;
+            PRAGMA keys.page_size={PAGE_SIZE};"
+        ))?;
+        Ok(())
+    }
+
+    /// Makes the shard's second value file, which sits beside its value file as
+    /// `<shard>.long.db`, part of `conn` under the name `long_rows`.
+    fn attach_long_row_file(conn: &Connection, path: &Path) -> anyhow::Result<()> {
+        let file = long_row_file_path(path);
+        let file = file
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("value file path {file:?} is not UTF-8"))?;
+        conn.execute("ATTACH DATABASE ?1 AS long_rows", [file])?;
+        conn.execute_batch(&format!(
+            "PRAGMA long_rows.synchronous=OFF;
+            PRAGMA long_rows.journal_mode=OFF;
+            PRAGMA long_rows.page_size={PAGE_SIZE};"
+        ))?;
         Ok(())
     }
 
@@ -819,11 +856,11 @@ impl ConnectionPool {
     }
 
     fn init_pragmas(conn: &Connection) -> anyhow::Result<()> {
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "PRAGMA synchronous=OFF;
             PRAGMA journal_mode=OFF;
-            PRAGMA page_size=8192;",
-        )?;
+            PRAGMA page_size={PAGE_SIZE};"
+        ))?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         Ok(())
     }
@@ -904,9 +941,9 @@ impl Shard {
         shard_id: usize,
         queue_depth: usize,
         next_seq: Arc<AtomicU64>,
-        key_read_ahead: bool,
+        options: SqliteOptions,
     ) -> anyhow::Result<Self> {
-        let conns = ConnectionPool::open(path, num_readers, key_read_ahead)?;
+        let conns = ConnectionPool::open(path, num_readers, options)?;
         let next_id: i64 = conns.get_readwrite().query_row(
             "SELECT COALESCE(MAX(id), 0) + 1 FROM pagable_data",
             [],
@@ -1348,7 +1385,7 @@ impl SqliteBackedPagableStorage {
                     i,
                     queue_depth,
                     next_seq.clone(),
-                    options.key_read_ahead,
+                    options,
                 )
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -2883,7 +2920,10 @@ mod tests {
     fn sqlite_reads_key_files_ahead_only_when_asked() -> anyhow::Result<()> {
         for key_read_ahead in [false, true] {
             let dir = TempStorageDir::new("key_read_ahead_setting")?;
-            let options = SqliteOptions { key_read_ahead };
+            let options = SqliteOptions {
+                key_read_ahead,
+                ..Default::default()
+            };
             let storage = SqliteBackedPagableStorage::try_new_with(&dir.path, options)?;
             for shard in &storage.shards {
                 assert_eq!(shard.inner.conns.key_read_ahead.is_some(), key_read_ahead);
@@ -2925,6 +2965,7 @@ mod tests {
         let dir = TempStorageDir::new("key_read_ahead_locks")?;
         let options = SqliteOptions {
             key_read_ahead: true,
+            ..Default::default()
         };
         let storage = SqliteBackedPagableStorage::try_new_with(&dir.path, options)?;
         let conns = &storage.shards[0].inner.conns;
@@ -3066,6 +3107,37 @@ mod tests {
                     row.get(0)
                 })?;
             assert_eq!(rows, 0, "{table}");
+        }
+        Ok(())
+    }
+
+    /// In a store opened with `long_row_files`, each shard has a second value file beside its
+    /// first, with the same table in it. In any other store, no shard has one.
+    #[test]
+    fn sqlite_shard_has_a_second_value_file_only_when_asked() -> anyhow::Result<()> {
+        for long_row_files in [false, true] {
+            let dir = TempStorageDir::new("second_value_file")?;
+            let options = SqliteOptions {
+                long_row_files,
+                ..Default::default()
+            };
+            let storage = SqliteBackedPagableStorage::try_new_with(&dir.path, options)?;
+            let key = storage.store_data(pagable_data(b"value", Vec::new()))?;
+            storage.flush()?;
+
+            for shard_id in 0..NUM_SHARDS {
+                let second = long_row_file_path(&dir.path.join(format!("pagable.{shard_id}.db")));
+                assert_eq!(second.exists(), long_row_files, "shard {shard_id}");
+                if long_row_files {
+                    let rows: usize = Connection::open(&second)?.query_row(
+                        "SELECT COUNT(*) FROM pagable_data",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(rows, 0, "shard {shard_id}");
+                }
+            }
+            assert_eq!(storage.fetch_data_blocking(&key)?.data, b"value");
         }
         Ok(())
     }

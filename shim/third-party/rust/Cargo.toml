@@ -158,7 +158,7 @@ pathdiff = "0.2"
 perf-event = "0.4"
 perf-event-open-sys = "7.1.0"
 pin-project = "1.2.0"
-plist = "1.10.3"
+plist = "1.10.5"
 postcard = { version = "1.2.0", features = ["use-crc", "use-std"] }
 pretty_assertions = { version = "1.4.1", features = ["alloc"], default-features = false }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }

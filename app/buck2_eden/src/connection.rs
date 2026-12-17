@@ -50,6 +50,7 @@ use tokio::sync::Semaphore;
 
 use crate::error::ConnectAndRequestError;
 use crate::error::EdenDaemonRestarted;
+use crate::error::EdenUnreachable;
 use crate::error::ErrorHandlingStrategy;
 use crate::error::HasErrorHandlingStrategy;
 use crate::error::IsMountReadyError;
@@ -494,10 +495,19 @@ async fn wait_until_mount_is_ready(
             Ok(false) => {
                 // Fallthrough to keep going
             }
-            Err(e) if e.error_handling_strategy() == ErrorHandlingStrategy::Retry => {
-                // Fallthrough to keep going
-            }
-            Err(e) => return Err(e.into()),
+            Err(e) => match e.error_handling_strategy() {
+                ErrorHandlingStrategy::Retry => {
+                    // Fallthrough to keep going
+                }
+                ErrorHandlingStrategy::Reconnect => {
+                    return Err(EdenUnreachable {
+                        mount: mount.0.clone(),
+                        source: e,
+                    }
+                    .into());
+                }
+                ErrorHandlingStrategy::Abort => return Err(e.into()),
+            },
         }
     }
 
@@ -532,7 +542,55 @@ async fn is_mount_ready(
 mod tests {
     use std::time::UNIX_EPOCH;
 
+    use buck2_error::ErrorTag;
+    use edenfs_clients::errors::ListMountsError;
+
     use super::*;
+
+    /// The best tag of `wait_until_mount_is_ready`'s error when `listMounts` gives `answer`.
+    async fn wait_error_tag(
+        answer: fn() -> Result<Vec<edenfs::MountInfo>, ListMountsError>,
+    ) -> Option<ErrorTag> {
+        let eden = edenfs_mocks::new::<dyn EdenService>();
+        eden.listMounts.mock_result(answer);
+        let mount = EdenMountPoint(
+            AbsPathBuf::new(PathBuf::from(if cfg!(windows) {
+                "C:\\mount"
+            } else {
+                "/mount"
+            }))
+            .unwrap(),
+        );
+        wait_until_mount_is_ready(&eden, &mount)
+            .await
+            .expect_err("the mount should not become ready")
+            .best_tag()
+    }
+
+    #[tokio::test]
+    async fn test_unreachable_eden_is_an_environment_error() {
+        let tag = wait_error_tag(|| {
+            Err(ListMountsError::ThriftError(anyhow::anyhow!(
+                "Connection not open: Socket not open"
+            )))
+        })
+        .await;
+        assert_eq!(
+            tag,
+            Some(ErrorTag::IoEdenUnreachable),
+            "A transport error should be reported as an unreachable Eden"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_missing_mount_keeps_its_tag() {
+        let tag = wait_error_tag(|| Ok(Vec::new())).await;
+        assert_eq!(
+            tag,
+            Some(ErrorTag::IoEdenMountDoesNotExist),
+            "A reachable Eden without the mount should not be reported as unreachable"
+        );
+    }
 
     fn identity(pid: i32, start_time_secs: Option<u64>) -> EdenDaemonIdentity {
         EdenDaemonIdentity {

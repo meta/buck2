@@ -284,6 +284,8 @@ enum ErrorTag {
   IO_EDEN_THRIFT_ERROR = 1166;
   IO_EDEN_DATA_CORRUPTION = 1167;
   IO_EDEN_DAEMON_RESTARTED = 1168;
+  // EdenFS did not answer on its socket for as long as buck2 waits to connect
+  IO_EDEN_UNREACHABLE = 1169;
 
   IO_EDEN_NETWORK_UNCATEGORIZED = 1170;
   IO_EDEN_NETWORK_TLS = 1171;

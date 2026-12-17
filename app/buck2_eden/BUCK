@@ -10,6 +10,12 @@ rust_library(
         # @oss-disable[end= ]: "edenfs": "//eden/fs/service:thrift-rust",
         # @oss-disable[end= ]: "edenfs_clients": "//eden/fs/service:thrift-rust-clients",
     },
+    test_deps = [
+        # @oss-disable[end= ]: "fbsource//third-party/rust:anyhow",
+    ],
+    test_named_deps = {
+        # @oss-disable[end= ]: "edenfs_mocks": "//eden/fs/service:thrift-rust-mocks",
+    },
     deps = [
         # @oss-disable[end= ]: "fbsource//third-party/rust:async-trait",
         # @oss-disable[end= ]: "fbsource//third-party/rust:compact_str",

@@ -34,6 +34,15 @@ pub struct MountNeverBecameReady {
 }
 
 #[derive(buck2_error::Error, Debug)]
+#[buck2(tag = IoEdenUnreachable)]
+#[error("Could not reach EdenFS for `{mount}` through its socket: check that EdenFS is running")]
+pub struct EdenUnreachable {
+    pub mount: AbsPathBuf,
+    #[source]
+    pub source: IsMountReadyError,
+}
+
+#[derive(buck2_error::Error, Debug)]
 #[buck2(tag = IoEdenDaemonRestarted)]
 #[error(
     "EdenFS restarted (pid {old_pid} -> {new_pid}, start unixtime {} -> {}) while this buck2 \

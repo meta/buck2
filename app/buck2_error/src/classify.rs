@@ -189,6 +189,9 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::ServerSigterm => rank!(environment),
         ErrorTag::IoMaterializerFileBusy => rank!(environment),
         ErrorTag::IoEdenDaemonRestarted => rank!(environment),
+        // EdenFS is not running or not reachable from where buck2 runs, such as a container
+        // that has the mount but not the socket.
+        ErrorTag::IoEdenUnreachable => rank!(environment),
         ErrorTag::IoClientBrokenPipe => rank!(environment)
             .exit_code(ExitCode::ClientIoBrokenPipe)
             .root_cause(),

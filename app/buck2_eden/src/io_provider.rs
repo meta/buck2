@@ -39,6 +39,7 @@ use buck2_core::warn_user;
 use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_error::ErrorTag;
+use buck2_error::internal_error;
 use buck2_fs::paths::file_name::FileNameBuf;
 use compact_str::CompactString;
 use dupe::Dupe;
@@ -64,7 +65,7 @@ use crate::error::EdenDataIntoResult;
 use crate::error::EdenError;
 use crate::semaphore::buck2_default;
 
-type ReadDirReply = (DirListAttributeDataOrError, usize);
+type ReadDirReply = buck2_error::Result<(DirListAttributeDataOrError, usize)>;
 type ReadDirRequest = (IProjectRelativePath, oneshot::Sender<ReadDirReply>);
 
 #[derive(Allocative)]
@@ -340,11 +341,24 @@ impl EdenIoProvider {
             } => return,
             result = request => result,
         };
-        if let Ok((result, retries)) = result
-            && result.dirLists.len() == batch.len()
-        {
-            for ((_, reply), entry) in batch.into_iter().zip(result.dirLists) {
-                drop(reply.send((entry, retries)));
+        let result = match result {
+            Ok((result, _)) if result.dirLists.len() != batch.len() => Err(internal_error!(
+                "Eden returned {} results for {} directories",
+                result.dirLists.len(),
+                batch.len()
+            )),
+            result => result,
+        };
+        match result {
+            Ok((result, retries)) => {
+                for ((_, reply), entry) in batch.into_iter().zip(result.dirLists) {
+                    drop(reply.send(Ok((entry, retries))));
+                }
+            }
+            Err(e) => {
+                for (_, reply) in batch {
+                    drop(reply.send(Err(e.clone())));
+                }
             }
         }
     }
@@ -358,7 +372,15 @@ impl EdenIoProvider {
         let batched = if let Ok(permit) = self.readdir_batcher.reserve().await {
             let (send, receive) = oneshot::channel();
             permit.send((path, send));
-            receive.await.ok()
+            match receive.await {
+                Ok(Ok(reply)) => Some(reply),
+                Ok(Err(e)) => {
+                    soft_error!("eden_readdir_batch_failed", e, task: false);
+                    None
+                }
+                // The batch left this directory to its reader.
+                Err(oneshot::Canceled) => None,
+            }
         } else {
             None
         };
@@ -640,8 +662,10 @@ fn no_sync() -> SyncBehavior {
 mod tests {
     use std::future::Pending;
     use std::future::pending;
+    use std::future::ready;
 
     use buck2_core::fs::i_project_rel_path::IProjectRelativePath;
+    use edenfs::ReaddirResult;
     use futures::channel::oneshot;
 
     use super::EdenIoProvider;
@@ -677,5 +701,37 @@ mod tests {
         .await;
 
         assert!(reader.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn readdir_batch_passes_a_failed_request_to_every_reader() {
+        let failed = || {
+            Err(buck2_error::buck2_error!(
+                buck2_error::ErrorTag::Environment,
+                "Intentional request error"
+            ))
+        };
+        let too_few_results = || Ok((ReaddirResult::default(), 0));
+        for (outcome, message) in [
+            (
+                &failed as &dyn Fn() -> buck2_error::Result<(ReaddirResult, usize)>,
+                "Intentional request error",
+            ),
+            (&too_few_results, "0 results for 2 directories"),
+        ] {
+            let (first_reply, first_reader) = oneshot::channel();
+            let (second_reply, second_reader) = oneshot::channel();
+            let path = IProjectRelativePath::empty();
+            EdenIoProvider::complete_readdir_batch(
+                vec![(path, first_reply), (path, second_reply)],
+                |_| ready(outcome()),
+            )
+            .await;
+
+            for reader in [first_reader, second_reader] {
+                let error = reader.await.unwrap().unwrap_err();
+                assert!(format!("{error:#}").contains(message), "{error:#}");
+            }
+        }
     }
 }

@@ -185,6 +185,13 @@ def _register_empty_relinked_libs(enhance_ctx: EnhancementContext) -> None:
     enhance_ctx.debug_output("relinked_libs", actions.symlinked_dir("relinked_libs", {}, has_content_based_path = False))
     enhance_ctx.debug_output("relinked_libs_manifest", actions.write_json("relinked_libs_manifest.json", [], has_content_based_path = False))
 
+# @oss-disable[end= ]: # [monogatorade_dead_natives] holds the lists of natives that monogatorade's
+# @oss-disable[end= ]: # whole-app step is given (gatorade.bzl registers it when the step runs).
+# @oss-disable[end= ]: # Without the step no list applies, so the directory is empty.
+# @oss-disable[end= ]: def _register_empty_monogatorade_dead_natives(enhance_ctx: EnhancementContext) -> None:
+    # @oss-disable[end= ]: lists = enhance_ctx.ctx.actions.symlinked_dir("monogatorade_dead_natives", {}, has_content_based_path = False)
+    # @oss-disable[end= ]: enhance_ctx.debug_output("monogatorade_dead_natives", lists)
+
 def _register_gatorade_phase_evidence(
     enhance_ctx: EnhancementContext,
     platforms: list[str],
@@ -328,6 +335,7 @@ def get_android_binary_native_library_info(
         )
         enhance_ctx.debug_output("relinker_extra_outputs", ctx.actions.symlinked_dir("relinker_extra_outputs", {}, has_content_based_path = False))
         _register_empty_relinked_libs(enhance_ctx)
+        # @oss-disable[end= ]: _register_empty_monogatorade_dead_natives(enhance_ctx)
         return AndroidBinaryNativeLibsInfo(
             prebuilt_native_library_dirs = [],
             shared_libraries = [],
@@ -714,6 +722,9 @@ def get_android_binary_native_library_info(
             # @oss-disable[end= ]: plans_by_platform = monogatorade_plans,
             # @oss-disable[end= ]: rule_inputs = monogatorade_rule_inputs,
         # @oss-disable[end= ]: )
+
+    # @oss-disable[end= ]: if monogatorade_products == None:
+        # @oss-disable[end= ]: _register_empty_monogatorade_dead_natives(enhance_ctx)
 
     mergemap_gencode_jar = None
 

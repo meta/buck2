@@ -105,6 +105,7 @@ use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::file_name::FileName;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
 use buck2_util::future::join_all;
 use buck2_util::threads::thread_spawn;
@@ -614,6 +615,20 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             processor.tree.matches(&path, &entry, &LinkTypes::Untyped)
         })
         .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn index(&self) -> &DigestIndex {
+        &self.index
+    }
+
+    /// What a download task gets when it asks for a source for each of `digests`.
+    #[cfg(test)]
+    pub(crate) async fn hold_sources(
+        &self,
+        digests: Vec<FileDigest>,
+    ) -> buck2_error::Result<Vec<Option<(ProjectRelativePathBuf, RootGuard)>>> {
+        self.sender.hold_sources(digests).await
     }
 
     /// How many access-time bumps wait for a flush to sqlite.
@@ -2182,14 +2197,25 @@ impl Processor {
                 let _ignored = reply.send(held);
             }
             Command::HoldSources { digests, reply } => {
+                let index = self.index.dupe();
+                // A hold for reading changes nothing another one depends on, so every ask for
+                // a digest gets the path the first one got, and the index is searched once.
+                let mut sources: BuckMutMap<FileDigest, Option<ProjectRelativePathBuf>> =
+                    BuckMutMap::default();
                 let held: Vec<Option<(ProjectRelativePathBuf, RootGuard)>> = digests
                     .into_iter()
                     .map(|digest| {
-                        let candidates = self.index.holders(&digest);
-                        candidates.into_iter().find_map(|path| {
+                        if let Some(source) = sources.get(&digest) {
+                            let path = source.clone()?;
                             let hold = self.tree.hold_for_reading(path.clone(), None)?;
-                            Some((path, self.read_guard(hold)))
-                        })
+                            return Some((path, self.read_guard(hold)));
+                        }
+                        let held = index.find_holder(&digest, |path| {
+                            let hold = self.tree.hold_for_reading(path.to_buf(), None)?;
+                            Some((path.to_buf(), self.read_guard(hold)))
+                        });
+                        sources.insert(digest, held.as_ref().map(|(path, _)| path.clone()));
+                        held
                     })
                     .collect();
                 let _ignored = reply.send(held);

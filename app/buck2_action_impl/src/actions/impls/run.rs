@@ -95,7 +95,6 @@ use buck2_execute::execute::request::CommandExecutionOutput;
 use buck2_execute::execute::request::CommandExecutionPaths;
 use buck2_execute::execute::request::CommandExecutionRequest;
 use buck2_execute::execute::request::ExecutorPreference;
-use buck2_execute::execute::request::RemoteWorkerSpec;
 use buck2_execute::execute::request::WorkerId;
 use buck2_execute::execute::request::WorkerSpec;
 use buck2_execute::execute::result::CommandExecutionResult;
@@ -351,7 +350,6 @@ pub(crate) struct StarlarkRunActionValues<'v> {
     pub(crate) dep_file_fingerprints: MiniBoxSlice<ValueTyped<'v, StarlarkDepFileFingerprint<'v>>>,
     pub(crate) env: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
     pub(crate) worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
-    pub(crate) remote_worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
     pub(crate) identifier: Option<StringValue<'v>>,
     pub(crate) outputs_for_error_handler: MiniBoxSlice<ValueTyped<'v, StarlarkOutputArtifact<'v>>>,
 }
@@ -371,7 +369,6 @@ pub(crate) struct FrozenStarlarkRunActionValues<'v> {
     pub(crate) dep_file_fingerprints: MiniBoxSlice<ValueTyped<'v, StarlarkDepFileFingerprint<'v>>>,
     pub(crate) env: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
     pub(crate) worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
-    pub(crate) remote_worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
     pub(crate) identifier: Option<StringValue<'v>>,
     pub(crate) outputs_for_error_handler:
         MiniBoxSlice<ValueTyped<'v, FrozenStarlarkOutputArtifact<'v>>>,
@@ -407,7 +404,6 @@ impl<'v> Freeze<'v> for StarlarkRunActionValues<'v> {
             dep_file_fingerprints,
             env,
             worker,
-            remote_worker,
             identifier,
             outputs_for_error_handler,
         } = self;
@@ -418,7 +414,6 @@ impl<'v> Freeze<'v> for StarlarkRunActionValues<'v> {
             dep_file_fingerprints: Freeze::freeze(dep_file_fingerprints, freezer)?,
             env: Freeze::freeze(env, freezer)?,
             worker: Freeze::freeze(worker, freezer)?,
-            remote_worker: Freeze::freeze(remote_worker, freezer)?,
             identifier: identifier.map(|i| i.freeze(freezer)).transpose()?,
             outputs_for_error_handler: Freeze::freeze(outputs_for_error_handler, freezer)?,
         })
@@ -431,17 +426,6 @@ impl<'v> FrozenStarlarkRunActionValues<'v> {
             return Ok(None);
         };
         ValueTyped::new_err(worker.to_value())
-            .map_err(buck2_error::Error::from)
-            .map(Some)
-    }
-
-    pub(crate) fn remote_worker(
-        &self,
-    ) -> buck2_error::Result<Option<ValueTyped<'v, WorkerInfo<'v>>>> {
-        let Some(remote_worker) = self.remote_worker else {
-            return Ok(None);
-        };
-        ValueTyped::new_err(remote_worker.to_value())
             .map_err(buck2_error::Error::from)
             .map(Some)
     }
@@ -462,7 +446,6 @@ struct UnpackedRunActionValues<'v> {
     dep_file_fingerprints: &'v [ValueTyped<'v, StarlarkDepFileFingerprint<'v>>],
     env: Vec<(&'v str, &'v dyn CommandLineArgLike<'v>)>,
     worker: Option<UnpackedWorkerValues<'v>>,
-    remote_worker: Option<UnpackedWorkerValues<'v>>,
 }
 
 #[derive(Debug, Allocative, Pagable)]
@@ -577,12 +560,6 @@ impl RunAction {
         if let Some(worker) = values.worker {
             worker.exe.visit_artifacts(artifact_visitor)?;
         }
-        if let Some(remote_worker) = values.remote_worker {
-            remote_worker.exe.visit_artifacts(artifact_visitor)?;
-            for (_, v) in remote_worker.env.iter() {
-                v.visit_artifacts(artifact_visitor)?;
-            }
-        }
         for (_, v) in values.env.iter() {
             v.visit_artifacts(artifact_visitor)?;
         }
@@ -623,28 +600,12 @@ impl RunAction {
             })
             .transpose()?;
 
-        let remote_worker: Option<&WorkerInfo> = values.remote_worker()?.map(|v| v.as_ref());
-
-        let remote_worker = remote_worker
-            .map(|remote_worker| {
-                buck2_error::Ok(UnpackedWorkerValues {
-                    exe: remote_worker.exe_command_line(),
-                    env: remote_worker.env()?,
-                    id: WorkerId(remote_worker.id),
-                    concurrency: remote_worker.concurrency()?,
-                    streaming: false,
-                    supports_bazel_remote_persistent_worker_protocol: false,
-                })
-            })
-            .transpose()?;
-
         Ok(UnpackedRunActionValues {
             exe,
             args,
             dep_file_fingerprints: &values.dep_file_fingerprints,
             env,
             worker,
-            remote_worker,
         })
     }
 
@@ -657,7 +618,6 @@ impl RunAction {
         ExpandedCommandLine,
         ExpandedCommandLineDigestForDepFiles,
         Option<WorkerSpec>,
-        Option<RemoteWorkerSpec>,
         Option<ActionSalt>,
     )> {
         let fs = &action_execution_ctx.executor_fs();
@@ -804,82 +764,6 @@ impl RunAction {
             None
         };
 
-        let remote_worker = if let Some(remote_worker) = values.remote_worker {
-            let mut remote_worker_init_visitor = SimpleCommandLineArtifactVisitor::new();
-            let mut remote_worker_init_rendered = Vec::<String>::new();
-            remote_worker
-                .exe
-                .add_to_command_line(&mut CommandLineBuilder::new(
-                    &mut remote_worker_init_rendered,
-                    &artifact_path_mapping,
-                    fs,
-                ))?;
-            remote_worker
-                .exe
-                .add_to_command_line(&mut CommandLineBuilder::new(
-                    &mut command_line_digest_for_dep_files,
-                    &artifact_path_mapping_for_dep_files,
-                    fs,
-                ))?;
-            remote_worker
-                .exe
-                .visit_artifacts(&mut remote_worker_init_visitor)?;
-
-            let remote_worker_env: buck2_error::Result<BuckFixedSortedMap<_, _>> = remote_worker
-                .env
-                .into_iter()
-                .map(|(k, v)| {
-                    v.visit_artifacts(&mut remote_worker_init_visitor)?;
-
-                    let mut env = SingletonCommandLineSink::new();
-                    let mut env_fmt = CommandLineBuilder::new(&mut env, &artifact_path_mapping, fs);
-                    env_fmt.push_scope_delimiter(" ");
-                    v.add_to_command_line(&mut env_fmt)?;
-                    env_fmt.pop_scope();
-
-                    command_line_digest_for_dep_files.push_arg(Cow::Borrowed(k));
-                    v.add_to_command_line(&mut CommandLineBuilder::new(
-                        &mut command_line_digest_for_dep_files,
-                        &artifact_path_mapping_for_dep_files,
-                        fs,
-                    ))?;
-                    command_line_digest_for_dep_files.push_count();
-                    Ok((k.to_owned(), env.finalize()?))
-                })
-                .collect();
-
-            let artifact_inputs: Vec<&ArtifactGroupValues> = remote_worker_init_visitor
-                .inputs()
-                .map(|group| action_execution_ctx.artifact_values(group))
-                .collect();
-
-            let inputs: Vec<CommandExecutionInput> = artifact_inputs[..]
-                .iter()
-                .map(|&i| CommandExecutionInput::Artifact(Box::new(i.dupe())))
-                .collect::<Vec<_>>();
-
-            let input_paths = CommandExecutionPaths::new(
-                inputs,
-                BuckMutInsertionSet::default(),
-                action_execution_ctx.fs(),
-                action_execution_ctx.digest_config(),
-                Some(
-                    &action_execution_ctx
-                        .run_action_knobs()
-                        .action_paths_interner,
-                ),
-            )?;
-            Some(RemoteWorkerSpec {
-                id: remote_worker.id,
-                init: remote_worker_init_rendered,
-                env: remote_worker_env?,
-                input_paths,
-                concurrency: remote_worker.concurrency,
-            })
-        } else {
-            None
-        };
-
         let mut args_rendered = Vec::<String>::new();
         values
             .args
@@ -965,7 +849,6 @@ impl RunAction {
             },
             command_line_digest_for_dep_files.finalize(),
             worker,
-            remote_worker,
             salt,
         ))
     }
@@ -1012,7 +895,7 @@ impl RunAction {
         ExpandedCommandLineDigestForDepFiles,
         HostSharingRequirements,
     )> {
-        let (expanded, expanded_command_line_digest_for_dep_files, worker, remote_worker, salt) =
+        let (expanded, expanded_command_line_digest_for_dep_files, worker, salt) =
             self.expand_command_line_and_worker(ctx, visitor)?;
 
         let executor_fs = ctx.executor_fs();
@@ -1086,7 +969,6 @@ impl RunAction {
                 extra_env,
                 paths,
                 worker,
-                remote_worker,
                 salt,
             },
             expanded_command_line_digest_for_dep_files,
@@ -1555,7 +1437,6 @@ pub(crate) struct PreparedRunAction {
     extra_env: Vec<(String, String)>,
     paths: CommandExecutionPaths,
     worker: Option<WorkerSpec>,
-    remote_worker: Option<RemoteWorkerSpec>,
     salt: Option<ActionSalt>,
 }
 
@@ -1566,7 +1447,6 @@ impl PreparedRunAction {
             extra_env,
             paths,
             worker,
-            remote_worker,
             salt,
         } = self;
 
@@ -1578,7 +1458,6 @@ impl PreparedRunAction {
 
         CommandExecutionRequest::new(exe, args, paths, env)
             .with_worker(worker)
-            .with_remote_worker(remote_worker)
             .with_salt(salt)
     }
 }

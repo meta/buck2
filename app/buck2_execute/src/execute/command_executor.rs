@@ -52,7 +52,6 @@ use crate::execute::prepared::PreparedCommandOptionalExecutor;
 use crate::execute::request::ActionSalt;
 use crate::execute::request::CommandExecutionRequest;
 use crate::execute::request::ExecutorPreference;
-use crate::execute::request::RemoteWorkerSpec;
 use crate::execute::result::CommandExecutionMetadata;
 use crate::execute::result::CommandExecutionResult;
 use crate::execute::write_action_cache::WriteActionCache;
@@ -238,7 +237,6 @@ impl CommandExecutor {
                 .map(ExecutorNetworkAccess::from)
                 .or(self.0.options.network_access);
             let action = re_create_action(
-                request.args().to_vec(),
                 all_args,
                 request.paths().output_paths(),
                 request.working_directory(),
@@ -257,7 +255,6 @@ impl CommandExecutor {
                 &request
                     .meta_internal_extra_params()
                     .remote_execution_caf_fbpkgs,
-                request.remote_worker(),
                 re_outputs_required,
                 request
                     .meta_internal_extra_params()
@@ -294,7 +291,6 @@ fn set_persistent_worker_key(platform: &mut RE::Platform, key: String) {
 }
 
 fn re_create_action(
-    args: Vec<String>,
     all_args: Vec<String>,
     outputs: &[(ProjectRelativePathBuf, OutputType)],
     working_directory: &ProjectRelativePath,
@@ -311,51 +307,12 @@ fn re_create_action(
     re_gang_workers: &Vec<ReGangWorker>,
     remote_execution_custom_image: &Option<RemoteExecutorCustomImage>,
     remote_execution_caf_fbpkgs: &[RemoteExecutorCafFbpkg],
-    worker: &Option<RemoteWorkerSpec>,
     re_outputs_required: bool,
     allow_unsandboxed_action_cache_uploads: bool,
     salt: Option<&ActionSalt>,
 ) -> buck2_error::Result<PreparedAction> {
-    let (worker_tool_init_action, command_args) = if let Some(worker) = worker {
-        let mut action_and_blobs = ActionDigestAndBlobsBuilder::new(digest_config);
-        let command = RE::Command {
-            arguments: worker.init.clone(),
-            #[allow(deprecated)]
-            platform: Some(platform.clone()),
-            working_directory: working_directory.as_str().to_owned(),
-            environment_variables: worker
-                .env
-                .iter()
-                .map(|(k, v)| RE::EnvironmentVariable {
-                    name: (*k).clone(),
-                    value: (*v).clone(),
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let input_digest = worker.input_paths.input_directory().fingerprint();
-
-        #[allow(unused_mut)]
-        let mut action = RE::Action {
-            input_root_digest: Some(input_digest.to_grpc()),
-            command_digest: Some(action_and_blobs.add_command(&command).to_grpc()),
-            timeout: timeout
-                .map(|t| t.try_into())
-                .transpose()
-                .buck_error_context("Cannot convert timeout to GRPC")?,
-            do_not_cache,
-            ..Default::default()
-        };
-        #[cfg(fbcode_build)]
-        set_action_network_access(&mut action, network_access);
-        let action_and_blobs = action_and_blobs.build(&action);
-        (Some(action_and_blobs), args)
-    } else {
-        (None, all_args)
-    };
-
     let mut command = RE::Command {
-        arguments: command_args,
+        arguments: all_args,
         #[allow(deprecated)]
         platform: Some(platform),
         working_directory: working_directory.as_str().to_owned(),
@@ -432,8 +389,6 @@ fn re_create_action(
             .unwrap_or_default(),
         #[cfg(fbcode_build)]
         allow_unsandboxed_action_cache_uploads,
-        #[cfg(fbcode_build)]
-        worker_tool_action_digest: worker_tool_init_action.clone().map(|a| a.action.to_grpc()),
         ..Default::default()
     };
 
@@ -524,7 +479,6 @@ fn re_create_action(
             .expect("We did put a platform a few lines up"),
         remote_execution_dependencies: remote_execution_dependencies.to_owned(),
         re_gang_workers: re_gang_workers.to_owned(),
-        worker_tool_init_action,
         network_access: network_access.map(NetworkAccess::from),
     })
 }
@@ -621,7 +575,6 @@ mod tests {
             properties: vec![property("OSFamily", "linux")],
         };
         let prepared = re_create_action(
-            Vec::new(),
             vec!["true".to_owned()],
             &[],
             ProjectRelativePath::empty(),
@@ -638,7 +591,6 @@ mod tests {
             &Vec::new(),
             &None,
             &[],
-            &None,
             false,
             false,
             None,

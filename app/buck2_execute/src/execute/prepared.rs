@@ -33,7 +33,6 @@ pub struct PreparedAction {
     pub platform: RE::Platform,
     pub remote_execution_dependencies: Vec<RemoteExecutorDependency>,
     pub re_gang_workers: Vec<ReGangWorker>,
-    pub worker_tool_init_action: Option<ActionDigestAndBlobs>,
     pub network_access: Option<NetworkAccess>,
 }
 

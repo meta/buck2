@@ -491,7 +491,6 @@ impl RemoteExecutionClient {
         re_resource_units: Option<i64>,
         knobs: &ExecutorGlobalKnobs,
         meta_internal_extra_params: &MetaInternalExtraParams,
-        worker_tool_action_digest: Option<ActionDigest>,
         priority: Option<i32>,
     ) -> buck2_error::Result<ExecuteResponseOrCancelled> {
         self.data
@@ -511,7 +510,6 @@ impl RemoteExecutionClient {
                 re_resource_units,
                 knobs,
                 meta_internal_extra_params,
-                worker_tool_action_digest,
                 priority,
             ))
             .await
@@ -1775,15 +1773,12 @@ impl RemoteExecutionClientImpl {
         re_resource_units: Option<i64>,
         knobs: &ExecutorGlobalKnobs,
         meta_internal_extra_params: &MetaInternalExtraParams,
-        worker_tool_action_digest: Option<ActionDigest>,
         priority: Option<i32>,
     ) -> buck2_error::Result<ExecuteResponseOrCancelled> {
         let mut submit_span = SubmitSpan::start(&self.exec_semaphore);
         let _exec_permit = self.exec_semaphore.acquire().await;
         submit_span.got_slot();
 
-        #[cfg(not(fbcode_build))]
-        let _unused = worker_tool_action_digest;
         #[cfg(not(fbcode_build))]
         let _unused = re_gang_workers;
 
@@ -1884,10 +1879,6 @@ impl RemoteExecutionClientImpl {
                         ..Default::default()
                     })
                     .collect(),
-                #[cfg(fbcode_build)]
-                worker_tool_action_digest: worker_tool_action_digest
-                    .map(|d| d.to_re())
-                    .unwrap_or(Default::default()),
                 ..Default::default()
             },
             #[cfg(fbcode_build)]
@@ -2002,7 +1993,7 @@ impl RemoteExecutionClientImpl {
                 re_max_queue_time,
                 platform,
                 knobs,
-                worker_tool_action_digest.is_some(),
+                false,
                 has_affinity_sketch,
                 submit_span,
             )

@@ -45,9 +45,6 @@ pub struct WorkerRunInfo<'v> {
     // Configuration needed to spawn a new local worker
     worker: ValueOf<'v, Either<NoneType, WorkerInfo<'v>>>,
 
-    // Configuration needed to spawn a new remote worker
-    remote_worker: ValueOf<'v, Either<NoneType, WorkerInfo<'v>>>,
-
     // Command to execute without spawning a worker, when the build environment or configuration does not support workers
     exe: ValueOf<'v, StarlarkCmdArgsView<'v>>,
 }
@@ -59,10 +56,6 @@ fn worker_run_info_creator(globals: &mut GlobalsBuilder) {
             'v,
             Either<NoneType, WorkerInfo<'v>>,
         >,
-        #[starlark(require = named, default = NoneType)] remote_worker: ValueOf<
-            'v,
-            Either<NoneType, WorkerInfo<'v>>,
-        >,
         #[starlark(require = named, default = EmptyList)] exe: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, WorkerRunInfo<'v>>> {
@@ -71,7 +64,6 @@ fn worker_run_info_creator(globals: &mut GlobalsBuilder) {
 
         Ok(heap.alloc(WorkerRunInfo {
             worker,
-            remote_worker,
             exe: ValueOf::alloc(heap, valid_exe),
         }))
     }
@@ -80,10 +72,6 @@ fn worker_run_info_creator(globals: &mut GlobalsBuilder) {
 impl<'v> WorkerRunInfo<'v> {
     pub fn worker(&self) -> Option<ValueTyped<'v, WorkerInfo<'v>>> {
         self.worker.into_option().map(|v| v.get())
-    }
-
-    pub fn remote_worker(&self) -> Option<ValueTyped<'v, WorkerInfo<'v>>> {
-        self.remote_worker.into_option().map(|v| v.get())
     }
 
     pub fn exe(&self) -> ValueOf<'v, StarlarkCmdArgsView<'v>> {

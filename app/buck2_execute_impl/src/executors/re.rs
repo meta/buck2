@@ -165,7 +165,6 @@ impl ReExecutor {
         dependencies: impl IntoIterator<Item = &'a RemoteExecutorDependency>,
         re_gang_workers: &[buck2_core::execution_types::executor_config::ReGangWorker],
         meta_internal_extra_params: &MetaInternalExtraParams,
-        worker_tool_action_digest: Option<ActionDigest>,
     ) -> ControlFlow<CommandExecutionResult, (CommandExecutionManager, ExecuteResponseWithQueueStats)>
     {
         info!(
@@ -187,7 +186,6 @@ impl ReExecutor {
             self.re_resource_units,
             &self.knobs,
             meta_internal_extra_params,
-            worker_tool_action_digest,
             self.priority,
         );
 
@@ -217,7 +215,7 @@ impl ReExecutor {
             self.re_client.get_session_id().await.ok(),
             self.re_client.use_case,
             platform,
-            worker_tool_action_digest.is_some(),
+            false,
         );
 
         let response =
@@ -387,7 +385,6 @@ impl ReExecutor {
                     platform,
                     remote_execution_dependencies,
                     re_gang_workers,
-                    worker_tool_init_action,
                     network_access: _,
                 },
             digest_config,
@@ -399,7 +396,7 @@ impl ReExecutor {
             self.re_client.get_session_id().await.ok(),
             self.re_client.use_case,
             platform,
-            request.remote_worker().is_some() && worker_tool_init_action.is_some(),
+            false,
         );
         let manager = manager.with_execution_kind(CommandExecutionKind::Remote {
             details: details.clone(),
@@ -423,21 +420,6 @@ impl ReExecutor {
         let manager = self
             .upload(manager, &identity, &action_and_blobs.blobs, request.paths())
             .await?;
-
-        let manager = if let (Some(worker), Some(worker_tool_init_action)) =
-            (request.remote_worker(), worker_tool_init_action)
-        {
-            self.upload(
-                manager,
-                &identity,
-                &worker_tool_init_action.blobs,
-                &worker.input_paths,
-            )
-            .await?
-        } else {
-            manager
-        };
-        let worker_tool_action_digest = worker_tool_init_action.clone().map(|w| w.action);
 
         let execution_time = TimeSpan::start_now_with_wall_time();
 
@@ -484,7 +466,6 @@ impl ReExecutor {
                 remote_execution_dependencies,
                 &re_gang_workers,
                 command.request.meta_internal_extra_params(),
-                worker_tool_action_digest,
             ),
         )
         .await?;

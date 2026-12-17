@@ -454,20 +454,19 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
         }
 
         // TODO(nga): we should not accept output artifacts in worker.
-        let (starlark_exe, starlark_worker, starlark_remote_worker) = match exe.into_option() {
+        let (starlark_exe, starlark_worker) = match exe.into_option() {
             Some(Either::Left(worker_run)) => {
                 let worker = worker_run.worker();
-                let remote_worker = worker_run.remote_worker();
                 let starlark_exe = StarlarkCmdArgs::try_from_value(worker_run.exe().to_value())?;
                 starlark_exe.visit_artifacts(&mut artifact_visitor)?;
-                (starlark_exe, worker, remote_worker)
+                (starlark_exe, worker)
             }
             Some(Either::Right(exe)) => {
                 let starlark_exe = StarlarkCmdArgs::try_from_value(exe.to_value())?;
                 starlark_exe.visit_artifacts(&mut artifact_visitor)?;
-                (starlark_exe, None, None)
+                (starlark_exe, None)
             }
-            None => (StarlarkCmdArgs::default(), None, None),
+            None => (StarlarkCmdArgs::default(), None),
         };
 
         let weight = match (weight.into_option(), weight_percentage.into_option()) {
@@ -606,7 +605,6 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             dep_file_fingerprints: MiniBoxSlice::from(dep_file_fingerprints),
             env,
             worker: starlark_worker,
-            remote_worker: starlark_remote_worker,
             identifier: identifier.into_option(),
             outputs_for_error_handler: MiniBoxSlice::from(outputs_for_error_handler),
         });

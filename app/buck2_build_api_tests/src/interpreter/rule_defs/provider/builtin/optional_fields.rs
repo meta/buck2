@@ -60,9 +60,5 @@ fn test_optional_fields_are_documented_as_optional() {
             .to_value()
             .documentation()
     });
-    assert_eq!(
-        "None | WorkerInfo",
-        field_type(worker_run.clone(), "remote_worker")
-    );
     assert_eq!("None | WorkerInfo", field_type(worker_run, "worker"));
 }

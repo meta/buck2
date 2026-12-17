@@ -485,7 +485,6 @@ impl ManagedRemoteExecutionClient {
         re_resource_units: Option<i64>,
         knobs: &ExecutorGlobalKnobs,
         meta_internal_extra_params: &MetaInternalExtraParams,
-        worker_tool_action_digest: Option<ActionDigest>,
         priority: Option<i32>,
     ) -> buck2_error::Result<ExecuteResponseOrCancelled> {
         self.lock()?
@@ -506,7 +505,6 @@ impl ManagedRemoteExecutionClient {
                 re_resource_units,
                 knobs,
                 meta_internal_extra_params,
-                worker_tool_action_digest,
                 priority,
             )
             .await

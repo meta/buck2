@@ -9,7 +9,7 @@
 load("@prelude//:paths.bzl", "paths")
 load(":cxx_context.bzl", "get_cxx_toolchain_info")
 load(":cxx_library_utility.bzl", "EMPTY_DEFAULT_INFO")
-load(":cxx_toolchain_types.bzl", "CxxToolchainInfo", "LinkerInfo")
+load(":cxx_toolchain_types.bzl", "CxxToolchainInfo", "LinkerInfo", "MultiArchFatCompile")
 
 def shared_library_interface_path(shared_lib_short_path: str) -> str:
     """
@@ -37,10 +37,17 @@ def run_shared_library_interface_producer(
     """
     Derive `interface` from `shared_lib` in a standalone action.
     """
+    # The producer only transforms the shared library's symbol table, so it
+    # is host-architecture independent -- but only if the dotslash tool
+    # resolves for both hosts. The dotslash target carries both arches'
+    # binaries, and the tool's own build does not need the cxx toolchain, so
+    # it can run on the fat exec group when the target opted into one.
+    exec_group = MultiArchFatCompile if getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None) != None else None
     ctx.actions.run(
         cmd_args(shared_library_interface_producer(linker_info), shared_lib, interface.as_output()),
         category = "generate_shared_library_interface",
         identifier = identifier,
+        exec_group = exec_group,
     )
 
 def _shared_library_interface(ctx: AnalysisContext, output: str, identifier: str, shared_lib: [Artifact, Promise]) -> Artifact:
@@ -73,6 +80,11 @@ def _anon_shared_library_interface_impl(ctx):
     return [EMPTY_DEFAULT_INFO, _InterfaceInfo(artifact = output)]
 
 # Anonymous wrapper for `extract_symbol_names`.
+# Note: anon targets declare no execution groups of their own, so the inner
+# `generate_shared_library_interface` action must not set `exec_group`
+# itself. The caller selects the fat platform by passing `exec_group` to
+# `anon_target()` below; the anon target then inherits that group's
+# platform for all its actions.
 _anon_shared_library_interface = anon_rule(
     impl = _anon_shared_library_interface_impl,
     attrs = {
@@ -90,6 +102,10 @@ def shared_library_interface(ctx: AnalysisContext, shared_lib: Artifact, anonymo
     output = shared_library_interface_path(shared_lib.short_path)
 
     if anonymous:
+        # Anon targets have no execution groups: run the whole anon target
+        # on the caller's fat-group platform instead of setting `exec_group`
+        # on the inner action (which fails with "not declared by this rule").
+        anon_exec_group = MultiArchFatCompile if getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None) != None else None
         shared_lib_interface_artifact = ctx.actions.anon_target(
             _anon_shared_library_interface,
             dict(
@@ -98,6 +114,7 @@ def shared_library_interface(ctx: AnalysisContext, shared_lib: Artifact, anonymo
                 shared_lib = shared_lib,
                 identifier = shared_lib.short_path,
             ),
+            exec_group = anon_exec_group,
         ).artifact("shared_library_interface")
         shared_lib_interface_artifact = ctx.actions.assert_has_content_based_path(shared_lib_interface_artifact)
         return ctx.actions.assert_short_path(shared_lib_interface_artifact, short_path = output)

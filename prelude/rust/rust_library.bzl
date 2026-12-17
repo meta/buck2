@@ -1241,6 +1241,7 @@ def rust_library_macro_wrapper(rust_library: typing.Callable) -> typing.Callable
                         name = arch_name,
                         actual = raw_target,
                         incoming_transition = "@fbsource//third-party/rust-toolchain/platforms:final-arch-{}".format(arch),
+                        labels = ["ci:skip_target"],
                         visibility = [],
                     )
                     arch_variants[arch] = ":" + arch_name
@@ -1248,6 +1249,7 @@ def rust_library_macro_wrapper(rust_library: typing.Callable) -> typing.Callable
                 rust_proc_macro_arch_aggregate(
                     name = aggregate_name,
                     arch_variants = arch_variants,
+                    target_compatible_with = ["ovr_config//os:linux"],
                 )
                 actual = select({
                     "DEFAULT": raw_target,

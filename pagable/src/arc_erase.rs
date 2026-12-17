@@ -92,23 +92,18 @@ pub trait ArcEraseDyn: std::any::Any + Send + Sync + 'static {
 }
 static_assertions::assert_obj_safe!(ArcEraseDyn);
 
-/// Convenience helper for implementing [`PagableDeserialize`] on [`ArcErase`] types.
-///
-/// This handles the boilerplate of constructing a type-erased deserialization function
-/// and downcasting the result. Use this in `PagableDeserialize` impls for custom Arc types.
-pub fn deserialize_arc<'de, T: ArcErase, D: PagableDeserializer<'de> + ?Sized>(
-    deserializer: &mut D,
-) -> anyhow::Result<T> {
-    fn deserialize_fn<A: ArcErase>(
-        d: &mut dyn PagableDeserializer<'_>,
-        _recipe: Arc<dyn PagableDeserializerRecipe>,
-    ) -> crate::Result<Box<dyn ArcEraseDyn>> {
-        let arc = A::deserialize_inner(d)?;
-        Ok(Box::new(arc))
-    }
+/// The deserialization of an `A`, with the type erased.
+fn deserialize_erased<A: ArcErase>(
+    d: &mut dyn PagableDeserializer<'_>,
+    _recipe: Arc<dyn PagableDeserializerRecipe>,
+) -> crate::Result<Box<dyn ArcEraseDyn>> {
+    let arc = A::deserialize_inner(d)?;
+    Ok(Box::new(arc))
+}
 
-    let arc_box = deserializer.deserialize_arc(TypeId::of::<T>(), deserialize_fn::<T>)?;
-    let arc = arc_box
+/// The `T` that an erased deserialization of one returned.
+fn downcast_erased<T: ArcErase>(arc_box: &dyn ArcEraseDyn) -> anyhow::Result<T> {
+    Ok(arc_box
         .as_arc_any()
         .downcast_ref::<T>()
         .ok_or_else(|| {
@@ -118,8 +113,18 @@ pub fn deserialize_arc<'de, T: ArcErase, D: PagableDeserializer<'de> + ?Sized>(
                 arc_box.type_name()
             )
         })?
-        .dupe_strong();
-    Ok(arc)
+        .dupe_strong())
+}
+
+/// Convenience helper for implementing [`PagableDeserialize`] on [`ArcErase`] types.
+///
+/// This handles the boilerplate of constructing a type-erased deserialization function
+/// and downcasting the result. Use this in `PagableDeserialize` impls for custom Arc types.
+pub fn deserialize_arc<'de, T: ArcErase, D: PagableDeserializer<'de> + ?Sized>(
+    deserializer: &mut D,
+) -> anyhow::Result<T> {
+    let arc_box = deserializer.deserialize_arc(TypeId::of::<T>(), deserialize_erased::<T>)?;
+    downcast_erased(&*arc_box)
 }
 
 impl<T: ArcErase> ArcEraseDyn for T {

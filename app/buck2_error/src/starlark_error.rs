@@ -200,6 +200,7 @@ fn from_starlark_impl(
         | starlark_syntax::ErrorKind::RuntimeType(_, e)
         | starlark_syntax::ErrorKind::Scope(e)
         | starlark_syntax::ErrorKind::Parser(e)
+        | starlark_syntax::ErrorKind::DeferredRead(e)
         | starlark_syntax::ErrorKind::Other(e)
         | starlark_syntax::ErrorKind::Native(e) => {
             let error = BuckStarlarkError(e, description);
@@ -302,6 +303,23 @@ mod tests {
         assert!(
             e.category_key()
                 .ends_with("starlark_runtime_type_error=ANNOTATION")
+        );
+    }
+
+    #[test]
+    fn test_deferred_read_error_keeps_its_cause() {
+        let e: crate::Error = starlark_syntax::Error::new_other(
+            anyhow::anyhow!("no row for the key").context("deserializing field inner"),
+        )
+        .with_context("deserializing field outer".to_owned())
+        .into_deferred_read_error()
+        .into();
+
+        assert!(e.has_tag(crate::ErrorTag::DeferredFieldRead));
+        assert_eq!(
+            format!("{e:#}"),
+            "deserializing field outer: deserializing field inner: no row for the key",
+            "The message should end with the cause of the failed read"
         );
     }
 

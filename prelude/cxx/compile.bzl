@@ -2812,7 +2812,7 @@ def _generate_base_compile_command(
     # targets route there.
     group_params = impl_params._cxx_exec_group
     group_toolchain = group_params.cxx_toolchain.get(CxxToolchainInfo) if group_params != None and group_params.cxx_toolchain != None else None
-    # C, asm and HIP sources stay on the target toolchain: asm is
+    # asm and HIP sources stay on the target toolchain: asm is
     # arch-specific (and the fat assembler's fbcc wrapper misdetects the
     # trampoline compiler, emitting a cc1 invocation the clang driver
     # rejects), and the fat construction toolchain has no HIP compiler.
@@ -2822,7 +2822,7 @@ def _generate_base_compile_command(
         group_toolchain != None
         and not add_coverage_instrumentation_compiler_flags
         and not _has_coverage_instrumentation_flags(impl_params)
-        and ext.value not in (".c", ".s", ".sx", ".S", ".asm", ".asmpp", ".hip")
+        and ext.value not in (".s", ".sx", ".S", ".asm", ".asmpp", ".hip")
     )
     if use_group_toolchain:
         toolchain = group_toolchain

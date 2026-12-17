@@ -17,6 +17,7 @@ pub mod activity;
 pub mod analyses;
 pub mod blast;
 pub mod build_id;
+pub mod cli;
 pub mod command_line;
 pub mod command_profile;
 pub mod config;
@@ -29,7 +30,6 @@ pub mod export;
 pub mod findings;
 pub mod graph;
 pub mod gui;
-pub mod help;
 pub mod humanize;
 pub mod ingest;
 pub mod interrupt;
@@ -90,4 +90,20 @@ pub fn temp_path(stem: &str) -> std::path::PathBuf {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ))
+}
+
+/// A directory for a test to write in, and what keeps it there: the directory goes, with all
+/// that is in it, when the second of the two is dropped. Bound to `_`, that is at once: give
+/// it a name, as `_scratch`.
+#[cfg(test)]
+pub(crate) fn scratch_dir() -> (std::path::PathBuf, tempfile::TempDir) {
+    let kept = tempfile::tempdir().expect("should make a scratch directory");
+    (kept.path().to_path_buf(), kept)
+}
+
+/// A path called `name` with nothing at it yet, in a [`scratch_dir`] of its own.
+#[cfg(test)]
+pub(crate) fn scratch_path(name: &str) -> (std::path::PathBuf, tempfile::TempDir) {
+    let (dir, kept) = scratch_dir();
+    (dir.join(name), kept)
 }

@@ -680,8 +680,9 @@ mod tests {
     use crate::testdata as fixture;
     use crate::types::CaptureStatus;
 
-    fn trace_with_run(tag: &str, run: &str) -> String {
-        let p = crate::temp_path(&format!("quality-{tag}.json"));
+    /// The path of a trace of the run `run`, and what keeps its file there.
+    fn trace_with_run(tag: &str, run: &str) -> (String, tempfile::TempDir) {
+        let (p, scratch) = crate::scratch_path(&format!("quality-{tag}.json"));
         std::fs::write(
             &p,
             format!(
@@ -700,7 +701,7 @@ mod tests {
             ),
         )
         .unwrap();
-        p.to_string_lossy().into_owned()
+        (p.to_string_lossy().into_owned(), scratch)
     }
 
     #[test]
@@ -710,7 +711,7 @@ mod tests {
             fixture("review-declared-missing-graph.jsonl"),
             fixture("partial-graph.jsonl"),
         );
-        let tp = trace_with_run("pairing", "trace-run");
+        let (tp, _scratch) = trace_with_run("pairing", "trace-run");
         let tr = crate::parse::parse(&tp).unwrap();
 
         let g = crate::graph::load_graph(&other).unwrap();
@@ -760,7 +761,6 @@ mod tests {
             "{:?}",
             q.graph_limitations()
         );
-        std::fs::remove_file(&tp).ok();
 
         // the review's trace has no run records, but every action names
         // one run: that is the trace's run, and the mismatch is caught
@@ -785,7 +785,7 @@ mod tests {
     fn artifact_losses_are_independent_of_a_complete_producer_capture() {
         use crate::types::CaptureCounts;
         use crate::types::Finality;
-        let path = trace_with_run("artifact-health", "run");
+        let (path, _scratch) = trace_with_run("artifact-health", "run");
         let mut tr = crate::parse::parse(&path).unwrap();
         let counts = CaptureCounts {
             actions_recorded: Some(2),
@@ -820,12 +820,11 @@ mod tests {
         tr.health.dropped = 0;
         tr.runs[0].ended = false;
         assert!(!Quality::assess(&tr, None, None).capture_complete());
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn surplus_or_contradictory_counts_never_claim_an_omission_bound() {
-        let path = trace_with_run("surplus-health", "run");
+        let (path, _scratch) = trace_with_run("surplus-health", "run");
         let tr = crate::parse::parse(&path).unwrap();
         let mut q = Quality::assess(&tr, None, None);
         q.graph = Some(GraphQuality {
@@ -867,13 +866,12 @@ mod tests {
                     .any(|p| p.as_str() == Some(UNBOUNDED_PATH))
             );
         }
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn exact_empty_coverage_and_once_only_limitations() {
         use crate::types::CaptureCounts;
-        let path = trace_with_run("zero-coverage", "run");
+        let (path, _scratch) = trace_with_run("zero-coverage", "run");
         let tr = crate::parse::parse(&path).unwrap();
         let mut q = Quality::assess(&tr, None, None);
         let counts = CaptureCounts {
@@ -907,7 +905,6 @@ mod tests {
         let unique: std::collections::HashSet<_> =
             values.iter().map(|v| v.as_str().unwrap()).collect();
         assert_eq!(values.len(), unique.len());
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -442,9 +442,7 @@ mod unix {
     use std::os::fd::OwnedFd;
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::net::UnixStream;
-    use std::os::unix::process::CommandExt;
     use std::path::PathBuf;
-    use std::process::Child;
     use std::process::Command;
     use std::process::Stdio;
     use std::sync::atomic::AtomicU64;
@@ -453,6 +451,7 @@ mod unix {
     use std::time::UNIX_EPOCH;
 
     use super::*;
+    use crate::interrupt::ChildProcess;
 
     const POLL: Duration = Duration::from_millis(5);
     const READ_SIZE: usize = 16 * 1024;
@@ -521,42 +520,6 @@ mod unix {
         }
     }
 
-    struct ChildGroup {
-        child: Child,
-        reaped: bool,
-    }
-
-    impl ChildGroup {
-        fn stop(&mut self) {
-            if self.reaped {
-                return;
-            }
-            // process_group(0) created this child's own group before exec.
-            // No try_wait has reaped its leader on this path, so its PID
-            // cannot have been reused for an unrelated group.
-            if let Ok(pid) = i32::try_from(self.child.id())
-                && pid > 0
-            {
-                // SAFETY: kill takes integer values, no borrowed memory. pid is
-                // the positive, unreaped child/group id we created; negative pid
-                // targets only that group.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
-            // A direct-child fallback also covers a failed group signal.
-            self.child.kill().ok();
-            self.child.wait().ok();
-            self.reaped = true;
-        }
-    }
-
-    impl Drop for ChildGroup {
-        fn drop(&mut self) {
-            self.stop();
-        }
-    }
-
     fn drain(reader: &mut UnixStream, into: &mut Captured, limit: usize) -> io::Result<()> {
         if into.eof || into.truncated {
             return Ok(());
@@ -604,14 +567,8 @@ mod unix {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::from(OwnedFd::from(stdout_child)))
-            .stderr(Stdio::from(OwnedFd::from(stderr_child)))
-            .process_group(0);
-        let mut child = ChildGroup {
-            child: command.spawn()?,
-            reaped: false,
-        };
-        // Declared after `child`, so it is dropped first: the slot is freed before the child is reaped.
-        let _tracked = crate::interrupt::TrackedChild::track(child.child.id());
+            .stderr(Stdio::from(OwnedFd::from(stderr_child)));
+        let mut child = ChildProcess::in_group(command)?;
         // Command retains its Stdio handles after spawn; release those extra
         // parent copies so EOF means all actual writers closed their handles.
         command.stdout(Stdio::null()).stderr(Stdio::null());
@@ -623,57 +580,55 @@ mod unix {
             message: String::new(),
             exit_code: None,
         };
-        loop {
+        let ended = child.wait(POLL, |_| {
             if cancelled.load(Ordering::Relaxed) {
                 result.outcome = Outcome::Cancelled;
                 result.message = "canceled; stopped the private frecli process group".to_owned();
-                break;
+                return Err(None);
             }
             if started.elapsed() >= timeout {
                 result.outcome = Outcome::TimedOut;
                 result.message =
                     "frecli exceeded the time limit; stopped its private process group".to_owned();
-                break;
+                return Err(None);
             }
             if let Err(error) = drain(&mut stdout, &mut result.stdout, output_limit)
                 .and_then(|()| drain(&mut stderr, &mut result.stderr, stderr_limit))
             {
                 result.message = format!("failed to read frecli output: {error}");
-                break;
+                return Err(None);
             }
             if result.stdout.truncated || result.stderr.truncated {
                 result.outcome = Outcome::Truncated;
                 result.message = "frecli output exceeded the capture limit; partial text retained and process stopped".to_owned();
-                break;
+                return Err(None);
             }
             // Do not reap while descendants still hold output handles: an
             // unreaped leader keeps the cancellation group identity stable.
-            if result.stdout.eof && result.stderr.eof {
-                match child.child.try_wait()? {
-                    Some(status) => {
-                        child.reaped = true;
-                        result.exit_code = status.code();
-                        result.outcome = if status.success() {
-                            Outcome::Complete
-                        } else {
-                            Outcome::Failed
-                        };
-                        result.message = if status.success() {
-                            String::new()
-                        } else {
-                            format!("frecli exited with {status}; see tool diagnostics")
-                        };
-                        break;
-                    }
-                    None => {}
-                }
+            Ok(result.stdout.eof && result.stderr.eof)
+        });
+        match ended {
+            Ok(status) => {
+                result.exit_code = status.code();
+                result.outcome = if status.success() {
+                    Outcome::Complete
+                } else {
+                    Outcome::Failed
+                };
+                result.message = if status.success() {
+                    String::new()
+                } else {
+                    format!("frecli exited with {status}; see tool diagnostics")
+                };
             }
-            std::thread::sleep(POLL);
+            // `result` says why the wait was given up.
+            Err(None) => {}
+            Err(Some(error)) => return Err(error),
         }
         // Dropping nonblocking sockets cannot wait for a descendant's EOF.
         drop(stdout);
         drop(stderr);
-        child.stop();
+        drop(child);
         Ok(result)
     }
 

@@ -2902,9 +2902,9 @@ const EXECUTION_STDOUT: &str = "captured stdout\nfixture stdout only\n";
 const EXECUTION_STDERR_HEAD: &str = "captured stderr (ANSI stays text): \u{1b}[31merror\u{1b}[0m\n";
 
 /// A tiny real store/trace pair, built through the public writer rather than
-/// injecting private GUI state. Only these two owned files are cleaned up.
+/// injecting private GUI state. The directory they are in goes when this is dropped.
 struct ExecutionFixture {
-    directory: PathBuf,
+    _directory: tempfile::TempDir,
     trace: PathBuf,
     store: PathBuf,
     stderr_bytes: u64,
@@ -2912,27 +2912,21 @@ struct ExecutionFixture {
 
 impl ExecutionFixture {
     fn create() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let directory = std::env::temp_dir().join(format!(
-            "retrace-execution-snapshot-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
         #[cfg_attr(
             not(unix),
             expect(unused_mut, reason = "only Unix sets the directory mode")
         )]
-        let mut builder = std::fs::DirBuilder::new();
+        let mut builder = tempfile::Builder::new();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        builder.create(&directory).unwrap();
+        let directory = builder.tempdir().unwrap();
         let mut fixture = Self {
-            trace: directory.join("execution-trace.json"),
-            store: execution::store_path(&directory, EXECUTION_RUN).unwrap(),
-            directory,
+            trace: directory.path().join("execution-trace.json"),
+            store: execution::store_path(directory.path(), EXECUTION_RUN).unwrap(),
+            _directory: directory,
             stderr_bytes: 0,
         };
         let mut writer = execution::DetailWriter::create(&fixture.store).unwrap();
@@ -3050,14 +3044,6 @@ impl ExecutionFixture {
         app.native_popups = false;
         app.select(0);
         app
-    }
-}
-
-impl Drop for ExecutionFixture {
-    fn drop(&mut self) {
-        std::fs::remove_file(&self.trace).ok();
-        std::fs::remove_file(&self.store).ok();
-        std::fs::remove_dir(&self.directory).ok();
     }
 }
 
@@ -4568,6 +4554,8 @@ struct DemoCheckout {
     /// six minutes before [`demo_now`]. It passed after 45 seconds and left a 300 KiB log. The
     /// chooser calls it [`DEMO_TEST`].
     test: PathBuf,
+    /// Removes the checkout when this is dropped.
+    _scratch: tempfile::TempDir,
 }
 
 const DEMO_BUILD: &str = "Yesterday 9:18 PM, me, build, Failed, 12 minutes, 8f1c0e2a\u{2026}, \
@@ -4583,12 +4571,8 @@ impl DemoCheckout {
 
     /// A checkout whose logs say that `user` ran their commands, or do not say who did.
     fn run_by(user: Option<&str>) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "retrace-demo-checkout-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().to_path_buf();
         let logs = root.join("buck-out/v2/log");
         std::fs::create_dir_all(&logs).unwrap();
         retrace::ingest::testlog::checkout(&root);
@@ -4652,6 +4636,7 @@ impl DemoCheckout {
             logs,
             build,
             test,
+            _scratch: scratch,
         }
     }
 
@@ -4659,12 +4644,6 @@ impl DemoCheckout {
     fn run_later(&self, command: &str, uuid: &str) {
         let name = format!("20261120-110000_{command}_{uuid}_events.pb.zst");
         std::fs::write(self.logs.join(name), b"").unwrap();
-    }
-}
-
-impl Drop for DemoCheckout {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.root).ok();
     }
 }
 
@@ -4850,15 +4829,10 @@ fn a_log_picked_in_a_dialog_that_outlived_its_list_opens_as_a_log() {
 /// With no command to offer, the first tile says so and cannot be pressed.
 #[test]
 fn the_start_page_says_when_there_is_no_command_to_open_yet() {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
-        "retrace-empty-checkout-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-    ));
-    std::fs::create_dir_all(root.join("buck-out/v2/log")).unwrap();
-    retrace::ingest::testlog::checkout(&root);
-    let mut h = empty_window_harness(root.clone(), None);
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("buck-out/v2/log")).unwrap();
+    retrace::ingest::testlog::checkout(root.path());
+    let mut h = empty_window_harness(root.path().to_path_buf(), None);
     settle(&mut h);
     let latest = h.get_by_role_and_label(egui::accesskit::Role::Button, "Latest invocation");
     assert!(latest.accesskit_node().is_disabled());
@@ -4866,8 +4840,8 @@ fn the_start_page_says_when_there_is_no_command_to_open_yet() {
     drop(h);
 
     // Outside a checkout no command will be listed, however long the window is open.
-    std::fs::remove_file(root.join(".buckconfig")).unwrap();
-    let mut h = empty_window_harness(root.clone(), None);
+    std::fs::remove_file(root.path().join(".buckconfig")).unwrap();
+    let mut h = empty_window_harness(root.path().to_path_buf(), None);
     settle(&mut h);
     let latest = h.get_by_role_and_label(egui::accesskit::Role::Button, "Latest invocation");
     assert!(latest.accesskit_node().is_disabled());
@@ -4876,7 +4850,6 @@ fn the_start_page_says_when_there_is_no_command_to_open_yet() {
         Some("no Buck checkout here to list the invocations of")
     );
     drop(h);
-    std::fs::remove_dir_all(&root).ok();
 }
 
 /// A dialog that is cancelled opens nothing, and the start page's tile for it is free again in
@@ -5308,14 +5281,8 @@ fn a_newest_command_with_no_actions_gives_way_to_the_list_with_the_reason() {
 /// box still opens a Command ID.
 #[test]
 fn outside_a_checkout_the_empty_window_says_what_to_do_instead() {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nowhere = std::env::temp_dir().join(format!(
-        "retrace-no-checkout-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-    ));
-    std::fs::create_dir_all(&nowhere).unwrap();
-    let mut h = empty_window_harness(nowhere.clone(), None);
+    let nowhere = tempfile::tempdir().unwrap();
+    let mut h = empty_window_harness(nowhere.path().to_path_buf(), None);
     settle(&mut h);
     h.get_by_label_contains("no Buck checkout here");
     assert!(
@@ -5331,7 +5298,6 @@ fn outside_a_checkout_the_empty_window_says_what_to_do_instead() {
     settle(&mut h);
     h.key_press(egui::Key::Enter);
     settle(&mut h);
-    std::fs::remove_dir_all(&nowhere).unwrap();
     assert!(matches!(
         h.state_mut().req.take(),
         Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) if typed == id
@@ -6870,25 +6836,19 @@ fn settings_in_use() -> retrace::config::Settings {
 
 /// A settings file of the test's own, in a directory that is removed when this is dropped.
 struct SettingsFile {
-    dir: PathBuf,
+    _dir: tempfile::TempDir,
     file: PathBuf,
 }
 
 impl SettingsFile {
     /// A settings file that holds `text`, or none yet.
     fn new(text: Option<&str>) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-settings-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("config.toml");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
         if let Some(text) = text {
             std::fs::write(&file, text).unwrap();
         }
-        Self { dir, file }
+        Self { _dir: dir, file }
     }
 
     /// Has the Preferences window of `ctx` save to this file and keep what it would put in use.
@@ -6905,12 +6865,6 @@ impl SettingsFile {
 
     fn text(&self) -> String {
         std::fs::read_to_string(&self.file).unwrap()
-    }
-}
-
-impl Drop for SettingsFile {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.dir).ok();
     }
 }
 
@@ -7647,6 +7601,7 @@ fn the_composition_bar_zooms_names_and_explains_its_pieces() {
 /// A directory laid out as the local cache is, with three commands in it. Removed when dropped.
 struct DemoCache {
     dir: PathBuf,
+    _scratch: tempfile::TempDir,
 }
 
 const CACHED_BUILD: &str = "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83";
@@ -7655,14 +7610,11 @@ const CACHED_OLD: &str = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
 
 impl DemoCache {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-demo-cache-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cache = Self { dir };
+        let scratch = tempfile::tempdir().unwrap();
+        let cache = Self {
+            dir: scratch.path().to_path_buf(),
+            _scratch: scratch,
+        };
         // sizes, and times fixed against `demo_now`, so the popup draws the same on every run
         let day = 24 * 3600;
         cache.command(
@@ -7723,12 +7675,6 @@ impl DemoCache {
 
     fn has(&self, id: &str) -> bool {
         self.dir.join(format!("{id}-trace.json")).exists()
-    }
-}
-
-impl Drop for DemoCache {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.dir).ok();
     }
 }
 
@@ -10745,15 +10691,16 @@ fn stop_it_answers_what_was_done_as_done_and_what_was_not_as_not_done() {
     assert_eq!(reply.refused, [refusal(Outside::Copy)]);
 }
 
-/// A directory of this user's alone for a window's socket. Its path is short: the path of a
-/// socket has to fit in about a hundred bytes.
+/// A directory of this user's alone for a window's socket, removed when it is dropped. It is
+/// made straight in the temporary directory: the path of a socket has to fit in about a
+/// hundred bytes.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn socket_directory(name: &str) -> PathBuf {
-    use std::os::unix::fs::DirBuilderExt as _;
-    let dir = std::env::temp_dir().join(format!("rc-{}-{name}", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-    dir
+fn socket_directory() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
 }
 
 /// Asks the window through its socket, as `retrace ctl` does, while the window draws. `None`
@@ -10782,10 +10729,13 @@ fn ask_through(
 fn a_program_reaches_the_window_through_its_socket_until_a_person_stops_it() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dir = socket_directory("stop");
+    let dir = socket_directory();
     let (mut h, driver) = driven(ready());
-    let socket = driver.listen(&h.ctx, Some(&dir)).unwrap();
-    assert_eq!(socket, dir.join(format!("{}.sock", std::process::id())));
+    let socket = driver.listen(&h.ctx, Some(dir.path())).unwrap();
+    assert_eq!(
+        socket,
+        dir.path().join(format!("{}.sock", std::process::id()))
+    );
     assert_eq!(
         std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
         0o600,
@@ -10818,9 +10768,9 @@ fn a_program_reaches_the_window_through_its_socket_until_a_person_stops_it() {
 
     // A window that listens where others can get in listens to nobody.
     let (h, driver) = driven(ready());
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     let why = driver
-        .listen(&h.ctx, Some(&dir))
+        .listen(&h.ctx, Some(dir.path()))
         .expect_err("a directory that others can open is not listened in");
     assert!(why.to_string().contains("is open to other users"), "{why}");
     let mut h = h;
@@ -10830,7 +10780,6 @@ fn a_program_reaches_the_window_through_its_socket_until_a_person_stops_it() {
         h.query_by_label("Stop it").is_none(),
         "there is nothing to stop"
     );
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A program that is stopped while the window is at what it asked for has hung up. The
@@ -10841,9 +10790,9 @@ fn a_program_reaches_the_window_through_its_socket_until_a_person_stops_it() {
 fn a_program_that_hung_up_does_not_keep_the_window_from_the_next() {
     use std::io::Write as _;
 
-    let dir = socket_directory("left");
+    let dir = socket_directory();
     let (mut h, driver) = driven(ready());
-    let socket = driver.listen(&h.ctx, Some(&dir)).unwrap();
+    let socket = driver.listen(&h.ctx, Some(dir.path())).unwrap();
 
     // It asks the window to wait a hundred seconds for words that never show.
     let wait = wait_for(Some("words that never show"), None, Some(100.0));
@@ -10866,16 +10815,15 @@ fn a_program_that_hung_up_does_not_keep_the_window_from_the_next() {
         ask_through(&mut h, &socket, Request::State).expect("the window answers the next program");
     assert!(reply.ok, "{reply:?}");
     driver.close();
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A window that closes takes its socket file with it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_window_that_closes_takes_its_socket_away() {
-    let dir = socket_directory("close");
+    let dir = socket_directory();
     let (mut h, driver) = driven(ready());
-    let socket = driver.listen(&h.ctx, Some(&dir)).unwrap();
+    let socket = driver.listen(&h.ctx, Some(dir.path())).unwrap();
     assert!(ask_through(&mut h, &socket, Request::Hello).unwrap().ok);
     driver.close();
     assert!(!socket.exists());
@@ -10884,7 +10832,6 @@ fn a_window_that_closes_takes_its_socket_away() {
         late.try_recv().unwrap().error.as_deref(),
         Some("the window was closed")
     );
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// `open` asks the window for a file as the Open menu does: by the path of a trace or of a log.

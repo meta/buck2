@@ -56,17 +56,89 @@ fn cli_syntax_is_validated_before_conversion() {
             "validation performed I/O: {args:?}"
         );
     }
+    // inputs too many are told in retrace's own words, however many there are
+    for args in [
+        vec!["missing.pb.zst", "extra"],
+        vec!["missing.pb.zst", "extra", "more"],
+    ] {
+        let output = run(&args).exited(2);
+        assert!(
+            stderr(&output).contains("expected one input"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
     assert!(run(&["--help"]).status.success());
     assert!(run(&["-h"]).status.success());
     assert!(run(&["ingest", "--help"]).status.success());
 }
 
+/// A directory for `--out` whose name is not text is refused before the log is read: nothing
+/// is converted, and nothing is written.
+#[cfg(unix)]
+#[test]
+fn an_out_directory_that_is_not_text_is_refused_before_anything_is_written() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::demo_log(dir.path(), Some(1), true, true);
+    let mut out = b"--out=".to_vec();
+    out.extend(dir.path().join("caf").as_os_str().as_bytes());
+    out.push(0xe9);
+    let out = OsString::from_vec(out);
+    for line in [
+        vec![
+            log.clone().into_os_string(),
+            out.clone(),
+            "--summary".into(),
+        ],
+        vec!["ingest".into(), log.clone().into_os_string(), out.clone()],
+    ] {
+        let output = Command::new(bin())
+            .args(&line)
+            .env("XDG_CACHE_HOME", dir.path().join("cache"))
+            .output()
+            .expect("binary runs")
+            .exited(2);
+        assert!(stderr(&output).contains("--out"), "{}", stderr(&output));
+    }
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(left, [log], "nothing but the log is there");
+}
+
+/// What follows `retrace ctl` is read as it was typed. After a `--` every word is a word, and
+/// that holds for a `--` that comes first.
+#[test]
+fn ctl_reads_a_double_dash_that_comes_first_as_it_reads_one_that_comes_later() {
+    for (line, why) in [
+        (&["ctl", "--", "--"][..], "-- is not a command"),
+        (
+            &["ctl", "--", "--json", "windows"],
+            "--json is not a command",
+        ),
+        (&["ctl", "--", "look", "--all"], "look takes no argument"),
+    ] {
+        let output = run(line).exited(2);
+        assert!(
+            stderr(&output).contains(why),
+            "{line:?}: {}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty(), "{line:?}: {}", stdout(&output));
+    }
+}
+
 #[test]
 fn output_modes_refuse_conflicts_but_bench_can_extend_the_summary() {
     for (left, right, diagnostic) in [
-        ("--json", "--stats", "choose one output mode"),
-        ("--json=overview", "--summary", "choose one output mode"),
-        ("--stats", "--summary", "choose one output mode"),
+        ("--json", "--stats", "cannot be used with"),
+        ("--json=overview", "--summary", "cannot be used with"),
+        ("--stats", "--summary", "cannot be used with"),
         ("--json", "--bench", "--bench adds timing"),
         ("--stats", "--bench", "--bench adds timing"),
     ] {
@@ -159,10 +231,8 @@ impl Ended for Output {
 /// measured zero, without reconstructing it from the selected actions.
 #[test]
 fn command_profile_json_exports_only_the_selected_runs_recorded_model() {
-    let path = std::env::temp_dir().join(format!(
-        "retrace-command-profile-cli-{}.json",
-        std::process::id()
-    ));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retrace-command-profile-cli.json");
     let mut body = String::from("[\n");
     for (run, wall) in [("first", 20), ("second", 0)] {
         for row in [
@@ -189,7 +259,6 @@ fn command_profile_json_exports_only_the_selected_runs_recorded_model() {
         "--json=command-profile",
         "--compact",
     ]);
-    std::fs::remove_file(&path).unwrap();
     let value = output.json();
     let profile = &value["command_profile"];
     assert_eq!(profile["status"], "available", "{profile}");
@@ -271,7 +340,7 @@ fn usage_and_unknown_topic_refuse_with_2() {
 
     let f = fixture("smoke-trace.json");
     let o = run(&[&f, "--json=nope"]).exited(2);
-    assert!(stderr(&o).contains("unknown --json topic"));
+    assert!(stderr(&o).contains("invalid value 'nope' for '--json"));
     assert!(stderr(&o).contains("critical-path"), "lists the known set");
     assert!(
         stderr(&o).contains("command-profile"),
@@ -280,7 +349,7 @@ fn usage_and_unknown_topic_refuse_with_2() {
 
     for retired in ["--json=serial-chain", "--json=levers"] {
         let o = run(&[&f, retired]).exited(2);
-        assert!(stderr(&o).contains("unknown --json topic"));
+        assert!(stderr(&o).contains("invalid value"), "{}", stderr(&o));
     }
     assert!(stderr(&o).contains("cp-rank"), "lists the known set");
 
@@ -288,7 +357,7 @@ fn usage_and_unknown_topic_refuse_with_2() {
     // default output as if it had worked
     let o = run(&[&f, "--stets"]).exited(2);
     assert!(
-        stderr(&o).contains("unknown option --stets"),
+        stderr(&o).contains("unexpected argument '--stets'"),
         "{}",
         stderr(&o)
     );
@@ -310,13 +379,9 @@ fn command_only_logs_open_and_export_without_synthetic_actions() {
         (R::Unrecognized, false, "unknown", "aquery"),
         (R::Truncated, true, "unknown", "aquery"),
     ] {
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-command-only-cli-{}-{result:?}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let log = command_only_log(&dir, result, phases);
-        let out_arg = format!("--out={}", dir.display());
+        let dir = tempfile::tempdir().unwrap();
+        let log = command_only_log(dir.path(), result, phases);
+        let out_arg = format!("--out={}", dir.path().display());
         let value = run(&[log.to_str().unwrap(), &out_arg, "--json=all", "--compact"]).json();
         assert_eq!(value["trace"]["actions"], 0);
         assert_eq!(value["trace"]["outcome"], outcome);
@@ -357,7 +422,9 @@ fn command_only_logs_open_and_export_without_synthetic_actions() {
                 1
             );
         }
-        let trace = dir.join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
+        let trace = dir
+            .path()
+            .join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
         run(&[
             trace.to_str().unwrap(),
             "--run=1",
@@ -390,7 +457,6 @@ fn command_only_logs_open_and_export_without_synthetic_actions() {
         }
         let stats = run(&[trace.to_str().unwrap(), "--stats"]).exited(0);
         assert!(stdout(&stats).contains("not applicable: no completed actions"));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -419,7 +485,7 @@ fn cp_cascade_json_recomputes_the_chain_and_honors_the_step_limit() {
     let longer = run(&[&f, "--json=cp-cascade", "--cascade-steps=1000", "--compact"]).json();
     assert_eq!(longer["cp_cascade"]["data"]["step_limit"], 1000);
     let excessive = run(&[&f, "--json=cp-cascade", "--cascade-steps=1001"]).exited(2);
-    assert!(stderr(&excessive).contains("--cascade-steps wants an integer from 1 to 1000"));
+    assert!(stderr(&excessive).contains("1001 is not in 1..=1000"));
 }
 
 #[test]
@@ -500,10 +566,9 @@ fn json_all_topics_carry_the_envelope() {
 #[test]
 fn corrupt_graph_explicit_refuses_and_discovered_degrades() {
     // a trace whose sibling graph has undefined refs and no torn lines
-    let dir = std::env::temp_dir().join(format!("retrace-accept-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let t = dir.join("x-trace.json");
-    let g = dir.join("x-graph.json");
+    let dir = tempfile::tempdir().unwrap();
+    let t = dir.path().join("x-trace.json");
+    let g = dir.path().join("x-graph.json");
     std::fs::write(
         &t,
         "[\n{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a\",\"ts\":0,\"dur\":5,\"args\":{}},\n",
@@ -534,24 +599,22 @@ fn corrupt_graph_explicit_refuses_and_discovered_degrades() {
         "{}",
         stderr(&o)
     );
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
 fn the_graph_beside_a_trace_speaks_once_the_trace_is_read_and_not_before() {
     // The two files are read at the same time. What the graph's read has to say still comes
     // after the trace is settled, and not at all where the trace is refused.
-    let dir = std::env::temp_dir().join(format!("retrace-accept-pair-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let torn_graph = format!(
         "{}{{\"t\":\"torn",
         std::fs::read_to_string(fixture("smoke-graph.jsonl")).unwrap()
     );
     let notice = "skipped 1 line(s) that are not JSON (0 inside the file, 1 in a torn tail)";
 
-    let t = dir.join("good-trace.json");
+    let t = dir.path().join("good-trace.json");
     std::fs::copy(fixture("smoke-trace.json"), &t).unwrap();
-    std::fs::write(dir.join("good-graph.json"), &torn_graph).unwrap();
+    std::fs::write(dir.path().join("good-graph.json"), &torn_graph).unwrap();
     for mode in ["--summary", "--stats", "--json=overview"] {
         let o = run(&[t.to_str().unwrap(), mode]);
         assert_eq!(o.status.code(), Some(0), "{mode}: {}", stderr(&o));
@@ -571,16 +634,16 @@ fn the_graph_beside_a_trace_speaks_once_the_trace_is_read_and_not_before() {
     assert!(stdout(&o).contains("1 torn line(s)"), "{}", stdout(&o));
 
     // a graph where the trace should be: refused, with not a word about the graph beside it
-    let t = dir.join("bad-trace.json");
+    let t = dir.path().join("bad-trace.json");
     std::fs::write(&t, &torn_graph).unwrap();
-    std::fs::write(dir.join("bad-graph.json"), &torn_graph).unwrap();
+    std::fs::write(dir.path().join("bad-graph.json"), &torn_graph).unwrap();
     let o = run(&[t.to_str().unwrap(), "--summary"]).exited(2);
     assert!(stderr(&o).contains("--graph="), "{}", stderr(&o));
     assert!(!stderr(&o).contains("skipped"), "{}", stderr(&o));
     assert_eq!(stderr(&o).lines().count(), 1, "{}", stderr(&o));
 
     // several runs and no selection: refused once the trace is read, graph unheard
-    let t = dir.join("runs-trace.json");
+    let t = dir.path().join("runs-trace.json");
     std::fs::write(
         &t,
         concat!(
@@ -592,20 +655,18 @@ fn the_graph_beside_a_trace_speaks_once_the_trace_is_read_and_not_before() {
         ),
     )
     .unwrap();
-    std::fs::write(dir.join("runs-graph.json"), &torn_graph).unwrap();
+    std::fs::write(dir.path().join("runs-graph.json"), &torn_graph).unwrap();
     let o = run(&[t.to_str().unwrap(), "--summary"]).exited(2);
     assert!(stderr(&o).contains("--run="), "{}", stderr(&o));
     assert!(!stderr(&o).contains("skipped"), "{}", stderr(&o));
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
 fn run_selection_contract_at_the_cli() {
     // two appended runs: no selector refuses listing candidates; either
     // an id or a 1-based ordinal selects
-    let dir = std::env::temp_dir().join(format!("retrace-accept-runs-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let t = dir.join("two-trace.json");
+    let dir = tempfile::tempdir().unwrap();
+    let t = dir.path().join("two-trace.json");
     std::fs::write(
         &t,
         concat!(
@@ -637,7 +698,7 @@ fn run_selection_contract_at_the_cli() {
     // the first run's origin. All exported action timestamps share the
     // absolute client clock, including graph-based topics.
     std::fs::write(
-        dir.join("two-graph.json"),
+        dir.path().join("two-graph.json"),
         concat!(
             "{\"graph\":{\"kind\":\"full\",\"enc\":2,\"run\":\"r2\",\"coverage\":{\"nodes\":1,\"edges\":0,\"dangling_deps\":0,\"dangling_tsets\":0}}}\n",
             "{\"t\":\"b\",\"d\":[]}\n",
@@ -672,31 +733,14 @@ fn run_selection_contract_at_the_cli() {
     assert_eq!(args["denominator"], 1);
     assert_eq!(value["admission"]["status"], "refused");
     assert_eq!(value["top_memory"]["status"], "refused");
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-/// A scratch dir with a synthetic event log in it, cleaned by name so
-/// reruns start fresh.
-fn ingest_dir(name: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "retrace-accept-ingest-{}-{name}",
-        std::process::id()
-    ));
-    std::fs::remove_dir_all(&d).ok();
-    std::fs::create_dir_all(&d).unwrap();
-    d
 }
 
 #[test]
 fn cached_result_stages_and_nested_timings_reach_cli_without_extending_the_path() {
     use serde_json::json;
 
-    let dir = std::env::temp_dir().join(format!(
-        "retrace-accept-cached-result-stages-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let trace = dir.join("cache-trace.json");
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("cache-trace.json");
     let rows = [
         json!({"ph":"M", "cat":"run", "name":"run_start", "ts":0,
             "args":{"run":"cached", "tool":"buck2"}}),
@@ -723,7 +767,7 @@ fn cached_result_stages_and_nested_timings_reach_cli_without_extending_the_path(
         .join(",\n");
     std::fs::write(&trace, format!("[\n{body}\n]\n")).unwrap();
     std::fs::write(
-        dir.join("cache-graph.json"),
+        dir.path().join("cache-graph.json"),
         concat!(
             "{\"graph\":{\"kind\":\"full\",\"enc\":2,\"run\":\"cached\",\"coverage\":{\"nodes\":1,\"edges\":0,\"dangling_deps\":0,\"dangling_tsets\":0}}}\n",
             "{\"t\":\"cached action\",\"d\":[]}\n",
@@ -758,14 +802,13 @@ fn cached_result_stages_and_nested_timings_reach_cli_without_extending_the_path(
             .is_some_and(|t| t.contains("output metadata construction and ownership claim"))),
         "the cache-hit bookkeeping phase is read: {detail}"
     );
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn ingest_verb_exports_the_pair_and_the_pair_feeds_the_pipeline() {
-    let d = ingest_dir("verb");
-    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
-    let out_flag = format!("--out={}", d.display());
+    let d = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), true, true);
+    let out_flag = format!("--out={}", d.path().display());
 
     let o = run(&["ingest", &log.display().to_string(), &out_flag]).exited(0);
     assert!(stdout(&o).contains("actions ("), "stdout: {}", stdout(&o));
@@ -775,14 +818,17 @@ fn ingest_verb_exports_the_pair_and_the_pair_feeds_the_pipeline() {
         stdout(&o)
     );
 
-    let trace = d.join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
-    let graph = d.join(format!("{}-graph.json", retrace::ingest::testlog::RUN_ID));
+    let trace = d
+        .path()
+        .join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
+    let graph = d
+        .path()
+        .join(format!("{}-graph.json", retrace::ingest::testlog::RUN_ID));
     assert!(trace.exists() && graph.exists());
 
     // The emitted pair drives the ordinary headless pipeline.
     let v = run(&[&trace.display().to_string(), "--json=overview"]).json();
     assert!(v["overview"]["status"].is_string());
-    std::fs::remove_dir_all(&d).ok();
 }
 /// Declared counts and the rows actually loaded remain visible together.
 #[test]
@@ -805,8 +851,8 @@ fn the_summary_line_reconciles_declared_counts() {
 #[test]
 fn an_explicit_graph_for_another_run_exits_2_and_a_discovered_one_is_dropped_with_a_warning() {
     let g = fixture("review-mismatched-run-graph.jsonl");
-    let d = ingest_dir("runpair");
-    let t = d.join("x-trace.json");
+    let d = tempfile::tempdir().unwrap();
+    let t = d.path().join("x-trace.json");
     std::fs::write(
         &t,
         concat!(
@@ -835,7 +881,7 @@ fn an_explicit_graph_for_another_run_exits_2_and_a_discovered_one_is_dropped_wit
         stderr(&o)
     );
 
-    std::fs::copy(&g, d.join("x-graph.jsonl")).unwrap();
+    std::fs::copy(&g, d.path().join("x-graph.jsonl")).unwrap();
     let o = run(&[
         t.to_str().unwrap(),
         "--json=critical-path,overview",
@@ -850,7 +896,6 @@ fn an_explicit_graph_for_another_run_exits_2_and_a_discovered_one_is_dropped_wit
     let v = o.json();
     assert_eq!(v["critical_path"]["status"], "refused");
     assert_eq!(v["overview"]["status"], "available");
-    std::fs::remove_dir_all(&d).ok();
 }
 
 /// A cyclic graph is refused unless repaired, and a repaired or
@@ -926,9 +971,9 @@ fn cyclic_and_malformed_graphs_never_report_available() {
 /// with 2, says why, and leaves nothing of a conversion where one would go.
 #[test]
 fn a_graph_refusal_exits_2_and_publishes_nothing() {
-    let d = ingest_dir("refusal");
-    let log = retrace::ingest::testlog::demo_log(&d, Some(1), false, true);
-    let out_flag = format!("--out={}", d.display());
+    let d = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), false, true);
+    let out_flag = format!("--out={}", d.path().display());
     let o = run(&["ingest", &log.display().to_string(), &out_flag]).exited(2);
     assert!(
         stderr(&o).contains("refusing to emit a silently-holed graph"),
@@ -936,7 +981,7 @@ fn a_graph_refusal_exits_2_and_publishes_nothing() {
         stderr(&o)
     );
     // the log, and the locks that the run took
-    for entry in std::fs::read_dir(&d).unwrap() {
+    for entry in std::fs::read_dir(d.path()).unwrap() {
         let left = entry.unwrap().path();
         assert!(
             left == log || left.extension().is_some_and(|kind| kind == "lock"),
@@ -944,14 +989,13 @@ fn a_graph_refusal_exits_2_and_publishes_nothing() {
             left.display()
         );
     }
-    std::fs::remove_dir_all(&d).ok();
 }
 
 #[test]
 fn viewing_a_log_defaults_its_artifacts_to_the_cache_dir_not_cwd() {
-    let d = ingest_dir("cachedefault");
-    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
-    let cache = d.join("xdg-cache");
+    let d = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), true, true);
+    let cache = d.path().join("xdg-cache");
 
     // No --out: the auto-route must not write into the working
     // directory — a `retrace --last` runs from inside a repo.
@@ -964,16 +1008,15 @@ fn viewing_a_log_defaults_its_artifacts_to_the_cache_dir_not_cwd() {
         .join("retrace")
         .join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
     assert!(trace.exists(), "expected {}", trace.display());
-    std::fs::remove_dir_all(&d).ok();
 }
 
 /// Opening a command into the local cache is when the cache is brought back under its limit:
 /// the least recently used commands go, the one just opened stays, and stdout stays clean.
 #[test]
 fn opening_a_log_into_the_cache_trims_the_cache_to_its_limit() {
-    let d = ingest_dir("cachelimit");
-    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
-    let cache = d.join("xdg-cache");
+    let d = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), true, true);
+    let cache = d.path().join("xdg-cache");
     let dir = cache.join("retrace");
     std::fs::create_dir_all(&dir).unwrap();
     // two commands opened before: a big one a month ago, and a small one an hour ago
@@ -989,7 +1032,7 @@ fn opening_a_log_into_the_cache_trims_the_cache_to_its_limit() {
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
             .unwrap();
     }
-    let config = d.join("config.toml");
+    let config = d.path().join("config.toml");
     let open = |max_gb: &str| {
         std::fs::write(&config, format!("[cache]\nmax_gb = {max_gb}\n")).unwrap();
         run_env(
@@ -1057,14 +1100,13 @@ fn opening_a_log_into_the_cache_trims_the_cache_to_its_limit() {
         lock.exists(),
         "opening a trace of the cache by a relative path should take a hold on its command"
     );
-    std::fs::remove_dir_all(&d).ok();
 }
 
 #[test]
 fn a_log_positional_ingests_then_analyzes_with_clean_stdout() {
-    let d = ingest_dir("route");
-    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
-    let out_flag = format!("--out={}", d.display());
+    let d = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), true, true);
+    let out_flag = format!("--out={}", d.path().display());
 
     let o = run(&[
         &log.display().to_string(),
@@ -1076,16 +1118,15 @@ fn a_log_positional_ingests_then_analyzes_with_clean_stdout() {
     let v = o.json();
     assert!(v["critical_path"]["status"].is_string());
     assert!(stderr(&o).contains("actions ("), "stderr: {}", stderr(&o));
-    std::fs::remove_dir_all(&d).ok();
 }
 
 #[test]
 fn json_says_which_conversion_it_is_of_by_the_stamp_in_the_traces_header() {
-    let d = ingest_dir("stamp-in-json");
-    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
+    let d = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), true, true);
     let log_arg = log.display().to_string();
     let capture_of = |out: &str, more: &[&str]| {
-        let out_dir = d.join(out);
+        let out_dir = d.path().join(out);
         let out_flag = format!("--out={}", out_dir.display());
         let mut args = vec![&*log_arg, "--json=overview", &*out_flag];
         args.extend_from_slice(more);
@@ -1118,22 +1159,25 @@ fn json_says_which_conversion_it_is_of_by_the_stamp_in_the_traces_header() {
     let v = run(&[&retrace::testdata("smoke-trace.json"), "--json=overview"]).json();
     assert!(v["trace"]["capture"].is_null(), "{}", v["trace"]);
     assert!(v["trace"].as_object().unwrap().contains_key("capture"));
-    std::fs::remove_dir_all(&d).ok();
 }
 
 #[test]
 #[cfg(unix)]
 fn reopening_a_log_reuses_the_pair_and_explicit_ingest_refreshes_it() {
     use std::os::unix::fs::MetadataExt;
-    let d = ingest_dir("reuse-conversion");
-    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
+    let d = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), true, true);
     let log_arg = log.display().to_string();
-    let out_flag = format!("--out={}", d.display());
+    let out_flag = format!("--out={}", d.path().display());
     let args = [&*log_arg, "--json=critical-path", &*out_flag];
     let first = run(&args).exited(0);
     assert!(stderr(&first).contains("converting"));
-    let trace = d.join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
-    let graph = d.join(format!("{}-graph.json", retrace::ingest::testlog::RUN_ID));
+    let trace = d
+        .path()
+        .join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
+    let graph = d
+        .path()
+        .join(format!("{}-graph.json", retrace::ingest::testlog::RUN_ID));
     let stamp = |p: &std::path::PathBuf| {
         let m = std::fs::metadata(p).unwrap();
         (m.modified().unwrap(), m.ino(), m.ctime(), m.ctime_nsec())
@@ -1154,7 +1198,6 @@ fn reopening_a_log_reuses_the_pair_and_explicit_ingest_refreshes_it() {
     assert!(!stdout(&forced).contains("reusing cached conversion"));
     let phases = run(&[&log_arg, "--json=critical-path", &out_flag, "--phases"]).exited(0);
     assert!(stderr(&phases).contains("converting"));
-    std::fs::remove_dir_all(&d).ok();
 }
 
 #[test]
@@ -1168,19 +1211,23 @@ fn ingest_refuses_a_source_it_cannot_classify() {
 
 #[test]
 fn ingest_refuses_flags_outside_its_own_set() {
-    let d = ingest_dir("flags");
-    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
-    let out_flag = format!("--out={}", d.display());
+    let d = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), true, true);
+    let out_flag = format!("--out={}", d.path().display());
     let log_arg = log.display().to_string();
 
     // Analysis flags belong to the viewer, not to the verb: accepting
     // one silently would export the pair and drop the flag on the
     // floor, which reads as if it had been honoured.
-    for bad in ["--json=overview", "--stats", "--stets"] {
+    for (bad, option) in [
+        ("--json=overview", "--json"),
+        ("--stats", "--stats"),
+        ("--stets", "--stets"),
+    ] {
         let o = run(&["ingest", &log_arg, &out_flag, bad]);
         assert_eq!(o.status.code(), Some(2), "{bad}: {}", stderr(&o));
         assert!(
-            stderr(&o).contains(&format!("unknown option {bad}")),
+            stderr(&o).contains(&format!("unexpected argument '{option}'")),
             "{bad}: {}",
             stderr(&o)
         );
@@ -1188,7 +1235,6 @@ fn ingest_refuses_flags_outside_its_own_set() {
 
     // ... while its own three still work.
     run(&["ingest", &log_arg, &out_flag, "--phases"]).exited(0);
-    std::fs::remove_dir_all(&d).ok();
 }
 
 #[test]
@@ -1254,12 +1300,12 @@ fn blast_target_is_resolved_and_missing_targets_are_explicit_refusals() {
 #[test]
 fn action_detail_reads_one_record_without_loading_the_graph_or_all_extras() {
     let source = fixture("activity-trace.json");
-    let dir = ingest_dir("action-detail");
-    let trace = dir.join("detail-trace.json");
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("detail-trace.json");
     std::fs::copy(source, &trace).unwrap();
     // A graph-independent request must not even try this discovered
     // sidecar. Asking for it explicitly still validates and refuses it.
-    let graph = dir.join("detail-graph.json");
+    let graph = dir.path().join("detail-graph.json");
     std::fs::write(
         &graph,
         "{\"graph\":{\"enc\":2}}\n{\"t\":\"fallback (rustc)\",\"d\":[\"tset:dead\"]}\n",
@@ -1298,7 +1344,6 @@ fn action_detail_reads_one_record_without_loading_the_graph_or_all_extras() {
         &format!("--graph={}", graph.display()),
     ])
     .exited(2);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1307,29 +1352,29 @@ fn last_and_command_id_resolve_a_local_log_from_inside_the_checkout() {
     use retrace::ingest::testlog::RUN_ID;
     use retrace::ingest::testlog::command_only_log;
 
-    let dir = ingest_dir("local-resolution");
-    retrace::ingest::testlog::checkout(&dir);
-    let logs = dir.join("buck-out/v2/log");
+    let dir = tempfile::tempdir().unwrap();
+    retrace::ingest::testlog::checkout(dir.path());
+    let logs = dir.path().join("buck-out/v2/log");
     std::fs::create_dir_all(&logs).unwrap();
-    let source = command_only_log(&dir, CommandOnlyResult::Success, true);
+    let source = command_only_log(dir.path(), CommandOnlyResult::Success, true);
     let log = logs.join(format!("20260918-000000_aquery_{RUN_ID}_events.pb"));
     std::fs::rename(source, log).unwrap();
-    let cwd = dir.join("nested/working-directory");
+    let cwd = dir.path().join("nested/working-directory");
     std::fs::create_dir_all(&cwd).unwrap();
     // `nested` is a cell of the checkout: it has a `.buckconfig` of its own, and the logs
     // are not under it.
-    std::fs::write(dir.join("nested/.buckconfig"), "[project]\n").unwrap();
+    std::fs::write(dir.path().join("nested/.buckconfig"), "[project]\n").unwrap();
     // Buck may supply a checkout-relative artifact path. Resolve it before
     // changing the child's working directory to the fixture checkout.
     let executable = std::fs::canonicalize(bin()).unwrap();
     for (selector, suffix) in [("--last", "last"), (RUN_ID, "id")] {
         // Separate outputs prevent the UUID path from reusing the --last
         // receipt, so both local resolution routes are exercised.
-        let out = dir.join(suffix);
+        let out = dir.path().join(suffix);
         let output = Command::new(&executable)
             .current_dir(&cwd)
             // A regression cannot silently fall back to a real download.
-            .env("PATH", dir.join("no-helper-binaries"))
+            .env("PATH", dir.path().join("no-helper-binaries"))
             .args([
                 selector,
                 "--json=command-profile",
@@ -1345,13 +1390,12 @@ fn last_and_command_id_resolve_a_local_log_from_inside_the_checkout() {
         assert!(out.join(format!("{RUN_ID}-trace.json")).is_file());
         assert!(!stderr(&output).contains("downloading"));
     }
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn admission_distinguishes_recorded_zero_from_an_unmeasured_action() {
-    let dir = ingest_dir("zero-admission");
-    let trace = dir.join("zero-trace.json");
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("zero-trace.json");
     std::fs::write(
         &trace,
         concat!(
@@ -1375,7 +1419,6 @@ fn admission_distinguishes_recorded_zero_from_an_unmeasured_action() {
         .unwrap();
     assert_eq!(coverage["numerator"], 1);
     assert_eq!(coverage["denominator"], 2);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1397,8 +1440,8 @@ fn non_utf8_arguments_refuse_without_panicking() {
 #[test]
 fn findings_without_a_graph_keep_replay_unavailability_visible() {
     let source = fixture("activity-trace.json");
-    let dir = ingest_dir("findings-no-graph");
-    let trace = dir.join("activity-trace.json");
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("activity-trace.json");
     std::fs::copy(source, &trace).unwrap();
     let value = run(&[trace.to_str().unwrap(), "--json=findings", "--compact"]).json();
     assert_eq!(value["findings"]["status"], "partial", "{value}");
@@ -1410,7 +1453,6 @@ fn findings_without_a_graph_keep_replay_unavailability_visible() {
             .iter()
             .any(|v| v.as_str().unwrap().contains("no dependency graph"))
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1442,7 +1484,7 @@ fn a_closed_stdout_exits_successfully_without_panicking() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn ctl_asks_the_window_and_exits_by_what_it_answered() {
-    use std::os::unix::fs::DirBuilderExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::sync::Arc;
     use std::sync::Mutex;
 
@@ -1450,10 +1492,12 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     use retrace::drive::Reply;
     use retrace::drive::Request;
 
-    // Short on purpose: the path of a socket has to fit in about a hundred bytes.
-    let dir = std::env::temp_dir().join(format!("rc-{}-ctl", std::process::id()));
-    drop(std::fs::remove_dir_all(&dir));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    // Straight in the temporary directory: the path of a socket has to fit in about a hundred
+    // bytes.
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let refused = drive::Refused(drive::Outside::Copy).to_string();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let heard = asked.clone();
@@ -1466,7 +1510,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     ])
     .unwrap();
     let shown = picture.clone();
-    let listening = drive::socket::listen_in(&dir, move |request, _| {
+    let listening = drive::socket::listen_in(dir.path(), move |request, _| {
         let shots = heard
             .lock()
             .unwrap()
@@ -1524,7 +1568,10 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
         let args = [&["ctl"], args].concat();
         run_env(
             &args,
-            &[(drive::socket::DIRECTORY_VARIABLE, dir.to_str().unwrap())],
+            &[(
+                drive::socket::DIRECTORY_VARIABLE,
+                dir.path().to_str().unwrap(),
+            )],
         )
     };
     let last_asked = || asked.lock().unwrap().last().cloned().unwrap();
@@ -1590,7 +1637,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
 
     // Two windows, and none is named. The second listens and never answers: it is a window
     // all the same.
-    let silent_socket = dir.join(format!("{}.sock", u32::MAX));
+    let silent_socket = dir.path().join(format!("{}.sock", u32::MAX));
     let silent = std::os::unix::net::UnixListener::bind(&silent_socket).unwrap();
     let several = ctl(&["state"]).exited(1);
     assert_eq!(
@@ -1614,7 +1661,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     let (folder, name) = trace.rsplit_once('/').unwrap();
     Command::new(std::path::absolute(bin()).unwrap())
         .args(["ctl", "open", name])
-        .env(drive::socket::DIRECTORY_VARIABLE, &dir)
+        .env(drive::socket::DIRECTORY_VARIABLE, dir.path())
         .current_dir(folder)
         .output()
         .expect("binary runs")
@@ -1636,10 +1683,8 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     );
 
     // A picture of the window: the window hands it over, and this program writes the file.
-    let out = std::env::temp_dir().join(format!("rc-{pid}-shot"));
-    drop(std::fs::remove_dir_all(&out));
-    std::fs::create_dir(&out).unwrap();
-    let file = out.join("window.png");
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("window.png");
     let shot = ctl(&["shot", file.to_str().unwrap()]).exited(0);
     assert_eq!(
         stdout(&shot),
@@ -1648,7 +1693,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     assert_eq!(last_asked(), Request::Shot);
     assert_eq!(std::fs::read(&file).unwrap(), picture.png());
 
-    let other_file = out.join("again.png");
+    let other_file = out.path().join("again.png");
     let shot = ctl(&["--json", "shot", other_file.to_str().unwrap()]).exited(0);
     let said: serde_json::Value = serde_json::from_str(stdout(&shot).trim()).unwrap();
     assert_eq!(
@@ -1661,7 +1706,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     assert_eq!(std::fs::read(&other_file).unwrap(), picture.png());
 
     // A file that cannot be written is said, with its name, as what is not done is said.
-    let nowhere = out.join("no-such-folder").join("window.png");
+    let nowhere = out.path().join("no-such-folder").join("window.png");
     let not_written = format!(
         "the picture was not written to {}: ",
         nowhere.to_str().unwrap()
@@ -1679,7 +1724,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     assert!(why.starts_with(&not_written), "{why}");
 
     // A window that gives no picture: said as the window said it, and no file is written.
-    let none = out.join("none.png");
+    let none = out.path().join("none.png");
     let shot = ctl(&["shot", none.to_str().unwrap()]).exited(1);
     assert_eq!(stdout(&shot), "not done: the window is covered\n");
     assert!(!none.exists());
@@ -1696,7 +1741,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     // moved over it, not written into it: under a second name of its own, the file that was
     // there is as it was. Nothing is left beside the files.
     std::fs::write(&file, "what was there").unwrap();
-    let second_name = out.join("before.png");
+    let second_name = out.path().join("before.png");
     std::fs::hard_link(&file, &second_name).unwrap();
     let shot = ctl(&["shot", file.to_str().unwrap()]).exited(3);
     assert_eq!(
@@ -1718,13 +1763,12 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
             "refused": [refused],
         })
     );
-    let mut written: Vec<_> = std::fs::read_dir(&out)
+    let mut written: Vec<_> = std::fs::read_dir(out.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     written.sort();
     assert_eq!(written, ["again.png", "before.png", "window.png"]);
-    drop(std::fs::remove_dir_all(&out));
 
     let unknown = ctl(&["frobnicate"]).exited(2);
     assert!(
@@ -1755,10 +1799,10 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
 
     // With no window to ask, it says where it looked for one, and how to start one.
     drop(listening);
-    let no_window = drive::no_window(&dir);
+    let no_window = drive::no_window(dir.path());
     assert!(
         no_window.ends_with("Start one with: retrace --control [LOG | COMMAND ID]")
-            && no_window.contains(dir.to_str().unwrap()),
+            && no_window.contains(dir.path().to_str().unwrap()),
         "{no_window}"
     );
     let nobody = ctl(&["state"]).exited(1);
@@ -1770,7 +1814,6 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     let listed = ctl(&["windows"]).exited(0);
     assert_eq!(stdout(&listed), "");
     assert!(stderr(&listed).contains(&no_window), "{}", stderr(&listed));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// `--control` is for the window: with an output that opens none, it is a mistake.
@@ -1855,9 +1898,9 @@ fn build_printed(o: &Output, places: &[String]) -> (Option<i32>, String, String)
 #[test]
 fn no_cache_prints_what_the_converted_files_print_and_writes_nothing() {
     use retrace::ingest::testlog;
-    let d = ingest_dir("no-cache-equal");
+    let d = tempfile::tempdir().unwrap();
     let room = |name: &str| {
-        let room = d.join(name);
+        let room = d.path().join(name);
         std::fs::create_dir_all(&room).unwrap();
         room
     };
@@ -1983,17 +2026,16 @@ fn no_cache_prints_what_the_converted_files_print_and_writes_nothing() {
         let o = run_apart(&over, &[&log_arg, "--summary", way]);
         assert_eq!(o.status.code(), Some(0), "{way}: {}", stderr(&o));
     }
-    std::fs::remove_dir_all(&d).ok();
 }
 
 #[test]
 fn no_cache_prints_the_stamp_and_the_action_that_a_conversion_does() {
-    let d = ingest_dir("no-cache-stamp");
-    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
+    let d = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), true, true);
     let log_arg = log.display().to_string();
-    let out_flag = format!("--out={}", d.join("converted").display());
+    let out_flag = format!("--out={}", d.path().join("converted").display());
     let json = |args: &[&str]| {
-        let o = run_apart(&d, args);
+        let o = run_apart(d.path(), args);
         assert_eq!(o.status.code(), Some(0), "{args:?}: {}", stderr(&o));
         serde_json::from_str::<serde_json::Value>(&stdout(&o)).unwrap()
     };
@@ -2022,20 +2064,19 @@ fn no_cache_prints_the_stamp_and_the_action_that_a_conversion_does() {
     let once = json(&[&log_arg, "--json=action-detail", &action, "--no-cache"]);
     assert_eq!(once["action_detail"]["status"], "available", "{once}");
     assert_eq!(once["action_detail"], cached["action_detail"]);
-    std::fs::remove_dir_all(&d).ok();
 }
 
 #[test]
 fn no_cache_refuses_what_it_cannot_do_and_says_why() {
-    let d = ingest_dir("no-cache-refused");
-    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
+    let d = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::demo_log(d.path(), Some(1), true, true);
     let log_arg = log.display().to_string();
-    let out_flag = format!("--out={}", d.join("converted").display());
+    let out_flag = format!("--out={}", d.path().join("converted").display());
     let graph_flag = format!("--graph={}", fixture("smoke-graph.json"));
     let trace = fixture("smoke-trace.json");
     // made before the listing, so that the two listings can be held equal
-    run_apart(&d, &["--version"]);
-    let before: Vec<_> = std::fs::read_dir(&d)
+    run_apart(d.path(), &["--version"]);
+    let before: Vec<_> = std::fs::read_dir(d.path())
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
@@ -2065,29 +2106,33 @@ fn no_cache_refuses_what_it_cannot_do_and_says_why() {
             ],
             "--no-cache finds an action by its exact name (--action=<name>); action:N is a row number in a converted trace",
         ),
-        (
-            &["ingest", &log_arg, "--no-cache"],
-            "unknown option --no-cache (see 'retrace --help')",
-        ),
     ] {
-        let o = run_apart(&d, args);
+        let o = run_apart(d.path(), args);
         assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
         assert_eq!(stderr(&o).trim_end(), format!("retrace: {why}"), "{args:?}");
         assert_eq!(stdout(&o), "", "{args:?}");
     }
-    let after: Vec<_> = std::fs::read_dir(&d)
+    // `retrace ingest` writes files: it has no such option
+    let o = run_apart(d.path(), &["ingest", &log_arg, "--no-cache"]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("unexpected argument '--no-cache'"),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(stdout(&o), "");
+    let after: Vec<_> = std::fs::read_dir(d.path())
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
     assert_eq!(after, before, "a refusal converts nothing");
 
     // every one of them is in --help
-    let help = stdout(&run_apart(&d, &["--help"]));
+    let help = stdout(&run_apart(d.path(), &["--help"]));
     let said = help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         said.contains("Not with a trace JSON, --out, --graph or --action=action:N"),
         "{said}"
     );
     assert!(said.contains("For --json, --stats and --summary"), "{said}");
-    std::fs::remove_dir_all(&d).ok();
 }

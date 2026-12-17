@@ -711,8 +711,7 @@ mod tests {
 
     #[test]
     fn a_command_is_opened_by_the_trace_the_cache_holds_of_it() {
-        let dir = std::env::temp_dir().join(format!("retrace-cache-ui-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let trace = dir.join("aaaa-bbbb-trace.json");
         std::fs::write(&trace, "[]").unwrap();
         let view = popup_over(dir.clone());
@@ -731,14 +730,11 @@ mod tests {
             "a trace outside the cache is none of its commands"
         );
         assert_eq!(view.id_of(&dir.join("aaaa-bbbb-graph.json")), None);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_popup_that_stays_over_a_newly_opened_command_lists_the_cache_again() {
-        let dir =
-            std::env::temp_dir().join(format!("retrace-cache-ui-again-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let view = popup_over(dir.clone());
         assert!(view.working.is_none());
         let view = view.listing_again();
@@ -749,7 +745,6 @@ mod tests {
         assert_eq!(working.what, "Reading the cache\u{2026}");
         // the listing is waited for, so that nothing reads the directory once it is gone
         drop(working.done.recv_timeout(Duration::from_secs(30)));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

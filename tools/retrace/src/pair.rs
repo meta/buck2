@@ -389,7 +389,7 @@ mod tests {
     fn a_trace_refused_for_its_runs_is_a_refused_trace() {
         // Two runs. With no run asked for, or one the trace does not have, the trace is
         // refused as soon as it is read, and the graph beside it is not waited for.
-        let two_runs = crate::temp_path("pair-two-runs-trace.json");
+        let (two_runs, _scratch) = crate::scratch_path("pair-two-runs-trace.json");
         std::fs::write(
             &two_runs,
             concat!(
@@ -431,13 +431,12 @@ mod tests {
             assert_eq!((trace.acts.len(), run.as_deref()), (2, Some("r2")));
             assert!(read_graph.is_some());
         }
-        std::fs::remove_file(two_runs).expect("should remove the trace of two runs");
     }
 
     #[test]
     fn what_the_graph_says_of_its_dropped_lines_is_held_for_the_caller() {
         let trace_path = fixture("smoke-trace.json");
-        let torn = crate::temp_path("pair-torn-graph.jsonl");
+        let (torn, _scratch) = crate::scratch_path("pair-torn-graph.jsonl");
         let whole = std::fs::read_to_string(fixture("smoke-graph.jsonl"))
             .expect("should read the graph fixture");
         std::fs::write(&torn, format!("{whole}{{\"t\":\"torn")).expect("should write a torn graph");
@@ -481,6 +480,5 @@ mod tests {
             })
         );
         assert!(read_graph.graph.is_err());
-        std::fs::remove_file(torn).expect("should remove the torn graph");
     }
 }

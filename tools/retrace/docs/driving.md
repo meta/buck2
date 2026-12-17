@@ -305,9 +305,9 @@ the name of the file and the picture's width and height, and not the picture.
 The picture comes in the window's answer, as a PNG in one line of text. How
 long that line is goes by the window's size in points, whatever the screen,
 and by what the window shows. For a window of 1500 by 950 points it has been
-between 0.2 and 1.2 MB. At the very most it is about four and a half bytes
-for each point of the window: 6.4 MB for that window, and 37 MB for one of
-3840 by 2160 points. Nothing cuts it short, and the window and `retrace ctl`
+between 0.1 and 0.6 MB. At the very most it is about four bytes for each
+point of the window: 5.7 MB for that window, and 33 MB for one of 3840 by
+2160 points. Nothing cuts it short, and the window and `retrace ctl`
 each hold all of it in memory, a few times over, while it is handed over.
 
 `look` and `state` say more exactly what the window shows, and cost less to

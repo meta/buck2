@@ -18,20 +18,24 @@ path = "snapshots/tests/gui_snapshots.rs"
 [dependencies]
 allocative.workspace = true
 anyhow.workspace = true
+base64.workspace = true
 blake3.workspace = true
 buck2_cli_proto.workspace = true
 buck2_common.workspace = true
 buck2_data.workspace = true
 buck2_error.workspace = true
 buck2_event_log.workspace = true
+buck2_event_log_format.workspace = true
 buck2_fs.workspace = true
 buck2_wrapper_common.workspace = true
+clap.workspace = true
 dirs.workspace = true
 eframe = { version = "0.36.2", features = ["default_fonts", "wayland", "wgpu", "x11"], default-features = false }
 egui.workspace = true
 egui_extras = { version = "0.36.2", default-features = false }
 futures.workspace = true
 fxhash.workspace = true
+image.workspace = true
 jiff.workspace = true
 prost.workspace = true
 prost-types.workspace = true
@@ -45,6 +49,7 @@ toml.workspace = true
 
 [dev-dependencies]
 egui_kittest.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

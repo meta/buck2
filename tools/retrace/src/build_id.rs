@@ -404,8 +404,7 @@ mod tests {
     fn a_library_that_a_rebuild_replaced_is_not_read() {
         use std::os::unix::fs::MetadataExt as _;
 
-        let dir = std::env::temp_dir().join(format!("retrace-build-id-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let path = dir.join("libretrace.so");
         std::fs::write(&path, b"the build that is loaded").unwrap();
         // Held open, as a mapping holds a library, so that no other file is given its inode.
@@ -424,7 +423,6 @@ mod tests {
                 .ends_with("is not the file this code was loaded from"),
             "{refused}"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "macos")]

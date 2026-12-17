@@ -450,11 +450,10 @@ mod execution_tests {
 
     /// The actions of the demo log with the span `span` of one of its two actions (10, which
     /// has no stages, or 20, which has) recorded a second time, as a scan gives them.
-    fn scan_with_a_repeated_span(name: &str, span: u64) -> Scan {
+    fn scan_with_a_repeated_span(span: u64) -> Scan {
         use buck2_cli_proto::command_progress::Progress;
         use buck2_data::buck_event::Data;
-        let dir = crate::temp_path(name);
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let log = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
         crate::ingest::testlog::rewrite(&log, |records| {
             let of_the_span = |record: &buck2_cli_proto::CommandProgress, start: bool| {
@@ -468,13 +467,11 @@ mod execution_tests {
             let again = [records[start_at].clone(), records[end_at].clone()];
             records.splice(end_at + 1..end_at + 1, again);
         });
-        let scan = crate::ingest::testlog::runtime()
+        crate::ingest::testlog::runtime()
             .block_on(crate::ingest::scan::scan(
                 &crate::ingest::infer(&log).unwrap(),
             ))
-            .unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
-        scan
+            .unwrap()
     }
 
     #[test]
@@ -486,7 +483,7 @@ mod execution_tests {
             deps: (Vec<u64>, Vec<u128>, Vec<u64>),
         }
         for repeated in [10, 20] {
-            let mut scan = scan_with_a_repeated_span("emit-records", repeated);
+            let mut scan = scan_with_a_repeated_span(repeated);
             // what the rows and the graph are to be given, read off the scan as it is
             let mut met: FxHashMap<String, u32> = FxHashMap::default();
             let ordinals: Vec<u32> = scan
@@ -565,8 +562,7 @@ mod execution_tests {
 
     #[test]
     fn two_actions_of_one_span_both_get_its_stages_in_their_rows() {
-        let dir = crate::temp_path("emit-repeated-span-out");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let trace = Staged::beside(dir.join("trace.json"));
         for parallel in [
             None,
@@ -576,7 +572,7 @@ mod execution_tests {
                 chunk_bytes: 64,
             }),
         ] {
-            let scan = scan_with_a_repeated_span("emit-repeated-span", 20);
+            let scan = scan_with_a_repeated_span(20);
             emit_with_options(scan, &trace, None, false, parallel, None).unwrap();
             let rows: Vec<Value> = std::fs::read_to_string(&trace.write_to)
                 .unwrap()
@@ -601,7 +597,6 @@ mod execution_tests {
             );
             std::fs::remove_file(&trace.write_to).unwrap();
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The viewer says where an action ran from the name its kind is given here, so every
@@ -631,11 +626,7 @@ mod execution_tests {
     #[test]
     fn cache_stage_totals_recover_old_logs_and_round_trip_new_diagnostics() {
         for timings in [false, true] {
-            let dir = std::env::temp_dir().join(format!(
-                "retrace-cache-stages-{}-{timings}",
-                std::process::id()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
+            let (dir, _scratch) = crate::scratch_dir();
             let path = crate::ingest::testlog::cache_stage_log(&dir, timings);
             let compressed = crate::ingest::testlog::zstd_copy(&path, true);
             let log = crate::ingest::infer(&compressed).unwrap();
@@ -670,8 +661,7 @@ mod execution_tests {
 
     #[test]
     fn local_cache_union_outcomes_and_persisted_details_remain_distinct_from_remote() {
-        let dir = crate::temp_path("local-cache-stage-emit");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let path = crate::ingest::testlog::local_cache_stage_log(&dir);
         let log = crate::ingest::infer(&path).unwrap();
         let scan = crate::ingest::testlog::runtime()
@@ -712,7 +702,7 @@ mod execution_tests {
 
     #[test]
     fn a_fully_covered_local_cache_check_keeps_its_only_diagnostics() {
-        let (mut scan, _) = wait_fixture("local-only-full-coverage", WaitStateCase::RemoteRetry);
+        let mut scan = wait_fixture(WaitStateCase::RemoteRetry);
         scan.actions[0].ts = 100;
         scan.actions[0].execution_kind = 10;
         scan.actions[0].last = Default::default();
@@ -754,7 +744,7 @@ mod execution_tests {
 
     #[test]
     fn cas_artifact_phases_and_finalization_preserve_union_and_missingness() {
-        let (mut scan, _) = wait_fixture("cas-finalize", WaitStateCase::RemoteRetry);
+        let mut scan = wait_fixture(WaitStateCase::RemoteRetry);
         scan.actions[0].ts = 100;
         scan.actions[0].dur = 100;
         let mut cancelled = stage("CasArtifact.ExtendExpiration", 120, 30);
@@ -795,7 +785,7 @@ mod execution_tests {
 
     #[test]
     fn local_hash_source_preserves_raw_sum_without_double_counting_parent() {
-        let (mut scan, _) = wait_fixture("finalize-hash", WaitStateCase::RemoteRetry);
+        let mut scan = wait_fixture(WaitStateCase::RemoteRetry);
         let a = &mut scan.actions[0];
         a.ts = 100;
         a.dur = 100;
@@ -831,7 +821,7 @@ mod execution_tests {
 
     #[test]
     fn cache_and_prepare_totals_clip_union_and_keep_zero_and_cancellation() {
-        let (mut scan, _) = wait_fixture("cache-union", WaitStateCase::RemoteRetry);
+        let mut scan = wait_fixture(WaitStateCase::RemoteRetry);
         scan.actions[0].ts = 100;
         scan.actions[0].dur = 100;
         let mut cancelled = stage("CacheHit", 140, 100);
@@ -1002,12 +992,9 @@ mod execution_tests {
 
     #[test]
     fn upload_outcomes_are_sparse_raw_enums_and_independent_of_cache_hits() {
-        let (mut scan, _) = wait_fixture(
-            "upload-outcome",
-            WaitStateCase::LocalWinner {
-                download_end: false,
-            },
-        );
+        let mut scan = wait_fixture(WaitStateCase::LocalWinner {
+            download_end: false,
+        });
         // A client upload disposition must not create a cache-hit claim.
         assert!(fixture_args(&scan).get("cache").is_none());
         for (cache, dep_file) in [(0, 0), (6, 1), (1, 16), (i32::MAX, -1)] {
@@ -1030,12 +1017,9 @@ mod execution_tests {
 
     #[test]
     fn action_execution_evidence_emits_only_a_small_store_reference() {
-        let (mut scan, _) = wait_fixture(
-            "execution-reference",
-            WaitStateCase::LocalWinner {
-                download_end: false,
-            },
-        );
+        let mut scan = wait_fixture(WaitStateCase::LocalWinner {
+            download_end: false,
+        });
         let reference = crate::execution::DetailRef {
             offset: 512,
             len: 123,
@@ -1151,15 +1135,13 @@ mod execution_tests {
         );
     }
 
-    fn wait_fixture(name: &str, case: WaitStateCase) -> (Scan, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("retrace-wait-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn wait_fixture(case: WaitStateCase) -> Scan {
+        let (dir, _scratch) = crate::scratch_dir();
         let path = crate::ingest::testlog::wait_state_log(&dir, case);
         let log = crate::ingest::infer(&path).unwrap();
-        let scan = crate::ingest::testlog::runtime()
+        crate::ingest::testlog::runtime()
             .block_on(crate::ingest::scan::scan(&log))
-            .unwrap();
-        (scan, dir)
+            .unwrap()
     }
 
     fn fixture_args(scan: &Scan) -> Value {
@@ -1177,10 +1159,7 @@ mod execution_tests {
 
     #[test]
     fn recorded_preparation_attempts_and_local_environment_are_emitted() {
-        let (mut scan, _) = wait_fixture(
-            "recorded-extras",
-            WaitStateCase::LocalWinner { download_end: true },
-        );
+        let mut scan = wait_fixture(WaitStateCase::LocalWinner { download_end: true });
         let a = &mut scan.actions[0];
         a.prepare_us = Some(400);
         a.finish_us = Some(600);
@@ -1211,10 +1190,7 @@ mod execution_tests {
 
     #[test]
     fn cancelled_worker_download_is_observed_coverage_not_transfer_or_daemon_cpu() {
-        let (scan, _) = wait_fixture(
-            "cancelled",
-            WaitStateCase::LocalWinner { download_end: true },
-        );
+        let scan = wait_fixture(WaitStateCase::LocalWinner { download_end: true });
         assert!(scan.incomplete.is_none());
         assert_eq!(
             scan.actions[0].cmds.len(),
@@ -1271,12 +1247,9 @@ mod execution_tests {
 
     #[test]
     fn an_open_worker_state_is_not_synthetically_closed_at_action_end_or_eof() {
-        let (scan, _) = wait_fixture(
-            "open",
-            WaitStateCase::LocalWinner {
-                download_end: false,
-            },
-        );
+        let scan = wait_fixture(WaitStateCase::LocalWinner {
+            download_end: false,
+        });
         assert!(scan.incomplete.is_some());
         assert!(
             scan.stages[&10]
@@ -1306,7 +1279,7 @@ mod execution_tests {
 
     #[test]
     fn client_queue_excludes_prior_failed_worker_and_preserves_zero_or_absence() {
-        let (mut scan, _) = wait_fixture("retry", WaitStateCase::RemoteRetry);
+        let mut scan = wait_fixture(WaitStateCase::RemoteRetry);
         let args = fixture_args(&scan);
         assert_eq!(args["span_id"], 10);
         assert_eq!(
@@ -1360,7 +1333,7 @@ mod execution_tests {
 
     #[test]
     fn reused_worker_timings_stay_historical_while_current_state_observations_survive() {
-        let (mut scan, _) = wait_fixture("reused", WaitStateCase::RemoteRetry);
+        let mut scan = wait_fixture(WaitStateCase::RemoteRetry);
         let last = &mut scan.actions[0].last;
         last.reused = true;
         last.upload_us = Some(1_144_839);
@@ -1408,7 +1381,7 @@ mod execution_tests {
 
     #[test]
     fn worker_upload_is_not_reported_as_client_result_processing() {
-        let (mut scan, _) = wait_fixture("worker-upload-provenance", WaitStateCase::RemoteRetry);
+        let mut scan = wait_fixture(WaitStateCase::RemoteRetry);
         let observed = stage_union_us(
             &scan.stages[&10],
             scan.actions[0].ts,
@@ -1455,7 +1428,7 @@ mod execution_tests {
 
     #[test]
     fn malformed_upload_and_submit_totals_are_omitted_without_erasing_valid_fields() {
-        let (mut scan, _) = wait_fixture("malformed-counters", WaitStateCase::RemoteRetry);
+        let mut scan = wait_fixture(WaitStateCase::RemoteRetry);
         let mut stages = Vec::new();
         for value in [i64::MAX as u64, 1, 7] {
             let mut upload = stage("ReUpload", scan.actions[0].ts, 1);
@@ -1526,7 +1499,8 @@ mod execution_tests {
 
     #[test]
     fn a_trace_with_no_graph_carries_the_stamp_it_was_given() {
-        let (scan, dir) = wait_fixture("summary-capture", WaitStateCase::RemoteRetry);
+        let scan = wait_fixture(WaitStateCase::RemoteRetry);
+        let (dir, _scratch) = crate::scratch_dir();
         let trace = Staged::beside(dir.join("trace.json"));
         let summary = emit(scan, &trace, None, false).unwrap();
         let rows: Value = serde_json::from_slice(&std::fs::read(&trace.write_to).unwrap()).unwrap();
@@ -1536,7 +1510,7 @@ mod execution_tests {
 
     #[test]
     fn activity_and_action_identity_are_present_without_stages_or_commands() {
-        let (mut scan, _) = wait_fixture("empty-activity", WaitStateCase::RemoteRetry);
+        let mut scan = wait_fixture(WaitStateCase::RemoteRetry);
         scan.stages.get_mut(&10).unwrap().clear();
         scan.actions[0].cmds.clear();
         scan.actions[0].sid = u64::MAX;
@@ -1558,7 +1532,7 @@ mod execution_tests {
 
     #[test]
     fn final_command_timing_keeps_its_recorded_status_even_when_not_a_success() {
-        let (mut scan, _) = wait_fixture("final-status", WaitStateCase::RemoteRetry);
+        let mut scan = wait_fixture(WaitStateCase::RemoteRetry);
         scan.actions[0].cmds.insert(
             0,
             crate::ingest::scan::CmdRec {
@@ -4216,11 +4190,7 @@ mod parallel_emit_tests {
 
     #[test]
     fn resolved_graph_edges_are_unique_in_first_seen_order() {
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-graph-resolved-order-{}",
-            std::process::id(),
-        ));
-        std::fs::create_dir_all(&dir).expect("should create graph test directory");
+        let (dir, _scratch) = crate::scratch_dir();
         let by_sid = FxHashMap::from_iter([(10, 0), (11, 1)]);
         let key_to_idx = FxHashMap::from_iter([(100, 0)]);
         let ctx = GraphCtx {
@@ -4369,9 +4339,7 @@ mod parallel_emit_tests {
         // a hash table gives its entries depends on its hash and its size. None of that
         // may reach the file: the same entries, put into tables of another size in another
         // order, write the same bytes.
-        let dir =
-            std::env::temp_dir().join(format!("retrace-graph-table-order-{}", std::process::id(),));
-        std::fs::create_dir_all(&dir).expect("should create graph test directory");
+        let (dir, _scratch) = crate::scratch_dir();
         let actions = 40u64;
         let names: Vec<String> = (0..actions).map(|i| format!("action {i}")).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -4574,11 +4542,7 @@ mod parallel_emit_tests {
 
     #[test]
     fn cache_summary_totals_saturate_large_bytes_and_durations() {
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-cache-summary-overflow-{}",
-            std::process::id(),
-        ));
-        std::fs::create_dir_all(&dir).expect("should create summary test directory");
+        let (dir, _scratch) = crate::scratch_dir();
         let log =
             crate::ingest::infer(&crate::ingest::testlog::demo_log(&dir, Some(1), true, true))
                 .expect("fixture path should be recognized");
@@ -4882,11 +4846,7 @@ mod parallel_emit_tests {
 
     #[test]
     fn serial_and_parallel_full_pairs_keep_identical_capture_identity() {
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-production-emit-parity-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let log =
             crate::ingest::infer(&crate::ingest::testlog::demo_log(&dir, Some(1), true, true))
                 .unwrap();
@@ -4922,9 +4882,7 @@ mod parallel_emit_tests {
 
     #[test]
     fn parallel_trace_preserves_real_activity_phases_counters_and_capture_stamp() {
-        let dir =
-            std::env::temp_dir().join(format!("retrace-parallel-emit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let path = crate::ingest::testlog::wait_state_log(
             &dir,
             crate::ingest::testlog::WaitStateCase::LocalWinner { download_end: true },

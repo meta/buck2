@@ -493,12 +493,6 @@ mod tests {
     use crate::parse::LoadOpts;
     use crate::types::TraceSource;
 
-    fn scratch(name: &str) -> PathBuf {
-        let dir = crate::temp_path(name);
-        std::fs::create_dir_all(&dir).expect("should make a scratch directory");
-        dir
-    }
-
     /// The fixtures of `testlog.rs`: for each function there that writes a log, its name
     /// and the logs it was asked for here, each written into a directory of its own under
     /// `dir`.
@@ -691,7 +685,7 @@ mod tests {
             })
             .collect();
         assert!(written.len() >= 19, "found too few: {written:?}");
-        let dir = scratch("unwritten-every-fixture");
+        let (dir, _scratch) = crate::scratch_dir();
         let read: Vec<&str> = fixtures(&dir).into_iter().map(|(name, _)| name).collect();
         for name in &written {
             assert!(
@@ -699,7 +693,6 @@ mod tests {
                 "{name} writes a log that is not read both ways"
             );
         }
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     /// What a load gave, with what may differ between the two ways put aside.
@@ -917,7 +910,7 @@ mod tests {
 
     #[test]
     fn every_fixture_gives_the_same_build_in_one_pass_as_by_way_of_the_cache() {
-        let dir = scratch("unwritten-both-ways");
+        let (dir, _scratch) = crate::scratch_dir();
         let usual = LoadOpts::default();
         // every row a piece of its own, and no thread but the caller's
         let row_by_row = LoadOpts {
@@ -984,7 +977,6 @@ mod tests {
         // the fixtures are of both kinds, so both a build and a refusal were held equal
         assert!(loaded >= 40, "only {loaded} loaded");
         assert!(refused >= 2, "only {refused} were refused");
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     /// What the readers of a trace file make of `text`, and what one pass makes of the same
@@ -1044,7 +1036,7 @@ mod tests {
 
     #[test]
     fn rows_read_in_pieces_are_the_rows_that_the_file_of_them_gives() {
-        let dir = scratch("unwritten-pieces");
+        let (dir, _scratch) = crate::scratch_dir();
         let mut texts: Vec<(String, Vec<u8>)> = [
             "smoke-trace.json",
             "chain-trace.json",
@@ -1115,7 +1107,6 @@ mod tests {
             }
         }
         assert_eq!(out_of_range, 4, "the counters were refused each time");
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     /// The trace file that a conversion of `log` into a cache of its own writes.
@@ -1128,7 +1119,7 @@ mod tests {
 
     #[test]
     fn a_limit_on_input_that_refuses_the_converted_trace_refuses_the_rows_too() {
-        let dir = scratch("unwritten-limit");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::many_actions_log(&dir);
         let log_bytes = std::fs::metadata(&log).expect("should read the log").len();
         let trace_bytes = std::fs::metadata(converted_trace(&log, &dir))
@@ -1181,7 +1172,6 @@ mod tests {
             once.starts_with(&format!("{BUILD} is {log_bytes} bytes, over the")),
             "{once}"
         );
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     #[test]
@@ -1270,7 +1260,7 @@ mod tests {
 
     #[test]
     fn a_scratch_directory_is_this_processs_own_and_goes_with_all_that_is_in_it() {
-        let dir = scratch("unwritten-scratch");
+        let (dir, _scratch) = crate::scratch_dir();
         let first = Scratch::new_in(&dir).expect("should make a scratch directory");
         let second = Scratch::new_in(&dir).expect("should make another");
         assert_ne!(first.path, second.path, "no two are the same directory");
@@ -1307,7 +1297,6 @@ mod tests {
         assert!(other.join(Scratch::IN_USE).is_file());
         drop(second);
         assert!(!other.exists());
-        std::fs::remove_dir_all(dir).expect("should remove the directory");
     }
 
     #[test]
@@ -1326,7 +1315,7 @@ mod tests {
 
     #[test]
     fn what_a_killed_retrace_left_goes_with_the_next_download_and_a_living_ones_stays() {
-        let dir = scratch("unwritten-sweep");
+        let (dir, _scratch) = crate::scratch_dir();
         // a directory that a living retrace holds
         let living = Scratch::new_in(&dir).expect("should make a directory");
         // What a process that was killed leaves: its directory, the lock in it that nobody
@@ -1380,12 +1369,11 @@ mod tests {
         drop(living);
         assert!(!was.exists());
         drop(next);
-        std::fs::remove_dir_all(dir).expect("should remove the directory");
     }
 
     #[test]
     fn a_log_on_this_machine_is_read_where_it_is_and_called_what_it_was_named() {
-        let dir = scratch("unwritten-fetch");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&dir, Some(1), true, true);
         // named by a path that is not the log's own full path
         let named = dir
@@ -1395,13 +1383,12 @@ mod tests {
         assert_eq!(fetched.label, named.display().to_string());
         assert!(fetched.scratch.is_none(), "nothing was downloaded");
         assert!(fetch(&Source::Path(dir.join("no-such.pb.zst")), &dir, None).is_err());
-        std::fs::remove_dir_all(dir).expect("should remove the directory");
     }
 
     #[test]
     fn a_command_with_no_log_on_this_machine_is_fetched_as_a_conversion_fetches_it() {
         // a directory in no checkout: no command has a log here
-        let dir = scratch("unwritten-no-local-log");
+        let (dir, _scratch) = crate::scratch_dir();
         let fetches = || super::super::FETCHES.with(std::cell::Cell::get);
         let before = fetches();
         let error = fetch(&Source::TraceId(testlog::RUN_ID.to_owned()), &dir, None)
@@ -1413,6 +1400,5 @@ mod tests {
             format!("{error:#}").contains("a test fetches none"),
             "{error:#}"
         );
-        std::fs::remove_dir_all(dir).expect("should remove the directory");
     }
 }

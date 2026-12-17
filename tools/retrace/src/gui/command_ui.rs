@@ -1426,7 +1426,7 @@ mod tests {
 
     #[test]
     fn runless_rows_are_attributed_only_when_the_command_is_unambiguous() {
-        let path = crate::temp_path("command-ui-runless.json");
+        let (path, _scratch) = crate::scratch_path("command-ui-runless.json");
         std::fs::write(
             &path,
             "[\n{\"ph\":\"X\",\"name\":\"action\",\"ts\":100,\"dur\":20}\n]\n",
@@ -1445,6 +1445,5 @@ mod tests {
         let state = State::new(&tr, Some("a"));
         assert_eq!(state.actions, None);
         assert_eq!(state.unattributed_actions, 1);
-        std::fs::remove_file(path).unwrap();
     }
 }

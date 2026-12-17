@@ -2659,8 +2659,7 @@ mod tests {
 
     #[test]
     fn the_local_cache_popup_stays_open_over_a_command_that_is_opened() {
-        let dir = std::env::temp_dir().join(format!("retrace-open-cache-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let replaced = OpenState {
             cache: Some(super::super::cache_ui::CacheView::open(dir.clone())),
             cache_dir: Some(dir.clone()),
@@ -2683,7 +2682,6 @@ mod tests {
         let mut open = OpenState::default();
         open.inherit(Chooser::default(), None);
         assert!(open.cache.is_none());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -2722,10 +2720,9 @@ mod tests {
             Some(Request::Ingest(ingest::Source::Path(_), _))
         ));
 
-        let trace = crate::temp_path("typed-trace.json");
+        let (trace, _scratch) = crate::scratch_path("typed-trace.json");
         std::fs::write(&trace, b"{}").unwrap();
         let typed = typed_request(&trace.to_string_lossy(), &root());
-        std::fs::remove_file(&trace).unwrap();
         assert!(matches!(typed, Some(Request::Trace(path)) if path == trace));
 
         assert!(
@@ -2737,15 +2734,13 @@ mod tests {
 
     #[test]
     fn a_files_bare_name_is_a_word_to_search_for_before_it_is_a_file() {
-        let dir = crate::temp_path("bare-file-dir");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let file = dir.join("test");
         std::fs::write(&file, b"{}").unwrap();
         let by_path = typed_request(&file.to_string_lossy(), &root());
         let by_name = bare_file("test", &dir);
         let no_such_file = bare_file("build", &dir);
         let path_as_name = bare_file(&file.to_string_lossy(), &dir);
-        std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(
             matches!(by_path, Some(Request::Trace(path)) if path == file),
@@ -2875,8 +2870,7 @@ mod tests {
 
     #[test]
     fn a_listed_command_is_looked_for_in_the_checkout_it_ran_in_if_that_is_here() {
-        let here = crate::temp_path("ran-here");
-        std::fs::create_dir_all(&here).unwrap();
+        let (here, _scratch) = crate::scratch_dir();
         let window = Path::new("/the/checkout/of/the/window");
         let looked_in = |ran_in: &Path| {
             let opens = Opens::Elsewhere("an-id".to_owned(), ran_in.to_owned());
@@ -2897,7 +2891,6 @@ mod tests {
             Opens::Log(log.clone()).request(window),
             Request::Ingest(ingest::Source::Path(path), from) if path == log && from == window
         ));
-        std::fs::remove_dir_all(&here).unwrap();
     }
 
     #[test]
@@ -3287,11 +3280,9 @@ mod tests {
     /// of what a search finds; and its "i" says how many that is, and where it is set.
     #[test]
     fn the_list_asks_the_record_for_as_many_commands_as_it_is_told() {
-        let nowhere = crate::temp_path("no-checkout-to-list");
-        std::fs::create_dir_all(&nowhere).unwrap();
+        let (nowhere, _scratch) = crate::scratch_dir();
         let record: remote::Source = |_, _| Ok(remote::Found::default());
         let list = RecentList::read(&nowhere, Some(record), 250);
-        std::fs::remove_dir_all(&nowhere).unwrap();
         let mine = &list.elsewhere.as_ref().expect("the record is asked").mine;
         assert_eq!(
             mine.query,
@@ -3882,10 +3873,8 @@ mod tests {
 
     #[test]
     fn the_latest_tile_says_why_it_has_no_command() {
-        let nowhere = crate::temp_path("no-checkout-for-a-tile");
-        std::fs::create_dir_all(&nowhere).unwrap();
+        let (nowhere, _scratch) = crate::scratch_dir();
         let mut list = RecentList::read(&nowhere, None, config::BUILTIN_LISTED);
-        std::fs::remove_dir_all(&nowhere).unwrap();
         assert_eq!(no_latest(&list), NO_LATEST_HERE);
         // a record of commands can still answer with commands to list
         list.elsewhere = with_commands_from_elsewhere().elsewhere;
@@ -3956,7 +3945,6 @@ mod tests {
 
     /// The files of a directory made for a test of what a picked file opens as.
     fn picked_files(dir: &Path) -> impl Fn(&str, &[u8]) -> PathBuf {
-        std::fs::create_dir_all(dir).unwrap();
         let dir = dir.to_owned();
         move |name, contents| {
             let file = dir.join(name);
@@ -3967,7 +3955,7 @@ mod tests {
 
     #[test]
     fn a_picked_dependency_graph_opens_the_trace_beside_it() {
-        let dir = crate::temp_path("picked-graph");
+        let (dir, _scratch) = crate::scratch_dir();
         let file = picked_files(&dir);
         let trace = file("x-trace.json", b"[\n]\n");
         let opens = |picked: PathBuf| match picked_request(picked, &root()) {
@@ -3981,12 +3969,11 @@ mod tests {
         // a graph with no trace beside it is not a trace itself
         let alone = file("y-graph.json", b"{\"graph\": {}}");
         assert_eq!(opens(alone.clone()), Err(alone));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_picked_file_that_is_neither_a_log_nor_a_trace_is_not_opened() {
-        let dir = crate::temp_path("picked-neither");
+        let (dir, _scratch) = crate::scratch_dir();
         let file = picked_files(&dir);
         let opens = |picked: &Path| picked_request(picked.to_owned(), &root()).is_ok();
         for (name, contents) in [
@@ -4008,12 +3995,11 @@ mod tests {
             said,
             "notes.txt is neither an event log nor a retrace trace."
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_file_picked_in_the_popups_dialog_that_is_neither_is_said_and_not_opened() {
-        let dir = crate::temp_path("picked-in-the-popup");
+        let (dir, _scratch) = crate::scratch_dir();
         let notes = picked_files(&dir)("notes.txt", b"a list of things to do\n");
         let mut chooser = Chooser::default();
         let mut picks = |picked: Option<PathBuf>| {
@@ -4034,7 +4020,6 @@ mod tests {
         assert_eq!(picks(Some(notes)), (None, Some(said.to_owned())));
         // it stands until a dialog next ends, here with nothing picked
         assert_eq!(picks(None), (None, None));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -4176,10 +4161,8 @@ mod tests {
 
     #[test]
     fn outside_a_checkout_the_list_says_what_to_do_instead() {
-        let nowhere = crate::temp_path("not-a-checkout");
-        std::fs::create_dir_all(&nowhere).unwrap();
+        let (nowhere, _scratch) = crate::scratch_dir();
         let list = RecentList::read(&nowhere, None, config::BUILTIN_LISTED);
-        std::fs::remove_dir_all(&nowhere).unwrap();
         assert_eq!(list.logs.err().as_deref(), Some(NO_CHECKOUT));
     }
 
@@ -4189,7 +4172,7 @@ mod tests {
     fn a_list_that_is_read_in_a_programs_hands_asks_no_record() {
         use crate::gui::driver::Driver;
 
-        let nowhere = crate::temp_path("no-checkout-here");
+        let (nowhere, _scratch) = crate::scratch_path("no-checkout-here");
         let record: remote::Source = |_, _| Ok(remote::Found::default());
         let ctx = egui::Context::default();
         let driver = Driver::holding(&ctx);
@@ -4215,7 +4198,7 @@ mod tests {
     fn a_list_that_is_forgotten_in_a_programs_hands_is_read_again_without_the_record() {
         use crate::gui::driver::Driver;
 
-        let nowhere = crate::temp_path("forgotten-here");
+        let (nowhere, _scratch) = crate::scratch_path("forgotten-here");
         let record: remote::Source = |_, _| Ok(remote::Found::default());
         let ctx = egui::Context::default();
         let mut chooser = Chooser {
@@ -4287,7 +4270,7 @@ mod tests {
         use crate::gui::prefs_ui::Applied;
         use crate::prefs::Prefs;
 
-        let nowhere = crate::temp_path("saved-number-here");
+        let (nowhere, _scratch) = crate::scratch_path("saved-number-here");
         let record: remote::Source = |_, _| Ok(remote::Found::default());
         let ctx = egui::Context::default();
         let mut chooser = Chooser::default().asking(record);
@@ -4414,7 +4397,7 @@ mod tests {
     /// this machine and has logs.
     #[test]
     fn the_file_dialog_starts_in_the_log_directory_of_a_checkout() {
-        let base = crate::temp_path("dialog-start");
+        let (base, _scratch) = crate::scratch_dir();
         let [here, other, unbuilt, outside] =
             ["here", "other", "unbuilt", "outside"].map(|name| base.join(name));
         for built in [&here, &other] {
@@ -4456,7 +4439,6 @@ mod tests {
             None
         );
         assert_eq!(dialog_start(&outside, []), None);
-        std::fs::remove_dir_all(&base).unwrap();
     }
 
     /// The checkouts of the asker's own commands are told the newest command's first, as the
@@ -4507,7 +4489,7 @@ mod tests {
 
     #[test]
     fn the_empty_window_lists_the_checkouts_logs_and_opens_nothing_unasked() {
-        let checkout = crate::temp_path("empty-window-checkout");
+        let (checkout, _scratch) = crate::scratch_dir();
         let logs = checkout.join("buck-out/v2/log");
         std::fs::create_dir_all(&logs).unwrap();
         ingest::testlog::checkout(&checkout);
@@ -4525,7 +4507,6 @@ mod tests {
             req = empty_screen(&mut chooser, None, &checkout, ui);
         });
         out.textures_delta.clear();
-        std::fs::remove_dir_all(&checkout).unwrap();
 
         assert!(req.is_none(), "drawing the window must not open anything");
         let Some(RecentList {
@@ -4542,7 +4523,7 @@ mod tests {
     /// keeps them at the top of the checkout, and not in the cell.
     #[test]
     fn a_window_started_in_a_cell_lists_the_logs_of_its_checkout() {
-        let checkout = crate::temp_path("cell-window-checkout");
+        let (checkout, _scratch) = crate::scratch_dir();
         let logs = checkout.join("buck-out/v2/log");
         let started_in = checkout.join("cell/some/where");
         std::fs::create_dir_all(&logs).unwrap();
@@ -4553,7 +4534,6 @@ mod tests {
         std::fs::write(logs.join(name), b"").unwrap();
 
         let list = RecentList::read(&started_in, None, 10);
-        std::fs::remove_dir_all(&checkout).unwrap();
         assert_eq!(list.checkout.as_deref(), Some(checkout.as_path()));
         let listed: Vec<PathBuf> = list
             .logs
@@ -4662,7 +4642,7 @@ mod tests {
 
     #[test]
     fn a_row_fills_in_as_its_log_is_read() {
-        let checkout = crate::temp_path("recent-logs-read");
+        let (checkout, _scratch) = crate::scratch_dir();
         let logs = checkout.join("buck-out/v2/log");
         std::fs::create_dir_all(&logs).unwrap();
         ingest::testlog::checkout(&checkout);
@@ -4695,7 +4675,6 @@ mod tests {
             list.poll(&ctx);
             std::thread::yield_now();
         }
-        std::fs::remove_dir_all(&checkout).unwrap();
 
         let rows = list.rows("", &Clock::system(), Sort::default());
         let read = |command: &str| -> [String; 4] {

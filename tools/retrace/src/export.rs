@@ -497,34 +497,18 @@ pub fn export(
             "Not applicable: this command recorded no completed actions. Use command-profile for recorded lifecycle, loading, analysis and resource evidence.".to_owned(),
         ]));
     }
-    let failed = f
-        .sel
-        .iter()
-        .filter(|&&e| f.act(e).flags & F_FAILED != 0)
-        .count();
-    let hits = f
-        .sel
-        .iter()
-        .filter(|&&e| f.act(e).flags & F_CACHE_HIT != 0)
-        .count();
-    let start = f.sel.iter().map(|&e| f.act(e).ts).min();
-    let end = f
-        .sel
-        .iter()
-        .map(|&e| f.act(e).ts.saturating_add(f.dur(e)))
-        .max();
-    let span = start.zip(end).map_or(0, |(a, b)| b.saturating_sub(a));
+    let selected = f.tr.selected_summary(f.run.as_deref());
     out.insert(
         "trace".into(),
         json!({
             "path": tr.path,
             "actions": nsel,
             "file_layout_lanes": tr.lanes.len(),
-            "span_us": span,
+            "span_us": selected.span_us,
             "t0_abs_us": tr.run_origin_us(run),
             "timestamp_clock": "client epoch microseconds; executor timestamps are separately labelled",
-            "failed": failed,
-            "cache_hits": hits,
+            "failed": selected.failed,
+            "cache_hits": selected.cache_hits,
             "run": f.run,
             "outcome": sel_run.map(|r| r.outcome.as_str()),
             // which conversion this is, as the trace's header has it
@@ -1885,7 +1869,7 @@ mod tests {
     }
 
     fn trace_rows(rows: &[Value]) -> (Trace, analyses::Extras) {
-        let path = crate::temp_path("export-review-trace.json");
+        let (path, _scratch) = crate::scratch_path("export-review-trace.json");
         let body = rows
             .iter()
             .map(Value::to_string)
@@ -1894,7 +1878,6 @@ mod tests {
         std::fs::write(&path, format!("[\n{body}\n]\n")).unwrap();
         let tr = crate::parse::parse(path.to_str().unwrap()).unwrap();
         let x = analyses::load_extras(&tr);
-        std::fs::remove_file(path).unwrap();
         (tr, x)
     }
 
@@ -2020,7 +2003,7 @@ mod tests {
             &f,
             None,
             None,
-            &["upload".into()],
+            &["upload".into(), "findings".into()],
             20,
             &TopicArgs::default(),
         );
@@ -2031,6 +2014,39 @@ mod tests {
             "{data}"
         );
         assert_eq!(data["uploads_beside_local_attempt_truncated"], false);
+        let findings = value["findings"]["data"]["findings"].as_array().unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f["class"] == "local_race_upload_wait"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn the_header_and_the_overview_count_the_failures_and_cache_hits_of_the_selected_run() {
+        let mut tr = crate::parse::parse(&fixture("smoke-trace.json")).unwrap();
+        // one failure more: the fixture has one failure and one cache hit
+        let y = tr.names.iter().position(|n| n == "y (rustc emit)").unwrap();
+        for act in tr.acts.iter_mut().filter(|a| a.name as usize == y) {
+            act.flags |= F_FAILED;
+        }
+        let x = analyses::load_extras(&tr);
+        let f = Facts::for_run(&tr, &x, None).unwrap();
+        let value = export(
+            &tr,
+            &f,
+            None,
+            None,
+            &["overview".into()],
+            10,
+            &TopicArgs::default(),
+        );
+        assert_eq!(value["trace"]["failed"], 2);
+        assert_eq!(value["trace"]["cache_hits"], 1);
+        assert_eq!(value["trace"]["span_us"], 900);
+        let overview = value["overview"]["data"].to_string();
+        assert!(overview.contains("; 2 failed action(s)"), "{overview}");
     }
 
     #[test]
@@ -2157,7 +2173,7 @@ mod tests {
     #[test]
     fn action_detail_qualifies_legacy_data_and_refuses_ambiguity_large_or_changed_records() {
         let t = fixture("smoke-trace.json");
-        let path = crate::temp_path("action-detail-generation.json");
+        let (path, _scratch) = crate::scratch_path("action-detail-generation.json");
         std::fs::write(&path, std::fs::read(&t).unwrap()).unwrap();
         let mut tr = crate::parse::parse(path.to_str().unwrap()).unwrap();
         let x = analyses::Extras::default();
@@ -2207,7 +2223,6 @@ mod tests {
         tr.acts[i].len = saved_len;
         std::fs::write(&path, "changed generation").unwrap();
         assert_eq!(get(&tr, Some(&query))["action_detail"]["status"], "refused");
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -2696,8 +2711,8 @@ mod tests {
 
     #[test]
     fn action_only_run_does_not_inherit_another_runs_metadata() {
-        let trace_path = crate::temp_path("mixed-run-export-trace.json");
-        let graph_path = crate::temp_path("mixed-run-export-graph.json");
+        let (trace_path, _scratch) = crate::scratch_path("mixed-run-export-trace.json");
+        let (graph_path, _graph_scratch) = crate::scratch_path("mixed-run-export-graph.json");
         std::fs::write(&trace_path, concat!(
             "[\n",
             r#"{"ph":"M","cat":"run","name":"run_start","ts":100,"args":{"run":"A"}},"#, "\n",
@@ -2730,8 +2745,6 @@ mod tests {
         assert!(value["trace"]["outcome"].is_null());
         assert_eq!(value["command_profile"]["status"], "refused");
         assert_eq!(value["critical_path"]["data"]["cp_us"], 20);
-        std::fs::remove_file(trace_path).unwrap();
-        std::fs::remove_file(graph_path).unwrap();
     }
     #[test]
     fn cascade_export_is_a_sequential_replay_with_action_identity() {
@@ -2953,7 +2966,7 @@ mod tests {
 
     #[test]
     fn a_known_incomplete_capture_makes_trace_only_topics_partial() {
-        let p = crate::temp_path("export-incomplete.json");
+        let (p, _scratch) = crate::scratch_path("export-incomplete.json");
         std::fs::write(
             &p,
             concat!(
@@ -2979,7 +2992,6 @@ mod tests {
                 "nothing declared"
             );
         }
-        std::fs::remove_file(&p).ok();
 
         // a trace from before the record existed keeps every status
         {

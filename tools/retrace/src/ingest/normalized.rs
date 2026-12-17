@@ -14,14 +14,10 @@
 //! here. Serial readers and decoder workers produce the same projections.
 //! Only the ordered reducer decides whether a start/end pair is retained.
 //!
-//! Retained heap accounting includes actual vector/string capacities. During
-//! projection a raw protobuf and its normalized result can coexist: this is
-//! additional per-worker transient memory, not covered by the retained chunk
-//! charge. Accepted oversized records remain accepted. Moving owned vectors
-//! avoids copies but can retain more spare capacity than the old clone.
-
-use std::mem::needs_drop;
-use std::mem::size_of;
+//! During projection a raw protobuf and its normalized result can coexist:
+//! this is additional per-worker transient memory. Accepted oversized records
+//! remain accepted. Moving owned vectors avoids copies but can retain more
+//! spare capacity than the old clone.
 
 use allocative::Allocative;
 use buck2_event_log::stream_value::StreamValue;
@@ -558,176 +554,6 @@ fn project_attempt(
     }
 }
 
-fn strings_heap(values: &[String], capacity: usize) -> usize {
-    capacity.saturating_mul(size_of::<String>()).saturating_add(
-        values
-            .iter()
-            .map(String::capacity)
-            .fold(0usize, usize::saturating_add),
-    )
-}
-
-#[inline]
-fn scalar<T>(_: &T) {
-    const { assert!(!needs_drop::<T>()) };
-}
-
-fn last_heap(last: &LastCmd) -> usize {
-    let LastCmd {
-        signed_exit_code,
-        exec_us,
-        reused,
-        queue_us,
-        input_fetch_us,
-        upload_us,
-        worker_wall_us,
-        worker_bytes_in,
-        worker_bytes_out,
-        attempts,
-        final_queue_us,
-        hashing_us,
-        hashing_local_outputs,
-        mem_peak,
-        cpu_us,
-        cpu_user_us,
-        cpu_sys_us,
-        elastic,
-        remote,
-        remote_queue_us,
-        argv,
-        local_digest,
-        cwd,
-        env_rule,
-    } = last;
-    macro_rules! scalars { ($($value:ident),* $(,)?) => { $(scalar($value);)* }; }
-    scalars!(
-        signed_exit_code,
-        exec_us,
-        reused,
-        queue_us,
-        input_fetch_us,
-        upload_us,
-        worker_wall_us,
-        worker_bytes_in,
-        worker_bytes_out,
-        attempts,
-        final_queue_us,
-        hashing_us,
-        hashing_local_outputs,
-        mem_peak,
-        cpu_us,
-        cpu_user_us,
-        cpu_sys_us,
-        elastic,
-        remote,
-        remote_queue_us,
-        env_rule
-    );
-    argv.as_ref()
-        .map_or(0, |argv| strings_heap(argv, argv.capacity()))
-        .saturating_add(local_digest.as_ref().map_or(0, String::capacity))
-        .saturating_add(cwd.as_ref().map_or(0, String::capacity))
-}
-
-impl Record {
-    fn fast_heap_bytes(&self) -> usize {
-        match self {
-            Self::Raw(value) => super::heap_size::value_heap_bytes(value),
-            Self::Start(start) => {
-                let Start {
-                    sid,
-                    parent,
-                    ts,
-                    full_target,
-                    short_at,
-                    cfg,
-                    category,
-                    key_hash,
-                    kind,
-                } = start.as_ref();
-                scalar(sid);
-                scalar(parent);
-                scalar(ts);
-                scalar(short_at);
-                scalar(key_hash);
-                scalar(kind);
-                size_of::<Start>()
-                    .saturating_add(full_target.capacity())
-                    .saturating_add(cfg.capacity())
-                    .saturating_add(category.capacity())
-            }
-            Self::End(end) => {
-                let End {
-                    sid,
-                    key_hash,
-                    dur,
-                    failed,
-                    error_kind,
-                    execution_kind,
-                    cache_upload_result,
-                    dep_file_cache_upload_result,
-                    wall_time_us,
-                    prepare_us,
-                    finish_us,
-                    output_size,
-                    input_files_bytes,
-                    invalidated,
-                    hostname,
-                    cmds,
-                    reports,
-                    last,
-                    digest,
-                    dep_span_ids,
-                    dep_action_keys,
-                    dep_tset_ids,
-                } = end.as_ref();
-                scalar(sid);
-                scalar(key_hash);
-                scalar(dur);
-                scalar(failed);
-                scalar(error_kind);
-                scalar(execution_kind);
-                scalar(cache_upload_result);
-                scalar(dep_file_cache_upload_result);
-                scalar(wall_time_us);
-                scalar(prepare_us);
-                scalar(finish_us);
-                scalar(output_size);
-                scalar(input_files_bytes);
-                scalar(invalidated);
-                const { assert!(!needs_drop::<CmdRec>()) };
-                size_of::<End>()
-                    .saturating_add(hostname.as_ref().map_or(0, String::capacity))
-                    .saturating_add(digest.as_ref().map_or(0, String::capacity))
-                    .saturating_add(cmds.capacity().saturating_mul(size_of::<CmdRec>()))
-                    .saturating_add(allocative::size_of_unique_allocated_data(reports))
-                    .saturating_add(last_heap(last))
-                    .saturating_add(dep_span_ids.capacity().saturating_mul(size_of::<u64>()))
-                    .saturating_add(dep_action_keys.capacity().saturating_mul(size_of::<u128>()))
-                    .saturating_add(dep_tset_ids.capacity().saturating_mul(size_of::<u64>()))
-            }
-        }
-    }
-
-    pub fn heap_bytes(&self, mode: super::HeapMode) -> usize {
-        match mode {
-            #[cfg(test)]
-            super::HeapMode::Reference => allocative::size_of_unique_allocated_data(self),
-            super::HeapMode::Fast => self.fast_heap_bytes(),
-            #[cfg(test)]
-            super::HeapMode::Verify => {
-                let fast = self.fast_heap_bytes();
-                assert_eq!(
-                    fast,
-                    allocative::size_of_unique_allocated_data(self),
-                    "normalized retained heap accounting differs"
-                );
-                fast
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::scan::reference_action;
@@ -932,42 +758,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pending_detail_heap_includes_spare_capacities_and_large_output() {
-        let mut text = String::with_capacity(16_384);
-        text.push_str("retained output");
-        let mut report = project_attempt(Default::default(), false);
-        report.stdout = Some(text);
-        let mut argv = Vec::with_capacity(19);
-        let mut arg = String::with_capacity(137);
-        arg.push_str("tool");
-        argv.push(arg);
-        let mut env = Vec::with_capacity(29);
-        env.push((String::with_capacity(31), String::with_capacity(127)));
-        report.report.command = Some(execution::Command {
-            argv,
-            env,
-            fallback_exe: vec!["exe".to_owned()],
-        });
-        report.report.stderr.note = Some(String::with_capacity(89));
-        let mut end = project_end(1, 2, Box::default());
-        end.reports = Vec::with_capacity(7);
-        end.reports.push(report);
-        end.last.local_digest = Some(String::with_capacity(113));
-        Record::End(Box::new(end)).heap_bytes(super::super::HeapMode::Verify);
-    }
-
     fn verify_start(start: buck2_data::ActionExecutionStart) {
         let (reference, cfg, category) = reference_action(17, 10, 20, &start, &Default::default());
         let normalized = project_start(17, 999, 10, start);
         assert_eq!(normalized.cfg, cfg);
         assert_eq!(normalized.category, category);
-        let record = Record::Start(Box::new(normalized));
-        record.heap_bytes(super::super::HeapMode::Verify);
-        let Record::Start(start) = record else {
-            unreachable!()
-        };
-        let actual = project_end(17, 20, Box::default()).into_action(*start, 0, 0);
+        let actual = project_end(17, 20, Box::default()).into_action(normalized, 0, 0);
         assert_eq!(actual, reference);
     }
 
@@ -1025,12 +821,11 @@ mod tests {
                 let decoded =
                     Box::new(buck2_data::ActionExecutionEnd::decode(bytes.as_slice()).unwrap());
                 let (reference, ..) = reference_action(8, 3, 7, &Default::default(), &decoded);
-                let record = Record::End(Box::new(project_end(8, 7, decoded)));
-                record.heap_bytes(super::super::HeapMode::Verify);
-                let Record::End(end) = record else {
-                    unreachable!()
-                };
-                let action = end.into_action(project_start(8, 0, 3, Default::default()), 0, 0);
+                let action = project_end(8, 7, decoded).into_action(
+                    project_start(8, 0, 3, Default::default()),
+                    0,
+                    0,
+                );
                 assert_eq!(action.cache_upload_result, cache);
                 assert_eq!(action.dep_file_cache_upload_result, dep_file);
                 assert_eq!(action, reference);
@@ -1103,12 +898,7 @@ mod tests {
         assert_eq!(projected.dep_span_ids.as_ptr(), spans_pointer);
         assert_eq!(projected.dep_tset_ids.as_ptr(), tsets_pointer);
         assert!(projected.has_deps());
-        let record = Record::End(Box::new(projected));
-        record.heap_bytes(super::super::HeapMode::Verify);
-        let Record::End(end) = record else {
-            unreachable!()
-        };
-        let action = end.into_action(project_start(8, 0, 3, Default::default()), 0, 0);
+        let action = projected.into_action(project_start(8, 0, 3, Default::default()), 0, 0);
         assert_eq!(action, reference);
         assert_eq!(
             (
@@ -1237,12 +1027,11 @@ mod tests {
                     ..Default::default()
                 });
                 let (reference, ..) = reference_action(3, 5, 7, &Default::default(), &end);
-                let projected = Record::End(Box::new(project_end(3, 7, end)));
-                projected.heap_bytes(super::super::HeapMode::Verify);
-                let Record::End(end) = projected else {
-                    unreachable!()
-                };
-                let action = end.into_action(project_start(3, 0, 5, Default::default()), 0, 0);
+                let action = project_end(3, 7, end).into_action(
+                    project_start(3, 0, 5, Default::default()),
+                    0,
+                    0,
+                );
                 assert_eq!(action, reference);
                 if retried {
                     assert_eq!(
@@ -1350,9 +1139,7 @@ mod tests {
             })),
         ] {
             let expected = serde_json::to_value(&value).unwrap();
-            let record = project(value);
-            record.heap_bytes(super::super::HeapMode::Verify);
-            let Record::Raw(value) = record else {
+            let Record::Raw(value) = project(value) else {
                 panic!("unconsumed marker was normalized")
             };
             assert_eq!(serde_json::to_value(value).unwrap(), expected);

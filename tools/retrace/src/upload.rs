@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn uploads_that_waited_beside_a_local_attempt_are_listed_and_found() {
-        let path = crate::temp_path("upload-local-race-trace.json");
+        let (path, _scratch) = crate::scratch_path("upload-local-race-trace.json");
         let row = |name: &str, gather: i64, cancelled: &str| {
             format!(
                 r#"{{"ph":"X","cat":"recipe","name":"{name}","ts":100,"dur":90000000,"args":{{"run":"r","stages":{{"input_upload_us":71000000}},"re":{{"iu_materialize_us":{gather},"iu_digests_queried":1,"cancelled_stages":[{cancelled}]}}}}}}"#
@@ -220,12 +220,11 @@ mod tests {
             .find(|r| r.class == "local_race_upload_wait")
             .expect("a finding for the raced upload");
         assert_eq!((row.cost_us, row.estimate), (69_000_000, "bound"));
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn parsed_upload_coverage_zeros_and_maxima_use_one_population() {
-        let path = crate::temp_path("upload-coverage-trace.json");
+        let (path, _scratch) = crate::scratch_path("upload-coverage-trace.json");
         std::fs::write(&path, concat!(
             "[\n",
             r#"{"ph":"X","cat":"recipe","name":"other","ts":0,"dur":100,"args":{"run":"old"}},"#,"\n",
@@ -252,7 +251,6 @@ mod tests {
             (0, 1, 1)
         );
         assert_eq!(report.subs[3].max_ev, None);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

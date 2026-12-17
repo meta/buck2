@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn changed_graph_is_reloaded_at_adoption_and_drop_cancels() {
-        let path = crate::temp_path("preload-graph.json");
+        let (path, _scratch) = crate::scratch_path("preload-graph.json");
         let p = path.to_str().unwrap().to_owned();
         std::fs::write(&path, body("old")).unwrap();
         let before = FileIdentity::read(&p).unwrap();
@@ -379,12 +379,11 @@ mod tests {
         .unwrap();
         drop(pending);
         wait.recv_timeout(Duration::from_secs(60)).unwrap();
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn absent_preload_keeps_late_sibling_discovery_and_parse_error() {
-        let path = crate::temp_path("preload-trace.json");
+        let (path, _scratch) = crate::scratch_path("preload-trace.json");
         std::fs::write(
             &path,
             "[\n{\"ph\":\"X\",\"name\":\"a\",\"ts\":0,\"dur\":1}\n]\n",
@@ -419,13 +418,11 @@ mod tests {
             true,
         );
         assert!(result.is_err());
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_file(graph_path).unwrap();
     }
 
     #[test]
     fn unchanged_speculative_error_is_not_read_again_on_adoption() {
-        let path = crate::temp_path("preload-retry-graph.json");
+        let (path, _scratch) = crate::scratch_path("preload-retry-graph.json");
         let p = path.to_str().unwrap();
         std::fs::write(&path, body("current")).unwrap();
         let pending = PreloadedGraph::start_owned(
@@ -445,7 +442,6 @@ mod tests {
             panic!("unchanged speculative refusal was discarded")
         };
         assert!(error.to_string().contains("speculative failure"));
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -505,7 +501,7 @@ mod tests {
             crate::testdata("review-trace.json"),
             crate::testdata("review-mismatched-run-graph.jsonl"),
         );
-        let path = crate::temp_path("preload-pair-trace.json");
+        let (path, _scratch) = crate::scratch_path("preload-pair-trace.json");
         let graph_path = path.with_file_name(
             path.file_name()
                 .unwrap()
@@ -538,14 +534,12 @@ mod tests {
             }
             assert_eq!(outcomes[0], outcomes[1]);
         }
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_file(graph_path).unwrap();
     }
 
     #[test]
     fn serial_and_preloaded_graphs_honor_the_requested_input_cap() {
-        let trace_path = crate::temp_path("graph-cap-trace.json");
-        let graph_path = crate::temp_path("graph-cap-graph.jsonl");
+        let (trace_path, _scratch) = crate::scratch_path("graph-cap-trace.json");
+        let (graph_path, _graph_scratch) = crate::scratch_path("graph-cap-graph.jsonl");
         let trace = "[\n{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a\",\"ts\":0,\"dur\":1}\n]\n";
         let graph = format!("{}{}\n", body("a"), " ".repeat(512));
         const CAP: u64 = 256;
@@ -579,13 +573,11 @@ mod tests {
                 }
             }
         }
-        std::fs::remove_file(trace_path).expect("should remove test trace");
-        std::fs::remove_file(graph_path).expect("should remove test graph");
     }
 
     #[test]
     fn graph_generation_reload_keeps_the_requested_input_cap() {
-        let path = crate::temp_path("generation-graph-cap.jsonl");
+        let (path, _scratch) = crate::scratch_path("generation-graph-cap.jsonl");
         let p = path
             .to_str()
             .expect("should have a UTF-8 test path")
@@ -621,7 +613,6 @@ mod tests {
             panic!("replacement graph must retain the caller's cap");
         };
         assert!(error.to_string().contains("256 byte input cap"), "{error}");
-        std::fs::remove_file(path).expect("should remove test graph");
     }
 
     #[test]

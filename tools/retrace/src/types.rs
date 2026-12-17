@@ -1153,6 +1153,9 @@ impl Trace {
             .unwrap_or(self.t0_abs)
     }
 
+    /// The selected run's actions in figures: how many, how many failed or were cache hits,
+    /// the lanes they sit on and the time from the first start to the last end. The summary
+    /// line, the overview and the header of `--json` all take them from here.
     pub fn selected_summary(&self, run: Option<&str>) -> SelectedSummary {
         let mut summary = SelectedSummary::default();
         let mut last_lane = None;

@@ -2822,7 +2822,6 @@ mod execution_tests {
     }
 
     fn fixture_log(dir: &std::path::Path, broken: bool) -> EventLogPathBuf {
-        std::fs::create_dir_all(dir).unwrap();
         let mut bytes = buck2_data::Invocation {
             trace_id: Some(crate::ingest::testlog::RUN_ID.to_owned()),
             start_time: Some(testlog::ts(0)),
@@ -2855,10 +2854,7 @@ mod execution_tests {
 
     #[test]
     fn serial_and_worker_details_are_identical_lazy_and_report_complete() {
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-execution-ingest-parity-{}",
-            std::process::id()
-        ));
+        let (dir, _scratch) = crate::scratch_dir();
         let log = fixture_log(&dir, false);
         let runtime = testlog::runtime();
         let mut expected = None;
@@ -2940,10 +2936,7 @@ mod execution_tests {
 
     #[test]
     fn execution_store_errors_are_fatal_and_input_error_preserves_only_the_prefix() {
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-execution-ingest-errors-{}",
-            std::process::id()
-        ));
+        let (dir, _scratch) = crate::scratch_dir();
         let log = fixture_log(&dir, false);
         let runtime = testlog::runtime();
         let staged = crate::ingest::Staged::beside(dir.join("failed.bin"));
@@ -3076,8 +3069,7 @@ mod tests {
 
     #[test]
     fn real_zstd_complete_and_interrupted_logs_match_serial_and_parallel_decoders() {
-        let dir = crate::temp_path("ingest-compressed-parity");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let raw = crate::ingest::testlog::demo_log(&dir, Some(1), true, false);
         let runtime = testlog::runtime();
         for complete in [false, true] {
@@ -3098,8 +3090,7 @@ mod tests {
 
     #[test]
     fn internal_decoder_failure_is_fatal_even_after_a_readable_prefix() {
-        let dir = crate::temp_path("ingest-internal-failure");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let log =
             crate::ingest::infer(&crate::ingest::testlog::demo_log(&dir, Some(1), true, true))
                 .unwrap();
@@ -3134,8 +3125,7 @@ mod tests {
         use buck2_data::buck_event::Data;
         use buck2_data::instant_event::Data as Instant;
         use buck2_data::span_end_event::Data as End;
-        let dir = crate::temp_path("ingest-integrity-parity");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let path = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
         crate::ingest::testlog::rewrite(&path, |records| {
             for record in records.iter_mut() {
@@ -3208,8 +3198,7 @@ mod tests {
     fn cancelled_actions_stop_owning_later_stages_and_invalid_stage_ends_stay_countable() {
         use buck2_data::buck_event::Data;
         use buck2_data::span_end_event::Data as End;
-        let dir = crate::temp_path("ingest-cancel-stage-owner");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let path = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
         testlog::rewrite_events(&path, |event| {
             if event.span_id == 21 {
@@ -3284,7 +3273,6 @@ mod tests {
                 expected_run: invocation.trace_id.to_string().as_bytes().try_into().ok(),
                 frame_records: 3,
                 decoded_records: 2,
-                heap_mode: super::super::HeapMode::Verify,
                 compact: matches!(interface, 6 | 7),
                 phases,
                 ..Default::default()
@@ -3346,8 +3334,7 @@ mod tests {
         use crate::ingest::testlog::StructureCase;
         use crate::ingest::testlog::structural_log;
         use crate::ingest::testlog::zstd_copy;
-        let dir = crate::temp_path("structural-bridge-native");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let runtime = testlog::runtime();
         for case in [
             StructureCase::Complete,
@@ -3427,8 +3414,7 @@ mod tests {
         use crate::quality::Claim;
         use crate::quality::Dep;
         use crate::quality::Quality;
-        let dir = crate::temp_path("activity-scope-native");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let runtime = testlog::runtime();
         for empty in [false, true] {
             let path = crate::ingest::testlog::activity_log(&dir, empty);
@@ -3520,8 +3506,7 @@ mod tests {
         use buck2_data::instant_event::Data as Instant;
         let runtime = testlog::runtime();
         for nothing_reused in [false, true] {
-            let dir = crate::temp_path(&format!("nothing-reused-{nothing_reused}"));
-            std::fs::create_dir_all(&dir).unwrap();
+            let (dir, _scratch) = crate::scratch_dir();
             let path = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
             testlog::rewrite_events(&path, |event| {
                 let Some(Data::Instant(instant)) = &mut event.data else {
@@ -3560,8 +3545,7 @@ mod tests {
     fn unsupported_schema_fails_closed_on_every_scan_interface() {
         use buck2_data::buck_event::Data;
         use buck2_data::instant_event::Data as Instant;
-        let dir = crate::temp_path("capture-schema-errors");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let runtime = testlog::runtime();
         for invalid_start in [false, true] {
             let path = crate::ingest::testlog::activity_log(&dir, true);
@@ -3609,8 +3593,7 @@ mod tests {
 
     #[test]
     fn local_cache_stages_survive_serial_parallel_and_compaction_paths() {
-        let dir = crate::temp_path("local-cache-stage-scan");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let path = crate::ingest::testlog::local_cache_stage_log(&dir);
         let compressed = crate::ingest::testlog::zstd_copy(&path, true);
         let log = crate::ingest::infer(&compressed).unwrap();
@@ -3664,11 +3647,7 @@ mod tests {
     fn serial_and_worker_scans_preserve_full_pairs_and_json_fallback() {
         use prost::Message as _;
 
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-production-decode-parity-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let proto_path = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
         let wire = std::fs::read(&proto_path).unwrap();
         let mut input = wire.as_slice();
@@ -3715,11 +3694,7 @@ mod tests {
 
     #[test]
     fn batch_consumer_emits_identical_demo_artifacts_for_both_phase_modes() {
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-batch-consumer-artifacts-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let log =
             crate::ingest::infer(&crate::ingest::testlog::demo_log(&dir, Some(1), true, true))
                 .unwrap();
@@ -3741,11 +3716,7 @@ mod tests {
 
     #[test]
     fn normalization_preserves_cache_retry_wait_and_missing_metadata_artifacts() {
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-normalized-artifacts-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let runtime = testlog::runtime();
         let compare = |path: std::path::PathBuf| {
             let log = crate::ingest::infer(&path).unwrap();
@@ -3887,11 +3858,7 @@ mod tests {
         for progress in values {
             bytes.extend(testlog::frame(progress));
         }
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-normalized-lifecycle-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let path = dir.join("events.pb");
         std::fs::write(&path, bytes).unwrap();
         let log = crate::ingest::infer(&path).unwrap();
@@ -3918,9 +3885,7 @@ mod tests {
 
     #[test]
     fn command_profile_survives_native_interfaces_emission_and_first_trace_parse() {
-        let dir =
-            std::env::temp_dir().join(format!("retrace-command-profile-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let log = crate::ingest::infer(&crate::ingest::testlog::command_profile_log(&dir)).unwrap();
         let runtime = testlog::runtime();
         let mut expected_profile = None;
@@ -4093,11 +4058,7 @@ mod tests {
 
     #[test]
     fn batch_consumer_preserves_start_and_footer_schema_refusals() {
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-batch-consumer-schema-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let runtime = testlog::runtime();
         for with_start_stamp in [false, true] {
             let log = crate::ingest::infer(&crate::ingest::testlog::demo_log_opts(
@@ -4465,11 +4426,7 @@ mod tests {
         bytes.extend(testlog::frame(
             buck2_cli_proto::command_progress::Progress::Result(Box::default()),
         ));
-        let dir = std::env::temp_dir().join(format!(
-            "retrace-compact-stage-lifecycle-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let path = dir.join("fixture.pb");
         std::fs::write(&path, bytes).unwrap();
         let log = crate::ingest::infer(&path).unwrap();

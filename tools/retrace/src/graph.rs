@@ -1617,11 +1617,11 @@ mod tests {
     use super::*;
     use crate::testdata as fixture;
 
-    fn tmp(name: &str, body: &str) -> String {
-        let mut p = std::env::temp_dir();
-        p.push(format!("retrace-graph-{}-{}", std::process::id(), name));
+    /// The path of a file called `name` that holds `body`, and what keeps it there.
+    fn tmp(name: &str, body: &str) -> (String, tempfile::TempDir) {
+        let (p, scratch) = crate::scratch_path(name);
         std::fs::write(&p, body).unwrap();
-        p.to_string_lossy().into_owned()
+        (p.to_string_lossy().into_owned(), scratch)
     }
 
     fn names(g: &Graph, ids: &[u32]) -> Vec<String> {
@@ -1767,7 +1767,7 @@ mod tests {
 
     #[test]
     fn cancellable_graph_loader_preserves_rows_indexes_and_refusals() {
-        let path = crate::temp_path("cancellable-graph.json");
+        let (path, _scratch) = crate::scratch_path("cancellable-graph.json");
         let p = path.to_str().unwrap();
         let cases = [
             "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[\"b\"]}\n{\"t\":\"b\",\"d\":[]}\n",
@@ -1793,7 +1793,6 @@ mod tests {
         }
         let error = load_graph_cancellable(p, &AtomicBool::new(true)).unwrap_err();
         assert!(error.to_string().contains("graph preload cancelled"));
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1852,7 +1851,7 @@ mod tests {
         assert_eq!((cov.action_rows, cov.join_rows), (None, None));
         assert_eq!(cov.dep_capture, None);
         assert_eq!(cov.nodes, Some(4));
-        let p = tmp(
+        let (p, _scratch) = tmp(
             "covstate.json",
             "{\"graph\":{\"enc\":2,\"coverage\":{\"nodes\":1,\"edges\":0,\"action_rows\":1,\
              \"join_rows\":0,\"dep_capture\":{\"state\":\"not-enabled\"}}}}\n\
@@ -1861,7 +1860,6 @@ mod tests {
         let cov = load_graph(&p).unwrap().meta.coverage.unwrap();
         assert_eq!((cov.action_rows, cov.join_rows), (Some(1), Some(0)));
         assert_eq!(cov.dep_capture, Some(CaptureState::NotEnabled));
-        std::fs::remove_file(&p).ok();
     }
 
     #[test]
@@ -1907,12 +1905,11 @@ mod tests {
     fn header_capture_stamp_is_read_and_absent_on_older_files() {
         let p = fixture("smoke-graph.jsonl");
         assert_eq!(load_graph(&p).unwrap().meta.capture, None);
-        let p = tmp(
+        let (p, _scratch) = tmp(
             "stamped.json",
             "{\"graph\":{\"enc\":2,\"capture\":\"abc\"}}\n{\"t\":\"a\",\"d\":[]}\n",
         );
         assert_eq!(load_graph(&p).unwrap().meta.capture.as_deref(), Some("abc"));
-        std::fs::remove_file(&p).ok();
     }
 
     #[test]
@@ -1995,12 +1992,11 @@ mod tests {
                 ],
             ),
         ] {
-            let p = tmp(name, body);
+            let (p, _scratch) = tmp(name, body);
             let err = format!("{:#}", load_graph(&p).expect_err(what));
             for part in said {
                 assert!(err.contains(*part), "{what}: no {part:?} in: {err}");
             }
-            std::fs::remove_file(&p).ok();
         }
     }
 
@@ -2173,7 +2169,7 @@ mod tests {
     fn malformed_interior_row_is_counted_and_does_not_unlock_torn_tolerance() {
         let body =
             "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\" \"d\":[\"b\",]}\n{\"t\":\"b\",\"d\":[]}\n";
-        let p = tmp("interior.json", body);
+        let (p, _scratch) = tmp("interior.json", body);
         let g = load_graph_opts(&p, &QUIET).unwrap();
         assert_eq!(g.dropped_lines, 1);
         assert_eq!(g.dropped_interior, 1);
@@ -2181,9 +2177,8 @@ mod tests {
         assert_eq!(g.rows.len(), 1);
         assert_eq!(g.n_edges, 0);
         assert!(g.id("a").is_none(), "a rejected row interns nothing");
-        std::fs::remove_file(&p).ok();
 
-        let p = tmp(
+        let (p, _scratch) = tmp(
             "interior2.json",
             &format!("{body}{{\"t\":\"c\",\"d\":[\"tset:dead\"]}}\n"),
         );
@@ -2192,12 +2187,11 @@ mod tests {
             err.contains("never defined") && err.contains("no torn tail"),
             "{err}"
         );
-        std::fs::remove_file(&p).ok();
     }
 
     #[test]
     fn wrong_shape_but_valid_json_is_a_bad_row_not_a_torn_line() {
-        let p = tmp(
+        let (p, _scratch) = tmp(
             "shape.json",
             "{\"graph\":{\"enc\":2}}\n{\"t\":1,\"d\":[]}\n{\"t\":\"a\",\"d\":[1]}\n\
              {\"t\":\"b\",\"d\":[]}\n",
@@ -2207,7 +2201,6 @@ mod tests {
         assert_eq!(g.dropped_lines, 0);
         assert_eq!(g.rows.len(), 1);
         assert!(g.id("a").is_none());
-        std::fs::remove_file(&p).ok();
     }
 
     #[test]
@@ -2241,7 +2234,7 @@ mod tests {
                     rows.reverse();
                 }
                 let body = format!("{{\"graph\":{{\"enc\":2}}}}\n{}\n", rows.join("\n"));
-                let p = tmp(&format!("cycle-{name}-{reversed}.json"), &body);
+                let (p, _scratch) = tmp(&format!("cycle-{name}-{reversed}.json"), &body);
                 let err = format!("{:#}", load_graph_opts(&p, &QUIET).unwrap_err());
                 assert!(
                     err.contains("dependency cycle")
@@ -2258,7 +2251,6 @@ mod tests {
                 assert_eq!(g.targets_in_cycles, n, "{name} reversed={reversed}");
                 assert!(!g.cycle_samples.is_empty());
                 assert!(g.cycle_samples.iter().all(|s| !s.starts_with("c ->")));
-                std::fs::remove_file(&p).ok();
             }
         }
         // a clean graph is unchanged by the flag
@@ -2270,7 +2262,7 @@ mod tests {
 
     #[test]
     fn undefined_refs_with_torn_tail_degrade_to_counts() {
-        let p = tmp(
+        let (p, _scratch) = tmp(
             "torn.json",
             "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[\"tset:dead\"]}\n{\"t\":\"tset:de",
         );
@@ -2279,12 +2271,11 @@ mod tests {
         assert_eq!(g.dropped_interior, 0, "the drop is the torn tail");
         assert_eq!(g.undefined_joins, 1);
         assert_eq!(g.undefined_samples, ["tset:dead".to_owned()]);
-        std::fs::remove_file(&p).ok();
     }
 
     #[test]
     fn repeated_target_rows_concatenate() {
-        let p = tmp(
+        let (p, _scratch) = tmp(
             "dup.json",
             "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[\"x\"]}\n{\"t\":\"a\",\"d\":[\"y\"]}\n\
              {\"t\":\"x\",\"d\":[]}\n{\"t\":\"y\",\"d\":[]}\n",
@@ -2293,12 +2284,11 @@ mod tests {
         let a = g.id("a").unwrap();
         assert_eq!(names(&g, g.merged_deps(a)), ["x", "y"]);
         assert_eq!(g.n_edges, 2);
-        std::fs::remove_file(&p).ok();
     }
 
     #[test]
     fn escapes_and_unicode_targets() {
-        let p = tmp(
+        let (p, _scratch) = tmp(
             "esc.json",
             "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\\\"b\",\"d\":[\"c\\\\d\",\"\\u00e9\"]}\n\
              {\"t\":\"c\\\\d\",\"d\":[]}\n{\"t\":\"\\u00e9\",\"d\":[]}\n",
@@ -2306,19 +2296,17 @@ mod tests {
         let g = load_graph(&p).unwrap();
         let t = g.id("a\"b").unwrap();
         assert_eq!(names(&g, g.merged_deps(t)), ["c\\d", "\u{e9}"]);
-        std::fs::remove_file(&p).ok();
     }
 
     #[test]
     fn row_without_t_is_counted_not_fatal() {
-        let p = tmp(
+        let (p, _scratch) = tmp(
             "not.json",
             "{\"graph\":{\"enc\":2}}\n{\"d\":[\"x\"]}\n{\"t\":\"a\"}\n{\"t\":\"x\",\"d\":[]}\n",
         );
         let g = load_graph(&p).unwrap();
         assert_eq!(g.bad_rows, 1);
         assert_eq!(g.rows.len(), 2);
-        std::fs::remove_file(&p).ok();
     }
 
     #[test]
@@ -2425,7 +2413,7 @@ mod tests {
                     format!(r#"{{"d":{d},{j}"t":{t}}}"#)
                 }))
                 .collect();
-            let path = crate::temp_path(&format!("handed-over-{name}"));
+            let (path, _scratch) = crate::scratch_path(&format!("handed-over-{name}"));
             std::fs::write(&path, written.join("\n") + "\n").expect("should write the graph");
             let path = path.to_string_lossy().into_owned();
             for opts in [GraphLoadOpts::default(), repair] {
@@ -2442,7 +2430,6 @@ mod tests {
                 assert_eq!(handed, from_file, "{name}, repair {}", opts.repair_cycles);
                 refused += usize::from(from_file.is_err());
             }
-            std::fs::remove_file(path).expect("should remove the graph");
         }
         // a cycle is refused both ways, and repaired both ways
         assert!(refused >= 1, "no fixture was refused");

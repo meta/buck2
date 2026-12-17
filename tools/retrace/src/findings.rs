@@ -35,6 +35,7 @@ use crate::sim;
 use crate::sim::SimInput;
 use crate::types::F_CACHE_HIT;
 use crate::types::F_FAILED;
+use crate::upload::UploadReport;
 
 #[derive(Clone, Debug)]
 pub struct Finding {
@@ -167,8 +168,9 @@ pub fn findings_cancellable(
 
     queue_tax(f, d, &mut rows, cancelled)?;
     cache_lookup_tax(f, d, &mut rows, cancelled)?;
-    permit_wait_tax(f, d, &mut rows, cancelled)?;
-    local_race_upload_wait(f, d, &mut rows, cancelled)?;
+    let upload = crate::upload::upload_report(f);
+    permit_wait_tax(f, d, upload.as_ref(), &mut rows, cancelled)?;
+    local_race_upload_wait(f, d, upload.as_ref(), &mut rows, cancelled)?;
     cp_wait_share(d, &mut rows, cancelled)?;
     fetch_bound(f, d, &mut rows, cancelled)?;
     cache_miss_hotspots(f, d, &mut rows, cancelled)?;
@@ -331,18 +333,16 @@ fn queue_tax(
 fn permit_wait_tax(
     f: &Facts,
     d: Option<&DagCtx>,
+    upload: Option<&UploadReport>,
     out: &mut Vec<Finding>,
     cancelled: &impl Fn() -> bool,
 ) -> Option<()> {
     if cancelled() {
         return None;
     }
-    let Some(r) = crate::upload::upload_report(f) else {
-        return (!cancelled()).then_some(());
+    let Some(r) = upload else {
+        return Some(());
     };
-    if cancelled() {
-        return None;
-    }
     let s = &r.subs[UploadSub::PHASE_PERMIT_WAIT];
     if s.n == 0 {
         return Some(());
@@ -386,14 +386,15 @@ fn permit_wait_tax(
 fn local_race_upload_wait(
     f: &Facts,
     d: Option<&DagCtx>,
+    upload: Option<&UploadReport>,
     out: &mut Vec<Finding>,
     cancelled: &impl Fn() -> bool,
 ) -> Option<()> {
     if cancelled() {
         return None;
     }
-    let Some(r) = crate::upload::upload_report(f) else {
-        return (!cancelled()).then_some(());
+    let Some(r) = upload else {
+        return Some(());
     };
     let Some(&(worst, worst_us)) = r.local_race.first() else {
         return Some(());
@@ -966,19 +967,6 @@ fn stall_cohorts(f: &Facts, out: &mut Vec<Finding>, cancelled: &impl Fn() -> boo
     if cancelled() {
         return None;
     }
-    let mut unmeasured = fxhash::FxHashMap::<i64, usize>::default();
-    for (index, &e) in f.sel.iter().enumerate() {
-        if index.is_multiple_of(4096) && cancelled() {
-            return None;
-        }
-        // The cohorts' own test: a stage-less action counts unless its admission wait is 5% or more.
-        if f.args(e).stages.is_none()
-            && f.dur(e) >= 30_000_000
-            && f.args(e).exec_sem_wait_us < f.dur(e) / 20
-        {
-            *unmeasured.entry(f.dur(e) / 5_000_000).or_default() += 1;
-        }
-    }
     for c in r.cohorts.iter().take(5) {
         out.push(Finding {
             class: "stall_cohort",
@@ -996,10 +984,7 @@ fn stall_cohorts(f: &Facts, out: &mut Vec<Finding>, cancelled: &impl Fn() -> boo
                 "duration-bucket heuristic; {} actions carry no stage counters; {} summed \
                  parallel action time is not covered by recorded counters (e.g. {}). \
                  Temporal overlap and cause are not established",
-                unmeasured
-                    .get(&(c.dur_typ / 5_000_000))
-                    .copied()
-                    .unwrap_or(0),
+                c.stageless,
                 fmt_dur(c.lost_us),
                 f.name(c.sample)
             ),
@@ -1146,9 +1131,8 @@ mod tests {
 
     #[test]
     fn queue_finding_names_the_mean_population_including_measured_zeros() {
-        let (tr, _) = fixture();
+        let (tr, _, _scratch) = fixture();
         let mut x = load_extras(&tr);
-        std::fs::remove_file(&tr.path).unwrap();
         let mut covered = 0;
         for args in &mut x.args {
             if let Some(stage) = &mut args.stages {
@@ -1173,9 +1157,8 @@ mod tests {
 
     #[test]
     fn findings_cancel_without_returning_partial_ranked_rows() {
-        let (tr, g) = fixture();
+        let (tr, g, _scratch) = fixture();
         let x = load_extras(&tr);
-        std::fs::remove_file(&tr.path).unwrap();
         let f = Facts::for_run(&tr, &x, None).unwrap();
         let (b, _) = crate::dag::build_full(&tr, &g, None).unwrap();
         let si = sim::sim_input(&b, &x);
@@ -1212,9 +1195,8 @@ mod tests {
 
     #[test]
     fn findings_cancel_within_a_high_fan_in_replay_and_restore_weights() {
-        let (tr, g) = fixture();
+        let (tr, g, _scratch) = fixture();
         let x = load_extras(&tr);
-        std::fs::remove_file(&tr.path).unwrap();
         let (mut b, _) = crate::dag::build_full(&tr, &g, None).unwrap();
         let si = sim::sim_input(&b, &x);
         assert!(b.dag.weight_us.len() >= 2);
@@ -1250,7 +1232,7 @@ mod tests {
             })
         );
         let graph = "{\"graph\":{\"enc\":2}}\n{\"t\":\"finalize\",\"d\":[]}\n";
-        let (tr, g) = write_pair(&trace, graph, "finalization");
+        let (tr, g, _scratch) = write_pair(&trace, graph, "finalization");
         let x = load_extras(&tr);
         assert!(x.source_error.is_none());
         let f = Facts::for_run(&tr, &x, None).unwrap();
@@ -1275,7 +1257,6 @@ mod tests {
             row.detail
         );
         assert!(!row.detail.contains("hashing"), "{}", row.detail);
-        std::fs::remove_file(tr.path).unwrap();
     }
 
     #[test]
@@ -1304,7 +1285,7 @@ mod tests {
                 "{{\"graph\":{{\"enc\":2}}}}\n{}\n",
                 serde_json::json!({"t":name,"d":[]})
             );
-            let (tr, g) = write_pair(&trace, &graph, name);
+            let (tr, g, _scratch) = write_pair(&trace, &graph, name);
             let x = load_extras(&tr);
             let f = Facts::for_run(&tr, &x, None).unwrap();
             let (b, _) = crate::dag::build_full(&tr, &g, None).unwrap();
@@ -1327,7 +1308,6 @@ mod tests {
                 assert!(row("cp_wait_share").unwrap().title.contains("cache hit"));
             }
             assert!(!report.rows.iter().any(|r| r.title.contains("% wait")));
-            std::fs::remove_file(tr.path).unwrap();
         }
     }
 
@@ -1354,7 +1334,7 @@ mod tests {
                 })
             ));
         }
-        let (tr, _) = write_pair(&trace, "{\"graph\":{\"enc\":2}}\n", "hit-cost");
+        let (tr, _, _scratch) = write_pair(&trace, "{\"graph\":{\"enc\":2}}\n", "hit-cost");
         let x = load_extras(&tr);
         let f = Facts::for_run(&tr, &x, None).unwrap();
         let report = findings(&f, None);
@@ -1371,7 +1351,6 @@ mod tests {
                 .detail
                 .contains("lookup-only model; restore excluded")
         );
-        std::fs::remove_file(tr.path).unwrap();
     }
 
     #[test]
@@ -1387,7 +1366,7 @@ mod tests {
             r#"{"ph":"X","cat":"recipe","name":"last-b","ts":11000000,"dur":1000000},"#,
             "\n",
         );
-        let (tr, _) = write_pair(trace, "{\"graph\":{\"enc\":2}}\n", "idle");
+        let (tr, _, _scratch) = write_pair(trace, "{\"graph\":{\"enc\":2}}\n", "idle");
         let x = load_extras(&tr);
         let f = Facts::for_run(&tr, &x, None).unwrap();
         let report = findings(&f, None);
@@ -1404,7 +1383,6 @@ mod tests {
             row.detail
         );
         assert!(!row.detail.contains("chain of short"));
-        std::fs::remove_file(tr.path).unwrap();
     }
 
     #[test]
@@ -1414,7 +1392,7 @@ mod tests {
             r#"{"ph":"X","cat":"recipe","name":"upload","ts":0,"dur":60000000,"args":{"stages":{"input_upload_us":59000000},"re":{"iu_sem_wait_us":55000000,"iu_digests_queried":1,"iu_cas_call_us":2000000}}},"#,
             "\n",
         );
-        let (tr, _) = write_pair(trace, "{\"graph\":{\"enc\":2}}\n", "permit-title");
+        let (tr, _, _scratch) = write_pair(trace, "{\"graph\":{\"enc\":2}}\n", "permit-title");
         let x = load_extras(&tr);
         let f = Facts::for_run(&tr, &x, None).unwrap();
         let report = findings(&f, None);
@@ -1431,36 +1409,25 @@ mod tests {
             "{}",
             row.detail
         );
-        std::fs::remove_file(tr.path).unwrap();
     }
 
+    /// A trace and a graph read from files, and what keeps the trace's file there.
     fn write_pair(
         trace: &str,
         graph: &str,
         tag: &str,
-    ) -> (crate::types::Trace, crate::graph::Graph) {
-        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "retrace-find-{}-{seq}-{tag}-trace.json",
-            std::process::id()
-        ));
+    ) -> (crate::types::Trace, crate::graph::Graph, tempfile::TempDir) {
+        let (p, scratch) = crate::scratch_path(&format!("{tag}-trace.json"));
         std::fs::write(&p, trace).unwrap();
-        let mut gp = std::env::temp_dir();
-        gp.push(format!(
-            "retrace-find-{}-{seq}-{tag}-graph.json",
-            std::process::id()
-        ));
+        let (gp, _graph_scratch) = crate::scratch_path(&format!("{tag}-graph.json"));
         std::fs::write(&gp, graph).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let g = load_graph(gp.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&gp).ok();
-        (tr, g)
+        (tr, g, scratch)
     }
 
     /// b waits 8s in queue on a 10s critical-path step; e retried.
-    fn fixture() -> (crate::types::Trace, crate::graph::Graph) {
+    fn fixture() -> (crate::types::Trace, crate::graph::Graph, tempfile::TempDir) {
         write_pair(
             concat!(
                 "[\n",
@@ -1486,9 +1453,8 @@ mod tests {
 
     #[test]
     fn queue_and_wait_share_are_replayed_and_ranked_first() {
-        let (tr, g) = fixture();
+        let (tr, g, _scratch) = fixture();
         let x = load_extras(&tr);
-        std::fs::remove_file(&tr.path).ok();
         let f = Facts::for_run(&tr, &x, None).unwrap();
         let (b, _) = crate::dag::build_full(&tr, &g, None).unwrap();
         let si = sim::sim_input(&b, &x);
@@ -1591,7 +1557,7 @@ mod tests {
                 graph.push_str(&format!("{}\n", serde_json::json!({"t":name,"d":[dep]})));
             }
             trace.push_str("]\n");
-            let (tr, g) = write_pair(&trace, &graph, "cp-pruning");
+            let (tr, g, _scratch) = write_pair(&trace, &graph, "cp-pruning");
             let x = load_extras(&tr);
             assert!(x.source_error.is_none());
             let f = Facts::for_run(&tr, &x, None).expect("should select fixture run");
@@ -1642,7 +1608,6 @@ mod tests {
                 })
                 .collect();
             assert_eq!(reported, exhaustive, "tied boundary: {tied_boundary}");
-            std::fs::remove_file(tr.path).expect("should remove pruning trace fixture");
         }
     }
 
@@ -1655,7 +1620,7 @@ mod tests {
             "{\"t\":\"race (compile)\",\"d\":[]}\n"
         );
         // concurrent: the 9s loser started with the 10s winner
-        let (tr, g) = write_pair(
+        let (tr, g, _scratch) = write_pair(
             concat!(
                 "[\n",
                 r#"{"ph":"X","cat":"recipe","name":"race (compile)","ts":100000000,"dur":10000000,"args":{"run":"r","src":"compile","wall_time_us":10000000,"winner":{"client_start":100000000,"dur_us":10000000},"tries":2,"attempt_status":["Cancelled"],"attempts":[{"status":"Cancelled","dur_us":9000000,"start":100000000,"client_start":100000000,"elastic":false}],"stages":{"execute_us":10000000}}},"#,
@@ -1665,7 +1630,6 @@ mod tests {
             "race-concurrent",
         );
         let x = load_extras(&tr);
-        std::fs::remove_file(&tr.path).ok();
         let f = Facts::for_run(&tr, &x, None).unwrap();
         let (b, _) = crate::dag::build_full(&tr, &g, None).unwrap();
         let si = sim::sim_input(&b, &x);
@@ -1699,7 +1663,7 @@ mod tests {
 
         // rerun: same loser, and both attempts carry a client start, so
         // the loser is known to have ended before the winner began
-        let (tr, g) = write_pair(
+        let (tr, g, _scratch) = write_pair(
             concat!(
                 "[\n",
                 r#"{"ph":"X","cat":"recipe","name":"race (compile)","ts":100000000,"dur":20000000,"args":{"run":"r","src":"compile","wall_time_us":10000000,"winner":{"client_start":110000000,"dur_us":10000000},"tries":2,"attempt_status":["Cancelled"],"attempts":[{"status":"Cancelled","dur_us":9000000,"start":100000000,"client_start":100000000,"elastic":false}],"stages":{"execute_us":10000000}}},"#,
@@ -1709,7 +1673,6 @@ mod tests {
             "race-rerun",
         );
         let x = load_extras(&tr);
-        std::fs::remove_file(&tr.path).ok();
         let f = Facts::for_run(&tr, &x, None).unwrap();
         let (b, _) = crate::dag::build_full(&tr, &g, None).unwrap();
         let si = sim::sim_input(&b, &x);
@@ -1731,7 +1694,7 @@ mod tests {
         // the same 20 s shape without client starts: the loser and the
         // winner fit inside the action together, so nothing places
         // them and no delay may be claimed
-        let (tr, g) = write_pair(
+        let (tr, g, _scratch) = write_pair(
             concat!(
                 "[\n",
                 r#"{"ph":"X","cat":"recipe","name":"race (compile)","ts":100000000,"dur":20000000,"args":{"run":"r","src":"compile","wall_time_us":10000000,"tries":2,"attempt_status":["Cancelled"],"attempts":[{"status":"Cancelled","dur_us":9000000,"start":100000000,"elastic":false}],"stages":{"execute_us":10000000}}},"#,
@@ -1741,7 +1704,6 @@ mod tests {
             "race-unknown",
         );
         let x = load_extras(&tr);
-        std::fs::remove_file(&tr.path).ok();
         let f = Facts::for_run(&tr, &x, None).unwrap();
         let (b, _) = crate::dag::build_full(&tr, &g, None).unwrap();
         let si = sim::sim_input(&b, &x);
@@ -1766,9 +1728,8 @@ mod tests {
 
     #[test]
     fn without_a_dag_opportunities_degrade_to_bounds() {
-        let (tr, _) = fixture();
+        let (tr, _, _scratch) = fixture();
         let x = load_extras(&tr);
-        std::fs::remove_file(&tr.path).ok();
         let f = Facts::for_run(&tr, &x, None).unwrap();
         let rep = findings(&f, None);
         assert_eq!(rep.base_cp_us, None);
@@ -1798,9 +1759,8 @@ mod tests {
             r#"{"ph":"X","cat":"recipe","name":"q2 (x)","ts":21000000,"dur":1000000,"args":{"src":"x","run":"r"}},"#,
             "\n"
         );
-        let (tr, _) = write_pair(trace, "{\"graph\":{\"enc\":2}}\n", "ser");
+        let (tr, _, _scratch) = write_pair(trace, "{\"graph\":{\"enc\":2}}\n", "ser");
         let x = load_extras(&tr);
-        std::fs::remove_file(&tr.path).ok();
         let f = Facts::for_run(&tr, &x, None).unwrap();
         let rep = findings(&f, None);
         let w = rep
@@ -1813,6 +1773,34 @@ mod tests {
     }
 
     #[test]
+    fn a_stall_cohort_says_how_many_of_its_actions_have_no_stage_counters() {
+        // 30 actions of 40 s that no counter covers: 5 have a counter, of zero, and 25 have none
+        let mut trace = String::from("[\n");
+        for k in 0..30 {
+            let stages = if k < 5 {
+                r#","stages":{"execute_us":0}"#
+            } else {
+                ""
+            };
+            trace.push_str(&format!(
+                r#"{{"ph":"X","cat":"recipe","name":"stall{k} (x)","ts":{k},"dur":40000000,"args":{{"src":"x","run":"r"{stages}}}}},"#
+            ));
+            trace.push('\n');
+        }
+        let (tr, _, _scratch) = write_pair(&trace, "{\"graph\":{\"enc\":2}}\n", "stall");
+        let x = load_extras(&tr);
+        let f = Facts::for_run(&tr, &x, None).unwrap();
+        let rep = findings(&f, None);
+        let cohort = rep.rows.iter().find(|r| r.class == "stall_cohort").unwrap();
+        assert!(cohort.title.starts_with("30 actions "), "{}", cohort.title);
+        assert!(
+            cohort.detail.contains("; 25 actions carry no "),
+            "{}",
+            cohort.detail
+        );
+    }
+
+    #[test]
     fn cache_hotspots_use_the_observed_hit_cost() {
         // one hit (models the hit cost), one 12s miss
         let trace = concat!(
@@ -1822,9 +1810,8 @@ mod tests {
             r#"{"ph":"X","cat":"recipe","name":"miss (x)","ts":0,"dur":12000000,"args":{"src":"x","run":"r"}},"#,
             "\n"
         );
-        let (tr, _) = write_pair(trace, "{\"graph\":{\"enc\":2}}\n", "hits");
+        let (tr, _, _scratch) = write_pair(trace, "{\"graph\":{\"enc\":2}}\n", "hits");
         let x = load_extras(&tr);
-        std::fs::remove_file(&tr.path).ok();
         let f = Facts::for_run(&tr, &x, None).unwrap();
         let rep = findings(&f, None);
         let h = rep

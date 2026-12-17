@@ -36,7 +36,6 @@ mod cache;
 mod compact;
 mod decode_pool;
 pub mod emit;
-mod heap_size;
 mod normalized;
 mod profile;
 pub mod scan;
@@ -223,38 +222,6 @@ fn sweep_staging(out_dir: &Path, prefixes: &[String]) {
         eprintln!(
             "retrace: removed {removed} abandoned staging file(s), {bytes} bytes; generated partial artifacts are not recoverable"
         );
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) enum HeapMode {
-    #[cfg(test)]
-    Reference,
-    Fast,
-    #[cfg(test)]
-    Verify,
-}
-
-impl HeapMode {
-    #[cfg(test)]
-    fn bytes(
-        self,
-        item: &buck2_error::Result<buck2_event_log::stream_value::StreamValue>,
-    ) -> usize {
-        let reference = || match item {
-            Ok(value) => allocative::size_of_unique_allocated_data(value),
-            Err(error) => allocative::size_of_reachable(error)
-                .saturating_sub(std::mem::size_of::<buck2_error::Error>()),
-        };
-        match self {
-            Self::Reference => reference(),
-            Self::Fast => heap_size::item_heap_bytes(item),
-            Self::Verify => {
-                let fast = heap_size::item_heap_bytes(item);
-                assert_eq!(fast, reference(), "fast decoded heap accounting differs");
-                fast
-            }
-        }
     }
 }
 
@@ -1159,56 +1126,14 @@ fn wait_download(
     cancel: Option<&AtomicBool>,
     limits: DownloadLimits,
 ) -> anyhow::Result<std::process::ExitStatus> {
-    use std::process::Command;
-    use std::process::Stdio;
     use std::time::Duration;
     use std::time::Instant;
 
     use anyhow::Context as _;
 
     check_cancel(cancel)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
-    struct DownloadChild {
-        child: std::process::Child,
-        running: bool,
-    }
-    impl Drop for DownloadChild {
-        fn drop(&mut self) {
-            if !self.running {
-                return;
-            }
-            #[cfg(unix)]
-            drop(
-                Command::new("kill")
-                    .args(["-KILL", "--", &format!("-{}", self.child.id())])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status(),
-            );
-            #[cfg(windows)]
-            drop(
-                Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &self.child.id().to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status(),
-            );
-            drop(self.child.kill());
-            drop(self.child.wait());
-        }
-    }
-    let mut child = DownloadChild {
-        child: command.spawn().context("starting event-log downloader")?,
-        running: true,
-    };
-    // Declared after `child`, so it is dropped first: the slot is freed before the child is reaped.
-    let _tracked = crate::interrupt::TrackedChild::track(child.child.id());
+    let mut child = crate::interrupt::ChildProcess::in_group(&mut command)
+        .context("starting event-log downloader")?;
     let started = Instant::now();
     let check_bounds = || -> anyhow::Result<()> {
         check_cancel(cancel)?;
@@ -1228,15 +1153,9 @@ fn wait_download(
         );
         Ok(())
     };
-    loop {
-        check_bounds()?;
-        if let Some(status) = child.child.try_wait()? {
-            child.running = false;
-            check_bounds()?;
-            return Ok(status);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let status = child.wait(Duration::from_millis(50), |_| check_bounds().map(|()| true))?;
+    check_bounds()?;
+    Ok(status)
 }
 
 #[cfg(fbcode_build)]
@@ -1332,7 +1251,7 @@ mod tests {
     /// luck.
     #[test]
     fn the_project_root_walk_starts_at_the_directory_it_is_given() {
-        let base = std::env::temp_dir().join(format!("retrace-root-{}", std::process::id()));
+        let (base, _scratch) = crate::scratch_dir();
         let repo = base.join("repo");
         let deep = repo.join("a").join("b");
         let outside = base.join("elsewhere");
@@ -1343,8 +1262,6 @@ mod tests {
         assert_eq!(project_root(&deep).as_deref(), Some(repo.as_path()));
         assert_eq!(project_root(&repo).as_deref(), Some(repo.as_path()));
         assert_ne!(project_root(&outside).as_deref(), Some(repo.as_path()));
-
-        std::fs::remove_dir_all(&base).ok();
     }
 
     /// A cell of a checkout holds a `.buckconfig` of its own, and buck2 keeps `buck-out` at
@@ -1352,7 +1269,7 @@ mod tests {
     /// any directory of the checkout.
     #[test]
     fn the_checkout_is_the_one_that_buck2_keeps_buck_out_in() {
-        let top = tmp("cell-of-a-checkout");
+        let (top, _scratch) = crate::scratch_dir();
         testlog::checkout(&top);
         let cell = top.join("cell");
         let deep = cell.join("deep/er");
@@ -1398,19 +1315,12 @@ mod tests {
         assert_eq!(project_root(&deep.join("..")), None);
     }
 
-    fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("retrace-ingest-{}-{name}", std::process::id()));
-        std::fs::remove_dir_all(&d).ok();
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     /// Who ran a command is in its log, and the conversion keeps it: the build report says
     /// who ran a command from what the conversion kept.
     #[test]
     fn a_converted_log_says_who_ran_its_command() {
-        let ran_by = |name: &str, user: Option<&str>| {
-            let dir = tmp(name);
+        let ran_by = |user: Option<&str>| {
+            let (dir, _scratch) = crate::scratch_dir();
             let log = dir.join("finished_events.pb");
             let started = testlog::Start {
                 args: &["buck2", "build", "fbcode//demo:lib"],
@@ -1425,39 +1335,31 @@ mod tests {
             testlog::finished_log(&log, RUN_ID, &started, &end);
             let out = run(&Source::Path(log), &dir, &dir, false).unwrap();
             let trace = crate::parse::parse(&out.trace_path.to_string_lossy()).unwrap();
-            std::fs::remove_dir_all(&dir).ok();
             trace.runs[0].user.clone()
         };
-        assert_eq!(
-            ran_by("ran-by", Some("someone")).as_deref(),
-            Some("someone")
-        );
-        assert_eq!(
-            ran_by("ran-by-nobody", None),
-            None,
-            "a log that does not say who ran it"
-        );
-        assert_eq!(ran_by("ran-by-unnamed", Some("")), None);
+        assert_eq!(ran_by(Some("someone")).as_deref(), Some("someone"));
+        assert_eq!(ran_by(None), None, "a log that does not say who ran it");
+        assert_eq!(ran_by(Some("")), None);
         // The report prints the name on a line of its own. A name that is not one short line
         // could pass for other lines of the report, so it is not kept.
         assert_eq!(
-            ran_by("ran-by-lines", Some("someone\nResult             success")),
+            ran_by(Some("someone\nResult             success")),
             None,
             "a name with a line break in it"
         );
-        assert_eq!(ran_by("ran-by-escape", Some("some\u{1b}[2Jone")), None);
+        assert_eq!(ran_by(Some("some\u{1b}[2Jone")), None);
         let longest = "n".repeat(64);
         assert_eq!(
-            ran_by("ran-by-long-name", Some(&longest)).as_deref(),
+            ran_by(Some(&longest)).as_deref(),
             Some(longest.as_str()),
             "a name of 64 characters is short enough"
         );
-        assert_eq!(ran_by("ran-by-longer", Some(&"n".repeat(65))), None);
+        assert_eq!(ran_by(Some(&"n".repeat(65))), None);
     }
 
     #[test]
     fn a_logs_outcome_is_what_its_recorded_result_says() {
-        let dir = tmp("outcome");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = dir.join("finished_events.pb");
         let started = testlog::Start {
             args: &["buck2", "build", "fbcode//demo:lib"],
@@ -1496,7 +1398,6 @@ mod tests {
             Outcome::Unknown,
             "a log with no result does not say how its command ended"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1511,12 +1412,11 @@ mod tests {
             R::Unrecognized,
             R::Truncated,
         ] {
-            let dir = tmp("outcome-agrees");
+            let (dir, _scratch) = crate::scratch_dir();
             let log = testlog::command_only_log(&dir, result, false);
             let quick = outcome(&log, &never).unwrap();
             let converted = run(&Source::Path(log), &dir, &dir, false).unwrap().outcome;
             assert_eq!(quick, converted, "{result:?}");
-            std::fs::remove_dir_all(&dir).ok();
         }
     }
 
@@ -1539,7 +1439,7 @@ mod tests {
 
     #[test]
     fn how_a_command_was_started_comes_from_the_start_of_its_log() {
-        let dir = tmp("command-line");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = dir.join("header_events.pb");
         let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_757_000_000);
         let start = testlog::Start {
@@ -1591,12 +1491,11 @@ mod tests {
             invoked(&log).is_err(),
             "an empty file has no header to read"
         );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn startup_sweep_removes_only_partials_no_retrace_holds() {
-        let dir = tmp("startup-sweep");
+        let (dir, _scratch) = crate::scratch_dir();
         let held = "11111111-1111-4111-8111-111111111111";
         let free = "22222222-2222-4222-8222-222222222222";
         let partials = |id: &str| {
@@ -1625,7 +1524,7 @@ mod tests {
 
     #[test]
     fn output_directory_errors_name_the_path() {
-        let dir = tmp("output-directory-error");
+        let (dir, _scratch) = crate::scratch_dir();
         let blocked = dir.join("not-a-directory");
         std::fs::write(&blocked, b"existing file").expect("should create a blocking file");
         let output = blocked.join("output");
@@ -1638,7 +1537,7 @@ mod tests {
     #[cfg(not(fbcode_build))]
     #[test]
     fn oss_remote_lookup_is_explicitly_unavailable_without_running_a_child() {
-        let dir = tmp("oss-remote-unavailable");
+        let (dir, _scratch) = crate::scratch_dir();
         let looked = none_here(&dir);
         let error = download(RUN_ID, &dir, &looked, None)
             .err()
@@ -1668,7 +1567,7 @@ mod tests {
             ),
             ("timeout", "sleep 30", Some("time limit")),
         ] {
-            let dir = tmp(&format!("download-{name}"));
+            let (dir, _scratch) = crate::scratch_dir();
             let destination = dir.join("log");
             let diagnostic = dir.join("stderr");
             let mut command = Command::new("sh");
@@ -1702,7 +1601,7 @@ mod tests {
                 "the limits stopped the 30 s child early"
             );
         }
-        let dir = tmp("download-cancelled");
+        let (dir, _scratch) = crate::scratch_dir();
         let cancel = AtomicBool::new(true);
         let result = wait_download(
             Command::new("retrace-nonexistent-test-child"),
@@ -1720,7 +1619,7 @@ mod tests {
 
     #[test]
     fn orphan_sweep_removes_only_the_locked_keys_regular_staging_files() {
-        let dir = tmp("orphan-sweep");
+        let (dir, _scratch) = crate::scratch_dir();
         let _lock = WriterLock::acquire(&dir, RUN_ID, "ingest", None).unwrap();
         let stale = dir.join(format!("{RUN_ID}-trace.json.dead.partial"));
         let other = dir.join("00000000-0000-0000-0000-000000000000-trace.json.dead.partial");
@@ -1737,7 +1636,7 @@ mod tests {
 
     #[test]
     fn the_log_directories_of_a_checkout_are_v2_first_and_then_the_others_by_name() {
-        let d = tmp("log-dirs");
+        let (d, _scratch) = crate::scratch_dir();
         assert!(local_log_dirs(&d).is_empty(), "in no checkout");
         testlog::checkout(&d);
         assert!(local_log_dirs(&d).is_empty(), "nothing was built there");
@@ -1759,7 +1658,7 @@ mod tests {
     /// looked for.
     #[test]
     fn a_command_is_found_in_any_isolation_directory_of_its_checkout() {
-        let d = tmp("isolation-dirs");
+        let (d, _scratch) = crate::scratch_dir();
         testlog::checkout(&d);
         std::fs::create_dir_all(d.join("buck-out/v2/log")).unwrap();
         let by_id = || run(&Source::TraceId(RUN_ID.to_owned()), &d, &d, false);
@@ -1788,7 +1687,7 @@ mod tests {
 
     #[test]
     fn an_open_that_finds_no_log_says_where_it_looked_and_what_to_do() {
-        let d = tmp("none-here");
+        let (d, _scratch) = crate::scratch_dir();
         // a path that is not whole names no checkout, wherever the test runs
         for part in ["", ".", "some/where"] {
             assert_eq!(
@@ -1843,7 +1742,7 @@ mod tests {
 
     #[test]
     fn a_mismatched_command_id_does_not_sweep_another_writers_staging() {
-        let d = tmp("wrong-id-preserves-staging");
+        let (d, _scratch) = crate::scratch_dir();
         testlog::checkout(&d);
         let logs = d.join("buck-out/v2/log");
         std::fs::create_dir_all(&logs).unwrap();
@@ -1999,7 +1898,7 @@ mod tests {
 
     #[test]
     fn optional_phase_projection_preserves_ancestry_and_exact_emission() {
-        let d = tmp("optional-phases");
+        let (d, _scratch) = crate::scratch_dir();
         let log = phase_ancestor_log(&d);
         let path = infer(&log).unwrap();
         let runtime = testlog::runtime();
@@ -2099,7 +1998,7 @@ mod tests {
 
     #[test]
     fn optional_phase_projection_preserves_incomplete_and_schema_evidence() {
-        let d = tmp("optional-phases-evidence");
+        let (d, _scratch) = crate::scratch_dir();
         let runtime = testlog::runtime();
         for with_result in [false, true] {
             let log = demo_log(&d, Some(1), true, with_result);
@@ -2133,7 +2032,7 @@ mod tests {
 
     #[test]
     fn round_trips_through_the_readers() {
-        let d = tmp("happy");
+        let (d, _scratch) = crate::scratch_dir();
         let log = demo_log(&d, Some(1), true, true);
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
 
@@ -2250,7 +2149,7 @@ mod tests {
         use buck2_data::instant_event::Data as Instant;
         use buck2_data::span_end_event::Data as End;
 
-        let dir = tmp("resolved-dependency-dedup");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = demo_log(&dir, Some(1), true, true);
         let original = run(&Source::Path(log.clone()), &dir, &dir, false)
             .expect("the ordinary log should ingest");
@@ -2305,7 +2204,7 @@ mod tests {
         use buck2_data::instant_event::Data as Instant;
         use buck2_data::span_end_event::Data as End;
 
-        let dir = tmp("lambda-inputs");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = demo_log(&dir, Some(1), true, true);
         let original = run(&Source::Path(log.clone()), &dir, &dir, false)
             .expect("the ordinary log should ingest");
@@ -2405,11 +2304,7 @@ mod tests {
 
         let runtime = testlog::runtime();
         for conflicting in [false, true] {
-            let dir = tmp(if conflicting {
-                "lambda-inputs-conflicting-span"
-            } else {
-                "lambda-inputs-repeated-span"
-            });
+            let (dir, _scratch) = crate::scratch_dir();
             let log = demo_log(&dir, Some(1), true, true);
             testlog::rewrite(&log, |records| {
                 let mut moved = Vec::new();
@@ -2495,7 +2390,7 @@ mod tests {
     fn a_projection_row_is_named_after_its_wire_id() {
         // The id is the identity `dep_tset_ids` and `child_ids` join
         // on.
-        let d = tmp("tsetname");
+        let (d, _scratch) = crate::scratch_dir();
         let log = demo_log(&d, Some(1), true, true);
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
         let g = std::fs::read_to_string(&out.graph_path).unwrap();
@@ -2509,11 +2404,11 @@ mod tests {
         // to have moved nothing.  The fixture's diamond of eight defs
         // drives the join-row worklist — the one place map iteration
         // order could reach the file.
-        let d = tmp("det");
+        let (d, _scratch) = crate::scratch_dir();
         let log = many_tsets_log(&d);
         let mut graphs: Vec<Vec<u8>> = Vec::new();
-        for i in 0..3 {
-            let o = tmp(&format!("det-out-{i}"));
+        for _ in 0..3 {
+            let (o, _scratch) = crate::scratch_dir();
             let out = run(&Source::Path(log.clone()), &o, &o, false).unwrap();
             if graphs.is_empty() {
                 // pin the shape the fixture promises: t1 + the eight
@@ -2537,10 +2432,10 @@ mod tests {
 
     #[test]
     fn the_stamp_is_of_the_log_and_how_it_was_converted_not_of_what_was_written() {
-        let d = tmp("source-stamp");
+        let (d, _scratch) = crate::scratch_dir();
         let log = demo_log(&d, Some(1), true, true);
-        let stamp_of = |log: &Path, out: &str, phases: bool| {
-            let o = tmp(out);
+        let stamp_of = |log: &Path, phases: bool| {
+            let (o, _scratch) = crate::scratch_dir();
             let out = run(&Source::Path(log.to_owned()), &o, &o, phases).unwrap();
             let tr = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
             let g = crate::graph::load_graph(out.graph_path.to_str().unwrap()).unwrap();
@@ -2557,9 +2452,9 @@ mod tests {
             .unwrap();
             (capture, std::fs::read(&out.trace_path).unwrap())
         };
-        let first = stamp_of(&log, "source-stamp-again", false);
+        let first = stamp_of(&log, false);
         assert_eq!(
-            stamp_of(&log, "source-stamp-twice", false),
+            stamp_of(&log, false),
             first,
             "the same log, converted again, is the same conversion"
         );
@@ -2569,12 +2464,12 @@ mod tests {
         ));
         std::fs::copy(&log, &copy).unwrap();
         assert_eq!(
-            stamp_of(&copy, "source-stamp-copy", false).0,
+            stamp_of(&copy, false).0,
             first.0,
             "a copy of the log is the same log"
         );
         assert_ne!(
-            stamp_of(&log, "source-stamp-phases", true).0,
+            stamp_of(&log, true).0,
             first.0,
             "an option that changes what is written"
         );
@@ -2582,7 +2477,7 @@ mod tests {
 
     #[test]
     fn native_submit_boundary_marker_and_cache_resource_absence_survive() {
-        let d = tmp("timing-contracts");
+        let (d, _scratch) = crate::scratch_dir();
         let log = demo_log(&d, Some(1), true, true);
         let runtime = testlog::runtime();
         let mut scanned = runtime.block_on(scan::scan(&infer(&log).unwrap())).unwrap();
@@ -2635,7 +2530,7 @@ mod tests {
             (2, true),
         ] {
             for with_local_attempt in [false, true] {
-                let d = tmp(&format!("cached-execution-{kind}-{with_local_attempt}"));
+                let (d, _scratch) = crate::scratch_dir();
                 let log =
                     testlog::cached_execution_log(&d, kind, remote_cache_hit, with_local_attempt);
                 let out = run(&Source::Path(log), &d, &d, false).unwrap();
@@ -2679,7 +2574,7 @@ mod tests {
         // Older/default RemoteCommand payloads have cache_hit=false and
         // cache_hit_type=0 (ActionCache), despite not identifying a hit.
         // Missing worker/CPU fields cannot resolve that ambiguity either.
-        let d = tmp("remote-execution-provenance-unknown");
+        let (d, _scratch) = crate::scratch_dir();
         let log = testlog::cached_execution_log(&d, 2, false, false);
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
         let rows: serde_json::Value =
@@ -2701,7 +2596,7 @@ mod tests {
 
     #[test]
     fn staging_names_never_collide_within_a_process() {
-        let d = tmp("staging");
+        let (d, _scratch) = crate::scratch_dir();
         let final_path = d.join("x-trace.json");
         let a = Staged::beside(final_path.clone());
         let b = Staged::beside(final_path.clone());
@@ -2724,7 +2619,7 @@ mod tests {
 
     #[test]
     fn re_ingest_with_no_usable_graph_removes_the_earlier_sidecar() {
-        let d = tmp("reingest");
+        let (d, _scratch) = crate::scratch_dir();
         let first = demo_log(&d, Some(1), true, true);
         let out = run(&Source::Path(first), &d, &d, false).unwrap();
         assert!(out.graph_path.exists());
@@ -2749,7 +2644,7 @@ mod tests {
     /// whole log.  The stamps differ, so the pair is refused.
     #[test]
     fn a_torn_and_a_whole_copy_of_one_build_do_not_pair() {
-        let d1 = tmp("pair-whole");
+        let (d1, _scratch1) = crate::scratch_dir();
         let whole = run(
             &Source::Path(demo_log(&d1, Some(1), true, true)),
             &d1,
@@ -2757,7 +2652,7 @@ mod tests {
             false,
         )
         .unwrap();
-        let d2 = tmp("pair-torn");
+        let (d2, _scratch2) = crate::scratch_dir();
         let torn = run(
             &Source::Path(demo_log(&d2, Some(1), true, false)),
             &d2,
@@ -2782,7 +2677,7 @@ mod tests {
         // `evs` is not the identity.  Every other synthetic log here
         // has the two orders equal, which is exactly why the row-name
         // desynchronisation this pins down was invisible to them.
-        let d = tmp("reorder");
+        let (d, _scratch) = crate::scratch_dir();
         let log = reorder_log(&d);
 
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
@@ -2812,7 +2707,7 @@ mod tests {
     #[test]
     fn unknown_action_exit_remains_null_without_changing_failure_counts() {
         for failed in [false, true] {
-            let dir = tmp(&format!("unknown-action-exit-{failed}"));
+            let (dir, _scratch) = crate::scratch_dir();
             let log = demo_log(&dir, Some(1), true, true);
             testlog::rewrite_action_ends(&log, |span, action| {
                 if span == 10 {
@@ -2846,7 +2741,7 @@ mod tests {
 
     #[test]
     fn failed_action_keeps_the_measured_successful_command_and_explicit_failure() {
-        let d = tmp("failed-action-successful-command");
+        let (d, _scratch) = crate::scratch_dir();
         let log = demo_log(&d, Some(1), true, true);
         testlog::rewrite_action_ends(&log, |span, action| {
             if span == 10 {
@@ -2881,7 +2776,7 @@ mod tests {
 
     #[test]
     fn unfinished_walk_keeps_trace_and_counts_only_dangling_tsets() {
-        let d = tmp("unfinished-walk-tset-hole");
+        let (d, _scratch) = crate::scratch_dir();
         let mut footer = FooterSpec::exact(1, false);
         footer.unfinished_walk = true;
         let log = demo_log_with(
@@ -2912,11 +2807,7 @@ mod tests {
     #[test]
     fn recording_presence_not_edge_count_controls_graph_publication() {
         for dangling in [false, true] {
-            let d = tmp(if dangling {
-                "all-dangling-graph"
-            } else {
-                "edgeless-graph"
-            });
+            let (d, _scratch) = crate::scratch_dir();
             let log = demo_log(&d, Some(1), false, true);
             testlog::rewrite_action_ends(&log, |_, action| {
                 action.graph_producers = Some(buck2_data::ActionGraphProducers {
@@ -2944,11 +2835,7 @@ mod tests {
         use buck2_data::buck_event::Data;
         use buck2_data::instant_event::Data as Instant;
         for conflict in [false, true] {
-            let d = tmp(if conflict {
-                "conflicting-footers"
-            } else {
-                "identical-footers"
-            });
+            let (d, _scratch) = crate::scratch_dir();
             let log = demo_log(&d, Some(1), true, true);
             testlog::rewrite(&log, |records| {
                 let mut duplicate = records.iter().find(|record| matches!(&record.progress,
@@ -2979,7 +2866,7 @@ mod tests {
     fn duplicate_completed_producer_ids_cannot_rebind_dependencies_or_stages() {
         use buck2_cli_proto::command_progress::Progress;
         use buck2_data::buck_event::Data;
-        let dir = tmp("duplicate-producer");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = demo_log(&dir, Some(1), true, true);
         testlog::rewrite(&log, |records| {
             let mut start = records.iter().find(|r| matches!(&r.progress,
@@ -3033,7 +2920,7 @@ mod tests {
     #[test]
     fn file_watcher_metadata_distinguishes_producer_counts_from_retained_paths() {
         use buck2_data::buck_event::Data;
-        let dir = tmp("watcher-metadata");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::command_profile_log(&dir);
         testlog::rewrite_events(&log, |event| {
             if let Some(Data::SpanEnd(end)) = &mut event.data
@@ -3082,7 +2969,7 @@ mod tests {
         use prost::Message as _;
 
         const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
-        let dir = tmp("run-again");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = demo_log(&dir, Some(1), true, true);
         // What was typed named an argument file, which the log also holds read out.
         let bytes = std::fs::read(&log).unwrap();
@@ -3187,7 +3074,7 @@ mod tests {
 
     #[test]
     fn a_log_that_names_no_commit_gives_a_run_header_without_one() {
-        let dir = tmp("run-again-unsaid");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = demo_log(&dir, Some(1), true, true);
         let out = run(&Source::Path(log), &dir, &dir, false).unwrap();
         let rows: serde_json::Value =
@@ -3210,7 +3097,7 @@ mod tests {
     #[test]
     fn missing_machine_memory_is_not_emitted_as_zero() {
         use buck2_data::buck_event::Data;
-        let dir = tmp("missing-memory");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = demo_log(&dir, Some(1), true, true);
         testlog::rewrite_events(&log, |event| {
             if let Some(Data::Instant(instant)) = &mut event.data
@@ -3234,7 +3121,7 @@ mod tests {
     #[test]
     fn concatenated_invocation_does_not_silently_start_another_command() {
         use prost::Message as _;
-        let dir = tmp("duplicate-invocation");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = demo_log(&dir, Some(1), true, true);
         let mut bytes = std::fs::read(&log).unwrap();
         bytes.extend(
@@ -3263,22 +3150,20 @@ mod tests {
     /// by the number of that schema.
     #[test]
     fn a_log_of_a_foreign_capture_schema_is_refused_by_name() {
-        // what the case shows, its scratch directory, the log
-        let foreign: [(&str, &str, fn(&Path) -> PathBuf); 3] = [
-            ("a whole log", "schema", |d| {
-                demo_log(d, Some(9), true, true)
-            }),
+        // what the case shows, and the log
+        let foreign: [(&str, fn(&Path) -> PathBuf); 3] = [
+            ("a whole log", |d| demo_log(d, Some(9), true, true)),
             // pre-stamp recorders wrote only the footer; the end-of-scan
             // check must refuse on its own, not just via the start stamp
-            ("a footer with no start stamp", "footer-only", |d| {
+            ("a footer with no start stamp", |d| {
                 testlog::demo_log_opts(d, Some(9), true, true, false)
             }),
-            ("a torn log, by its start stamp", "stamp9", |d| {
+            ("a torn log, by its start stamp", |d| {
                 torn_log_with_start_stamp(d, 9)
             }),
         ];
-        for (what, name, log) in foreign {
-            let d = tmp(name);
+        for (what, log) in foreign {
+            let (d, _scratch) = crate::scratch_dir();
             let err = run(&Source::Path(log(&d)), &d, &d, false)
                 .expect_err(what)
                 .to_string();
@@ -3289,7 +3174,7 @@ mod tests {
 
     #[test]
     fn a_torn_log_with_a_matching_stamp_degrades_instead_of_refusing() {
-        let d = tmp("stamp1");
+        let (d, _scratch) = crate::scratch_dir();
         let log = torn_log_with_start_stamp(&d, 1);
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
         assert!(
@@ -3303,7 +3188,7 @@ mod tests {
     /// of inventing exit 0, and every reader of the outcome agrees.
     #[test]
     fn no_result_and_no_command_end_leave_the_outcome_unknown() {
-        let d = tmp("unknown-outcome");
+        let (d, _scratch) = crate::scratch_dir();
         let log = torn_log_with_start_stamp(&d, 1);
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
         assert_eq!(out.outcome, Outcome::Unknown);
@@ -3367,7 +3252,7 @@ mod tests {
 
     #[test]
     fn footer_counts_that_disagree_mark_the_capture_incomplete() {
-        let d = tmp("count-mismatch");
+        let (d, _scratch) = crate::scratch_dir();
         let log = demo_log_with(
             &d,
             DemoOpts {
@@ -3422,7 +3307,7 @@ mod tests {
     fn a_concurrent_command_leaves_a_complete_capture_partial() {
         use buck2_cli_proto::command_progress::Progress;
 
-        let d = tmp("concurrent-command");
+        let (d, _scratch) = crate::scratch_dir();
         let log = demo_log(&d, Some(1), true, true);
         let alone = run(&Source::Path(log.clone()), &d, &d, false).unwrap();
         assert_eq!(alone.dep_capture.is_complete(), Some(true));
@@ -3477,7 +3362,7 @@ mod tests {
             nonfinal: true,
             ..FooterSpec::exact(1, true)
         };
-        let d = tmp("nonfinal");
+        let (d, _scratch) = crate::scratch_dir();
         let log = demo_log_with(
             &d,
             DemoOpts {
@@ -3504,7 +3389,7 @@ mod tests {
 
         // an undefined definition under a nonfinal footer is an expected
         // gap, counted as dangling rather than refused
-        let d = tmp("nonfinal-dangling");
+        let (d, _scratch) = crate::scratch_dir();
         let log = demo_log_with(
             &d,
             DemoOpts {
@@ -3534,7 +3419,7 @@ mod tests {
     /// gap in one and must not warn.
     #[test]
     fn a_log_without_dependency_capture_is_not_a_gap() {
-        let d = tmp("no-capture");
+        let (d, _scratch) = crate::scratch_dir();
         let log = cache_hit_log(&d);
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
         assert_eq!(out.dep_capture, CaptureState::NotEnabled);
@@ -3559,7 +3444,7 @@ mod tests {
 
     #[test]
     fn undefined_tset_on_a_complete_log_refuses_the_graph() {
-        let d = tmp("corrupt");
+        let (d, _scratch) = crate::scratch_dir();
         let log = demo_log(&d, Some(1), false, true);
         let err = run(&Source::Path(log), &d, &d, false)
             .unwrap_err()
@@ -3583,7 +3468,7 @@ mod tests {
 
     #[test]
     fn undefined_tset_on_a_truncated_log_degrades_to_dangling() {
-        let d = tmp("torn");
+        let (d, _scratch) = crate::scratch_dir();
         let log = demo_log(&d, Some(1), false, false);
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
         assert!(
@@ -3603,7 +3488,7 @@ mod tests {
         // scan by the same visible amount, and naming this one a
         // cancelled build sends the reader hunting for a build that
         // never went wrong.
-        let d = tmp("undecodable");
+        let (d, _scratch) = crate::scratch_dir();
         let log = demo_log(&d, Some(1), true, true);
         let mut bytes = std::fs::read(&log).unwrap();
         bytes.extend_from_slice(&[0x01, 0x0e]);
@@ -3679,7 +3564,7 @@ mod tests {
     /// tool reports. Pin both directions of that contract.
     #[test]
     fn only_a_cache_served_action_carries_a_cache_object() {
-        let d = tmp("cachehit");
+        let (d, _scratch) = crate::scratch_dir();
         let log = cache_hit_log(&d);
 
         let out = run(&Source::Path(log), &d, &d, false).unwrap();

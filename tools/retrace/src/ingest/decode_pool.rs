@@ -19,16 +19,17 @@
 //! no shared post-decode byte semaphore on which an early slab could deadlock
 //! behind later completed slabs.
 //!
-//! Byte settings are flush targets, NOT compatibility limits. A final record
-//! can cross a target, and arbitrarily large records are never rejected here.
-//! Record ceilings are exact. Decoded charges include vector capacity and
-//! uniquely owned allocations (reachable allocation accounting for rare Buck
-//! errors). Raw charges include owned slab/entry capacities and error payloads.
-//! The modeled bound in test receipts uses observed largest slab/chunk sizes,
-//! not wire-size expansion guesses. It excludes the reader/decompressor, one
-//! source frame while copied, temporary protobuf allocations, allocator/RSS
-//! overhead, thread stacks and anything retained by the reducer. It is not a
-//! process-memory limit. Oversized-record allocation happens before accounting.
+//! The byte setting is a flush target, NOT a compatibility limit. A final frame
+//! can cross it, and arbitrarily large records are never rejected here.
+//! Record ceilings are exact. Decoded records are not measured: a chunk holds
+//! records of one slab only, so its bound is that slab's frames, and what they
+//! hold once decoded is an estimate.
+//! Raw charges include owned slab/entry capacities and error payloads.
+//! The modeled bound in test receipts uses the observed largest slab. It
+//! excludes decoded chunks, the reader/decompressor, one source frame while
+//! copied, temporary protobuf allocations, allocator/RSS overhead, thread
+//! stacks and anything retained by the reducer. It is not a process-memory
+//! limit.
 //!
 //! Test-only statistics are aggregated locally and published per chunk/slab, not through
 //! shared atomics per record. A live snapshot can therefore lag current work.
@@ -44,8 +45,8 @@
 //! terminates the process; it cannot recover such a panic through `join`.
 
 use std::any::Any;
+#[cfg(test)]
 use std::mem::size_of;
-use std::ops::Range;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
@@ -56,21 +57,20 @@ use std::thread::JoinHandle;
 #[cfg(test)]
 use std::time::Instant;
 
-use buck2_error::BuckErrorContext as _;
 use buck2_event_log::stream_value::StreamValue;
+use buck2_event_log_format::decode::protobuf_frame;
 use futures::FutureExt as _;
 use futures::StreamExt as _;
 use futures::channel::oneshot;
 use futures::future::Either;
 use futures::stream::BoxStream;
-use prost::Message as _;
 use prost::bytes::Bytes;
 use prost::bytes::BytesMut;
 #[cfg(test)]
 use serde::Serialize;
 
-// Queue accounting itself is production work. Aggregate receipts and clocks
-// exist only in tests: they must not add locks or timing calls to ingestion.
+// Aggregate receipts and clocks exist only in tests: they must not add locks
+// or timing calls to ingestion.
 macro_rules! record_stats {
     ($($body:tt)*) => {{
         #[cfg(test)]
@@ -86,7 +86,6 @@ pub type FrameStream = BoxStream<'static, buck2_error::Result<BytesMut>>;
 /// raw decoder as an independent reference. Normalization follows validation.
 pub(super) trait DecodeRecord: Sized + Send + 'static {
     fn project(value: StreamValue) -> Self;
-    fn heap_bytes(item: &LogItem<Self>, mode: super::HeapMode) -> usize;
     #[cfg(test)]
     fn action_kind(&self) -> u8 {
         0
@@ -98,22 +97,11 @@ impl DecodeRecord for StreamValue {
     fn project(value: StreamValue) -> Self {
         value
     }
-
-    fn heap_bytes(item: &LogItem<Self>, mode: super::HeapMode) -> usize {
-        mode.bytes(item)
-    }
 }
 
 impl DecodeRecord for super::normalized::Record {
     fn project(value: StreamValue) -> Self {
         super::normalized::project(value)
-    }
-
-    fn heap_bytes(item: &LogItem<Self>, mode: super::HeapMode) -> usize {
-        match item {
-            Ok(value) => value.heap_bytes(mode),
-            Err(error) => error_heap_bytes(error),
-        }
     }
 
     #[cfg(test)]
@@ -133,10 +121,8 @@ pub struct Config {
     /// Wire-byte flush target; slab descriptors/error storage are additional.
     pub frame_bytes: usize,
     pub frame_records: usize,
-    /// Retained decoded storage flush target, including reserved vector slots.
-    pub decoded_bytes: usize,
+    /// The most records one decoded chunk holds; all of them are of one slab.
     pub decoded_records: usize,
-    pub heap_mode: super::HeapMode,
     #[cfg(test)]
     pub compact: bool,
     pub phases: bool,
@@ -149,9 +135,7 @@ impl Default for Config {
             workers: 2,
             frame_bytes: 1024 * 1024,
             frame_records: 2048,
-            decoded_bytes: 4 * 1024 * 1024,
             decoded_records: 2048,
-            heap_mode: super::HeapMode::Fast,
             #[cfg(test)]
             compact: true,
             phases: true,
@@ -165,15 +149,10 @@ impl Config {
             (1..=8).contains(&self.workers),
             "decode pool workers must be 1..=8"
         );
-        for (name, value) in [
-            ("frame_bytes", self.frame_bytes),
-            ("decoded_bytes", self.decoded_bytes),
-        ] {
-            anyhow::ensure!(
-                (1..=256 * 1024 * 1024).contains(&value),
-                "decode pool {name} must be 1..=256 MiB"
-            );
-        }
+        anyhow::ensure!(
+            (1..=256 * 1024 * 1024).contains(&self.frame_bytes),
+            "decode pool frame_bytes must be 1..=256 MiB"
+        );
         for (name, value) in [
             ("frame_records", self.frame_records),
             ("decoded_records", self.decoded_records),
@@ -212,13 +191,7 @@ pub struct WorkerStats {
     pub error_records: u64,
     pub normalized_action_starts: u64,
     pub normalized_action_ends: u64,
-    pub largest_record_owned_bytes: usize,
-    pub largest_chunk_owned_bytes: usize,
     pub largest_chunk_records: usize,
-    pub oversized_records: u64,
-    pub over_target_chunks: u64,
-    /// Decode, unique-allocation accounting and packing; excludes send waits.
-    pub decode_and_account_ns: u64,
     pub receive_ns: u64,
     pub send_ns: u64,
 }
@@ -248,8 +221,6 @@ pub struct Stats {
     pub consumer: ConsumerStats,
     /// Observed largest slab times (workers + producer); not an actual HWM.
     pub modeled_raw_owned_bytes_bound: usize,
-    /// Observed largest chunk times (2 * workers + consumer); not an actual HWM.
-    pub modeled_decoded_owned_bytes_bound: usize,
 }
 
 #[cfg(not(test))]
@@ -285,16 +256,10 @@ impl Metrics {
     pub fn snapshot(&self) -> Stats {
         let framer = snapshot(&self.0.framer);
         let workers: Vec<_> = self.0.workers.iter().map(snapshot).collect();
-        let largest_chunk = workers
-            .iter()
-            .map(|s| s.largest_chunk_owned_bytes)
-            .max()
-            .unwrap_or(0);
         Stats {
             modeled_raw_owned_bytes_bound: framer
                 .largest_slab_owned_bytes
                 .saturating_mul(workers.len() + 1),
-            modeled_decoded_owned_bytes_bound: largest_chunk.saturating_mul(2 * workers.len() + 1),
             framer,
             workers,
             consumer: snapshot(&self.0.consumer),
@@ -307,18 +272,20 @@ fn elapsed_ns(start: Instant) -> u64 {
     start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
+#[cfg(test)]
 fn error_heap_bytes(error: &buck2_error::Error) -> usize {
     allocative::size_of_reachable(error).saturating_sub(size_of::<buck2_error::Error>())
 }
 
 enum Frame {
-    Data(Range<usize>),
+    /// How many of the slab's bytes the frame is: the frames lie end to end, in order.
+    Data(usize),
     Error(buck2_error::Error),
 }
 
 struct RawSlab {
     ordinal: u64,
-    bytes: Bytes,
+    bytes: BytesMut,
     frames: Vec<Frame>,
 }
 
@@ -367,12 +334,11 @@ impl SlabBuilder {
                 record_stats! {
                     _stats.oversized_frames += u64::from(frame.len() > _config.frame_bytes);
                 }
-                let start = self.bytes.len();
                 // Avoid geometric doubling when the final frame crosses the
                 // target. The old shared BytesMut backing is dropped here.
                 self.bytes.reserve_exact(frame.len());
                 self.bytes.extend_from_slice(&frame);
-                self.frames.push(Frame::Data(start..self.bytes.len()));
+                self.frames.push(Frame::Data(frame.len()));
             }
             Err(error) => {
                 record_stats! {
@@ -403,7 +369,8 @@ impl SlabBuilder {
         }
         RawSlab {
             ordinal,
-            bytes: Bytes::from(self.bytes),
+            // Not a copy: the `Bytes` in between is the buffer's only owner.
+            bytes: BytesMut::from(Bytes::from(self.bytes)),
             frames: self.frames,
         }
     }
@@ -493,26 +460,6 @@ async fn frame_input(
     }
 }
 
-fn decode_frame(frame: Bytes) -> LogItem {
-    let value = buck2_cli_proto::CommandProgress::decode_length_delimited(frame)
-        .buck_error_context("Invalid CommandProgress")?;
-    match value.progress {
-        Some(buck2_cli_proto::command_progress::Progress::Event(event)) => {
-            Ok(StreamValue::Event(event))
-        }
-        Some(buck2_cli_proto::command_progress::Progress::Result(result)) => {
-            Ok(StreamValue::Result(result))
-        }
-        Some(buck2_cli_proto::command_progress::Progress::PartialResult(result)) => {
-            Ok(StreamValue::PartialResult(result))
-        }
-        None => Err(buck2_error::buck2_error!(
-            buck2_error::ErrorTag::InvalidEvent,
-            "Event type not recognized"
-        )),
-    }
-}
-
 struct Chunk<T> {
     ordinal: u64,
     final_in_slab: bool,
@@ -521,35 +468,16 @@ struct Chunk<T> {
 
 struct ChunkBuilder<T> {
     items: Vec<LogItem<T>>,
-    heap_bytes: usize,
 }
 
 impl<T: DecodeRecord> ChunkBuilder<T> {
     fn new(config: Config) -> Self {
-        // Do not reserve more slots than the byte target by itself permits.
-        // Together with post-push flushing this prevents vector growth beyond
-        // that reservation; a target smaller than one slot is an explicit
-        // one-record oversize case.
-        let slots = config
-            .decoded_records
-            .min((config.decoded_bytes / size_of::<LogItem<T>>()).max(1));
         Self {
-            items: Vec::with_capacity(slots),
-            heap_bytes: 0,
+            items: Vec::with_capacity(config.decoded_records),
         }
     }
 
-    fn owned_bytes(&self) -> usize {
-        self.items
-            .capacity()
-            .saturating_mul(size_of::<LogItem<T>>())
-            .saturating_add(self.heap_bytes)
-    }
-
-    fn push(&mut self, item: LogItem<T>, config: Config, _stats: &mut WorkerStats) {
-        let heap = T::heap_bytes(&item, config.heap_mode);
-        #[cfg(test)]
-        let owned = heap.saturating_add(size_of::<LogItem<T>>());
+    fn push(&mut self, item: LogItem<T>, _stats: &mut WorkerStats) {
         record_stats! {
             _stats.records += 1;
         }
@@ -565,34 +493,15 @@ impl<T: DecodeRecord> ChunkBuilder<T> {
                 }
             }
         }
-        record_stats! {
-            _stats.largest_record_owned_bytes = _stats.largest_record_owned_bytes.max(owned);
-        }
-        record_stats! {
-            _stats.oversized_records += u64::from(owned > config.decoded_bytes);
-        }
-        self.heap_bytes = self.heap_bytes.saturating_add(heap);
         self.items.push(item);
     }
 
-    fn finish(
-        self,
-        ordinal: u64,
-        final_in_slab: bool,
-        _config: Config,
-        _stats: &mut WorkerStats,
-    ) -> Chunk<T> {
+    fn finish(self, ordinal: u64, final_in_slab: bool, _stats: &mut WorkerStats) -> Chunk<T> {
         record_stats! {
             _stats.chunks += 1;
         }
         record_stats! {
-            _stats.largest_chunk_owned_bytes = _stats.largest_chunk_owned_bytes.max(self.owned_bytes());
-        }
-        record_stats! {
             _stats.largest_chunk_records = _stats.largest_chunk_records.max(self.items.len());
-        }
-        record_stats! {
-            _stats.over_target_chunks += u64::from(self.owned_bytes() > _config.decoded_bytes);
         }
         Chunk {
             ordinal,
@@ -622,7 +531,7 @@ fn decode_slabs<T: DecodeRecord>(
         record_stats! {
             stats.receive_ns = stats.receive_ns.saturating_add(elapsed_ns(started));
         }
-        let Ok(slab) = slab else {
+        let Ok(mut slab) = slab else {
             record_stats! {
                 publish(&shared.workers[worker], &stats);
             }
@@ -637,18 +546,11 @@ fn decode_slabs<T: DecodeRecord>(
         if let Some(before_decode) = &before_decode {
             before_decode(worker, slab.ordinal);
         }
-        #[cfg(test)]
-        let started = Instant::now();
-        #[cfg(test)]
-        let send_before = stats.send_ns;
         let count = slab.frames.len();
         let mut chunk = ChunkBuilder::new(config);
-        record_stats! {
-            stats.largest_chunk_owned_bytes = stats.largest_chunk_owned_bytes.max(chunk.owned_bytes());
-        }
         for (index, frame) in slab.frames.into_iter().enumerate() {
             let item = match frame {
-                Frame::Data(range) => decode_frame(slab.bytes.slice(range)),
+                Frame::Data(len) => protobuf_frame(slab.bytes.split_to(len)),
                 Frame::Error(error) => Err(error),
             };
             let item = item.map(|value| {
@@ -658,18 +560,13 @@ fn decode_slabs<T: DecodeRecord>(
                 }
                 super::compact::clean_for_run(value, config.phases, config.expected_run.as_ref())
             });
-            // Raw and normalized payloads may coexist transiently here. The
-            // byte target below bounds retained results, not this allocation.
+            // Raw and normalized payloads may coexist transiently here.
             let item = item.map(T::project);
             let error = item.is_err();
-            chunk.push(item, config, &mut stats);
+            chunk.push(item, &mut stats);
             let final_in_slab = index + 1 == count;
-            if error
-                || final_in_slab
-                || chunk.items.len() == config.decoded_records
-                || chunk.owned_bytes() >= config.decoded_bytes
-            {
-                let finished = chunk.finish(slab.ordinal, final_in_slab, config, &mut stats);
+            if error || final_in_slab || chunk.items.len() == config.decoded_records {
+                let finished = chunk.finish(slab.ordinal, final_in_slab, &mut stats);
                 record_stats! {
                     publish(&shared.workers[worker], &stats);
                 }
@@ -681,11 +578,6 @@ fn decode_slabs<T: DecodeRecord>(
                 }
                 if sent.is_err() || shared.cancelled.load(Ordering::Relaxed) {
                     record_stats! {
-                        stats.decode_and_account_ns = stats.decode_and_account_ns.saturating_add(
-                            elapsed_ns(started).saturating_sub(stats.send_ns - send_before),
-                        );
-                    }
-                    record_stats! {
                         publish(&shared.workers[worker], &stats);
                     }
                     return Ok(());
@@ -695,11 +587,6 @@ fn decode_slabs<T: DecodeRecord>(
         }
         record_stats! {
             stats.slabs += 1;
-        }
-        record_stats! {
-            stats.decode_and_account_ns = stats
-                .decode_and_account_ns
-                .saturating_add(elapsed_ns(started).saturating_sub(stats.send_ns - send_before));
         }
         record_stats! {
             publish(&shared.workers[worker], &stats);
@@ -1034,6 +921,7 @@ mod tests {
     use std::time::Duration;
 
     use futures::Stream;
+    use prost::Message as _;
 
     use super::*;
 
@@ -1042,9 +930,7 @@ mod tests {
             workers: 2,
             frame_bytes: 128,
             frame_records: 3,
-            decoded_bytes: 1024,
             decoded_records: 2,
-            heap_mode: super::super::HeapMode::Reference,
             compact: false,
             phases: true,
             expected_run: None,
@@ -1101,7 +987,7 @@ mod tests {
                 })
             };
             let expected: Vec<_> = make()
-                .map(|r| observation(r.and_then(|b| decode_frame(b.freeze()))))
+                .map(|r| observation(r.and_then(protobuf_frame)))
                 .collect();
             let mut pool = Pool::new(
                 futures::stream::iter(make()).boxed(),
@@ -1186,7 +1072,6 @@ mod tests {
             Config {
                 frame_bytes: 4096,
                 frame_records: 4,
-                decoded_bytes: 4096,
                 decoded_records: 4,
                 ..config()
             },
@@ -1204,7 +1089,7 @@ mod tests {
         assert!(pool.next().is_none());
         assert!(pool.next_batch().is_none());
         let expected: Vec<_> = (0..8)
-            .map(|n| observation(decode_frame(frame(n).freeze())))
+            .map(|n| observation(protobuf_frame(frame(n))))
             .collect();
         assert_eq!(actual, expected);
         let stats = metrics.snapshot();
@@ -1223,14 +1108,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             observation(pool.next().unwrap()),
-            observation(decode_frame(frame(0).freeze()))
+            observation(protobuf_frame(frame(0)))
         );
         assert_eq!(
             pool.next_batch()
                 .unwrap()
                 .map(observation)
                 .collect::<Vec<_>>(),
-            vec![observation(decode_frame(frame(1).freeze()))]
+            vec![observation(protobuf_frame(frame(1)))]
         );
         assert!(pool.next_batch().is_none());
     }
@@ -1285,8 +1170,6 @@ mod tests {
 
     #[test]
     fn normalized_oversized_record_is_delivered() {
-        use super::super::normalized;
-
         let start = buck2_data::ActionExecutionStart {
             name: Some(buck2_data::ActionName {
                 category: "large".to_owned(),
@@ -1313,20 +1196,9 @@ mod tests {
             )),
         };
         let bytes = progress.encode_length_delimited_to_vec();
-        let config = Config {
-            heap_mode: super::super::HeapMode::Verify,
-            ..config()
-        };
-        let slot = size_of::<LogItem<normalized::Record>>();
-        let owned = |record: &normalized::Record| {
-            slot.saturating_add(allocative::size_of_unique_allocated_data(record))
-        };
-        let projected = normalized::project(decode_frame(Bytes::copy_from_slice(&bytes)).unwrap());
-        assert!(owned(&projected) > config.decoded_bytes);
-        drop(projected);
         let mut pool = Pool::new_normalized(
             futures::stream::iter(vec![Ok(BytesMut::from(bytes.as_slice()))]).boxed(),
-            config,
+            config(),
         )
         .unwrap();
         let mut batch = pool.next_batch().unwrap();
@@ -1354,14 +1226,7 @@ mod tests {
                 .sum::<u64>(),
             1
         );
-        assert_eq!(
-            stats
-                .workers
-                .iter()
-                .map(|w| w.oversized_records)
-                .sum::<u64>(),
-            1
-        );
+        assert_eq!(stats.framer.oversized_frames, 1);
         assert_eq!(
             stats.workers.iter().map(|w| w.error_records).sum::<u64>(),
             0
@@ -1398,13 +1263,13 @@ mod tests {
         for n in [0, 1] {
             assert_eq!(
                 observation(pool.next().unwrap()),
-                observation(decode_frame(frame(n).freeze()))
+                observation(protobuf_frame(frame(n)))
             );
         }
         assert_eq!(observation(pool.next().unwrap()).unwrap_err(), "error at 2");
         assert_eq!(
             observation(pool.next().unwrap()),
-            observation(decode_frame(frame(3).freeze()))
+            observation(protobuf_frame(frame(3)))
         );
         assert_eq!(observation(pool.next().unwrap()).unwrap_err(), "error at 4");
     }
@@ -1425,7 +1290,7 @@ mod tests {
             )),
         };
         let bytes = progress.encode_length_delimited_to_vec();
-        let expected = observation(decode_frame(Bytes::copy_from_slice(&bytes)));
+        let expected = observation(protobuf_frame(BytesMut::from(bytes.as_slice())));
         let input = futures::stream::iter(vec![Ok(BytesMut::from(bytes.as_slice()))]).boxed();
         let mut pool = Pool::new(input, config()).unwrap();
         let metrics = pool.stats_handle();
@@ -1433,16 +1298,33 @@ mod tests {
         assert!(pool.next().is_none());
         let stats = metrics.snapshot();
         assert_eq!(stats.framer.oversized_frames, 1);
-        assert_eq!(
-            stats
-                .workers
-                .iter()
-                .map(|w| w.oversized_records)
-                .sum::<u64>(),
-            1
-        );
         assert!(stats.framer.largest_slab_owned_bytes >= bytes.len());
-        assert!(stats.modeled_decoded_owned_bytes_bound >= 1024 * 1024);
+    }
+
+    #[test]
+    fn a_chunk_ends_at_its_record_limit_and_at_the_limits_of_its_slab() {
+        let wire = frame(0).len();
+        for (frame_bytes, frame_records, decoded_records, expected) in [
+            (4096, 64, 2, 2),
+            (4096, 3, 64, 3),
+            // The third frame takes its slab over the byte target.
+            (2 * wire + 1, 64, 64, 3),
+        ] {
+            let mut pool = Pool::new(
+                futures::stream::iter((0..12).map(|n| Ok(frame(n)))).boxed(),
+                Config {
+                    frame_bytes,
+                    frame_records,
+                    decoded_records,
+                    ..config()
+                },
+            )
+            .unwrap();
+            let sizes: Vec<_> = std::iter::from_fn(|| pool.next_batch())
+                .map(|batch| batch.len())
+                .collect();
+            assert_eq!(sizes, vec![expected; 12 / expected]);
+        }
     }
 
     #[test]
@@ -1501,7 +1383,7 @@ mod tests {
             for n in 0..5 {
                 assert_eq!(
                     observation(pool.next().unwrap()),
-                    observation(decode_frame(frame(n).freeze()))
+                    observation(protobuf_frame(frame(n)))
                 );
             }
             let error = pool

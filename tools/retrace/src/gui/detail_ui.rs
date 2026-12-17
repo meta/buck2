@@ -3134,7 +3134,7 @@ mod tests {
 
     #[test]
     fn inputs_by_target_groups_direct_dependencies_by_the_target_that_produced_them() {
-        let path = crate::temp_path("inputs-by-target.json");
+        let (path, _scratch) = crate::scratch_path("inputs-by-target.json");
         let row = |name: &str, target: &str, out: &str| {
             format!(
                 r#"{{"ph":"X","cat":"recipe","name":"{name}","ts":0,"dur":10,"args":{{"target":"{target}"{out}}}}}"#
@@ -3198,7 +3198,6 @@ mod tests {
             events: Vec::new(),
         };
         let inputs = inputs_by_target(&tr, &b, link as usize);
-        std::fs::remove_file(&path).ok();
         assert_eq!(inputs.producers, 3);
         assert_eq!(
             inputs.groups,

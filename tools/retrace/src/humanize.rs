@@ -101,14 +101,26 @@ pub fn ago(elapsed: std::time::Duration) -> String {
 
 /// Thousands-separated integer ("599,968") — sortable on the raw value.
 pub fn count(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
+    grouped(&n.to_string())
+}
+
+/// A number as it was formatted, with a comma between each three digits before its point:
+/// "-5314130.40" becomes "-5,314,130.40". A sign and what follows the point stay as they are.
+pub(crate) fn grouped(number: &str) -> String {
+    let (sign, rest) = match number.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", number),
+    };
+    let (whole, fraction) = rest.split_at(rest.find('.').unwrap_or(rest.len()));
+    let mut out = String::with_capacity(number.len() + whole.len() / 3);
+    out.push_str(sign);
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
     }
+    out.push_str(fraction);
     out
 }
 
@@ -209,5 +221,7 @@ mod tests {
         assert_eq!(count(1_000), "1,000");
         assert_eq!(count(599_968), "599,968");
         assert_eq!(count(1_601_203), "1,601,203");
+        assert_eq!(grouped("-123456.7891"), "-123,456.7891");
+        assert_eq!(grouped("inf"), "inf");
     }
 }

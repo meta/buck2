@@ -52,6 +52,95 @@ pub fn stop_children() {
     unix::kill_all();
 }
 
+/// A child process, stopped if it is still running when this is dropped.
+#[cfg(any(fbcode_build, all(test, unix)))]
+pub(crate) struct ChildProcess {
+    child: std::process::Child,
+    /// The child has been waited for: from then on its pid may be another process's.
+    reaped: bool,
+    /// Set for a child that is stopped together with everything it started.
+    group: Option<TrackedChild>,
+}
+
+#[cfg(any(fbcode_build, all(test, unix)))]
+impl ChildProcess {
+    /// Starts `command` so that stopping it stops everything it started: on Unix, in a process
+    /// group of its own, which is also killed if retrace is interrupted or its window closes.
+    pub(crate) fn in_group(command: &mut std::process::Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(command, 0);
+        let child = command.spawn()?;
+        Ok(Self {
+            group: Some(TrackedChild::track(child.id())),
+            child,
+            reaped: false,
+        })
+    }
+
+    /// Starts `command`. Stopping it stops the child alone.
+    #[cfg(fbcode_build)]
+    pub(crate) fn alone(command: &mut std::process::Command) -> std::io::Result<Self> {
+        Ok(Self {
+            child: command.spawn()?,
+            reaped: false,
+            group: None,
+        })
+    }
+
+    /// The child's exit status, if it has ended.
+    pub(crate) fn ended(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.try_wait()?;
+        self.reaped |= status.is_some();
+        Ok(status)
+    }
+
+    /// Waits for the child to end, looking at it every `poll`. Before each look, `ready` says
+    /// whether to look this time, or why to wait no longer; it may look itself first.
+    pub(crate) fn wait<E: From<std::io::Error>>(
+        &mut self,
+        poll: std::time::Duration,
+        mut ready: impl FnMut(&mut Self) -> Result<bool, E>,
+    ) -> Result<std::process::ExitStatus, E> {
+        loop {
+            if ready(self)?
+                && let Some(status) = self.ended()?
+            {
+                return Ok(status);
+            }
+            std::thread::sleep(poll);
+        }
+    }
+}
+
+#[cfg(any(fbcode_build, all(test, unix)))]
+impl Drop for ChildProcess {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        // The group is forgotten before the child is reaped, and killed while the unreaped child
+        // still keeps its pid from naming any other group.
+        if self.group.take().is_some() {
+            #[cfg(unix)]
+            if let Ok(pid) = i32::try_from(self.child.id()) {
+                unix::kill_group(pid);
+            }
+            #[cfg(windows)]
+            drop(
+                std::process::Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &self.child.id().to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status(),
+            );
+        }
+        // Without a group, or if the group could not be signalled, this stops the child itself.
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use std::sync::Once;
@@ -109,9 +198,14 @@ mod unix {
     }
 
     fn kill_slot(slot: usize) {
-        let pid = GROUPS[slot].swap(0, Ordering::AcqRel);
+        kill_group(GROUPS[slot].swap(0, Ordering::AcqRel));
+    }
+
+    /// Kills every process of the group that the child `pid` leads. The child must not have
+    /// been reaped: from then on its pid may name another group.
+    pub(super) fn kill_group(pid: i32) {
         if pid > 0 {
-            // SAFETY: a negative pid targets only the group this child leads.
+            // SAFETY: `kill` takes integers only, and a negative pid targets only that group.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
     }
@@ -156,6 +250,40 @@ mod unix {
             forget(slot);
             assert_ne!(GROUPS[slot].load(Ordering::Acquire), i32::MAX);
             assert_eq!(track(0), None, "pid 0 is not a child");
+        }
+
+        #[test]
+        fn a_dropped_child_is_stopped_with_all_it_started() {
+            use std::io::Read as _;
+            use std::os::fd::OwnedFd;
+            use std::os::unix::net::UnixStream;
+
+            use crate::interrupt::ChildProcess;
+
+            // The shell writes a line once it has started the `sleep`, which holds the socket
+            // open after the shell has ended.
+            let (mut ours, theirs) = UnixStream::pair().unwrap();
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "sleep 30 & echo"])
+                .stdout(OwnedFd::from(theirs));
+            let child = ChildProcess::in_group(&mut command).unwrap();
+            // The command holds the socket open too.
+            drop(command);
+            let mut byte = [0];
+            ours.read_exact(&mut byte).unwrap();
+            let pid = i32::try_from(child.child.id()).unwrap();
+            assert!(
+                GROUPS
+                    .iter()
+                    .any(|group| group.load(Ordering::Acquire) == pid),
+                "retrace stopping would stop the group too"
+            );
+            let started = Instant::now();
+            drop(child);
+            // The socket ends once nothing that could write to it is left.
+            assert_eq!(ours.read(&mut byte).unwrap(), 0);
+            assert!(started.elapsed() < Duration::from_secs(20));
         }
     }
 }

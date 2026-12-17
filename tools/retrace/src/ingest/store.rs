@@ -643,12 +643,6 @@ mod tests {
     const TEST: &str = "9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94";
     const QUERY: &str = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
 
-    fn cache(name: &str) -> PathBuf {
-        let dir = crate::temp_path(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     /// Writes `bytes` bytes to the file `name` in `dir`, last written `age` seconds ago.
     fn file(dir: &Path, name: &str, bytes: usize, age: u64) {
         let path = dir.join(name);
@@ -785,7 +779,7 @@ mod tests {
 
     #[test]
     fn the_cache_is_listed_command_by_command() {
-        let dir = cache("store-list");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         command(&dir, TEST, 500, 60);
         file(&dir, &format!("{TEST}.pb.zst"), 250, 90);
@@ -796,7 +790,6 @@ mod tests {
         std::fs::create_dir(dir.join(format!("{QUERY}-trace.json"))).unwrap();
 
         let listed = list(&dir);
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             listed.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
             [BUILD, TEST]
@@ -823,7 +816,7 @@ mod tests {
 
     #[test]
     fn a_commands_line_comes_from_the_header_of_its_trace() {
-        let dir = cache("store-args");
+        let (dir, _scratch) = crate::scratch_dir();
         let trace = |id: &str, text: &str| {
             std::fs::write(dir.join(format!("{id}-trace.json")), text).unwrap();
         };
@@ -837,7 +830,6 @@ mod tests {
         );
         trace(QUERY, "not a trace");
         let listed = list(&dir);
-        std::fs::remove_dir_all(&dir).unwrap();
         let args = |id: &str| -> Vec<String> {
             listed
                 .iter()
@@ -853,7 +845,7 @@ mod tests {
 
     #[test]
     fn removing_a_command_takes_its_files_and_leaves_its_locks() {
-        let dir = cache("store-remove");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         command(&dir, TEST, 500, 60);
         file(&dir, &format!("{BUILD}.pb.zst"), 250, 3600);
@@ -883,12 +875,11 @@ mod tests {
             freed(0, 0),
             "removing it again finds nothing"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_command_on_screen_is_in_use_and_is_not_removed() {
-        let dir = cache("store-in-use");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         command(&dir, TEST, 500, 60);
         let on_screen = Viewing::hold(&dir, BUILD).expect("should hold the command");
@@ -910,12 +901,11 @@ mod tests {
         drop(again);
         assert!(!in_use(BUILD));
         assert_eq!(remove(&dir, BUILD), freed(1000, 4));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_hold_waits_for_a_lock_that_is_taken_for_a_moment() {
-        let dir = cache("store-hold-waits");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         // what listing the cache does to see whether a window has the command, only slower
         let probe = WriterLock::try_acquire(&dir, BUILD, VIEW).expect("should lock");
@@ -935,24 +925,22 @@ mod tests {
         );
         assert_eq!(remove(&dir, BUILD), None, "and then the command is held");
         drop(held);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_command_being_converted_is_in_use() {
-        let dir = cache("store-converting");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         let converting = WriterLock::try_acquire(&dir, BUILD, "ingest").expect("should lock");
         assert!(list(&dir)[0].in_use);
         assert_eq!(remove(&dir, BUILD), None);
         drop(converting);
         assert_eq!(remove(&dir, BUILD), freed(1000, 4));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn opening_a_command_counts_as_using_it() {
-        let dir = cache("store-opened");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         command(&dir, TEST, 500, 60);
         // the older command is opened, and closed again
@@ -971,12 +959,11 @@ mod tests {
             [BUILD],
             "the command opened last should outlive the one converted last"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn trimming_removes_the_least_recently_used_until_the_cache_fits() {
-        let dir = cache("store-trim");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3 * 3600);
         command(&dir, TEST, 500, 2 * 3600);
         command(&dir, QUERY, 200, 3600);
@@ -1015,12 +1002,11 @@ mod tests {
             "a command to keep stays, even when the cache is then over its limit"
         );
         assert_eq!(ids(&dir), [TEST]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_command_that_another_retrace_removed_first_costs_no_other_command() {
-        let dir = cache("store-raced");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3 * 3600);
         command(&dir, TEST, 500, 2 * 3600);
         command(&dir, QUERY, 200, 3600);
@@ -1048,12 +1034,11 @@ mod tests {
             },
             "this trim removed nothing itself, and should not say it did"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn only_the_local_cache_is_kept_under_a_limit() {
-        let dir = cache("store-elsewhere");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         command(&dir, TEST, 500, 60);
         let trace = dir.join(format!("{TEST}-trace.json"));
@@ -1068,7 +1053,6 @@ mod tests {
             !dir.join(format!("{TEST}-view.lock")).exists(),
             "and gets no lock file"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
 
         let cached = super::super::default_out_dir();
         let cached_id = |name: String| cached_id_in(&cached.join(name), &cached);
@@ -1082,7 +1066,7 @@ mod tests {
 
     #[test]
     fn trying_to_remove_a_command_is_no_use_of_it() {
-        let dir = cache("store-removal-is-no-use");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         let before = list(&dir)[0].last_used;
         assert!(!dir.join(format!("{BUILD}-view.lock")).exists());
@@ -1100,12 +1084,11 @@ mod tests {
         // opening the command still counts as using it
         drop(Viewing::hold(&dir, BUILD));
         assert!(list(&dir)[0].last_used > before);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn removing_all_takes_the_commands_that_take_no_room_too() {
-        let dir = cache("store-remove-all");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3 * 3600);
         // a newer command whose files were emptied by something else
         file(&dir, &format!("{QUERY}-trace.json"), 0, 3600);
@@ -1136,12 +1119,11 @@ mod tests {
         );
         assert_eq!(ids(&dir), [TEST]);
         drop(on_screen);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn an_open_says_so_when_the_cache_stays_over_its_limit() {
-        let dir = cache("store-still-over");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         command(&dir, TEST, 500, 60);
         let opened = dir.join(format!("{TEST}-trace.json"));
@@ -1168,12 +1150,11 @@ mod tests {
 
         // under its limit, with nothing to remove, there is nothing to say
         assert_eq!(keep_under_in(1 << 20, &opened, &dir, patience), None);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn the_note_after_an_open_says_what_could_not_be_removed() {
-        let dir = cache("store-refused-note");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3 * 3600);
         command(&dir, TEST, 500, 2 * 3600);
         command(&dir, QUERY, 200, 3600);
@@ -1212,12 +1193,11 @@ mod tests {
              first; files taking 1000 B could not be removed"
         );
         assert_eq!(ids(&dir), [QUERY, BUILD]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_trim_waits_for_the_retrace_that_has_the_cache() {
-        let dir = cache("store-one-at-a-time");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3 * 3600);
         command(&dir, TEST, 500, 2 * 3600);
         command(&dir, QUERY, 200, 3600);
@@ -1250,12 +1230,11 @@ mod tests {
             "the cache fits by the time the trim that waited reads it"
         );
         assert_eq!(ids(&dir), [QUERY, TEST]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_listing_waits_for_the_retrace_that_has_the_cache() {
-        let dir = cache("store-listing-waits");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         command(&dir, TEST, 500, 60);
         let other = CacheLock::acquire(&dir, None).expect("should lock");
@@ -1283,12 +1262,11 @@ mod tests {
             "the directory should be read once the cache is free, not before the wait"
         );
         assert!(!entries[0].in_use);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn opening_a_command_leaves_the_limit_alone_while_a_retrace_has_the_cache() {
-        let dir = cache("store-open-does-not-wait");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         command(&dir, TEST, 500, 60);
         let opened = dir.join(format!("{TEST}-trace.json"));
@@ -1317,12 +1295,11 @@ mod tests {
             "the next open sees to the limit, and keeps the command it opened"
         );
         assert_eq!(ids(&dir), [TEST]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_trace_of_the_cache_is_known_by_any_path_to_it() {
-        let dir = cache("store-paths");
+        let (dir, _scratch) = crate::scratch_dir();
         let cache_dir = dir.join("cache");
         std::fs::create_dir_all(cache_dir.join("sub")).unwrap();
         command(&cache_dir, BUILD, 1000, 3600);
@@ -1360,12 +1337,11 @@ mod tests {
         std::fs::copy(cache_dir.join(&name), cache_dir.join("sub").join(&name)).unwrap();
         assert_eq!(known(cache_dir.join("sub").join(&name)), None);
         assert_eq!(known(cache_dir.join(format!("{BUILD}-graph.json"))), None);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_trace_is_held_by_its_path_only_while_it_is_there() {
-        let dir = cache("store-held-by-path");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         let trace = dir.join(format!("{BUILD}-trace.json"));
         let held = Viewing::of_trace_in(&trace, &dir).expect("should hold the command");
@@ -1380,7 +1356,6 @@ mod tests {
         // a trace that was removed a moment ago is not held either
         assert_eq!(remove(&dir, BUILD), freed(1000, 4));
         assert!(Viewing::of_trace_in(&trace, &dir).is_none());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -1388,7 +1363,7 @@ mod tests {
     fn a_file_that_cannot_be_removed_is_not_counted_as_room_made() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = cache("store-refused");
+        let (dir, _scratch) = crate::scratch_dir();
         command(&dir, BUILD, 1000, 3600);
         command(&dir, TEST, 500, 60);
         // a removal makes the lock files it finds missing, so they are made while it still can
@@ -1406,7 +1381,6 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         if writes_anyway {
             // whoever runs this can write wherever they like, so nothing was refused
-            std::fs::remove_dir_all(&dir).unwrap();
             return;
         }
         assert_eq!(
@@ -1470,6 +1444,5 @@ mod tests {
             "a command that cannot be removed is not one that is in use"
         );
         assert_eq!(ids(&dir).len(), 2);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

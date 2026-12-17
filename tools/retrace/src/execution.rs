@@ -635,8 +635,10 @@ mod tests {
     const CAPTURE: &str =
         "retrace-v2-1111111111111111111111111111111111111111111111111111111111111111";
 
-    fn fixture() -> (PathBuf, StoreInfo, DetailRef, DetailRef) {
-        let path = crate::temp_path("execution.bin");
+    /// A store of one action, in a scratch directory that goes when the last of these is
+    /// dropped.
+    fn fixture() -> (PathBuf, StoreInfo, DetailRef, DetailRef, tempfile::TempDir) {
+        let (path, scratch) = crate::scratch_path("execution.bin");
         let mut writer = DetailWriter::create(&path).unwrap();
         let text = writer
             .append_text(&format!("{}é", "x".repeat(PREVIEW_BYTES - 1)))
@@ -667,38 +669,21 @@ mod tests {
             .unwrap();
         let info = writer.finish().unwrap();
         stamp(&path, RUN, CAPTURE, &info).unwrap();
-        (path, info, reference, text)
+        (path, info, reference, text, scratch)
     }
 
     #[test]
     fn production_load_requires_matching_run_capture_span_and_source_generation() {
-        struct Scratch {
-            dir: PathBuf,
-            trace: PathBuf,
-            store: PathBuf,
-        }
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                std::fs::remove_file(&self.trace).ok();
-                std::fs::remove_file(&self.store).ok();
-                std::fs::remove_dir(&self.dir).ok();
-            }
-        }
-        let dir = crate::temp_path("execution-load");
-        std::fs::create_dir(&dir).unwrap();
-        let scratch = Scratch {
-            trace: dir.join("trace.json"),
-            store: store_path(&dir, RUN).unwrap(),
-            dir,
-        };
-        let (path, info, reference, _) = fixture();
-        std::fs::rename(path, &scratch.store).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
+        let trace_file = dir.join("trace.json");
+        let (path, info, reference, _, _made_in) = fixture();
+        std::fs::rename(path, store_path(&dir, RUN).unwrap()).unwrap();
         std::fs::write(
-            &scratch.trace,
+            &trace_file,
             "[\n{\"ph\":\"X\",\"name\":\"action\",\"ts\":0,\"dur\":1}\n]\n",
         )
         .unwrap();
-        let mut trace = crate::parse::parse(scratch.trace.to_str().unwrap()).unwrap();
+        let mut trace = crate::parse::parse(trace_file.to_str().unwrap()).unwrap();
         trace.runs.push(crate::types::RunInfo {
             run: RUN.into(),
             capture: Some(CAPTURE.into()),
@@ -731,13 +716,13 @@ mod tests {
         trace.runs[0].capture = Some("wrong-generation".into());
         assert!(load(&trace, &record).is_err());
         trace.runs[0].capture = Some(CAPTURE.into());
-        std::fs::write(&scratch.trace, "[]\n").unwrap();
+        std::fs::write(&trace_file, "[]\n").unwrap();
         assert!(load(&trace, &record).is_err());
     }
 
     #[test]
     fn lazy_execution_preview_is_bounded_utf8_safe_and_preserves_missingness() {
-        let (path, info, reference, text) = fixture();
+        let (path, info, reference, text, _scratch) = fixture();
         let reader = DetailReader::open(&path, RUN, CAPTURE, &info).unwrap();
         let action = reader.action(reference, 42).unwrap();
         assert_eq!(action.attempts[0].stdout.state, OutputState::NotRecorded);
@@ -747,24 +732,22 @@ mod tests {
         assert_eq!(preview.total_bytes, PREVIEW_BYTES as u64 + 1);
         assert!(preview.truncated);
         assert!(!preview.text.contains(char::REPLACEMENT_CHARACTER));
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn execution_preview_refuses_corrupt_utf8_instead_of_expanding_it() {
-        let (path, info, _, text) = fixture();
+        let (path, info, _, text, _scratch) = fixture();
         let mut file = OpenOptions::new().write(true).open(&path).unwrap();
         file.seek(std::io::SeekFrom::Start(text.offset)).unwrap();
         file.write_all(&[0xff]).unwrap();
         drop(file);
         let reader = DetailReader::open(&path, RUN, CAPTURE, &info).unwrap();
         assert!(reader.preview(text, PREVIEW_BYTES).is_err());
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn execution_output_state_and_reference_must_agree() {
-        let (path, info, _, text) = fixture();
+        let (path, info, _, text, _scratch) = fixture();
         let reader = DetailReader::open(&path, RUN, CAPTURE, &info).unwrap();
         for (state, content, valid) in [
             (OutputState::Recorded, Some(text), true),
@@ -789,14 +772,13 @@ mod tests {
             };
             assert_eq!(reader.validate_output(&output).is_ok(), valid, "{output:?}");
         }
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn execution_copy_is_exact_and_never_overwrites() {
-        let (path, info, _, text) = fixture();
+        let (path, info, _, text, _scratch) = fixture();
         let reader = DetailReader::open(&path, RUN, CAPTURE, &info).unwrap();
-        let destination = crate::temp_path("stderr.txt");
+        let destination = path.with_file_name("stderr.txt");
         reader.copy_to(text, &destination).unwrap();
         assert_eq!(
             std::fs::read_to_string(&destination).unwrap(),
@@ -804,13 +786,11 @@ mod tests {
         );
         assert!(reader.copy_to(text, &destination).is_err());
         assert_eq!(std::fs::metadata(&destination).unwrap().len(), text.len);
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_file(destination).unwrap();
     }
 
     #[test]
     fn failed_write_leaves_no_file() {
-        let destination = crate::temp_path("failed-save.txt");
+        let (destination, _scratch) = crate::scratch_path("failed-save.txt");
         let result = write_new_file(&destination, |file| {
             file.write_all(b"partial")?;
             anyhow::bail!("disk full")
@@ -821,7 +801,7 @@ mod tests {
 
     #[test]
     fn execution_store_rejects_wrong_capture_span_and_bounds() {
-        let (path, info, reference, _) = fixture();
+        let (path, info, reference, _, _scratch) = fixture();
         assert!(DetailReader::open(&path, RUN, "different", &info).is_err());
         assert!(DetailReader::open(&path, "another", CAPTURE, &info).is_err());
         let reader = DetailReader::open(&path, RUN, CAPTURE, &info).unwrap();
@@ -840,12 +820,11 @@ mod tests {
             assert!(reader.preview(bad, 10).is_err());
         }
         assert!(store_path(Path::new("/tmp"), "../../escape").is_err());
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn execution_store_refuses_in_place_replacement() {
-        let (path, info, reference, _) = fixture();
+        let (path, info, reference, _, _scratch) = fixture();
         let reader = DetailReader::open(&path, RUN, CAPTURE, &info).unwrap();
         OpenOptions::new()
             .append(true)
@@ -854,12 +833,11 @@ mod tests {
             .write_all(b"changed")
             .unwrap();
         assert!(reader.action(reference, 42).is_err());
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn a_store_written_with_a_hash_of_its_body_is_still_read_and_a_later_kind_is_not() {
-        let (path, info, reference, _) = fixture();
+        let (path, info, reference, _, _scratch) = fixture();
         let header_of = |schema: u32| {
             let mut raw = format!(
                 r#"{{"schema":{schema},"run":"{RUN}","capture":"{CAPTURE}","store":{{"sha1":"{}","bytes":{}}}}}"#,
@@ -889,12 +867,11 @@ mod tests {
         assert_eq!(named, info);
         write_header(&header_of(3));
         assert!(DetailReader::open(&path, RUN, CAPTURE, &info).is_err());
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn command_matching_never_zips_hybrid_or_restart_observations() {
-        let (path, info, reference, _) = fixture();
+        let (path, info, reference, _, _scratch) = fixture();
         let reader = DetailReader::open(&path, RUN, CAPTURE, &info).unwrap();
         let mut action = reader.action(reference, 42).unwrap();
         action.attempts[0].action_digest = Some("digest".into());
@@ -931,6 +908,5 @@ mod tests {
             action.command_for(0).is_none(),
             "remote report cannot steal overlapping local argv"
         );
-        std::fs::remove_file(path).unwrap();
     }
 }

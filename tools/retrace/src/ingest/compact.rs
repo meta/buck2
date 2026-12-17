@@ -11,10 +11,10 @@
 //! Discard decoded payload the ordered scanner never reads.
 //!
 //! This runs AFTER the ordinary decoder has validated the entire record and
-//! BEFORE retained-byte accounting / cross-thread handoff. It does not avoid
-//! prost's initial allocation, skip wire validation, filter records, or change
-//! error ordering. Its purpose is to free unused allocations on the decoding
-//! thread and avoid accounting / transferring them to the reducer.
+//! BEFORE cross-thread handoff. It does not avoid prost's initial allocation,
+//! skip wire validation, filter records, or change error ordering. Its purpose
+//! is to free unused allocations on the decoding thread and avoid transferring
+//! them to the reducer.
 //!
 //! Instant retention and consumer dispatch share `InstantKind`; adding a kind
 //! requires an explicit decision in each exhaustive scanner/profile match.
@@ -76,7 +76,7 @@ pub fn clean(mut value: StreamValue, _phases: bool) -> StreamValue {
 
     match &mut value {
         StreamValue::Event(event) => {
-            // `clear()` would retain the old allocation and its heap charge.
+            // `clear()` would retain the old allocation.
             // Invocation, not per-event trace_id, supplies the output run ID.
             event.trace_id = String::new();
             // Keep consumed kinds even without timestamps: the profile must

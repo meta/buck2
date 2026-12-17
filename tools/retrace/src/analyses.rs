@@ -28,7 +28,7 @@ use std::io::BufRead;
 
 use fxhash::FxHashMap;
 
-use crate::types::F_FAILED;
+use crate::humanize::grouped;
 use crate::types::F_NOT_RECIPE;
 use crate::types::NO_STR;
 use crate::types::Outcome;
@@ -54,6 +54,9 @@ pub fn py_float(v: f64) -> String {
     }
 }
 
+/// A duration in seconds, milliseconds or microseconds, whichever it reaches: "1559.70s",
+/// "1.5ms", "900us". A long time stays in seconds, so that two can be compared digit by digit;
+/// [`crate::humanize::dur`] rounds the same time to one unit, to be scanned ("26 minutes").
 pub fn fmt_dur(us: i64) -> String {
     // negatives (what-if regressions) format as the signed magnitude,
     // never as a raw microsecond dump ("-617749368us")
@@ -62,10 +65,8 @@ pub fn fmt_dur(us: i64) -> String {
         // must never be the thing that panics on a hostile value
         return format!("-{}", fmt_dur(us.saturating_neg()));
     }
-    if us >= 1_000_000 {
-        format!("{:.2}s", us as f64 / 1e6)
-    } else if us >= 1_000 {
-        format!("{:.1}ms", us as f64 / 1e3)
+    if us >= 1_000 {
+        fmt_dur_f(us as f64)
     } else {
         format!("{us}us")
     }
@@ -90,16 +91,10 @@ pub fn fmt_bytes(n: i64) -> String {
     if n < 1024 {
         return format!("{n} B");
     }
-    let mut v = n as f64 / 1024.0;
-    for unit in ["KiB", "MiB", "GiB"] {
-        if v < 1024.0 || unit == "GiB" {
-            return format!("{v:.1} {unit}");
-        }
-        v /= 1024.0;
-    }
-    unreachable!()
+    fmt_bytes_f(n as f64)
 }
 
+/// `fmt_bytes` on a float argument: under a kibibyte it keeps the decimals ("500.0 B").
 pub fn fmt_bytes_f(n: f64) -> String {
     if n < 1024.0 {
         return format!("{} B", py_float(n));
@@ -114,61 +109,27 @@ pub fn fmt_bytes_f(n: f64) -> String {
     unreachable!()
 }
 
-/// Truncate toward zero, group in threes.
+/// Truncate toward zero, group in threes. Unlike [`crate::humanize::count`] it keeps a minus
+/// sign: some of the counts it prints are read from the file.
 pub fn fmt_n(n: f64) -> String {
-    let i = n.trunc() as i64;
-    let neg = i < 0;
-    let digits = i.unsigned_abs().to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
-    if neg {
-        out.push('-');
-    }
-    let b = digits.as_bytes();
-    for (k, c) in b.iter().enumerate() {
-        if k > 0 && (b.len() - k).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(*c as char);
-    }
-    out
-}
-
-fn group3(s: &str) -> String {
-    let (sign, rest) = match s.strip_prefix('-') {
-        Some(r) => ("-", r),
-        None => ("", s),
-    };
-    let (int, frac) = match rest.split_once('.') {
-        Some((a, b)) => (a, Some(b)),
-        None => (rest, None),
-    };
-    let mut out = String::from(sign);
-    let b = int.as_bytes();
-    for (k, c) in b.iter().enumerate() {
-        if k > 0 && (b.len() - k).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(*c as char);
-    }
-    if let Some(f) = frac {
-        out.push('.');
-        out.push_str(f);
-    }
-    out
+    grouped(&(n.trunc() as i64).to_string())
 }
 
 pub fn fmt_secs(us: f64) -> String {
     let s = us / 1e6;
-    let mut txt = group3(&format!("{s:.2}"));
+    let mut txt = grouped(&format!("{s:.2}"));
     txt.push('s');
     if s >= 7200.0 {
-        txt.push_str(&format!(" ({}h)", group3(&format!("{:.1}", s / 3600.0))));
+        txt.push_str(&format!(" ({}h)", grouped(&format!("{:.1}", s / 3600.0))));
     }
     txt
 }
 
 /// Wall-clock rendering in UTC ("Thu 2026-08-27 16:00:00 UTC"). The GUI
 /// passes a local-timezone formatter instead; this is the headless one.
+/// The calendar is worked out here, not by `jiff`, because every `i64` of microseconds gets
+/// a date (to the year 294247) and `jiff` holds none outside the years -9999 to 9999: the
+/// GUI's formatter falls back to this one for those.
 pub fn fmt_when_utc(us: i64) -> String {
     const DOW: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     let secs = us.div_euclid(1_000_000);
@@ -1727,22 +1688,16 @@ pub struct OverviewFacts {
 }
 
 pub fn overview_facts(f: &Facts) -> OverviewFacts {
-    let t0r = f.sel.iter().map(|&e| f.ts(e)).min().unwrap_or(0);
-    let t1r = f.sel.iter().map(|&e| f.ts(e) + f.dur(e)).max().unwrap_or(0);
+    let selected = f.tr.selected_summary(f.run.as_deref());
     let (start, end) = run_bounds(&f.x.meta, f.run.as_deref());
-    let nfail = f
-        .sel
-        .iter()
-        .filter(|&&e| f.act(e).flags & F_FAILED != 0)
-        .count();
     OverviewFacts {
         start,
         end,
-        t0: t0r + f.tr.t0_abs,
-        span: t1r - t0r,
+        t0: f.sel.iter().map(|&e| f.ts(e)).min().unwrap_or(0) + f.tr.t0_abs,
+        span: selected.span_us,
         busy: f.sel.iter().map(|&e| f.dur(e)).sum(),
         nwork: f.sel.len(),
-        nfail,
+        nfail: selected.failed,
     }
 }
 
@@ -2918,6 +2873,8 @@ pub struct StallCohort {
     pub t1: i64,
     pub staged_frac: f64,
     pub lost_us: i64,
+    /// members whose record has no stage counters at all
+    pub stageless: usize,
     /// longest member (event index), for click-through
     pub sample: u32,
 }
@@ -2974,6 +2931,7 @@ pub fn stall_audit(f: &Facts) -> StallReport {
                 t1,
                 staged_frac: s as f64 / d.max(1) as f64,
                 lost_us: d - s,
+                stageless: g.iter().filter(|x| f.args(x.0).stages.is_none()).count(),
                 sample,
             }
         })
@@ -3315,10 +3273,15 @@ mod tests {
         assert_eq!(fmt_bytes(2048), "2.0 KiB");
         assert_eq!(fmt_bytes(500), "500 B");
         assert_eq!(fmt_bytes(3 << 30), "3.0 GiB");
+        // the forms for a float differ only under a millisecond and under a kibibyte
+        assert_eq!(fmt_dur_f(900.0), "900.0us");
+        assert_eq!(fmt_bytes_f(500.0), "500.0 B");
         assert_eq!(fmt_n(1_601_203.9), "1,601,203");
+        assert_eq!(fmt_n(-123_456.9), "-123,456");
         assert_eq!(fmt_secs(5_314_130_400_000.0), "5,314,130.40s (1,476.1h)");
         assert_eq!(py_float(3.0), "3.0");
         assert_eq!(fmt_when_utc(0), "Thu 1970-01-01 00:00:00 UTC");
+        assert_eq!(fmt_when_utc(i64::MAX), "Sun 294247-01-10 04:00:54 UTC");
         assert_eq!(
             shlex_join(&["buck2".into(), "build".into(), "a b".into()]),
             "buck2 build 'a b'"
@@ -3402,8 +3365,8 @@ mod tests {
 
     #[test]
     fn lazy_extras_never_switches_to_a_replacement_file() {
-        let p = crate::temp_path("lazy-generation-trace.json");
-        let replacement = crate::temp_path("lazy-generation-replacement.json");
+        let (p, _scratch) = crate::scratch_path("lazy-generation-trace.json");
+        let replacement = p.with_file_name("lazy-generation-replacement.json");
         let row = |target: &str| {
             format!(
                 "[\n{{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a\",\"ts\":0,\"dur\":10,\"args\":{{\"src\":\"{target}\",\"target\":\"{target}\",\"cfg\":\"cfg\"}}}}\n]\n"
@@ -3420,12 +3383,11 @@ mod tests {
         } else {
             assert_eq!(x.srcs, ["old"], "retained handle, never reopened path");
         }
-        std::fs::remove_file(p).ok();
     }
 
     #[test]
     fn lazy_extras_refuses_in_place_mutation() {
-        let p = crate::temp_path("lazy-mutation-trace.json");
+        let (p, _scratch) = crate::scratch_path("lazy-mutation-trace.json");
         let body = "[\n{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a\",\"ts\":0,\"dur\":10,\"args\":{\"src\":\"old\",\"target\":\"old\"}}\n]\n";
         std::fs::write(&p, body).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
@@ -3435,16 +3397,11 @@ mod tests {
         assert_eq!(x.unmatched, tr.acts.len());
         assert!(x.args.iter().all(|a| a.src.is_none()));
         assert!(x.srcs.is_empty() && x.meta.is_empty());
-        std::fs::remove_file(p).ok();
     }
 
     #[test]
     fn extras_survive_an_invalid_utf8_line_between_records() {
-        let mut p = std::env::temp_dir();
-        p.push(format!(
-            "retrace-extras-badutf8-{}.json",
-            std::process::id()
-        ));
+        let (p, _scratch) = crate::scratch_path("retrace-extras-badutf8.json");
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"[\n");
         bytes.extend_from_slice(
@@ -3459,7 +3416,6 @@ mod tests {
         std::fs::write(&p, &bytes).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
-        std::fs::remove_file(&p).ok();
         assert_eq!(tr.acts.len(), 2);
         assert_eq!(
             x.unmatched, 0,
@@ -3472,7 +3428,7 @@ mod tests {
     /// whole, priced with the recorded bytes.
     #[test]
     fn upload_bytes_alone_do_not_make_a_capture_instrumented() {
-        let p = crate::temp_path("upload-bytes-only-trace.json");
+        let (p, _scratch) = crate::scratch_path("upload-bytes-only-trace.json");
         std::fs::write(
             &p,
             concat!(
@@ -3484,7 +3440,6 @@ mod tests {
         .unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
-        std::fs::remove_file(&p).ok();
         let a = &x.args[0];
         assert!(a.iu.is_none(), "no sub-stage counters, so not instrumented");
         assert_eq!(a.iu_bytes_uploaded, Some(5_242_880));
@@ -3530,7 +3485,7 @@ mod tests {
             })
             .collect();
         assert_ne!(edited, smoke);
-        let path = crate::temp_path("smoke-failed-no-exit.json");
+        let (path, _scratch) = crate::scratch_path("smoke-failed-no-exit.json");
         std::fs::write(&path, edited).unwrap();
         let tr = parse::parse(&path.to_string_lossy()).unwrap();
         let x = load_extras(&tr);
@@ -3542,7 +3497,6 @@ mod tests {
             "{}",
             result.value
         );
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -3559,13 +3513,12 @@ mod tests {
                     }
                 })
                 .collect();
-            let path = crate::temp_path("smoke-commit.json");
+            let (path, _scratch) = crate::scratch_path("smoke-commit.json");
             std::fs::write(&path, edited).unwrap();
             let tr = parse::parse(&path.to_string_lossy()).unwrap();
             let x = load_extras(&tr);
             let f = Facts::for_run(&tr, &x, None).unwrap();
             let rows = overview_rows(&f, &overview_facts(&f), None, &fmt_when_utc);
-            std::fs::remove_file(path).unwrap();
             let keys: Vec<&str> = rows.iter().map(|r| r.key).collect();
             let at = keys.iter().position(|key| *key == "Commit");
             // it goes under the directory it was checked out in
@@ -3715,8 +3668,7 @@ mod tests {
                 1000 + k
             ));
         }
-        let mut p = std::env::temp_dir();
-        p.push(format!("retrace-stall-{}.json", std::process::id()));
+        let (p, _scratch) = crate::scratch_path("retrace-stall.json");
         std::fs::write(&p, body).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
@@ -3726,7 +3678,7 @@ mod tests {
         assert_eq!(r.cohorts[0].n, 30);
         assert_eq!(r.cohorts[0].dur_typ, 40_000_000);
         assert_eq!(r.cohorts[0].staged_frac, 0.0);
-        std::fs::remove_file(&p).ok();
+        assert_eq!(r.cohorts[0].stageless, 30);
     }
 
     #[test]
@@ -3754,12 +3706,10 @@ mod tests {
              \"dur\":700,\"args\":{\"src\":\"rustc\",\"run\":\"r\",\"tries\":2,\
              \"attempts\":[\"nonsense\",{\"status\":\"Cancelled\",\"dur_us\":7}]}},\n",
         );
-        let mut p = std::env::temp_dir();
-        p.push(format!("retrace-attempts-{}.json", std::process::id()));
+        let (p, _scratch) = crate::scratch_path("retrace-attempts.json");
         std::fs::write(&p, body).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
-        std::fs::remove_file(&p).ok();
 
         let arg = |n: &str| {
             let i = tr.names.iter().position(|s| s == n).unwrap();
@@ -3814,8 +3764,7 @@ mod tests {
             "{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"g (genrule)\",\"ts\":900,\
              \"dur\":5,\"args\":{\"src\":\"genrule\",\"run\":\"r\"}},\n",
         );
-        let mut p = std::env::temp_dir();
-        p.push(format!("retrace-peers-{}.json", std::process::id()));
+        let (p, _scratch) = crate::scratch_path("retrace-peers.json");
         std::fs::write(&p, body).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
@@ -3836,7 +3785,6 @@ mod tests {
         assert_eq!(t[0].p50_us, 30);
         assert_eq!(t[0].p90_us, 60);
         assert_eq!(t[0].total_us, 210);
-        std::fs::remove_file(&p).ok();
     }
 
     #[test]
@@ -3960,11 +3908,10 @@ mod tests {
     }
 
     fn census_of(body: &str, tag: &str) -> (Trace, Extras) {
-        let p = crate::temp_path(&format!("{tag}-trace.json"));
+        let (p, _scratch) = crate::scratch_path(&format!("{tag}-trace.json"));
         std::fs::write(&p, body).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
-        std::fs::remove_file(&p).ok();
         (tr, x)
     }
 
@@ -4223,14 +4170,10 @@ mod tests {
             body.push_str(&format!("{row},\n"));
         }
         body.push_str("]\n");
-        let p = std::env::temp_dir().join(format!(
-            "retrace-current-execution-{}.json",
-            std::process::id()
-        ));
+        let (p, _scratch) = crate::scratch_path("retrace-current-execution.json");
         std::fs::write(&p, body).unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
         let x = load_extras(&tr);
-        std::fs::remove_file(&p).ok();
         assert!(x.source_error.is_none());
         assert_eq!(x.unmatched, 0);
         for (name, _, _, _, execution, command_execution) in cases {
@@ -4278,7 +4221,7 @@ mod tests {
             (serde_json::json!(-1), None),
             (serde_json::json!("invalid"), None),
         ] {
-            let path = crate::temp_path("local-cache-counter.json");
+            let (path, _scratch) = crate::scratch_path("local-cache-counter.json");
             let row = serde_json::json!({
                 "ph":"X", "cat":"recipe", "name":"cached action", "ts":0, "dur":30_000_000,
                 "args":{"cache":{},"stages":{"local_cache_check_us":counter}}
@@ -4286,7 +4229,6 @@ mod tests {
             std::fs::write(&path, format!("[\n{row}\n]\n")).unwrap();
             let trace = parse::parse(path.to_str().unwrap()).unwrap();
             let extras = load_extras(&trace);
-            std::fs::remove_file(path).unwrap();
             assert!(extras.source_error.is_none(), "{:?}", extras.source_error);
             assert_eq!(
                 extras.args[0].stages.map(|s| s.local_cache_check_us),
@@ -4317,12 +4259,11 @@ mod tests {
                 "hashing_us": 18, "hashing_source": source,
                 "local_finalize_outputs_us": parent, "cas_artifact_us": 3,
             }});
-            let p = crate::temp_path("hash-composition.json");
+            let (p, _scratch) = crate::scratch_path("hash-composition.json");
             let row = json!({"ph": "X", "cat": "recipe", "name": "job", "ts": 0, "dur": 100, "args": args});
             std::fs::write(&p, format!("[\n{row}\n]\n")).unwrap();
             let tr = parse::parse(p.to_str().unwrap()).unwrap();
             let extras = load_extras(&tr);
-            std::fs::remove_file(&p).ok();
             assert!(extras.source_error.is_none(), "{:?}", extras.source_error);
             assert_eq!(extras.unmatched, 0);
             let typed = extras.args[0].stages.unwrap();
@@ -4339,7 +4280,7 @@ mod tests {
                 "hashing_us": i64::MAX, "hashing_source": "local_outputs",
                 "local_finalize_outputs_us": finalize_us, "cas_artifact_us": 3,
             }});
-            let path = crate::temp_path("inclusive-finalize-overflow.json");
+            let (path, _scratch) = crate::scratch_path("inclusive-finalize-overflow.json");
             let row = serde_json::json!({
                 "ph": "X", "cat": "recipe", "name": "job", "ts": 0, "dur": 100,
                 "args": args,
@@ -4347,7 +4288,6 @@ mod tests {
             std::fs::write(&path, format!("[\n{row}\n]\n")).unwrap();
             let trace = parse::parse(path.to_str().unwrap()).unwrap();
             let extras = load_extras(&trace);
-            std::fs::remove_file(path).unwrap();
             assert!(extras.source_error.is_none(), "{:?}", extras.source_error);
             assert_eq!(extras.unmatched, 0);
             assert_eq!(extras.rejected_fields, 0);
@@ -4385,7 +4325,7 @@ mod tests {
                 2,
             ),
         ] {
-            let path = crate::temp_path("poisoned-counters.json");
+            let (path, _scratch) = crate::scratch_path("poisoned-counters.json");
             std::fs::write(
                 &path,
                 format!(
@@ -4413,7 +4353,6 @@ mod tests {
             assert_eq!(action.submit_us, 20);
             assert_eq!(action.bytes_in, 42);
             assert_eq!(action.stages.unwrap().execute_us, 7);
-            std::fs::remove_file(path).unwrap();
         }
     }
 
@@ -4505,7 +4444,7 @@ mod tests {
                 0,
             ),
         ] {
-            let path = crate::temp_path("cache-stage-counters.json");
+            let (path, _scratch) = crate::scratch_path("cache-stage-counters.json");
             std::fs::write(
                 &path,
                 format!(
@@ -4527,7 +4466,6 @@ mod tests {
                     .map(|s| (s.cache_hit_us, s.prepare_us, s.hard_sum())),
                 expected
             );
-            std::fs::remove_file(path).unwrap();
         }
     }
 

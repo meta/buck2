@@ -490,12 +490,6 @@ mod tests {
     use crate::ingest::run_cached;
     use crate::ingest::testlog;
 
-    fn dir(stem: &str) -> PathBuf {
-        let d = crate::temp_path(stem);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     fn reused(out: &IngestOutput) -> bool {
         out.status_lines
             .iter()
@@ -547,7 +541,7 @@ mod tests {
 
     #[test]
     fn a_converted_file_is_known_only_by_a_stamp_of_this_converters_shape() {
-        let d = dir("cache-stamp-shape");
+        let (d, _scratch) = crate::scratch_dir();
         let id = testlog::RUN_ID;
         let path = d.join("graph.json");
         let stamped = |stamp: &str| {
@@ -570,7 +564,7 @@ mod tests {
 
     #[test]
     fn conservative_artifact_identity_detects_preserved_metadata_edits() {
-        let d = dir("cache-artifact-content-identity");
+        let (d, _scratch) = crate::scratch_dir();
         let path = d.join("artifact.json");
         let original = b"{\"run\":\"same\",\"capture\":\"same\"}\n{\"dur\":1}\n";
         let changed = b"{\"run\":\"same\",\"capture\":\"same\"}\n{\"dur\":2}\n";
@@ -625,7 +619,7 @@ mod tests {
 
     #[test]
     fn first_open_is_not_reported_as_a_cache_miss() {
-        let d = dir("first-open");
+        let (d, _scratch) = crate::scratch_dir();
         let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
         let first = run_cached(&source, &d, &d, false).unwrap();
         assert!(!reused(&first));
@@ -641,7 +635,7 @@ mod tests {
 
     #[test]
     fn cache_miss_reason_is_returned_once_not_replayed_from_the_receipt() {
-        let d = dir("cache-miss-status");
+        let (d, _scratch) = crate::scratch_dir();
         let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
         let forced = run(&source, &d, &d, false).unwrap();
         assert!(
@@ -676,7 +670,7 @@ mod tests {
     fn completed_unknown_outcome_reuses_without_claiming_success() {
         use buck2_cli_proto::command_progress::Progress;
         use buck2_data::buck_event::Data;
-        let d = dir("cache-unknown-result");
+        let (d, _scratch) = crate::scratch_dir();
         let path = testlog::demo_log(&d, Some(1), true, true);
         testlog::rewrite(&path, |records| {
             records.retain(|record| {
@@ -706,7 +700,7 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use std::sync::atomic::Ordering;
         use std::time::Duration;
-        let d = dir("cache-cancel-lock");
+        let (d, _scratch) = crate::scratch_dir();
         let held = super::super::WriterLock::acquire(&d, testlog::RUN_ID, "ingest", None).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let signal = cancel.clone();
@@ -738,7 +732,7 @@ mod tests {
 
     #[test]
     fn writer_lock_excludes_another_process() {
-        let d = dir("cache-process-lock");
+        let (d, _scratch) = crate::scratch_dir();
         let _held = super::super::WriterLock::acquire(&d, testlog::RUN_ID, "ingest", None).unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -766,7 +760,7 @@ mod tests {
 
     #[test]
     fn concurrent_cached_conversions_recheck_after_acquiring_the_lock() {
-        let d = dir("cache-concurrent-convert");
+        let (d, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&d, Some(1), true, true);
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let workers: Vec<_> = (0..2)
@@ -789,7 +783,7 @@ mod tests {
     fn a_replaced_local_header_cannot_change_the_locked_publication_command() {
         use prost::Message as _;
 
-        let d = dir("cache-replaced-header-under-lock");
+        let (d, _scratch) = crate::scratch_dir();
         let path = testlog::demo_log(&d, Some(1), true, true);
         let log = super::super::infer(&path).unwrap();
         let locked_run = super::super::trace_id(&log).unwrap();
@@ -822,7 +816,7 @@ mod tests {
 
     #[test]
     fn completed_pair_reopens_without_replacing_either_artifact() {
-        let d = dir("cache-hit");
+        let (d, _scratch) = crate::scratch_dir();
         let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
         let first = run_cached(&source, &d, &d, false).unwrap();
         assert!(!reused(&first));
@@ -839,12 +833,11 @@ mod tests {
         assert_eq!(first.outcome, second.outcome);
         // Explicit export is also the refresh operation.
         assert!(!reused(&run(&source, &d, &d, false).unwrap()));
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn missing_or_changed_execution_details_reconvert_instead_of_hiding_evidence() {
-        let d = dir("cache-execution");
+        let (d, _scratch) = crate::scratch_dir();
         let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
         run_cached(&source, &d, &d, false).unwrap();
         let path = crate::execution::store_path(&d, testlog::RUN_ID).unwrap();
@@ -859,12 +852,11 @@ mod tests {
             .unwrap();
         assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
         assert!(reused(&run_cached(&source, &d, &d, false).unwrap()));
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn options_source_changes_and_converter_versions_invalidate() {
-        let d = dir("cache-invalidate");
+        let (d, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&d, Some(1), true, true);
         let source = Source::Path(log.clone());
         run_cached(&source, &d, &d, false).unwrap();
@@ -923,12 +915,11 @@ mod tests {
                 .unwrap();
             assert!(!request.unchanged());
         }
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn missing_changed_or_unreceipted_artifacts_reconvert() {
-        let d = dir("cache-artifacts");
+        let (d, _scratch) = crate::scratch_dir();
         let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
         let first = run_cached(&source, &d, &d, false).unwrap();
         std::fs::remove_file(&first.graph_path).unwrap();
@@ -943,12 +934,11 @@ mod tests {
         std::fs::remove_file(receipt_path(&d, testlog::RUN_ID)).unwrap();
         assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
         assert!(reused(&run_cached(&source, &d, &d, false).unwrap()));
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn incomplete_capture_is_not_cached_and_a_completed_replacement_is() {
-        let d = dir("cache-incomplete");
+        let (d, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&d, Some(1), true, false);
         let source = Source::Path(log);
         assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
@@ -957,12 +947,11 @@ mod tests {
         let complete = Source::Path(testlog::demo_log(&d, Some(1), true, true));
         assert!(!reused(&run_cached(&complete, &d, &d, false).unwrap()));
         assert!(reused(&run_cached(&complete, &d, &d, false).unwrap()));
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn no_graph_capture_reuses_without_accepting_an_unrelated_sidecar() {
-        let d = dir("cache-no-graph");
+        let (d, _scratch) = crate::scratch_dir();
         let source = Source::Path(complete_no_graph_log(&d));
         let first = run_cached(&source, &d, &d, false).unwrap();
         assert!(!first.graph_path.exists());
@@ -970,13 +959,12 @@ mod tests {
         std::fs::write(&first.graph_path, b"unrelated graph").unwrap();
         assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
         assert!(!first.graph_path.exists());
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn build_id_probe_does_not_decode_a_broken_event_body() {
         use prost::Message as _;
-        let d = dir("cache-header-only");
+        let (d, _scratch) = crate::scratch_dir();
         let log = d.join("header-only.pb");
         let mut bytes = buck2_data::Invocation {
             trace_id: Some(testlog::RUN_ID.to_owned()),
@@ -987,12 +975,11 @@ mod tests {
         std::fs::write(&log, bytes).unwrap();
         let request = Request::read(&super::super::infer(&log).unwrap()).unwrap();
         assert_eq!(request.trace_id, testlog::RUN_ID);
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn build_id_reuses_a_valid_local_source_before_downloading() {
-        let d = dir("cache-build-id");
+        let (d, _scratch) = crate::scratch_dir();
         let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
         run_cached(&source, &d, &d, false).unwrap();
         // d is not a Buck checkout and has no UUID.pb.zst download. The
@@ -1000,12 +987,11 @@ mod tests {
         let out = run_cached(&Source::TraceId(testlog::RUN_ID.to_owned()), &d, &d, false).unwrap();
         assert!(reused(&out));
         assert!(!d.join(format!("{}.pb.zst", testlog::RUN_ID)).exists());
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn explicitly_requested_build_id_must_match_the_header() {
-        let d = dir("cache-wrong-build-id");
+        let (d, _scratch) = crate::scratch_dir();
         std::fs::write(d.join(".buckconfig"), b"").unwrap();
         let logs = d.join("buck-out/v2/log");
         std::fs::create_dir_all(&logs).unwrap();
@@ -1015,12 +1001,11 @@ mod tests {
         let error = run_cached(&Source::TraceId(wrong.to_owned()), &d, &d, false).unwrap_err();
         assert!(error.to_string().contains("requested build"), "{error:#}");
         assert!(!d.join(format!("{wrong}-trace.json")).exists());
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn corrupt_receipt_and_wrong_emitted_generation_cannot_become_hits() {
-        let d = dir("cache-generation");
+        let (d, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&d, Some(1), true, true);
         let source = Source::Path(log.clone());
         let out = run_cached(&source, &d, &d, false).unwrap();
@@ -1054,13 +1039,12 @@ mod tests {
                 .any(|w| w.contains("could not record reusable conversion"))
         );
         crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn same_uuid_different_capture_and_mixed_pair_cannot_reuse() {
-        let d = dir("cache-capture-a");
-        let other = dir("cache-capture-b");
+        let (d, _scratch) = crate::scratch_dir();
+        let (other, _other_scratch) = crate::scratch_dir();
         let source = Source::Path(testlog::demo_log(&d, Some(1), true, true));
         let first = run_cached(&source, &d, &d, false).unwrap();
         let different = Source::Path(complete_no_graph_log(&other));
@@ -1078,7 +1062,5 @@ mod tests {
         .unwrap();
         std::fs::copy(torn.graph_path, &first.graph_path).unwrap();
         assert!(!reused(&run_cached(&source, &d, &d, false).unwrap()));
-        std::fs::remove_dir_all(d).unwrap();
-        std::fs::remove_dir_all(other).unwrap();
     }
 }

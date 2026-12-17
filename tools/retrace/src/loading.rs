@@ -403,12 +403,6 @@ mod tests {
         (result, notes)
     }
 
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = crate::temp_path(name);
-        std::fs::create_dir_all(&dir).expect("should make a scratch directory");
-        dir
-    }
-
     /// Puts what the fixture `name` holds at `to`, in place of what was there. A copy of the
     /// file would be read-only where the fixture is, and could not be written over.
     fn put(name: &str, to: &Path) {
@@ -461,7 +455,7 @@ mod tests {
     fn a_graph_that_cannot_be_used_is_left_out_with_a_warning_or_refused_if_it_was_named() {
         let limits = LoadOpts::default();
         // a trace of its own directory, with a graph of another run beside it
-        let dir = scratch("loading-foreign-graph");
+        let (dir, _scratch) = crate::scratch_dir();
         let trace = dir.join("build-trace.json");
         put("review-trace.json", &trace);
         let beside = dir.join("build-graph.json");
@@ -514,7 +508,6 @@ mod tests {
         let (repaired, _) = loaded(&repaired);
         let graph = repaired.expect("should load").graph;
         assert!(graph.is_some_and(|g| g.targets_in_cycles > 0));
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     #[test]
@@ -543,7 +536,7 @@ mod tests {
     #[test]
     fn an_event_log_is_converted_into_the_cache_it_is_given_and_found_there_again() {
         let limits = LoadOpts::default();
-        let dir = scratch("loading-log");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&dir, Some(1), true, true);
         let cache = dir.join("cache");
         let source = ingest::Source::Path(log);
@@ -601,13 +594,12 @@ mod tests {
             Note::Status(line) => !line.contains("reusing"),
             Note::Warning(_) => true,
         }));
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     #[test]
     fn what_a_conversion_warns_of_is_told_before_what_it_did() {
         let limits = LoadOpts::default();
-        let dir = scratch("loading-warnings");
+        let (dir, _scratch) = crate::scratch_dir();
         // a record that no protobuf encoding has, after a whole build
         let log = testlog::demo_log(&dir, Some(1), true, true);
         let mut bytes = std::fs::read(&log).expect("should read the log");
@@ -635,13 +627,12 @@ mod tests {
             !notes[warnings..].iter().any(is_warning),
             "no warning after the first line of what was done: {notes:?}"
         );
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     #[test]
     fn a_load_that_was_told_to_stop_says_so_and_converts_nothing() {
         let limits = LoadOpts::default();
-        let dir = scratch("loading-cancelled");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&dir, Some(1), true, true);
         let cache = dir.join("cache");
         let source = ingest::Source::Path(log);
@@ -678,7 +669,6 @@ mod tests {
             ..request(Input::Trace(&trace), &limits)
         };
         assert!(matches!(loaded(&stopped).0, Err(LoadError::Cancelled)));
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     fn in_one_pass<'a>(
@@ -710,7 +700,7 @@ mod tests {
     #[test]
     fn an_event_log_is_read_in_one_pass_and_nothing_is_written() {
         let limits = LoadOpts::default();
-        let dir = scratch("loading-one-pass");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&dir, Some(1), true, true);
         let before = listed(&dir);
         let source = ingest::Source::Path(log.clone());
@@ -757,13 +747,12 @@ mod tests {
             "{why}"
         );
         assert_eq!(listed(&dir), before);
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     #[test]
     fn one_pass_keeps_the_row_it_was_asked_for_and_no_other() {
         let limits = LoadOpts::default();
-        let dir = scratch("loading-one-pass-keep");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&dir, Some(1), true, true);
         let source = ingest::Source::Path(log);
         let cache = dir.join("cache");
@@ -915,13 +904,12 @@ mod tests {
         assert!(bare.trace.acts.iter().all(|act| !bare.trace.holds_row(act)));
         assert!(!bare.trace.rows_are_in_a_file());
         assert!(cached.trace.rows_are_in_a_file());
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     #[test]
     fn one_pass_refuses_what_it_cannot_give() {
         let limits = LoadOpts::default();
-        let dir = scratch("loading-one-pass-refused");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&dir, Some(1), true, true);
         let before = listed(&dir);
         let source = ingest::Source::Path(log.clone());
@@ -970,13 +958,12 @@ mod tests {
             before,
             "a refusal leaves nothing behind either"
         );
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     #[test]
     fn one_pass_that_was_told_to_stop_says_so() {
         let limits = LoadOpts::default();
-        let dir = scratch("loading-one-pass-cancelled");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&dir, Some(1), true, true);
         let source = ingest::Source::Path(log);
 
@@ -1020,13 +1007,12 @@ mod tests {
         stop.store(false, Ordering::Relaxed);
         let whole = load(&stopped, &mut |_| {}).expect("should load");
         assert!(whole.graph.is_some());
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     #[test]
     fn a_stop_while_the_graph_is_made_is_the_stop_and_not_a_graph_left_out() {
         let limits = LoadOpts::default();
-        let dir = scratch("loading-one-pass-cancelled-in-graph");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::many_actions_log(&dir);
         let source = ingest::Source::Path(log);
         let stop = AtomicBool::new(false);
@@ -1056,13 +1042,12 @@ mod tests {
             .expect("should load");
         assert!(asked.get() >= 1);
         assert!(whole.graph.is_some());
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     #[test]
     fn one_pass_settles_the_run_by_its_place_and_by_its_id() {
         let limits = LoadOpts::default();
-        let dir = scratch("loading-one-pass-run");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::demo_log(&dir, Some(1), true, true);
         let source = ingest::Source::Path(log);
         for asked in [None, Some("1"), Some(testlog::RUN_ID)] {
@@ -1080,13 +1065,12 @@ mod tests {
             ..request(in_one_pass(&source, &dir, None), &limits)
         });
         assert!(matches!(second, Err(LoadError::Refused(_))));
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 
     #[test]
     fn one_pass_repairs_a_graph_with_a_cycle_only_where_it_is_asked_to() {
         let limits = LoadOpts::default();
-        let dir = scratch("loading-one-pass-cycle");
+        let (dir, _scratch) = crate::scratch_dir();
         let log = testlog::cyclic_log(&dir);
         let source = ingest::Source::Path(log);
         let cache = dir.join("cache");
@@ -1136,6 +1120,5 @@ mod tests {
                 .targets_in_cycles
         });
         assert_eq!(in_cycles, [2, 2], "both actions, both ways");
-        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 }

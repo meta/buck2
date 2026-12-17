@@ -1562,18 +1562,18 @@ pub mod socket {
         use crate::drive::Press;
         use crate::drive::Target;
 
-        /// A directory of this user's alone, for one test.
-        fn scratch(name: &str) -> PathBuf {
-            // Short on purpose: the path of a socket has to fit in about a hundred bytes.
-            let dir = std::env::temp_dir().join(format!("rc-{}-{name}", std::process::id()));
-            drop(std::fs::remove_dir_all(&dir));
-            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
-            dir
+        /// A directory of this user's alone, for one test, and what keeps it there. It is made
+        /// straight in the temporary directory: the path of a socket has to fit in about a
+        /// hundred bytes.
+        fn scratch() -> (PathBuf, tempfile::TempDir) {
+            let (dir, kept) = crate::scratch_dir();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            (dir, kept)
         }
 
         #[test]
         fn a_request_is_answered_over_the_socket_and_the_socket_goes_with_the_window() {
-            let dir = scratch("answer");
+            let (dir, _scratch) = scratch();
             let asked = Arc::new(Mutex::new(Vec::new()));
             let seen = asked.clone();
             let listening = listen_in(&dir, move |request, _| {
@@ -1617,12 +1617,11 @@ pub mod socket {
             drop(listening);
             assert!(!path.exists(), "the socket file goes with the window");
             assert!(ask(&path, &Request::Hello, Duration::from_secs(1)).is_err());
-            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         #[test]
         fn what_is_not_a_request_is_answered_with_why_and_the_window_listens_on() {
-            let dir = scratch("garbage");
+            let (dir, _scratch) = scratch();
             let listening = listen_in(&dir, |_, _| Reply::done()).unwrap();
             let send = |bytes: &[u8]| -> Reply {
                 let mut stream = UnixStream::connect(listening.path()).unwrap();
@@ -1661,12 +1660,11 @@ pub mod socket {
                 "the window still answers"
             );
             drop(listening);
-            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         #[test]
         fn a_directory_that_others_can_enter_is_not_listened_in() {
-            let dir = scratch("open");
+            let (dir, _scratch) = scratch();
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
             let error = private(&dir).unwrap_err().to_string();
             assert!(error.contains("open to other users"), "{error}");
@@ -1678,14 +1676,13 @@ pub mod socket {
                 private(&file).is_err(),
                 "a file is no directory to listen in"
             );
-            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         /// A window that is busy, or stopped, does not answer. It is a window all the same:
         /// a program is told that it does not answer, and not that there is none.
         #[test]
         fn a_window_that_does_not_answer_is_listed_as_one_that_does_not() {
-            let dir = scratch("silent");
+            let (dir, _scratch) = scratch();
             let path = path_in(&dir, 4_000_001);
             // listened on, and never answered
             let _silent = UnixListener::bind(&path).unwrap();
@@ -1704,12 +1701,11 @@ pub mod socket {
                 "4000001  (does not answer: it is busy, or it is stopped)"
             );
             assert!(path.exists(), "it is not cleared away");
-            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         #[test]
         fn a_socket_file_that_nothing_listens_on_is_cleared_away() {
-            let dir = scratch("stale");
+            let (dir, _scratch) = scratch();
             // What a window that was killed leaves: a socket file with nobody behind it.
             let stale = path_in(&dir, 4_000_000);
             drop(UnixListener::bind(&stale).unwrap());
@@ -1721,14 +1717,13 @@ pub mod socket {
                 dir.join("notes.txt").exists(),
                 "only sockets are cleared away"
             );
-            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         /// A window that is busy with a long request looks whether its caller is still
         /// there. One that waits for its answer is, and one that asked and left is not.
         #[test]
         fn a_caller_that_hung_up_is_told_from_one_that_waits() {
-            let dir = scratch("gone");
+            let (dir, _scratch) = scratch();
             let saw = Arc::new(Mutex::new(Vec::new()));
             let seen = saw.clone();
             let (begun, waited_for) = std::sync::mpsc::channel();
@@ -1764,14 +1759,13 @@ pub mod socket {
             assert!(ask(listening.path(), &Request::State, patience).unwrap().ok);
             assert_eq!(*saw.lock().unwrap(), [false, false, true, false]);
             drop(listening);
-            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         /// A window that listens and does not take a request up in the time it is given is
         /// said to be busy or stopped, in words and not as the system's error.
         #[test]
         fn a_window_that_takes_no_request_up_in_time_is_said_to_be_busy_or_stopped() {
-            let dir = scratch("slow");
+            let (dir, _scratch) = scratch();
             let path = path_in(&dir, 4_000_002);
             // listened on, and never answered
             let _silent = UnixListener::bind(&path).unwrap();
@@ -1783,7 +1777,6 @@ pub mod socket {
                 "the window did not answer in 15 seconds: it is busy with what another \
                  program asked, or its process is stopped"
             );
-            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         /// With one window, that is the window to ask. With none, or with several and none
@@ -1866,7 +1859,7 @@ pub mod socket {
         /// told nothing.
         #[test]
         fn a_program_asks_nothing_of_another_users_window() {
-            let dir = scratch("whose");
+            let (dir, _scratch) = scratch();
             let asked = Arc::new(Mutex::new(0));
             let heard = asked.clone();
             let listening = listen_in(&dir, move |_, _| {
@@ -1889,7 +1882,6 @@ pub mod socket {
             assert!(ask(listening.path(), &Request::State, patience).unwrap().ok);
             assert_eq!(*asked.lock().unwrap(), 1);
             drop(listening);
-            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         /// The manual says where a window listens, which variable names another place, and

@@ -745,7 +745,7 @@ mod tests {
 
     #[test]
     fn parallel_graph_preserves_full_indexes_cycles_and_refusals() {
-        let path = crate::temp_path("parallel-graph.jsonl");
+        let (path, _scratch) = crate::scratch_path("parallel-graph.jsonl");
         let p = path.to_str().unwrap();
         let cases = [
             "{\"t\":\"a\",\"d\":[\"x\"],\"graph\":{\"enc\":2}}\n{\"t\":\"b\"}\n{\"t\":\"c\",\"graph_end\":1}\n",
@@ -786,7 +786,6 @@ mod tests {
             .expect("should load the sole action row");
         assert_eq!(graph.targets.len(), 1);
         assert_eq!(&*graph.targets[0], "b");
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

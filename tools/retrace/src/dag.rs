@@ -441,54 +441,13 @@ impl Built {
     }
 }
 
-/// Static dispatch keeps the test-only sparse reference out of the production
-/// edge walk. Production traversal uses dense tables over actual interned keys.
-trait WalkTables {
-    fn new(keys: usize) -> Self;
-    fn state(&self, key: u32) -> u8;
-    fn set_state(&mut self, key: u32, state: u8);
-    fn completion(&self, key: u32) -> Option<u32>;
-    fn set_completion(&mut self, key: u32, node: u32);
-}
-
-#[cfg(test)]
-struct SparseWalk {
-    comp: FxHashMap<u32, u32>,
-    state: FxHashMap<u32, u8>,
-}
-
-#[cfg(test)]
-impl WalkTables for SparseWalk {
-    fn new(_keys: usize) -> Self {
-        Self {
-            comp: FxHashMap::default(),
-            state: FxHashMap::default(),
-        }
-    }
-    #[inline]
-    fn state(&self, key: u32) -> u8 {
-        self.state.get(&key).copied().unwrap_or(0)
-    }
-    #[inline]
-    fn set_state(&mut self, key: u32, state: u8) {
-        self.state.insert(key, state);
-    }
-    #[inline]
-    fn completion(&self, key: u32) -> Option<u32> {
-        self.comp.get(&key).copied()
-    }
-    #[inline]
-    fn set_completion(&mut self, key: u32, node: u32) {
-        self.comp.insert(key, node);
-    }
-}
-
+/// What the walk knows of each target: dense tables over the actual interned keys.
 struct DenseWalk {
     comp: Vec<u32>,
     state: Vec<u8>,
 }
 
-impl WalkTables for DenseWalk {
+impl DenseWalk {
     fn new(keys: usize) -> Self {
         // Five requested bytes per actual interned key, including unvisited
         // targets. Never size from an externally supplied largest numeric ID.
@@ -527,7 +486,7 @@ impl WalkTables for DenseWalk {
 /// pairing errors, call `parse::select_trace_run` and `graph::check_trace_pair`
 /// first, as the CLI and viewer do.
 pub fn build_full(tr: &Trace, g: &Graph, run_sel: Option<&str>) -> Option<(DagBundle, DagStats)> {
-    build_full_with::<DenseWalk>(tr, g, run_sel)
+    build_full_with_cancel(tr, g, run_sel, &|| false)
 }
 
 /// Cancellable [`build_full`], with the same admission rules. An inadmissible
@@ -540,20 +499,12 @@ pub fn build_full_cancellable(
 ) -> anyhow::Result<Option<(DagBundle, DagStats)>> {
     let cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
     anyhow::ensure!(!cancelled(), "graph analysis cancelled");
-    let result = build_full_with_cancel::<DenseWalk>(tr, g, run_sel, &cancelled);
+    let result = build_full_with_cancel(tr, g, run_sel, &cancelled);
     anyhow::ensure!(!cancelled(), "graph analysis cancelled");
     Ok(result)
 }
 
-fn build_full_with<W: WalkTables>(
-    tr: &Trace,
-    g: &Graph,
-    run_sel: Option<&str>,
-) -> Option<(DagBundle, DagStats)> {
-    build_full_with_cancel::<W>(tr, g, run_sel, &|| false)
-}
-
-fn build_full_with_cancel<W: WalkTables>(
+fn build_full_with_cancel(
     tr: &Trace,
     g: &Graph,
     run_sel: Option<&str>,
@@ -591,7 +542,7 @@ fn build_full_with_cancel<W: WalkTables>(
     let deps = |t: u32| -> &[u32] { g.merged_deps(t) };
     let name = |k: u32| -> &str { p.key_name(g, k) };
 
-    let mut walk = W::new(p.keys);
+    let mut walk = DenseWalk::new(p.keys);
     let mut n_cycle_edges = 0u64;
     let mut cycle_samples: Vec<String> = Vec::new();
     let mut visited = 0usize;
@@ -887,6 +838,54 @@ fn transpose(pred_off: &[u32], preds: &[u32]) -> (Vec<u32>, Vec<u32>) {
     (succ_off, succs)
 }
 
+/// The longest path that ends at each node, which the critical path and every replay of it
+/// are read from: one pass over the nodes in the order of their ids, which is a topological
+/// order. `longest[i]` becomes the length of that path, inclusive of the node's weight
+/// `w[i]`. `through` is told, for each node, the predecessor the path comes through: the
+/// first declared of those that the longest path ends at, or `u32::MAX` where no path that
+/// takes time ends at a predecessor. Returns the length of the longest path of all and the
+/// lowest node that one ends at, if any path takes time; `None` once `cancelled`.
+///
+/// Inlined, so that each caller's pass does only what that caller keeps.
+#[inline]
+pub(crate) fn longest_to_each_node(
+    w: &[i64],
+    pred_off: &[u32],
+    preds: &[u32],
+    longest: &mut [i64],
+    mut through: impl FnMut(usize, u32),
+    cancelled: &impl Fn() -> bool,
+) -> Option<(i64, Option<u32>)> {
+    let mut cp = 0i64;
+    let mut end = None;
+    // self-referential pass: reads longest[j] for j < i while writing longest[i]
+    for (i, &weight) in w.iter().enumerate() {
+        if i.is_multiple_of(4096) && cancelled() {
+            return None;
+        }
+        let ps = &preds[pred_off[i] as usize..pred_off[i + 1] as usize];
+        let mut m = 0i64;
+        let mut bp = u32::MAX;
+        for (k, &j) in ps.iter().enumerate() {
+            // A single join can have millions of predecessors.
+            if k > 0 && k.is_multiple_of(16384) && cancelled() {
+                return None;
+            }
+            if longest[j as usize] > m {
+                m = longest[j as usize];
+                bp = j;
+            }
+        }
+        longest[i] = weight.saturating_add(m);
+        through(i, bp);
+        if longest[i] > cp {
+            cp = longest[i];
+            end = Some(i as u32);
+        }
+    }
+    Some((cp, end))
+}
+
 /// The longest path ending at each node and starting at each node, both inclusive of the
 /// node's weight; the critical path's length; and its nodes in build order.
 fn longest_paths(
@@ -897,45 +896,25 @@ fn longest_paths(
     let n = w.len();
     let mut longest = vec![0i64; n];
     let mut bestp = vec![u32::MAX; n];
-    // self-referential pass: reads longest[j] for j < i while writing longest[i]
-    for (i, &weight) in w.iter().enumerate() {
-        let ps = &preds[pred_off[i] as usize..pred_off[i + 1] as usize];
-        let mut m = 0i64;
-        let mut bp = u32::MAX;
-        if let Some(&f) = ps.first() {
-            m = longest[f as usize];
-            bp = f;
-            for &j in &ps[1..] {
-                if longest[j as usize] > m {
-                    m = longest[j as usize];
-                    bp = j;
-                }
-            }
-        }
-        longest[i] = weight + m;
-        bestp[i] = bp;
-    }
-    let mut cp = 0i64;
-    let mut top = usize::MAX;
-    for (i, &l) in longest.iter().enumerate() {
-        if l > cp {
-            cp = l;
-            top = i;
-        }
-    }
+    let through = |i: usize, pred: u32| bestp[i] = pred;
+    let never = || false;
+    let (cp, top) = longest_to_each_node(w, pred_off, preds, &mut longest, through, &never)
+        .expect("an uncancelled pass completes");
     let mut cp_path: Vec<u32> = Vec::new();
-    if top != usize::MAX {
-        let mut cur = top as u32;
-        loop {
-            cp_path.push(cur);
-            let nx = bestp[cur as usize];
-            if nx == u32::MAX {
-                break;
-            }
-            cur = nx;
-        }
-        cp_path.reverse();
+    let mut cur = top;
+    while let Some(node) = cur {
+        cp_path.push(node);
+        let i = node as usize;
+        // Where nothing before a node takes time, the path goes on through the first
+        // declared predecessor.
+        cur = match bestp[i] {
+            u32::MAX => preds[pred_off[i] as usize..pred_off[i + 1] as usize]
+                .first()
+                .copied(),
+            pred => Some(pred),
+        };
     }
+    cp_path.reverse();
     // longest path STARTING at each node (inclusive): reverse pass over
     // the same topological order (preds only reference lower ids, so by
     // the time i is visited descending, down[i] is final)
@@ -1057,25 +1036,14 @@ mod tests {
         (tr, g)
     }
 
-    fn assert_dense_parity(tr: &Trace, g: &Graph, run: Option<&str>) {
-        let baseline = build_full_with::<SparseWalk>(tr, g, run);
-        match (baseline, build_full(tr, g, run)) {
-            (Some((a, sa)), Some((b, sb))) => {
-                assert_eq!(a.dag, b.dag);
-                assert_eq!(a.node_ev, b.node_ev);
-                assert_eq!(format!("{:?}", a.events), format!("{:?}", b.events));
-                assert_eq!(sa, sb);
-            }
-            (None, None) => {}
-            _ => panic!("dense DAG changed admission"),
-        }
-    }
-
     #[test]
     fn dense_dag_preserves_aliases_dead_ends_cycles_and_ties() {
-        let (tr, g) = smoke();
-        assert_dense_parity(&tr, &g, None);
-        let cases: &[(&str, &[&str])] = &[
+        // The graph's rows, then the nodes they are stitched to and the edges that are
+        // dropped for closing a cycle. With a after b: b, the two actions of a, the exit.
+        // With no edge between them: the two actions of a, b, the exit.
+        let a_after_b = [5, 5, 0, 0];
+        let apart: (_, [&[u32]; 4]) = ([5, 0, 5, 0], [&[], &[0], &[], &[1, 2]]);
+        let cases: &[(&str, &[&str], [i64; 4], [&[u32]; 4], u64)] = &[
             (
                 "switch-alias",
                 &[
@@ -1083,51 +1051,56 @@ mod tests {
                     r#"{"t":"tset:x","d":["b"],"j":1}"#,
                     r#"{"t":"b","d":[]}"#,
                 ],
+                a_after_b,
+                [&[], &[0, 0, 0], &[1], &[2, 0]],
+                0,
             ),
             (
                 "switch-cycle",
                 &[r#"{"t":"a","d":["b"]}"#, r#"{"t":"b","d":["a"]}"#],
+                a_after_b,
+                [&[], &[0], &[1], &[2, 0]],
+                1,
             ),
             (
                 "switch-self",
                 &[r#"{"t":"a","d":["a"]}"#, r#"{"t":"b","d":[]}"#],
+                apart.0,
+                apart.1,
+                1,
             ),
             (
                 "switch-dead",
                 &[r#"{"t":"a","d":["dead"]}"#, r#"{"t":"dead","d":[]}"#],
+                apart.0,
+                apart.1,
+                0,
             ),
-            ("switch-event-only", &[]),
+            ("switch-event-only", &[], apart.0, apart.1, 0),
         ];
         let tied = [
             r#"{"ph":"X","cat":"recipe","name":"a","ts":0,"dur":5}"#,
             r#"{"ph":"X","cat":"recipe","name":"b","ts":0,"dur":5}"#,
             r#"{"ph":"X","cat":"recipe","name":"a","ts":0,"dur":0}"#,
         ];
-        for &(tag, rows) in cases {
+        for &(tag, rows, weights, preds, cycle_edges) in cases {
             let (mut tr, gp) = pair(tag, &tied, rows);
             let g = crate::graph::load_graph_opts(&gp, &REPAIR).unwrap();
-            assert!(build_full_with::<SparseWalk>(&tr, &g, None).is_some());
-            assert_dense_parity(&tr, &g, None);
-            // JSON parsing clamps zero durations to one. Set the core input
-            // directly to exercise real zero-duration actionable nodes too.
+            let (b, st) = build_full(&tr, &g, None).unwrap();
+            assert_eq!(b.dag.weight_us, weights, "{tag}");
+            assert_eq!(pred_lists(&b.dag), preds, "{tag}");
+            assert_eq!(st.n_cycle_edges, cycle_edges, "{tag}");
+            // The same nodes and edges where no action takes any time: no critical path.
             for act in &mut tr.acts {
                 act.dur = 0;
             }
-            assert_dense_parity(&tr, &g, None);
-            let (zero, _) = build_full(&tr, &g, None).unwrap();
+            let (zero, st) = build_full(&tr, &g, None).unwrap();
+            assert_eq!(pred_lists(&zero.dag), preds, "{tag}");
+            assert_eq!(st.n_cycle_edges, cycle_edges, "{tag}");
             assert_eq!(zero.dag.cp, 0);
             assert!(zero.dag.cp_path.is_empty());
             std::fs::remove_file(gp).unwrap();
         }
-        // Named-only dependencies survive a torn tail but do not gain a row.
-        let (tr, gp) = pair(
-            "switch-torn",
-            &[A10, B5],
-            &[r#"{"t":"a","d":["b"]}"#, "{torn"],
-        );
-        let g = crate::graph::load_graph_opts(&gp, &REPAIR_OFF_QUIET).unwrap();
-        assert_dense_parity(&tr, &g, None);
-        std::fs::remove_file(gp).unwrap();
     }
 
     #[test]
@@ -1138,13 +1111,11 @@ mod tests {
         let (tr, gp) = pair("switch-unvisited", &[A10], &refs);
         let mut g = load_graph(&gp).unwrap();
         assert_eq!(g.n_targets(), 4097);
-        assert_dense_parity(&tr, &g, None);
         let (b, st) = build_full(&tr, &g, None).unwrap();
         assert_eq!((b.dag.cp, b.dag.weight_us.len(), st.n_events), (10, 2, 1));
         // The same strict admission gate must still reject a stamped mismatch.
         g.meta.capture = Some("unmatched-capture".to_owned());
-        assert!(build_full_with::<SparseWalk>(&tr, &g, None).is_none());
-        assert_dense_parity(&tr, &g, None);
+        assert!(build_full(&tr, &g, None).is_none());
         std::fs::remove_file(gp).unwrap();
 
         let (tr, gp) = pair(
@@ -1157,9 +1128,14 @@ mod tests {
             &[r#"{"t":"a","d":[]}"#, r#"{"t":"b","d":[]}"#],
         );
         let g = load_graph(&gp).unwrap();
-        for run in [None, Some("r1"), Some("r2"), Some("missing")] {
-            assert_dense_parity(&tr, &g, run);
-        }
+        // The length of the path, and the actions stitched and left out, for each run asked for.
+        let stitched = |run| {
+            build_full(&tr, &g, run).map(|(b, st)| (b.dag.cp, st.n_events, st.n_unattributed))
+        };
+        assert_eq!(stitched(None), None);
+        assert_eq!(stitched(Some("r1")), Some((10, 1, 1)));
+        assert_eq!(stitched(Some("r2")), Some((20, 1, 1)));
+        assert_eq!(stitched(Some("missing")), None);
         std::fs::remove_file(gp).unwrap();
     }
 
@@ -1400,7 +1376,6 @@ mod tests {
             bundle.node_ev[..5],
             [Some(1), Some(4), Some(0), Some(2), Some(5)]
         );
-        assert_dense_parity(&tr, &g, None);
     }
 
     #[test]

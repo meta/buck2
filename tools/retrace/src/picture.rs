@@ -11,13 +11,19 @@
 //! A picture of the window as a PNG file, for a program that drives the window: it is handed
 //! what the person at the window sees.
 //!
-//! No crate that retrace builds with writes images, so the file is written here, and simply.
-//! Each row is its difference from the row above. The rows are then packed into one deflate
-//! block with the fixed codes, in which a run of one byte is that byte followed by "the same
-//! again". A window is mostly flat color, which this packs to a few hundredths of its size.
+//! The `image` crate writes the file, with its own choice of settings, which packs fast
+//! rather than small. A window is mostly flat color, which this packs to a few hundredths
+//! of its size. Colors that do not pack are written as they are, so no file is much larger
+//! than its colors.
 
 use std::io;
 use std::path::Path;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use image::ExtendedColorType;
+use image::ImageEncoder as _;
+use image::codecs::png::PngEncoder;
 
 /// Colors, three bytes a pixel, row by row from the top.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,37 +96,12 @@ impl Picture {
 
     /// The picture as a PNG file.
     pub fn png(&self) -> Vec<u8> {
-        let stride = self.width * 3;
-        // every row as its difference from the row above, after the byte that says so
-        let mut rows = Vec::with_capacity((stride + 1) * self.height);
-        let nothing = vec![0; stride];
-        let mut above = nothing.as_slice();
-        for row in self.rgb.chunks_exact(stride) {
-            rows.push(FILTER_UP);
-            rows.extend(
-                row.iter()
-                    .zip(above)
-                    .map(|(here, over)| here.wrapping_sub(*over)),
-            );
-            above = row;
-        }
-        let mut packed = ZLIB_HEADER.to_vec();
-        packed.extend(deflated(&rows));
-        packed.extend(adler32(&rows).to_be_bytes());
-
-        let mut header = Vec::with_capacity(13);
+        let mut file = Vec::new();
         // `new` saw to it that both fit
-        header.extend((self.width as u32).to_be_bytes());
-        header.extend((self.height as u32).to_be_bytes());
-        header.extend(EIGHT_BIT_RGB);
-
-        let mut file = SIGNATURE.to_vec();
-        file.extend(chunk(*b"IHDR", &header));
-        // In parts, so that no part's length can outgrow the 32 bits it is written in.
-        for part in packed.chunks(MOST_IN_A_PART) {
-            file.extend(chunk(*b"IDAT", part));
-        }
-        file.extend(chunk(*b"IEND", &[]));
+        let (width, height) = (self.width as u32, self.height as u32);
+        PngEncoder::new(&mut file)
+            .write_image(&self.rgb, width, height, ExtendedColorType::Rgb8)
+            .expect("should write into memory any picture that has pixels");
         file
     }
 }
@@ -182,246 +163,19 @@ fn spans(from: usize, to: usize) -> Vec<Span> {
         .collect()
 }
 
-/// What every PNG file starts with.
-const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
-/// The end of a PNG header: 8 bits a channel, of red, green and blue, with nothing else chosen.
-const EIGHT_BIT_RGB: [u8; 5] = [8, 2, 0, 0, 0];
-/// Says of a row that each of its bytes is the difference from the byte above it.
-const FILTER_UP: u8 = 2;
-/// What a zlib stream starts with: deflate, with a window of 32 KiB, packed fast.
-const ZLIB_HEADER: [u8; 2] = [0x78, 0x01];
-/// The most bytes of a packed picture that go into one part of the file.
-const MOST_IN_A_PART: usize = 1 << 16;
-
-/// One part of a PNG file: its length, its kind, what it holds, and a check of the last two.
-fn chunk(kind: [u8; 4], holds: &[u8]) -> Vec<u8> {
-    let mut checked = kind.to_vec();
-    checked.extend(holds);
-    let mut out = Vec::with_capacity(holds.len() + 12);
-    // a part holds at most `MOST_IN_A_PART` bytes
-    out.extend((holds.len() as u32).to_be_bytes());
-    out.extend(&checked);
-    out.extend(crc32(&checked).to_be_bytes());
-    out
-}
-
-/// The check that PNG makes of each of its parts.
-fn crc32(data: &[u8]) -> u32 {
-    !data.iter().fold(u32::MAX, |crc, byte| {
-        (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
-            if crc & 1 == 1 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            }
-        })
-    })
-}
-
-/// The check that zlib makes of what it packed.
-fn adler32(data: &[u8]) -> u32 {
-    const MODULUS: u32 = 65521;
-    // the most bytes whose sums stay within 32 bits before they are brought under the modulus
-    const AT_ONCE: usize = 5552;
-    let (mut low, mut high) = (1u32, 0u32);
-    for some in data.chunks(AT_ONCE) {
-        for byte in some {
-            low += u32::from(*byte);
-            high += low;
-        }
-        low %= MODULUS;
-        high %= MODULUS;
-    }
-    (high << 16) | low
-}
-
-/// Bits, written the lowest first into bytes, as deflate has them.
-#[derive(Default)]
-struct Bits {
-    out: Vec<u8>,
-    held: u32,
-    count: u32,
-}
-
-impl Bits {
-    /// `count` bits of `value`, the lowest first. At most 16 at a time.
-    fn put(&mut self, value: u32, count: u32) {
-        self.held |= value << self.count;
-        self.count += count;
-        while self.count >= 8 {
-            self.out.push(self.held as u8);
-            self.held >>= 8;
-            self.count -= 8;
-        }
-    }
-
-    /// A code of `count` bits, which deflate writes the highest bit first.
-    fn code(&mut self, code: u32, count: u32) {
-        self.put(code.reverse_bits() >> (32 - count), count);
-    }
-
-    fn done(mut self) -> Vec<u8> {
-        if self.count > 0 {
-            self.out.push(self.held as u8);
-        }
-        self.out
-    }
-}
-
-/// How deflate says a length: the shortest length of each of its 29 codes, from code 257
-/// on, with how many more bits say how much longer.
-const LENGTHS: [(u32, u32); 29] = [
-    (3, 0),
-    (4, 0),
-    (5, 0),
-    (6, 0),
-    (7, 0),
-    (8, 0),
-    (9, 0),
-    (10, 0),
-    (11, 1),
-    (13, 1),
-    (15, 1),
-    (17, 1),
-    (19, 2),
-    (23, 2),
-    (27, 2),
-    (31, 2),
-    (35, 3),
-    (43, 3),
-    (51, 3),
-    (59, 3),
-    (67, 4),
-    (83, 4),
-    (99, 4),
-    (115, 4),
-    (131, 5),
-    (163, 5),
-    (195, 5),
-    (227, 5),
-    (258, 0),
-];
-/// The first of the codes for a length.
-const FIRST_LENGTH: u32 = 257;
-/// The code that ends a block.
-const END: u32 = 256;
-/// The longest that deflate lets "the same again" be, and the shortest.
-const LONGEST: usize = 258;
-const SHORTEST: usize = 3;
-
-/// A byte, a length or the end of the block, in deflate's fixed codes.
-fn symbol(bits: &mut Bits, symbol: u32) {
-    match symbol {
-        0..=143 => bits.code(0x30 + symbol, 8),
-        144..=255 => bits.code(0x190 + symbol - 144, 9),
-        256..=279 => bits.code(symbol - 256, 7),
-        _ => bits.code(0xc0 + symbol - 280, 8),
-    }
-}
-
-/// `length` more of the byte before: from [`SHORTEST`] to [`LONGEST`].
-fn again(bits: &mut Bits, length: usize) {
-    let length = length as u32;
-    let code = LENGTHS
-        .iter()
-        .rposition(|(shortest, _)| *shortest <= length)
-        .unwrap_or(0);
-    let (shortest, more_bits) = LENGTHS[code];
-    symbol(bits, FIRST_LENGTH + code as u32);
-    bits.put(length - shortest, more_bits);
-    // the fixed code, of five bits, for "one byte back"
-    bits.code(0, 5);
-}
-
-/// `data` as one deflate block with the fixed codes. A run of one byte is that byte, and
-/// then "the same again" for the rest of the run.
-fn deflated(data: &[u8]) -> Vec<u8> {
-    let mut bits = Bits::default();
-    // the last block, and it uses the fixed codes
-    bits.put(1, 1);
-    bits.put(1, 2);
-    let mut rest = data;
-    while let Some((&byte, after)) = rest.split_first() {
-        let run = 1 + after.iter().take_while(|next| **next == byte).count();
-        symbol(&mut bits, u32::from(byte));
-        let mut left = run - 1;
-        while left >= SHORTEST {
-            let mut take = left.min(LONGEST);
-            if (1..SHORTEST).contains(&(left - take)) {
-                // what would be left is too short to be said as a length: with three fewer
-                // now, it is not
-                take = left - SHORTEST;
-            }
-            again(&mut bits, take);
-            left -= take;
-        }
-        for _ in 0..left {
-            symbol(&mut bits, u32::from(byte));
-        }
-        rest = &rest[run..];
-    }
-    symbol(&mut bits, END);
-    bits.done()
-}
-
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 /// `bytes` as text, in base64: how a picture goes in a line of JSON.
 pub fn base64(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for three in bytes.chunks(3) {
-        let all = three.iter().enumerate().fold(0u32, |all, (at, byte)| {
-            all | (u32::from(*byte) << (16 - 8 * at))
-        });
-        for sixth in 0..4 {
-            if sixth <= three.len() {
-                text.push(BASE64[(all >> (18 - 6 * sixth) & 63) as usize] as char);
-            } else {
-                text.push('=');
-            }
-        }
-    }
-    text
+    STANDARD.encode(bytes)
 }
 
 /// The bytes that `text` is the base64 of, when it is the base64 of any.
 pub fn from_base64(text: &str) -> Option<Vec<u8>> {
-    let text = text.as_bytes();
-    if !text.len().is_multiple_of(4) {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
-    let groups = text.len() / 4;
-    for (index, four) in text.chunks(4).enumerate() {
-        // only the last group is filled out, and with one or two marks
-        let filled = four.iter().rev().take_while(|byte| **byte == b'=').count();
-        if filled > 2 || (filled > 0 && index + 1 != groups) {
-            return None;
-        }
-        let mut all = 0u32;
-        for byte in &four[..4 - filled] {
-            let sixth = BASE64.iter().position(|known| known == byte)?;
-            all = (all << 6) | sixth as u32;
-        }
-        all <<= 6 * filled;
-        bytes.extend(&all.to_be_bytes()[1..4 - filled]);
-    }
-    Some(bytes)
+    STANDARD.decode(text).ok()
 }
 
 #[cfg(test)]
 mod tests {
-    use sha1::Digest as _;
-
     use super::*;
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
-
-    fn sha1_of(bytes: &[u8]) -> String {
-        hex(&sha1::Sha1::digest(bytes))
-    }
 
     fn png_of(width: usize, height: usize, rgb: Vec<u8>) -> Vec<u8> {
         Picture::new(width, height, rgb)
@@ -429,195 +183,105 @@ mod tests {
             .png()
     }
 
-    /// Each file here is read back, by zlib and by a PNG reader, as the colors it was
-    /// written from.
-    #[test]
-    fn a_picture_is_written_as_the_png_file_that_readers_read_it_from() {
-        assert_eq!(
-            hex(&png_of(1, 1, vec![10, 20, 30])),
-            "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de\
-             0000000c49444154780163e2129103000070003f9446a4c6\
-             0000000049454e44ae426082"
-        );
-        // two rows, the second all but the same as the first
-        let two_rows = vec![
-            255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 0, 255, 0, 9, 9, 9,
-        ];
-        assert_eq!(
-            hex(&png_of(3, 2, two_rows)),
-            "89504e470d0a1a0a0000000d49484452000000030000000208020000001216f14d\
-             0000001949444154780163facfc0c0f09f8181e13f13031870727201002d5a031ecdf6285b\
-             0000000049454e44ae426082"
-        );
+    /// The picture that a PNG reader reads `file` as.
+    fn read_back(file: &[u8]) -> Picture {
+        let read =
+            image::load_from_memory_with_format(file, image::ImageFormat::Png).expect("a PNG file");
+        assert_eq!(read.color(), image::ColorType::Rgb8);
+        let (width, height) = (read.width() as usize, read.height() as usize);
+        Picture::new(width, height, read.into_rgb8().into_raw()).expect("a picture of a size")
     }
 
-    /// Flat color, runs of every length up to seven, and bytes that seldom repeat.
-    #[test]
-    fn larger_pictures_are_written_as_readers_read_them() {
-        let flat = png_of(40, 30, [27, 27, 27].repeat(1200));
-        assert_eq!(
-            flat.len(),
-            188,
-            "3,600 bytes of one color pack to very little"
-        );
-        assert_eq!(sha1_of(&flat), "45396ef91ff31cf7f8b3f34a168d4e9297376a26");
-
-        let runs: Vec<u8> = (0..2000usize)
-            .flat_map(|n| std::iter::repeat_n((n % 251) as u8, n % 7 + 1))
-            .take(3600)
-            .collect();
-        assert_eq!(
-            sha1_of(&png_of(300, 4, runs)),
-            "01bccce279e6e0f78d70e1417e38d7cc1c484dbf"
-        );
-
-        let mixed: Vec<u8> = (0..17 * 9 * 3usize)
-            .map(|i| ((i * 37 + i / 7) % 256) as u8)
-            .collect();
-        assert_eq!(
-            sha1_of(&png_of(17, 9, mixed)),
-            "8d3480ad9bbf2c0e0f984001914dafb9f28f7a66"
-        );
-    }
-
-    /// Noise does not pack: this picture comes to more than one part of a file holds, and is
-    /// written in two.
-    #[test]
-    fn a_picture_that_packs_to_more_than_a_part_holds_is_written_in_parts() {
+    /// Bytes with no pattern to them, which do not pack.
+    fn noise(bytes: usize) -> Vec<u8> {
         let mut state = 1u32;
-        let noise: Vec<u8> = (0..200 * 150 * 3)
+        (0..bytes)
             .map(|_| {
                 state = state.wrapping_mul(1_103_515_245).wrapping_add(12345) & 0x7fff_ffff;
                 (state >> 16) as u8
             })
-            .collect();
-        assert_eq!(noise[..4], [198, 126, 129, 107]);
-        let file = png_of(200, 150, noise);
-        assert_eq!(file.len(), 95195);
-        // after the signature and the header: a part as long as a part gets
-        assert_eq!(file[33..41], *b"\x00\x01\x00\x00IDAT");
-        assert_eq!(sha1_of(&file), "4cd4856cb41c235257a3ba168965c225617464e5");
+            .collect()
     }
 
-    /// Runs of every length from 1 to 300, of two bytes in turn: every way that deflate has
-    /// of saying a length is used.
+    /// A PNG reader reads each file back as the picture that it was written from: one
+    /// pixel, two rows that are all but the same, flat color, runs of every length up to
+    /// seven, bytes that seldom repeat in a picture of an odd width and height, and noise.
     #[test]
-    fn every_length_of_run_is_said_as_readers_read_it() {
-        let runs: Vec<u8> = (1..=300usize)
-            .flat_map(|length| std::iter::repeat_n(if length % 2 == 1 { 7 } else { 9 }, length))
+    fn a_picture_is_read_back_from_its_file_as_it_was() {
+        let two_rows = vec![
+            255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 0, 255, 0, 9, 9, 9,
+        ];
+        let runs: Vec<u8> = (0..2000usize)
+            .flat_map(|n| std::iter::repeat_n((n % 251) as u8, n % 7 + 1))
+            .take(3600)
             .collect();
-        assert_eq!(runs.len(), 45150);
-        let file = png_of(runs.len() / 3, 1, runs);
-        assert_eq!(file.len(), 1036);
-        assert_eq!(sha1_of(&file), "279eccd87228174d544903f4bf6911dbd6899e58");
+        let mixed: Vec<u8> = (0..17 * 9 * 3usize)
+            .map(|i| ((i * 37 + i / 7) % 256) as u8)
+            .collect();
+        for (width, height, rgb) in [
+            (1, 1, vec![10, 20, 30]),
+            (3, 2, two_rows),
+            (40, 30, [27, 27, 27].repeat(1200)),
+            (300, 4, runs),
+            (17, 9, mixed),
+            (200, 150, noise(200 * 150 * 3)),
+        ] {
+            let picture = Picture::new(width, height, rgb).expect("as many bytes as it takes");
+            assert!(read_back(&picture.png()) == picture, "{width} by {height}");
+        }
     }
 
-    /// Each row is one less than the row above, so every byte that is packed is 255: the
-    /// sums of zlib's check run high, over 24,040 bytes.
+    /// A window is mostly flat color, which packs to very little.
     #[test]
-    fn the_check_of_what_is_packed_holds_where_its_sums_run_high() {
-        let rgb: Vec<u8> = (0..40usize)
-            .flat_map(|row| std::iter::repeat_n((255 - row) as u8, 600))
-            .collect();
-        assert_eq!(
-            sha1_of(&png_of(200, 40, rgb)),
-            "4f06cc6e86d34345502c99544fa611b46bdce342"
+    fn a_picture_of_one_color_is_small() {
+        let colors = 300 * 200 * 3;
+        let file = png_of(300, 200, [27, 64, 200].repeat(300 * 200));
+        assert!(
+            file.len() < colors / 50,
+            "180,000 bytes of one color: {}",
+            file.len()
         );
     }
 
-    /// The check as zlib defines it: both sums are brought under the modulus after every
-    /// byte, so neither can outgrow anything.
-    fn adler32_byte_by_byte(data: &[u8]) -> u32 {
-        let (low, high) = data.iter().fold((1u32, 0u32), |(low, high), byte| {
-            let low = (low + u32::from(*byte)) % 65521;
-            (low, (high + low) % 65521)
-        });
-        (high << 16) | low
+    /// The most bytes that the file of a picture of `width` by `height` pixels comes to:
+    /// its colors as they are and one byte more for each row, five more for every 65,535
+    /// of those, and under a hundred more.
+    fn most(width: usize, height: usize) -> usize {
+        let rows = (width * 3 + 1) * height;
+        rows + rows.div_ceil(65535) * 5 + 100
     }
 
-    /// As many bytes as the check takes in at once, which leave its first sum one under the
-    /// modulus, and then as many of 255: the second sum gets as far as it can before it is
-    /// brought under the modulus again.
-    fn runs_high(at_once: usize) -> Vec<u8> {
-        let mut data = vec![0; at_once];
-        // 256 times 255 and 239 are 65,519: with the 1 that the sum starts at, 65,520
-        data[..256].fill(255);
-        data[256] = 239;
-        data.extend(std::iter::repeat_n(255, at_once));
-        data
-    }
-
-    /// The check takes in 5,552 bytes before it brings its sums under the modulus: the most
-    /// that its second sum has room for in 32 bits. One byte more at once, and the data of
-    /// that length here is one that it has no room for.
+    /// The most that a picture comes to. Noise does not pack, and what does not pack is
+    /// written as it is: three bytes for each pixel, and little more. As text, that is four
+    /// bytes for each pixel, which is what the manual's section on `shot` says an answer
+    /// can come to.
     #[test]
-    fn the_check_takes_in_no_more_at_once_than_its_sums_have_room_for() {
-        // as zlib has them
-        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
-        assert_eq!(adler32(&runs_high(5552)), 0xb97f_9b8a);
-        assert_eq!(adler32(&runs_high(5553)), 0x5616_9c89);
-        assert_eq!(adler32(&[255; 6000]), 0xa497_59ea);
-        assert_eq!(adler32_byte_by_byte(&runs_high(5803)), 0x5774_959e);
-        // From 5,804 bytes at once on, 6,000 bytes of 255 are too many. Up to there, the
-        // data made for each length is.
-        for at_once in 5552..=5803 {
-            let data = runs_high(at_once);
-            assert_eq!(
-                adler32(&data),
-                adler32_byte_by_byte(&data),
-                "data that runs high for {at_once} bytes at once"
+    fn a_picture_that_does_not_pack_comes_to_three_bytes_for_each_pixel() {
+        for (width, height) in [(17, 9), (300, 200)] {
+            let file = png_of(width, height, noise(width * height * 3));
+            let colors = width * height * 3;
+            assert!(
+                (colors..=most(width, height)).contains(&file.len()),
+                "{width} by {height}: {}",
+                file.len()
             );
         }
-    }
-
-    /// The most that a picture comes to. No byte is the same as the one before it, so
-    /// nothing is said as "the same again", and every byte differs from the one above it by
-    /// 144 or more, which takes the longest code there is: nine bits. As text, that is
-    /// four and a half bytes for each pixel, which is what the manual's section on `shot`
-    /// says an answer can come to.
-    #[test]
-    fn a_picture_comes_to_no_more_than_nine_bits_for_each_byte_of_color() {
-        let (width, height) = (300, 200);
-        let stride = width * 3;
-        let mut rgb: Vec<u8> = Vec::with_capacity(stride * height);
-        for at in 0..stride * height {
-            let above = if at >= stride { rgb[at - stride] } else { 0 };
-            rgb.push(above.wrapping_add(144 + (at % 112) as u8));
-        }
-        let file = png_of(width, height, rgb);
-        let colors = stride * height;
-        assert!(file.len() > colors * 9 / 8, "{}", file.len());
-        let most = width * height * 9 / 2;
-        let text = base64(&file).len();
+        let pixels = 300 * 200;
+        let text = base64(&png_of(300, 200, noise(pixels * 3))).len();
         assert!(
-            (most..most + most / 500).contains(&text),
-            "four and a half bytes a pixel, and a fifth of a hundredth: {text}"
+            (pixels * 4..pixels * 4 + pixels / 100).contains(&text),
+            "four bytes a pixel, and under a hundredth of one more: {text}"
+        );
+
+        let megabytes = |width, height| (most(width, height).div_ceil(3) * 4) as f64 / 1e6;
+        let says = format!(
+            "At the very most it is about four bytes for each point of the window: {:.1} MB \
+             for that window, and {:.0} MB for one of 3840 by 2160 points.",
+            megabytes(1500, 950),
+            megabytes(3840, 2160)
         );
         let manual = crate::drive::manual_in_a_line();
-        assert!(manual.contains("about four and a half bytes for each point of the window"));
-    }
-
-    /// "The same again" is said for at most 258 bytes and at least 3: a run is cut so that
-    /// no cut leaves one or two bytes over.
-    #[test]
-    fn a_run_of_any_length_is_cut_into_lengths_that_deflate_can_say() {
-        for (run, file) in [
-            (255, "c6c9a5a1428986258520ff99711dce2684ecd11b"),
-            (258, "8e7dfdaf603ffaea042b645a31d0b58570b8f209"),
-            (261, "798d81c52ec76e92bf4610e502f3600c220d000d"),
-            (516, "0792d94361b7b313a8acf46ca3c8143384fd8767"),
-            (519, "29d1c6ebf9ac54b29959ee2bf94a88970086c107"),
-            (777, "af8ebec6bf6f59c3ca0f058134324f85f5a8ef22"),
-        ] {
-            let mut row = vec![7; 3];
-            row.extend(std::iter::repeat_n(9, run));
-            row.extend([7; 3]);
-            assert_eq!(
-                sha1_of(&png_of(row.len() / 3, 1, row)),
-                file,
-                "a run of {run}"
-            );
-        }
+        assert!(manual.contains(&says), "docs/driving.md: {says}");
     }
 
     #[test]
@@ -645,33 +309,14 @@ mod tests {
         assert_eq!(picture.color_at(0, 2), None);
     }
 
-    /// A directory of the test's own, removed when dropped.
-    struct Scratch(std::path::PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("retrace-picture-{}-{name}", std::process::id()));
-            drop(std::fs::remove_dir_all(&dir));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        /// The names of what is in it.
-        fn holds(&self) -> Vec<String> {
-            let mut names: Vec<String> = std::fs::read_dir(&self.0)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            names
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).ok();
-        }
+    /// The names of what is in `dir`.
+    fn holds(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     /// A picture is written beside the file that it is for, and moved over it once it is
@@ -679,11 +324,11 @@ mod tests {
     /// beside it.
     #[test]
     fn a_picture_that_cannot_be_written_whole_leaves_the_file_that_was_there() {
-        let scratch = Scratch::new("whole");
-        let file = scratch.0.join("window.png");
+        let (dir, _scratch) = crate::scratch_dir();
+        let file = dir.join("window.png");
         put_in(&file, b"the picture before").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"the picture before");
-        assert_eq!(scratch.holds(), ["window.png"]);
+        assert_eq!(holds(&dir), ["window.png"]);
 
         // The disk fills up half way through.
         let why = moved_into_place(&file, |at| {
@@ -693,16 +338,16 @@ mod tests {
         .expect_err("not written");
         assert_eq!(why.to_string(), "no room is left");
         assert_eq!(std::fs::read(&file).unwrap(), b"the picture before");
-        assert_eq!(scratch.holds(), ["window.png"], "nothing is left beside it");
+        assert_eq!(holds(&dir), ["window.png"], "nothing is left beside it");
 
         put_in(&file, b"the picture after").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"the picture after");
-        assert_eq!(scratch.holds(), ["window.png"]);
+        assert_eq!(holds(&dir), ["window.png"]);
 
         // Where there is no folder to write in, nothing is written.
-        let nowhere = scratch.0.join("no-such-folder").join("window.png");
+        let nowhere = dir.join("no-such-folder").join("window.png");
         assert!(put_in(&nowhere, b"a picture").is_err());
-        assert_eq!(scratch.holds(), ["window.png"]);
+        assert_eq!(holds(&dir), ["window.png"]);
     }
 
     /// A file that is a link to another stays a link: the picture goes into the file that
@@ -712,11 +357,11 @@ mod tests {
     fn a_picture_is_written_through_a_link_and_keeps_the_files_permissions() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let scratch = Scratch::new("link");
-        let kept = scratch.0.join("kept.png");
+        let (dir, _scratch) = crate::scratch_dir();
+        let kept = dir.join("kept.png");
         std::fs::write(&kept, b"before").unwrap();
         std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let link = scratch.0.join("latest.png");
+        let link = dir.join("latest.png");
         std::os::unix::fs::symlink(&kept, &link).unwrap();
 
         put_in(&link, b"after").unwrap();
@@ -724,7 +369,7 @@ mod tests {
         assert_eq!(std::fs::read(&kept).unwrap(), b"after");
         let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        assert_eq!(scratch.holds(), ["kept.png", "latest.png"]);
+        assert_eq!(holds(&dir), ["kept.png", "latest.png"]);
     }
 
     #[test]
@@ -770,24 +415,17 @@ mod tests {
         assert_eq!(flat.scaled_to(3, 2).rgb, [27, 64, 200].repeat(6));
     }
 
+    /// The text is base64 as most programs read it: with `+` and `/`, and filled out with
+    /// `=`.
     #[test]
     fn bytes_go_into_base64_and_come_back() {
-        for (bytes, text) in [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foob", "Zm9vYg=="),
-            ("fooba", "Zm9vYmE="),
-            ("foobar", "Zm9vYmFy"),
-        ] {
-            assert_eq!(base64(bytes.as_bytes()), text);
-            assert_eq!(from_base64(text).as_deref(), Some(bytes.as_bytes()));
-        }
+        assert_eq!(base64(&[0xfb, 0xff]), "+/8=");
+        assert_eq!(from_base64("+/8="), Some(vec![0xfb, 0xff]));
         let every: Vec<u8> = (0..=255).collect();
         assert_eq!(from_base64(&base64(&every)), Some(every));
-        assert_eq!(base64(&[0xfb, 0xff]), "+/8=");
-        for wrong in ["Zg=", "Z", "Zg==Zg==", "Z===", "Zm9*", "=m9v", "Zm=v"] {
+        for wrong in [
+            "+/8", "+", "+===", "-_8=", "+/8=+/8=", "+/8*", "=/8=", "+/=8",
+        ] {
             assert_eq!(from_base64(wrong), None, "{wrong}");
         }
     }

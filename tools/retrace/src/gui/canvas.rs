@@ -2079,11 +2079,9 @@ mod tests {
     }
 
     fn app_from(events: &str, tag: &str) -> Trace {
-        let p = crate::temp_path(&format!("mini-{tag}.json"));
+        let (p, _scratch) = crate::scratch_path(&format!("mini-{tag}.json"));
         std::fs::write(&p, format!("[\n{events}")).unwrap();
-        let tr = parse::parse(p.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&p).ok();
-        tr
+        parse::parse(p.to_str().unwrap()).unwrap()
     }
 
     /// Aaron's complaint, as a test: the timeline showed thirty lanes of
@@ -2218,7 +2216,7 @@ mod tests {
         // ts/span rounds to exactly 1.0 in f64 once the span outgrows
         // 2^53 us, putting the raw start bucket one past the difference
         // array; the clamp must keep it in range instead of panicking
-        let p = crate::temp_path("conc.json");
+        let (p, _scratch) = crate::scratch_path("conc.json");
         std::fs::write(
             &p,
             concat!(
@@ -2231,7 +2229,6 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(p.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&p).ok();
         let (out, max) = build_concurrency(&tr);
         assert_eq!(out.len(), 8192);
         assert!(max >= 1, "both bars counted somewhere in range");

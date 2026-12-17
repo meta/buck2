@@ -13,6 +13,7 @@
 //! BUILD in the trace is data, not a tool failure.
 
 use retrace::analyses;
+use retrace::cli::Verb;
 use retrace::config;
 use retrace::export;
 use retrace::loading;
@@ -41,26 +42,11 @@ fn stdout_write(args: std::fmt::Arguments<'_>, newline: bool) {
 macro_rules! println { ($($arg:tt)*) => { stdout_write(format_args!($($arg)*), true) }; }
 macro_rules! print { ($($arg:tt)*) => { stdout_write(format_args!($($arg)*), false) }; }
 
-/// Prints the help: the `--help` form when `long`, the `-h` summary otherwise. It goes to stdout
-/// when asked for, and to stderr alongside a usage error.
-fn print_help(long: bool, to_stdout: bool) {
-    use std::io::IsTerminal;
-    let terminal = if to_stdout {
-        std::io::stdout().is_terminal()
-    } else {
-        std::io::stderr().is_terminal()
-    };
-    let text = retrace::help::render(long, terminal && std::env::var_os("NO_COLOR").is_none());
-    if to_stdout {
-        print!("{text}");
-    } else {
-        eprint!("{text}");
-    }
-}
-
 /// A usage error: the `-h` summary on stderr, exit 2.
 fn usage_error() -> ! {
-    print_help(false, false);
+    use std::io::IsTerminal;
+    let styled = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    eprint!("{}", retrace::cli::Args::summary(styled));
     std::process::exit(2);
 }
 
@@ -264,55 +250,35 @@ fn ctl_shot(_: Option<u32>, json: bool, _: &std::path::Path) -> i32 {
 }
 
 /// `retrace ingest …`: headless export, converter-style status lines
-/// on stdout.
-fn ingest_main(args: &[String]) -> ! {
-    let positional = validate_args(args, retrace::help::INGEST_FLAGS);
-    let source = if args.iter().any(|a| a == "--last") {
-        retrace::ingest::Source::Last
-    } else {
-        match positional {
-            Some(arg) => retrace::ingest::classify_source(arg).unwrap_or_else(|| {
-                refuse(&format!(
-                    "{arg}: not an event log (known extensions: .pb.zst, .pb.gz, .pb, \
-                     .proto, .json-lines[.zst|.gz]) or a Command ID"
-                ))
-            }),
-            None => refuse("ingest wants an event-log path, a Command ID, or --last"),
-        }
-    };
-    let out = run_ingest(&source, args, std::path::Path::new("."));
-    for line in &out.status_lines {
-        println!("{line}");
-    }
-    std::process::exit(0);
-}
-
-/// The `ingest` verb's conversion: resolves `--out=`/`--phases`, refuses on
-/// error, and reports warnings on stderr.  `default_out` is the verb's
-/// own: an explicit `retrace ingest` exports where it is invoked, and always
+/// on stdout. An explicit `retrace ingest` exports where it is invoked, and always
 /// converts. Opening an event log goes through `loading::load`, which
 /// reuses a completed conversion.
-fn run_ingest(
-    source: &retrace::ingest::Source,
-    args: &[String],
-    default_out: &std::path::Path,
-) -> retrace::ingest::IngestOutput {
-    let out_dir = args
-        .iter()
-        .find_map(|a| a.strip_prefix("--out="))
-        .map_or_else(|| default_out.to_owned(), std::path::PathBuf::from);
-    let phases = args.iter().any(|a| a == "--phases");
+fn ingest_main(args: &retrace::cli::Ingest) -> ! {
+    let source = match args.input.as_deref() {
+        None => retrace::ingest::Source::Last,
+        Some("") => refuse("input must not be empty; use --last to open the latest command"),
+        Some(arg) => retrace::ingest::classify_source(arg).unwrap_or_else(|| {
+            refuse(&format!(
+                "{arg}: not an event log (known extensions: .pb.zst, .pb.gz, .pb, \
+                 .proto, .json-lines[.zst|.gz]) or a Command ID"
+            ))
+        }),
+    };
+    let out_dir = args.out.as_deref().unwrap_or(std::path::Path::new("."));
     // a command line names the checkout by being run inside it, so the
     // working directory is the right place to start looking for its logs
     let from = std::env::current_dir().unwrap_or_else(|e| refuse(&format!("{e}")));
-    let out = match retrace::ingest::run(source, &out_dir, &from, phases) {
+    let out = match retrace::ingest::run(&source, out_dir, &from, args.phases) {
         Ok(out) => out,
         Err(e) => refuse(&format!("{e:#}")),
     };
     for w in &out.warnings {
         eprintln!("warning: {w}");
     }
-    out
+    for line in &out.status_lines {
+        println!("{line}");
+    }
+    std::process::exit(0);
 }
 
 fn refuse(msg: &str) -> ! {
@@ -365,73 +331,22 @@ fn bench(tr: &Trace) {
     }
 }
 
-/// Refuses the first argument that looks like an option and is not in
-/// `known`.  Every entry path validates through here, so a verb that
-/// owns its own flag world cannot forget to.
-fn refuse_unknown_flags(args: &[String], known: &[impl AsRef<str>]) {
-    let Some(bad) = args.iter().find(|a| {
-        a.starts_with('-')
-            && !known
-                .iter()
-                .map(AsRef::as_ref)
-                .any(|k| match k.strip_suffix('=') {
-                    Some(_) => a.starts_with(k),
-                    None => a.as_str() == k,
-                })
-    }) else {
-        return;
-    };
-    refuse(&format!("unknown option {bad} (see 'retrace --help')"));
-}
-
-/// Resolve syntax before opening a source or creating any artifacts.
-fn validate_args<'a>(args: &'a [String], known: &[impl AsRef<str>]) -> Option<&'a String> {
-    refuse_unknown_flags(args, known);
-    let mut keys = std::collections::HashSet::new();
-    let mut positional = None;
-    for arg in args {
-        if arg.starts_with('-') {
-            let key = arg.split('=').next().unwrap_or(arg);
-            if !keys.insert(key) {
-                refuse(&format!("duplicate option {key}"));
-            }
-            if arg.ends_with('=') {
-                refuse(&format!("{key} requires a non-empty value"));
-            }
-        } else if positional.replace(arg).is_some() {
-            refuse("expected one input; name a graph with --graph=PATH");
-        }
-    }
-    if positional.is_some_and(|p| p.is_empty()) {
-        refuse("input must not be empty; use --last to open the latest command");
-    }
-    if positional.is_some() && keys.contains("--last") {
-        refuse("choose either --last or an input path / Command ID, not both");
-    }
-    positional
-}
-
 fn main() {
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|arg| {
-            arg.into_string()
-                .unwrap_or_else(|_| refuse("arguments must be valid UTF-8"))
-        })
-        .collect();
+    let retrace::cli::Args {
+        verb,
+        input,
+        extra,
+        version,
+        output,
+        source,
+        window,
+        analysis,
+    } = retrace::cli::Args::of_this_process();
     // `retrace ctl` reads its own words: what follows it is for a window, whatever it looks like.
-    if args.first().map(String::as_str) == Some("ctl") {
-        ctl_main(&args[1..]);
+    if let Some(Verb::Ctl { words }) = &verb {
+        ctl_main(words);
     }
-    if args.iter().any(|a| a == "--help") {
-        print_help(true, true);
-        std::process::exit(0);
-    }
-    if args.iter().any(|a| a == "-h") {
-        print_help(false, true);
-        std::process::exit(0);
-    }
-    if args.iter().any(|a| a == "--version" || a == "-V") {
+    if version {
         println!("retrace {}", retrace::build_id::identify());
         std::process::exit(0);
     }
@@ -442,25 +357,31 @@ fn main() {
         eprintln!("retrace: {w}");
     }
 
-    // options may appear in any position
     // the ingest verb owns its own small argument world
-    if args.first().map(String::as_str) == Some("ingest") {
-        ingest_main(&args[1..]);
+    if let Some(Verb::Ingest(ingest)) = &verb {
+        ingest_main(ingest);
     }
-    let control = args.iter().any(|a| a == "--control");
+    let control = window.control;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         if control {
             refuse(&format!("--control: {}", retrace::drive::UNAVAILABLE));
         }
     }
-    let path = match validate_args(&args, &retrace::help::known_flags()) {
-        Some(p) => p.clone(),
-        None if args.iter().any(|a| a == "--last") => String::new(),
-        None if args.is_empty() && can_open_window() => open_empty_window(),
+    if !extra.is_empty() {
+        refuse("expected one input; name a graph with --graph=PATH");
+    }
+    let given = std::env::args_os().len() - 1;
+    let path = match input {
+        Some(p) if p.is_empty() => {
+            refuse("input must not be empty; use --last to open the latest command")
+        }
+        Some(p) => p,
+        None if source.last => String::new(),
+        None if given == 0 && can_open_window() => open_empty_window(),
         // A window for a program to drive opens wherever it is asked for: what starts it is a
         // program as a rule, at no terminal.
-        None if control && args.len() == 1 => {
+        None if control && given == 1 => {
             retrace::drive::ask_for_control();
             open_empty_window()
         }
@@ -475,108 +396,39 @@ fn main() {
     } else {
         retrace::ingest::classify_source(&path)
     };
-    if ingest_source.is_none()
-        && args
-            .iter()
-            .any(|a| a == "--phases" || a.starts_with("--out="))
-    {
+    if ingest_source.is_none() && (source.phases || source.out.is_some()) {
         refuse("--out and --phases apply to event logs / Command IDs, not trace JSON");
     }
     let mut opts = parse::LoadOpts::default();
-    if let Some(v) = args
-        .iter()
-        .find_map(|a| a.strip_prefix("--max-input-bytes="))
-    {
-        opts.max_input_bytes = v
-            .parse()
-            .unwrap_or_else(|_| refuse("--max-input-bytes wants an integer byte count"));
+    if let Some(bytes) = source.max_input_bytes {
+        opts.max_input_bytes = bytes;
     }
-    if let Some(v) = args.iter().find_map(|a| a.strip_prefix("--threads=")) {
-        opts.threads = v
-            .parse()
-            .unwrap_or_else(|_| refuse("--threads wants an integer"));
+    if let Some(threads) = source.threads {
+        opts.threads = threads;
     }
-    let topk: usize = args
-        .iter()
-        .find_map(|a| a.strip_prefix("--topk="))
-        .map(|v| {
-            let n: usize = v
-                .parse()
-                .unwrap_or_else(|_| refuse("--topk wants a positive integer"));
-            if n == 0 {
-                // an empty "available" table would look like data
-                refuse("--topk wants a positive integer");
-            }
-            n
-        })
-        .unwrap_or(export::DEFAULT_TOPK);
-
-    // validate --json topics BEFORE the (possibly long) parse
-    let json_spec = args
-        .iter()
-        .find(|a| *a == "--json" || a.starts_with("--json="));
-    let json_want: Option<Vec<String>> = json_spec.map(|spec| {
-        spec.strip_prefix("--json=")
-            .map(|v| v.split(',').map(|s| s.trim().to_owned()).collect())
-            .unwrap_or_default()
-    });
-    if let Some(want) = &json_want {
-        let unknown: Vec<&String> = want
-            .iter()
-            .filter(|w| *w != "all" && !export::TOPICS.contains(&w.as_str()))
-            .collect();
-        if !unknown.is_empty() {
-            refuse(&format!(
-                "unknown --json topic(s): {}\nknown: all, {}",
-                unknown
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                export::TOPICS.join(", ")
-            ));
-        }
-    }
+    // an empty "available" table would look like data, so the number of rows is not zero
+    let topk = analysis.topk.map_or(export::DEFAULT_TOPK, |n| n.get());
 
     // no headless verb: open the window (the GUI parses on its own
     // worker thread so it opens instantly)
-    let headless = json_want.is_some()
-        || args
-            .iter()
-            .any(|a| a == "--stats" || a == "--bench" || a == "--summary");
-    let has = |key: &str| {
-        args.iter()
-            .any(|a| a == key || a.starts_with(&format!("{key}=")))
-    };
-    let value = |key: &str| args.iter().find_map(|a| a.strip_prefix(key));
-    let output_modes = usize::from(json_want.is_some())
-        + usize::from(has("--stats"))
-        + usize::from(has("--summary"));
-    if output_modes > 1 {
-        refuse("choose one output mode: --json, --stats or --summary");
-    }
-    if has("--bench") && (json_want.is_some() || has("--stats")) {
+    let json_want = output.json;
+    let headless = json_want.is_some() || output.stats || output.bench || output.summary;
+    if output.bench && (json_want.is_some() || output.stats) {
         refuse("--bench adds timing to the summary; it cannot accompany --json or --stats");
     }
     if control && headless {
         refuse("--control is for the window; it cannot accompany --json, --stats or --summary");
     }
     if !headless
-        && args.iter().any(|a| {
-            [
-                "--repair-cycles",
-                "--topk",
-                "--target",
-                "--simulate",
-                "--scale",
-                "--simulate-config",
-                "--cascade-steps",
-                "--compact",
-                "--action",
-            ]
-            .iter()
-            .any(|k| a == k || a.starts_with(&format!("{k}=")))
-        })
+        && (source.repair_cycles
+            || analysis.topk.is_some()
+            || analysis.target.is_some()
+            || analysis.simulate.is_some()
+            || analysis.scale.is_some()
+            || analysis.simulate_config.is_some()
+            || analysis.cascade_steps.is_some()
+            || output.compact
+            || analysis.action.is_some())
     {
         refuse(
             "analysis options (including --repair-cycles) require --json, --stats or --summary; they do not alter the window",
@@ -587,52 +439,27 @@ fn main() {
             .as_ref()
             .is_some_and(|w| w.is_empty() || w.iter().any(|s| s == "all" || s == topic))
     };
-    if has("--compact") && json_want.is_none() {
+    if output.compact && json_want.is_none() {
         refuse("--compact requires --json");
     }
-    if has("--scale") && !has("--simulate") {
+    if analysis.scale.is_some() && analysis.simulate.is_none() {
         refuse("--scale requires --simulate");
     }
-    if (has("--simulate") || has("--simulate-config")) && !topic_requested("cp-rank") {
+    if (analysis.simulate.is_some() || analysis.simulate_config.is_some())
+        && !topic_requested("cp-rank")
+    {
         refuse("simulation options require --json=cp-rank (or all)");
     }
-    if has("--simulate") && has("--simulate-config") {
-        refuse("choose one of --simulate and --simulate-config");
-    }
-    if value("--simulate-config=").is_some_and(|v| v != "free-admission") {
-        refuse("unknown simulation configuration; expected free-admission");
-    }
-    if let Some(v) = value("--scale=") {
-        let f = v
-            .parse::<f64>()
-            .unwrap_or_else(|_| refuse("--scale wants a number"));
-        if !f.is_finite() || !(0.0..=1000.0).contains(&f) {
-            refuse("--scale wants a finite factor between 0 and 1000");
-        }
-    }
-    if has("--target") && !topic_requested("blast") {
+    if analysis.target.is_some() && !topic_requested("blast") {
         refuse("--target requires --json=blast (or all)");
     }
-    if has("--action") && !topic_requested("action-detail") {
+    if analysis.action.is_some() && !topic_requested("action-detail") {
         refuse("--action requires --json=action-detail (or all)");
     }
-    if has("--cascade-steps") && !topic_requested("cp-cascade") {
+    if analysis.cascade_steps.is_some() && !topic_requested("cp-cascade") {
         refuse("--cascade-steps requires --json=cp-cascade (or all)");
     }
-    let cascade_steps: usize = value("--cascade-steps=")
-        .map(|v| {
-            v.parse::<usize>()
-                .ok()
-                .filter(|n| (1..=retrace::sim::MAX_CASCADE_STEPS).contains(n))
-                .unwrap_or_else(|| {
-                    refuse(&format!(
-                        "--cascade-steps wants an integer from 1 to {}",
-                        retrace::sim::MAX_CASCADE_STEPS
-                    ))
-                })
-        })
-        .unwrap_or(retrace::sim::DEFAULT_CASCADE_STEPS);
-    if has("--no-cache") {
+    if source.no_cache {
         if ingest_source.is_none() {
             refuse(
                 "--no-cache applies to event logs and Command IDs; a trace file is read as it is",
@@ -643,15 +470,19 @@ fn main() {
                 "--no-cache needs --json, --stats or --summary; the window opens converted files",
             );
         }
-        if has("--out") {
+        if source.out.is_some() {
             refuse("--no-cache writes no files, so --out has nothing to name; choose one of them");
         }
-        if has("--graph") {
+        if source.graph.is_some() {
             refuse(
                 "--no-cache takes the dependency graph from the event log; --graph names a file to read instead",
             );
         }
-        if value("--action=").is_some_and(|action| action.starts_with("action:")) {
+        if analysis
+            .action
+            .as_deref()
+            .is_some_and(|action| action.starts_with("action:"))
+        {
             refuse(
                 "--no-cache finds an action by its exact name (--action=<name>); action:N is a row number in a converted trace",
             );
@@ -663,13 +494,6 @@ fn main() {
                 .all(|t| matches!(t.as_str(), "command-profile" | "action-detail"))
     });
     if !headless {
-        let run_sel = args
-            .iter()
-            .find_map(|a| a.strip_prefix("--run=").map(|s| s.to_owned()));
-        let graph_path = args
-            .iter()
-            .find_map(|a| a.strip_prefix("--graph=").map(str::to_owned));
-        let ingest_out = value("--out=").map(std::path::PathBuf::from);
         let request = match ingest_source {
             Some(source) => retrace::gui::open::Request::Ingest(
                 source,
@@ -682,11 +506,11 @@ fn main() {
         }
         if let Err(e) = retrace::gui::run_request(
             Some(request),
-            run_sel,
+            source.run,
             &opts,
-            graph_path,
-            ingest_out,
-            has("--phases"),
+            source.graph,
+            source.out,
+            source.phases,
         ) {
             refuse(&format!("{e:#}"));
         }
@@ -695,44 +519,43 @@ fn main() {
 
     // Headless output remains synchronous. The GUI sends the unresolved
     // request to its cancellable loader before doing any conversion or I/O.
-    let cache =
-        value("--out=").map_or_else(retrace::ingest::default_out_dir, std::path::PathBuf::from);
+    let cache = source.out.unwrap_or_else(retrace::ingest::default_out_dir);
     // a command line names the checkout by being run inside it, so the
     // working directory is the right place to start looking for its logs
     let from = match &ingest_source {
         Some(_) => std::env::current_dir().unwrap_or_else(|e| refuse(&format!("{e}"))),
         None => std::path::PathBuf::new(),
     };
-    if has("--no-cache") {
+    if source.no_cache {
         eprintln!(
             "retrace: reading the event log in one pass (--no-cache): nothing is written, and nothing is kept for the next time"
         );
     }
     let request = loading::Request {
         input: match &ingest_source {
-            Some(source) if has("--no-cache") => loading::Input::LogInOnePass {
-                source,
+            Some(log) if source.no_cache => loading::Input::LogInOnePass {
+                source: log,
                 from: &from,
-                phases: has("--phases"),
-                keep: value("--action="),
+                phases: source.phases,
+                keep: analysis.action.as_deref(),
             },
-            Some(source) => loading::Input::Log {
-                source,
+            Some(log) => loading::Input::Log {
+                source: log,
                 from: &from,
                 cache: &cache,
-                phases: has("--phases"),
+                phases: source.phases,
                 cache_limit: config::cache_limit(),
             },
             None => loading::Input::Trace(&path),
         },
-        graph: match value("--graph=") {
+        graph: match source.graph.as_deref() {
             Some(named) => loading::GraphFrom::File(named),
             None if no_extras => loading::GraphFrom::Nowhere,
             None => loading::GraphFrom::Beside,
         },
-        extras: (json_want.is_some() && !no_extras) || has("--stats"),
-        run: value("--run="),
-        repair_cycles: has("--repair-cycles"),
+        extras: (json_want.is_some() && !no_extras) || output.stats,
+        run: source.run.as_deref(),
+        repair_cycles: source.repair_cycles,
         limits: &opts,
         cancel: None,
     };
@@ -755,48 +578,31 @@ fn main() {
             Ok(f) => f,
             Err(e) => refuse(&format!("{e:#}")),
         };
-        let cprank = export::CpRankOpts {
-            simulate: args
-                .iter()
-                .find_map(|a| a.strip_prefix("--simulate=").map(|s| s.to_owned())),
-            scale: args
-                .iter()
-                .find_map(|a| a.strip_prefix("--scale="))
-                .map(|v| {
-                    let f: f64 = v
-                        .parse()
-                        .unwrap_or_else(|_| refuse("--scale wants a number (e.g. 0.5)"));
-                    // NaN/negative/huge factors are not what-ifs, they
-                    // are garbage that would replay into garbage CPs
-                    if !f.is_finite() || !(0.0..=1000.0).contains(&f) {
-                        refuse("--scale wants a finite factor between 0 and 1000");
-                    }
-                    f
-                }),
-            config: args
-                .iter()
-                .find_map(|a| a.strip_prefix("--simulate-config=").map(|s| s.to_owned())),
-        };
         let ta = export::TopicArgs {
-            cascade_steps,
-            target: args.iter().find_map(|a| a.strip_prefix("--target=")),
-            action: args.iter().find_map(|a| a.strip_prefix("--action=")),
-            cprank,
+            cascade_steps: analysis
+                .cascade_steps
+                .unwrap_or(retrace::sim::DEFAULT_CASCADE_STEPS),
+            target: analysis.target.as_deref(),
+            action: analysis.action.as_deref(),
+            cprank: export::CpRankOpts {
+                simulate: analysis.simulate,
+                scale: analysis.scale,
+                config: analysis.simulate_config,
+            },
         };
         let v = export::export(tr, &f, g, run_id, &want, topk, &ta);
-        let pretty = !args.iter().any(|a| a == "--compact");
         println!(
             "{}",
-            if pretty {
-                serde_json::to_string_pretty(&v).expect("a serde_json::Value always serializes")
-            } else {
+            if output.compact {
                 serde_json::to_string(&v).expect("a serde_json::Value always serializes")
+            } else {
+                serde_json::to_string_pretty(&v).expect("a serde_json::Value always serializes")
             }
         );
         return;
     }
 
-    if args.iter().any(|a| a == "--stats") {
+    if output.stats {
         let f = match analyses::Facts::for_run(tr, x, run_id) {
             Ok(f) => f,
             Err(e) => refuse(&format!("{e:#}")),
@@ -924,7 +730,7 @@ fn main() {
             None => println!("stitch: nothing to stitch (no events for this run)"),
         }
     }
-    if args.iter().any(|a| a == "--bench") {
+    if output.bench {
         bench(tr);
     }
 }

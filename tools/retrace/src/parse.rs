@@ -1471,13 +1471,12 @@ mod tests {
 
     #[test]
     fn missing_invalid_and_zero_durations_are_distinct() {
-        let path = crate::temp_path("numeric-rows-trace.json");
+        let (path, _scratch) = crate::scratch_path("numeric-rows-trace.json");
         std::fs::write(&path, "\u{feff}[\n  {\"ph\":\"X\",\"name\":\"zero\",\"ts\":1.0,\"dur\":0.0},\n{\"ph\":\"X\",\"name\":\"missing\",\"ts\":2},\n{\"ph\":\"X\",\"name\":\"negative\",\"ts\":2,\"dur\":-3},\n{\"ph\":\"X\",\"dur\":4},\n{\"ph\":\"X\",\"name\":\"huge\",\"ts\":2,\"dur\":9223372036854775807}\n]\n").unwrap();
         let trace = parse(path.to_str().unwrap()).unwrap();
         assert_eq!(trace.acts.len(), 1);
         assert_eq!(trace.acts[0].dur, 0);
         assert_eq!(trace.health.dropped, 4);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1491,7 +1490,7 @@ mod tests {
 
     #[test]
     fn run_selection_unifies_metadata_and_action_only_run_ids() {
-        let path = crate::temp_path("mixed-run-metadata.json");
+        let (path, _scratch) = crate::scratch_path("mixed-run-metadata.json");
         std::fs::write(&path, concat!(
             "[\n",
             r#"{"ph":"M","cat":"run","name":"run_start","ts":100,"args":{"run":"A"}},"#, "\n",
@@ -1510,7 +1509,6 @@ mod tests {
         }
         assert_eq!(tr.selected_summary(Some("B")).actions, 1);
         assert!(select_trace_run(&tr, Some("3")).is_err());
-        std::fs::remove_file(path).unwrap();
     }
 
     fn profile_row(run: &str) -> serde_json::Value {
@@ -1521,7 +1519,7 @@ mod tests {
     }
 
     fn parse_profile_rows(rows: &[serde_json::Value], threads: usize) -> Trace {
-        let path = crate::temp_path("command-profile-initial-parse.json");
+        let (path, _scratch) = crate::scratch_path("command-profile-initial-parse.json");
         let text = format!(
             "[\n{}\n]\n",
             rows.iter()
@@ -1540,7 +1538,6 @@ mod tests {
         )
         .unwrap();
         // These tests inspect eagerly parsed fields only, not lazy readers.
-        std::fs::remove_file(path).unwrap();
         trace
     }
 
@@ -1688,7 +1685,7 @@ mod tests {
 
     #[test]
     fn action_only_runs_use_the_same_selection_contract_as_run_headers() {
-        let path = crate::temp_path("quality-action-only-selection.json");
+        let (path, _scratch) = crate::scratch_path("quality-action-only-selection.json");
         std::fs::write(
             &path,
             concat!(
@@ -1709,7 +1706,6 @@ mod tests {
             Some("r1")
         );
         assert!(select_trace_run(&tr, Some("missing")).is_err());
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1717,7 +1713,7 @@ mod tests {
         use std::io::Read;
         use std::io::Seek;
         use std::io::SeekFrom;
-        let path = crate::temp_path("quality-source-generation.json");
+        let (path, _scratch) = crate::scratch_path("quality-source-generation.json");
         let original = "[\n{\"ph\":\"X\",\"name\":\"old\",\"ts\":0,\"dur\":1}\n]\n";
         std::fs::write(&path, original).unwrap();
         let tr = parse(path.to_str().unwrap()).unwrap();
@@ -1728,7 +1724,7 @@ mod tests {
         second.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"[\n", "lazy readers have independent seek positions");
 
-        let replacement = crate::temp_path("quality-source-replacement.json");
+        let replacement = path.with_file_name("quality-source-replacement.json");
         std::fs::write(&replacement, original.replace("old", "new")).unwrap();
         std::fs::rename(&replacement, &path).unwrap();
         // Unix unlink metadata can conservatively invalidate the old
@@ -1753,7 +1749,6 @@ mod tests {
             fresh.source_reader().is_err(),
             "same-length in-place edits invalidate offsets"
         );
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1920,7 +1915,7 @@ mod tests {
         }
         text.push_str("{}\n]\n");
         assert!(text.len() > 2 * BATCH_BYTES_PER_THREAD);
-        let path = crate::temp_path("several-batches-trace.json");
+        let (path, _scratch) = crate::scratch_path("several-batches-trace.json");
         std::fs::write(&path, &text).expect("should write a trace of several batches");
         for threads in [1, 3] {
             let trace = parse_opts_with_threads(
@@ -1947,12 +1942,11 @@ mod tests {
                 assert!(text[at..at + act.len as usize].contains(&format!("action {row:>48}")));
             }
         }
-        std::fs::remove_file(path).expect("should remove the trace of several batches");
     }
 
     #[test]
     fn early_byte_release_preserves_input_cap_and_wrong_dialect_refusals() {
-        let path = crate::temp_path("early-drop-refusal.json");
+        let (path, _scratch) = crate::scratch_path("early-drop-refusal.json");
         std::fs::write(&path, "{\"graph\":{\"enc\":2}}\n").unwrap();
         for max_input_bytes in [0, 1] {
             let opts = LoadOpts {
@@ -1964,7 +1958,6 @@ mod tests {
             let parallel = parse_opts_with_threads(p, &opts, 4).err().unwrap();
             assert_eq!(format!("{serial:#}"), format!("{parallel:#}"));
         }
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -2023,9 +2016,9 @@ mod tests {
 
     #[test]
     fn run_end_with_null_exit_is_ended_but_the_outcome_is_unknown() {
+        let (dir, _scratch) = crate::scratch_dir();
         let write = |name: &str, body: &str| {
-            let mut p = std::env::temp_dir();
-            p.push(format!("retrace-parse-{}-{name}.json", std::process::id()));
+            let p = dir.join(format!("{name}.json"));
             std::fs::write(&p, body).unwrap();
             p.to_string_lossy().into_owned()
         };
@@ -2059,7 +2052,6 @@ mod tests {
         assert!(tr.health.warnings[0].contains("outcome is unknown"));
         assert!(tr.health.warnings[1].contains("no dependency-capture footer"));
         assert_eq!((tr.health.dropped, tr.health.unended), (0, 0));
-        std::fs::remove_file(&p).ok();
 
         // a trace from before the record carried an outcome
         let p = write(
@@ -2079,7 +2071,6 @@ mod tests {
         assert_eq!(tr.runs[0].result, Some(0));
         assert!(tr.runs[0].dep_capture.is_none());
         assert!(tr.health.warnings.is_empty(), "{:?}", tr.health.warnings);
-        std::fs::remove_file(&p).ok();
     }
 
     #[test]
@@ -2087,7 +2078,7 @@ mod tests {
         // run "a" appears twice (duplicated header) and never ends; run
         // "b" is complete. One RunInfo each, and the footer warning
         // names the one torn run out of two.
-        let p = tmp_file(
+        let (p, _scratch) = tmp_file(
             "dup-runs-trace.json",
             concat!(
                 "[\n",
@@ -2102,7 +2093,6 @@ mod tests {
             ),
         );
         let tr = parse(&p).unwrap();
-        std::fs::remove_file(&p).unwrap();
         assert_eq!(tr.runs.len(), 2, "{:?}", tr.runs);
         assert_eq!(tr.runs[0].run, "a");
         assert_eq!(tr.runs[0].ncpu, Some(4), "first header's fields survive");
@@ -2125,7 +2115,7 @@ mod tests {
 
     #[test]
     fn re_session_is_optional_and_bound_to_the_first_run_header() {
-        let p = tmp_file(
+        let (p, _scratch) = tmp_file(
             "re-session-trace.json",
             concat!(
                 "[\n",
@@ -2138,7 +2128,6 @@ mod tests {
             ),
         );
         let tr = parse(&p).unwrap();
-        std::fs::remove_file(&p).unwrap();
         assert_eq!(tr.runs[0].re_session.as_deref(), Some("reSessionID-exact"));
         assert_eq!(tr.runs[1].re_session, None);
     }
@@ -2148,7 +2137,7 @@ mod tests {
         // `host` has always been the trace format's build-tool tag (the
         // literal "buck2"); the machine the build ran on is `hostname`,
         // and it is absent from captures taken before it was recorded.
-        let p = tmp_file(
+        let (p, _scratch) = tmp_file(
             "hostname-trace.json",
             concat!(
                 "[\n",
@@ -2159,7 +2148,6 @@ mod tests {
             ),
         );
         let tr = parse(&p).unwrap();
-        std::fs::remove_file(&p).unwrap();
         assert_eq!(tr.runs[0].host.as_deref(), Some("buck2"));
         assert_eq!(tr.runs[0].hostname.as_deref(), Some("devvm31653"));
         assert_eq!(tr.runs[1].hostname, None, "older captures name no machine");
@@ -2167,7 +2155,7 @@ mod tests {
 
     #[test]
     fn hostile_rows_are_counted_dropped_and_duplicate_footers_keep_the_first() {
-        let p = tmp_file(
+        let (p, _scratch) = tmp_file(
             "hostile-trace.json",
             concat!(
                 "[\n",
@@ -2191,7 +2179,6 @@ mod tests {
             ),
         );
         let tr = parse(&p).unwrap();
-        std::fs::remove_file(&p).unwrap();
         assert_eq!(tr.acts.len(), 1, "only the sane row survives");
         assert!(
             tr.health
@@ -2205,41 +2192,32 @@ mod tests {
         assert_eq!(tr.runs[0].result, Some(0), "first footer wins");
     }
 
-    fn tmp_file(tag: &str, contents: &str) -> String {
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::atomic::Ordering;
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "retrace-parse-test-{}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed),
-            tag
-        ));
+    /// The path of a file called `tag` that holds `contents`, and what keeps it there.
+    fn tmp_file(tag: &str, contents: &str) -> (String, tempfile::TempDir) {
+        let (path, scratch) = crate::scratch_path(tag);
         std::fs::write(&path, contents).unwrap();
-        path.to_str().unwrap().to_owned()
+        (path.to_str().unwrap().to_owned(), scratch)
     }
 
     #[test]
     fn empty_array_is_framing_but_nonempty_single_line_arrays_are_refused() {
         for text in ["[]\n", "[\n]\n"] {
-            let path = tmp_file("empty-array-trace.json", text);
+            let (path, _scratch) = tmp_file("empty-array-trace.json", text);
             let tr = parse(&path).expect("should accept an empty trace array");
             assert!(tr.acts.is_empty());
             assert_eq!(tr.health.dropped, 0);
-            std::fs::remove_file(path).expect("should remove empty trace fixture");
         }
-        let path = tmp_file(
+        let (path, _scratch) = tmp_file(
             "single-line-array-trace.json",
             "[{\"ph\":\"X\",\"name\":\"a\",\"ts\":0,\"dur\":1}]\n",
         );
         let error = parse(&path).expect_err("should require one event per line");
         assert!(error.to_string().contains("not a single-line JSON array"));
-        std::fs::remove_file(path).expect("should remove single-line trace fixture");
     }
 
     #[test]
     fn cull_keeps_long_actions_that_begin_before_the_view() {
-        let path = tmp_file(
+        let (path, _scratch) = tmp_file(
             "cull-overlap-trace.json",
             "[\n{\"ph\":\"X\",\"name\":\"A\",\"ts\":0,\"dur\":1000},\n\
              {\"ph\":\"X\",\"name\":\"B\",\"ts\":10,\"dur\":1}\n]\n",
@@ -2252,28 +2230,24 @@ mod tests {
         });
         assert_eq!(seen, [tr.lanes[0].start as usize]);
         assert_eq!(tr.names[tr.acts[seen[0]].name as usize], "A");
-        std::fs::remove_file(path).expect("should remove culling fixture");
     }
 
     #[test]
     fn graph_sidecar_as_trace_is_refused_with_directions() {
         // trace-buck graph dialect
-        let p = tmp_file("g1.json", "{\"graph\": {\"nodes\": []}}\n");
+        let (p, _scratch) = tmp_file("g1.json", "{\"graph\": {\"nodes\": []}}\n");
         let err = format!("{:#}", parse(&p).unwrap_err());
         assert!(err.contains("graph"), "{err}");
         assert!(err.contains("--graph="), "{err}");
-        std::fs::remove_file(&p).unwrap();
         // raw buck2 graph dialect
-        let p = tmp_file("g2.json", "{\"header\": {\"schema\": 1}}\n");
+        let (p, _scratch) = tmp_file("g2.json", "{\"header\": {\"schema\": 1}}\n");
         let err = format!("{:#}", parse(&p).unwrap_err());
         assert!(err.contains("header"), "{err}");
         assert!(err.contains("--graph="), "{err}");
-        std::fs::remove_file(&p).unwrap();
         // any other lone JSON object is still not a trace
-        let p = tmp_file("g3.json", "  {\"something\": 1}\n");
+        let (p, _scratch) = tmp_file("g3.json", "  {\"something\": 1}\n");
         let err = format!("{:#}", parse(&p).unwrap_err());
         assert!(err.contains("single JSON object"), "{err}");
-        std::fs::remove_file(&p).unwrap();
     }
 
     #[test]

@@ -30,6 +30,7 @@ use crate::analyses::UploadSub;
 use crate::analyses::fmt_dur;
 use crate::dag::Dag;
 use crate::dag::DagBundle;
+use crate::dag::longest_to_each_node;
 use crate::transfer::TransferBytes;
 use crate::transfer::transfer_delta;
 
@@ -148,7 +149,6 @@ pub fn sim_input(b: &DagBundle, x: &Extras) -> SimInput {
 /// structure as `dag`). One forward pass over the topological ids.
 pub struct Replay {
     pub cp_us: i64,
-    pub t1_us: i64,
 }
 
 #[cfg(test)]
@@ -797,30 +797,15 @@ impl ReplayScratch {
     ) -> Option<Replay> {
         #[cfg(test)]
         REPLAYS.with(|replays| replays.set(replays.get() + 1));
-        let mut cp = 0;
-        let mut t1 = 0i64;
-        for (i, &weight) in w.iter().enumerate() {
-            if i.is_multiple_of(4096) && cancelled() {
-                return None;
-            }
-            let mut parent = 0;
-            for (k, &p) in dag.preds[dag.pred_off[i] as usize..dag.pred_off[i + 1] as usize]
-                .iter()
-                .enumerate()
-            {
-                if k > 0 && k.is_multiple_of(16384) && cancelled() {
-                    return None;
-                }
-                parent = parent.max(self.longest[p as usize]);
-            }
-            self.longest[i] = weight.saturating_add(parent);
-            cp = cp.max(self.longest[i]);
-            t1 = t1.saturating_add(weight);
-        }
-        Some(Replay {
-            cp_us: cp,
-            t1_us: t1,
-        })
+        let (cp_us, _) = longest_to_each_node(
+            w,
+            &dag.pred_off,
+            &dag.preds,
+            &mut self.longest,
+            |_, _| {},
+            cancelled,
+        )?;
+        Some(Replay { cp_us })
     }
 
     pub(crate) fn savings_at(
@@ -849,32 +834,14 @@ impl ReplayScratch {
         #[cfg(test)]
         REPLAYS.with(|replays| replays.set(replays.get() + 1));
         self.best_pred.resize(w.len(), u32::MAX);
-        let mut cp = 0i64;
-        let mut end = None;
-        for (i, &weight) in w.iter().enumerate() {
-            if i.is_multiple_of(4096) && cancelled() {
-                return None;
-            }
-            let ps = &dag.preds[dag.pred_off[i] as usize..dag.pred_off[i + 1] as usize];
-            let mut m = 0i64;
-            let mut bp = u32::MAX;
-            for (k, &j) in ps.iter().enumerate() {
-                // A single join can have millions of predecessors.
-                if k > 0 && k.is_multiple_of(16384) && cancelled() {
-                    return None;
-                }
-                if self.longest[j as usize] > m {
-                    m = self.longest[j as usize];
-                    bp = j;
-                }
-            }
-            self.longest[i] = weight.saturating_add(m);
-            self.best_pred[i] = bp;
-            if self.longest[i] > cp {
-                cp = self.longest[i];
-                end = Some(i as u32);
-            }
-        }
+        let (cp, end) = longest_to_each_node(
+            w,
+            &dag.pred_off,
+            &dag.preds,
+            &mut self.longest,
+            |node, pred| self.best_pred[node] = pred,
+            cancelled,
+        )?;
         let mut path = Vec::new();
         let mut cur = end;
         let mut visited = 0usize;
@@ -2344,7 +2311,19 @@ mod tests {
         assert_eq!(b.dag.cp, 1150, "baseline CP is the a->b->d chain");
         let r = replay(&b.dag, &si.base);
         assert_eq!(r.cp_us, b.dag.cp);
-        assert_eq!(r.t1_us, b.dag.t1);
+    }
+
+    #[test]
+    fn a_first_step_that_takes_no_time_is_on_the_measured_path_and_on_no_replayed_one() {
+        // Two actions that take no time, one of 7 that waits for both and names the second
+        // of them first, and one that takes no time and waits for that.
+        let b = crate::dag::bundle_of_nodes(
+            &[0, 0, 7, 0],
+            &[vec![], vec![], vec![1, 0], vec![2]],
+            &[false; 4],
+        );
+        assert_eq!((b.dag.cp, &b.dag.cp_path[..]), (7, &[1, 2][..]));
+        assert_eq!(replay_path(&b.dag, &b.dag.weight_us), (7, vec![2]));
     }
 
     #[test]

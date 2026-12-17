@@ -131,8 +131,8 @@ fn stamp_of(
 mod tests {
     use super::*;
 
-    fn log(name: &str, bytes: &[u8]) -> PathBuf {
-        let path = crate::temp_path(name);
+    fn log(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
         std::fs::write(&path, bytes).expect("should write a log to stamp");
         path
     }
@@ -147,8 +147,9 @@ mod tests {
     fn the_same_bytes_converted_the_same_way_have_one_stamp() {
         // longer than a block, so that the read goes round more than once
         let bytes: Vec<u8> = (0..BLOCK_BYTES + 12_345).map(|i| (i % 251) as u8).collect();
-        let first = log("stamp-first.pb.zst", &bytes);
-        let second = log("stamp-second.pb.zst", &bytes);
+        let (dir, _scratch) = crate::scratch_dir();
+        let first = log(&dir, "stamp-first.pb.zst", &bytes);
+        let second = log(&dir, "stamp-second.pb.zst", &bytes);
         let stamp = stamp_of_file(&first, false);
         assert!(is_stamp(&stamp), "{stamp}");
         assert_eq!(stamp.len(), 75);
@@ -158,27 +159,23 @@ mod tests {
         let read = Log::read(&first, None).expect("should read the log");
         assert_eq!(read.hash, blake3::hash(&bytes));
         assert_eq!(read.bytes, bytes.len() as u64);
-        for path in [first, second] {
-            std::fs::remove_file(path).expect("should remove the log");
-        }
     }
 
     #[test]
     fn another_byte_another_length_another_option_or_another_version_is_another_stamp() {
         let bytes = b"an event log, as far as a stamp can tell".to_vec();
-        let path = log("stamp-base.pb.zst", &bytes);
+        let (dir, _scratch) = crate::scratch_dir();
+        let path = log(&dir, "stamp-base.pb.zst", &bytes);
         let read = Log::read(&path, None).expect("should read the log");
         let stamp = read.stamp(false);
 
         let mut flipped = bytes.clone();
         flipped[7] ^= 1;
-        let other = log("stamp-flipped.pb.zst", &flipped);
+        let other = log(&dir, "stamp-flipped.pb.zst", &flipped);
         assert_ne!(stamp_of_file(&other, false), stamp, "one bit of the log");
-        std::fs::remove_file(other).expect("should remove the log");
 
-        let torn = log("stamp-torn.pb.zst", &bytes[..bytes.len() - 1]);
+        let torn = log(&dir, "stamp-torn.pb.zst", &bytes[..bytes.len() - 1]);
         assert_ne!(stamp_of_file(&torn, false), stamp, "a log cut short");
-        std::fs::remove_file(torn).expect("should remove the log");
 
         assert_ne!(read.stamp(true), stamp, "phases kept");
         assert_eq!(
@@ -195,12 +192,12 @@ mod tests {
             stamp,
             "another length"
         );
-        std::fs::remove_file(path).expect("should remove the log");
     }
 
     #[test]
     fn a_log_that_changed_while_it_was_converted_has_a_stamp_of_its_own() {
-        let path = log("stamp-growing.pb.zst", b"the start of a log");
+        let (dir, _scratch) = crate::scratch_dir();
+        let path = log(&dir, "stamp-growing.pb.zst", b"the start of a log");
         let read = Log::read(&path, None).expect("should read the log");
         let before = read.stamp(false);
         assert_eq!(read.stamp(false), before, "an unchanged log, asked twice");
@@ -235,7 +232,8 @@ mod tests {
 
     #[test]
     fn reading_a_log_stops_once_it_is_cancelled_and_a_missing_log_is_an_error() {
-        let path = log("stamp-cancelled.pb.zst", b"a log");
+        let (dir, _scratch) = crate::scratch_dir();
+        let path = log(&dir, "stamp-cancelled.pb.zst", b"a log");
         let cancel = AtomicBool::new(true);
         assert!(Log::read(&path, Some(&cancel)).is_err());
         std::fs::remove_file(&path).expect("should remove the log");

@@ -3214,8 +3214,7 @@ mod tests {
     #[test]
     fn a_build_read_in_one_pass_gives_back_only_the_row_it_kept() {
         use crate::loading;
-        let dir = crate::temp_path("gui-one-pass");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let log = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
         let source = crate::ingest::Source::Path(log);
         let limits = parse::LoadOpts::default();
@@ -3260,7 +3259,6 @@ mod tests {
         assert_eq!(rows[0]["name"], name.as_str());
         // no record was made of what the action ran, and its row does not point into one
         assert!(crate::execution::load(&kept, &rows[0]).unwrap().is_none());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3362,11 +3360,10 @@ mod tests {
             threads: 1,
             ..Default::default()
         };
-        let out = crate::temp_path("initial-open-cache");
+        let (dir, _scratch) = crate::scratch_dir();
+        let out = dir.join("initial-open-cache");
         let app = App::initial(
-            Some(open::Request::Trace(crate::temp_path(
-                "missing-initial-trace.json",
-            ))),
+            Some(open::Request::Trace(dir.join("missing-initial-trace.json"))),
             Some("chosen-run".into()),
             &opts,
             Some("chosen-graph.json".into()),
@@ -3498,10 +3495,8 @@ mod tests {
     #[test]
     fn failed_new_open_preserves_previous_reload_selectors() {
         let mut app = app_with_reload_selectors();
-        let pending = app.begin(
-            open::Request::Trace(crate::temp_path("missing-next-trace.json")),
-            false,
-        );
+        let (missing, _scratch) = crate::scratch_path("missing-next-trace.json");
+        let pending = app.begin(open::Request::Trace(missing), false);
         let State::Loading {
             rx,
             run_sel,
@@ -3522,10 +3517,8 @@ mod tests {
     #[test]
     fn canceled_new_open_preserves_previous_reload_selectors() {
         let mut app = app_with_reload_selectors();
-        let pending = app.begin(
-            open::Request::Trace(crate::temp_path("cancel-next-trace.json")),
-            false,
-        );
+        let (missing, _scratch) = crate::scratch_path("cancel-next-trace.json");
+        let pending = app.begin(open::Request::Trace(missing), false);
         let State::Loading { prev, .. } = pending else {
             panic!("new Open must start asynchronously")
         };
@@ -3642,8 +3635,7 @@ mod tests {
         use crate::drive::Reply;
         use crate::drive::Request;
 
-        let dir = crate::temp_path("driven-open");
-        std::fs::create_dir_all(&dir).unwrap();
+        let (dir, _scratch) = crate::scratch_dir();
         let ctx = egui::Context::default();
         let driver = driver::Driver::install(&ctx);
         let mut app = App {
@@ -3733,7 +3725,6 @@ mod tests {
             why.ends_with(&Refused(Outside::FetchLog).to_string()),
             "{why}"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A program may cause nothing that acts outside the window, however long after its press
@@ -3746,7 +3737,7 @@ mod tests {
         use crate::drive::Refused;
         use crate::ingest::testlog;
 
-        let dir = crate::temp_path("by-program");
+        let (dir, _scratch) = crate::scratch_dir();
         let cache = dir.join("cache");
         std::fs::create_dir_all(&cache).unwrap();
         let request = |id: &str, by_program| LoadRequest {
@@ -3810,7 +3801,6 @@ mod tests {
         let loaded = load_trimming(request(testlog::RUN_ID, false), &cancel, &converting, trim);
         assert!(loaded.is_ok(), "{:?}", loaded.err());
         assert_eq!(trimmed.get(), 2);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A window that is covered by another window or minimized is not drawn, and a program
@@ -4015,7 +4005,7 @@ mod tests {
     use super::*;
 
     pub(super) fn one_bar_app(dur: i64) -> Ready {
-        let path = crate::temp_path(&format!("fit-{dur}.json"));
+        let (path, _scratch) = crate::scratch_path(&format!("fit-{dur}.json"));
         std::fs::write(
             &path,
             format!(
@@ -4025,7 +4015,6 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&path).unwrap();
         Ready::new(tr, None)
     }
 
@@ -4161,26 +4150,20 @@ mod tests {
         assert_eq!(result.err().unwrap().to_string(), "analysis canceled");
     }
 
-    struct AnalysisSource(std::path::PathBuf);
-    impl Drop for AnalysisSource {
-        fn drop(&mut self) {
-            std::fs::remove_file(&self.0).ok();
-        }
-    }
-    fn analysis_app() -> (Ready, AnalysisSource) {
-        let path = crate::temp_path("gui-analysis.json");
+    fn analysis_app() -> (Ready, tempfile::TempDir) {
+        let (path, source) = crate::scratch_path("gui-analysis.json");
         std::fs::write(
             &path,
             "[\n{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a\",\"ts\":0,\"dur\":600}\n]\n",
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        (Ready::new(tr, None), AnalysisSource(path))
+        (Ready::new(tr, None), source)
     }
 
     #[test]
     fn cancelled_attempts_and_the_uploads_beside_them_open_their_actions() {
-        let path = crate::temp_path("gui-cancelled.json");
+        let (path, _scratch) = crate::scratch_path("gui-cancelled.json");
         std::fs::write(
             &path,
             concat!(
@@ -4191,7 +4174,7 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        let (app, _source) = (Ready::new(tr, None), AnalysisSource(path));
+        let app = Ready::new(tr, None);
         let an = compute_analysis_cancellable(
             &app.tr,
             None,
@@ -4214,10 +4197,9 @@ mod tests {
 
     #[test]
     fn overview_uses_the_displayed_chain_when_longest_paths_tie() {
-        let trace_path = crate::temp_path("overview-tied-chain.json");
-        let graph_path = crate::temp_path("overview-tied-chain.jsonl");
-        let _trace_source = AnalysisSource(trace_path.clone());
-        let _graph_source = AnalysisSource(graph_path.clone());
+        let (dir, _scratch) = crate::scratch_dir();
+        let trace_path = dir.join("overview-tied-chain.json");
+        let graph_path = dir.join("overview-tied-chain.jsonl");
         std::fs::write(
             &trace_path,
             concat!(
@@ -4492,7 +4474,7 @@ mod tests {
     /// graph sidecar was passed as the trace).
     #[test]
     fn viewport_clamps_survive_degenerate_span() {
-        let path = crate::temp_path("gui-degenerate.json");
+        let (path, _scratch) = crate::scratch_path("gui-degenerate.json");
         std::fs::write(
             &path,
             "[\n{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_start\",\
@@ -4500,7 +4482,6 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&path).unwrap();
         let mut app = Ready::new(tr, None);
         app.clamp_view(1434.0, 800.0);
         app.zoom_at(2.0, 700.0);
@@ -4514,9 +4495,9 @@ mod tests {
     /// only place it can still surface.
     #[test]
     fn titlebar_names_the_build_and_falls_back_to_the_path() {
-        let dir = std::env::temp_dir();
+        let (dir, _scratch) = crate::scratch_dir();
         let write = |stem: &str, args: &str| -> Trace {
-            let path = dir.join(format!("retrace-title-{}-{stem}.json", std::process::id()));
+            let path = dir.join(format!("retrace-title-{stem}.json"));
             std::fs::write(
                 &path,
                 format!(
@@ -4524,9 +4505,7 @@ mod tests {
                 ),
             )
             .unwrap();
-            let tr = parse::parse(path.to_str().unwrap()).unwrap();
-            std::fs::remove_file(&path).unwrap();
-            tr
+            parse::parse(path.to_str().unwrap()).unwrap()
         };
 
         // recorded outright by the ingester
@@ -4584,8 +4563,8 @@ mod tests {
     /// A trace can hold several commands: the title names the one on screen.
     #[test]
     fn the_title_names_the_run_that_was_asked_for() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("retrace-title-{}-runs.json", std::process::id()));
+        let (dir, _scratch) = crate::scratch_dir();
+        let path = dir.join("retrace-title-runs.json");
         let run = |id: &str, target: &str| {
             format!(
                 "{{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_start\",\"ts\":1000,\"pid\":1,\
@@ -4598,7 +4577,6 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&path).unwrap();
         assert_eq!(capture_name(&tr, None), "first \u{2014} //a:a");
         assert_eq!(capture_name(&tr, Some("second")), "second \u{2014} //b:b");
         assert_eq!(
@@ -4608,7 +4586,7 @@ mod tests {
         );
 
         // A trace can know a run by its actions alone, with no record of the run itself.
-        let path = dir.join(format!("retrace-title-{}-actions.json", std::process::id()));
+        let path = dir.join("retrace-title-actions.json");
         std::fs::write(
             &path,
             "[\n{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a (rustc)\",\"ts\":1000,\"dur\":10,\
@@ -4616,7 +4594,6 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&path).unwrap();
         assert!(tr.runs.is_empty(), "the trace has no record of a run");
         assert_eq!(
             capture_name(&tr, Some("only-on-actions")),
@@ -4629,7 +4606,7 @@ mod tests {
         );
 
         // A run whose record gives no ID has none to show.
-        let path = dir.join(format!("retrace-title-{}-unnamed.json", std::process::id()));
+        let path = dir.join("retrace-title-unnamed.json");
         std::fs::write(
             &path,
             "[\n{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_start\",\"ts\":1000,\"pid\":1,\
@@ -4637,7 +4614,6 @@ mod tests {
         )
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&path).unwrap();
         assert_eq!(capture_name(&tr, None), "//a:a");
     }
 
@@ -4775,7 +4751,7 @@ mod tests {
     /// JSON unescaping with `\u{fffd}` and `\u{000c}`, `ingest` writes
     /// files and terminal status lines only, `config` hands its
     /// complaints about a bad file to stderr before the window opens,
-    /// `help` prints to the terminal, `colors` and `looks` name colours and
+    /// `cli` prints to the terminal, `colors` and `looks` name colours and
     /// draw nothing, `picture` writes an image file, `offscreen` draws
     /// what the others put out and words nothing of its own for the window,
     /// `pair` reads files for the output modes that have no window, and
@@ -4783,10 +4759,10 @@ mod tests {
     /// command line.
     const NO_DRAWN_TEXT: &[&str] = &[
         "build_id",
+        "cli",
         "colors",
         "config",
         "graph",
-        "help",
         "ingest",
         "interrupt",
         "loading",

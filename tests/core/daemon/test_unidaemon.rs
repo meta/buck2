@@ -1172,6 +1172,7 @@ async fn unidaemon_migrates_same_slot_between_configurations(
             tenant.build(&["//:tenant_value"]).await?;
         }
         let first = daemon_pid(&tenants[1]).await?;
+        let first_key = namespace_name(tmp_path)?;
         std::fs::write(
             &config,
             format!("{original}\n[buck2]\nshare_dice = {}\n", !share_dice),
@@ -1179,13 +1180,25 @@ async fn unidaemon_migrates_same_slot_between_configurations(
         tenants[0].build(&["//:tenant_value"]).await?;
         let second = daemon_pid(&tenants[0]).await?;
         assert_ne!(first, second);
+        let both = namespace_keys(tmp_path)?;
+        assert_eq!(both.len(), 2, "{both:?}");
         tenants[1].build(&["//:tenant_value"]).await?;
         assert_eq!(daemon_pid(&tenants[1]).await?, first);
         std::fs::write(&config, &original)?;
         tenants[0].build(&["//:tenant_value"]).await?;
         assert_eq!(daemon_pid(&tenants[0]).await?, first);
         assert_daemon_exits(second).await;
-        assert_eq!(namespace_keys(tmp_path)?.len(), 1);
+        // The second daemon removes its namespace as it exits only on a best effort, so its
+        // namespace may remain. Moving back to the first daemon creates none.
+        let remaining = namespace_keys(tmp_path)?;
+        assert!(
+            remaining.contains(&first_key),
+            "{first_key} missing from {remaining:?}"
+        );
+        assert!(
+            remaining.iter().all(|key| both.contains(key)),
+            "{remaining:?} is not among {both:?}"
+        );
         anyhow::Ok(())
     }
     .await;

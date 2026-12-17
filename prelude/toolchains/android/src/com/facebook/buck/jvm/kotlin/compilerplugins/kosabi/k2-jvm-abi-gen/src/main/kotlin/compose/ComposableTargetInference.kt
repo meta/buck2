@@ -257,11 +257,8 @@ class ComposableTargetInference(
           .also { types ->
             for (symbol in ignoreDeclaredAppliersOf) {
               val callable = symbol as? FirCallableSymbol<*> ?: continue
-              receiverTypeOf(callable)?.let(types::add)
+              for ((_, type) in targetParameters(callable)) types += type
               types += callable.resolvedReturnType
-              (callable as? FirFunctionSymbol<*>)?.valueParameterSymbols?.forEach {
-                types += it.resolvedReturnType
-              }
             }
           }
 
@@ -394,9 +391,9 @@ class ComposableTargetInference(
   )
 
   /**
-   * The positions of [symbol]'s applier scheme, as the backend counts them: the extension receiver,
-   * then the value parameters in declaration order, each whose type is or holds a composable
-   * lambda.
+   * The positions of [symbol]'s applier scheme, as the backend counts them: the context parameters,
+   * the extension receiver, then the value parameters, in declaration order, each whose type is or
+   * holds a composable lambda.
    */
   fun composableLambdaPositions(symbol: FirCallableSymbol<*>): List<FirBasedSymbol<*>> =
       targetParameters(symbol).filter { isOrHasComposableLambda(it.second) }.map { it.first }
@@ -612,11 +609,11 @@ class ComposableTargetInference(
    * The applier the backend infers for the `ComposeDefaultImpls` wrapper of the abstract composable
    * [function] (`ComposableDefaultParamLowering`). The wrapper's body calls [function], which the
    * backend never infers without a body, so the wrapper takes its declared scheme, one applier
-   * variable shared by every position it leaves unwritten, with the receiver after the value
-   * parameters, as the wrapper takes them (`valueArgs + receivers` in the lowering's
-   * `makeDefaultParameterWrapper`). A variable in one position only is no more than the wrapper
-   * declares itself, and the backend writes nothing then. A function that writes its own scheme
-   * passes it on through the copied annotations instead.
+   * variable shared by every position it leaves unwritten, with the context parameters and the
+   * receiver after the value parameters, as the wrapper takes them (`valueArgs + receivers` in the
+   * lowering's `makeDefaultParameterWrapper`). A variable in one position only is no more than the
+   * wrapper declares itself, and the backend writes nothing then. A function that writes its own
+   * scheme passes it on through the copied annotations instead.
    */
   fun defaultWrapperAnnotation(function: FirFunction): ComposableTargetAnnotation? {
     val symbol = function.symbol
@@ -626,7 +623,9 @@ class ComposableTargetInference(
     val scheme = declarationScheme(symbol, Open(0))
     if (scheme.parameters.isEmpty() || scheme.unwrittenPositions() < 2) return null
     val receivers =
-        if (receiverTypeOf(symbol)?.let { isOrHasComposableLambda(it) } == true) 1 else 0
+        targetParameters(symbol).take(valueParameterOffset(symbol)).count { (_, type) ->
+          isOrHasComposableLambda(type)
+        }
     val parameters = scheme.parameters.drop(receivers) + scheme.parameters.take(receivers)
     return ComposableTargetAnnotation.InferredTarget(
         Scheme(scheme.target, parameters, scheme.result).serializeCompat(),
@@ -645,8 +644,11 @@ class ComposableTargetInference(
       annotation: ComposableTargetAnnotation,
   ): ComposableTargetAnnotation? {
     if (annotation !is ComposableTargetAnnotation.InferredTarget) return annotation
+    val symbol = function.symbol
     val receivers =
-        if (receiverTypeOf(function.symbol)?.let { isOrHasComposableLambda(it) } == true) 1 else 0
+        targetParameters(symbol).take(valueParameterOffset(symbol)).count { (_, type) ->
+          isOrHasComposableLambda(type)
+        }
     val scheme = parseScheme(annotation.scheme) ?: return null
     val parameters = scheme.parameters.drop(receivers) + scheme.parameters.take(receivers)
     return ComposableTargetAnnotation.InferredTarget(
@@ -1762,10 +1764,7 @@ class ComposableTargetInference(
         tainted += function
         for ((_, type) in targetParameters(symbol)) recordStandInTypeReferences(function, type)
         recordStandInTypeReferences(function, symbol.resolvedReturnType)
-        val written =
-            listOfNotNull(function.receiverParameter?.typeRef, function.returnTypeRef) +
-                function.valueParameters.map { it.returnTypeRef }
-        for (typeRef in written) {
+        for (typeRef in targetTypeRefs(function) + function.returnTypeRef) {
           if (typeRef.coneTypeOrNull?.hasError() == true) recordWrittenTypes(function, typeRef)
         }
       }
@@ -1929,7 +1928,7 @@ class ComposableTargetInference(
           access,
           getter,
           owner,
-          if (receiverTypeOf(getter) != null) listOf(access.extensionReceiver) else emptyList(),
+          targetArguments(access, getter),
           targetParameterTypes(getter),
           access.dispatchReceiver,
       )
@@ -1969,13 +1968,12 @@ class ComposableTargetInference(
       // Lambdas the backend hoists into singletons are read after their call site: their bodies
       // are visited after the call below, so the call still sees them unbound and they capture.
       val deferred = HashSet<FirExpression>()
-      val hasReceiver = receiverTypeOf(callee) != null
       val defaulted =
           if (hasComposableAnnotation(callee)) defaultedPositions(callee) else emptySet()
       // The first defaulted position whose inclusion depends on an unresolved type: it shifts the
       // alignment of every argument included after it.
       var unknownDefault = Int.MAX_VALUE
-      var receiverIncluded = false
+      var receiversIncluded = 0
       arguments.forEachIndexed { index, argument ->
         val parameterType = parameterTypes.getOrNull(index)
         if (argument == null) {
@@ -2009,10 +2007,10 @@ class ComposableTargetInference(
         if (index > unknownDefault && inclusion != false) alignmentUnknown = true
         when (inclusion) {
           true -> {
-            if (hasReceiver && index == 0) receiverIncluded = true
+            if (index < valueParameterOffset(callee)) receiversIncluded++
             included += CallArgument.Expr(expression)
             (expression as? FirAnonymousFunctionExpression)?.let {
-              if (isSingletonizable(it.anonymousFunction, callee, index, hasReceiver)) {
+              if (isSingletonizable(it.anonymousFunction, callee, index)) {
                 deferred += expression
               }
             }
@@ -2058,10 +2056,10 @@ class ComposableTargetInference(
                   takenAsAnnotated(callee)
           )
               emptyList()
-          // The call to another module's `ComposeDefaultImpls` wrapper passes the receiver after
-          // the value arguments ([defaultWrapperParameters]).
-          else if (receiverIncluded && target is CallTargetNode && target.callsWrapper) {
-            included.drop(1) + included.take(1)
+          // The call to another module's `ComposeDefaultImpls` wrapper passes the context arguments
+          // and the receiver after the value arguments ([defaultWrapperParameters]).
+          else if (receiversIncluded > 0 && target is CallTargetNode && target.callsWrapper) {
+            included.drop(receiversIncluded) + included.take(receiversIncluded)
           } else included
       val calleeDeclaration = (target.referenceContainer?.element as? FirFunction)
       for (argument in linked) {
@@ -2359,12 +2357,10 @@ class ComposableTargetInference(
       recordUnknownTypes(owner, parameterType)
       recordUnknownTypes(owner, expression.resolvedType)
       if (parameterType?.hasError() == true) {
-        val hasReceiver = receiverTypeOf(callee) != null
-        val parameterIndex = index - (if (hasReceiver) 1 else 0)
-        val parameter =
-            if (parameterIndex < 0) sourceFunctionOf(callee)?.receiverParameter?.typeRef
-            else sourceFunctionOf(callee)?.valueParameters?.getOrNull(parameterIndex)?.returnTypeRef
-        recordWrittenTypes(owner, parameter)
+        recordWrittenTypes(
+            owner,
+            sourceFunctionOf(callee)?.let { targetTypeRefs(it).getOrNull(index) },
+        )
       }
       if (expression.resolvedType.hasError())
           recordWrittenTypes(owner, declaredTypeRefOf(expression))
@@ -2385,26 +2381,21 @@ class ComposableTargetInference(
         lambda: FirAnonymousFunction,
         callee: FirCallableSymbol<*>,
         argIndex: Int,
-        hasReceiver: Boolean,
     ): Boolean {
       if (!isComposableFunction(lambda)) return false
       if (lambda.returnTypeRef.coneTypeOrNull?.let { expand(it).classId != UNIT } != false) {
         return false
       }
       if (publicInlineDepth > 0) return false
-      if (isInlineLambdaTarget(callee, argIndex, hasReceiver)) return false
+      if (isInlineLambdaTarget(callee, argIndex)) return false
       return !lambdaCapturesOuterValues(lambda)
     }
 
     /** Whether the argument is passed to an inlined parameter of an inline call. */
-    private fun isInlineLambdaTarget(
-        callee: FirCallableSymbol<*>,
-        argIndex: Int,
-        hasReceiver: Boolean,
-    ): Boolean {
+    private fun isInlineLambdaTarget(callee: FirCallableSymbol<*>, argIndex: Int): Boolean {
       val function = runCatching { callee.fir as? FirFunction }.getOrNull() ?: return true
       if (!function.status.isInline) return false
-      val paramIndex = argIndex - (if (hasReceiver) 1 else 0)
+      val paramIndex = argIndex - valueParameterOffset(callee)
       if (paramIndex < 0) return false
       val parameter = function.valueParameters.getOrNull(paramIndex) ?: return true
       return !parameter.isNoinline
@@ -2782,9 +2773,7 @@ class ComposableTargetInference(
           annotationTarget(annotationsOf(callee)).let {
             if (it === UNSPECIFIED) defaultTarget else it
           }
-      val arguments =
-          if (call is FirFunctionCall) targetArguments(call, callee)
-          else listOf(call.extensionReceiver).takeIf { receiverTypeOf(callee) != null }.orEmpty()
+      val arguments = targetArguments(call, callee)
       val parameterDefault = if (callsDefaultImpls(callee)) UNSPECIFIED else defaultTarget
       val parameters =
           when {
@@ -3124,12 +3113,13 @@ class ComposableTargetInference(
       }
 
   /**
-   * Whether [function]'s code calls one of its value parameters whose type does not resolve here,
-   * as `body()` does: the parameter can then be a composable lambda the declaration's scheme lacks.
+   * Whether [function]'s code calls one of its context or value parameters whose type does not
+   * resolve here, as `body()` does: the parameter can then be a composable lambda the declaration's
+   * scheme lacks.
    */
   private fun callsUnresolvedParameter(function: FirFunction): Boolean {
     val unresolved =
-        function.valueParameters
+        (function.contextParameters + function.valueParameters)
             .filter { it.returnTypeRef.coneTypeOrNull?.hasError() == true }
             .map { it.symbol }
             .toSet()
@@ -3305,11 +3295,16 @@ class ComposableTargetInference(
 
   // --- FIR helpers ---------------------------------------------------------------------------
 
-  /** Extension receiver followed by value parameters: the backend's `targetParameters`. */
+  /**
+   * Context parameters, then the extension receiver, then value parameters: the backend's
+   * `targetParameters`, every parameter but the dispatch receiver in IR order.
+   */
   private fun targetParameters(
       symbol: FirCallableSymbol<*>,
   ): List<Pair<FirBasedSymbol<*>, ConeKotlinType>> {
     val result = ArrayList<Pair<FirBasedSymbol<*>, ConeKotlinType>>()
+    for (parameter in contextParametersOf(symbol)) result +=
+        parameter to parameter.resolvedReturnType
     receiverTypeOf(symbol)?.let { receiver ->
       result += (symbol.receiverParameterSymbol ?: symbol) to receiver
     }
@@ -3325,8 +3320,23 @@ class ComposableTargetInference(
       if (symbol is FirPropertyAccessorSymbol) symbol.propertySymbol.resolvedReceiverType
       else symbol.resolvedReceiverType
 
+  /** An accessor's context parameters belong to its property. */
+  private fun contextParametersOf(symbol: FirCallableSymbol<*>): List<FirValueParameterSymbol> =
+      if (symbol is FirPropertyAccessorSymbol) symbol.propertySymbol.contextParameterSymbols
+      else symbol.contextParameterSymbols
+
+  /** The number of [symbol]'s [targetParameters] before its value parameters. */
+  private fun valueParameterOffset(symbol: FirCallableSymbol<*>): Int =
+      contextParametersOf(symbol).size + (if (receiverTypeOf(symbol) != null) 1 else 0)
+
   private fun targetParameterTypes(symbol: FirCallableSymbol<*>): List<ConeKotlinType?> =
       targetParameters(symbol).map { it.second }
+
+  /** The types [function]'s [targetParameters] are written with, in that order. */
+  private fun targetTypeRefs(function: FirFunction): List<FirTypeRef> =
+      function.contextParameters.map { it.returnTypeRef } +
+          listOfNotNull(function.receiverParameter?.typeRef) +
+          function.valueParameters.map { it.returnTypeRef }
 
   /**
    * The positions of [callee]'s value parameters with a default value in [targetArguments]'s order,
@@ -3334,21 +3344,26 @@ class ComposableTargetInference(
    */
   private fun defaultedPositions(callee: FirCallableSymbol<*>): Set<Int> {
     val function = callee as? FirFunctionSymbol<*> ?: return emptySet()
-    val offset = if (receiverTypeOf(callee) != null) 1 else 0
+    val offset = valueParameterOffset(callee)
     return function.valueParameterSymbols
         .withIndex()
         .filter { (_, parameter) -> parameter.hasDefaultValue && !parameter.isVararg }
         .mapTo(HashSet()) { it.index + offset }
   }
 
-  /** Extension receiver followed by one argument per value parameter (null when defaulted). */
+  /**
+   * One argument per [targetParameters] position of [callee]: the context arguments, the extension
+   * receiver, then the value arguments (null when defaulted).
+   */
   private fun targetArguments(
-      call: FirFunctionCall,
+      call: FirQualifiedAccessExpression,
       callee: FirCallableSymbol<*>,
   ): List<FirExpression?> {
     val result = ArrayList<FirExpression?>()
+    contextParametersOf(callee).indices.mapTo(result) { call.contextArguments.getOrNull(it) }
     if (receiverTypeOf(callee) != null) result += call.extensionReceiver
     val function = callee as? FirFunctionSymbol<*> ?: return result
+    if (call !is FirFunctionCall) return result
     val mapping = call.resolvedArgumentMapping
     val byParameter = HashMap<FirValueParameterSymbol, FirExpression>()
     mapping?.forEach { (argument, parameter) ->
@@ -3415,7 +3430,7 @@ class ComposableTargetInference(
       return it.parameters
     }
     val types = targetParameterTypes(member).filterNotNull()
-    val receivers = if (receiverTypeOf(member) != null) 1 else 0
+    val receivers = valueParameterOffset(member)
     return (types.drop(receivers) + types.take(receivers))
         .filter { isOrHasComposableLambda(it) }
         .map { parameterScheme(it, UNSPECIFIED) }

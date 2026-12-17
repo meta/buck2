@@ -106,9 +106,10 @@ section starts collapsed, above the always-visible **Stage totals** allocation
 bar. **Stages** starts collapsed below the bar: clicking the bar opens it,
 and clicking a segment highlights the corresponding stage. The disclosure
 arrow toggles it independently; another bar click opens rather than closes
-it. The wheel or a pinch zooms the bar about the pointer, a drag pans it and
-a double-click fits it again; zoomed in, a piece shows its name once it is
-wide enough to hold it. The disclosures and the bar's view reset when a new
+it. The wheel or a pinch zooms the bar about the pointer, a drag or a sideways
+scroll pans it and a double-click fits it again. Zoomed in, every piece grows,
+and shows its name once it is wide enough to hold it. A strip under a zoomed
+bar shows which part of it is in view, and can be dragged. The disclosures and the bar's view reset when a new
 action detail opens. **Execution** follows, then **Graph & context** when
 available.
 

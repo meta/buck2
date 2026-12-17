@@ -31,8 +31,9 @@ of a line's steps recorded says how many did: the log has CPU time only for a
 command that ran on a remote worker. A dash stands for a number that is left out
 on purpose: a cache hit's record gives the size of its inputs, but nothing ran
 that needed them. A piece of an action's own stage bar shows the same box. The
-wheel zooms that bar too, a drag pans it and a double-click fits it again, so
-that a stage too short to see can be read. Who measured each stage is in
+wheel zooms that bar too, a drag or a sideways scroll pans it and a double-click
+fits it again, so that a stage too short to see can be read: zoomed in, every
+piece grows. Who measured each stage is in
 **Help → Stage glossary**.
 
 `docs/contract.md` holds the honesty rules every emitted number follows,

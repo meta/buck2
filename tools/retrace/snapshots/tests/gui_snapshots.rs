@@ -3385,11 +3385,28 @@ fn stage_view(h: &egui_kittest::Harness<'_, gui::Ready>) -> gui::stagebar::BarSt
     detail.stage_view().clone()
 }
 
+/// How many times as wide as with all of it in view the stage totals bar of the action whose
+/// window is open is drawn.
+fn stage_zoom(h: &egui_kittest::Harness<'_, gui::Ready>) -> f32 {
+    let detail = h
+        .state()
+        .detail
+        .as_ref()
+        .expect("an action's window is open");
+    detail.stage_zoom() as f32
+}
+
 /// Turns the wheel by `delta` points where the pointer is, and lets the turn come to rest.
 fn turn_the_wheel(h: &mut egui_kittest::Harness<'_, gui::Ready>, delta: f32) {
+    turn_a_wheel(h, egui::vec2(0.0, delta));
+}
+
+/// Turns a wheel by `delta` points where the pointer is, and lets the turn come to rest. A
+/// wheel under the thumb turns sideways, as two fingers swiped across a trackpad do.
+fn turn_a_wheel(h: &mut egui_kittest::Harness<'_, gui::Ready>, delta: egui::Vec2) {
     h.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
-        delta: egui::vec2(0.0, delta),
+        delta,
         phase: egui::TouchPhase::Move,
         modifiers: egui::Modifiers::NONE,
     });
@@ -3444,32 +3461,196 @@ fn the_wheel_zooms_an_actions_stage_bar_and_a_sliver_gets_its_name() {
     h.get_by_label_contains("Cache lookup: ");
     turn_the_wheel(&mut h, 4_000.0);
     turn_the_wheel(&mut h, 400.0);
-    let whole = h.state().tr.acts[h.state().selected.expect("an action is selected")].dur as f64;
-    let in_view = stage_view(&h)
-        .vw
-        .expect("the wheel over the bar should zoom it");
+    let times = stage_zoom(&h);
     assert!(
-        in_view < whole / 10.0,
-        "the view should hold a small part of the action's {whole} us, not {in_view}"
+        times > 10.0,
+        "the wheel over the bar should zoom it in a long way, not {times} times"
     );
-    // The piece that was under the pointer is still under it, though a sliver is drawn wider
-    // than its share while all of the bar is in view.
-    point_at(&mut h, 2.0);
+    // The sliver has grown: it is as many times its three points as the bar is zoomed, about
+    // the pointer in its middle. So it ends this far along the bar.
+    let ends = 1.5 + 1.5 * times;
+    assert!(ends > 30.0, "the sliver ends {ends} points along the bar");
+    point_at(&mut h, ends - 2.0);
     h.get_by_label_contains("Cache lookup: ");
-    // The inputs upload was the next sliver. Now its darker first half is the wait for a slot.
-    point_at(&mut h, 20.0);
+    // The inputs upload is the next piece. Its darker first half is the wait for a slot.
+    point_at(&mut h, ends + 2.0);
     h.get_by_label_contains("waiting for an upload slot");
-    point_at(&mut h, 60.0);
+    assert!(h.query_by_label_contains("Cache lookup: ").is_none());
+    // The rest of that piece is further along. How wide the piece is drawn is not this test's
+    // to know: it goes along the piece until the wait for a slot is behind it.
+    let mut at = ends + 2.0;
+    while h
+        .query_by_label_contains("waiting for an upload slot")
+        .is_some()
+    {
+        at += times;
+        assert!(at < bar.width(), "the wait for a slot runs past the bar");
+        point_at(&mut h, at);
+    }
     h.get_by_label_contains("Inputs upload: ");
-    assert!(
-        h.query_by_label_contains("waiting for an upload slot")
-            .is_none()
-    );
     // What a screen reader is told of the bar is of the whole bar, zoomed or not.
     assert_eq!(h.get_by_label(STAGE_TOTALS_BAR).value(), told);
     h.event(egui::Event::PointerGone);
     h.run();
     snapshot(&mut h, "detail_stage_bar_zoomed");
+    snapshot_in_light(&mut h, "detail_stage_bar_zoomed_light");
+}
+
+/// All of the bar can be pointed at in a window that scrolls: the window's scroll bar, which
+/// takes the pointer where it is, is clear of the bar's right end. The action's last pieces
+/// are there.
+#[test]
+fn the_right_end_of_an_actions_stage_bar_is_clear_of_the_windows_scroll_bar() {
+    use egui::accesskit::Role;
+
+    let mut h = harness(select_fixture_action(
+        "activity",
+        "input_setup (cxx_compile)",
+    ));
+    // With its stages shown the window holds more than it has room for, and scrolls.
+    h.get_by_label(STAGE_TOTALS_BAR).click();
+    h.run();
+    let bar = h.get_by_label(STAGE_TOTALS_BAR).rect();
+    let beside: Vec<egui::Rect> = h
+        .query_all_by_role(Role::ScrollBar)
+        .map(|scroll_bar| scroll_bar.rect())
+        .filter(|scroll_bar| scroll_bar.y_range().contains(bar.center().y))
+        .collect();
+    assert!(
+        !beside.is_empty(),
+        "the window has a scroll bar beside the bar"
+    );
+    for scroll_bar in beside {
+        assert!(
+            bar.right() <= scroll_bar.left(),
+            "the bar ends at {} and the scroll bar begins at {}",
+            bar.right(),
+            scroll_bar.left()
+        );
+    }
+    // The last point of the bar tells the pointer of the piece that is drawn there.
+    h.event(egui::Event::PointerMoved(
+        bar.right_center() - egui::vec2(1.0, 0.0),
+    ));
+    h.run_steps(10);
+    h.get_by_label_contains("Remainder: ");
+}
+
+const STAGE_VIEW_STRIP: &str = "Stage totals \u{2014} part in view";
+
+/// A zoomed bar has a strip under it whose mark shows which part of the bar is in view: a view
+/// inside one large piece looks the same wherever it is. A drag along the strip moves the
+/// view, a press on it brings that part of the bar into view, and a wheel turned sideways
+/// over the bar pans it. With all of the bar in view there is no strip.
+#[test]
+fn a_zoomed_stage_bar_has_a_strip_that_shows_and_moves_what_is_in_view() {
+    let mut h = pointing_at_the_stage_bar(0.5);
+    assert!(
+        h.query_by_label(STAGE_VIEW_STRIP).is_none(),
+        "all of the bar is in view: there is nothing for a strip to show"
+    );
+    turn_the_wheel(&mut h, 4_000.0);
+    let whole = 1_000_000.0;
+    let in_view = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        let view = stage_view(h);
+        let wide = view.vw.expect("the bar is zoomed");
+        (view.v0, view.v0 + wide)
+    };
+    let says = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.get_by_label(STAGE_VIEW_STRIP)
+            .value()
+            .expect("the strip says where the view is")
+    };
+    let bar = h.get_by_label(STAGE_TOTALS_BAR).rect();
+    let strip = h.get_by_label(STAGE_VIEW_STRIP).rect();
+    assert_eq!(
+        (strip.left(), strip.right()),
+        (bar.left(), bar.right()),
+        "the strip stands for the bar: it is as wide"
+    );
+    assert!(strip.top() >= bar.bottom(), "and it is under the bar");
+    // Zoomed about the middle of the bar, as much is out of view on either side. All that is
+    // in view is the action's one large piece: the strip is what says where in it.
+    let (from, to) = in_view(&h);
+    assert!((from - (whole - to)).abs() < 1.0, "{from} to {to}");
+    let percent = |units: f64| (100.0 * units / whole).round();
+    assert_eq!(
+        says(&h),
+        format!("{}% to {}% across the bar", percent(from), percent(to))
+    );
+
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let point_at = |h: &mut egui_kittest::Harness<'_, gui::Ready>, at: egui::Pos2| {
+        h.event(egui::Event::PointerMoved(at));
+        // a tooltip comes up a few frames after the pointer stops
+        h.run_steps(10);
+    };
+
+    // The mark is in the middle of the strip. A drag of it to the strip's right end, and
+    // past it, brings the right end of the bar into view, where the action's last piece is.
+    let past = strip.right_center() + egui::vec2(40.0, 0.0);
+    h.event(egui::Event::PointerMoved(strip.center()));
+    h.step();
+    h.event(button(strip.center(), true));
+    h.step();
+    for part in [0.5, 1.0] {
+        h.event(egui::Event::PointerMoved(strip.center().lerp(past, part)));
+        h.step();
+    }
+    h.event(button(past, false));
+    h.run();
+    let (from, to) = in_view(&h);
+    assert_eq!(to, whole, "the view should end where the bar does");
+    assert_eq!(
+        says(&h),
+        format!("{}% to 100% across the bar", percent(from))
+    );
+    point_at(&mut h, bar.right_center() - egui::vec2(2.0, 0.0));
+    h.get_by_label_contains("Remainder: ");
+
+    // A press at the left end of the strip brings the left end of the bar into view.
+    let left = strip.left_center() + egui::vec2(2.0, 0.0);
+    h.event(egui::Event::PointerMoved(left));
+    h.step();
+    h.input_mut()
+        .events
+        .extend([button(left, true), button(left, false)]);
+    h.step();
+    h.run();
+    let (from, to) = in_view(&h);
+    assert_eq!(from, 0.0, "the view should begin where the bar does");
+    assert_eq!(says(&h), format!("0% to {}% across the bar", percent(to)));
+    point_at(&mut h, bar.left_center() + egui::vec2(2.0, 0.0));
+    h.get_by_label_contains("Cache lookup: ");
+
+    // A wheel turned sideways over the bar pans it: to the left brings what is to the right
+    // into view, as far as it is turned, and the strip follows.
+    h.event(egui::Event::PointerMoved(bar.center()));
+    h.run();
+    turn_a_wheel(&mut h, egui::vec2(-300.0, 0.0));
+    let (panned, _) = in_view(&h);
+    assert!(panned > 0.0, "the wheel should pan the bar");
+    assert_eq!(
+        stage_view(&h).vw,
+        Some(to - from),
+        "a pan does not zoom the bar"
+    );
+    assert!(
+        h.get_by_label(STAGE_VIEW_STRIP).rect() == strip,
+        "the strip stays where it is"
+    );
+    turn_a_wheel(&mut h, egui::vec2(600.0, 0.0));
+    assert_eq!(in_view(&h).0, 0.0, "and back, as far as the bar goes");
+
+    // Zoomed all the way out again, all of the bar is in view and the strip goes.
+    turn_the_wheel(&mut h, -8_000.0);
+    assert_eq!(stage_zoom(&h), 1.0);
+    assert!(h.query_by_label(STAGE_VIEW_STRIP).is_none());
 }
 
 /// The wheel over the bar zooms the bar, and does not also scroll the window around it.

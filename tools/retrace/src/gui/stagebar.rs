@@ -35,7 +35,7 @@ impl BarState {
 
     /// Zoom by `factor` keeping the bar unit under `frac` (0..1 across
     /// the rect) where it is.
-    fn zoom_at(&mut self, factor: f64, frac: f64, denom: i64) {
+    pub(crate) fn zoom_at(&mut self, factor: f64, frac: f64, denom: i64) {
         let full = denom.max(1) as f64;
         let (v0, w) = self.view(denom);
         let anchor = v0 + w * frac.clamp(0.0, 1.0);
@@ -55,14 +55,6 @@ impl BarState {
         self.view(denom).1 >= denom.max(1) as f64
     }
 
-    /// Put bar unit `unit` at `frac` (0..1 across the rect) without changing the zoom.
-    pub(crate) fn hold(&mut self, unit: f64, frac: f64, denom: i64) {
-        let full = denom.max(1) as f64;
-        let (_, w) = self.view(denom);
-        self.v0 = (unit - w * frac.clamp(0.0, 1.0)).clamp(0.0, (full - w).max(0.0));
-        self.vw = Some(w);
-    }
-
     /// Bring `t0..t0+len` into view without changing the zoom — walking
     /// to something that scrolled off screen is walking to something
     /// nobody can see.
@@ -80,6 +72,18 @@ impl BarState {
         self.v0 = nv0.clamp(0.0, (full - w).max(0.0));
         self.vw = Some(w);
     }
+}
+
+/// How wide a strip is laid out in `ui`: as wide as there is room for, short of where the
+/// scroll bar of the window around it takes the pointer.
+///
+/// A scroll bar that floats over what it scrolls has no room of its own. The end of a strip
+/// that lay under it could not be pointed at, zoomed about or dragged: the scroll bar had
+/// the pointer there.
+pub(crate) fn width_in(ui: &egui::Ui) -> f32 {
+    let scroll = &ui.spacing().scroll;
+    let under_the_scroll_bar = (scroll.bar_width - scroll.allocated_width()).max(0.0);
+    (ui.available_width() - under_the_scroll_bar).max(0.0)
 }
 
 /// How a bar viewport is driven: drag to pan, pinch or wheel to zoom
@@ -208,18 +212,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hold_puts_a_unit_where_it_is_asked_and_keeps_the_zoom() {
-        let denom = 1_000;
-        let mut st = BarState::default();
-        st.zoom_at(4.0, 0.0, denom);
-        st.hold(600.0, 0.5, denom);
-        assert_eq!(st.view(denom), (475.0, 250.0));
-        // never past an end of the bar
-        st.hold(990.0, 0.0, denom);
-        assert_eq!(st.view(denom), (750.0, 250.0));
-    }
-
     /// A strip at the top of a scroll area that can scroll both ways, with the pointer over the
     /// strip. Gives how far the area has scrolled once `wheel` was turned and has come to rest.
     fn scrolled_by_the_wheel_over_a_strip(st: &mut BarState, wheel: egui::Vec2) -> egui::Vec2 {
@@ -305,6 +297,37 @@ mod tests {
             scrolled.y > 30.0,
             "the area should scroll by the wheel, not by {scrolled}"
         );
+    }
+
+    #[test]
+    fn a_strip_is_short_of_a_scroll_bar_that_floats_over_what_it_scrolls() {
+        let ctx = egui::Context::default();
+        let mut short_by = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(300.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let room = ui.available_width();
+            // The scroll bars that a window starts out with float: at their widest they take
+            // the pointer over the last ten points of what they scroll.
+            assert!(ui.spacing().scroll.floating);
+            short_by.push(room - width_in(ui));
+            // One that has room of its own takes none from the strip.
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            short_by.push(room - width_in(ui));
+            // nor does one that floats over room that is kept for it
+            ui.spacing_mut().scroll = egui::style::ScrollStyle {
+                floating_allocated_width: 10.0,
+                ..egui::style::ScrollStyle::floating()
+            };
+            short_by.push(room - width_in(ui));
+        });
+        output.textures_delta.clear();
+        assert_eq!(short_by, [10.0, 0.0, 0.0]);
     }
 
     #[test]

@@ -61,13 +61,13 @@ async fn test_tests_not_sent_to_executor_that_ended_run_early_are_cancelled(
 async fn test_request_not_taken_fails_a_run_that_the_executor_reports_nothing_for(
     buck: &Buck,
 ) -> anyhow::Result<()> {
-    let executor = buck.cwd().join("reports_nothing.sh");
+    let executor = buck.cwd().join("reports_nothing.py");
     let executor = format!("test.v2_test_executor={}", executor.display());
     let output = buck
         .test(&["-c", &executor, "//:ends_run_early"])
         .await
         .expect_failure();
-    output.assert_stderr_matches("Failed to notify test executor of");
+    output.assert_stderr_matches("Failed to notify test executor of a new test");
 
     let record = output.invocation_record()?;
     let errors = record["errors"]
@@ -76,7 +76,7 @@ async fn test_request_not_taken_fails_a_run_that_the_executor_reports_nothing_fo
     assert_eq!(errors.len(), 1, "{errors:?}");
     let message = errors[0]["message"].as_str().unwrap_or_default();
     assert!(
-        message.starts_with("Failed to notify test executor of"),
+        message.starts_with("Failed to notify test executor of a new test"),
         "{message}"
     );
     Ok(())

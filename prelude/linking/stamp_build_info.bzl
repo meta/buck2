@@ -12,6 +12,11 @@ load(
     "@prelude//cxx:cxx_library_utility.bzl",
     "cxx_is_gnu",
 )
+load(
+    "@prelude//cxx:cxx_toolchain_types.bzl",
+    "CxxToolchainInfo",
+    "MultiArchFatCompile",
+)
 load("@prelude//linking:add_elf_sections.bzl", "add_elf_sections")
 load(
     "@prelude//linking:link_info.bzl",
@@ -88,6 +93,11 @@ def stamp_build_info(
             stamped_output = ctx.actions.declare_output(name, has_content_based_path = has_content_based_path)
 
         toolchain = get_cxx_toolchain_info(ctx)
+        group_toolchain_attr = getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None)
+        group_toolchain_info = group_toolchain_attr[CxxToolchainInfo] if group_toolchain_attr else None
+        exec_group = MultiArchFatCompile if group_toolchain_info else None
+        if group_toolchain_info:
+            toolchain = group_toolchain_info
 
         # elf_stamp adds the section itself when the link did not reserve
         # one, so stamping has no link-side prerequisites. Exec-platform
@@ -101,6 +111,8 @@ def stamp_build_info(
                 {"fb_build_info": build_info_json},
                 stamped_output,
                 category = "stamp_build_info",
+                group_toolchain_info = group_toolchain_info,
+                exec_group = exec_group,
             )
 
         cmd = cmd_args([

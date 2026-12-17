@@ -31,6 +31,8 @@ def add_elf_sections(
     output: Artifact,
     category: str,
     action_execution_properties: ActionExecutionAttributes | None = None,
+    group_toolchain_info = None,
+    exec_group = None,
 ) -> Artifact:
     """
     Copy `obj` to `output`, adding each entry of `sections` as an ELF section
@@ -39,7 +41,7 @@ def add_elf_sections(
     Sections added this way are not allocated, so they cost file size but not
     resident memory in the running binary.
     """
-    toolchain = get_cxx_toolchain_info(ctx)
+    toolchain = group_toolchain_info or get_cxx_toolchain_info(ctx)
 
     cmd = cmd_args(toolchain.binary_utilities_info.objcopy)
     for name, content in sections.items():
@@ -59,6 +61,7 @@ def add_elf_sections(
         cmd,
         identifier = obj.short_path,
         category = category,
+        exec_group = exec_group,
         prefer_local = action_execution_properties.prefer_local,
         prefer_remote = action_execution_properties.prefer_remote,
         local_only = action_execution_properties.local_only,

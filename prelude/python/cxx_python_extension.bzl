@@ -27,6 +27,11 @@ load(
     "get_srcs_with_flags",
 )
 load(
+    "@prelude//cxx:cxx_toolchain_types.bzl",
+    "CxxToolchainInfo",
+    "MultiArchFatCompile",
+)
+load(
     "@prelude//cxx:cxx_types.bzl",
     "CxxRuleConstructorParams",
     "CxxRuleProviderParams",
@@ -71,7 +76,7 @@ load(
 load("@prelude//linking:types.bzl", "Linkage")
 load("@prelude//os_lookup:defs.bzl", "Os", "OsLookup")
 load("@prelude//python:attrs.bzl", "python_common")
-load("@prelude//python:toolchain.bzl", "PythonToolchainInfo")
+load("@prelude//python:toolchain.bzl", "PythonPlatformInfo", "PythonToolchainInfo")
 load(
     "@prelude//python/linking:native_python_util.bzl",
     "merge_cxx_extension_info",
@@ -130,6 +135,8 @@ def cxx_python_extension_impl(ctx: AnalysisContext) -> list[Provider]:
     )
 
     cxx_toolchain = get_cxx_toolchain_info(ctx)
+    group_toolchain_attr = getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None)
+    group_toolchain_info = group_toolchain_attr[CxxToolchainInfo] if group_toolchain_attr else None
     python_toolchain = ctx.attrs._python_toolchain[PythonToolchainInfo]
 
     impl_params = CxxRuleConstructorParams(
@@ -211,6 +218,7 @@ def cxx_python_extension_impl(ctx: AnalysisContext) -> list[Provider]:
                 cxx_toolchain = cxx_toolchain,
                 suffix_all = ctx.attrs.suffix_all,
                 suffix_exclude_rtti = ctx.attrs.suffix_exclude_rtti,
+                group_toolchain_info = group_toolchain_info,
             )
             pyinit_symbol = "{}_{}_{}".format(pyinit_prefix, module_name, suffix)
 
@@ -467,6 +475,7 @@ cxx_python_extension = prelude_rule(
         ```
     """,
     further = None,
+    exec_groups = [DefaultExecGroup, MultiArchFatCompile],
     attrs = (
         # cxx_python_extension is a subset of cxx_library, plus a base_module.
         # So we can reuse cxx_library, we augment it with the additional attributes it defines.
@@ -502,6 +511,25 @@ cxx_python_extension = prelude_rule(
         | native_common.transformation_spec_arg()
         | third_party_common.create_third_party_build_root_attrs()
         | {
+            # Alternate execution-group toolchain for `suffix_symbols`
+            # (and, in a later change, `write_syms_file`): the build defs
+            # select it to route those actions onto the group's execution
+            # platform for opted-in targets. Mirrors
+            # `cxx_exec_group_attrs()` minus the sysroot/kernel-headers
+            # edges, which only C++ compile routing needs.
+            "exec_group_constraints": attrs.exec_compatible_with(
+                exec_group = MultiArchFatCompile,
+                default = [],
+            ),
+            "_cxx_toolchain_for_exec_group": attrs.option(
+                attrs.toolchain_dep(
+                    providers = [CxxToolchainInfo],
+                    exec_group = MultiArchFatCompile,
+                ),
+                default = None,
+            ),
+        }
+        | {
             "cxx_runtime_type": attrs.option(attrs.enum(CxxRuntimeType), default = None),
             "default_platform": attrs.option(attrs.string(), default = None),
             "defaults": attrs.dict(key = attrs.string(), value = attrs.string(), sorted = False, default = {}),
@@ -509,11 +537,15 @@ cxx_python_extension = prelude_rule(
             "frameworks": attrs.list(attrs.string(), default = []),
             "headers_as_raw_headers_mode": attrs.option(attrs.enum(HeadersAsRawHeadersMode), default = None),
             "include_directories": attrs.set(attrs.string(), sorted = True, default = []),
-            "lang_compiler_flags": attrs.dict(key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg()), sorted = False, default = {}),
-            "lang_preprocessor_flags": attrs.dict(key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg()), sorted = False, default = {}),
+            "lang_compiler_flags": attrs.dict(
+                key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg(exec_group = DefaultExecGroup)), sorted = False, default = {}
+            ),
+            "lang_preprocessor_flags": attrs.dict(
+                key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg(exec_group = DefaultExecGroup)), sorted = False, default = {}
+            ),
             "libraries": attrs.list(attrs.string(), default = []),
             "module_name": attrs.option(attrs.string(), default = None),
-            "post_linker_flags": attrs.list(attrs.arg(anon_target_compatible = True), default = []),
+            "post_linker_flags": attrs.list(attrs.arg(anon_target_compatible = True, exec_group = DefaultExecGroup), default = []),
             "precompiled_header": attrs.option(attrs.source(), default = None),
             "prefix_header": attrs.option(attrs.source(), default = None),
             "raw_headers": attrs.set(attrs.source(), sorted = True, default = []),
@@ -542,10 +574,12 @@ cxx_python_extension = prelude_rule(
             "suffix_exclude_rtti": attrs.bool(default = False),
             "support_shlib_interfaces": attrs.bool(default = True),
             "_cxx_hacks": attrs.default_only(attrs.dep(default = "prelude//cxx/tools:cxx_hacks")),
-            "_cxx_toolchain": toolchains_common.cxx(),
+            "_cxx_toolchain": toolchains_common.cxx(DefaultExecGroup),
             # Copied from python_library.
-            "_python_internal_tools": python_common.internal_tools_arg(),
-            "_python_toolchain": toolchains_common.python(),
+            "_python_internal_tools": python_common.internal_tools_arg(DefaultExecGroup),
+            "_python_toolchain": attrs.toolchain_dep(
+                default = "toolchains//:python", providers = [PythonToolchainInfo, PythonPlatformInfo], exec_group = DefaultExecGroup
+            ),
             "_target_os_type": buck.target_os_type_arg(),
         }
         | buck.licenses_arg()

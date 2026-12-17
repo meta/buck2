@@ -151,10 +151,11 @@ def _deps_arg():
         ),
     }
 
-def _internal_tools_arg():
+def _internal_tools_arg(exec_group: ExecGroup | None = DefaultExecGroup):
     return attrs.default_only(
         attrs.toolchain_dep(
             default = "prelude//python/tools:python_internal_tools",
+            exec_group = exec_group,
             doc = """
         Internal implementation details of the Python rules.
     """,

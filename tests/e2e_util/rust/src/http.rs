@@ -186,7 +186,11 @@ async fn serve(
     }
     let head = String::from_utf8_lossy(&head);
     let mut request_line = head.lines().next().unwrap_or_default().split(' ');
-    let (Some(method), Some(target)) = (request_line.next(), request_line.next()) else {
+    let (Some(method), Some(target), Some("HTTP/1.0" | "HTTP/1.1")) = (
+        request_line.next(),
+        request_line.next(),
+        request_line.next(),
+    ) else {
         return;
     };
     requests
@@ -287,6 +291,18 @@ mod tests {
         let mut response = String::new();
         stream.read_to_string(&mut response).await.unwrap();
         response
+    }
+
+    #[tokio::test]
+    async fn test_http2_preface_is_not_a_request() {
+        let server = StaticHttpServer::start(b"content".to_vec()).await.unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port))
+            .await
+            .unwrap();
+        stream.write_all(b"PRI * HTTP/2.0\r\n\r\n").await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        assert_eq!(server.requests(), Vec::new());
     }
 
     #[tokio::test]

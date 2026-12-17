@@ -69,6 +69,12 @@ def _extract_symbol_names(
     local_only: bool = False,
     global_only: bool = False,
     allow_cache_upload: bool = False,
+    group_toolchain_info: [CxxToolchainInfo, None] = None,
+    # Anon rules declare no named exec groups, so when this helper runs
+    # inside `_anon_extract_symbol_names_impl` the anon target itself carries
+    # the fat platform (via `anon_target(exec_group = ...)`) and the inner
+    # action must stay in the default group.
+    use_exec_group: bool = True,
 ) -> Artifact:
     """
     Generate a file with a sorted list of symbol names extracted from the given
@@ -84,7 +90,10 @@ def _extract_symbol_names(
     if not undefined_weak and not undefined_only:
         fail("can only use undefined_weak with undefined_only")
 
-    nm = cxx_toolchain.binary_utilities_info.nm
+    # `nm` extracts the same symbol names regardless of the host arch, and
+    # the fat toolchain's `nm` handles any target arch, so with a group
+    # toolchain the extraction can run on the fat exec group.
+    nm = (group_toolchain_info if group_toolchain_info != None else cxx_toolchain).binary_utilities_info.nm
     output = ctx.actions.declare_output(paths.join("__symbols__", name), has_content_based_path = True)
 
     nm_flag_suffix = ""
@@ -224,6 +233,7 @@ exit /b 1
         local_only = local_only,
         weight_percentage = 15,  # 10% + a little padding
         allow_cache_upload = allow_cache_upload,
+        exec_group = (MultiArchFatCompile if group_toolchain_info != None else None) if use_exec_group else None,
     )
 
     return output
@@ -235,6 +245,7 @@ _SymbolsInfo = provider(
 )
 
 def _anon_extract_symbol_names_impl(ctx):
+    group_dep = getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None)
     output = _extract_symbol_names(
         ctx = ctx,
         cxx_toolchain = ctx.attrs._cxx_toolchain[CxxToolchainInfo],
@@ -249,6 +260,10 @@ def _anon_extract_symbol_names_impl(ctx):
         undefined_only = ctx.attrs.undefined_only,
         undefined_weak = ctx.attrs.undefined_weak,
         allow_cache_upload = ctx.attrs.allow_cache_upload,
+        group_toolchain_info = group_dep[CxxToolchainInfo] if group_dep != None else None,
+        # The anon rule declares no named groups; the anon target itself is
+        # created on the fat group, so the inner action stays default-grouped.
+        use_exec_group = False,
     )
     return [EMPTY_DEFAULT_INFO, _SymbolsInfo(artifact = output)]
 
@@ -268,13 +283,16 @@ _anon_extract_symbol_names_impl_rule = anon_rule(
         "undefined_only": attrs.bool(default = False),
         "undefined_weak": attrs.bool(default = True),
         "_cxx_toolchain": attrs.dep(providers = [CxxToolchainInfo]),
+        "_cxx_toolchain_for_exec_group": attrs.option(attrs.dep(providers = [CxxToolchainInfo]), default = None),
     },
     artifact_promise_mappings = {
         "symbols": lambda p: p[_SymbolsInfo].artifact,
     },
 )
 
-def extract_symbol_names(ctx: AnalysisContext, cxx_toolchain: CxxToolchainInfo, name: str, anonymous: bool = False, **kwargs) -> Artifact:
+def extract_symbol_names(
+    ctx: AnalysisContext, cxx_toolchain: CxxToolchainInfo, name: str, anonymous: bool = False, group_toolchain_info: [CxxToolchainInfo, None] = None, **kwargs
+) -> Artifact:
     """
     Generate a file with a sorted list of symbol names extracted from the given
     native objects.
@@ -284,15 +302,25 @@ def extract_symbol_names(ctx: AnalysisContext, cxx_toolchain: CxxToolchainInfo, 
         cxx_toolchain_from_attrs = ctx.attrs._cxx_toolchain[CxxToolchainInfo]
         if cxx_toolchain != cxx_toolchain_from_attrs:
             fail("anon symbol extraction requires that the cxx_toolchain be from the _cxx_toolchain attr")
+        anon_attrs = dict(_cxx_toolchain = ctx.attrs._cxx_toolchain, output = name)
+        anon_attrs.update(kwargs)
+        if group_toolchain_info != None:
+            group_dep = getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None)
+            if group_dep == None:
+                fail("anon symbol extraction with a group toolchain requires that the calling rule declare _cxx_toolchain_for_exec_group")
+            if group_dep[CxxToolchainInfo] != group_toolchain_info:
+                fail("anon symbol extraction requires that the group toolchain be from the _cxx_toolchain_for_exec_group attr")
+            anon_attrs.update(_cxx_toolchain_for_exec_group = group_dep)
         artifact = ctx.actions.anon_target(
             _anon_extract_symbol_names_impl_rule,
-            dict(_cxx_toolchain = ctx.attrs._cxx_toolchain, output = name, **kwargs),
+            anon_attrs,
+            exec_group = MultiArchFatCompile if group_toolchain_info != None else None,
         ).artifact("symbols")
         artifact = ctx.actions.assert_has_content_based_path(artifact)
 
         return ctx.actions.assert_short_path(artifact, short_path = paths.join("__symbols__", name))
     else:
-        return _extract_symbol_names(ctx = ctx, cxx_toolchain = cxx_toolchain, name = name, **kwargs)
+        return _extract_symbol_names(ctx = ctx, cxx_toolchain = cxx_toolchain, name = name, group_toolchain_info = group_toolchain_info, **kwargs)
 
 def _extract_symbol_names_pair(
     ctx: AnalysisContext,
@@ -306,6 +334,8 @@ def _extract_symbol_names_pair(
     prefer_local: bool = False,
     local_only: bool = False,
     allow_cache_upload: bool = False,
+    group_toolchain_info: [CxxToolchainInfo, None] = None,
+    use_exec_group: bool = True,
 ) -> (Artifact, Artifact):
     """
     Extract the undefined and global symbols of the given objects in a
@@ -352,7 +382,7 @@ def _extract_symbol_names_pair(
             ),
         )
 
-    nm = cxx_toolchain.binary_utilities_info.nm
+    nm = (group_toolchain_info if group_toolchain_info != None else cxx_toolchain).binary_utilities_info.nm
     undefined_output = ctx.actions.declare_output(paths.join("__symbols__", undefined_name), has_content_based_path = True)
     global_output = ctx.actions.declare_output(paths.join("__symbols__", global_name), has_content_based_path = True)
 
@@ -390,6 +420,7 @@ def _extract_symbol_names_pair(
         local_only = local_only,
         weight_percentage = 15,  # 10% + a little padding
         allow_cache_upload = allow_cache_upload,
+        exec_group = (MultiArchFatCompile if group_toolchain_info != None else None) if use_exec_group else None,
     )
     return (undefined_output, global_output)
 
@@ -401,6 +432,7 @@ _SymbolsPairInfo = provider(
 )
 
 def _anon_extract_symbol_names_pair_impl(ctx):
+    group_dep = getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None)
     undefined_output, global_output = _extract_symbol_names_pair(
         ctx = ctx,
         cxx_toolchain = ctx.attrs._cxx_toolchain[CxxToolchainInfo],
@@ -413,6 +445,10 @@ def _anon_extract_symbol_names_pair_impl(ctx):
         local_only = ctx.attrs.local_only,
         undefined_weak = ctx.attrs.undefined_weak,
         allow_cache_upload = ctx.attrs.allow_cache_upload,
+        group_toolchain_info = group_dep[CxxToolchainInfo] if group_dep != None else None,
+        # The anon rule declares no named groups; the anon target itself is
+        # created on the fat group, so the inner action stays default-grouped.
+        use_exec_group = False,
     )
     return [EMPTY_DEFAULT_INFO, _SymbolsPairInfo(undefined_artifact = undefined_output, global_artifact = global_output)]
 
@@ -430,6 +466,7 @@ _anon_extract_symbol_names_pair_impl_rule = anon_rule(
         "undefined_name": attrs.string(),
         "undefined_weak": attrs.bool(default = True),
         "_cxx_toolchain": attrs.dep(providers = [CxxToolchainInfo]),
+        "_cxx_toolchain_for_exec_group": attrs.option(attrs.dep(providers = [CxxToolchainInfo]), default = None),
     },
     artifact_promise_mappings = {
         "global_syms": lambda p: p[_SymbolsPairInfo].global_artifact,
@@ -447,11 +484,16 @@ def extract_symbol_names_pair(
     anonymous: bool = False,
     allow_cache_upload: bool = False,
     hash_counter = 0,
+    group_toolchain_info: [CxxToolchainInfo, None] = None,
 ) -> (Artifact, Artifact):
     """
     Extract the undefined and global symbols of a library in a single
     action, returning (undefined_symfile, global_symfile).
     """
+    if group_toolchain_info == None:
+        group_dep = getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None)
+        if group_dep != None:
+            group_toolchain_info = group_dep[CxxToolchainInfo]
     undefined_name = "extracted_symbol_names/{}-{}.undefined_syms.txt".format(str(hash(output.short_path)), str(hash_counter))
     global_name = output.short_path + ".global_syms.txt"
 
@@ -459,19 +501,28 @@ def extract_symbol_names_pair(
         cxx_toolchain_from_attrs = ctx.attrs._cxx_toolchain[CxxToolchainInfo]
         if cxx_toolchain != cxx_toolchain_from_attrs:
             fail("anon symbol extraction requires that the cxx_toolchain be from the _cxx_toolchain attr")
+        anon_attrs = dict(
+            _cxx_toolchain = ctx.attrs._cxx_toolchain,
+            allow_cache_upload = allow_cache_upload,
+            category_prefix = category_prefix,
+            global_name = global_name,
+            identifier = output.short_path,
+            objects = [output],
+            prefer_local = prefer_local,
+            undefined_name = undefined_name,
+            undefined_weak = weak,
+        )
+        if group_toolchain_info != None:
+            group_dep = getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None)
+            if group_dep == None:
+                fail("anon symbol extraction with a group toolchain requires that the calling rule declare _cxx_toolchain_for_exec_group")
+            if group_dep[CxxToolchainInfo] != group_toolchain_info:
+                fail("anon symbol extraction requires that the group toolchain be from the _cxx_toolchain_for_exec_group attr")
+            anon_attrs.update(_cxx_toolchain_for_exec_group = group_dep)
         target = ctx.actions.anon_target(
             _anon_extract_symbol_names_pair_impl_rule,
-            dict(
-                _cxx_toolchain = ctx.attrs._cxx_toolchain,
-                allow_cache_upload = allow_cache_upload,
-                category_prefix = category_prefix,
-                global_name = global_name,
-                identifier = output.short_path,
-                objects = [output],
-                prefer_local = prefer_local,
-                undefined_name = undefined_name,
-                undefined_weak = weak,
-            ),
+            anon_attrs,
+            exec_group = MultiArchFatCompile if group_toolchain_info != None else None,
         )
         undefined_artifact = ctx.actions.assert_has_content_based_path(target.artifact("undefined_syms"))
         global_artifact = ctx.actions.assert_has_content_based_path(target.artifact("global_syms"))
@@ -491,6 +542,7 @@ def extract_symbol_names_pair(
             prefer_local = prefer_local,
             undefined_weak = weak,
             allow_cache_upload = allow_cache_upload,
+            group_toolchain_info = group_toolchain_info,
         )
 
 def extract_defined_syms(
@@ -527,7 +579,12 @@ def extract_undefined_syms(
     anonymous: bool = False,
     allow_cache_upload: bool = False,
     hash_counter = 0,
+    group_toolchain_info: [CxxToolchainInfo, None] = None,
 ) -> Artifact:
+    if group_toolchain_info == None:
+        group_dep = getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None)
+        if group_dep != None:
+            group_toolchain_info = group_dep[CxxToolchainInfo]
     name = "extracted_symbol_names/{}-{}.undefined_syms.txt".format(str(hash(output.short_path)), str(hash_counter))
     return extract_symbol_names(
         ctx = ctx,
@@ -543,6 +600,7 @@ def extract_undefined_syms(
         prefer_local = prefer_local,
         anonymous = anonymous,
         allow_cache_upload = allow_cache_upload,
+        group_toolchain_info = group_toolchain_info,
     )
 
 def extract_global_syms(

@@ -37,22 +37,18 @@ async-recursion = "1.2.0"
 async-scoped = { version = "0.9", features = ["use-tokio"] }
 async-stream = "0.3"
 async-trait = "0.1.92"
-atomic = "0.6.1"
 backtrace = "0.3"
 base64 = { version = "0.23.1", features = ["alloc"] }
 bincode = { version = "2", features = ["serde"] }
 bit-set = "0.11.1"
-bit-vec = "0.10.2"
 bitflags = { version = "2.13.2", features = ["serde", "std"], default-features = false }
 blake3 = { version = "1.8", features = ["mmap", "rayon", "traits-preview"] }
 bstr = { version = "1.14.0", features = ["serde", "std", "unicode"] }
 buck-resources = "1"
 bumpalo = { version = "3.20.4", features = ["allocator_api", "collections"] }
 bytemuck = { version = "1.25", features = ["const_zeroed", "derive", "min_const_generics", "must_cast", "nightly_portable_simd", "nightly_stdsimd"] }
-byteorder = "1.5.1"
 bytes = { version = "1.12.2", features = ["serde"] }
 bytesize = "2.7.0"
-chrono = { version = "0.4.45", features = ["clock", "serde", "std"], default-features = false }
 clap = { version = "4.6.10", features = ["derive", "env", "string", "unicode", "wrap_help"] }
 clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 common-path = "1.0.0"
@@ -61,7 +57,6 @@ console = "0.16.8"
 const_format = "0.2.37"
 constant_time_eq = "0.6.2"
 convert_case = "0.12"
-criterion = { version = "0.8.2", features = ["async_tokio", "csv_output"] }
 crossbeam = "0.8.5"
 crossbeam-channel = "0.5.17"
 crossterm = { version = "0.29", features = ["event-stream", "serde"] }
@@ -78,7 +73,6 @@ either = "1.19.0"
 elf = "0.8"
 enum-iterator = "2.3.0"
 enum-map = "3.1.0"
-env_logger = { version = "0.11.13", features = ["color"] }
 equivalent = "1.0.3"
 erased-serde = "0.4.12"
 faccess = "0.2.4"
@@ -87,7 +81,6 @@ fbinit = "0.2"
 flate2 = { version = "1.1.11", features = ["rust_backend"], default-features = false }
 fnv = "1.0"
 form_urlencoded = "1.2.1"
-fs4 = { version = "1.1.1", features = ["sync"] }
 futures = { version = "0.3.34", features = ["async-await", "compat"] }
 futures-intrusive = "0.5.0"
 fxhash = "0.2.1"
@@ -105,7 +98,6 @@ httptest = "0.16.4"
 humantime = "2.4.0"
 hyper = { version = "=1.11.0", features = ["client", "http1", "http2"] }
 hyper-http-proxy = "1.2.0"
-hyper-proxy2 = { version = "0.1", features = ["rustls"], default-features = false }
 hyper-rustls = { version = "0.27.10", features = ["http2"] }
 hyper-timeout = "0.5.2"
 hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "http2", "server-auto", "service", "tokio"] }
@@ -113,7 +105,6 @@ hyperlocal = { version = "0.9", features = ["client"] }
 image = { version = "0.25.10", features = ["bmp", "dds", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "tga", "tiff", "webp"], default-features = false }
 indent_write = "2.2.0"
 indenter = "0.3.4"
-index_vec = { version = "0.1.4", features = ["serde"] }
 indexmap = { version = "2.14.2", features = ["arbitrary", "rayon", "serde"] }
 indoc = "2.0.8"
 inferno = { version = "0.12.8", default-features = false }
@@ -128,7 +119,6 @@ libc = "0.2.191"
 libfuzzer-sys = "0.4.13"
 linked-hash-map = { version = "0.5", features = ["serde_impl"] }
 linkme = "0.3.38"
-log = { version = "0.4.35", features = ["kv_unstable", "kv_unstable_std"] }
 logos = "0.16.2"
 lru = { version = "0.19.2", default-features = false }
 lsp-server = "0.10.0"
@@ -139,7 +129,6 @@ memchr = "2.8.4"
 memmap2 = "0.9.12"
 mimalloc = { version = "0.1.52", default-features = false }
 multimap = "0.10.1"
-native-tls = "0.2.18"
 nix = { version = "0.32.0", features = ["dir", "event", "hostname", "inotify", "ioctl", "mman", "mount", "net", "poll", "pthread", "ptrace", "reboot", "resource", "sched", "signal", "term", "time", "user", "zerocopy"] }
 nom = "8"
 nom-language = "0.1"
@@ -149,21 +138,18 @@ num-traits = { version = "0.2.19", default-features = false }
 num_cpus = "1.16"
 num_enum = "0.7.6"
 object = { version = "0.41.0", features = ["read", "write"] }
-oid-registry = "0.8.1"
 once_cell = "1.21.4"
 os_str_bytes = { version = "7.2.1", features = ["conversions"] }
 parking_lot = { version = "0.13.0", features = ["arc_lock", "send_guard", "serde"] }
 paste = "1.0.14"
 pathdiff = "0.2"
 perf-event = "0.4"
-perf-event-open-sys = "7.1.0"
 pin-project = "1.2.0"
 plist = "1.10.5"
 postcard = { version = "1.2.0", features = ["use-crc", "use-std"] }
 pretty_assertions = { version = "1.4.1", features = ["alloc"], default-features = false }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 prost = { version = "0.14.6", default-features = false }
-prost-build = { version = "0.14.6", features = ["cleanup-markdown"] }
 prost-types = { version = "0.14.4", features = ["std"], default-features = false }
 protoc-bin-vendored = "3.3.0"
 psutil = "5.4.0"
@@ -179,8 +165,6 @@ rand_xoshiro = "0.8.2"
 rayon = "1.12.0"
 ref-cast = "1.0.27"
 regex = "1.13.2"
-relative-path = { version = "2.0.3", features = ["serde"] }
-ring = "0.17.14"
 ruff_formatter = "0.0.24"
 ruff_python_ast = "0.0.24"
 ruff_python_formatter = "0.0.24"
@@ -192,7 +176,6 @@ rusqlite = { version = "0.40.0", features = ["backup", "blob", "bundled", "colum
 rustc-hash = "2.1.4"
 rustls = { version = "0.23.48", features = ["ring"] }
 rustls-native-certs = "0.8.3"
-rustls-pemfile = "2.2.0"
 rustls-pki-types = { version = "1.16.0", features = ["alloc", "std"] }
 rustyline = { version = "19.0.0", features = ["derive"] }
 scopeguard = "1.2.0"
@@ -237,7 +220,6 @@ tokio-stream = { version = "0.1.19", features = ["fs", "io-util", "net", "signal
 tokio-util = { version = "0.7.20", features = ["full"] }
 toml = { version = "1.2.1", features = ["preserve_order"] }
 tonic = { version = "0.14.9", features = ["codegen", "gzip", "tls-native-roots", "tls-ring", "tls-webpki-roots", "transport"] }
-tonic-build = "0.14.9"
 tonic-prost = "0.14.9"
 tonic-prost-build = "0.14.9"
 tower = { version = "0.5.3", features = ["util"] }
@@ -245,11 +227,9 @@ tower-layer = "0.3.3"
 tower-lsp-server = "0.22.1"
 tower-service = "0.3.3"
 tracing = { version = "0.1.44", features = ["attributes", "valuable"] }
-tracing-core = { version = "0.1.33", features = ["valuable"] }
 tracing-subscriber = { version = "0.3.23", features = ["chrono", "env-filter", "json", "local-time", "parking_lot", "registry"] }
 triomphe = { version = "0.1.17", features = ["arc-swap"] }
 twox-hash = "2.1.5"
-typed-arena = "2"
 unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
 uuid = { version = "1.29.3", features = ["rng-getrandom", "serde", "v4", "v5", "v6", "v7", "v8"] }
@@ -257,9 +237,7 @@ vec1 = { version = "1.12.1", features = ["serde"] }
 vt100 = "0.18.1"
 walkdir = "3.1.0"
 watchman_client = "0.9"
-which = "8.0.7"
 whoami = "2.1.3"
-winapi = { version = "0.3", features = ["everything", "std"] }
 x509-parser = "0.18.1"
 xattr = "1.7.0"
 zip = { version = "9.4.1", features = ["aes-crypto", "bzip2", "deflate", "time"], default-features = false }

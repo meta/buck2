@@ -34,7 +34,7 @@ import org.jetbrains.kotlin.ir.types.defaultType
 import org.jetbrains.kotlin.ir.util.addChild
 import org.jetbrains.kotlin.ir.util.constructors
 import org.jetbrains.kotlin.ir.util.copyAnnotationsFrom
-import org.jetbrains.kotlin.ir.util.copyParametersFrom
+import org.jetbrains.kotlin.ir.util.copyFunctionSignatureFrom
 import org.jetbrains.kotlin.ir.util.createThisReceiverParameter
 import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.isPublishedApi
@@ -45,8 +45,9 @@ import org.jetbrains.kotlin.name.Name
 /**
  * Emulates the Compose compiler's `ComposableDefaultParamLowering` for a virtual @Composable
  * function with default parameters, first in its override chain:
- * - a static `<name>$default` wrapper in a nested `ComposeDefaultImpls` class, taking the value
- *   parameters, then the receivers, and keeping the defaults;
+ * - a static `<name>$default` wrapper in a nested `ComposeDefaultImpls` class, declaring the
+ *   function's type parameters (not its class's, as in Compose), taking the value parameters, then
+ *   the receivers, and keeping the defaults;
  * - the function loses its defaults, so it gets no `$default` parameter;
  * - an open function also gets Compose metadata, which tells consumers to call the wrapper, and, if
  *   it is public, a hidden synthetic stub with the shape older compilers called.
@@ -140,12 +141,11 @@ internal class ComposableDefaultParamEmulator(
                 if (function.visibility.isPublicAPI) DescriptorVisibilities.PUBLIC
                 else function.visibility
             modality = Modality.FINAL
-            returnType = function.returnType
           }
           .also { wrapper ->
             wrapper.parent = function.parent
             wrapper.copyAnnotationsFrom(function)
-            wrapper.copyParametersFrom(function)
+            wrapper.copyFunctionSignatureFrom(function)
             val receiverCount =
                 wrapper.parameters.indexOfFirst { it.kind == IrParameterKind.Regular }
             val receivers = wrapper.parameters.take(receiverCount)
@@ -165,9 +165,9 @@ private val DEPRECATION_LEVEL_CLASS_ID =
     ClassId(FqName("kotlin"), Name.identifier("DeprecationLevel"))
 
 /**
- * Compose's `makeStub`: a copy of [function] with its current parameters, hidden from source and
- * synthetic in bytecode, that keeps a binary-compatible entry point for callers compiled against an
- * earlier shape of the function.
+ * Compose's `makeStub`: a copy of [function] with its type parameters and current parameters,
+ * hidden from source and synthetic in bytecode, that keeps a binary-compatible entry point for
+ * callers compiled against an earlier shape of the function.
  */
 internal fun defaultParamStub(
     pluginContext: IrPluginContext,
@@ -181,7 +181,6 @@ internal fun defaultParamStub(
           name = function.name
           visibility = function.visibility
           modality = function.modality
-          returnType = function.returnType
           isInline = function.isInline
           isSuspend = function.isSuspend
           isOperator = function.isOperator
@@ -192,7 +191,7 @@ internal fun defaultParamStub(
         .also { stub ->
           stub.parent = function.parent
           stub.copyAnnotationsFrom(function)
-          stub.copyParametersFrom(function)
+          stub.copyFunctionSignatureFrom(function)
           val hidden = listOfNotNull(
               jvmSynthetic(pluginContext, stub),
               hiddenDeprecated(pluginContext, stub),

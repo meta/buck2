@@ -107,6 +107,7 @@ use crate::rule_type::StarlarkRuleType;
 /// resolving the attributes. This saves memory, but users should try avoid repeatedly
 /// requesting the same information.
 #[derive(Debug, Clone, Allocative, Pagable)]
+#[pagable(overlap_vec)]
 pub struct ConfiguredTargetNode(triomphe::Arc<ConfiguredTargetNodeData>);
 
 // SAFETY: `_assert_send_sync` requires the only field to be `Send + Sync`, so these

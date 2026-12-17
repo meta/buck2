@@ -628,15 +628,22 @@ def compile_swift(
         )
 
     public_module_flags = shared_flags
+    # Swift otherwise includes internal declarations when a bridging header is
+    # present. Keep the default exported interface independent of the bridge.
+    if (parse_as_library and not is_test_target and not is_macro) or emit_internal_objc_header:
+        public_header_flags = ["-Xfrontend", "-emit-clang-header-min-access", "-Xfrontend", "public"]
+        # Put the default first so an explicit target setting takes precedence.
+        public_module_flags = cmd_args(public_header_flags, shared_flags)
+
     internal_swift_header = None
     if emit_internal_objc_header:
-        public_module_flags = cmd_args(shared_flags, "-Xfrontend", "-emit-clang-header-min-access", "-Xfrontend", "public")
         internal_swift_header = _compile_internal_objc_header(ctx, toolchain, shared_flags, srcs, module_name)
 
     # When compiling with WMO or incremental with split actions enabled, we compile
     # the swiftmodule separately. In pure incremental mode, we generate the swiftmodule
     # as part of the compile action to make use of incrementality.
-    if not should_build_swift_incrementally(ctx) or get_incremental_split_actions(ctx):
+    compile_module_separately = not should_build_swift_incrementally(ctx) or get_incremental_split_actions(ctx)
+    if compile_module_separately:
         _compile_swiftmodule(
             ctx,
             toolchain,
@@ -652,7 +659,7 @@ def compile_swift(
     object_output = _compile_object(
         ctx = ctx,
         toolchain = toolchain,
-        shared_flags = shared_flags,
+        shared_flags = shared_flags if compile_module_separately else public_module_flags,
         srcs = srcs,
         output_swiftmodule = output_swiftmodule,
         output_header = output_header,

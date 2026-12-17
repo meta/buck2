@@ -6,7 +6,12 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-GoVersion = record(minor = field(int), patch = field(int))
+GoVersion = provider(
+    fields = {
+        "minor": provider_field(int),
+        "patch": provider_field(int),
+    },
+)
 
 GoDistrInfo = provider(
     # @unsorted-dict-items
@@ -51,7 +56,7 @@ GoToolchainInfo = provider(
         "asan": provider_field(bool, default = False),
         "race": provider_field(bool, default = False),
         "fuzz": provider_field(bool, default = False),
-        "version": provider_field(GoVersion | None),
+        "version": provider_field(DynamicValue),  # GoVersion
     },
 )
 
@@ -75,6 +80,36 @@ def evaluate_cgo_enabled(cgo_enabled: bool, override_cgo_enabled: bool | None = 
         return override_cgo_enabled
 
     return cgo_enabled
+
+def resolve_go_version(actions: AnalysisActions, go_root: Artifact | None, version: GoVersion | None = None) -> DynamicValue:
+    if version == None and go_root == None:
+        fail("A Go toolchain without a version requires GOROOT")
+
+    return actions.dynamic_output_new(
+        _resolve_go_version(
+            version = version,
+            goversion_src = go_root.project("src/internal/goversion/goversion.go") if version == None else None,
+        )
+    )
+
+# buildifier: disable=unused-variable
+def _resolve_go_version_impl(actions: AnalysisActions, version: GoVersion | None, goversion_src: ArtifactValue | None) -> list[Provider]:
+    if version != None:
+        return [version]
+
+    # goversion.go only specifies the release minor, including for development builds.
+    for line in goversion_src.read_string().splitlines():
+        if line.startswith("const Version = "):
+            return [GoVersion(minor = int(line.removeprefix("const Version = ")), patch = 0)]
+    fail("Could not read the Go version from {}".format(goversion_src))
+
+_resolve_go_version = dynamic_actions(
+    impl = _resolve_go_version_impl,
+    attrs = {
+        "goversion_src": dynattrs.option(dynattrs.artifact_value()),
+        "version": dynattrs.value(GoVersion | None),
+    },
+)
 
 # Parse Go version from string, accepted format:
 # - "1.20"

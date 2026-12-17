@@ -6,7 +6,7 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-load("@prelude//go:toolchain.bzl", "GoToolchainInfo")
+load("@prelude//go:toolchain.bzl", "GoToolchainInfo", "resolve_go_version")
 load("@prelude//os_lookup:defs.bzl", "ScriptLanguage")
 load("@prelude//utils:cmd_script.bzl", "cmd_script")
 
@@ -76,7 +76,7 @@ def _system_go_toolchain_impl(ctx):
             linker_flags = [],
             assembler_flags = [],
             compiler_flags = [],
-            version = None,  # we are unable to run `go version` during analysis time
+            version = resolve_go_version(ctx.actions, go_root),
         ),
     ]
 

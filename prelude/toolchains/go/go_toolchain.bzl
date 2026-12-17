@@ -6,7 +6,7 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-load("@prelude//go:toolchain.bzl", "GoDistrInfo", "GoToolchainInfo", "parse_go_version")
+load("@prelude//go:toolchain.bzl", "GoDistrInfo", "GoToolchainInfo", "parse_go_version", "resolve_go_version")
 
 def _go_toolchain_impl(ctx):
     # Note: It makes sense to make GoDirstrInfo an attribute of GoToolchainInfo.
@@ -56,7 +56,7 @@ def _go_toolchain_impl(ctx):
             asan = ctx.attrs.asan,
             race = ctx.attrs.race,
             fuzz = ctx.attrs.fuzz,
-            version = go_distr.version,
+            version = resolve_go_version(ctx.actions, go_distr.go_root, go_distr.version),
         ),
     ]
 

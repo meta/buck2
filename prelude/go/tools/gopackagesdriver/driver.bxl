@@ -10,7 +10,7 @@ load("@prelude//bxl:lazy.bxl", "catch_resolve_lazy_dict", "partition_results_dic
 load("@prelude//go:cgo_builder.bzl", "project_go_and_c_files")
 load("@prelude//go:go_list.bzl", "GoListDynamicValue", "GoListOut")
 load("@prelude//go:packages.bzl", "GoPkgDriverInfo")
-load("@prelude//go:toolchain.bzl", "GoToolchainInfo")
+load("@prelude//go:toolchain.bzl", "GoToolchainInfo", "GoVersion")
 load("@prelude//utils:graph_utils.bzl", "depth_first_traversal_by")
 load("@prelude//utils:utils.bzl", "flatten")
 
@@ -87,7 +87,10 @@ def _driver(ctx):
         if load_mode.need_compiled_go_files:
             artifacts_to_ensure.append(info.cgo_gen_dir)
 
+    go_version = _go_toolchain_version(ctx)
     lazies = {info.go_list_value: ctx.lazy.resolve_dynamic_value(info.go_list_value) for info in package_infos.values()}
+    if go_version != None:
+        lazies[go_version] = ctx.lazy.resolve_dynamic_value(go_version)
     lazies |= {artifact: ctx.lazy.build_artifact(artifact) for artifact in artifacts_to_ensure}
     values, failures = partition_results_dict(catch_resolve_lazy_dict(ctx, lazies))
 
@@ -113,11 +116,10 @@ def _driver(ctx):
 
     actions = ctx.bxl_actions().actions
     output = actions.declare_output("dynamic_out.json", has_content_based_path = False)
-    go_version = ctx.analysis(ctx.configured_targets("toolchains//:go")).providers()[GoToolchainInfo].version
     actions.write_json(
         output,
         {
-            "GoVersion": go_version.minor if go_version else 0,
+            "GoVersion": values[go_version].providers[GoVersion].minor if go_version in values else 0,
             "Packages": packages + errors,
             "Roots": sorted(root_ids),
         },
@@ -125,6 +127,18 @@ def _driver(ctx):
         absolute = True,
     )
     ctx.output.print(ctx.output.ensure(output).abs_path())
+
+def _go_toolchain_version(ctx: bxl.Context) -> DynamicValue | None:
+    target = ctx.lazy.configured_target_node("toolchains//:go", modifiers = ctx.modifiers).catch().resolve().unwrap_or(None)
+    if target == None:
+        return None
+
+    analysis = ctx.lazy.analysis(target).catch().resolve().unwrap_or(None)
+    if analysis == None:
+        return None
+
+    toolchain = analysis.providers().get(GoToolchainInfo)
+    return toolchain.version if toolchain != None else None
 
 def _make_protocol_package(load_mode: LoadMode, go_list_out: GoListOut, info: GoPkgDriverInfo, failures: dict[typing.Any, bxl.Error]) -> dict[str, typing.Any]:
     errors = set()

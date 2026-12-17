@@ -148,6 +148,13 @@ transition_alias = rule(
     supports_incoming_transition = True,
 )
 
+rust_proc_macro_arch_variant = rule(
+    impl = lambda ctx: ctx.attrs.actual.providers,
+    attrs = {
+        "actual": attrs.transition_dep(),
+    },
+)
+
 # A proc macro reached through an incoming transition, as a plugin dep. Built directly it builds
 # nothing, as `actual` is only set when it isn't built directly.
 rust_proc_macro_route = rule(
@@ -1237,11 +1244,10 @@ def rust_library_macro_wrapper(rust_library: typing.Callable) -> typing.Callable
                 arch_variants = {}
                 for arch in ["x86_64", "arm64"]:
                     arch_name = "_{}-dual-arch-{}".format(name, arch)
-                    transition_alias(
+                    rust_proc_macro_arch_variant(
                         name = arch_name,
-                        actual = raw_target,
-                        incoming_transition = "@fbsource//third-party/rust-toolchain/platforms:final-arch-{}".format(arch),
-                        labels = ["ci:skip_target"],
+                        actual = (raw_target, "@fbsource//third-party/rust-toolchain/platforms:final-arch-{}".format(arch)),
+                        target_compatible_with = ["ovr_config//os:linux"],
                         visibility = [],
                     )
                     arch_variants[arch] = ":" + arch_name

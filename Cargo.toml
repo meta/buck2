@@ -500,7 +500,7 @@ sha1 = "0.11.0"
 sha2 = "0.11.3"
 shlex = "2.0.1"
 similar = { version = "3.2.1", features = ["bytes", "inline", "unicode"] }
-siphasher = "1.0.4"
+siphasher = "1.0.5"
 sled = "0.34.7"
 slog = { version = "2.8.2", features = ["max_level_trace", "nested-values"] }
 smallvec = { version = "1.16.5", features = ["const_generics", "impl_bincode", "serde", "specialization", "union", "write"] }

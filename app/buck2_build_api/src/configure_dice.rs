@@ -39,6 +39,7 @@ use dice::DiceStorage;
 use dice::EvictionPolicy;
 use dice::PagableStorageBackend;
 use dice::PageOutPolicy;
+use dice::SqliteOptions;
 use starlark::pagable::DeferredFieldReadsEnabled;
 
 use crate::actions::execute::dice_data::SetInvalidationTrackingConfig;
@@ -150,10 +151,12 @@ impl DiceEngineConfiguration {
         // under buck-out). The `BUCK2_DICE_DB_PATH` override (used by benchmarks)
         // takes precedence and picks the path.
         if let Some(path) = &self.dice_state_path {
-            let mut storage = DiceStorage::open_with_key_read_ahead(
+            let mut storage = DiceStorage::open_with(
                 path,
                 self.pagable_storage_backend,
-                self.key_read_ahead,
+                SqliteOptions {
+                    key_read_ahead: self.key_read_ahead,
+                },
             )
             .map_err(|e| {
                 buck2_error::conversion::from_any_with_tag(e, buck2_error::ErrorTag::Environment)

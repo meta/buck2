@@ -403,6 +403,14 @@ impl Drop for KeyReadAhead {
     }
 }
 
+/// What a store does only if it is opened to.
+#[derive(Clone, Copy, Default)]
+pub struct SqliteOptions {
+    /// A shard's key file is read into the page cache whole once key lookups in it have
+    /// started going to disk.
+    pub key_read_ahead: bool,
+}
+
 /// SQLite-backed storage backend for pagable data.
 ///
 /// This storage implementation persists paged-out data to SQLite database files.
@@ -1315,12 +1323,11 @@ fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
 impl SqliteBackedPagableStorage {
     /// Creates a new SQLite-backed storage in the given directory.
     pub fn try_new(path: &Path) -> anyhow::Result<Self> {
-        Self::try_new_with_key_read_ahead(path, false)
+        Self::try_new_with(path, SqliteOptions::default())
     }
 
-    /// As [`Self::try_new`]. With `key_read_ahead`, a shard's key file is read into the page
-    /// cache whole once key lookups in it have started going to disk.
-    pub fn try_new_with_key_read_ahead(path: &Path, key_read_ahead: bool) -> anyhow::Result<Self> {
+    /// As [`Self::try_new`], doing what `options` says as well.
+    pub fn try_new_with(path: &Path, options: SqliteOptions) -> anyhow::Result<Self> {
         std::fs::create_dir_all(path)?;
 
         // Readers only serve page-in. Keep the total connection count bounded
@@ -1341,7 +1348,7 @@ impl SqliteBackedPagableStorage {
                     i,
                     queue_depth,
                     next_seq.clone(),
-                    key_read_ahead,
+                    options.key_read_ahead,
                 )
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -2876,11 +2883,8 @@ mod tests {
     fn sqlite_reads_key_files_ahead_only_when_asked() -> anyhow::Result<()> {
         for key_read_ahead in [false, true] {
             let dir = TempStorageDir::new("key_read_ahead_setting")?;
-            let storage = if key_read_ahead {
-                SqliteBackedPagableStorage::try_new_with_key_read_ahead(&dir.path, true)?
-            } else {
-                SqliteBackedPagableStorage::try_new(&dir.path)?
-            };
+            let options = SqliteOptions { key_read_ahead };
+            let storage = SqliteBackedPagableStorage::try_new_with(&dir.path, options)?;
             for shard in &storage.shards {
                 assert_eq!(shard.inner.conns.key_read_ahead.is_some(), key_read_ahead);
             }
@@ -2919,7 +2923,10 @@ mod tests {
         }
 
         let dir = TempStorageDir::new("key_read_ahead_locks")?;
-        let storage = SqliteBackedPagableStorage::try_new_with_key_read_ahead(&dir.path, true)?;
+        let options = SqliteOptions {
+            key_read_ahead: true,
+        };
+        let storage = SqliteBackedPagableStorage::try_new_with(&dir.path, options)?;
         let conns = &storage.shards[0].inner.conns;
         let read_ahead = conns
             .key_read_ahead

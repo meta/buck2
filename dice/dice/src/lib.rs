@@ -272,6 +272,7 @@ pub use crate::storage::PageOutPolicy;
 pub use crate::storage::PageOutTimes;
 pub use crate::storage::ReallocationScope;
 pub use crate::storage::ReclaimOptions;
+pub use crate::storage::SqliteOptions;
 pub use crate::value::DiceValueDyn;
 pub use crate::versions::VersionNumber;
 

@@ -574,6 +574,7 @@ mod tests {
             long_row_files: false,
             projection_fingerprints: false,
             compact_retained_memory: false,
+            overlap_list_loads: false,
         })
         .unwrap()
     }
@@ -683,6 +684,7 @@ mod tests {
             long_row_files: false,
             projection_fingerprints: false,
             compact_retained_memory: false,
+            overlap_list_loads: false,
         })
         .unwrap()
     }
@@ -922,6 +924,7 @@ mod tests {
             long_row_files: false,
             projection_fingerprints: false,
             compact_retained_memory: false,
+            overlap_list_loads: false,
         })?;
         let (manager, _) = provider.create(configuration, DiceData::new()).await?;
         assert!(path.is_dir());

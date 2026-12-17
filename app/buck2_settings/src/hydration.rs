@@ -192,6 +192,15 @@ pub struct Hydration {
         overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     compact_retained_memory: Option<bool>,
+    /// Whether a page-in loads what is left of a slow list of nested values on
+    /// several threads at once, for the types that ask for it
+    /// (`#[pagable(overlap_vec)]`).
+    #[setting(
+        internal_default = true,
+        oss_default = true,
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    overlap_list_loads: Option<bool>,
 }
 
 impl Hydration {
@@ -252,6 +261,7 @@ mod tests {
         assert!(hydration.long_row_files());
         assert!(hydration.projection_fingerprints());
         assert!(hydration.compact_retained_memory());
+        assert!(hydration.overlap_list_loads());
         assert!(
             hydration.page_out_on_idle_applies_to_isolation_dir(
                 FileName::new(DEFAULT_ISOLATION_DIR)
@@ -266,7 +276,7 @@ mod tests {
     #[test]
     fn test_hydration_settings() -> buck2_error::Result<()> {
         let settings = resolve_setting_flags(vec![table(
-            "[hydration]\nenable_paging = true\npage_on_remote_volume = true\ndefer_field_reads = true\npage_out_on_idle = false\npage_out_on_idle_isolation_dir_scope = \"non_default\"\npage_out_min_free_disk_gb = 0\npage_out_policy = \"once_per_key\"\neviction_policy = \"on_idle\"\npagable_storage_backend = \"sled\"\nkey_read_ahead = false\nlong_row_files = false\nprojection_fingerprints = false",
+            "[hydration]\nenable_paging = true\npage_on_remote_volume = true\ndefer_field_reads = true\npage_out_on_idle = false\npage_out_on_idle_isolation_dir_scope = \"non_default\"\npage_out_min_free_disk_gb = 0\npage_out_policy = \"once_per_key\"\neviction_policy = \"on_idle\"\npagable_storage_backend = \"sled\"\nkey_read_ahead = false\nlong_row_files = false\nprojection_fingerprints = false\noverlap_list_loads = false",
         )])?;
         let hydration = &settings.daemon.hydration;
         assert!(hydration.enable_paging());
@@ -286,6 +296,7 @@ mod tests {
         assert!(!hydration.key_read_ahead());
         assert!(!hydration.long_row_files());
         assert!(!hydration.projection_fingerprints());
+        assert!(!hydration.overlap_list_loads());
         assert!(
             !hydration.page_out_on_idle_applies_to_isolation_dir(
                 FileName::new(DEFAULT_ISOLATION_DIR)

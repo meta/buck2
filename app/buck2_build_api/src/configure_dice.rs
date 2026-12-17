@@ -40,6 +40,7 @@ use dice::EvictionPolicy;
 use dice::PagableStorageBackend;
 use dice::PageOutPolicy;
 use dice::SqliteOptions;
+use pagable::storage::OverlapListLoads;
 use starlark::pagable::DeferredFieldReadsEnabled;
 
 use crate::actions::execute::dice_data::SetInvalidationTrackingConfig;
@@ -63,6 +64,7 @@ pub struct DiceEngineConfiguration {
     long_row_files: bool,
     projection_fingerprints: bool,
     compact_retained_memory: bool,
+    overlap_list_loads: bool,
 }
 
 /// Inputs used to resolve the settings shared by every root in an engine.
@@ -80,6 +82,8 @@ pub struct DiceEngineConfigurationInputs<'a> {
     pub projection_fingerprints: bool,
     /// `hydration.compact_retained_memory`.
     pub compact_retained_memory: bool,
+    /// `hydration.overlap_list_loads`.
+    pub overlap_list_loads: bool,
 }
 
 impl DiceEngineConfiguration {
@@ -95,6 +99,7 @@ impl DiceEngineConfiguration {
             long_row_files,
             projection_fingerprints,
             compact_retained_memory,
+            overlap_list_loads,
         } = inputs;
         let dice_state_path = match std::env::var_os("BUCK2_DICE_DB_PATH") {
             Some(path) => Some(PathBuf::from(path)),
@@ -132,6 +137,7 @@ impl DiceEngineConfiguration {
                 EvictionPolicy::default()
             },
             compact_retained_memory: dice_state_path.is_some() && compact_retained_memory,
+            overlap_list_loads: dice_state_path.is_some() && overlap_list_loads,
             dice_state_path,
             pagable_storage_backend,
             defer_field_reads,
@@ -181,6 +187,9 @@ impl DiceEngineConfiguration {
                 storage
                     .storage_context()
                     .get_or_init(|| ProjectionFingerprintsEnabled);
+            }
+            if self.overlap_list_loads {
+                storage.storage_context().get_or_init(|| OverlapListLoads);
             }
             dice.set_pagable_storage(storage);
         }
@@ -276,6 +285,7 @@ pub async fn configure_dice_for_buck(
         long_row_files: buck_settings.hydration.long_row_files(),
         projection_fingerprints,
         compact_retained_memory: buck_settings.hydration.compact_retained_memory(),
+        overlap_list_loads: buck_settings.hydration.overlap_list_loads(),
     })?;
 
     let data = configure_dice_data_for_buck(DiceRootConfiguration {
@@ -316,6 +326,7 @@ mod tests {
             long_row_files: false,
             projection_fingerprints: false,
             compact_retained_memory: false,
+            overlap_list_loads: false,
         }
     }
 
@@ -387,6 +398,7 @@ mod tests {
                 long_row_files: true,
                 projection_fingerprints: true,
                 compact_retained_memory: false,
+                overlap_list_loads: false,
             })
         };
         assert!(resolve(Some(Path::new("dice-state")))?.key_read_ahead);

@@ -410,6 +410,11 @@ impl TenantStateInitPreferences {
                 .daemon_buck_settings()
                 .hydration
                 .compact_retained_memory(),
+            overlap_list_loads: self
+                .daemon_startup_config
+                .daemon_buck_settings()
+                .hydration
+                .overlap_list_loads(),
         })?;
         let data = configure_dice_data_for_buck(DiceRootConfiguration {
             io,

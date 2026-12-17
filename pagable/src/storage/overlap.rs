@@ -33,6 +33,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::alloc_counters::add_helper_alloc;
+use crate::alloc_counters::thread_alloc_counters;
+use crate::alloc_counters::thread_alloc_since;
 use crate::traits::StorageState;
 
 /// Storage state that has lists loaded on helper threads. Without it a list is loaded by
@@ -137,6 +140,8 @@ struct ListState<T> {
     failed: bool,
     /// The panic of a load, for the reader to resume.
     panic: Option<Box<dyn Any + Send>>,
+    /// What the helpers allocated and freed for their loads.
+    helpers_allocated: (u64, u64),
 }
 
 impl<T> SharedList<T> {
@@ -150,6 +155,7 @@ impl<T> SharedList<T> {
                 loading: 0,
                 failed: false,
                 panic: None,
+                helpers_allocated: (0, 0),
             }),
             done: Condvar::new(),
         }
@@ -173,14 +179,22 @@ impl<T> SharedList<T> {
         Some(index)
     }
 
-    /// Loads `index`, which the calling thread took, and takes the next index for it.
+    /// Loads `index`, which the calling thread took as a helper of the list or as its
+    /// reader, and takes the next index for it.
     ///
     /// The two happen at once, so a thread that loads the list has a load in flight until
     /// none is left for it: a list with loads left and none in flight has no thread.
-    fn load(&self, index: usize) -> Option<usize> {
+    fn load(&self, index: usize, helper: bool) -> Option<usize> {
+        let started_at = thread_alloc_counters();
         let loaded = std::panic::catch_unwind(AssertUnwindSafe(|| (self.load)(index)));
+        let allocated = thread_alloc_since(started_at);
         let mut state = self.state();
         state.loading -= 1;
+        if helper {
+            // The reader's counters cover what its helpers allocated for it.
+            state.helpers_allocated.0 += allocated.0;
+            state.helpers_allocated.1 += allocated.1;
+        }
         match loaded {
             Ok(loaded) => {
                 state.failed |= loaded.is_err();
@@ -201,18 +215,19 @@ impl<T> SharedList<T> {
         next
     }
 
-    /// Loads what is left of the list on the calling thread.
-    fn load_rest(&self, mut state: MutexGuard<'_, ListState<T>>) {
+    /// Loads what is left of the list on the calling thread, a helper of the list or its
+    /// reader.
+    fn load_rest(&self, mut state: MutexGuard<'_, ListState<T>>, helper: bool) {
         let mut taken = self.take(&mut state);
         drop(state);
         while let Some(index) = taken {
-            taken = self.load(index);
+            taken = self.load(index, helper);
         }
     }
 
     /// Loads what is left of the list, as a helper.
     fn help(&self) {
-        as_helper_thread(|| self.load_rest(self.state()))
+        as_helper_thread(|| self.load_rest(self.state(), true))
     }
 }
 
@@ -282,7 +297,7 @@ impl Helpers {
                 .unwrap_or_else(|poison| poison.into_inner());
             state = woken;
             if waited.timed_out() && state.loading == 0 {
-                list.load_rest(state);
+                list.load_rest(state, false);
                 state = list.state();
             }
         }
@@ -290,6 +305,7 @@ impl Helpers {
             drop(state);
             std::panic::resume_unwind(panic);
         }
+        add_helper_alloc(state.helpers_allocated);
         // Indexes are taken in order, so the first failure is the one with the lowest
         // index, and every index before it loaded.
         std::mem::take(&mut state.loaded)
@@ -305,6 +321,7 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::alloc_counters::set_thread_alloc_counters;
 
     /// A runtime for helpers to run on.
     fn runtime() -> tokio::runtime::Runtime {
@@ -436,10 +453,65 @@ mod tests {
     fn a_thread_has_a_load_in_flight_until_none_is_left_for_it() {
         let list = SharedList::new(2, Box::new(Ok));
         assert_eq!(list.take(&mut list.state()), Some(0));
-        assert_eq!(list.load(0), Some(1));
+        assert_eq!(list.load(0, false), Some(1));
         assert_eq!(list.state().loading, 1);
-        assert_eq!(list.load(1), None);
+        assert_eq!(list.load(1, false), None);
         assert_eq!(list.state().loading, 0);
+    }
+
+    thread_local! {
+        static FAKE_ALLOC_COUNTERS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    /// A load that allocates 100 bytes and frees 10, by counters that only this module's
+    /// tests move.
+    fn fake_load(took: Duration) {
+        let (allocated, deallocated) = FAKE_ALLOC_COUNTERS.get();
+        FAKE_ALLOC_COUNTERS.set((allocated + 100, deallocated + 10));
+        thread::sleep(took);
+    }
+
+    #[test]
+    fn what_helpers_allocate_counts_for_the_caller() {
+        set_thread_alloc_counters(|| Some(FAKE_ALLOC_COUNTERS.get()));
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let started_at = thread_alloc_counters();
+        helpers(32)
+            .load_all(
+                32,
+                Box::new(|index| {
+                    fake_load(Duration::from_millis(5));
+                    Ok(index)
+                }),
+            )
+            .unwrap();
+        assert_eq!(thread_alloc_since(started_at), (3200, 320));
+    }
+
+    #[test]
+    fn what_helpers_of_a_helper_allocate_counts_for_the_caller() {
+        set_thread_alloc_counters(|| Some(FAKE_ALLOC_COUNTERS.get()));
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let started_at = thread_alloc_counters();
+        helpers(8)
+            .load_all(
+                8,
+                Box::new(|_| {
+                    let load = |index| {
+                        fake_load(Duration::from_millis(2));
+                        Ok(index)
+                    };
+                    // A list within a list, with helpers of its own while there are some to have.
+                    match Helpers::for_list(slow_list(), 8, || true) {
+                        Some(helpers) => helpers.load_all(8, Box::new(load)),
+                        None => (0..8).map(load).collect(),
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(thread_alloc_since(started_at), (6400, 640));
     }
 
     #[test]

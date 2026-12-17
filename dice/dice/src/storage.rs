@@ -1147,7 +1147,8 @@ impl DiceStorage {
         // so deser_us also covers that nested I/O, not just CPU.
         let deser_start = Instant::now();
         // Rebuilding the value is where page-in adds memory, and it happens on this
-        // thread. No await inside the window, so tokio cannot move us to another
+        // thread and on helpers that load for it, which this thread's counters
+        // include. No await inside the window, so tokio cannot move us to another
         // thread mid-measurement and read a different thread's counters. An arc
         // reused from the cache allocates nothing and so costs nothing here.
         //

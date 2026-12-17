@@ -67,9 +67,10 @@ pub(crate) fn thread_alloc_counters_available() -> bool {
 
 /// Net memory movement on one thread across a window of work.
 ///
-/// Only the thread performing the work is measured, which is what makes this
-/// attributable: unrelated allocation on other threads cannot leak in, unlike a
-/// process-wide RSS or allocator reading. A window that opens and closes on
+/// Only the thread performing the work is measured, with the helper threads that
+/// `pagable` starts to load for it, which is what makes this attributable: unrelated
+/// allocation on other threads cannot leak in, unlike a process-wide RSS or allocator
+/// reading. A window that opens and closes on
 /// different threads measures zero rather than nonsense, so callers do not have
 /// to keep the no-`await`-inside rule in their heads.
 ///

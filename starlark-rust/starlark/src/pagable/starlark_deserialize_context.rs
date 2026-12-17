@@ -1140,6 +1140,31 @@ fn record_deferred_read_failure(
 
 impl StorageState for StarlarkDeserScope {}
 
+/// Fails on a thread that loads for a thread that waits for it
+/// ([`pagable::storage::on_helper_thread`]). Called before a thread claims a value or a
+/// field, or waits for one.
+///
+/// The wait of that other thread is not in the wait graph, so a cycle through it would
+/// not be seen, and both threads would block for good. A list is read on helper threads
+/// only for a type that asks for it, and such a type must have no Starlark values below
+/// it.
+#[cfg(fbcode_build)]
+pub(crate) fn refuse_on_helper_thread() -> crate::Result<()> {
+    if pagable::storage::on_helper_thread() {
+        return Err(anyhow::anyhow!(
+            "A Starlark value was reached on a helper thread of a list of arcs. A type read with `pagable::arc_erase::deserialize_arc_vec` (`#[pagable(overlap_vec)]`) must have no Starlark values below it"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The published `pagable` has no helper threads.
+#[cfg(not(fbcode_build))]
+pub(crate) fn refuse_on_helper_thread() -> crate::Result<()> {
+    Ok(())
+}
+
 /// Estimate memory retained by cached Starlark heap deserialization state.
 ///
 /// All heap states are visited with one builder so shared scopes and serialized
@@ -2017,6 +2042,7 @@ pub(crate) fn resolve_in_loaded_heap(
     if let Some(ptr) = target_state.ready_header_ptr(value_index as usize) {
         return Ok(ptr);
     }
+    refuse_on_helper_thread()?;
 
     let wait_graph = scope.wait_graph();
     // Process-local heap identity prevents unrelated same-name heaps from

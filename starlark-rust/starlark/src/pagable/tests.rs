@@ -4352,6 +4352,100 @@ fn test_unreadable_dependency_heap_is_recorded_as_a_deferred_read_failure() -> c
     Ok(())
 }
 
+/// A thread that loads for a thread waiting for it must not build a Starlark value: the
+/// wait graph does not know of that wait, and so would miss a cycle through it.
+#[cfg(fbcode_build)]
+#[test]
+fn test_a_helper_thread_is_refused_a_value_that_is_not_ready() -> crate::Result<()> {
+    use pagable::storage::handle::PagableStorageHandle;
+    use pagable::storage::in_memory::InMemoryPagableStorage;
+
+    let heap = ErasingHeap::new();
+    let value = heap.alloc_simple(SimpleData {
+        flag: true,
+        count: 42,
+    });
+    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("refused_on_a_helper_thread"));
+    // SAFETY: `heap_ref` owns the arena hosting `value`.
+    let root: OwnedFrozen<Value> = unsafe { OwnedFrozen::from_erased(heap_ref, value) };
+
+    let backing = InMemoryPagableStorage::new();
+    let handle = PagableStorageHandle::new(backing.handle());
+    let root_key = ser_owned_frozen_value_into_storage(&backing, &root)?;
+    drop(root);
+
+    let refused = pagable::storage::as_helper_thread(|| {
+        deser_owned_frozen_from_storage(&backing, &handle, &root_key)
+    });
+    let error = match refused {
+        Ok(_) => panic!("a helper thread built a Starlark value"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(error.contains("on a helper thread"), "{error}");
+
+    // The thread that reads the list is not refused, and finds nothing left claimed.
+    deser_owned_frozen_from_storage(&backing, &handle, &root_key)?;
+    Ok(())
+}
+
+/// As for a value, a helper thread must not resolve a deferred field.
+#[cfg(fbcode_build)]
+#[test]
+fn test_a_helper_thread_is_refused_a_deferred_field_read() -> crate::Result<()> {
+    use pagable::storage::handle::PagableStorageHandle;
+    use pagable::storage::in_memory::InMemoryPagableStorage;
+
+    use crate::pagable::DeferredFieldReadsEnabled;
+
+    let dep = ErasingHeap::new();
+    let target = dep.alloc_str("in the dependency");
+    let dep_ref = dep.into_ref_named(TestHeapName::heap_name("refused_field_dep"));
+
+    let owner = ErasingHeap::new();
+    owner.add_reference(dep_ref.owner());
+    let root_fv = owner.with(|heap| {
+        erase(heap.alloc_simple(StarlarkAnyComplex {
+            value: DeferredRef {
+                target: Deferred::new(ErasingHeap::restore_one(heap, target)),
+            },
+        }))
+    });
+    let owner_ref = owner.into_ref_named(TestHeapName::heap_name("refused_field_owner"));
+    // SAFETY: `owner_ref` owns the arena hosting `root_fv`.
+    let ofv: OwnedFrozen<Value> = unsafe { OwnedFrozen::from_erased(owner_ref, root_fv) };
+
+    let backing = InMemoryPagableStorage::new();
+    let handle = PagableStorageHandle::new(backing.handle());
+    handle
+        .storage_context()
+        .get_or_init(|| DeferredFieldReadsEnabled);
+    let key = ser_owned_frozen_value_into_storage(&backing, &ofv)?;
+    drop(ofv);
+    drop(dep_ref);
+
+    let restored = deser_owned_frozen_from_storage(&backing, &handle, &key)?;
+    let fields = restored
+        .as_ref()
+        .value()
+        .downcast_ref::<StarlarkAnyComplex<DeferredRef>>()
+        .expect("the restored root is a DeferredRef");
+
+    let refused = pagable::storage::as_helper_thread(|| fields.value.target.read().map(|_| ()));
+    let error = match refused {
+        Ok(()) => panic!("a helper thread resolved a deferred field"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(error.contains("on a helper thread"), "{error}");
+    assert!(
+        fields.value.target.peek().is_none(),
+        "the field stays unread"
+    );
+
+    let value = fields.value.target.read()?;
+    assert_eq!(value.unpack_str(), Some("in the dependency"));
+    Ok(())
+}
+
 #[cfg(fbcode_build)]
 #[test]
 fn test_prefetch_many_resolves_fields_without_a_later_storage_read() -> crate::Result<()> {

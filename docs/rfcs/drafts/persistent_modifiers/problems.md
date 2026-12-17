@@ -1,5 +1,7 @@
 # Where existing solutions fall short
 
+import { FbInternalOnly } from 'docusaurus-plugin-internaldocs-fb/internal';
+
 <div id="case-1-always-require--m-cfgncclversionlatest-to-be-used-with--m-sanitizer" className="anchorWithStickyNavbar"></div>
 
 ## Requiring `macos` to be used with `xcode`
@@ -58,6 +60,8 @@ set_cfg_modifiers([
 
 Conditional modifiers also only apply where they are registered, so teams using them for shared or cross-cell targets end up dumping project-specific modifiers into the root `fbsource/PACKAGE` file, bloating a file loaded by every build:
 
+<FbInternalOnly>
+
 ```python
 # fbsource/PACKAGE
 modifiers_list.extend(IG_CONDITIONAL_MODIFIERS)
@@ -66,6 +70,8 @@ modifiers_list.extend(WEARABLE_CONDITIONAL_MODIFIERS)
 modifiers_list.extend(ARVR_CUDA_VERSION_MODIFIERS)
 modifiers_list.extend(RUSTC_PLATFORM_MODIFIERS)
 ```
+
+</FbInternalOnly>
 
 Even if that were fixed, modifiers resolve eagerly once at top-level targets before transitions run. A split transition producing `linux`, `macos`, and `windows` configurations therefore inherits the top-level target's already-flattened `compiler` instead of re-evaluating per OS split.
 

@@ -4,11 +4,15 @@
 
 import { FbInternalOnly } from 'docusaurus-plugin-internaldocs-fb/internal';
 
+<FbInternalOnly>
+
 *tl;dr:*
 
 - Buck2 cannot enforce "`compiler` depends on `os`" across the whole build, so transitions silently produce incoherent build configurations (for example, selecting an Apple Xcode toolchain version when the OS is Linux).
 - Workarounds caused **5 silent WhatsApp iOS regressions in 6 months** and **load-time and memory SEVs** (including **\~50%** slower `fbcode` loads), and they block `buck build <target>` working without extra CLI args.
 - **Persistent modifiers** let each constraint declare its conditions and invariants once, and Buck2 re-evaluates them at every `select()`, including after transitions and in library builds.
+
+</FbInternalOnly>
 
 ## Problem
 
@@ -17,17 +21,21 @@ Build settings in our repo depend on other constraints in the configuration.
 - C++ `compiler` depends on `os`, and `xcode_version` only applies when `compiler` is `xcode`.
 - Optimization levels and sanitizers depend on `build_mode`.
 - Android `branch_protection` only applies on `arm64` CPUs.
-- Wearables apps derive display capabilities and CPU microarch from `device`.
+- Device-based products derive device capabilities and CPU microarch from `device`.
 
 When a build changes one of these settings (through CLI flags, split transitions, or direct library builds), everything that depends on it should update automatically.
 
 Today, Buck2 does not have one mechanism that handles these dependencies across `PACKAGE` files, CLI flags, transitions, and library builds, so every existing workaround breaks down (see [Where existing solutions fall short](problems.md) for full examples).
 
 - **Transitions have to hardcode repo-wide knowledge and cannot apply to library builds.** When a split or incoming transition changes `os` or `cpu` (such as fat binaries, Android multi-arch APKs, `apple_bundle`'s `minimum_os_version`, and `Antlir` CPU transitions), dependent constraints become mismatched unless the transition manually rewrites every one of them. Direct library builds from local iteration or CI do not get those transitions at all, causing broken builds or cache misses.
-- **Legacy conditional modifiers do not apply in transitions and are easy to overwrite by accident.** Because Buck2 resolves conditional modifiers eagerly at top-level targets, transitions immediately invalidate them, forcing WhatsApp and Wearables to maintain fragile custom Starlark transitions. To reach shared targets, teams dump project rules into the root `fbsource/PACKAGE` file, and any unconditional sub-`PACKAGE` modifier (such as pinning `msvc` for Windows) silently wipes out root conditional rules on other OSes.
+- **Legacy conditional modifiers do not apply in transitions and are easy to overwrite by accident.** Because Buck2 resolves conditional modifiers eagerly at top-level targets, transitions immediately invalidate them, forcing teams to maintain fragile custom Starlark transitions. To reach shared targets, teams dump project rules into the root `fbsource/PACKAGE` file, and any unconditional sub-`PACKAGE` modifier (such as pinning `msvc` for Windows) silently wipes out root conditional rules on other OSes.
 - **Nested** **`select()`s hurt load speed and leave silent footguns.** Repeating `os` or `build_mode` checks inside nested selects is the only workaround that survives transitions, but any target that forgets to nest can silently evaluate differently than intended, and duplicating selects across thousands of targets inflates memory and load time.
 
 Beyond those workarounds, constraint owners also have no way to enforce basic invariants about when a constraint is meaningful (such as "Android API level only applies when `os` is Android" or "fbcode Clang version is only valid when `runtime` is `fbcode`"). Without enforceable invariants, configurations across the repo accumulate contradictory constraint values that macros and build rules have to reason around.
+
+### Why this is high impact
+
+<FbInternalOnly>
 
 ### Why this is high impact
 
@@ -39,6 +47,8 @@ Beyond those workarounds, constraint owners also have no way to enforce basic in
   - `fbcode` GCC platforms carried a hardcoded Clang 17 constraint that broke GCC builds whenever a package pinned another Clang version<FbInternalOnly> ([diff](https://www.internalfb.com/diff/D77278557))</FbInternalOnly>, and an attempt by our Rust partners to remove that constraint from GCC platforms<FbInternalOnly> ([diff](https://www.internalfb.com/diff/D77277617))</FbInternalOnly> broke WhatsApp iOS and had to be reverted.
   - Contradictory configurations that combine `os:android` with `runtime:fbcode` triggered ambiguous `select()` failures and wrong linkage during `xplat/folly` unification<FbInternalOnly> ([post](https://fb.workplace.com/groups/fbsource.dev/permalink/3834094686736325/))</FbInternalOnly> and `xplat/quic` refactors<FbInternalOnly> ([diff](https://www.internalfb.com/diff/D91073980))</FbInternalOnly>.
   - Moving `fbcode` macro logic onto a universal C++ toolchain<FbInternalOnly> ([post](https://fb.workplace.com/groups/fbsource.dev/permalink/4125476277598163/))</FbInternalOnly> has required adding synthetic constraints just to identify which configurations match.
+
+</FbInternalOnly>
 
 ## Proposal
 
@@ -358,7 +368,6 @@ Cycles in the constraint dependency graph are not allowed. Because `default` and
 
 - **`conditional_modifier()`** **attributes:** `conditional_modifier()` takes `name`, `modifier`, and the same `active` attribute as `constraint()` (`Select[bool | select_incompatible]`), evaluated lazily at `select()` time. Omitting `active` means always `True`. Unlike legacy `conditional_modifier()`, `modifier` must be a single modifier target (`constraint[value]`, `constraint[RESET]`, or a `configuration_alias()` to one) that already identifies its constraint, not a `select()` or nested dict, so `active` stays the single mechanism for conditionality.
 - **`aliases`:** Declared constraint aliases work anywhere a value subtarget works, including `conditional_modifier.modifier`, and `derived_constraint()` supports the same `aliases` attribute. Keys in `per_value_active` must use canonical names from `values` (or `"DEFAULT"`).
-- **`allow_trivial_constraint`:** A single-value `constraint()` or `derived_constraint()` with a conditional `active` attribute already has two observable states (its value and `[INACTIVE]`), so it does not require `allow_trivial_constraint = True` (for example, the Wearables `microarch` constraint below).
 - **`[INACTIVE]`** **availability:** `constraint[INACTIVE]` is only exposed as a selectable value when at least one branch of `active` is `False`; referencing it on a constraint that can never resolve to `[INACTIVE]` is an error.
 - **`execution_modifier`:** Existing `execution_modifier` behavior on `constraint()` remains unchanged for execution platforms.
 

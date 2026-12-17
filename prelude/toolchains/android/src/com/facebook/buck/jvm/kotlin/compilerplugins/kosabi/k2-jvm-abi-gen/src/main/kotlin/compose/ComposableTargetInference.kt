@@ -613,9 +613,10 @@ class ComposableTargetInference(
    * [function] (`ComposableDefaultParamLowering`). The wrapper's body calls [function], which the
    * backend never infers without a body, so the wrapper takes its declared scheme, one applier
    * variable shared by every position it leaves unwritten, with the receiver after the value
-   * parameters, as the wrapper takes them. A variable in one position only is no more than the
-   * wrapper declares itself, and the backend writes nothing then. A function that writes its own
-   * scheme passes it on through the copied annotations instead.
+   * parameters, as the wrapper takes them (`valueArgs + receivers` in the lowering's
+   * `makeDefaultParameterWrapper`). A variable in one position only is no more than the wrapper
+   * declares itself, and the backend writes nothing then. A function that writes its own scheme
+   * passes it on through the copied annotations instead.
    */
   fun defaultWrapperAnnotation(function: FirFunction): ComposableTargetAnnotation? {
     val symbol = function.symbol

@@ -92,6 +92,8 @@ message SpanStartEvent {
     ComputeDetailedAggregatedMetricsStart compute_detailed_aggregated_metrics =
         89;
     ReSubmitStart re_submit = 91;
+    ComputeActionGraphSketchStart compute_action_graph_sketch = 92;
+    ComputeArtifactPathSketchStart compute_artifact_path_sketch = 93;
     // Used in Buck unit tests.
     FakeStart fake = 999;
   }
@@ -146,6 +148,8 @@ message SpanEndEvent {
     ComputeDetailedAggregatedMetricsEnd compute_detailed_aggregated_metrics =
         89;
     ReSubmitEnd re_submit = 91;
+    ComputeActionGraphSketchEnd compute_action_graph_sketch = 92;
+    ComputeArtifactPathSketchEnd compute_artifact_path_sketch = 93;
     // Used in Buck unit tests.
     FakeEnd fake = 999;
   }
@@ -4518,6 +4522,14 @@ message BxlEnsureArtifactsEnd {}
 message ComputeDetailedAggregatedMetricsStart {}
 
 message ComputeDetailedAggregatedMetricsEnd {}
+
+message ComputeActionGraphSketchStart {}
+
+message ComputeActionGraphSketchEnd {}
+
+message ComputeArtifactPathSketchStart {}
+
+message ComputeArtifactPathSketchEnd {}
 
 message DiceBlockConcurrentCommandStart {
   string current_active_trace_id = 1;

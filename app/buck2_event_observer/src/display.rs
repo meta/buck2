@@ -540,6 +540,12 @@ pub fn display_event(
             Data::ComputeDetailedAggregatedMetrics(..) => {
                 Ok(EventDisplay::bare("Computing detailed aggregated metrics"))
             }
+            Data::ComputeActionGraphSketch(..) => {
+                Ok(EventDisplay::bare("Computing action graph sketches"))
+            }
+            Data::ComputeArtifactPathSketch(..) => {
+                Ok(EventDisplay::bare("Computing artifact path sketches"))
+            }
         };
 
         // This shouldn't really be necessary, but that's how try blocks work :(

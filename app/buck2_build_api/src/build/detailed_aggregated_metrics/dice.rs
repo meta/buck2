@@ -13,6 +13,10 @@ use std::future::Future;
 use buck2_core::deferred::key::DeferredHolderKey;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
+use buck2_data::ComputeActionGraphSketchEnd;
+use buck2_data::ComputeActionGraphSketchStart;
+use buck2_data::ComputeArtifactPathSketchEnd;
+use buck2_data::ComputeArtifactPathSketchStart;
 use buck2_data::ComputeDetailedAggregatedMetricsEnd;
 use buck2_data::ComputeDetailedAggregatedMetricsStart;
 use buck2_error::internal_error;
@@ -153,9 +157,13 @@ impl HasDetailedAggregatedMetrics for DiceComputations<'_> {
         &self,
         events: &PerBuildEvents,
     ) -> buck2_error::Result<ActionGraphSketchResult> {
-        get_detailed_aggregated_metrics_handle(self)?
-            .compute_action_graph_sketch(events.top_level_targets.clone())
-            .await
+        let handle = get_detailed_aggregated_metrics_handle(self)?;
+        span_async_simple(
+            ComputeActionGraphSketchStart {},
+            handle.compute_action_graph_sketch(events.top_level_targets.clone()),
+            ComputeActionGraphSketchEnd {},
+        )
+        .await
     }
 
     async fn compute_artifact_path_sketch(
@@ -172,8 +180,9 @@ impl HasDetailedAggregatedMetrics for DiceComputations<'_> {
             .iter()
             .filter(|spec| !skip_targets.contains(&spec.label))
             .collect();
-        let results = self
-            .compute_join(targets, async |ctx, spec| {
+        let results = span_async_simple(
+            ComputeArtifactPathSketchStart {},
+            self.compute_join(targets, async |ctx, spec| {
                 match compute_artifact_path_sketches_for_target(
                     ctx,
                     &spec.outputs,
@@ -190,8 +199,10 @@ impl HasDetailedAggregatedMetrics for DiceComputations<'_> {
                         Ok((spec.label.dupe(), ArtifactPathSketches::empty()))
                     }
                 }
-            })
-            .await;
+            }),
+            ComputeArtifactPathSketchEnd {},
+        )
+        .await;
 
         let per_target_sketches = results
             .into_iter()

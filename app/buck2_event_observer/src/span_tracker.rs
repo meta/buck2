@@ -542,7 +542,9 @@ pub fn is_span_shown(event: &BuckEvent) -> bool {
             | Data::ReleaseLocalResources(..)
             | Data::ActionErrorHandlerExecution(..)
             | Data::CqueryUniverseBuild(..)
-            | Data::ComputeDetailedAggregatedMetrics(..),
+            | Data::ComputeDetailedAggregatedMetrics(..)
+            | Data::ComputeActionGraphSketch(..)
+            | Data::ComputeArtifactPathSketch(..),
         ) => true,
         None => false,
     }

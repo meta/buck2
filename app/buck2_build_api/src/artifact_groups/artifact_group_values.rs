@@ -51,7 +51,8 @@ pub struct ProjectionFingerprintsEnabled;
 impl StorageState for ProjectionFingerprintsEnabled {}
 
 /// The [`ArtifactValue`]s for an [`crate::artifact_groups::ArtifactGroup`].
-#[derive(Clone, Dupe, Allocative, RefCast)]
+#[derive(Clone, Dupe, Allocative, RefCast, PagableDeserialize)]
+#[pagable(overlap_vec)]
 #[repr(transparent)]
 pub struct ArtifactGroupValues(pub(super) Arc<ArtifactGroupValuesData>);
 
@@ -66,14 +67,6 @@ impl PagableSerialize for ArtifactGroupValues {
             self.fingerprint();
         }
         self.0.pagable_serialize(serializer)
-    }
-}
-
-impl<'de> PagableDeserialize<'de> for ArtifactGroupValues {
-    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
-        deserializer: &mut D,
-    ) -> pagable::Result<Self> {
-        Ok(Self(Arc::pagable_deserialize(deserializer)?))
     }
 }
 

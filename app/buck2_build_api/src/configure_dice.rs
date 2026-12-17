@@ -60,6 +60,7 @@ pub struct DiceEngineConfiguration {
     eviction_policy: EvictionPolicy,
     defer_field_reads: bool,
     key_read_ahead: bool,
+    long_row_files: bool,
     projection_fingerprints: bool,
     compact_retained_memory: bool,
 }
@@ -73,6 +74,8 @@ pub struct DiceEngineConfigurationInputs<'a> {
     pub defer_field_reads: bool,
     /// `hydration.key_read_ahead`.
     pub key_read_ahead: bool,
+    /// `hydration.long_row_files`.
+    pub long_row_files: bool,
     /// `hydration.projection_fingerprints`.
     pub projection_fingerprints: bool,
     /// `hydration.compact_retained_memory`.
@@ -89,6 +92,7 @@ impl DiceEngineConfiguration {
             eviction_policy,
             defer_field_reads,
             key_read_ahead,
+            long_row_files,
             projection_fingerprints,
             compact_retained_memory,
         } = inputs;
@@ -96,9 +100,10 @@ impl DiceEngineConfiguration {
             Some(path) => Some(PathBuf::from(path)),
             None => dice_state_path.map(Path::to_path_buf),
         };
-        // Backend overrides, deferred reads, key read-ahead and projection fingerprints apply
-        // only when paging is enabled.
+        // Backend overrides, deferred reads, the store's options and projection fingerprints
+        // apply only when paging is enabled.
         let projection_fingerprints = projection_fingerprints && dice_state_path.is_some();
+        let long_row_files = long_row_files && dice_state_path.is_some();
         let (pagable_storage_backend, defer_field_reads, key_read_ahead) =
             if dice_state_path.is_some() {
                 (
@@ -131,6 +136,7 @@ impl DiceEngineConfiguration {
             pagable_storage_backend,
             defer_field_reads,
             key_read_ahead,
+            long_row_files,
             projection_fingerprints,
         })
     }
@@ -156,7 +162,7 @@ impl DiceEngineConfiguration {
                 self.pagable_storage_backend,
                 SqliteOptions {
                     key_read_ahead: self.key_read_ahead,
-                    ..Default::default()
+                    long_row_files: self.long_row_files,
                 },
             )
             .map_err(|e| {
@@ -267,6 +273,7 @@ pub async fn configure_dice_for_buck(
         eviction_policy,
         defer_field_reads,
         key_read_ahead,
+        long_row_files: buck_settings.hydration.long_row_files(),
         projection_fingerprints,
         compact_retained_memory: buck_settings.hydration.compact_retained_memory(),
     })?;
@@ -306,6 +313,7 @@ mod tests {
             eviction_policy: EvictionPolicy::default(),
             defer_field_reads: false,
             key_read_ahead: false,
+            long_row_files: false,
             projection_fingerprints: false,
             compact_retained_memory: false,
         }
@@ -356,10 +364,18 @@ mod tests {
                 .ensure_compatible(&different_key_read_ahead)
                 .is_err()
         );
+
+        let mut different_long_row_files = config();
+        different_long_row_files.long_row_files = true;
+        assert!(
+            expected
+                .ensure_compatible(&different_long_row_files)
+                .is_err()
+        );
     }
 
     #[test]
-    fn key_read_ahead_needs_a_paging_store() -> buck2_error::Result<()> {
+    fn store_options_need_a_paging_store() -> buck2_error::Result<()> {
         let resolve = |dice_state_path: Option<&Path>| {
             DiceEngineConfiguration::resolve(DiceEngineConfigurationInputs {
                 dice_state_path,
@@ -368,12 +384,15 @@ mod tests {
                 eviction_policy: EvictionPolicy::default(),
                 defer_field_reads: false,
                 key_read_ahead: true,
+                long_row_files: true,
                 projection_fingerprints: true,
                 compact_retained_memory: false,
             })
         };
         assert!(resolve(Some(Path::new("dice-state")))?.key_read_ahead);
         assert!(!resolve(None)?.key_read_ahead);
+        assert!(resolve(Some(Path::new("dice-state")))?.long_row_files);
+        assert!(!resolve(None)?.long_row_files);
         Ok(())
     }
 }

@@ -571,6 +571,7 @@ mod tests {
             eviction_policy: Default::default(),
             defer_field_reads: false,
             key_read_ahead: false,
+            long_row_files: false,
             projection_fingerprints: false,
             compact_retained_memory: false,
         })
@@ -679,6 +680,7 @@ mod tests {
             eviction_policy,
             defer_field_reads: false,
             key_read_ahead: false,
+            long_row_files: false,
             projection_fingerprints: false,
             compact_retained_memory: false,
         })
@@ -917,6 +919,7 @@ mod tests {
             eviction_policy: Default::default(),
             defer_field_reads: false,
             key_read_ahead: false,
+            long_row_files: false,
             projection_fingerprints: false,
             compact_retained_memory: false,
         })?;

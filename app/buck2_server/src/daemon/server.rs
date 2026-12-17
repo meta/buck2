@@ -395,6 +395,11 @@ impl TenantStateInitPreferences {
                 .daemon_buck_settings()
                 .hydration
                 .key_read_ahead(),
+            long_row_files: self
+                .daemon_startup_config
+                .daemon_buck_settings()
+                .hydration
+                .long_row_files(),
             projection_fingerprints: self
                 .daemon_startup_config
                 .daemon_buck_settings()

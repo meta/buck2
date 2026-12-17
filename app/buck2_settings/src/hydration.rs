@@ -166,6 +166,14 @@ pub struct Hydration {
         overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     key_read_ahead: Option<bool>,
+    /// Whether a shard of the SQLite backend keeps the rows too long for a page of
+    /// its value file in a second value file.
+    #[setting(
+        internal_default = true,
+        oss_default = true,
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    long_row_files: Option<bool>,
     /// Whether a page-out stores a fingerprint with the values of a transitive
     /// set projection, so that values read back are compared by fingerprint
     /// and not by reading their sets.
@@ -241,6 +249,7 @@ mod tests {
             EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default)
         );
         assert!(hydration.key_read_ahead());
+        assert!(hydration.long_row_files());
         assert!(hydration.projection_fingerprints());
         assert!(hydration.compact_retained_memory());
         assert!(
@@ -257,7 +266,7 @@ mod tests {
     #[test]
     fn test_hydration_settings() -> buck2_error::Result<()> {
         let settings = resolve_setting_flags(vec![table(
-            "[hydration]\nenable_paging = true\npage_on_remote_volume = true\ndefer_field_reads = true\npage_out_on_idle = false\npage_out_on_idle_isolation_dir_scope = \"non_default\"\npage_out_min_free_disk_gb = 0\npage_out_policy = \"once_per_key\"\neviction_policy = \"on_idle\"\npagable_storage_backend = \"sled\"\nkey_read_ahead = false\nprojection_fingerprints = false",
+            "[hydration]\nenable_paging = true\npage_on_remote_volume = true\ndefer_field_reads = true\npage_out_on_idle = false\npage_out_on_idle_isolation_dir_scope = \"non_default\"\npage_out_min_free_disk_gb = 0\npage_out_policy = \"once_per_key\"\neviction_policy = \"on_idle\"\npagable_storage_backend = \"sled\"\nkey_read_ahead = false\nlong_row_files = false\nprojection_fingerprints = false",
         )])?;
         let hydration = &settings.daemon.hydration;
         assert!(hydration.enable_paging());
@@ -275,6 +284,7 @@ mod tests {
             EvictionPolicy::OnIdle(EvictionStrategy::Default)
         );
         assert!(!hydration.key_read_ahead());
+        assert!(!hydration.long_row_files());
         assert!(!hydration.projection_fingerprints());
         assert!(
             !hydration.page_out_on_idle_applies_to_isolation_dir(

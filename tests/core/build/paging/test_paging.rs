@@ -1655,6 +1655,57 @@ async fn test_page_out_command_reports_summary(buck: &Buck) -> anyhow::Result<()
     Ok(())
 }
 
+/// With `hydration.long_row_files`, the store keeps its long rows in files of their own, and a
+/// build reads back what was paged out.
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    allow_soft_errors = true
+)]
+async fn test_reads_back_from_long_row_files(buck: &Buck) -> anyhow::Result<()> {
+    hydration_settings(
+        buck,
+        &[
+            ("page_out_on_idle", Bool(false)),
+            ("defer_field_reads", Bool(false)),
+            ("long_row_files", Bool(true)),
+        ],
+    )?;
+    let storage_dir = buck.cwd().join("paging-storage");
+    let build = || {
+        buck.build(&["//:many_actions"])
+            .env("BUCK2_DICE_DB_PATH", &storage_dir)
+    };
+    write_src(buck, "before eviction\n")?;
+    assert_eq!(
+        target_output(&build().await?, "many_actions")?,
+        "before eviction\n"
+    );
+    assert!(count(&page_out(buck).await?["paged_out_count"])? > 0);
+
+    // The analysis of `many_actions` registers 2,000 actions, which makes rows too long for
+    // a page.
+    let mut long_rows = 0;
+    for entry in std::fs::read_dir(&storage_dir)? {
+        let path = entry?.path();
+        if path.to_str().is_some_and(|path| path.ends_with(".long.db")) {
+            long_rows += rusqlite::Connection::open(&path)?.query_row(
+                "SELECT COUNT(*) FROM pagable_data",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+        }
+    }
+    assert!(long_rows > 0, "expected rows in the store's long-row files");
+
+    write_src(buck, "after eviction\n")?;
+    let changed = build().await?;
+    assert_eq!(target_output(&changed, "many_actions")?, "after eviction\n");
+    assert_eq!(changed.invocation_record()?["analysis_count"], 0);
+    assert!(paged_in_count(&changed)? > 0);
+    Ok(())
+}
+
 async fn provider_and_action_reads_skip_unrelated_actions(
     buck: &Buck,
     defer_field_reads: bool,

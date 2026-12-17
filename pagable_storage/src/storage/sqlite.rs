@@ -54,6 +54,9 @@ const NUM_SHARDS: usize = 10;
 const _: () = assert!(NUM_SHARDS <= WriteTicket::MAX_SHARDS);
 /// The page size of the value files and of the key files.
 const PAGE_SIZE: usize = 8192;
+/// The longest row, as stored, that fits in a page of a value file. SQLite puts what does
+/// not fit of a longer row on pages of its own.
+const MAX_ROW_IN_PAGE: usize = PAGE_SIZE - 39;
 /// A stored row starts with the lengths of its data and of its list of references, and its
 /// check byte.
 const ROW_HEADER_LEN: usize = 17;
@@ -69,6 +72,12 @@ const _: () = assert!(NUM_SHARDS <= 1 << SHARD_BITS);
 /// 255 in 256 of the rows it could name.
 fn check_byte_of(content: ContentHash) -> u8 {
     (content.get() >> 120) as u8
+}
+
+/// Whether a row of `len` bytes as stored is a long one: too long for a page of a value file.
+#[inline]
+fn is_long_row(len: usize) -> bool {
+    len > MAX_ROW_IN_PAGE
 }
 
 /// Where a row is: its shard, and its row id in that shard's value file. With it goes the
@@ -478,6 +487,8 @@ struct ShardInner {
     write_state: Mutex<ShardWriteState>,
     /// The condition variable to signal the writer thread.
     write_state_changed: Condvar,
+    /// [`SqliteOptions::long_row_files`].
+    long_row_files: bool,
 }
 
 /// Content hashes are hashes already.
@@ -539,6 +550,9 @@ struct ShardWriteState {
     /// The id the next row takes whose key the shard was not handed before. An id is given
     /// to rows with one key only: to a row, and again to a row with its key if the first
     /// was dropped before it was written.
+    ///
+    /// In a store with long-row files this is odd, and a long row takes the even id above
+    /// it.
     next_id: u64,
     /// Says of a key that no row with it was ever handed to the shard, or that one may have
     /// been.
@@ -945,7 +959,15 @@ impl Shard {
     ) -> anyhow::Result<Self> {
         let conns = ConnectionPool::open(path, num_readers, options)?;
         let next_id: i64 = conns.get_readwrite().query_row(
-            "SELECT COALESCE(MAX(id), 0) + 1 FROM pagable_data",
+            if options.long_row_files {
+                // The first odd id above every id in the shard's two value files.
+                "SELECT (MAX(
+                    (SELECT COALESCE(MAX(id), 0) FROM pagable_data),
+                    (SELECT COALESCE(MAX(id), 0) FROM long_rows.pagable_data)
+                ) + 1) | 1"
+            } else {
+                "SELECT COALESCE(MAX(id), 0) + 1 FROM pagable_data"
+            },
             [],
             |row| row.get(0),
         )?;
@@ -985,6 +1007,7 @@ impl Shard {
                 error: None,
             }),
             write_state_changed: Condvar::new(),
+            long_row_files: options.long_row_files,
         });
         let writer_inner = inner.clone();
         let writer = std::thread::Builder::new()
@@ -1144,8 +1167,15 @@ impl ShardInner {
             let id = match dropped_id {
                 Some(id) => id,
                 None => {
-                    let id = state.next_id;
-                    state.next_id += 1;
+                    let id = if self.long_row_files {
+                        let id = state.next_id + u64::from(is_long_row(bytes.len()));
+                        state.next_id += 2;
+                        id
+                    } else {
+                        let id = state.next_id;
+                        state.next_id += 1;
+                        id
+                    };
                     // The filter already answers "may hold" for the hash, as it does for a
                     // dropped row whose id is no longer remembered and that is handed over
                     // again. Adding it again would count towards the filter's next part.
@@ -3049,6 +3079,59 @@ mod tests {
             "lookups slow again within the interval do not make another due"
         );
         assert!(run_of_slow_lookups(start + KEY_READ_AHEAD_INTERVAL));
+        Ok(())
+    }
+
+    /// The options of a store that keeps long rows in value files of their own.
+    fn long_row_files() -> SqliteOptions {
+        SqliteOptions {
+            long_row_files: true,
+            ..Default::default()
+        }
+    }
+
+    /// A store opened without `long_row_files` keeps a row of any length in its shard's one
+    /// value file.
+    #[test]
+    fn sqlite_keeps_long_rows_with_the_others_unless_asked() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("no_long_row_files")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let data = || pagable_data(&vec![7; MAX_ROW_IN_PAGE + 1], Vec::new());
+        let key = storage.store_data(data())?;
+        storage.flush()?;
+
+        assert_eq!(row_id_of(key), 1);
+        assert_eq!(storage.fetch_data_blocking(&key)?.data, data().data);
+        let value_file = dir.path.join(format!("pagable.{}.db", shard_id_of(key)));
+        assert!(!long_row_file_path(&value_file).exists());
+        Ok(())
+    }
+
+    /// A store that is opened again gives no row the id of a row in either of a shard's value
+    /// files, and reads back the rows of both.
+    #[test]
+    fn sqlite_reopened_store_gives_no_row_the_id_of_a_long_row() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("long_row_ids")?;
+        let long_data = || pagable_data(&vec![7; MAX_ROW_IN_PAGE], Vec::new());
+        let long_row = {
+            let storage = SqliteBackedPagableStorage::try_new_with(&dir.path, long_row_files())?;
+            let key = storage.store_data(long_data())?;
+            storage.flush()?;
+            key
+        };
+
+        let storage = SqliteBackedPagableStorage::try_new_with(&dir.path, long_row_files())?;
+        let next = storage.store_data(data_in_shard(shard_id_of(long_row), "next"))?;
+        assert_eq!(row_id_of(next), row_id_of(long_row) + 1);
+        storage.flush()?;
+        assert_eq!(
+            storage.fetch_data_blocking(&long_row)?.data,
+            long_data().data
+        );
+        assert_eq!(
+            storage.fetch_data_blocking(&next)?.data,
+            data_in_shard(shard_id_of(long_row), "next").data
+        );
         Ok(())
     }
 

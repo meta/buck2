@@ -1633,10 +1633,13 @@ impl ConcurrencyHandler {
 
     /// Runs an operation without DICE admission while still respecting exclusive commands.
     /// Use this for graph inspection or maintenance that must not run configuration setup.
-    /// Nested invocations inherit the parent's lock protection, as they do in `enter`.
-    pub async fn with_shared_command_lock<E, Fut>(
+    /// With `exclusive_cmd`, the operation is an exclusive command of that name itself, and
+    /// starts once DICE is idle. Nested invocations inherit the parent's lock protection, as
+    /// they do in `enter`.
+    pub async fn with_command_lock<E, Fut>(
         &self,
         events: E,
+        exclusive_cmd: Option<String>,
         is_nested_invocation: bool,
         exec: Fut,
     ) -> Fut::Output
@@ -1644,7 +1647,9 @@ impl ConcurrencyHandler {
         E: CommandEvents,
         Fut: Future + Send,
     {
-        let _guard = self.command_lock(&events, None, is_nested_invocation).await;
+        let _guard = self
+            .command_lock(&events, exclusive_cmd, is_nested_invocation)
+            .await;
         exec.await
     }
 
@@ -6183,7 +6188,7 @@ mod tests {
             .exclusive_lock("hydration".to_owned())
             .await;
         let mut operation =
-            Box::pin(concurrency.with_shared_command_lock(TestEvents::new(), false, async { 42 }));
+            Box::pin(concurrency.with_command_lock(TestEvents::new(), None, false, async { 42 }));
         assert!(poll!(&mut operation).is_pending());
         drop(exclusive);
         assert_eq!(timeout(Duration::from_secs(10), operation).await?, 42);
@@ -6195,6 +6200,29 @@ mod tests {
                 .exclusive_lock("next".to_owned()),
         )
         .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exclusive_command_operation_waits_for_shared_ones() -> buck2_error::Result<()> {
+        let (dice, root) = make_default_dice().await;
+        let concurrency = ConcurrencyHandler::new(dice, root);
+        let mut shared = Box::pin(concurrency.with_command_lock(
+            TestEvents::new(),
+            None,
+            false,
+            future::pending::<()>(),
+        ));
+        assert!(poll!(&mut shared).is_pending());
+        let mut exclusive = Box::pin(concurrency.with_command_lock(
+            TestEvents::new(),
+            Some("hydration".to_owned()),
+            false,
+            async { 42 },
+        ));
+        assert!(poll!(&mut exclusive).is_pending());
+        drop(shared);
+        assert_eq!(timeout(Duration::from_secs(10), exclusive).await?, 42);
         Ok(())
     }
 
@@ -6213,8 +6241,9 @@ mod tests {
             } else {
                 None
             };
-            let mut operation = Box::pin(concurrency.with_shared_command_lock(
+            let mut operation = Box::pin(concurrency.with_command_lock(
                 TestEvents::new(),
+                None,
                 false,
                 future::pending::<()>(),
             ));
@@ -6222,7 +6251,7 @@ mod tests {
             if !cancel_while_waiting {
                 assert_eq!(
                     concurrency
-                        .with_shared_command_lock(TestEvents::new(), false, async {})
+                        .with_command_lock(TestEvents::new(), None, false, async {})
                         .now_or_never(),
                     Some(()),
                     "shared operations can run together"
@@ -6245,8 +6274,9 @@ mod tests {
     async fn nested_shared_command_bypasses_queued_writer() -> buck2_error::Result<()> {
         let (dice, root) = make_default_dice().await;
         let concurrency = ConcurrencyHandler::new(dice, root);
-        let mut parent = Box::pin(concurrency.with_shared_command_lock(
+        let mut parent = Box::pin(concurrency.with_command_lock(
             TestEvents::new(),
+            None,
             false,
             future::pending::<()>(),
         ));
@@ -6259,7 +6289,7 @@ mod tests {
         assert!(poll!(&mut exclusive).is_pending());
         assert_eq!(
             concurrency
-                .with_shared_command_lock(TestEvents::new(), true, async { 42 })
+                .with_command_lock(TestEvents::new(), None, true, async { 42 })
                 .now_or_never(),
             Some(42),
             "a queued writer must not block a command nested under its reader"

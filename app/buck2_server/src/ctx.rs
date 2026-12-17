@@ -750,15 +750,17 @@ impl ServerCommandContext<'_> {
             .is_some_and(|uuid| uuid == &self.base_context.daemon.daemon_id.to_string())
     }
 
-    pub(crate) async fn with_shared_command_lock<Fut: Future + Send>(
+    pub(crate) async fn with_command_lock<Fut: Future + Send>(
         &self,
+        exclusive_cmd: Option<String>,
         exec: Fut,
     ) -> Fut::Output {
         self.base_context
             .tenant
             .dice_manager
-            .with_shared_command_lock(
+            .with_command_lock(
                 DispatcherEvents(self.events().dupe()),
+                exclusive_cmd,
                 self.is_nested_invocation(),
                 exec,
             )

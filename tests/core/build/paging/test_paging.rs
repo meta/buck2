@@ -888,6 +888,45 @@ async fn test_config_change_after_page_out_analysis_validation(buck: &Buck) -> a
     Ok(())
 }
 
+/// The DICE version the last command ran at.
+async fn dice_version(buck: &Buck) -> anyhow::Result<Value> {
+    let versions = filter_events(
+        buck,
+        &[
+            "Event",
+            "data",
+            "SpanStart",
+            "data",
+            "CommandCritical",
+            "dice_version",
+        ],
+    )
+    .await?;
+    versions
+        .into_iter()
+        .next()
+        .context("The command did not enter DICE")
+}
+
+#[buck_test(data_dir = "paging")]
+async fn test_page_out_leaves_the_configuration_of_the_graph(buck: &Buck) -> anyhow::Result<()> {
+    // The client sends a page-out none of its invocation's configuration, of which this
+    // setting is a part that DICE tracks. Were the page-out to put its own in place of the
+    // build's, the next build would check the dependencies of everything the setting reaches.
+    hydration_settings(buck, &[("page_out_on_idle", Bool(false))])?;
+    let build = [
+        "//:mysrcrule",
+        "--setting",
+        "starlark.max_callstack_size=200",
+    ];
+    buck.build(&build).await?;
+    let version = dice_version(buck).await?;
+    buck.debug(&["hydration", "page-out"]).await?;
+    buck.build(&build).await?;
+    assert_eq!(dice_version(buck).await?, version);
+    Ok(())
+}
+
 #[buck_test(data_dir = "paging", write_invocation_record = true)]
 async fn test_page_out_frozen_value_into_already_paged_out_heap(buck: &Buck) -> anyhow::Result<()> {
     hydration_settings(buck, &[])?;

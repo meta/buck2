@@ -497,6 +497,8 @@ def _telemetry_row(report, args, outcome, category, sources, classpath, phases):
         row["client_metadata"]["generated_sources_source"] = report[
             "generated_sources_source"
         ]
+    if args and args.kotlin_plugin:
+        row["client_metadata"]["kotlin_plugins"] = ",".join(args.kotlin_plugin)
     for field in _TELEMETRY_PHASE_FIELDS:
         if type(phases.get(field)) is int:
             row[field] = phases[field]
@@ -567,6 +569,7 @@ def _write_report(
     # then prints the summary of a failed report to stderr.
     report["has_processors"] = args.has_processors if args else None
     report["generated_sources_source"] = args.generated_sources_source if args else None
+    report["kotlin_plugins"] = list(args.kotlin_plugin) if args else []
     report["telemetry"] = _telemetry_row(
         report, args, outcome, category, sources, classpath, phases or {}
     )

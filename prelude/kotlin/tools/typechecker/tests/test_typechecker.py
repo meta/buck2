@@ -35,6 +35,7 @@ REPORT_SCHEMA = {
     "diagnostics": (list,),
     "has_processors": (bool, type(None)),
     "generated_sources_source": (str, type(None)),
+    "kotlin_plugins": (list,),
     "telemetry": (dict,),
 }
 DIAGNOSTIC_SCHEMA = {
@@ -890,3 +891,29 @@ class TypecheckerReportTest(unittest.TestCase):
         row = self._report([])["telemetry"]
         for field in ("classpath_load_ms", "raw_fir_ms", "resolve_ms", "checkers_ms"):
             self.assertNotIn(field, row)
+
+    def test_report_records_kotlin_plugins_list(self):
+        report = self._report(
+            [],
+            extra=[
+                "--plugins",
+                "--kotlin-plugin",
+                "compose-compiler-plugin.jar",
+                "--kotlin-plugin",
+                "kotlinx-serialization-compiler-plugin.jar",
+            ],
+        )
+        self.assertSchema(report)
+        self.assertEqual(
+            report["kotlin_plugins"],
+            [
+                "compose-compiler-plugin.jar",
+                "kotlinx-serialization-compiler-plugin.jar",
+            ],
+        )
+        row = report["telemetry"]
+        self.assertEqual(row["plugin_count"], 2)
+        self.assertEqual(
+            row["client_metadata"]["kotlin_plugins"],
+            "compose-compiler-plugin.jar,kotlinx-serialization-compiler-plugin.jar",
+        )

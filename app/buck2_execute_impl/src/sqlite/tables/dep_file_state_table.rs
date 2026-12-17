@@ -256,6 +256,15 @@ impl DepFileStateSqliteTable {
         guard
     }
 
+    pub(crate) fn has_entries(&self) -> buck2_error::Result<bool> {
+        static EXISTS_SQL: LazyLock<String> =
+            LazyLock::new(|| format!("SELECT EXISTS(SELECT 1 FROM {STATE_TABLE_NAME})"));
+        self.shared_connection
+            .lock()
+            .query_row(&EXISTS_SQL, [], |row| row.get(0))
+            .buck_error_context("Checking whether the persisted dep-file database has entries")
+    }
+
     /// Measures the database size in number of entries and disk footprint.
     ///
     /// The footprint comes from the files on disk, the item count from SQLite. The rows are

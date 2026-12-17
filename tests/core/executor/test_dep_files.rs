@@ -702,6 +702,7 @@ async fn test_dep_file_hit_identical_action(buck: &Buck) -> anyhow::Result<()> {
     // The persisted dep-file cache is gated on a daemon-startup buckconfig (read once when the daemon
     // boots, like the materializer/incremental state dbs), so it must be set here rather than via `-c`.
     extra_buck_config = [("buck2", "sqlite_dep_file_state", "true")],
+    write_invocation_record = true,
     // The reloaded entry is served out of the outputs the previous daemon left on disk.
     strict_leases = false,
 )]
@@ -714,11 +715,15 @@ async fn test_dep_file_hit_persisted_across_restart(buck: &Buck) -> anyhow::Resu
         "test.dummy_config=dummy1",
     ];
     // First build populates both buck-out and the persisted dep-file cache.
-    buck.build(&args).await?;
+    let first = buck.build(&args).await?.invocation_record()?;
+    assert_eq!(first["dep_file_db_probes"], 0, "{first:#?}");
+    assert_eq!(first["dep_file_db_writes_queued"], 1, "{first:#?}");
     // Killing the daemon drops the in-memory dep-file cache; the sqlite db and outputs persist.
     buck.kill().await?;
     // The rebuild reloads the entry from disk and serves the identical action from the local cache.
-    buck.build(&args).await?;
+    let second = buck.build(&args).await?.invocation_record()?;
+    assert_eq!(second["dep_file_db_probes"], 1, "{second:#?}");
+    assert_eq!(second["dep_file_db_hits"], 1, "{second:#?}");
     let kinds = execution_kinds(buck).await?;
     assert!(
         kinds.contains(&ACTION_EXECUTION_KIND_LOCAL_ACTION_CACHE),

@@ -59,12 +59,15 @@ impl SqliteTable for DepFileStateSqliteTable {
 pub struct DepFileStateSqliteDb {
     tables: SqliteTables<DepFileStateSqliteTable>,
     identity: SqliteIdentity,
+    // Initialized while this generation holds the database lease, before starting its writer.
+    // Once true, it stays true for this generation; deletes and clears do not prove emptiness.
+    may_have_entries: AtomicBool,
     lifetime_guard: Option<Arc<dyn Send + Sync>>,
 }
 
 impl SqliteDb for DepFileStateSqliteDb {
-    // Entries are loaded on demand per logical key (see `PersistedDepFileStore::get`), not read in
-    // bulk at startup, so there is no eagerly-loaded state type.
+    // Entries are loaded on demand per logical key (see `PersistedDepFileStore::get_digests`), not
+    // read in bulk at startup, so there is no eagerly-loaded state type.
     type StateType = ();
     type TableType = DepFileStateSqliteTable;
 
@@ -73,6 +76,7 @@ impl SqliteDb for DepFileStateSqliteDb {
         Ok(Self {
             tables,
             identity,
+            may_have_entries: AtomicBool::new(true),
             lifetime_guard: None,
         })
     }
@@ -134,7 +138,7 @@ impl DepFileStateSqliteDb {
         prune_cutoff: Option<i64>,
         max_entries: Option<usize>,
     ) -> buck2_error::Result<Self> {
-        match Self::get_sqlite_db(
+        let db = match Self::get_sqlite_db(
             &dep_file_state_dir,
             &versions,
             current_instance_metadata.clone(),
@@ -146,13 +150,17 @@ impl DepFileStateSqliteDb {
                 if let Err(e) = db.tables.domain_table.prune(prune_cutoff, max_entries) {
                     tracing::debug!("Failed to prune dep-file state: {}", e);
                 }
-                Ok(db)
+                db
             }
             Err(e) => {
                 tracing::debug!("Failed to open dep-file state db. Recreating it. {}", e);
-                Self::create_sqlite_db(dep_file_state_dir, versions, current_instance_metadata)
+                Self::create_sqlite_db(dep_file_state_dir, versions, current_instance_metadata)?
             }
-        }
+        };
+        let may_have_entries = db.dep_file_state_table().has_entries().unwrap_or(true);
+        db.may_have_entries
+            .store(may_have_entries, Ordering::Relaxed);
+        Ok(db)
     }
 
     pub(crate) fn dep_file_state_table(&self) -> &DepFileStateSqliteTable {
@@ -460,6 +468,10 @@ impl PersistedDepFileStore {
 
 impl DepFileStore for PersistedDepFileStore {
     fn insert(&self, logical_key: Vec<u8>, config_key: Vec<u8>, state: StoredDepFileState) {
+        // Stop skipping reads before a queued write can become visible to a reader.
+        if !self.db.may_have_entries.load(Ordering::Relaxed) {
+            self.db.may_have_entries.store(true, Ordering::Release);
+        }
         self.queue(DepFileWriteOperation::Insert {
             logical_key,
             config_key,
@@ -472,6 +484,10 @@ impl DepFileStore for PersistedDepFileStore {
             logical_key,
             config_key,
         });
+    }
+
+    fn may_have_entries(&self) -> bool {
+        self.db.may_have_entries.load(Ordering::Acquire)
     }
 
     fn get_digests(&self, logical_key: &[u8]) -> Vec<StoredDepFileDigests> {
@@ -556,7 +572,50 @@ impl DepFileStore for PersistedDepFileStore {
 
 #[cfg(test)]
 mod tests {
+    use buck2_common::file_ops::metadata::TrackedFileDigest;
+
     use super::*;
+
+    #[test]
+    fn empty_store_allows_probes_after_first_insert() -> buck2_error::Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let versions = IntentionallyStdHashMap::from_iter([(
+            "schema_version".to_owned(),
+            DEP_FILE_DB_SCHEMA_VERSION.to_string(),
+        )]);
+        let db = DepFileStateSqliteDb::initialize_dep_file_sqlite_db(
+            AbsNormPathBuf::new(dir.path().join("dep-files")).unwrap(),
+            versions,
+            IntentionallyStdHashMap::default(),
+            None,
+            None,
+            None,
+        )?;
+        let digest_config = DigestConfig::testing_default();
+        let store = PersistedDepFileStore::try_new(db, digest_config)?;
+        assert!(!store.may_have_entries());
+        store.insert(
+            b"logical".to_vec(),
+            b"config".to_vec(),
+            StoredDepFileState {
+                cli_digest: vec![1; 32],
+                directory_digest: TrackedFileDigest::from_content(
+                    b"inputs",
+                    digest_config.cas_digest_config(),
+                )
+                .data()
+                .dupe(),
+                local_worker_directory_digest: None,
+                was_produced_locally: true,
+                declared: Vec::new(),
+                outputs: Vec::new(),
+            },
+        );
+        assert!(store.may_have_entries());
+        store.flush();
+        assert_eq!(store.get_digests(b"logical").len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn queued_write_preserves_soft_error_context() -> buck2_error::Result<()> {

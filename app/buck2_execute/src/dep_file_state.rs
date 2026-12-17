@@ -166,6 +166,10 @@ pub trait DepFileStore: Send + Sync + 'static {
     /// action's identity and no row handle: eviction mirrors a removal from the in-memory cache,
     /// which is keyed the same way, so the two stay one-for-one.
     fn delete(&self, logical_key: Vec<u8>, config_key: Vec<u8>);
+    /// `false` guarantees that a probe cannot find any persisted entry.
+    fn may_have_entries(&self) -> bool {
+        true
+    }
     /// The digests of every persisted entry for `logical_key`, one per configuration it was built
     /// under (empty on a miss or on any database error). Reads only the scalar table, so a candidate
     /// that cannot match costs nothing more than this. The in-memory cache calls this on demand for a

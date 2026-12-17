@@ -1575,7 +1575,9 @@ pub(crate) async fn match_if_identical_action(
     // Promotion does not write to the store, so a row's `last_write_time` tracks when the action
     // last *executed*, not when it was last served. An action that keeps hitting this path without
     // re-executing is therefore pruned once it passes `sqlite_dep_file_state_ttl_days`.
-    if let Some(store) = ctx.dep_file_store() {
+    if let Some(store) = ctx.dep_file_store()
+        && store.may_have_entries()
+    {
         let logical_key = logical.to_store_key();
         // Two phases: reject on the scalar row alone, and only fetch a candidate's outputs and
         // declared dep files once its digests match. `probe_cross_config_candidate` honors nothing

@@ -27,8 +27,6 @@ enum class WorkerKind(val value: String) {
   ONESHOT("oneshot"),
   /** `KotlinCDGrpcWorkerToolMain`: a local buck2 worker. */
   LOCAL_GRPC("local_grpc"),
-  /** `KotlinCDThriftWorkerToolMain`: a Remote Execution worker. */
-  REMOTE_THRIFT("remote_thrift"),
 }
 
 /**

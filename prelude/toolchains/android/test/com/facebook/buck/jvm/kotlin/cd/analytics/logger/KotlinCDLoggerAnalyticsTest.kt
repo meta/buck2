@@ -283,7 +283,7 @@ internal class KotlinCDLoggerAnalyticsTest {
   @Test
   fun `unsampled successful remote steps retain core fields and preserve full failure diagnostics`() {
     val probe = FakeJvmProbe(START_SAMPLE, END_SAMPLE)
-    val warmth = WorkerWarmth(probe).apply { workerKind = WorkerKind.REMOTE_THRIFT }
+    val warmth = WorkerWarmth(probe).apply { workerKind = WorkerKind.ONESHOT }
     val analytics = createFakeKotlinCDAnalytics(
         buildUuid = "build-0",
         workerWarmth = warmth,
@@ -315,7 +315,7 @@ internal class KotlinCDLoggerAnalyticsTest {
         listOf("timing" to "duration: 1234 ms", "host_kind" to "faas", "agent" to "agentcloud") +
             expectedExtras(warmth.workerId)
                 .filter { (key, _) -> key.startsWith("worker_") }
-                .map { (key, value) -> key to if (key == "worker_kind") "remote_thrift" else value }
+                .map { (key, value) -> key to if (key == "worker_kind") "oneshot" else value }
     assertEquals(json(coreExtras), kotlinc.extras)
     assertEquals(kotlinc.copy(step = StepParam.KSP2.value), ksp2)
     assertEquals(failure.copy(extras = kotlinc.extras), kotlinc)

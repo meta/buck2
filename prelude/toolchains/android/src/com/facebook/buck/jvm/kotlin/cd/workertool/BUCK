@@ -20,9 +20,6 @@ buck_java_library(
     srcs = [
         "KotlinCDCommand.java",
     ],
-    visibility = [
-        "prelude//toolchains/android/meta_only/src/com/facebook/buck/jvm/remote_worker/...",
-    ],
     runtime_deps = select({
         "DEFAULT": select({
             ":scribe_logging_disabled": [

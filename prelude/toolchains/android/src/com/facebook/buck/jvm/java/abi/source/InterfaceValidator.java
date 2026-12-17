@@ -56,6 +56,7 @@ import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
@@ -70,6 +71,7 @@ import javax.lang.model.element.NestingKind;
 import javax.lang.model.element.PackageElement;
 import javax.lang.model.element.QualifiedNameable;
 import javax.lang.model.element.TypeElement;
+import javax.lang.model.element.TypeParameterElement;
 import javax.lang.model.element.VariableElement;
 import javax.lang.model.type.ArrayType;
 import javax.lang.model.type.DeclaredType;
@@ -254,6 +256,42 @@ class InterfaceValidator {
     }
     bridgeChecks.runAll(javacGeneratedClasses);
     bridgeCheckSkips.report(trees);
+  }
+
+  /**
+   * The classes to name for a bridge that source-only ABI generation loses: the fewest of {@code
+   * involved}, up to three, for which {@code restores} holds, else all of them when it holds for
+   * all of them; null when it holds for none of these, so the providers that restore the bridge are
+   * not known.
+   */
+  @Nullable
+  static <T> Set<T> restoringClasses(List<T> involved, Predicate<List<T>> restores) {
+    for (int size = 1; size <= Math.min(3, involved.size()); size++) {
+      for (List<T> combination : combinations(involved, size)) {
+        if (restores.test(combination)) {
+          return new HashSet<>(combination);
+        }
+      }
+    }
+    if (involved.size() > 3 && restores.test(involved)) {
+      return new HashSet<>(involved);
+    }
+    return null;
+  }
+
+  private static <T> List<List<T>> combinations(List<T> items, int size) {
+    List<List<T>> result = new ArrayList<>();
+    if (size == 0) {
+      result.add(new ArrayList<>());
+      return result;
+    }
+    for (int i = 0; i <= items.size() - size; i++) {
+      for (List<T> rest : combinations(items.subList(i + 1, items.size()), size - 1)) {
+        rest.add(0, items.get(i));
+        result.add(rest);
+      }
+    }
+    return result;
   }
 
   /** The bridge method checks waiting for javac to finish the compilation. */
@@ -561,6 +599,9 @@ class InterfaceValidator {
     private final Set<String> typesFromNonAbiProcessors;
     private final BridgeCheckSkips bridgeCheckSkips;
     private final Set<TypeElement> sourceTypes;
+    // Missing classes that a simulation assumes on the reduced classpath, to find the providers
+    // that restore a bridge; empty otherwise.
+    private final Set<TypeElement> assumedProvided = new HashSet<>();
     private final DeferredBridgeChecks bridgeChecks;
     private final Map<TypeElement, Set<TypeElement>> exposedSupertypes = new HashMap<>();
     private final Map<TypeElement, Set<TypeElement>> subclassableSupertypes = new HashMap<>();
@@ -647,7 +688,9 @@ class InterfaceValidator {
      *   <li>a bridge whose implementation's parameters take a class off the reduced classpath from
      *       a type argument the class passes to the bridged method's class, when javac then loses
      *       the implementation to a method of the same name with the same arguments where they
-     *       resolve (see {@link #implementationLossClasses}).
+     *       resolve (see {@link #implementationLossClasses});
+     *   <li>a bridge that an overload naming a class off the reduced classpath takes away, by
+     *       matching the method that implements or declares the bridged one there.
      * </ul>
      *
      * <p>javac gives a class one bridge per descriptor and takes it, thrown types included, from
@@ -756,6 +799,7 @@ class InterfaceValidator {
       }
 
       Set<String> lostBridges = new TreeSet<>();
+      Set<String> unknownProviderBridges = new TreeSet<>();
       if (!missingTypes.isEmpty()) {
         for (BridgeMethod bridgeMethod : ownBridges) {
           lostBridges.add(describeBridge(bridgeMethod.to));
@@ -797,11 +841,20 @@ class InterfaceValidator {
               missing.add(erased);
             }
           }
+          boolean providersUnknown = false;
           if (missing.isEmpty()) {
+            DecidingClasses deciding = classesOfDecidingOverloads(type, bridgeMethod, asMember);
+            missing.addAll(deciding.classes);
+            providersUnknown = deciding.providersUnknown;
+          }
+          if (missing.isEmpty() && !providersUnknown) {
             continue;
           }
           for (TypeElement erased : missing) {
             missingTypes.add(erased.getQualifiedName().toString());
+          }
+          if (providersUnknown) {
+            unknownProviderBridges.add(bridge);
           }
           lostBridges.add(bridge);
         }
@@ -810,7 +863,7 @@ class InterfaceValidator {
         return;
       }
 
-      String finding = bridgeFinding(type, lostBridges, missingTypes);
+      String finding = bridgeFinding(type, lostBridges, unknownProviderBridges, missingTypes);
       bridgeChecks.report(
           () ->
               trees.printMessage(messageKind, finding, path.getLeaf(), path.getCompilationUnit()));
@@ -867,7 +920,17 @@ class InterfaceValidator {
      * generation lacks it because it does not run that processor.
      */
     private String bridgeFinding(
-        TypeElement type, Set<String> lostBridges, Set<String> missingTypes) {
+        TypeElement type,
+        Set<String> lostBridges,
+        Set<String> unknownProviderBridges,
+        Set<String> missingTypes) {
+      String unknownProviders =
+          unknownProviderBridges.isEmpty()
+              ? ""
+              : String.format(
+                  "This check could not determine which providers restore %s; providing the"
+                      + " classes below may not be enough.\n",
+                  String.join(", ", unknownProviderBridges));
       Set<String> generated = new TreeSet<>();
       Set<String> provided = new TreeSet<>();
       for (String missingType : missingTypes) {
@@ -878,10 +941,12 @@ class InterfaceValidator {
             "Source-only ABI generation cannot compute bridge methods of %s, because types"
                 + " that decide them are missing from the reduced classpath.\n"
                 + "Bridge methods: %s\n"
+                + "%s"
                 + "Add the providers of the following classes to source_only_abi_deps in %s.\n"
                 + "KOSABI_JASABI_MISSING_SUPERTYPES: %s",
             type.getQualifiedName(),
             String.join(", ", lostBridges),
+            unknownProviders,
             ruleInfo.getRuleName(),
             String.join(", ", missingTypes));
       }
@@ -892,6 +957,7 @@ class InterfaceValidator {
               + " generates %s in this compilation, and source-only ABI generation does not run"
               + " it%s.\n"
               + "Bridge methods: %s\n"
+              + "%s"
               + "Declare that processor as affecting the ABI, or keep %s out of the supertypes and"
               + " bridged method signatures of %s%s.\n"
               + "KOSABI_JASABI_MISSING_SUPERTYPES: %s",
@@ -901,6 +967,7 @@ class InterfaceValidator {
               ? ""
               : String.format("; the reduced classpath lacks %s", String.join(", ", provided)),
           String.join(", ", lostBridges),
+          unknownProviders,
           generatedNames,
           type.getQualifiedName(),
           provided.isEmpty()
@@ -953,7 +1020,8 @@ class InterfaceValidator {
      *       class has a subsignature of the implementation's, both read as members of the class
      *       that declares that method ({@code MethodSymbol.overrides}, JDK 21 lines 2141-2171; JDK
      *       25.0.5.1 lines 2150-2180, over the members {@code JavacElements.addMembers} collects,
-     *       JDK 21 lines 553-570; JDK 25.0.5.1 lines 566-583).
+     *       JDK 21 lines 553-570; JDK 25.0.5.1 lines 566-583). A method of a source class that
+     *       javac does not enter ({@link #enteredByJavac}) is no member and does not count.
      * </ul>
      *
      * <p>The type-argument classes are reported when their providers alone break the match ({@code
@@ -1003,7 +1071,11 @@ class InterfaceValidator {
       for (TypeElement below = type;
           below != null && below != implementationClass;
           below = superclassOf(below)) {
-        for (ExecutableElement method : overloadsOf(below, implementation)) {
+        List<ExecutableElement> members =
+            sourceTypes.contains(below)
+                ? enteredByJavac(below, implementation)
+                : overloadsOf(below, implementation);
+        for (ExecutableElement method : members) {
           // isInheritedIn is true for a method of the checked class itself; the first test states
           // that its methods always count.
           if (below != type && !isInheritedIn(elements, method, type)) {
@@ -1487,12 +1559,1319 @@ class InterfaceValidator {
     }
 
     /**
+     * The missing classes that decide a lost bridge, and whether this check could not find
+     * providers that restore it.
+     */
+    private static final class DecidingClasses {
+      final Set<TypeElement> classes = new HashSet<>();
+      boolean providersUnknown;
+    }
+
+    /**
+     * The classes off the reduced classpath through which a same-name method takes {@code
+     * bridgeMethod} away from source-only ABI generation. javac reads a class missing from the
+     * reduced classpath that a source names as a type equal to any other, so such a method can
+     * match the method that implements or declares the bridged one ({@link #relate}):
+     *
+     * <ul>
+     *   <li>{@link #implementationLoss} simulates how source-only ABI generation takes the
+     *       implementation and names the fewest missing classes whose providers restore the bridge;
+     *   <li>a source type does not get the bridged method itself when javac does not enter it there
+     *       ({@link #enteredByJavac}), and the fewest missing classes whose providers make javac
+     *       enter it are named;
+     *   <li>a matching static method of the class or of a source superclass hides the bridged
+     *       method.
+     * </ul>
+     */
+    private DecidingClasses classesOfDecidingOverloads(
+        TypeElement type, BridgeMethod bridgeMethod, ExecutableType asMember) {
+      DecidingClasses deciding = new DecidingClasses();
+      Set<TypeElement> result = deciding.classes;
+      ExecutableElement implementation = bridgeMethod.from;
+      ExecutableElement overridden = bridgeMethod.to;
+      implementationLoss(type, implementation, overridden, asMember, deciding);
+      TypeElement overriddenOwner = owner(overridden);
+      if (sourceTypes.contains(overriddenOwner) && !enteredInOwner(overridden)) {
+        List<TypeElement> involved =
+            new ArrayList<>(entryMissingClasses(overriddenOwner, overridden));
+        involved.sort(
+            (a, b) -> a.getQualifiedName().toString().compareTo(b.getQualifiedName().toString()));
+        Set<TypeElement> restoring =
+            restoringClasses(involved, assumed -> enteredInOwnerWith(assumed, overridden));
+        if (restoring == null) {
+          deciding.providersUnknown = true;
+          result.addAll(involved);
+        } else {
+          result.addAll(restoring);
+        }
+      }
+      TypeMirror erasedOverriddenOwner = types.erasure(overriddenOwner.asType());
+      // In a mixed module javac reads the module's Kotlin classes as class files, so a source
+      // superclass can sit above one; only the class and source superclasses hide on the reduced
+      // classpath.
+      for (TypeElement superclass = type;
+          superclass != null
+              && types.isSubtype(types.erasure(superclass.asType()), erasedOverriddenOwner);
+          superclass = superclassOf(superclass)) {
+        if (!sourceTypes.contains(superclass)) {
+          continue;
+        }
+        for (ExecutableElement method : overloadsOf(superclass, overridden)) {
+          if (method.getModifiers().contains(Modifier.STATIC)) {
+            Match match = relate(null, overridden, method, Relation.SUBSIGNATURE);
+            if (match != null) {
+              result.addAll(match.missing);
+            }
+          }
+        }
+      }
+      return deciding;
+    }
+
+    /**
+     * How {@code other} matches {@code method} on the reduced classpath, as javac relates them
+     * ({@code Types.hasSameArgs}, strict, and {@code Types.isSubSignature}): the missing classes at
+     * the positions where they differ, or null when they do not match or match without one. Two
+     * methods have the same arguments when both or neither declare type parameters, generic ones as
+     * many with the same bounds, reading {@code method}'s type variables as {@code other}'s ({@code
+     * Types.HasSameArgs.visitForAll}), and the same parameters ({@link #sameOnReducedClasspath});
+     * for {@code Relation.SUBSIGNATURE}, {@code other} without type parameters also matches the
+     * erasure of {@code method}'s. The types are read as declared or, with {@code memberOf}, as
+     * members of that class. Whether a source names a missing class is decided by the method's
+     * owner, as {@link #matchOnReducedClasspath} decides it: a class that a source substitutes into
+     * a class-file method read as a member counts as named by the class file, matching only itself
+     * where javac sees an error type, so such a pair can be missed.
+     */
+    @Nullable
+    private Match relate(
+        @Nullable TypeElement memberOf,
+        ExecutableElement method,
+        ExecutableElement other,
+        Relation relation) {
+      ExecutableType methodType =
+          memberOf == null ? executable(method.asType()) : memberType(memberOf, method);
+      ExecutableType otherType =
+          memberOf == null ? executable(other.asType()) : memberType(memberOf, other);
+      boolean methodInSource = sourceTypes.contains(owner(method));
+      boolean otherInSource = sourceTypes.contains(owner(other));
+      boolean methodGeneric = !method.getTypeParameters().isEmpty();
+      boolean otherGeneric = !other.getTypeParameters().isEmpty();
+      if (methodGeneric == otherGeneric) {
+        Match same = new Match();
+        Map<Element, Element> renaming =
+            methodGeneric
+                ? sameBoundsRenaming(method, methodInSource, other, otherInSource, same)
+                : Collections.emptyMap();
+        if (renaming != null
+            && sameParameters(
+                methodType.getParameterTypes(),
+                methodInSource,
+                otherType.getParameterTypes(),
+                otherInSource,
+                renaming,
+                same)
+            && !same.missing.isEmpty()) {
+          return same;
+        }
+      }
+      if (relation != Relation.SUBSIGNATURE || otherGeneric) {
+        return null;
+      }
+      List<TypeMirror> erased = new ArrayList<>();
+      for (TypeMirror parameter : methodType.getParameterTypes()) {
+        erased.add(types.erasure(parameter));
+      }
+      Match match = new Match();
+      return sameParameters(
+                  erased,
+                  methodInSource,
+                  otherType.getParameterTypes(),
+                  otherInSource,
+                  Collections.emptyMap(),
+                  match)
+              && !match.missing.isEmpty()
+          ? match
+          : null;
+    }
+
+    /**
+     * The renaming of {@code method}'s type variables to {@code other}'s when they are as many and
+     * have the same bounds ({@code Types.hasSameBounds}, {@link #sameUpperBounds}), or null; adds
+     * the missing classes through which bounds match to {@code match}.
+     */
+    @Nullable
+    private Map<Element, Element> sameBoundsRenaming(
+        ExecutableElement method,
+        boolean methodInSource,
+        ExecutableElement other,
+        boolean otherInSource,
+        Match match) {
+      List<? extends TypeParameterElement> parameters = method.getTypeParameters();
+      List<? extends TypeParameterElement> otherParameters = other.getTypeParameters();
+      if (parameters.size() != otherParameters.size()) {
+        return null;
+      }
+      Map<Element, Element> renaming = new HashMap<>();
+      for (int i = 0; i < parameters.size(); i++) {
+        renaming.put(parameters.get(i), otherParameters.get(i));
+      }
+      for (int i = 0; i < parameters.size(); i++) {
+        if (!sameUpperBounds(
+            parameters.get(i).getBounds(),
+            methodInSource,
+            otherParameters.get(i).getBounds(),
+            otherInSource,
+            renaming,
+            match)) {
+          return null;
+        }
+      }
+      return renaming;
+    }
+
+    private boolean sameParameters(
+        List<? extends TypeMirror> parameters,
+        boolean methodInSource,
+        List<? extends TypeMirror> otherParameters,
+        boolean otherInSource,
+        Map<Element, Element> renaming,
+        Match match) {
+      if (parameters.size() != otherParameters.size()) {
+        return false;
+      }
+      for (int i = 0; i < parameters.size(); i++) {
+        if (!sameOnReducedClasspath(
+            parameters.get(i),
+            methodInSource,
+            otherParameters.get(i),
+            otherInSource,
+            renaming,
+            match)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    /**
+     * Whether javac reads two types as the same on the reduced classpath; adds the missing classes
+     * through which they are to {@code match}. A class missing from the reduced classpath that a
+     * source of this compilation names, at any depth, is javac's error type, the same as any type
+     * ({@code Types.isSameTypeVisitor.visitErrorType}); one that a class file names is the class
+     * itself, and a class both types name is the same either way. Otherwise declared types of one
+     * class with the same type arguments and enclosing types, arrays of the same component type,
+     * type variables that {@code renaming} maps to each other or that are one, wildcards with the
+     * same bounds, and anything else by {@code Types.isSameType}.
+     */
+    private boolean sameOnReducedClasspath(
+        TypeMirror type,
+        boolean typeInSource,
+        TypeMirror other,
+        boolean otherInSource,
+        Map<Element, Element> renaming,
+        Match match) {
+      TypeElement missingClass = missingClass(type, typeInSource);
+      TypeElement otherMissingClass = missingClass(other, otherInSource);
+      if (missingClass != null || otherMissingClass != null) {
+        if (namesClass(other, missingClass) || namesClass(type, otherMissingClass)) {
+          return true;
+        }
+        if (missingClass != null) {
+          match.missing.add(missingClass);
+          if (otherMissingClass == null) {
+            match.alone.add(missingClass);
+          }
+        }
+        if (otherMissingClass != null) {
+          match.missing.add(otherMissingClass);
+          if (missingClass == null) {
+            match.alone.add(otherMissingClass);
+          }
+        }
+        return true;
+      }
+      if (type.getKind() != other.getKind()) {
+        return false;
+      }
+      switch (type.getKind()) {
+        case ARRAY:
+          return sameOnReducedClasspath(
+              ((ArrayType) type).getComponentType(),
+              typeInSource,
+              ((ArrayType) other).getComponentType(),
+              otherInSource,
+              renaming,
+              match);
+        case DECLARED:
+          DeclaredType declared = (DeclaredType) type;
+          DeclaredType otherDeclared = (DeclaredType) other;
+          if (!declared.asElement().equals(otherDeclared.asElement())) {
+            return false;
+          }
+          List<? extends TypeMirror> arguments = declared.getTypeArguments();
+          List<? extends TypeMirror> otherArguments = otherDeclared.getTypeArguments();
+          if (arguments.size() != otherArguments.size()) {
+            return false;
+          }
+          for (int i = 0; i < arguments.size(); i++) {
+            if (!sameOnReducedClasspath(
+                arguments.get(i),
+                typeInSource,
+                otherArguments.get(i),
+                otherInSource,
+                renaming,
+                match)) {
+              return false;
+            }
+          }
+          TypeMirror enclosing = declared.getEnclosingType();
+          return enclosing.getKind() != TypeKind.DECLARED
+              || sameOnReducedClasspath(
+                  enclosing,
+                  typeInSource,
+                  otherDeclared.getEnclosingType(),
+                  otherInSource,
+                  renaming,
+                  match);
+        case TYPEVAR:
+          Element variable = ((TypeVariable) type).asElement();
+          return renaming
+              .getOrDefault(variable, variable)
+              .equals(((TypeVariable) other).asElement());
+        case WILDCARD:
+          WildcardType wildcard = (WildcardType) type;
+          WildcardType otherWildcard = (WildcardType) other;
+          return sameBound(
+                  extendsBound(wildcard),
+                  typeInSource,
+                  extendsBound(otherWildcard),
+                  otherInSource,
+                  renaming,
+                  match)
+              && sameBound(
+                  wildcard.getSuperBound(),
+                  typeInSource,
+                  otherWildcard.getSuperBound(),
+                  otherInSource,
+                  renaming,
+                  match);
+        // $CASES-OMITTED$
+        default:
+          return types.isSameType(type, other);
+      }
+    }
+
+    /**
+     * The upper bound javac reads for a wildcard: its extends bound, {@code Object} for an
+     * unbounded wildcard ({@code Types.isSameTypeVisitor.visitWildcardType} takes {@code ?} for
+     * {@code ? extends Object}), or null for a super-bounded one.
+     */
+    @Nullable
+    private TypeMirror extendsBound(WildcardType wildcard) {
+      if (wildcard.getExtendsBound() != null || wildcard.getSuperBound() != null) {
+        return wildcard.getExtendsBound();
+      }
+      TypeElement object = elements.getTypeElement("java.lang.Object");
+      return object == null ? null : object.asType();
+    }
+
+    private boolean sameBound(
+        @Nullable TypeMirror bound,
+        boolean boundInSource,
+        @Nullable TypeMirror otherBound,
+        boolean otherInSource,
+        Map<Element, Element> renaming,
+        Match match) {
+      return bound == null
+          ? otherBound == null
+          : otherBound != null
+              && sameOnReducedClasspath(
+                  bound, boundInSource, otherBound, otherInSource, renaming, match);
+    }
+
+    /**
+     * Adds to {@code deciding} the missing classes whose providers make source-only ABI generation
+     * give {@code type} the bridge to {@code overridden} that javac gives it from {@code
+     * implementation}, when it does not already ({@link #keepsImplementation}), found by simulating
+     * with candidate providers on the reduced classpath ({@link #restoringClasses}). When no set of
+     * them is found that restores the bridge, every missing class involved is added and the bridge
+     * is marked as one whose providers are not known, so that it is still reported.
+     */
+    private void implementationLoss(
+        TypeElement type,
+        ExecutableElement implementation,
+        ExecutableElement overridden,
+        ExecutableType asMember,
+        DecidingClasses deciding) {
+      if (!hasSameNameSiblings(type, implementation, overridden)
+          || keepsImplementation(type, implementation, overridden, asMember)) {
+        return;
+      }
+      List<TypeElement> involved =
+          new ArrayList<>(involvedMissingClasses(type, implementation, overridden, asMember));
+      involved.sort(
+          (a, b) -> a.getQualifiedName().toString().compareTo(b.getQualifiedName().toString()));
+      Set<TypeElement> restoring =
+          restoringClasses(
+              involved,
+              assumed ->
+                  keepsImplementationWith(assumed, type, implementation, overridden, asMember));
+      if (restoring == null) {
+        // No known shape reaches this: the simulation keeps the bridge once every missing class
+        // involved resolves. restoringClasses's unit tests cover it.
+        deciding.providersUnknown = true;
+        deciding.classes.addAll(involved);
+      } else {
+        deciding.classes.addAll(restoring);
+      }
+    }
+
+    /**
+     * Whether {@link #keepsImplementation} holds once the providers of {@code assumed} are on the
+     * reduced classpath.
+     */
+    private boolean keepsImplementationWith(
+        List<TypeElement> assumed,
+        TypeElement type,
+        ExecutableElement implementation,
+        ExecutableElement overridden,
+        ExecutableType asMember) {
+      assumedProvided.addAll(assumed);
+      try {
+        return keepsImplementation(type, implementation, overridden, asMember);
+      } finally {
+        assumedProvided.removeAll(assumed);
+      }
+    }
+
+    /**
+     * Whether {@code type} or a superclass declares a method with the name and arity of {@code
+     * overridden} other than {@code implementation} and {@code overridden}; without one, the
+     * reduced classpath changes nothing this check decides.
+     */
+    private boolean hasSameNameSiblings(
+        TypeElement type, ExecutableElement implementation, ExecutableElement overridden) {
+      for (TypeElement current = type; current != null; current = superclassOf(current)) {
+        for (ExecutableElement method : overloadsOf(current, overridden)) {
+          if (method != implementation && method != overridden) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    /**
+     * Whether source-only ABI generation writes the bridge to {@code overridden} as javac does: it
+     * takes a method with the access of javac's {@code implementation}, which the bridge takes
+     * ({@link #simulatedImplementation}), needs a bridge to it ({@link #bridgeWritten}), and no
+     * class-file superclass that carries a bridge with the bridged descriptor declares or inherits
+     * that method ({@code ElementsExtendedImpl.getBinaryImplementationOwner}: the virtual machine
+     * reaches it through that bridge, so none is written); for an access bridge, it takes the
+     * bridged method itself.
+     */
+    private boolean keepsImplementation(
+        TypeElement type,
+        ExecutableElement implementation,
+        ExecutableElement overridden,
+        ExecutableType asMember) {
+      ExecutableElement taken = simulatedImplementation(type, overridden, asMember);
+      if (implementation == overridden) {
+        return taken == overridden;
+      }
+      if (taken == null
+          || accessLevel(taken) != accessLevel(implementation)
+          || !bridgeWritten(type, overridden, taken)) {
+        return false;
+      }
+      TypeElement carrier = bridgeCarrier(type, overridden);
+      return carrier == null
+          || !types.isSubtype(
+              types.erasure(carrier.asType()), types.erasure(owner(taken).asType()));
+    }
+
+    /**
+     * Whether source-only ABI generation writes a bridge to {@code overridden} when it takes {@code
+     * taken} as the implementation in {@code type} ({@code BridgeMethods.isBridgeNeeded}, after
+     * javac's {@code TransTypes.isBridgeNeeded}): when either method differs from its own erasure
+     * as a member of {@code type}, or their erased return types differ; when the bridged method is
+     * taken itself, only when it is neither abstract nor a default method and differs from its
+     * erasure. Erased types compare as {@code ErasedTypes} compares them on the reduced classpath,
+     * a missing class equal only to itself.
+     */
+    private boolean bridgeWritten(
+        TypeElement type, ExecutableElement overridden, ExecutableElement taken) {
+      if (taken == overridden) {
+        Set<Modifier> modifiers = overridden.getModifiers();
+        return !modifiers.contains(Modifier.ABSTRACT)
+            && !modifiers.contains(Modifier.DEFAULT)
+            && !sameMemberWhenErased(type, overridden);
+      }
+      return !sameMemberWhenErased(type, overridden)
+          || !sameMemberWhenErased(type, taken)
+          || !Boolean.TRUE.equals(
+              sameErasureOnReducedClasspath(
+                  executable(overridden.asType()).getReturnType(),
+                  executable(taken.asType()).getReturnType()));
+    }
+
+    /**
+     * Whether {@code method} as a member of {@code type} has the erased descriptor of its own
+     * erasure on the reduced classpath ({@code BridgeMethods.isSameMemberWhenErased}).
+     */
+    private boolean sameMemberWhenErased(TypeElement type, ExecutableElement method) {
+      ExecutableType member = memberType(type, method);
+      ExecutableType erased = executable(types.erasure(method.asType()));
+      List<? extends TypeMirror> parameters = member.getParameterTypes();
+      List<? extends TypeMirror> erasedParameters = erased.getParameterTypes();
+      if (parameters.size() != erasedParameters.size()) {
+        return false;
+      }
+      for (int i = 0; i < parameters.size(); i++) {
+        if (!Boolean.TRUE.equals(
+            sameErasureOnReducedClasspath(parameters.get(i), erasedParameters.get(i)))) {
+          return false;
+        }
+      }
+      return Boolean.TRUE.equals(
+          sameErasureOnReducedClasspath(member.getReturnType(), erased.getReturnType()));
+    }
+
+    /**
+     * The nearest class-file superclass of {@code type} that carries a bridge with the erased
+     * descriptor of {@code overridden}: one that declares a method overriding it with another
+     * erased descriptor, so javac gave that class the bridge, and no method with that descriptor
+     * ({@link #declaresErasedDescriptor}). Bridges of source superclasses, and those a class file
+     * carries for an inherited implementation, are not modelled.
+     */
+    @Nullable
+    private TypeElement bridgeCarrier(TypeElement type, ExecutableElement overridden) {
+      TypeMirror erasedOverriddenOwner = types.erasure(owner(overridden).asType());
+      for (TypeElement current = superclassOf(type);
+          current != null;
+          current = superclassOf(current)) {
+        if (sourceTypes.contains(current)
+            || !types.isSubtype(types.erasure(current.asType()), erasedOverriddenOwner)) {
+          continue;
+        }
+        if (declaresErasedDescriptor(current, overridden)) {
+          continue;
+        }
+        for (ExecutableElement method : overloadsOf(current, overridden)) {
+          Set<Modifier> modifiers = method.getModifiers();
+          if (!modifiers.contains(Modifier.STATIC)
+              && !modifiers.contains(Modifier.PRIVATE)
+              && elements.overrides(method, overridden, current)) {
+            return current;
+          }
+        }
+      }
+      return null;
+    }
+
+    /**
+     * Whether {@code owner} declares a method with the name and erased descriptor of {@code
+     * method}. A class file holds one method per name and descriptor, so such a class carries no
+     * bridge with that descriptor. A Kotlin class can declare two methods that differ only in their
+     * return type, such as a property getter next to an override, and javac enters both from its
+     * class file. A static or private method counts too: whatever its modifiers, it is the only
+     * method of the class with that name and descriptor, so the class has no bridge with it either.
+     */
+    private boolean declaresErasedDescriptor(TypeElement owner, ExecutableElement method) {
+      ExecutableType erased = executable(types.erasure(method.asType()));
+      for (ExecutableElement declared : overloadsOf(owner, method)) {
+        if (sameErasedDescriptor(executable(types.erasure(declared.asType())), erased)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    private boolean sameErasedDescriptor(ExecutableType type, ExecutableType other) {
+      List<? extends TypeMirror> parameters = type.getParameterTypes();
+      List<? extends TypeMirror> otherParameters = other.getParameterTypes();
+      if (parameters.size() != otherParameters.size()
+          || !types.isSameType(
+              types.erasure(type.getReturnType()), types.erasure(other.getReturnType()))) {
+        return false;
+      }
+      for (int i = 0; i < parameters.size(); i++) {
+        if (!types.isSameType(
+            types.erasure(parameters.get(i)), types.erasure(otherParameters.get(i)))) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    /**
+     * The method source-only ABI generation takes as the implementation of {@code overridden} in
+     * {@code type} on the reduced classpath, or null, after {@code
+     * ElementsExtendedImpl.getImplementation}. Its candidates are javac's members ({@code
+     * JavacElements.getAllMembers}): the methods {@code type} enters ({@link #enteredByJavac}),
+     * less the non-private ones another of them overrides, then each superclass's inherited methods
+     * that no method seen before overrides, a superclass's later method seen before its earlier
+     * ones. They are visited from the farthest class to {@code type}, each in declaration order,
+     * and the last one that overrides {@code overridden} as a member of {@code type} ({@link
+     * #overridesBridged}) and either has its parameters ({@link #hasTheBridgedParameterTypes}) or
+     * stands in for a dropped implementation ({@link #standsIn}) is taken. Without one, a method of
+     * a class-file superclass that is no member but overrides with those parameters is taken
+     * ({@code ElementsExtendedImpl.findHiddenImplementation}).
+     */
+    @Nullable
+    private ExecutableElement simulatedImplementation(
+        TypeElement type, ExecutableElement overridden, ExecutableType asMember) {
+      List<TypeElement> chain = new ArrayList<>();
+      for (TypeElement current = type; current != null; current = superclassOf(current)) {
+        chain.add(current);
+      }
+      List<ExecutableElement> seen = new ArrayList<>();
+      List<List<ExecutableElement>> blocks = new ArrayList<>();
+      for (TypeElement current : chain) {
+        List<ExecutableElement> entered =
+            sourceTypes.contains(current)
+                ? enteredByJavac(current, overridden)
+                : overloadsOf(current, overridden);
+        List<ExecutableElement> block = new ArrayList<>();
+        if (current == type) {
+          for (ExecutableElement method : entered) {
+            if (!knockedOut(method, entered)) {
+              block.add(method);
+            }
+          }
+          seen.addAll(entered);
+        } else {
+          for (int i = entered.size() - 1; i >= 0; i--) {
+            ExecutableElement method = entered.get(i);
+            if (!isInheritedIn(elements, method, type) || knockedOut(method, seen)) {
+              continue;
+            }
+            block.add(0, method);
+            seen.add(method);
+          }
+        }
+        blocks.add(block);
+      }
+      List<ExecutableElement> visible = new ArrayList<>();
+      ExecutableElement taken = null;
+      for (int k = blocks.size() - 1; k >= 0; k--) {
+        for (ExecutableElement method : blocks.get(k)) {
+          visible.add(method);
+          if (method == overridden) {
+            if (taken == null) {
+              taken = method;
+            }
+            continue;
+          }
+          if (overridesBridged(type, chain, method, overridden, asMember)
+              && returnTypeSubstitutable(method, overridden)
+              && (hasTheBridgedParameterTypes(type, method, asMember)
+                  || standsIn(owner(method), overridden, asMember))) {
+            taken = method;
+          }
+        }
+      }
+      if (taken != null) {
+        return taken;
+      }
+      for (TypeElement current : chain.subList(1, chain.size())) {
+        if (sourceTypes.contains(current)) {
+          continue;
+        }
+        for (ExecutableElement method : overloadsOf(current, overridden)) {
+          if (method != overridden
+              && !visible.contains(method)
+              && !method.getModifiers().contains(Modifier.ABSTRACT)
+              && overridesBridged(type, chain, method, overridden, asMember)
+              && returnTypeSubstitutable(method, overridden)
+              && hasTheBridgedParameterTypes(type, method, asMember)) {
+            return method;
+          }
+        }
+      }
+      return null;
+    }
+
+    /**
+     * Whether a method of {@code riders} other than {@code method} overrides it on the reduced
+     * classpath ({@code MethodSymbol.overrides}): {@code method} is not private, and the rider is
+     * not static.
+     */
+    private boolean knockedOut(ExecutableElement method, List<ExecutableElement> riders) {
+      if (method.getModifiers().contains(Modifier.PRIVATE)) {
+        return false;
+      }
+      for (ExecutableElement rider : riders) {
+        if (rider != method
+            && !rider.getModifiers().contains(Modifier.STATIC)
+            && isSubsignatureOnReducedClasspath(owner(rider), method, rider)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /**
+     * Whether {@code other}'s type is a subsignature of {@code method}'s on the reduced classpath,
+     * both read as members of {@code memberOf} ({@code Types.isSubSignature}).
+     */
+    private boolean isSubsignatureOnReducedClasspath(
+        TypeElement memberOf, ExecutableElement method, ExecutableElement other) {
+      return relate(memberOf, method, other, Relation.SUBSIGNATURE) != null
+          || types.isSubsignature(memberType(memberOf, other), memberType(memberOf, method));
+    }
+
+    /**
+     * Whether a static method of a class from {@code type} up to {@code method}'s class hides it
+     * from {@code type} on the reduced classpath ({@code Symbol.hiddenIn}, which compares declared
+     * types).
+     */
+    private boolean hiddenFrom(List<TypeElement> chain, ExecutableElement method) {
+      TypeElement methodOwner = owner(method);
+      for (TypeElement current : chain) {
+        if (current == methodOwner) {
+          return false;
+        }
+        List<ExecutableElement> entered =
+            sourceTypes.contains(current)
+                ? enteredByJavac(current, method)
+                : overloadsOf(current, method);
+        for (ExecutableElement hider : entered) {
+          if (hider.getModifiers().contains(Modifier.STATIC)
+              && (relate(null, method, hider, Relation.SUBSIGNATURE) != null
+                  || types.isSubsignature(
+                      executable(hider.asType()), executable(method.asType())))) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    /**
+     * Whether {@code method} overrides {@code overridden} as a member of {@code type} on the
+     * reduced classpath, as {@code JavacElements.overrides} decides it: the method is not static
+     * and, unless its class is a subtype of the bridged method's, is a member of {@code type}
+     * ({@link #hiddenFrom}) while the bridged method is abstract or a default method; a generic
+     * method never overrides a method without type parameters ({@link
+     * #overridesOnReducedClasspath}).
+     */
+    private boolean overridesBridged(
+        TypeElement type,
+        List<TypeElement> chain,
+        ExecutableElement method,
+        ExecutableElement overridden,
+        ExecutableType asMember) {
+      if (method.getModifiers().contains(Modifier.STATIC)) {
+        return false;
+      }
+      boolean direct =
+          types.isSubtype(
+              types.erasure(owner(method).asType()), types.erasure(owner(overridden).asType()));
+      if (!direct) {
+        Set<Modifier> overriddenModifiers = overridden.getModifiers();
+        if ((!overriddenModifiers.contains(Modifier.ABSTRACT)
+                && !overriddenModifiers.contains(Modifier.DEFAULT))
+            || hiddenFrom(chain, method)) {
+          return false;
+        }
+      }
+      return overridesOnReducedClasspath(type, method, overridden, asMember);
+    }
+
+    /**
+     * Whether {@code method}'s parameters, as members of {@code type}, are the bridged method's, as
+     * {@code ElementsExtendedImpl.parameterTypesMatch} compares erasures: a missing class only
+     * against the same missing class.
+     */
+    private boolean hasTheBridgedParameterTypes(
+        TypeElement type, ExecutableElement method, ExecutableType asMember) {
+      List<? extends TypeMirror> parameters = memberType(type, method).getParameterTypes();
+      List<? extends TypeMirror> bridged = asMember.getParameterTypes();
+      if (parameters.size() != bridged.size()) {
+        return false;
+      }
+      for (int i = 0; i < parameters.size(); i++) {
+        if (!Boolean.TRUE.equals(
+            sameErasureOnReducedClasspath(parameters.get(i), bridged.get(i)))) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    /**
+     * Whether the methods of the source class {@code owner} stand in for a dropped implementation
+     * ({@code ElementsExtendedImpl.standsInForDroppedOverload}): no method javac enters there has
+     * the bridged method's parameters as members of the checked class, and a declaration of the
+     * class, entered or not, compares with them as the same or as unknown, an array facing a
+     * missing class.
+     */
+    private boolean standsIn(
+        TypeElement owner, ExecutableElement overridden, ExecutableType asMember) {
+      if (!sourceTypes.contains(owner)) {
+        return false;
+      }
+      for (ExecutableElement entered : enteredByJavac(owner, overridden)) {
+        if (Boolean.TRUE.equals(looseParameters(entered, asMember))) {
+          return false;
+        }
+      }
+      for (ExecutableElement declared : overloadsOf(owner, overridden)) {
+        if (!Boolean.FALSE.equals(looseParameters(declared, asMember))) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /**
+     * How {@code method}'s declared parameters compare with the bridged method's as members of the
+     * checked class ({@code ElementsExtendedImpl.sameParameters}): TRUE, FALSE, or null when an
+     * array faces a missing class.
+     */
+    @Nullable
+    private Boolean looseParameters(ExecutableElement method, ExecutableType asMember) {
+      List<? extends TypeMirror> parameters = executable(method.asType()).getParameterTypes();
+      List<? extends TypeMirror> bridged = asMember.getParameterTypes();
+      if (parameters.size() != bridged.size()) {
+        return false;
+      }
+      Boolean result = true;
+      for (int i = 0; i < parameters.size(); i++) {
+        TypeMirror parameter = types.erasure(parameters.get(i));
+        TypeMirror bridgedParameter = types.erasure(bridged.get(i));
+        if (arrayDepth(parameter) != arrayDepth(bridgedParameter)) {
+          if (missingComponent(parameter) || missingComponent(bridgedParameter)) {
+            result = null;
+            continue;
+          }
+          return false;
+        }
+        Boolean same = sameErasureOnReducedClasspath(parameter, bridgedParameter);
+        if (same == null) {
+          result = null;
+        } else if (!same) {
+          return false;
+        }
+      }
+      return result;
+    }
+
+    /**
+     * Whether two types have the same erasure on the reduced classpath ({@code
+     * ElementsExtendedImpl.sameErasure}, both sides required missing): a missing class equals only
+     * itself, and never a class that resolves.
+     */
+    @Nullable
+    private Boolean sameErasureOnReducedClasspath(TypeMirror type, TypeMirror other) {
+      TypeMirror erased = types.erasure(type);
+      TypeMirror otherErased = types.erasure(other);
+      if (arrayDepth(erased) != arrayDepth(otherErased)) {
+        return false;
+      }
+      boolean missing = missingComponent(erased);
+      boolean otherMissing = missingComponent(otherErased);
+      if (missing || otherMissing) {
+        Element element = types.asElement(component(erased));
+        return missing
+            && otherMissing
+            && element != null
+            && element.equals(types.asElement(component(otherErased)));
+      }
+      return types.isSameType(erased, otherErased);
+    }
+
+    private static int arrayDepth(TypeMirror type) {
+      int depth = 0;
+      while (type.getKind() == TypeKind.ARRAY) {
+        depth++;
+        type = ((ArrayType) type).getComponentType();
+      }
+      return depth;
+    }
+
+    private static TypeMirror component(TypeMirror type) {
+      while (type.getKind() == TypeKind.ARRAY) {
+        type = ((ArrayType) type).getComponentType();
+      }
+      return type;
+    }
+
+    private boolean missingComponent(TypeMirror type) {
+      return isMissingClass(component(type));
+    }
+
+    /**
+     * The missing classes in the parameter types, at any depth, of the bridged method as a member
+     * of {@code type}, of the implementation, and of every method with their name and arity in
+     * {@code type} and its superclasses.
+     */
+    private Set<TypeElement> involvedMissingClasses(
+        TypeElement type,
+        ExecutableElement implementation,
+        ExecutableElement overridden,
+        ExecutableType asMember) {
+      Set<TypeElement> result = new HashSet<>();
+      for (TypeMirror parameter : asMember.getParameterTypes()) {
+        collectMissing(parameter, result, new HashSet<>());
+      }
+      for (TypeMirror parameter : executable(implementation.asType()).getParameterTypes()) {
+        collectMissing(parameter, result, new HashSet<>());
+      }
+      for (TypeElement current = type; current != null; current = superclassOf(current)) {
+        for (ExecutableElement method : overloadsOf(current, overridden)) {
+          for (TypeMirror parameter : executable(method.asType()).getParameterTypes()) {
+            collectMissing(parameter, result, new HashSet<>());
+          }
+        }
+      }
+      return result;
+    }
+
+    private void collectMissing(TypeMirror type, Set<TypeElement> result, Set<Element> variables) {
+      switch (type.getKind()) {
+        case ARRAY:
+          collectMissing(((ArrayType) type).getComponentType(), result, variables);
+          break;
+        case WILDCARD:
+          WildcardType wildcard = (WildcardType) type;
+          if (wildcard.getExtendsBound() != null) {
+            collectMissing(wildcard.getExtendsBound(), result, variables);
+          }
+          if (wildcard.getSuperBound() != null) {
+            collectMissing(wildcard.getSuperBound(), result, variables);
+          }
+          break;
+        case TYPEVAR:
+          TypeVariable variable = (TypeVariable) type;
+          if (variables.add(variable.asElement())) {
+            collectMissing(variable.getUpperBound(), result, variables);
+          }
+          break;
+        case INTERSECTION:
+          for (TypeMirror bound : ((IntersectionType) type).getBounds()) {
+            collectMissing(bound, result, variables);
+          }
+          break;
+        case DECLARED:
+          DeclaredType declared = (DeclaredType) type;
+          TypeElement element = (TypeElement) declared.asElement();
+          if (isMissing(element)) {
+            result.add(element);
+          }
+          for (TypeMirror argument : declared.getTypeArguments()) {
+            collectMissing(argument, result, variables);
+          }
+          TypeMirror enclosing = declared.getEnclosingType();
+          if (enclosing.getKind() == TypeKind.DECLARED) {
+            collectMissing(enclosing, result, variables);
+          }
+          break;
+        // $CASES-OMITTED$
+        default:
+          break;
+      }
+    }
+
+    /** Whether javac enters {@code method} in its own class on the reduced classpath. */
+    private boolean enteredInOwner(ExecutableElement method) {
+      return enteredByJavac(owner(method), method).contains(method);
+    }
+
+    /**
+     * Whether {@link #enteredInOwner} holds once the providers of {@code assumed} are on the
+     * reduced classpath.
+     */
+    private boolean enteredInOwnerWith(List<TypeElement> assumed, ExecutableElement method) {
+      assumedProvided.addAll(assumed);
+      try {
+        return enteredInOwner(method);
+      } finally {
+        assumedProvided.removeAll(assumed);
+      }
+    }
+
+    /**
+     * The missing classes, at any depth, in the parameter and return types and the type-variable
+     * bounds of the methods of {@code owner} with the name and arity of {@code method}: the ones
+     * that decide which of them javac enters.
+     */
+    private Set<TypeElement> entryMissingClasses(TypeElement owner, ExecutableElement method) {
+      Set<TypeElement> result = new HashSet<>();
+      for (ExecutableElement other : overloadsOf(owner, method)) {
+        ExecutableType type = executable(other.asType());
+        for (TypeMirror parameter : type.getParameterTypes()) {
+          collectMissing(parameter, result, new HashSet<>());
+        }
+        collectMissing(type.getReturnType(), result, new HashSet<>());
+        for (TypeParameterElement variable : other.getTypeParameters()) {
+          for (TypeMirror bound : variable.getBounds()) {
+            collectMissing(bound, result, new HashSet<>());
+          }
+        }
+      }
+      return result;
+    }
+
+    /**
+     * The methods of {@code owner} with the name and arity of {@code method} that javac enters on
+     * the reduced classpath, in declaration order ({@code Check.checkUnique}). A method whose type
+     * is erroneous ({@link #javacErroneous}) is entered without comparing it. Any other is compared
+     * with the entered methods not flagged {@code CLASH}, the latest first, and the first that has
+     * its arguments, strictly or by erasure ({@link #javacSameArguments}, {@link
+     * #javacSameErasedArguments}), decides: when the two differ in varargs, or have the same
+     * erasure only, it is entered, flagged {@code CLASH}; otherwise it is not entered.
+     */
+    private List<ExecutableElement> enteredByJavac(TypeElement owner, ExecutableElement method) {
+      List<ExecutableElement> entered = new ArrayList<>();
+      Set<ExecutableElement> clashing = new HashSet<>();
+      for (ExecutableElement candidate : overloadsOf(owner, method)) {
+        boolean enter = true;
+        if (!javacErroneous(candidate)) {
+          for (int i = entered.size() - 1; i >= 0; i--) {
+            ExecutableElement earlier = entered.get(i);
+            if (clashing.contains(earlier)
+                || (!javacSameArguments(candidate, earlier, true)
+                    && !javacSameErasedArguments(candidate, earlier))) {
+              continue;
+            }
+            if (candidate.isVarArgs() != earlier.isVarArgs()
+                || !javacSameArguments(candidate, earlier, false)) {
+              clashing.add(candidate);
+            } else {
+              enter = false;
+            }
+            break;
+          }
+        }
+        if (enter) {
+          entered.add(candidate);
+        }
+      }
+      return entered;
+    }
+
+    /**
+     * Whether javac reads the type of {@code method}, declared in a source, as erroneous on the
+     * reduced classpath ({@code MethodType.isErroneous}): a parameter type or the return type is
+     * ({@link #javacErroneousType}).
+     */
+    private boolean javacErroneous(ExecutableElement method) {
+      ExecutableType type = executable(method.asType());
+      for (TypeMirror parameter : type.getParameterTypes()) {
+        if (javacErroneousType(parameter)) {
+          return true;
+        }
+      }
+      return javacErroneousType(type.getReturnType());
+    }
+
+    /**
+     * Whether javac reads {@code type}, written in a source, as erroneous on the reduced classpath
+     * ({@code Type.isErroneous}): a missing class, an array of an erroneous type, or a class type
+     * whose enclosing type or a type argument is erroneous. A wildcard or a type variable never is,
+     * whatever its bounds name.
+     */
+    private boolean javacErroneousType(TypeMirror type) {
+      switch (type.getKind()) {
+        case ARRAY:
+          return javacErroneousType(((ArrayType) type).getComponentType());
+        case ERROR:
+          return true;
+        case DECLARED:
+          DeclaredType declared = (DeclaredType) type;
+          if (isMissing((TypeElement) declared.asElement())) {
+            return true;
+          }
+          for (TypeMirror argument : declared.getTypeArguments()) {
+            if (javacErroneousType(argument)) {
+              return true;
+            }
+          }
+          return javacErroneousType(declared.getEnclosingType());
+        // $CASES-OMITTED$
+        default:
+          return false;
+      }
+    }
+
+    /**
+     * Whether two methods have the same arguments on the reduced classpath, as declared, as {@code
+     * Types.hasSameArgs} decides it, a missing class a source names matching any type: both
+     * generic, with as many type variables and the same bounds, reading {@code method}'s as {@code
+     * other}'s, or neither, and the same parameter types. When {@code method} alone is generic, the
+     * non-strict test compares its parameters as they are ({@code HasSameArgs.visitForAll}); a
+     * method without type parameters never has a generic one's arguments ({@code
+     * HasSameArgs.visitMethodType}).
+     */
+    private boolean javacSameArguments(
+        ExecutableElement method, ExecutableElement other, boolean strict) {
+      boolean methodGeneric = !method.getTypeParameters().isEmpty();
+      boolean otherGeneric = !other.getTypeParameters().isEmpty();
+      if ((otherGeneric && !methodGeneric) || (methodGeneric && !otherGeneric && strict)) {
+        return false;
+      }
+      boolean methodInSource = sourceTypes.contains(owner(method));
+      boolean otherInSource = sourceTypes.contains(owner(other));
+      Match match = new Match();
+      Map<Element, Element> renaming =
+          methodGeneric && otherGeneric
+              ? sameBoundsRenaming(method, methodInSource, other, otherInSource, match)
+              : Collections.emptyMap();
+      return renaming != null
+          && sameParameters(
+              executable(method.asType()).getParameterTypes(),
+              methodInSource,
+              executable(other.asType()).getParameterTypes(),
+              otherInSource,
+              renaming,
+              match);
+    }
+
+    /**
+     * Whether the erasures of two methods' types have the same arguments on the reduced classpath
+     * ({@code Types.hasSameArgs} of {@code Types.erasure}), a missing class a source names matching
+     * any type.
+     */
+    private boolean javacSameErasedArguments(ExecutableElement method, ExecutableElement other) {
+      return sameParameters(
+          erasures(executable(method.asType()).getParameterTypes()),
+          sourceTypes.contains(owner(method)),
+          erasures(executable(other.asType()).getParameterTypes()),
+          sourceTypes.contains(owner(other)),
+          Collections.emptyMap(),
+          new Match());
+    }
+
+    private List<TypeMirror> erasures(List<? extends TypeMirror> parameters) {
+      List<TypeMirror> result = new ArrayList<>();
+      for (TypeMirror parameter : parameters) {
+        result.add(types.erasure(parameter));
+      }
+      return result;
+    }
+
+    /**
+     * Whether {@code method} overrides {@code overridden}, as a member of {@code type}, on the
+     * reduced classpath ({@code Types.isSubSignature}): its parameters are the same as the bridged
+     * method's, both generic with as many type variables and the same bounds, reading the bridged
+     * method's type variables as the method's, or neither generic; or, for a method without type
+     * parameters, the same as the erasures of the bridged method's. A generic method never
+     * overrides a method without type parameters. Whether a source names a missing class at a
+     * position of the bridged method is decided by {@link #positionNamedBySource}.
+     */
+    private boolean overridesOnReducedClasspath(
+        TypeElement type,
+        ExecutableElement method,
+        ExecutableElement overridden,
+        ExecutableType asMember) {
+      ExecutableType methodType = memberType(type, method);
+      List<? extends TypeMirror> bridged = asMember.getParameterTypes();
+      List<? extends TypeMirror> declared = executable(overridden.asType()).getParameterTypes();
+      List<? extends TypeMirror> parameters = methodType.getParameterTypes();
+      if (bridged.size() != parameters.size() || declared.size() != parameters.size()) {
+        return false;
+      }
+      boolean methodInSource = sourceTypes.contains(owner(method));
+      boolean overriddenInSource = sourceTypes.contains(owner(overridden));
+      boolean methodGeneric = !method.getTypeParameters().isEmpty();
+      boolean overriddenGeneric = !overridden.getTypeParameters().isEmpty();
+      if (methodGeneric && !overriddenGeneric) {
+        return false;
+      }
+      Map<Element, Element> renaming = Collections.emptyMap();
+      if (methodGeneric) {
+        renaming = typeVariableRenaming(asMember, overriddenInSource, methodType, methodInSource);
+        if (renaming == null) {
+          return false;
+        }
+      }
+      boolean[] passes =
+          methodGeneric
+              ? new boolean[] {false}
+              : overriddenGeneric ? new boolean[] {true} : new boolean[] {false, true};
+      for (boolean erased : passes) {
+        boolean same = true;
+        for (int i = 0; i < parameters.size() && same; i++) {
+          TypeMirror bridgedParameter = erased ? types.erasure(bridged.get(i)) : bridged.get(i);
+          same =
+              sameOnReducedClasspath(
+                  bridgedParameter,
+                  positionNamedBySource(overridden, i),
+                  parameters.get(i),
+                  methodInSource,
+                  renaming,
+                  new Match());
+        }
+        if (same) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /**
+     * Whether a source of this compilation names the type at parameter {@code index} of {@code
+     * overridden} as a member of the checked class, so that a missing class there is javac's error
+     * type: the bridged method is declared in a source, or the parameter is a type variable of the
+     * bridged method's class, which takes the type argument the checked class's sources write (a
+     * type argument only a class file writes is not modelled). A type variable of the method itself
+     * erases to its bound, named where the method is declared.
+     */
+    private boolean positionNamedBySource(ExecutableElement overridden, int index) {
+      if (sourceTypes.contains(owner(overridden))) {
+        return true;
+      }
+      List<? extends TypeMirror> declared = executable(overridden.asType()).getParameterTypes();
+      if (index >= declared.size()) {
+        return false;
+      }
+      TypeMirror declaredParameter = component(declared.get(index));
+      return declaredParameter.getKind() == TypeKind.TYPEVAR
+          && ((TypeParameterElement) ((TypeVariable) declaredParameter).asElement())
+                  .getGenericElement()
+              instanceof TypeElement;
+    }
+
+    /**
+     * The renaming of {@code type}'s type variables to {@code other}'s when they are as many and
+     * have the same upper bounds ({@code Types.hasSameBounds}, {@link #sameUpperBounds}), or null.
+     */
+    @Nullable
+    private Map<Element, Element> typeVariableRenaming(
+        ExecutableType type, boolean typeInSource, ExecutableType other, boolean otherInSource) {
+      List<? extends TypeVariable> variables = type.getTypeVariables();
+      List<? extends TypeVariable> otherVariables = other.getTypeVariables();
+      if (variables.size() != otherVariables.size()) {
+        return null;
+      }
+      Map<Element, Element> renaming = new HashMap<>();
+      for (int i = 0; i < variables.size(); i++) {
+        renaming.put(variables.get(i).asElement(), otherVariables.get(i).asElement());
+      }
+      for (int i = 0; i < variables.size(); i++) {
+        if (!sameUpperBounds(
+            upperBounds(variables.get(i)),
+            typeInSource,
+            upperBounds(otherVariables.get(i)),
+            otherInSource,
+            renaming,
+            new Match())) {
+          return null;
+        }
+      }
+      return renaming;
+    }
+
+    /**
+     * Whether two type variables have the same upper bounds on the reduced classpath, as {@code
+     * Types.isSameTypeVisitor} compares them: two single bounds as types ({@link
+     * #sameOnReducedClasspath}); a single bound that is a missing class a source names, an error
+     * type, against any bound; two intersections by their class parts, then their interfaces paired
+     * by class ({@code visitClassType}'s map keyed by the interfaces' symbols). The first bound of
+     * an intersection is its class part when it is a class, or a missing class a source names;
+     * otherwise the class part is {@code Object} and every bound is an interface.
+     */
+    private boolean sameUpperBounds(
+        List<? extends TypeMirror> bounds,
+        boolean inSource,
+        List<? extends TypeMirror> otherBounds,
+        boolean otherInSource,
+        Map<Element, Element> renaming,
+        Match match) {
+      if (bounds.size() == 1 && otherBounds.size() == 1) {
+        return sameOnReducedClasspath(
+            bounds.get(0), inSource, otherBounds.get(0), otherInSource, renaming, match);
+      }
+      if (bounds.size() == 1 || otherBounds.size() == 1) {
+        TypeElement missing =
+            bounds.size() == 1
+                ? missingClass(bounds.get(0), inSource)
+                : missingClass(otherBounds.get(0), otherInSource);
+        if (missing == null) {
+          return false;
+        }
+        match.missing.add(missing);
+        match.alone.add(missing);
+        return true;
+      }
+      boolean classPart = isClassPart(bounds.get(0), inSource);
+      boolean otherClassPart = isClassPart(otherBounds.get(0), otherInSource);
+      if (classPart != otherClassPart
+          && !(classPart && missingClass(bounds.get(0), inSource) != null)
+          && !(otherClassPart && missingClass(otherBounds.get(0), otherInSource) != null)) {
+        return false;
+      }
+      if (classPart
+          && otherClassPart
+          && !sameOnReducedClasspath(
+              bounds.get(0), inSource, otherBounds.get(0), otherInSource, renaming, match)) {
+        return false;
+      }
+      List<? extends TypeMirror> interfaces = classPart ? bounds.subList(1, bounds.size()) : bounds;
+      List<? extends TypeMirror> otherInterfaces =
+          otherClassPart ? otherBounds.subList(1, otherBounds.size()) : otherBounds;
+      if (interfaces.size() != otherInterfaces.size()) {
+        return false;
+      }
+      for (TypeMirror otherInterface : otherInterfaces) {
+        TypeMirror paired = null;
+        for (TypeMirror candidate : interfaces) {
+          Element element = types.asElement(candidate);
+          if (element != null && element.equals(types.asElement(otherInterface))) {
+            paired = candidate;
+            break;
+          }
+        }
+        if (paired == null
+            || !sameOnReducedClasspath(
+                paired, inSource, otherInterface, otherInSource, renaming, match)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    /**
+     * Whether the first bound of an intersection is its class part: a class, or a missing class a
+     * source names, which javac reads as an error type and makes the class part.
+     */
+    private boolean isClassPart(TypeMirror bound, boolean inSource) {
+      if (missingClass(bound, inSource) != null) {
+        return true;
+      }
+      Element element = types.asElement(bound);
+      return element != null && element.getKind() != ElementKind.INTERFACE;
+    }
+
+    private static List<? extends TypeMirror> upperBounds(TypeVariable variable) {
+      TypeMirror bound = variable.getUpperBound();
+      return bound.getKind() == TypeKind.INTERSECTION
+          ? ((IntersectionType) bound).getBounds()
+          : Collections.singletonList(bound);
+    }
+
+    /** 3 for public, 2 for protected, 1 for package access and 0 for private. */
+    private static int accessLevel(ExecutableElement method) {
+      Set<Modifier> modifiers = method.getModifiers();
+      if (modifiers.contains(Modifier.PUBLIC)) {
+        return 3;
+      }
+      if (modifiers.contains(Modifier.PROTECTED)) {
+        return 2;
+      }
+      return modifiers.contains(Modifier.PRIVATE) ? 0 : 1;
+    }
+
+    /**
      * The superclass whose ABI lost {@code bridgeMethod}, or null when the bridge is the class's
      * own. javac adds a bridge whose implementation a superclass declares only when the VM would
      * not reach it otherwise; when that superclass is itself a subtype of the bridged method's
      * type, javac gives the superclass the bridge too, so its class ABI carries it and an edge in
      * its target restores it. kotlinc does not write such bridges, so a Kotlin superclass never
-     * carries one and the bridge stays the subclass's own.
+     * carries one and the bridge stays the subclass's own; nor does a superclass that declares a
+     * method with the bridge's descriptor ({@link #declaresErasedDescriptor}).
      */
     @Nullable
     private TypeElement lostInSuperclass(TypeElement type, BridgeMethod bridgeMethod) {
@@ -1502,7 +2881,8 @@ class InterfaceValidator {
       TypeElement implementationOwner = owner(bridgeMethod.from);
       if (implementationOwner == type
           || sourceTypes.contains(implementationOwner)
-          || isKotlinCompiled(implementationOwner)) {
+          || isKotlinCompiled(implementationOwner)
+          || declaresErasedDescriptor(implementationOwner, bridgeMethod.to)) {
         return null;
       }
       TypeElement bridgedOwner = owner(bridgeMethod.to);
@@ -1544,6 +2924,9 @@ class InterfaceValidator {
      * ABI generation does not run that processor.
      */
     private boolean isMissing(TypeElement type) {
+      if (assumedProvided.contains(type)) {
+        return false;
+      }
       return !isInSystemModule(type)
           && ((!sourceTypes.contains(type) && !fileManager.typeWillBeAvailable(type))
               || isFromNonAbiProcessor(type));

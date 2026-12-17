@@ -1,5 +1,9 @@
 write(name = "step_0")
-cp(name = "step_1", dep = ":step_0")
+
+# `step_2`'s dynamic analysis waits for `dummy` only, so two chains end at the action it
+# declares: `step_0` and `step_1`, and `dummy` and the dynamic analysis. The sleep makes
+# the first one the longer of the two.
+cp(name = "step_1", dep = ":step_0", sleep = 1)
 dynamic_cp(name = "step_2", dep = ":step_1")
 
 # NOTE: This is a long sleep, but our tests already take 50 seconds anyway so

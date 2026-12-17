@@ -14,11 +14,17 @@ use std::time::Duration;
 
 use anyhow::Context;
 use buck2_e2e::prelude::*;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 /// The tests wait on events. This only ends one that would otherwise hang.
 const WATCHDOG: Duration = Duration::from_secs(300);
+
+/// What the action of `:long_running_target` sends when it has connected.
+const GREETING: &[u8] = b"long_running_target\n";
 
 /// What the daemon does with a command that comes in while another one is running.
 #[derive(Debug)]
@@ -55,9 +61,10 @@ async fn check_admission(
 
     let first = build(":long_running_target", running_flags).wait();
     tokio::pin!(first);
-    // Only the admitted action can connect. Holding its socket open keeps the command active.
-    let (gate, _) = tokio::select! {
-        connection = timeout(WATCHDOG, listener.accept()) => {
+    // Only the admitted action sends the greeting. Holding its socket open keeps the command
+    // active.
+    let gate = tokio::select! {
+        connection = timeout(WATCHDOG, accept_action(listener)) => {
             connection.context("Timed out waiting for the first action to connect")??
         },
         result = &mut first => {
@@ -93,7 +100,14 @@ async fn check_admission(
                 second.await?;
             }
             Admission::RunTogether => {
-                second.await?;
+                tokio::select! {
+                    biased;
+                    result = &mut first => {
+                        result?;
+                        anyhow::bail!("First build finished before release")
+                    },
+                    result = &mut second => { result?; },
+                }
                 drop(gate);
                 first.await?;
             }
@@ -122,6 +136,32 @@ async fn check_admission(
              {incoming_flags:?})"
         )
     })?
+}
+
+/// The connection of the action, which is the one that opens with [`GREETING`].
+///
+/// Others connect too: the port may have been a buck2 daemon's until a moment ago, and a client
+/// that still has that daemon's address tries it. Those are closed, and so is the listener once
+/// the action is in.
+async fn accept_action(listener: TcpListener) -> anyhow::Result<TcpStream> {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            connection = listener.accept() => {
+                let (mut stream, _) = connection?;
+                connections.spawn(async move {
+                    let mut greeting = [0; GREETING.len()];
+                    let greeted = stream.read_exact(&mut greeting).await.is_ok();
+                    (greeted && greeting == GREETING).then_some(stream)
+                });
+            }
+            Some(connection) = connections.join_next() => {
+                if let Some(stream) = connection? {
+                    return Ok(stream);
+                }
+            }
+        }
+    }
 }
 
 async fn wait_until_blocked(log: &Path) -> anyhow::Result<()> {

@@ -226,6 +226,49 @@ impl DeserializeGenerator {
             ParsedTypeData::Enum(e) => Self::gen_enum(e),
         }
     }
+
+    /// `pagable_deserialize_vec` for a type with `#[pagable(overlap_vec)]`: a struct whose
+    /// one field is an arc, and so is stored as that arc.
+    fn gen_overlap_vec(
+        input: &DeriveInput,
+        parsed: &ParsedType,
+    ) -> syn::Result<proc_macro2::TokenStream> {
+        let from_arc = match &parsed.data {
+            ParsedTypeData::Struct(ParsedStruct {
+                fields: ParsedFields { data },
+            }) => match data {
+                ParsedFieldsData::Named(fields) => match fields.as_slice() {
+                    [field] if field.attrs.is_plain() => {
+                        let name = &field.var_name;
+                        Some(quote! { |arc| Self { #name: arc } })
+                    }
+                    _ => None,
+                },
+                ParsedFieldsData::Unnamed(fields) => match fields.as_slice() {
+                    [field] if field.attrs.is_plain() => Some(quote! { Self }),
+                    _ => None,
+                },
+                ParsedFieldsData::Unit => None,
+            },
+            ParsedTypeData::Enum(_) => None,
+        };
+        let Some(from_arc) = from_arc else {
+            return Err(syn::Error::new_spanned(
+                input,
+                "`overlap_vec` is for a struct with one field, an arc, and no attribute on it",
+            ));
+        };
+        // Lists nest as deep as the values they hold, so this stays as small as it can be:
+        // no error context of its own, which would take stack at every level.
+        Ok(quote! {
+            fn pagable_deserialize_vec<__D: pagable::PagableDeserializer<'de> + ?Sized>(deserializer: &mut __D) -> pagable::Result<::std::vec::Vec<Self>> {
+                Ok(pagable::arc_erase::deserialize_arc_vec(deserializer)?
+                    .into_iter()
+                    .map(#from_arc)
+                    .collect())
+            }
+        })
+    }
 }
 
 fn impl_generics(
@@ -318,6 +361,11 @@ fn derive_pagable_impl(
         quote! {}
     } else {
         let body = DeserializeGenerator::gen_visit_body(&parsed)?;
+        let deserialize_vec = if attrs.overlap_vec {
+            DeserializeGenerator::gen_overlap_vec(&input, &parsed)?
+        } else {
+            quote! {}
+        };
         quote! {
             #[allow(clippy::redundant_closure_call, unused, clippy::todo)]
             impl #de_impl_generics pagable::PagableDeserialize<'de> for #name #type_generics #where_clause {
@@ -325,6 +373,8 @@ fn derive_pagable_impl(
                     let res : pagable::Result<Self> = (|| {Ok(#body)})();
                     pagable::__internal::anyhow::Context::with_context(res, || format!("deserializing type {}", #name_str))
                 }
+
+                #deserialize_vec
             }
         }
     };
@@ -454,6 +504,16 @@ struct PagableAttrs {
     flatten_serde: bool,
     bound: Option<Vec<WherePredicate>>,
     discard: Option<String>,
+    /// On a struct whose one field is an arc: a `Vec` of the struct is read with
+    /// `pagable::arc_erase::deserialize_arc_vec`, which overlaps the loads of its arcs.
+    overlap_vec: bool,
+}
+
+impl PagableAttrs {
+    /// Whether a field is serialized as its type is, with nothing set to change that.
+    fn is_plain(&self) -> bool {
+        !self.skip && !self.flatten_serde && self.discard.is_none()
+    }
 }
 
 /// Parse an `#[pagable(...)]` annotation.
@@ -463,6 +523,7 @@ fn extract_attrs(attrs: &[Attribute]) -> syn::Result<PagableAttrs> {
     syn::custom_keyword!(bound);
     syn::custom_keyword!(discard);
     syn::custom_keyword!(flatten_serde);
+    syn::custom_keyword!(overlap_vec);
 
     let mut opts = PagableAttrs::default();
 
@@ -497,6 +558,11 @@ fn extract_attrs(attrs: &[Attribute]) -> syn::Result<PagableAttrs> {
                         return Err(input.error("`flatten_serde` was set twice"));
                     }
                     opts.flatten_serde = true;
+                } else if input.parse::<overlap_vec>().is_ok() {
+                    if opts.overlap_vec {
+                        return Err(input.error("`overlap_vec` was set twice"));
+                    }
+                    opts.overlap_vec = true;
                 } else if input.parse::<bound>().is_ok() {
                     input.parse::<Token![=]>()?;
                     let bound = input.parse::<LitStr>()?;

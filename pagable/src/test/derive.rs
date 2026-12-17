@@ -63,6 +63,12 @@ mod inner {
         item: T::Item,
     }
 
+    #[derive(crate::Pagable, Eq, PartialEq, Debug)]
+    #[pagable(overlap_vec)]
+    struct OverlapVec {
+        arc: std::sync::Arc<String>,
+    }
+
     #[cfg(test)]
     mod tests {
         use std::collections::HashMap;
@@ -219,6 +225,23 @@ mod inner {
             let mut deserializer = TestingDeserializer::new(&bytes);
             let t2 = Test::pagable_deserialize(&mut deserializer)?;
             assert_eq!(t1, t2);
+            Ok(())
+        }
+
+        #[test]
+        fn test_overlap_vec_reads_what_was_written() -> crate::Result<()> {
+            let written: Vec<OverlapVec> = ["a", "b", "c"]
+                .into_iter()
+                .map(|s| OverlapVec {
+                    arc: std::sync::Arc::new(s.to_owned()),
+                })
+                .collect();
+            let mut serializer = TestingSerializer::new();
+            written.pagable_serialize(&mut serializer)?;
+            let bytes = serializer.finish();
+            let mut deserializer = TestingDeserializer::new(&bytes);
+            let read = Vec::<OverlapVec>::pagable_deserialize(&mut deserializer)?;
+            assert_eq!(written, read);
             Ok(())
         }
 

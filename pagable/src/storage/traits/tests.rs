@@ -2407,30 +2407,9 @@ fn into_slot_chunks_returns_every_slot() {
 }
 
 /// An arc whose `Vec` is read with `deserialize_arc_vec`.
+#[derive(crate::Pagable)]
+#[pagable(overlap_vec)]
 struct ListedArc(Arc<Vec<u8>>);
-
-impl PagableSerialize for ListedArc {
-    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> crate::Result<()> {
-        self.0.pagable_serialize(serializer)
-    }
-}
-
-impl<'de> PagableDeserialize<'de> for ListedArc {
-    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
-        deserializer: &mut D,
-    ) -> crate::Result<Self> {
-        Ok(Self(Arc::pagable_deserialize(deserializer)?))
-    }
-
-    fn pagable_deserialize_vec<D: PagableDeserializer<'de> + ?Sized>(
-        deserializer: &mut D,
-    ) -> crate::Result<Vec<Self>> {
-        Ok(crate::arc_erase::deserialize_arc_vec(deserializer)?
-            .into_iter()
-            .map(Self)
-            .collect())
-    }
-}
 
 /// Pages out a row holding `arcs` as a list and returns its key. The arcs are dropped, so
 /// that reading the row back reads theirs.

@@ -34,6 +34,7 @@ load(
 load(
     "@prelude//cxx:cxx_types.bzl",
     "CxxRuleConstructorParams",
+    "CxxRuleExecGroupParams",
     "CxxRuleProviderParams",
     "CxxRuleSubTargetParams",
 )
@@ -137,6 +138,15 @@ def cxx_python_extension_impl(ctx: AnalysisContext) -> list[Provider]:
     cxx_toolchain = get_cxx_toolchain_info(ctx)
     group_toolchain_attr = getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None)
     group_toolchain_info = group_toolchain_attr[CxxToolchainInfo] if group_toolchain_attr else None
+    group_exec_params = None
+    if group_toolchain_attr:
+        group_exec_params = CxxRuleExecGroupParams(
+            cxx_toolchain = group_toolchain_attr,
+            sysroot = ctx.attrs._cxx_sysroot_for_exec_group[DefaultInfo].default_outputs[0] if ctx.attrs._cxx_sysroot_for_exec_group else None,
+            kernel_headers = ctx.attrs._cxx_kernel_headers_for_exec_group[DefaultInfo].default_outputs[0]
+            if ctx.attrs._cxx_kernel_headers_for_exec_group
+            else None,
+        )
     python_toolchain = ctx.attrs._python_toolchain[PythonToolchainInfo]
 
     impl_params = CxxRuleConstructorParams(
@@ -158,6 +168,7 @@ def cxx_python_extension_impl(ctx: AnalysisContext) -> list[Provider]:
         precompiled_header = ctx.attrs.precompiled_header,
         prefix_header = ctx.attrs.prefix_header,
         _cxx_toolchain = ctx.attrs._cxx_toolchain,
+        _cxx_exec_group = group_exec_params,
         coverage_instrumentation_compiler_flags = ctx.attrs.coverage_instrumentation_compiler_flags,
         coverage_profile_list = ctx.attrs.coverage_profile_list[DefaultInfo].default_outputs[0] if ctx.attrs.coverage_profile_list else None,
         separate_debug_info = ctx.attrs.separate_debug_info,
@@ -511,15 +522,19 @@ cxx_python_extension = prelude_rule(
         | native_common.transformation_spec_arg()
         | third_party_common.create_third_party_build_root_attrs()
         | {
-            # Alternate execution-group toolchain for `suffix_symbols`
-            # (and, in a later change, `write_syms_file`): the build defs
-            # select it to route those actions onto the group's execution
-            # platform for opted-in targets. Mirrors
-            # `cxx_exec_group_attrs()` minus the sysroot/kernel-headers
-            # edges, which only C++ compile routing needs.
+            # Alternate execution-group toolchain for C/C++ compiles and
+            # symbol post-processing. Mirrors `cxx_exec_group_attrs()`.
             "exec_group_constraints": attrs.exec_compatible_with(
                 exec_group = MultiArchFatCompile,
                 default = [],
+            ),
+            "_cxx_kernel_headers_for_exec_group": attrs.option(
+                attrs.dep(),
+                default = None,
+            ),
+            "_cxx_sysroot_for_exec_group": attrs.option(
+                attrs.dep(),
+                default = None,
             ),
             "_cxx_toolchain_for_exec_group": attrs.option(
                 attrs.toolchain_dep(

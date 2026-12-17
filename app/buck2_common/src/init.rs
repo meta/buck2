@@ -786,6 +786,11 @@ mod tests {
             options("[buck2_re_client]\nengine_tier = a\noverride_use_case = buck2-user")?,
             "a use case override applies to a command, not to the daemon's RE clients"
         );
+        assert_eq!(
+            control,
+            options("[buck2_re_client]\nengine_tier = a\noverride_budget_entity = 1")?,
+            "a budget entity override applies to a command, not to the daemon's RE clients"
+        );
 
         let serialized = startup_config("[buck2_re_client]\nhttp_headers = authorization:hunter2")?
             .serialize()?;

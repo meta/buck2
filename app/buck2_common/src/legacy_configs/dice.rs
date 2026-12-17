@@ -557,6 +557,10 @@ pub(crate) const CONFIGS_INVISIBLE_TO_DICE: &[BuckconfigKeyRef<'static>] = &[
         property: "override_use_case",
     },
     BuckconfigKeyRef {
+        section: "buck2_re_client",
+        property: "override_budget_entity",
+    },
+    BuckconfigKeyRef {
         section: "scuba",
         property: "defaults",
     },

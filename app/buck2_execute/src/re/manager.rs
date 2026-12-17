@@ -349,6 +349,7 @@ pub struct UnconfiguredRemoteExecutionClient {
 pub struct ManagedRemoteExecutionClient {
     inner: UnconfiguredRemoteExecutionClient,
     pub use_case: RemoteExecutorUseCase,
+    budget_entity_override: Option<Arc<str>>,
     /// Built once per client; calls borrow it if they aren't associated with an action.
     no_action_metadata: Arc<RemoteExecutionMetadata>,
 }
@@ -358,6 +359,7 @@ impl UnconfiguredRemoteExecutionClient {
         ManagedRemoteExecutionClient {
             inner: self,
             use_case,
+            budget_entity_override: None,
             no_action_metadata: Arc::new(use_case.metadata(None)),
         }
     }
@@ -381,6 +383,15 @@ impl UnconfiguredRemoteExecutionClient {
 }
 
 impl ManagedRemoteExecutionClient {
+    /// Overrides the budget entity RE charges this client's remote executions to, when `Some`.
+    /// CAS traffic is not affected.
+    pub fn with_budget_entity_override(self, budget_entity_override: Option<Arc<str>>) -> Self {
+        Self {
+            budget_entity_override,
+            ..self
+        }
+    }
+
     pub async fn get_session_id(&self) -> buck2_error::Result<String> {
         self.inner.get_session_id().await
     }
@@ -486,6 +497,7 @@ impl ManagedRemoteExecutionClient {
                 dependencies,
                 re_gang_workers,
                 self.use_case,
+                self.budget_entity_override.as_deref(),
                 identity,
                 manager,
                 skip_cache_read,

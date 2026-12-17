@@ -97,6 +97,7 @@ use buck2_execute::materialize::materializer::Materializer;
 use buck2_execute::materialize::materializer::SetMaterializer;
 use buck2_execute::re::client::RemoteExecutionClient;
 use buck2_execute::re::invocation_re_settings::InvocationReSettings;
+use buck2_execute::re::invocation_re_settings::RE_BUDGET_ENTITY_OVERRIDE_KEY;
 use buck2_execute::re::invocation_re_settings::RE_USE_CASE_OVERRIDE_KEY;
 use buck2_execute::re::invocation_re_settings::SetInvocationReSettings;
 use buck2_execute::re::invocation_re_settings::invocation_re_use_case;
@@ -1223,6 +1224,10 @@ impl DiceCommandUpdater<'_, '_> {
 
         let override_use_case =
             root_config.parse::<RemoteExecutorUseCase>(RE_USE_CASE_OVERRIDE_KEY)?;
+        let override_budget_entity = root_config
+            .get(RE_BUDGET_ENTITY_OVERRIDE_KEY)
+            .filter(|v| !v.is_empty())
+            .map(Arc::from);
         // Computed from the root config here rather than read through dice by whoever needs it:
         // the override key is one dice deliberately cannot see (`CONFIGS_INVISIBLE_TO_DICE`, so
         // that changing it does not invalidate dice state), and this is where it is visible.
@@ -1267,6 +1272,7 @@ impl DiceCommandUpdater<'_, '_> {
             self.materialize_failed_inputs,
             self.materialize_failed_outputs,
             override_use_case,
+            override_budget_entity,
             invocation_re_settings.use_case,
             self.cmd_ctx.base_context.daemon.memory_tracker.dupe(),
             self.cmd_ctx.base_context.repo().incremental_db_state.dupe(),

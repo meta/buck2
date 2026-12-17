@@ -28,6 +28,13 @@ pub const RE_USE_CASE_OVERRIDE_KEY: BuckconfigKeyRef<'static> = BuckconfigKeyRef
     property: "override_use_case",
 };
 
+/// When set and not empty, replaces the budget entity RE charges the command's remote executions
+/// to. CAS traffic is not affected.
+pub const RE_BUDGET_ENTITY_OVERRIDE_KEY: BuckconfigKeyRef<'static> = BuckconfigKeyRef {
+    section: "buck2_re_client",
+    property: "override_budget_entity",
+};
+
 /// How a buck2 invocation talks to the CAS on its own behalf, which is everything except an
 /// action's RE request and the uploads that feed it: those run under the action's executor
 /// configuration.

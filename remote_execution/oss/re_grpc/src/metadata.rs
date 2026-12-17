@@ -34,6 +34,12 @@ pub struct TClientContextMetadata {
 }
 
 #[derive(Clone, Default)]
+pub struct TQuotaPoolInfo {
+    pub budget_entity: String,
+    pub _dot_dot: (),
+}
+
+#[derive(Clone, Default)]
 pub struct RemoteExecutionMetadata {
     pub action_history_info: Option<ActionHistoryInfo>,
     pub buck_info: Option<BuckInfo>,
@@ -43,5 +49,7 @@ pub struct RemoteExecutionMetadata {
     pub respect_file_symlinks: Option<bool>,
     pub client_context: Option<TClientContextMetadata>,
     pub disable_cancel_on_disconnect: bool,
+    /// Ignored by this client.
+    pub quota_pool_info: TQuotaPoolInfo,
     pub _dot_dot: (),
 }

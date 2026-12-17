@@ -482,6 +482,7 @@ impl RemoteExecutionClient {
         dependencies: impl IntoIterator<Item = &'a RemoteExecutorDependency>,
         re_gang_workers: &[buck2_core::execution_types::executor_config::ReGangWorker],
         use_case: RemoteExecutorUseCase,
+        budget_entity_override: Option<&str>,
         identity: &ReActionIdentity<'_>,
         manager: &mut CommandExecutionManager,
         skip_cache_read: bool,
@@ -501,6 +502,7 @@ impl RemoteExecutionClient {
                 dependencies,
                 re_gang_workers,
                 use_case,
+                budget_entity_override,
                 identity,
                 manager,
                 skip_cache_read,
@@ -1764,6 +1766,7 @@ impl RemoteExecutionClientImpl {
         dependencies: impl IntoIterator<Item = &'a RemoteExecutorDependency>,
         re_gang_workers: &[buck2_core::execution_types::executor_config::ReGangWorker],
         use_case: RemoteExecutorUseCase,
+        budget_entity_override: Option<&str>,
         identity: &ReActionIdentity<'_>,
         manager: &mut CommandExecutionManager,
         skip_cache_read: bool,
@@ -1803,7 +1806,7 @@ impl RemoteExecutionClientImpl {
             .and_then(|misses| misses.get(&action_digest))
             .filter(|executed| !executed.load(std::sync::atomic::Ordering::Relaxed));
 
-        let metadata = RemoteExecutionMetadata {
+        let mut metadata = RemoteExecutionMetadata {
             platform: Some(re_platform(platform)),
             do_not_cache: skip_cache_write,
             buck_info: Some(BuckInfo {
@@ -1817,6 +1820,9 @@ impl RemoteExecutionClientImpl {
             disable_cancel_on_disconnect: !meta_internal_extra_params.cancel_on_client_disconnect,
             ..use_case.metadata(Some(identity))
         };
+        if let Some(budget_entity) = budget_entity_override {
+            metadata.quota_pool_info.budget_entity = budget_entity.to_owned();
+        }
 
         // Sketching takes tens of milliseconds of CPU for an action with many inputs. It stays
         // on this thread, like the other CPU work that runs on these: there are enough blocking

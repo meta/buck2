@@ -95,6 +95,7 @@ pub struct CommandExecutorFactory {
     cache_upload_permission_checker: Arc<ActionCacheUploadPermissionChecker>,
     fallback_tracker: Arc<FallbackTracker>,
     re_use_case_override: Option<RemoteExecutorUseCase>,
+    re_budget_entity_override: Option<Arc<str>>,
     /// What every executor handed out attributes its materializer-side CAS traffic to, whatever
     /// use case its RE work runs under: reading happens for the command, on the machine running
     /// it, while the RE request and the uploads that feed it belong to the action's executor
@@ -126,6 +127,7 @@ impl CommandExecutorFactory {
         materialize_failed_inputs: bool,
         materialize_failed_outputs: bool,
         re_use_case_override: Option<RemoteExecutorUseCase>,
+        re_budget_entity_override: Option<Arc<str>>,
         invocation_re_use_case: RemoteExecutorUseCase,
         memory_tracker: Option<MemoryTrackerHandle>,
         incremental_db_state: Arc<IncrementalDbState>,
@@ -157,6 +159,7 @@ impl CommandExecutorFactory {
             cache_upload_permission_checker,
             fallback_tracker: Arc::new(FallbackTracker::new()),
             re_use_case_override,
+            re_budget_entity_override,
             invocation_re_use_case,
             memory_tracker,
             incremental_db_state,
@@ -171,7 +174,10 @@ impl CommandExecutorFactory {
         use_case: RemoteExecutorUseCase,
     ) -> ManagedRemoteExecutionClient {
         let use_case = self.re_use_case_override.unwrap_or(use_case);
-        self.re_connection.get_client().with_use_case(use_case)
+        self.re_connection
+            .get_client()
+            .with_use_case(use_case)
+            .with_budget_entity_override(self.re_budget_entity_override.dupe())
     }
 }
 

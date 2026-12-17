@@ -756,7 +756,9 @@ def generate_abi_jars(
     additional_compiled_srcs: Artifact | None,
     is_building_android_binary: bool,
     class_abi_generator: Dependency,
-    final_jar: Artifact,
+    # Or the function that defines the library compile, given the source-only ABI: called once that
+    # ABI is defined, for a library compile that reads it.
+    final_jar: Artifact | typing.Callable,
     compiling_deps_tset: [JavaCompilingDepsTSet, None],
     source_only_abi_deps: list[Dependency],
     class_abi_jar: Artifact | None,
@@ -887,6 +889,10 @@ def generate_abi_jars(
                         additional_depth = additional_compiler_depth,
                     )
 
+    if isinstance(final_jar, typing.Callable):
+        final_jar = final_jar(source_only_abi)
+
+    if not additional_compiled_srcs:
         if abi_generation_mode == AbiGenerationMode("none"):
             classpath_abi = final_jar
 

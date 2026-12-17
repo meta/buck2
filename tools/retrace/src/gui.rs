@@ -70,6 +70,10 @@ pub struct Worker<T> {
     cancel: Arc<AtomicBool>,
 }
 
+/// What [`Worker::poll`] says of work whose thread ended and sent nothing, as a panic on it
+/// leaves it.
+pub struct Gone;
+
 impl<T> Worker<T> {
     /// A request for work that another thread does: what that thread sends its result
     /// with, the request to wait for the result with, and the flag that is set once nobody
@@ -87,8 +91,41 @@ impl<T> Worker<T> {
         )
     }
 
+    /// Starts `work` on a thread called `name`. The work is handed what to send its results
+    /// with, and the flag that is set once nobody waits for them any more.
+    pub fn spawn<F>(name: &str, work: F) -> std::io::Result<Self>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mpsc::Sender<T>, &AtomicBool) + Send + 'static,
+    {
+        let (tx, worker, cancel) = Self::channel();
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || work(&tx, &cancel))?;
+        Ok(worker)
+    }
+
     pub fn try_recv(&self) -> Result<T, mpsc::TryRecvError> {
         self.rx.try_recv()
+    }
+
+    /// What the work sent, once it has sent it, or that its thread is [`Gone`]. `None` while
+    /// the work is still under way: nothing else wakes the window when it ends, so the window
+    /// is asked to draw again after `again`.
+    pub fn poll(&self, ctx: &egui::Context, again: std::time::Duration) -> Option<Result<T, Gone>> {
+        match self.rx.try_recv() {
+            Ok(sent) => Some(Ok(sent)),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(Gone)),
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(again);
+                None
+            }
+        }
+    }
+
+    /// Asks the work to stop, and goes on waiting for what it still sends.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -625,10 +662,6 @@ pub struct Panels {
     pub glossary: bool,
 }
 
-/// Opens one Analysis-menu panel. Every menu entry carries its own
-/// opener, so an entry cannot be written for a panel that does not exist.
-type PanelOpener = fn(&mut Ready);
-
 /// One or more live overrides on the critical path. The walker keeps a
 /// stack of them rather than a single slot: two steps on the same chain
 /// each showing "saves 66s" do not save 132s together, so the only way
@@ -1001,29 +1034,22 @@ impl Ready {
         } else {
             match graph_path.or_else(|| graph::sibling_graph_path(&tr.path)) {
                 Some(gp) => {
-                    let (tx, rx, cancel) = Worker::channel();
-                    let started = std::thread::Builder::new()
-                        .name("retrace-graph".into())
-                        .spawn(move || {
-                            // the window can close while a worker is still running, so
-                            // a closed channel is an ordinary outcome and not an error
-                            let result = graph::load_graph_cancellable_with_workers_and_limit(
-                                &gp,
-                                &cancel,
-                                crate::parallelism::graph_workers(),
-                                max_input_bytes,
-                            );
-                            if let Ok(g) = &result {
-                                graph::dropped_line_notice(
-                                    &gp,
-                                    g.dropped_lines,
-                                    g.dropped_interior,
-                                );
-                            }
-                            drop(tx.send(result));
-                        });
+                    let started = Worker::spawn("retrace-graph", move |tx, cancel| {
+                        // the window can close while a worker is still running, so
+                        // a closed channel is an ordinary outcome and not an error
+                        let result = graph::load_graph_cancellable_with_workers_and_limit(
+                            &gp,
+                            cancel,
+                            crate::parallelism::graph_workers(),
+                            max_input_bytes,
+                        );
+                        if let Ok(g) = &result {
+                            graph::dropped_line_notice(&gp, g.dropped_lines, g.dropped_interior);
+                        }
+                        drop(tx.send(result));
+                    });
                     match started {
-                        Ok(_) => GState::Loading(rx),
+                        Ok(rx) => GState::Loading(rx),
                         Err(e) => GState::Failed(format!("cannot start graph worker: {e}")),
                     }
                 }
@@ -1354,13 +1380,10 @@ impl Ready {
             return;
         }
         let tr = self.tr.clone();
-        let (tx, worker, cancel) = Worker::channel();
-        match std::thread::Builder::new()
-            .name("retrace-digests".into())
-            .spawn(move || {
-                drop(tx.send(load_digest_index(&tr, &cancel)));
-            }) {
-            Ok(_) => self.digest_running = Some(worker),
+        match Worker::spawn("retrace-digests", move |tx, cancel| {
+            drop(tx.send(load_digest_index(&tr, cancel)));
+        }) {
+            Ok(worker) => self.digest_running = Some(worker),
             Err(e) => self.digest_error = Some(format!("cannot start digest index: {e}")),
         }
     }
@@ -1369,22 +1392,18 @@ impl Ready {
         let Some(worker) = &self.digest_running else {
             return;
         };
-        match worker.try_recv() {
+        let Some(done) = worker.poll(ctx, std::time::Duration::from_millis(100)) else {
+            return;
+        };
+        self.digest_running = None;
+        match done {
             Ok(Ok(index)) => {
                 self.digest_ix = Some(index);
-                self.digest_running = None;
                 self.apply_filter();
             }
-            Ok(Err(e)) => {
-                self.digest_error = Some(format!("cannot index digests: {e:#}"));
-                self.digest_running = None;
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
+            Ok(Err(e)) => self.digest_error = Some(format!("cannot index digests: {e:#}")),
+            Err(Gone) => {
                 self.digest_error = Some("digest index worker stopped; see stderr".into());
-                self.digest_running = None;
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100))
             }
         }
     }
@@ -1419,7 +1438,6 @@ impl Ready {
             return;
         }
         self.an_error = None;
-        let (tx, rx, cancel) = Worker::channel();
         let tr = self.tr.clone();
         let run_id = self.run_id.clone();
         let (g, bundle) = match &self.gstate {
@@ -1427,25 +1445,23 @@ impl Ready {
             _ => (None, None),
         };
         self.an_lacks_graph = g.is_none();
-        let started = std::thread::Builder::new()
-            .name("retrace-analysis".into())
-            .spawn(move || {
-                drop(
-                    tx.send(
-                        compute_analysis_cancellable(
-                            &tr,
-                            g.as_deref(),
-                            bundle.as_deref(),
-                            run_id.as_deref(),
-                            reports,
-                            &|| cancel.load(Ordering::Relaxed),
-                        )
-                        .map(Box::new),
-                    ),
-                );
-            });
+        let started = Worker::spawn("retrace-analysis", move |tx, cancel| {
+            drop(
+                tx.send(
+                    compute_analysis_cancellable(
+                        &tr,
+                        g.as_deref(),
+                        bundle.as_deref(),
+                        run_id.as_deref(),
+                        reports,
+                        &|| cancel.load(Ordering::Relaxed),
+                    )
+                    .map(Box::new),
+                ),
+            );
+        });
         match started {
-            Ok(_) => self.an_running = Some(rx),
+            Ok(rx) => self.an_running = Some(rx),
             Err(e) => self.an_error = Some(format!("cannot start analysis worker: {e}")),
         }
     }
@@ -1592,70 +1608,65 @@ impl Ready {
         } else {
             None
         };
-        let (tx, rx, cancel) = Worker::channel();
-        self.cp_sim_rx = Some(rx);
-        let started = std::thread::Builder::new()
-            .name("retrace-scenario".into())
-            .spawn(move || {
-                let canceled = || cancel.load(Ordering::Relaxed);
-                if canceled() {
-                    return;
-                }
-                let base = admission
-                    .as_ref()
-                    .map_or_else(|| b.dag.weight_us.clone(), |a| a.weights.clone());
-                let acts: Vec<(usize, i64)> = want.iter().map(|&(_, act, w)| (act, w)).collect();
-                let Some(sc) = sim::stack_overrides_cancellable(&b, base, &acts, &label, &canceled)
+        let started = Worker::spawn("retrace-scenario", move |tx, cancel| {
+            let canceled = || cancel.load(Ordering::Relaxed);
+            if canceled() {
+                return;
+            }
+            let base = admission
+                .as_ref()
+                .map_or_else(|| b.dag.weight_us.clone(), |a| a.weights.clone());
+            let acts: Vec<(usize, i64)> = want.iter().map(|&(_, act, w)| (act, w)).collect();
+            let Some(sc) = sim::stack_overrides_cancellable(&b, base, &acts, &label, &canceled)
+            else {
+                return;
+            };
+            let mut w = sc.w;
+            let s = sc.sim;
+            let w_us = s.path.iter().map(|&n| w[n as usize]).collect();
+            let path = s
+                .path
+                .iter()
+                .map(|&n| b.dag.act_of_node[n as usize] as usize)
+                .collect();
+            let cp_us = s.cp_us;
+            if tx
+                .send(CpSimMsg::View(CpSimView {
+                    act,
+                    label: s.label,
+                    base_cp_us: s.base_cp_us,
+                    cp_us,
+                    path,
+                    w_us,
+                }))
+                .is_err()
+            {
+                return;
+            }
+            // N more replays, one per row. That is what a marginal costs;
+            // they stream so the scenario's own numbers never wait on them.
+            for (g, &(k, _, _)) in sc.groups.iter().zip(&want) {
+                let Some(m) = sim::marginal_at_cancellable(&b.dag, &mut w, cp_us, g, &canceled)
                 else {
                     return;
                 };
-                let mut w = sc.w;
-                let s = sc.sim;
-                let w_us = s.path.iter().map(|&n| w[n as usize]).collect();
-                let path = s
-                    .path
-                    .iter()
-                    .map(|&n| b.dag.act_of_node[n as usize] as usize)
-                    .collect();
-                let cp_us = s.cp_us;
-                if tx
-                    .send(CpSimMsg::View(CpSimView {
-                        act,
-                        label: s.label,
-                        base_cp_us: s.base_cp_us,
-                        cp_us,
-                        path,
-                        w_us,
-                    }))
-                    .is_err()
-                {
+                if tx.send(CpSimMsg::Margin(k, m)).is_err() {
                     return;
                 }
-                // N more replays, one per row. That is what a marginal costs;
-                // they stream so the scenario's own numbers never wait on them.
-                for (g, &(k, _, _)) in sc.groups.iter().zip(&want) {
-                    let Some(m) = sim::marginal_at_cancellable(&b.dag, &mut w, cp_us, g, &canceled)
-                    else {
-                        return;
-                    };
-                    if tx.send(CpSimMsg::Margin(k, m)).is_err() {
-                        return;
-                    }
-                }
-                if let Some(k) = free_row {
-                    let g = sim::whole_graph_group(&b.dag.weight_us, &w, &sc.edits);
-                    let Some(m) =
-                        sim::marginal_at_cancellable(&b.dag, &mut w, cp_us, &g, &canceled)
-                    else {
-                        return;
-                    };
-                    drop(tx.send(CpSimMsg::Margin(k, m)));
-                }
-                tx.send(CpSimMsg::Complete).ok();
-            });
-        if let Err(e) = started {
-            self.cp_sim_rx = None;
-            self.cp_sim_error = Some(format!("cannot start scenario worker: {e}"));
+            }
+            if let Some(k) = free_row {
+                let g = sim::whole_graph_group(&b.dag.weight_us, &w, &sc.edits);
+                let Some(m) = sim::marginal_at_cancellable(&b.dag, &mut w, cp_us, &g, &canceled)
+                else {
+                    return;
+                };
+                drop(tx.send(CpSimMsg::Margin(k, m)));
+            }
+            tx.send(CpSimMsg::Complete).ok();
+        });
+        match started {
+            Ok(rx) => self.cp_sim_rx = Some(rx),
+            Err(e) => self.cp_sim_error = Some(format!("cannot start scenario worker: {e}")),
         }
     }
 
@@ -1706,14 +1717,12 @@ impl Ready {
             self.cp_savings_combined = combined_top_savings(&b, &self.cp_savings);
             return;
         }
-        let (tx, rx, cancel) = Worker::channel();
-        self.cp_savings_rx = Some(rx);
-        let started = std::thread::Builder::new()
-            .name("retrace-cp-savings".into())
-            .spawn(move || send_step_savings(&b, &tx, &|| cancel.load(Ordering::Relaxed)));
-        if let Err(e) = started {
-            self.cp_savings_rx = None;
-            self.cp_savings_error = Some(format!("cannot start savings worker: {e}"));
+        let started = Worker::spawn("retrace-cp-savings", move |tx, cancel| {
+            send_step_savings(&b, tx, &|| cancel.load(Ordering::Relaxed))
+        });
+        match started {
+            Ok(rx) => self.cp_savings_rx = Some(rx),
+            Err(e) => self.cp_savings_error = Some(format!("cannot start savings worker: {e}")),
         }
     }
 
@@ -1743,26 +1752,23 @@ impl Ready {
                                 return;
                             }
                             let g = Arc::new(g);
-                            let (tx, rx2, cancel) = Worker::channel();
                             let tr = self.tr.clone();
                             let g2 = g.clone();
                             let run_id = self.run_id.clone();
-                            let started = std::thread::Builder::new()
-                                .name("retrace-stitch".into())
-                                .spawn(move || {
-                                    let Ok(d) = dag::build_full_cancellable(
-                                        &tr,
-                                        &g2,
-                                        run_id.as_deref(),
-                                        &cancel,
-                                    ) else {
-                                        return;
-                                    };
-                                    let d = d.map(|(b, st)| (Arc::new(b), st));
-                                    drop(tx.send((g2, d)));
-                                });
+                            let started = Worker::spawn("retrace-stitch", move |tx, cancel| {
+                                let Ok(d) = dag::build_full_cancellable(
+                                    &tr,
+                                    &g2,
+                                    run_id.as_deref(),
+                                    cancel,
+                                ) else {
+                                    return;
+                                };
+                                let d = d.map(|(b, st)| (Arc::new(b), st));
+                                drop(tx.send((g2, d)));
+                            });
                             match started {
-                                Ok(_) => self.gstate = GState::Building(rx2),
+                                Ok(rx2) => self.gstate = GState::Building(rx2),
                                 Err(e) => {
                                     self.reject_graph(format!("cannot start stitch worker: {e}"))
                                 }
@@ -2038,7 +2044,6 @@ fn spawn_load(
     + Send
     + 'static,
 ) -> State {
-    let (tx, rx, cancel) = Worker::channel();
     let label = request.source.label();
     let run_sel = request.run_sel.clone();
     let graph_path = request.graph.clone();
@@ -2052,16 +2057,14 @@ fn spawn_load(
         open::Request::Ingest(..)
     )));
     let phase = converting.clone();
-    let started = std::thread::Builder::new()
-        .name("retrace-open".into())
-        .spawn(move || {
-            let result = loader(request, &cancel, &phase);
-            if !cancel.load(Ordering::Relaxed) {
-                drop(tx.send(result));
-            }
-        });
+    let started = Worker::spawn("retrace-open", move |tx, cancel| {
+        let result = loader(request, cancel, &phase);
+        if !cancel.load(Ordering::Relaxed) {
+            drop(tx.send(result));
+        }
+    });
     match started {
-        Ok(_) => State::Loading {
+        Ok(rx) => State::Loading {
             rx,
             since: Instant::now(),
             path: label,
@@ -2487,21 +2490,20 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     }
     app.poll_graph();
     reported_path::give_way(app, ctx);
-    app.cascade.poll();
-    if app.cascade.is_running() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
-    }
+    app.cascade.poll(ctx);
     if matches!(app.gstate, GState::Loading(_) | GState::Building(_)) {
         ctx.request_repaint_after(std::time::Duration::from_millis(120));
     }
-    if let Some(rx) = &app.an_running {
-        match rx.try_recv() {
+    if let Some(rx) = &app.an_running
+        && let Some(done) = rx.poll(ctx, std::time::Duration::from_millis(100))
+    {
+        app.an_running = None;
+        match done {
             Ok(Ok(mut an)) => {
                 if let Some(previous) = app.an.as_deref_mut() {
                     an.retain_completed_reports(previous);
                 }
                 app.an = Some(an);
-                app.an_running = None;
                 // A panel opened while this worker ran may need another
                 // report. Preserve completed reports and launch only that gap.
                 app.ensure_analysis();
@@ -2509,76 +2511,52 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
                     app.respawn_cp_sim();
                 }
             }
-            Ok(Err(e)) => {
-                app.an_error = Some(format!("{e:#}"));
-                app.an_running = None;
-            }
+            Ok(Err(e)) => app.an_error = Some(format!("{e:#}")),
             // a worker that panicked drops its sender without a send;
             // swallowing that would leave every panel spinning forever
             // behind a busy repaint loop
-            Err(mpsc::TryRecvError::Disconnected) => {
+            Err(Gone) => {
                 app.an_error = Some("the analysis worker panicked; see stderr".to_owned());
-                app.an_running = None;
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
     }
-    if let Some(rx) = &app.cp_sim_rx {
-        loop {
-            match rx.try_recv() {
-                Ok(CpSimMsg::View(sim)) => app.cp_sim = Some(sim),
-                // the worker addresses rows by position and the receiver
-                // is replaced on every mutation, so a margin can only
-                // belong to the list that is on screen
-                Ok(CpSimMsg::Margin(k, m)) => {
-                    if let Some(slot) = app.cp_margins.get_mut(k) {
-                        *slot = Some(m);
-                    }
+    while let Some(rx) = &app.cp_sim_rx
+        && let Some(sent) = rx.poll(ctx, std::time::Duration::from_millis(100))
+    {
+        match sent {
+            Ok(CpSimMsg::View(sim)) => app.cp_sim = Some(sim),
+            // the worker addresses rows by position and the receiver
+            // is replaced on every mutation, so a margin can only
+            // belong to the list that is on screen
+            Ok(CpSimMsg::Margin(k, m)) => {
+                if let Some(slot) = app.cp_margins.get_mut(k) {
+                    *slot = Some(m);
                 }
-                Ok(CpSimMsg::Complete) => {
-                    app.cp_sim_rx = None;
-                    break;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    app.cp_sim_error = Some(
-                        "Scenario worker stopped before all results completed; see stderr.".into(),
-                    );
-                    app.cp_sim_rx = None;
-                    break;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
-                    break;
-                }
+            }
+            Ok(CpSimMsg::Complete) => app.cp_sim_rx = None,
+            Err(Gone) => {
+                app.cp_sim_error = Some(
+                    "Scenario worker stopped before all results completed; see stderr.".into(),
+                );
+                app.cp_sim_rx = None;
             }
         }
     }
-    if let Some(rx) = &app.cp_savings_rx {
-        loop {
-            match rx.try_recv() {
-                Ok(CpSavingsMsg::One(act, save)) => {
-                    app.cp_savings.insert(act, save);
-                }
-                Ok(CpSavingsMsg::Combined(sum, together)) => {
-                    app.cp_savings_combined = Some((sum, together));
-                }
-                Ok(CpSavingsMsg::Complete) => {
-                    app.cp_savings_rx = None;
-                    break;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    app.cp_savings_error = Some(
-                        "Savings worker stopped before all results completed; see stderr.".into(),
-                    );
-                    app.cp_savings_rx = None;
-                    break;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(150));
-                    break;
-                }
+    while let Some(rx) = &app.cp_savings_rx
+        && let Some(sent) = rx.poll(ctx, std::time::Duration::from_millis(150))
+    {
+        match sent {
+            Ok(CpSavingsMsg::One(act, save)) => {
+                app.cp_savings.insert(act, save);
+            }
+            Ok(CpSavingsMsg::Combined(sum, together)) => {
+                app.cp_savings_combined = Some((sum, together));
+            }
+            Ok(CpSavingsMsg::Complete) => app.cp_savings_rx = None,
+            Err(Gone) => {
+                app.cp_savings_error =
+                    Some("Savings worker stopped before all results completed; see stderr.".into());
+                app.cp_savings_rx = None;
             }
         }
     }
@@ -2734,8 +2712,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                     return;
                 }
                 if ui.button("Build Overview").clicked() {
-                    app.panels.overview = true;
-                    popup_raise(ctx, "Build overview");
+                    panels::OVERVIEW.open(app, ctx);
                     app.ensure_analysis();
                     ui.close();
                 }
@@ -2748,33 +2725,15 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                     ui.close();
                 }
                 ui.separator();
-                let analyses: [(&str, PanelOpener); 9] = [
-                    ("Build breakdown by type", |r| r.panels.breakdown = true),
-                    ("Busiest categories", |r| r.panels.rule_sites = true),
-                    ("Exec-peer percentiles", |r| r.panels.peers = true),
-                    ("Top memory (peak RSS)", |r| r.panels.top_mem = true),
-                    ("What-if: CP-replay scenarios", |r| {
-                        r.panels.whatif = true;
-                    }),
-                    ("Ranked findings", |r| {
-                        r.panels.findings = true;
-                    }),
-                    ("Blast radius (recorded descendant cost)", |r| {
-                        r.panels.blast = true;
-                    }),
-                    ("Upload breakdown (inputs lane)", |r| r.panels.upload = true),
-                    ("Unaccounted time (stall audit)", |r| r.panels.stall = true),
-                ];
-                for (label, open) in analyses {
-                    if ui.button(label).clicked() {
-                        open(app);
-                        popup_raise(ctx, label);
+                for panel in panels::ANALYSES {
+                    if ui.button(panel.title).clicked() {
+                        panel.open(app, ctx);
                         app.ensure_analysis();
                         ui.close();
                     }
                 }
                 ui.separator();
-                if ui.button("Longest actions").clicked() {
+                if ui.button(panels::LONGEST.title).clicked() {
                     if app.longest.is_empty() {
                         let mut idx: Vec<usize> = (0..app.tr.acts.len())
                             .filter(|&i| {
@@ -2794,19 +2753,15 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                             .collect();
                         app.longest = idx;
                     }
-                    app.panels.longest = true;
-                    popup_raise(ctx, "Longest actions");
+                    panels::LONGEST.open(app, ctx);
                     ui.close();
                 }
+                let entry = format!("{} ({})", panels::FAILED.title, app.failed_list.len());
                 if ui
-                    .add_enabled(
-                        !app.failed_list.is_empty(),
-                        egui::Button::new(format!("Failed actions ({})", app.failed_list.len())),
-                    )
+                    .add_enabled(!app.failed_list.is_empty(), egui::Button::new(entry))
                     .clicked()
                 {
-                    app.panels.failed = true;
-                    popup_raise(ctx, "Failed actions");
+                    panels::FAILED.open(app, ctx);
                     ui.close();
                 }
                 {
@@ -2816,12 +2771,9 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                         .and_then(|a| a.retries.as_ref())
                         .map(|(c, _)| c.actions)
                         .unwrap_or(0);
-                    if ui
-                        .add_enabled(n > 0, egui::Button::new(format!("Retried actions ({n})")))
-                        .clicked()
-                    {
-                        app.panels.retried = true;
-                        popup_raise(ctx, "Retried actions");
+                    let entry = format!("{} ({n})", panels::RETRIED.title);
+                    if ui.add_enabled(n > 0, egui::Button::new(entry)).clicked() {
+                        panels::RETRIED.open(app, ctx);
                         ui.close();
                     }
                 }
@@ -2835,7 +2787,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                     if ui
                         .add_enabled(
                             n > 0,
-                            egui::Button::new(format!("Cancelled attempts ({n})")),
+                            egui::Button::new(format!("{} ({n})", panels::CANCELLED.title)),
                         )
                         .on_hover_text(
                             "Actions where buck2 raced a local and a remote attempt and \
@@ -2843,8 +2795,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                         )
                         .clicked()
                     {
-                        app.panels.cancelled = true;
-                        popup_raise(ctx, "Cancelled attempts");
+                        panels::CANCELLED.open(app, ctx);
                         ui.close();
                     }
                 }
@@ -3073,8 +3024,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                     .on_hover_text("click for capture health detail")
                     .clicked()
                 {
-                    app.panels.health = true;
-                    popup_raise(ctx, "Capture health");
+                    panels::HEALTH.open(app, ctx);
                     app.ensure_analysis();
                 }
             }
@@ -3147,31 +3097,6 @@ fn title(capture: Option<&str>) -> String {
         Some(capture) => format!("retrace \u{2014} {capture}"),
         None => "retrace".to_owned(),
     }
-}
-
-/// The GUI entry point: spawn the parse on a worker thread so the
-/// window opens instantly, then hand the channel to eframe. This is the
-/// only code in the crate that opens a window.
-pub fn run(path: String, run_sel: Option<String>, opts: &parse::LoadOpts) -> anyhow::Result<()> {
-    run_with_graph(path, run_sel, opts, None, None, false)
-}
-
-pub fn run_with_graph(
-    path: String,
-    run_sel: Option<String>,
-    opts: &parse::LoadOpts,
-    graph_path: Option<String>,
-    ingest_out: Option<std::path::PathBuf>,
-    ingest_phases: bool,
-) -> anyhow::Result<()> {
-    run_request(
-        Some(open::Request::Trace(path.into())),
-        run_sel,
-        opts,
-        graph_path,
-        ingest_out,
-        ingest_phases,
-    )
 }
 
 /// Open the window on an unresolved CLI source without blocking on ingestion, or on the empty
@@ -3955,6 +3880,50 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_panel_sets_its_flag_and_brings_its_popup_to_the_front() {
+        let mut app = one_bar_app(10);
+        let ctx = egui::Context::default();
+        panels::HEALTH.open(&mut app, &ctx);
+        assert!(app.panels.health);
+        let popup = egui::ViewportId::from_hash_of(("popup", "Capture health", 0u64));
+        let asked = ctx.viewport_for(popup, |popup| popup.commands.clone());
+        assert_eq!(asked, [egui::ViewportCommand::Focus]);
+    }
+
+    #[test]
+    fn a_worker_is_polled_until_it_has_sent_or_its_thread_is_gone() {
+        let ctx = egui::Context::default();
+        let woken = Arc::new(AtomicBool::new(false));
+        let wakes = woken.clone();
+        ctx.set_request_repaint_callback(move |_| wakes.store(true, Ordering::Relaxed));
+        let again = std::time::Duration::from_millis(100);
+        let (go, held) = mpsc::channel::<()>();
+        let worker = Worker::spawn("retrace-test-worker", move |tx, _| {
+            held.recv().unwrap();
+            drop(tx.send(std::thread::current().name().map(str::to_owned)));
+        })
+        .unwrap();
+        assert!(worker.poll(&ctx, again).is_none(), "the work is under way");
+        assert!(
+            woken.load(Ordering::Relaxed),
+            "nothing else wakes the window when the work ends"
+        );
+
+        go.send(()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        let mut polled = Vec::new();
+        while polled.len() < 2 {
+            polled.extend(worker.poll(&ctx, again));
+            assert!(Instant::now() < deadline, "the worker did not end");
+            std::thread::yield_now();
+        }
+        let [Ok(Some(name)), Err(Gone)] = polled.as_slice() else {
+            panic!("a worker sends what it has, and then its thread is gone")
+        };
+        assert_eq!(name, "retrace-test-worker");
+    }
+
+    #[test]
     fn graph_pairing_is_checked_before_gui_stitching_for_action_only_traces() {
         let (tp, gp) = (
             crate::testdata("review-trace.json"),
@@ -4045,7 +4014,7 @@ mod tests {
 
     use super::*;
 
-    fn one_bar_app(dur: i64) -> Ready {
+    pub(super) fn one_bar_app(dur: i64) -> Ready {
         let path = crate::temp_path(&format!("fit-{dur}.json"));
         std::fs::write(
             &path,

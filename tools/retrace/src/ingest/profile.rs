@@ -22,6 +22,7 @@ use buck2_event_log::stream_value::StreamValue;
 
 use super::compact::InstantKind;
 use super::compact::instant_kind;
+use super::scan::configured_label;
 use crate::command_profile::BuckCriticalPath;
 use crate::command_profile::CommandProfile;
 use crate::command_profile::CriticalPathEntry;
@@ -882,14 +883,6 @@ fn command_kind(command: &buck2_data::CommandStart) -> Option<&'static str> {
     })
 }
 
-fn configured(label: &buck2_data::ConfiguredTargetLabel) -> String {
-    label
-        .label
-        .as_ref()
-        .map(|l| format!("{}:{}", l.package, l.name))
-        .unwrap_or_default()
-}
-
 fn start_label(data: &buck2_data::span_start_event::Data) -> Option<String> {
     use buck2_data::span_start_event::Data;
     match data {
@@ -900,7 +893,7 @@ fn start_label(data: &buck2_data::span_start_event::Data) -> Option<String> {
             p.rule,
             super::scan::analysis_detail(p.target.clone())
         )),
-        Data::AnalysisResolveQueries(p) => p.standard_target.as_ref().map(configured),
+        Data::AnalysisResolveQueries(p) => p.standard_target.as_ref().map(configured_label),
         Data::Materialization(p) => p.action_digest.clone(),
         Data::InstallEventInfo(p) => Some(format!("{} {}", p.artifact_name, p.file_path)),
         Data::ConnectToInstaller(p) => Some(format!("localhost:{}", p.tcp_port)),
@@ -917,7 +910,7 @@ fn cp_label(entry: &buck2_data::CriticalPathEntry2) -> (&'static str, String) {
             "Analysis",
             match &p.target {
                 Some(buck2_data::critical_path_entry2::analysis::Target::StandardTarget(t)) => {
-                    configured(t)
+                    configured_label(t)
                 }
                 None => String::new(),
             },
@@ -955,7 +948,10 @@ fn cp_label(entry: &buck2_data::CriticalPathEntry2) -> (&'static str, String) {
         Some(Entry::PageIn(p)) => ("PageIn", p.key_type.clone()),
         Some(Entry::Install(p)) => (
             "Install",
-            p.target_labels.first().map(configured).unwrap_or_default(),
+            p.target_labels
+                .first()
+                .map(configured_label)
+                .unwrap_or_default(),
         ),
         None => ("Unknown", String::new()),
     }
@@ -968,6 +964,8 @@ mod tests {
     use buck2_data::span_start_event::Data as Start;
 
     use super::*;
+    use crate::ingest::testlog;
+    use crate::ingest::testlog::dur as duration;
 
     #[test]
     fn command_results_preserve_failure_and_bound_diagnostics() {
@@ -1067,13 +1065,6 @@ mod tests {
         }
     }
 
-    fn duration(us: i64) -> prost_types::Duration {
-        prost_types::Duration {
-            seconds: us / 1_000_000,
-            nanos: (us % 1_000_000) as i32 * 1_000,
-        }
-    }
-
     fn event(sid: u64, us: i64, data: Data) -> buck2_data::BuckEvent {
         buck2_data::BuckEvent {
             span_id: sid,
@@ -1087,11 +1078,7 @@ mod tests {
     }
 
     fn start(sid: u64, us: i64, data: Start) -> buck2_data::BuckEvent {
-        event(
-            sid,
-            us,
-            Data::SpanStart(buck2_data::SpanStartEvent { data: Some(data) }),
-        )
+        event(sid, us, testlog::span_start(data))
     }
 
     fn end(sid: u64, us: i64, dur: Option<i64>, data: End) -> buck2_data::BuckEvent {
@@ -1216,7 +1203,7 @@ mod tests {
             Entry::PageIn(Default::default()),
             Entry::AnalysisQuery(buck2_data::critical_path_entry2::AnalysisQuery {
                 query: "deps(:t)".to_owned(),
-                configuration: None,
+                ..Default::default()
             }),
         ];
         let mut c = Collector::new(Some(1_000), "run".to_owned());
@@ -1622,11 +1609,8 @@ mod tests {
                 assert_eq!(p.phases[0].rejected_intervals, 2);
                 assert_eq!(p.phases[0].unmatched_ends, 2);
                 assert!(!p.phases[0].union_complete);
-                if let Some(expected) = &expected {
-                    assert_eq!(&p, expected);
-                } else {
-                    expected = Some(p);
-                }
+                let which = format!("compact={compact}, phases={phases}");
+                testlog::assert_same(&mut expected, p, &which);
             }
         }
     }

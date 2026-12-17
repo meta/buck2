@@ -36,7 +36,8 @@ use crate::types::F_NOT_RECIPE;
 use crate::types::Trace;
 use crate::types::fmt_us;
 
-fn flash_color() -> egui::Color32 {
+/// Marks what is selected: an action's bar, and a step of the critical path.
+pub fn flash_color() -> egui::Color32 {
     config::ui_color(config::UI_FLASH)
 }
 
@@ -84,12 +85,6 @@ struct BarLabel {
 struct WantLight(HashMap<usize, Vec<egui::Rangef>>);
 
 impl WantLight {
-    /// Whether a name over `colour` is to be in the light ink.
-    fn on(colour: egui::Color32) -> bool {
-        config::readable_on(colour, colors::BAR_NAME, colors::BAR_NAME_LIGHT)
-            == colors::BAR_NAME_LIGHT
-    }
-
     /// Notes that `stretch` of row `row` is painted in a colour that wants the light ink.
     fn painted(&mut self, row: usize, stretch: egui::Rangef) {
         self.0.entry(row).or_default().push(stretch);
@@ -216,12 +211,6 @@ pub const DEFAULT_CANVAS_H: f32 = 800.0;
 /// file's `row_height` is held to the same pair.
 pub const ROW_H_MIN: f32 = config::ROW_HEIGHT_MIN;
 pub const ROW_H_MAX: f32 = config::ROW_HEIGHT_MAX;
-
-/// Configured color for a valid `detail::STAGES` index. Execution returns
-/// `None` in the built-in palette, where it uses the action's own class color.
-pub fn stage_color(i: usize) -> Option<egui::Color32> {
-    config::stage_color(i)
-}
 
 /// Counter allocation in `detail::STAGE_ORDER`, not chronological intervals.
 /// `None` means no usable stage counters; explicitly recorded zero is retained.
@@ -976,8 +965,8 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
             let mut want_light = WantLight::default();
             // which colour of a bar wants the light ink: worked out once, not for every bar
             let light_class: [bool; config::CLASS_N] =
-                std::array::from_fn(|class| WantLight::on(config::class_color(class)));
-            let light_failed = WantLight::on(fail_color());
+                std::array::from_fn(|class| !config::is_light(config::class_color(class)));
+            let light_failed = !config::is_light(fail_color());
             // idx, x0, x1, y, base color (the exec segment's own color), row, and whether
             // that colour wants the light ink
             let mut wide: Vec<(usize, f32, f32, f32, egui::Color32, usize, bool)> = Vec::new();
@@ -1439,6 +1428,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::gui::tests::one_bar_app;
     use crate::parse;
 
     /// A name runs on past the end of its bar. What it is to be read on is kept by row, so
@@ -1448,9 +1438,9 @@ mod tests {
         let r = egui::Rangef::new;
         let blue = egui::Color32::from_rgb(0x00, 0x72, 0xb2);
         let pale = egui::Color32::from_rgb(0xcc, 0x79, 0xa7);
-        assert!(WantLight::on(blue));
-        assert!(!WantLight::on(pale));
-        assert!(!WantLight::on(colors::PLOT));
+        assert!(!config::is_light(blue));
+        assert!(config::is_light(pale));
+        assert!(config::is_light(colors::PLOT));
         let mut want_light = WantLight::default();
         // row 3: a pale bar from 100 to 160, which is not noted, and then two blue bars end
         // to end
@@ -1615,21 +1605,6 @@ mod tests {
             1
         );
         assert_eq!(app.hist, vec![0]);
-    }
-
-    fn one_bar_app(dur: i64) -> Ready {
-        let p = crate::temp_path(&format!("axis-{dur}.json"));
-        std::fs::write(
-            &p,
-            format!(
-                "[\n{{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a\",\
-                 \"ts\":0,\"dur\":{dur}}},\n"
-            ),
-        )
-        .unwrap();
-        let tr = parse::parse(p.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&p).ok();
-        Ready::new(tr, None)
     }
 
     fn wheel_event(

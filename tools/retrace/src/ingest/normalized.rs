@@ -730,6 +730,7 @@ impl Record {
 
 #[cfg(test)]
 mod tests {
+    use super::super::scan::reference_action;
     use super::*;
 
     #[test]
@@ -957,23 +958,17 @@ mod tests {
     }
 
     fn verify_start(start: buck2_data::ActionExecutionStart) {
-        let reference = super::super::action_projection::project_action(
-            17,
-            10,
-            20,
-            start.clone(),
-            Box::default(),
-        );
+        let (reference, cfg, category) = reference_action(17, 10, 20, &start, &Default::default());
         let normalized = project_start(17, 999, 10, start);
-        assert_eq!(normalized.cfg, reference.cfg);
-        assert_eq!(normalized.category, reference.category);
+        assert_eq!(normalized.cfg, cfg);
+        assert_eq!(normalized.category, category);
         let record = Record::Start(Box::new(normalized));
         record.heap_bytes(super::super::HeapMode::Verify);
         let Record::Start(start) = record else {
             unreachable!()
         };
         let actual = project_end(17, 20, Box::default()).into_action(*start, 0, 0);
-        assert_eq!(actual, reference.record);
+        assert_eq!(actual, reference);
     }
 
     #[test]
@@ -1029,13 +1024,7 @@ mod tests {
                 let bytes = raw.encode_to_vec();
                 let decoded =
                     Box::new(buck2_data::ActionExecutionEnd::decode(bytes.as_slice()).unwrap());
-                let reference = super::super::action_projection::project_action(
-                    8,
-                    3,
-                    7,
-                    Default::default(),
-                    decoded.clone(),
-                );
+                let (reference, ..) = reference_action(8, 3, 7, &Default::default(), &decoded);
                 let record = Record::End(Box::new(project_end(8, 7, decoded)));
                 record.heap_bytes(super::super::HeapMode::Verify);
                 let Record::End(end) = record else {
@@ -1044,7 +1033,7 @@ mod tests {
                 let action = end.into_action(project_start(8, 0, 3, Default::default()), 0, 0);
                 assert_eq!(action.cache_upload_result, cache);
                 assert_eq!(action.dep_file_cache_upload_result, dep_file);
-                assert_eq!(action, reference.record);
+                assert_eq!(action, reference);
             }
         }
     }
@@ -1099,13 +1088,7 @@ mod tests {
             }),
             ..Default::default()
         });
-        let reference = super::super::action_projection::project_action(
-            8,
-            3,
-            -2,
-            Default::default(),
-            end.clone(),
-        );
+        let (reference, ..) = reference_action(8, 3, -2, &Default::default(), &end);
         let projected = project_end(8, -2, end);
         let command = projected
             .reports
@@ -1126,7 +1109,7 @@ mod tests {
             unreachable!()
         };
         let action = end.into_action(project_start(8, 0, 3, Default::default()), 0, 0);
-        assert_eq!(action, reference.record);
+        assert_eq!(action, reference);
         assert_eq!(
             (
                 action.prepare_us,
@@ -1253,20 +1236,14 @@ mod tests {
                     ],
                     ..Default::default()
                 });
-                let reference = super::super::action_projection::project_action(
-                    3,
-                    5,
-                    7,
-                    Default::default(),
-                    end.clone(),
-                );
+                let (reference, ..) = reference_action(3, 5, 7, &Default::default(), &end);
                 let projected = Record::End(Box::new(project_end(3, 7, end)));
                 projected.heap_bytes(super::super::HeapMode::Verify);
                 let Record::End(end) = projected else {
                     unreachable!()
                 };
                 let action = end.into_action(project_start(3, 0, 5, Default::default()), 0, 0);
-                assert_eq!(action, reference.record);
+                assert_eq!(action, reference);
                 if retried {
                     assert_eq!(
                         (action.last.attempts, action.last.final_queue_us),

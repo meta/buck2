@@ -468,10 +468,7 @@ mod execution_tests {
             let again = [records[start_at].clone(), records[end_at].clone()];
             records.splice(end_at + 1..end_at + 1, again);
         });
-        let scan = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
+        let scan = crate::ingest::testlog::runtime()
             .block_on(crate::ingest::scan::scan(
                 &crate::ingest::infer(&log).unwrap(),
             ))
@@ -642,10 +639,7 @@ mod execution_tests {
             let path = crate::ingest::testlog::cache_stage_log(&dir, timings);
             let compressed = crate::ingest::testlog::zstd_copy(&path, true);
             let log = crate::ingest::infer(&compressed).unwrap();
-            let scan = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
+            let scan = crate::ingest::testlog::runtime()
                 .block_on(crate::ingest::scan::scan(&log))
                 .unwrap();
             let args = fixture_args(&scan);
@@ -680,10 +674,7 @@ mod execution_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = crate::ingest::testlog::local_cache_stage_log(&dir);
         let log = crate::ingest::infer(&path).unwrap();
-        let scan = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
+        let scan = crate::ingest::testlog::runtime()
             .block_on(crate::ingest::scan::scan(&log))
             .unwrap();
         let args = fixture_args(&scan);
@@ -710,7 +701,7 @@ mod execution_tests {
                 outcome: 0,
                 persisted_probe_us: Some(u64::MAX),
                 persisted_fetch_us: Some(0),
-                persisted_fetches: None,
+                ..Default::default()
             },
         )));
         let detail = local_cache_diagnostics(&[invalid]).unwrap();
@@ -1165,10 +1156,7 @@ mod execution_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = crate::ingest::testlog::wait_state_log(&dir, case);
         let log = crate::ingest::infer(&path).unwrap();
-        let scan = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
+        let scan = crate::ingest::testlog::runtime()
             .block_on(crate::ingest::scan::scan(&log))
             .unwrap();
         (scan, dir)
@@ -4594,10 +4582,7 @@ mod parallel_emit_tests {
         let log =
             crate::ingest::infer(&crate::ingest::testlog::demo_log(&dir, Some(1), true, true))
                 .expect("fixture path should be recognized");
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("should create ingestion runtime");
+        let runtime = crate::ingest::testlog::runtime();
         // Test both an oversized individual u64 and overflow only in the sum.
         for sizes in [[u64::MAX, 1], [i64::MAX as u64 / 2 + 1; 2]] {
             let mut scan = runtime
@@ -4844,24 +4829,7 @@ mod parallel_emit_tests {
 
     #[test]
     fn writer_and_renderer_failures_disconnect_bounded_workers() {
-        struct FailAfter {
-            remaining: usize,
-            bytes: Vec<u8>,
-        }
-        impl std::io::Write for FailAfter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                if self.remaining == 0 {
-                    return Err(std::io::Error::other("test write failure"));
-                }
-                let n = self.remaining.min(bytes.len());
-                self.bytes.extend_from_slice(&bytes[..n]);
-                self.remaining -= n;
-                Ok(n)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
+        use crate::ingest::testlog::FailAfter;
         let values: Vec<_> = (0..80).map(|i| json!({"index": i})).collect();
         let expected = serial_rows(&values);
         for limit in [0, 1, 20, expected.len() - 1] {
@@ -4922,10 +4890,7 @@ mod parallel_emit_tests {
         let log =
             crate::ingest::infer(&crate::ingest::testlog::demo_log(&dir, Some(1), true, true))
                 .unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = crate::ingest::testlog::runtime();
         for phases in [false, true] {
             let mut expected = None;
             for (trace_workers, graph_workers) in [(0, 0), (1, 1), (4, 4), (8, 4)] {
@@ -4948,14 +4913,9 @@ mod parallel_emit_tests {
                     std::fs::read(&trace.write_to).unwrap(),
                     std::fs::read(&graph.write_to).unwrap(),
                 );
-                if let Some(expected) = &expected {
-                    assert_eq!(
-                        &actual, expected,
-                        "trace={trace_workers}, graph={graph_workers}, phases={phases}"
-                    );
-                } else {
-                    expected = Some(actual);
-                }
+                let which =
+                    format!("trace={trace_workers}, graph={graph_workers}, phases={phases}");
+                crate::ingest::testlog::assert_same(&mut expected, actual, &which);
             }
         }
     }
@@ -4970,10 +4930,7 @@ mod parallel_emit_tests {
             crate::ingest::testlog::WaitStateCase::LocalWinner { download_end: true },
         );
         let log = crate::ingest::infer(&path).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = crate::ingest::testlog::runtime();
         let render = |parallel| {
             let mut scan = runtime.block_on(crate::ingest::scan::scan(&log)).unwrap();
             scan.phases.clear();
@@ -5160,27 +5117,18 @@ mod shared_graph_cache_tests {
 
     #[test]
     fn shared_graph_cache_keeps_checked_ranges_and_writer_errors() {
-        struct Fail;
-        impl std::io::Write for Fail {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("shared cache write failure"))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
         let rows = vec![(0, vec![0], false)];
         let mut cache = GraphNameCache::new(128, 1).unwrap();
         populate_graph_name_cache(&mut cache, &rows, &|_| "name").unwrap();
         let error = write_parallel_graph_rows_with_cache(
-            &mut Fail,
+            &mut crate::ingest::testlog::FailAfter::default(),
             &rows,
             options(2, 64),
             &|_| panic!("cached name must not need the fallback"),
             &cache,
         )
         .unwrap_err();
-        assert!(error.to_string().contains("shared cache write failure"));
+        assert!(error.to_string().contains("test write failure"));
         cache.index[0].offset = u32::MAX;
         assert!(cache.encoded_name(0).is_err());
         assert!(
@@ -5618,24 +5566,7 @@ mod graph_row_tests {
 
     #[test]
     fn cached_graph_rows_propagate_short_write_failures() {
-        struct FailAfter {
-            remaining: usize,
-            bytes: Vec<u8>,
-        }
-        impl std::io::Write for FailAfter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                if self.remaining == 0 {
-                    return Err(std::io::Error::other("test write limit"));
-                }
-                let n = self.remaining.min(bytes.len());
-                self.bytes.extend_from_slice(&bytes[..n]);
-                self.remaining -= n;
-                Ok(n)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
+        use crate::ingest::testlog::FailAfter;
         let long = "uncached".repeat(1024);
         for second in ["cached\"\\\n", long.as_str()] {
             let names = ["target", second];

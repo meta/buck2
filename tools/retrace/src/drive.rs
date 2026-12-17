@@ -755,6 +755,7 @@ show, point, unpoint, wait\n\
 'retrace ctl help' is the manual.";
 
 /// Every command of `retrace ctl`. The manual has each of them, and a test holds it to that.
+#[cfg(test)]
 pub const CTL_COMMANDS: [&str; 17] = [
     "help", "windows", "hello", "look", "state", "shot", "click", "hover", "type", "key", "set",
     "open", "select", "show", "point", "unpoint", "wait",

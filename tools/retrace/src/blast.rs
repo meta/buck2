@@ -97,6 +97,7 @@ impl BlastIndex {
         })
     }
 
+    #[cfg(test)]
     pub fn n_labels(&self) -> usize {
         self.by_label.len()
     }

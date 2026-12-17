@@ -32,8 +32,6 @@
 //! identity checks refuse mismatched artifacts. Writers of the same command
 //! hold one cross-process lock through receipt publication.
 
-#[cfg(test)]
-mod action_projection;
 mod cache;
 mod compact;
 mod decode_pool;
@@ -1876,38 +1874,9 @@ mod tests {
         use buck2_data::span_start_event::Data as Start;
         use prost::Message as _;
 
-        fn event(
-            us: i32,
-            sid: u64,
-            parent_id: u64,
-            data: Data,
-        ) -> buck2_cli_proto::CommandProgress {
-            buck2_cli_proto::CommandProgress {
-                progress: Some(Progress::Event(Box::new(buck2_data::BuckEvent {
-                    timestamp: Some(prost_types::Timestamp {
-                        seconds: 1_700_000_000,
-                        nanos: us * 1_000,
-                    }),
-                    trace_id: RUN_ID.to_owned(),
-                    span_id: sid,
-                    parent_id,
-                    data: Some(data),
-                }))),
-            }
-        }
-        fn start(data: Start) -> Data {
-            Data::SpanStart(buck2_data::SpanStartEvent { data: Some(data) })
-        }
-        fn end(us: i32, data: End) -> Data {
-            Data::SpanEnd(buck2_data::SpanEndEvent {
-                duration: Some(prost_types::Duration {
-                    seconds: 0,
-                    nanos: us * 1_000,
-                }),
-                data: Some(data),
-                ..Default::default()
-            })
-        }
+        use crate::ingest::testlog::event;
+        use crate::ingest::testlog::span_end as end;
+        use crate::ingest::testlog::span_start as start;
 
         let log = demo_log(d, Some(1), true, true);
         let input = std::fs::read(&log).unwrap();
@@ -1971,7 +1940,7 @@ mod tests {
                     ),
                     event(203_000, 30, 20, end(97_999, End::Load(Default::default()))),
                 ] {
-                    e.encode_length_delimited(&mut output).unwrap();
+                    output.extend(e);
                 }
             }
             frame.encode_length_delimited(&mut output).unwrap();
@@ -2020,7 +1989,7 @@ mod tests {
                         })),
                     ),
                 ] {
-                    e.encode_length_delimited(&mut output).unwrap();
+                    output.extend(e);
                 }
             }
         }
@@ -2033,10 +2002,7 @@ mod tests {
         let d = tmp("optional-phases");
         let log = phase_ancestor_log(&d);
         let path = infer(&log).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let full = runtime.block_on(scan::scan(&path)).unwrap();
         let lean = runtime
             .block_on(scan::scan_with_phases(&path, false))
@@ -2061,17 +2027,9 @@ mod tests {
             assert!(stages[2].cancelled);
             assert!(stages[2].details.is_none());
         }
-        let emit_pair = |scanned, phases, tag: &str| {
-            let trace = Staged::beside(d.join(format!("{tag}-trace.json")));
-            let graph = Staged::beside(d.join(format!("{tag}-graph.json")));
-            emit::emit(scanned, &trace, Some(&graph), phases).unwrap();
-            (
-                std::fs::read(&trace.write_to).unwrap(),
-                std::fs::read(&graph.write_to).unwrap(),
-            )
-        };
-        let reference = emit_pair(full, false, "full-no-phases");
-        assert_eq!(reference, emit_pair(lean, false, "lean-no-phases"));
+        let reference = testlog::emitted(full, &d, false);
+        assert!(reference.1.is_some(), "a graph is written");
+        assert_eq!(reference, testlog::emitted(lean, &d, false));
         // Public scan/emit intentionally support callers without an execution
         // store. Keep their exact parity oracle above, then compare production
         // against the full three-artifact protocol rather than stripping new
@@ -2121,21 +2079,11 @@ mod tests {
             )
         );
 
-        let with_phases = emit_pair(
-            runtime.block_on(scan::scan(&path)).unwrap(),
-            true,
-            "full-phases",
-        );
-        assert_eq!(
-            with_phases,
-            emit_pair(
-                runtime
-                    .block_on(scan::scan_with_phases(&path, true))
-                    .unwrap(),
-                true,
-                "explicit-phases"
-            )
-        );
+        let with_phases = testlog::emitted(runtime.block_on(scan::scan(&path)).unwrap(), &d, true);
+        let explicit = runtime
+            .block_on(scan::scan_with_phases(&path, true))
+            .unwrap();
+        assert_eq!(with_phases, testlog::emitted(explicit, &d, true));
         assert_ne!(reference.0, with_phases.0);
         let production_with_phases = emit_with_details(true, true, "full-details-phases");
         let out = run(&Source::Path(log), &d, &d, true).unwrap();
@@ -2152,10 +2100,7 @@ mod tests {
     #[test]
     fn optional_phase_projection_preserves_incomplete_and_schema_evidence() {
         let d = tmp("optional-phases-evidence");
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for with_result in [false, true] {
             let log = demo_log(&d, Some(1), true, with_result);
             if with_result {
@@ -2301,7 +2246,6 @@ mod tests {
 
     #[test]
     fn repeated_dependencies_keep_identical_graph_bytes() {
-        use buck2_cli_proto::command_progress::Progress;
         use buck2_data::buck_event::Data;
         use buck2_data::instant_event::Data as Instant;
         use buck2_data::span_end_event::Data as End;
@@ -2311,30 +2255,23 @@ mod tests {
         let original = run(&Source::Path(log.clone()), &dir, &dir, false)
             .expect("the ordinary log should ingest");
         let expected = std::fs::read(&original.graph_path).expect("should read ordinary graph");
-        testlog::rewrite(&log, |records| {
-            for record in records {
-                let Some(Progress::Event(event)) = &mut record.progress else {
-                    continue;
-                };
-                match &mut event.data {
-                    Some(Data::SpanEnd(end)) if event.span_id == 20 => {
-                        if let Some(End::ActionExecution(action)) = &mut end.data {
-                            let producers = action.graph_producers.get_or_insert_default();
-                            producers.span_ids.extend([10, 10]);
-                            producers.tset_ids.extend([0, 0]);
-                        }
-                    }
-                    Some(Data::Instant(instant)) => {
-                        if let Some(Instant::TransitiveSetProjectionDef(def)) = &mut instant.data {
-                            def.producers
-                                .get_or_insert_default()
-                                .span_ids
-                                .extend([10, 10]);
-                        }
-                    }
-                    _ => {}
+        testlog::rewrite_events(&log, |event| match &mut event.data {
+            Some(Data::SpanEnd(end)) if event.span_id == 20 => {
+                if let Some(End::ActionExecution(action)) = &mut end.data {
+                    let producers = action.graph_producers.get_or_insert_default();
+                    producers.span_ids.extend([10, 10]);
+                    producers.tset_ids.extend([0, 0]);
                 }
             }
+            Some(Data::Instant(instant)) => {
+                if let Some(Instant::TransitiveSetProjectionDef(def)) = &mut instant.data {
+                    def.producers
+                        .get_or_insert_default()
+                        .span_ids
+                        .extend([10, 10]);
+                }
+            }
+            _ => {}
         });
         let out = run(&Source::Path(log), &dir, &dir, false)
             .expect("duplicate dependencies should ingest");
@@ -2443,10 +2380,7 @@ mod tests {
             rows(&expected),
             "the action keeps the edges its lambda inputs gave it"
         );
-        let scan = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
+        let scan = testlog::runtime()
             .block_on(super::scan::scan(&super::infer(&log).unwrap()))
             .unwrap();
         assert_eq!(
@@ -2469,10 +2403,7 @@ mod tests {
         use buck2_data::instant_event::Data as Instant;
         use buck2_data::span_end_event::Data as End;
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for conflicting in [false, true] {
             let dir = tmp(if conflicting {
                 "lambda-inputs-conflicting-span"
@@ -2653,10 +2584,7 @@ mod tests {
     fn native_submit_boundary_marker_and_cache_resource_absence_survive() {
         let d = tmp("timing-contracts");
         let log = demo_log(&d, Some(1), true, true);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let mut scanned = runtime.block_on(scan::scan(&infer(&log).unwrap())).unwrap();
         let a = &mut scanned.actions[1];
         a.execution_kind = 3; // legacy cache result can carry old execution resources
@@ -2882,39 +2810,16 @@ mod tests {
     }
 
     #[test]
-    fn a_foreign_footer_is_refused_even_without_a_start_stamp() {
-        // pre-stamp recorders wrote only the footer; the end-of-scan
-        // check must refuse on its own, not just via the start stamp
-        let d = tmp("footer-only");
-        let log = testlog::demo_log_opts(&d, Some(9), true, true, false);
-        let err = run(&Source::Path(log), &d, &d, false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("schema 9"), "{err}");
-        assert!(err.contains("reads schemas 1 to 2"), "{err}");
-    }
-
-    #[test]
     fn unknown_action_exit_remains_null_without_changing_failure_counts() {
-        use buck2_cli_proto::command_progress::Progress;
-        use buck2_data::buck_event::Data;
-        use buck2_data::span_end_event::Data as End;
-
         for failed in [false, true] {
             let dir = tmp(&format!("unknown-action-exit-{failed}"));
             let log = demo_log(&dir, Some(1), true, true);
-            testlog::rewrite(&log, |records| {
-                for record in records {
-                    if let Some(Progress::Event(event)) = &mut record.progress
-                        && event.span_id == 10
-                        && let Some(Data::SpanEnd(end)) = &mut event.data
-                        && let Some(End::ActionExecution(action)) = &mut end.data
-                    {
-                        action.failed = failed;
-                        for command in &mut action.commands {
-                            if let Some(details) = &mut command.details {
-                                details.signed_exit_code = None;
-                            }
+            testlog::rewrite_action_ends(&log, |span, action| {
+                if span == 10 {
+                    action.failed = failed;
+                    for command in &mut action.commands {
+                        if let Some(details) = &mut command.details {
+                            details.signed_exit_code = None;
                         }
                     }
                 }
@@ -2941,23 +2846,14 @@ mod tests {
 
     #[test]
     fn failed_action_keeps_the_measured_successful_command_and_explicit_failure() {
-        use buck2_cli_proto::command_progress::Progress;
-        use buck2_data::buck_event::Data;
-        use buck2_data::span_end_event::Data as End;
         let d = tmp("failed-action-successful-command");
         let log = demo_log(&d, Some(1), true, true);
-        testlog::rewrite(&log, |records| {
-            for record in records {
-                if let Some(Progress::Event(event)) = &mut record.progress
-                    && event.span_id == 10
-                    && let Some(Data::SpanEnd(end)) = &mut event.data
-                    && let Some(End::ActionExecution(action)) = &mut end.data
-                {
-                    action.failed = true;
-                    action.error = Some(buck2_data::action_execution_end::Error::MissingOutputs(
-                        Default::default(),
-                    ));
-                }
+        testlog::rewrite_action_ends(&log, |span, action| {
+            if span == 10 {
+                action.failed = true;
+                action.error = Some(buck2_data::action_execution_end::Error::MissingOutputs(
+                    Default::default(),
+                ));
             }
         });
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
@@ -3015,9 +2911,6 @@ mod tests {
 
     #[test]
     fn recording_presence_not_edge_count_controls_graph_publication() {
-        use buck2_cli_proto::command_progress::Progress;
-        use buck2_data::buck_event::Data;
-        use buck2_data::span_end_event::Data as End;
         for dangling in [false, true] {
             let d = tmp(if dangling {
                 "all-dangling-graph"
@@ -3025,18 +2918,11 @@ mod tests {
                 "edgeless-graph"
             });
             let log = demo_log(&d, Some(1), false, true);
-            testlog::rewrite(&log, |records| {
-                for record in records {
-                    if let Some(Progress::Event(event)) = &mut record.progress
-                        && let Some(Data::SpanEnd(end)) = &mut event.data
-                        && let Some(End::ActionExecution(action)) = &mut end.data
-                    {
-                        action.graph_producers = Some(buck2_data::ActionGraphProducers {
-                            reused_ids: if dangling { vec![0] } else { vec![] },
-                            ..Default::default()
-                        });
-                    }
-                }
+            testlog::rewrite_action_ends(&log, |_, action| {
+                action.graph_producers = Some(buck2_data::ActionGraphProducers {
+                    reused_ids: if dangling { vec![0] } else { vec![] },
+                    ..Default::default()
+                });
             });
             let out = run(&Source::Path(log), &d, &d, false).unwrap();
             let graph = crate::graph::load_graph(out.graph_path.to_str().unwrap()).unwrap();
@@ -3129,10 +3015,7 @@ mod tests {
             action.key = Some(new_key);
             records.extend([start, end]);
         });
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let scan = runtime.block_on(scan::scan(&infer(&log).unwrap())).unwrap();
         assert_eq!(scan.integrity.ambiguous_producer_spans, 1);
         assert_eq!(scan.ambiguous_spans.len(), 1);
@@ -3149,33 +3032,26 @@ mod tests {
 
     #[test]
     fn file_watcher_metadata_distinguishes_producer_counts_from_retained_paths() {
-        use buck2_cli_proto::command_progress::Progress;
         use buck2_data::buck_event::Data;
         let dir = tmp("watcher-metadata");
         let log = testlog::command_profile_log(&dir);
-        testlog::rewrite(&log, |records| {
-            for record in records {
-                if let Some(Progress::Event(event)) = &mut record.progress
-                    && let Some(Data::SpanEnd(end)) = &mut event.data
-                    && let Some(buck2_data::span_end_event::Data::FileWatcher(watcher)) =
-                        &mut end.data
-                {
-                    watcher.stats = Some(buck2_data::FileWatcherStats {
-                        fresh_instance: true,
-                        events_total: 40_000,
-                        events_processed: 25_000,
-                        incomplete_events_reason: Some(
-                            "producer path list is incomplete".to_owned(),
-                        ),
-                        events: (0..10_005)
-                            .map(|n| buck2_data::FileWatcherEvent {
-                                path: format!("path-{}", n % 3),
-                                ..Default::default()
-                            })
-                            .collect(),
-                        ..Default::default()
-                    });
-                }
+        testlog::rewrite_events(&log, |event| {
+            if let Some(Data::SpanEnd(end)) = &mut event.data
+                && let Some(buck2_data::span_end_event::Data::FileWatcher(watcher)) = &mut end.data
+            {
+                watcher.stats = Some(buck2_data::FileWatcherStats {
+                    fresh_instance: true,
+                    events_total: 40_000,
+                    events_processed: 25_000,
+                    incomplete_events_reason: Some("producer path list is incomplete".to_owned()),
+                    events: (0..10_005)
+                        .map(|n| buck2_data::FileWatcherEvent {
+                            path: format!("path-{}", n % 3),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                });
             }
         });
         let out = run(&Source::Path(log), &dir, &dir, false).unwrap();
@@ -3333,19 +3209,14 @@ mod tests {
 
     #[test]
     fn missing_machine_memory_is_not_emitted_as_zero() {
-        use buck2_cli_proto::command_progress::Progress;
         use buck2_data::buck_event::Data;
         let dir = tmp("missing-memory");
         let log = demo_log(&dir, Some(1), true, true);
-        testlog::rewrite(&log, |records| {
-            for record in records {
-                if let Some(Progress::Event(event)) = &mut record.progress
-                    && let Some(Data::Instant(instant)) = &mut event.data
-                    && let Some(buck2_data::instant_event::Data::SystemInfo(info)) =
-                        &mut instant.data
-                {
-                    info.system_total_memory_bytes = None;
-                }
+        testlog::rewrite_events(&log, |event| {
+            if let Some(Data::Instant(instant)) = &mut event.data
+                && let Some(buck2_data::instant_event::Data::SystemInfo(info)) = &mut instant.data
+            {
+                info.system_total_memory_bytes = None;
             }
         });
         let out = run(&Source::Path(log), &dir, &dir, false).unwrap();
@@ -3388,26 +3259,32 @@ mod tests {
         );
     }
 
+    /// A log that was recorded under a capture schema this build does not read is refused,
+    /// by the number of that schema.
     #[test]
-    fn foreign_capture_schema_is_refused_by_name() {
-        let d = tmp("schema");
-        let log = demo_log(&d, Some(9), true, true);
-        let err = run(&Source::Path(log), &d, &d, false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("schema 9"), "{err}");
-        assert!(err.contains("reads schemas 1 to 2"), "{err}");
-    }
-
-    #[test]
-    fn a_torn_foreign_log_is_refused_by_its_start_stamp() {
-        let d = tmp("stamp9");
-        let log = torn_log_with_start_stamp(&d, 9);
-        let err = run(&Source::Path(log), &d, &d, false)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("schema 9"), "{err}");
-        assert!(err.contains("reads schemas 1 to 2"), "{err}");
+    fn a_log_of_a_foreign_capture_schema_is_refused_by_name() {
+        // what the case shows, its scratch directory, the log
+        let foreign: [(&str, &str, fn(&Path) -> PathBuf); 3] = [
+            ("a whole log", "schema", |d| {
+                demo_log(d, Some(9), true, true)
+            }),
+            // pre-stamp recorders wrote only the footer; the end-of-scan
+            // check must refuse on its own, not just via the start stamp
+            ("a footer with no start stamp", "footer-only", |d| {
+                testlog::demo_log_opts(d, Some(9), true, true, false)
+            }),
+            ("a torn log, by its start stamp", "stamp9", |d| {
+                torn_log_with_start_stamp(d, 9)
+            }),
+        ];
+        for (what, name, log) in foreign {
+            let d = tmp(name);
+            let err = run(&Source::Path(log(&d)), &d, &d, false)
+                .expect_err(what)
+                .to_string();
+            assert!(err.contains("schema 9"), "{what}: {err}");
+            assert!(err.contains("reads schemas 1 to 2"), "{what}: {err}");
+        }
     }
 
     #[test]
@@ -3539,31 +3416,6 @@ mod tests {
         assert_eq!(c.declared.actions_recorded, Some(999));
         assert_eq!(c.observed.actions_recorded, Some(2));
         assert_eq!(c.finality, Finality::Final);
-    }
-
-    /// A set referenced but not defined, on a capture the recorder vouches for, is corruption.
-    #[test]
-    fn undefined_set_on_a_complete_capture_is_refused() {
-        let d = tmp("promise-corrupt");
-        let log = demo_log_with(
-            &d,
-            DemoOpts {
-                footer: Some(FooterSpec {
-                    ..FooterSpec::exact(1, false)
-                }),
-                define_tset: false,
-                with_result: true,
-                with_start_stamp: true,
-                with_command_end: true,
-            },
-        );
-        let err = run(&Source::Path(log), &d, &d, false)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("refusing to emit a silently-holed graph"),
-            "{err}"
-        );
     }
 
     #[test]

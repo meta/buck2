@@ -352,15 +352,10 @@ impl SnapshotWindow {
     }
 
     /// Counter units per second over sampled endpoints only. For `cpu`, the
-    /// units are CPU microseconds/second; use `cpu_cores` for average cores.
+    /// units are CPU microseconds/second.
     pub fn rate_per_second(&self, counter: &CounterWindow) -> Option<f64> {
         let covered = self.covered_us?;
         (covered > 0).then(|| counter.delta.map(|d| d as f64 * 1e6 / covered as f64))?
-    }
-
-    /// Average daemon CPU cores, not CPU attributed to a phase or action.
-    pub fn cpu_cores(&self) -> Option<f64> {
-        self.rate_per_second(&self.cpu).map(|rate| rate / 1e6)
     }
 }
 
@@ -686,36 +681,6 @@ pub fn decode_args(args: &Value) -> anyhow::Result<Option<CommandProfile>> {
     Ok(Some(profile))
 }
 
-/// Read profile metadata already selected by the caller's metadata category.
-/// No implicit first/latest selection across duplicate or appended captures.
-pub fn read_args<'a>(
-    records: impl IntoIterator<Item = &'a Value>,
-    run: Option<&str>,
-) -> anyhow::Result<Option<CommandProfile>> {
-    let mut found = None;
-    for args in records {
-        if args.get("profile").is_none() {
-            continue;
-        }
-        if let Some(want) = run {
-            if args
-                .get("run")
-                .and_then(Value::as_str)
-                .is_some_and(|r| r != want)
-            {
-                continue;
-            }
-        }
-        let profile = decode_args(args)?;
-        anyhow::ensure!(
-            found.is_none(),
-            "multiple command profiles require an unambiguous capture/run"
-        );
-        found = profile;
-    }
-    Ok(found)
-}
-
 /// Daemon-wide endpoint deltas within a requested offset window. No endpoint
 /// interpolation/extrapolation and no attribution to the phase/action naming
 /// that window. Dropped samples invalidate monotonicity certification even if
@@ -894,7 +859,7 @@ mod tests {
 
     #[test]
     fn old_metadata_and_missing_optional_evidence_are_not_zero_measurements() {
-        assert_eq!(read_args([&json!({"run":"r"})], Some("r")).unwrap(), None);
+        assert_eq!(decode_args(&json!({"run":"r"})).unwrap(), None);
         let p = CommandProfile::from_value(&json!({"schema_version":1,"origin_us":100})).unwrap();
         assert_eq!(p.client_wall_us, None);
         assert_eq!(p.install_duration_us, None);
@@ -986,20 +951,9 @@ mod tests {
     }
 
     #[test]
-    fn profile_reader_binds_exact_run_and_refuses_duplicates_and_mismatch() {
-        let a = record("a", CommandProfile::default());
+    fn profile_reader_binds_exact_run_and_refuses_mismatch() {
         let b = record("b", CommandProfile::default());
-        assert_eq!(
-            read_args([&a, &b], Some("b"))
-                .unwrap()
-                .unwrap()
-                .run
-                .as_deref(),
-            Some("b")
-        );
-        assert!(read_args([&a, &b], None).is_err());
-        assert!(read_args([&a, &a], Some("a")).is_err());
-        assert!(read_args([&a], Some("missing")).unwrap().is_none());
+        assert_eq!(decode_args(&b).unwrap().unwrap().run.as_deref(), Some("b"));
         let bad = record(
             "a",
             CommandProfile {
@@ -1187,7 +1141,6 @@ mod tests {
         assert_eq!(w.upload.delta, Some(0));
         assert_eq!(w.rate_per_second(&w.download), Some(10_000_000.0));
         assert_eq!(w.rate_per_second(&w.cpu), Some(2_000_000.0));
-        assert_eq!(w.cpu_cores(), Some(2.0));
         assert_eq!(w.max_gap_us, Some(10));
     }
 

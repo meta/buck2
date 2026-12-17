@@ -373,9 +373,7 @@ mod tests {
     }
 
     fn start(data: buck2_data::span_start_event::Data) -> buck2_data::BuckEvent {
-        event(Some(buck2_data::buck_event::Data::SpanStart(
-            buck2_data::SpanStartEvent { data: Some(data) },
-        )))
+        event(Some(super::super::testlog::span_start(data)))
     }
 
     fn executor(stage: Option<buck2_data::executor_stage_start::Stage>) -> buck2_data::BuckEvent {

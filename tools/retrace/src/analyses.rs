@@ -19,10 +19,9 @@
 //! are matched to acts by the byte offset the first pass recorded, so
 //! the passes cannot drift.
 //!
-//! Number formatting is kept exactly as the certified proto rendered it
-//! (format-then-parse rounding, half-to-even), because these strings
-//! were cross-checked between two implementations for weeks — do not
-//! "simplify" them.
+//! Number formatting is kept exactly as the certified proto rendered it,
+//! because these strings were cross-checked between two implementations
+//! for weeks — do not "simplify" them.
 
 use std::borrow::Cow;
 use std::io::BufRead;
@@ -36,21 +35,8 @@ use crate::types::Outcome;
 use crate::types::Trace;
 
 // ===================================================================
-// §0  rounding + number formatting (kept parity-exact with the proto)
+// §0  number formatting (kept parity-exact with the proto)
 // ===================================================================
-
-/// Python-`round(x, n)` semantics: correctly rounded on the exact
-/// binary value, half-to-even (format-then-parse has both properties).
-fn round_n(x: f64, n: usize) -> f64 {
-    if !x.is_finite() {
-        return x;
-    }
-    format!("{:.*}", n, x).parse::<f64>().unwrap_or(x)
-}
-
-pub fn round3(x: f64) -> f64 {
-    round_n(x, 3)
-}
 
 /// Python `str(float)` (shortest round-trip, always with a point).
 pub fn py_float(v: f64) -> String {
@@ -232,25 +218,6 @@ pub fn shlex_join(words: &[String]) -> String {
 // §1  build types (the taxonomy the breakdown and the legend share)
 // ===================================================================
 
-/// The build types, legend order, with the chart palette.
-pub const BUILD_TYPES: [(&str, [u8; 3]); 7] = [
-    ("object", [0x4e, 0x79, 0xa7]),
-    ("archive", [0xf2, 0x8e, 0x2b]),
-    ("library", [0xb0, 0x7a, 0xa1]),
-    ("binary", [0x59, 0xa1, 0x4f]),
-    ("generated", [0xed, 0xc9, 0x48]),
-    ("script", [0x9c, 0x75, 0x5f]),
-    ("other", [0xba, 0xb0, 0xac]),
-];
-
-pub fn type_color(t: &str) -> [u8; 3] {
-    BUILD_TYPES
-        .iter()
-        .find(|(n, _)| *n == t)
-        .map(|(_, c)| *c)
-        .unwrap_or([0xba, 0xb0, 0xac])
-}
-
 /// Exact category names whose type is fixed. Checked BEFORE the
 /// substring heuristics — the proto checked "link" first, which sent
 /// `symlinked_dir` to "binary" (a documented parity bug, fixed here now
@@ -366,6 +333,7 @@ impl Stages {
     pub const DOWNLOAD: u16 = 1 << 13;
     pub const RTT: u16 = 1 << 14;
     pub const DAEMON: u16 = 1 << 15;
+    #[cfg(test)]
     pub const OUTPUT_RESULT: u16 = Self::UPLOAD | Self::RESULT_WAIT | Self::DOWNLOAD;
     pub const DERIVED: u16 = Self::RTT | Self::DAEMON;
     pub const HARD_NON_EXECUTION: u16 = !(Self::EXECUTE | Self::DERIVED);
@@ -610,9 +578,6 @@ pub struct MetaRec {
 }
 
 impl MetaRec {
-    pub fn get(&self, k: &str) -> Option<&serde_json::Value> {
-        self.args.get(k)
-    }
     pub fn i(&self, k: &str) -> Option<i64> {
         self.args.get(k).and_then(|v| v.as_i64())
     }
@@ -1686,15 +1651,6 @@ impl<'a> Facts<'a> {
             .get(self.ev[e as usize] as usize)
             .copied()
             .unwrap_or("other")
-    }
-    #[inline]
-    pub fn why(&self, e: u32) -> Option<&str> {
-        let w = self.act(e).why;
-        if w == NO_STR {
-            None
-        } else {
-            Some(&self.tr.whys[w as usize])
-        }
     }
 }
 
@@ -3361,8 +3317,6 @@ mod tests {
         assert_eq!(fmt_bytes(3 << 30), "3.0 GiB");
         assert_eq!(fmt_n(1_601_203.9), "1,601,203");
         assert_eq!(fmt_secs(5_314_130_400_000.0), "5,314,130.40s (1,476.1h)");
-        assert_eq!(round3(1.0005), 1.0); // half-to-even like Python
-        assert_eq!(round3(1.0015), 1.002);
         assert_eq!(py_float(3.0), "3.0");
         assert_eq!(fmt_when_utc(0), "Thu 1970-01-01 00:00:00 UTC");
         assert_eq!(

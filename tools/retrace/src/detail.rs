@@ -62,9 +62,8 @@ impl StageProv {
 
 /// Everything that describes one stage band.
 ///
-/// The taxonomy is defined here once and the flat `STAGE_*` arrays below
-/// are derived from it, so a band cannot exist in some of them and not
-/// the others.
+/// The taxonomy is defined once, as the rows of [`STAGES`], so a band
+/// cannot have some of what describes it and not the rest.
 pub struct Stage {
     /// the capture's key for this stage, and the name it is configured
     /// under in `[colors.stage]`
@@ -97,7 +96,7 @@ pub struct Stage {
 
 /// The stage taxonomy, in stable counter order (not chronological order).
 /// A new band is one row \u{2014} the
-/// arrays below, the config file's accepted keys and the glossary all
+/// config file's accepted keys, the legends and the glossary all
 /// follow from it.
 pub const STAGES: &[Stage] = &[
     Stage {
@@ -391,131 +390,8 @@ const fn stage_keys() -> [&'static str; STAGE_N] {
     out
 }
 
-const fn stage_labels() -> [&'static str; STAGE_N] {
-    let mut out = [""; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].label;
-        i += 1;
-    }
-    out
-}
-
-const fn stage_chips() -> [&'static str; STAGE_N] {
-    let mut out = [""; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].chip;
-        i += 1;
-    }
-    out
-}
-
-const fn stage_helps() -> [&'static str; STAGE_N] {
-    let mut out = [""; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].help;
-        i += 1;
-    }
-    out
-}
-
-const fn stage_plains() -> [&'static str; STAGE_N] {
-    let mut out = [""; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].plain;
-        i += 1;
-    }
-    out
-}
-
-const fn stage_says() -> [&'static str; STAGE_N] {
-    let mut out = [""; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].says;
-        i += 1;
-    }
-    out
-}
-
-const fn stage_minds() -> [Option<&'static str>; STAGE_N] {
-    let mut out = [None; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].mind;
-        i += 1;
-    }
-    out
-}
-
-const fn stage_provs() -> [StageProv; STAGE_N] {
-    let mut out = [StageProv::Client; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].prov;
-        i += 1;
-    }
-    out
-}
-
-const fn stage_caveats() -> [Option<&'static str>; STAGE_N] {
-    let mut out = [None; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].caveat;
-        i += 1;
-    }
-    out
-}
-
-const fn stage_colors() -> [Option<[u8; 3]>; STAGE_N] {
-    let mut out = [None; STAGE_N];
-    let mut i = 0;
-    while i < STAGE_N {
-        out[i] = STAGES[i].color;
-        i += 1;
-    }
-    out
-}
-
 /// The capture keys, in display order.
 pub const STAGE_ORDER: [&str; STAGE_N] = stage_keys();
-
-/// Parallel to [`STAGE_ORDER`]: the full display names.
-pub const STAGE_LABEL: [&str; STAGE_N] = stage_labels();
-
-/// Parallel to [`STAGE_ORDER`]: short forms for tight chips and
-/// bar-segment text.
-pub const STAGE_CHIP: [&str; STAGE_N] = stage_chips();
-
-/// Parallel to [`STAGE_ORDER`]: the one-line glossary.
-pub const STAGE_HELP: [&str; STAGE_N] = stage_helps();
-
-/// Parallel to [`STAGE_ORDER`]: where each stage's number comes from.
-pub const STAGE_PROV: [StageProv; STAGE_N] = stage_provs();
-
-/// Parallel to [`STAGE_ORDER`]: the warning that belongs with the
-/// number but does not fit the one-line definition. `None` wherever
-/// [`STAGE_HELP`] already carries it.
-pub const STAGE_CAVEAT: [Option<&str>; STAGE_N] = stage_caveats();
-
-/// Parallel to [`STAGE_ORDER`]: each stage's name in plain words, the title of its box on a
-/// bar.
-pub const STAGE_PLAIN: [&str; STAGE_N] = stage_plains();
-
-/// Parallel to [`STAGE_ORDER`]: what each stage is, in one plain sentence.
-pub const STAGE_SAYS: [&str; STAGE_N] = stage_says();
-
-/// Parallel to [`STAGE_ORDER`]: the one thing to bear in mind when reading a stage's number.
-pub const STAGE_MIND: [Option<&str>; STAGE_N] = stage_minds();
-
-/// Parallel to [`STAGE_ORDER`]: the built-in stage colours the config
-/// file's `[colors.stage]` overrides. `None` is `execute_us`, painted in
-/// the action's own build-type colour.
-pub const STAGE_COLOR: [Option<[u8; 3]>; STAGE_N] = stage_colors();
 
 /// Where the inputs behind an input-preparation time were prepared. The stage is named by it:
 /// a worker has no part in the inputs of an action that ran on the build machine.
@@ -543,7 +419,7 @@ impl Prepared {
     /// The short name of the input-preparation stage, for a chip or a piece of a bar.
     pub fn chip(self) -> &'static str {
         match self {
-            Self::OnWorkers => STAGE_CHIP[STAGE_FETCH_IDX],
+            Self::OnWorkers => STAGES[STAGE_FETCH_IDX].chip,
             Self::Locally => "local input prep",
             Self::Both => "input prep",
         }
@@ -552,7 +428,7 @@ impl Prepared {
     /// The full name of the input-preparation stage.
     pub fn label(self) -> &'static str {
         match self {
-            Self::OnWorkers => STAGE_LABEL[STAGE_FETCH_IDX],
+            Self::OnWorkers => STAGES[STAGE_FETCH_IDX].label,
             Self::Locally => "local input preparation (CAS)",
             Self::Both => "input preparation (CAS)",
         }
@@ -561,7 +437,7 @@ impl Prepared {
     /// What the input-preparation stage is, in the glossary's one line.
     fn help(self) -> &'static str {
         match self {
-            Self::OnWorkers => STAGE_HELP[STAGE_FETCH_IDX],
+            Self::OnWorkers => STAGES[STAGE_FETCH_IDX].help,
             Self::Locally => {
                 "making the action's inputs present on the build machine before it runs \
                  there: what is not on its disk yet is fetched and written"
@@ -592,7 +468,7 @@ pub fn stage_chip(si: usize, prepared: Prepared) -> &'static str {
     if si == STAGE_FETCH_IDX {
         prepared.chip()
     } else {
-        STAGE_CHIP[si]
+        STAGES[si].chip
     }
 }
 
@@ -601,11 +477,11 @@ pub fn stage_label(si: usize, prepared: Prepared) -> &'static str {
     if si == STAGE_FETCH_IDX {
         prepared.label()
     } else {
-        STAGE_LABEL[si]
+        STAGES[si].label
     }
 }
 
-/// [`STAGE_PROV`], with the one entry that depends on where the action
+/// [`Stage::prov`], with the one entry that depends on where the action
 /// ran: a local action's input fetch is this machine's materializer
 /// writing to disk, not a worker filling a sandbox.
 pub fn stage_prov(si: usize, local_fetch: bool) -> StageProv {
@@ -615,7 +491,7 @@ pub fn stage_prov(si: usize, local_fetch: bool) -> StageProv {
     if si == STAGE_EXEC_IDX && local_fetch {
         return StageProv::Client;
     }
-    STAGE_PROV[si]
+    STAGES[si].prov
 }
 
 /// The provenance table folded onto one line, naming only the stages
@@ -642,20 +518,6 @@ pub fn stages_prov_line(lines: &[StageLine], local_fetch: bool) -> String {
         .collect::<Vec<_>>()
         .join("; ");
     format!("({body})")
-}
-
-/// Every stage line as plain text, provenance last. The bar-first
-/// layouts put most of these numbers one hover away, and a screenshot of
-/// a hover is not a table — this is what the escalation doc pastes.
-pub fn stage_table_text(lines: &[StageLine], local_fetch: bool) -> String {
-    let mut s = String::new();
-    for l in lines {
-        s.push_str(&l.text);
-        s.push('\n');
-    }
-    s.push_str(&stages_prov_line(lines, local_fetch));
-    s.push('\n');
-    s
 }
 
 /// The hover for one stage: provenance, then the definition, then the
@@ -729,14 +591,14 @@ fn stage_hover_with_provenance(si: usize, provenance: StageProv) -> String {
     let help = if si == STAGE_FETCH_IDX {
         prepared.help()
     } else {
-        STAGE_HELP[si]
+        STAGES[si].help
     };
     let mut s = format!(
         "{}\n\n{}: {help}",
         provenance.text(),
         stage_label(si, prepared),
     );
-    if let Some(c) = STAGE_CAVEAT[si] {
+    if let Some(c) = STAGES[si].caveat {
         s.push_str("\n\n");
         s.push_str(c);
     }
@@ -760,7 +622,7 @@ pub fn path_stage_hover(si: usize, prepared: Prepared) -> String {
         prepared.label(),
         prepared.help()
     );
-    if let Some(caveat) = STAGE_CAVEAT[si] {
+    if let Some(caveat) = STAGES[si].caveat {
         s.push_str("\n\n");
         s.push_str(caveat);
     }
@@ -821,11 +683,32 @@ pub const GLOSSARY_TERMS: [(&str, &str); 9] = [
     ("unaccounted", UNACCOUNTED_HELP),
 ];
 
+/// The index in [`STAGES`] of the stage whose key is `key`, worked out as the program is
+/// built: a key that no stage has stops the build.
+const fn index_of(key: &str) -> usize {
+    let key = key.as_bytes();
+    let mut i = 0;
+    while i < STAGE_N {
+        let own = STAGES[i].key.as_bytes();
+        let mut same = own.len() == key.len();
+        let mut at = 0;
+        while same && at < key.len() {
+            same = own[at] == key[at];
+            at += 1;
+        }
+        if same {
+            return i;
+        }
+        i += 1;
+    }
+    panic!("no stage has this key")
+}
+
 /// Index of `cache_query_us` in [`STAGE_ORDER`]. "Simulate as cache hit"
 /// deliberately uses a simplifying lookup-only replacement, excluding
 /// request preparation and cached-result handling. It requires the recorded
 /// key ([`recorded_lookup_us`]); an absent key is not a measured zero.
-pub const STAGE_LOOKUP_IDX: usize = 0;
+pub const STAGE_LOOKUP_IDX: usize = index_of("cache_query_us");
 
 /// The step's recorded cache-lookup time: `Some` only when the record
 /// carries a `stages.cache_query_us` key. An explicit zero is a
@@ -835,43 +718,36 @@ pub fn recorded_lookup_us(args: &Value) -> Option<i64> {
 }
 
 /// Index of `execute_us` in [`STAGE_ORDER`] — the one stage that is the
-/// action doing its own work rather than waiting on machinery. A test
-/// pins it to the array so a reordering cannot silently skew every
-/// consumer.
-pub const STAGE_EXEC_IDX: usize = 6;
+/// action doing its own work rather than waiting on machinery.
+pub const STAGE_EXEC_IDX: usize = index_of("execute_us");
 
 /// Index of `materialize_us` in [`STAGE_ORDER`] — the input-fetch
 /// stage, whose label and child rows depend on where the fetch actually
-/// happened (a worker's sandbox vs this machine's disk). Pinned by the
-/// same test as [`STAGE_EXEC_IDX`].
-pub const STAGE_FETCH_IDX: usize = 4;
+/// happened (a worker's sandbox vs this machine's disk).
+pub const STAGE_FETCH_IDX: usize = index_of("materialize_us");
 
-/// Index of `input_upload_us` in [`STAGE_ORDER`]. Pinned by the same
-/// test as [`STAGE_EXEC_IDX`].
-pub const STAGE_IU_IDX: usize = 1;
+/// Index of `input_upload_us` in [`STAGE_ORDER`].
+pub const STAGE_IU_IDX: usize = index_of("input_upload_us");
 
-/// Index of `upload_us` in [`STAGE_ORDER`], the outputs upload. Pinned by the same test as
-/// [`STAGE_EXEC_IDX`].
-pub const STAGE_UPLOAD_IDX: usize = 7;
+/// Index of `upload_us` in [`STAGE_ORDER`], the outputs upload.
+pub const STAGE_UPLOAD_IDX: usize = index_of("upload_us");
 
 /// Index of the synthetic `exec_slot_wait_us` in [`STAGE_ORDER`] — the
 /// execution-admission band, sourced from `args.re.rs_exec_sem_wait_us`
 /// rather than `args.stages` (instrumented captures only; zero and
-/// therefore invisible elsewhere). Pinned by the same test as
-/// [`STAGE_EXEC_IDX`].
-pub const STAGE_SLOT_IDX: usize = 2;
+/// therefore invisible elsewhere).
+pub const STAGE_SLOT_IDX: usize = index_of("exec_slot_wait_us");
 
-/// Index of `daemon_us` in [`STAGE_ORDER`] — the residual band. Pinned
-/// by the same test as [`STAGE_EXEC_IDX`].
-pub const STAGE_DAEMON_IDX: usize = 11;
+/// Index of `daemon_us` in [`STAGE_ORDER`] — the residual band.
+pub const STAGE_DAEMON_IDX: usize = index_of("daemon_us");
 
 /// Existing slot indices stay stable as newly classified client spans are added.
-pub const STAGE_CACHE_HIT_IDX: usize = 12;
-pub const STAGE_PREPARE_IDX: usize = 13;
-pub const STAGE_HASH_IDX: usize = 5;
-pub const STAGE_CAS_ARTIFACT_IDX: usize = 14;
-pub const STAGE_FINALIZE_IDX: usize = 15;
-pub const STAGE_LOCAL_CACHE_IDX: usize = 16;
+pub const STAGE_CACHE_HIT_IDX: usize = index_of("cache_hit_us");
+pub const STAGE_HASH_IDX: usize = index_of("hashing_us");
+#[cfg(test)]
+pub const STAGE_CAS_ARTIFACT_IDX: usize = index_of("cas_artifact_us");
+pub const STAGE_FINALIZE_IDX: usize = index_of("local_finalize_outputs_us");
+pub const STAGE_LOCAL_CACHE_IDX: usize = index_of("local_cache_check_us");
 
 /// Stage-counter accounting, reconciled per action before aggregation.
 /// Residual in one action and excess counters in another must both
@@ -971,9 +847,9 @@ pub fn slow_stage_marks(dur: i64, st: &[i64]) -> Vec<StageMark> {
         return out;
     }
     let thr = (dur / 4).max(1_000_000);
-    let measured = |i| {
+    let measured = |i: usize| {
         !matches!(
-            STAGE_PROV.get(i),
+            STAGES.get(i).map(|stage| stage.prov),
             Some(StageProv::Derived | StageProv::Legacy)
         )
     };
@@ -1007,7 +883,7 @@ pub fn slow_stage_marks(dur: i64, st: &[i64]) -> Vec<StageMark> {
 /// One line of the popup's Stages block, kept structured so the GUI can
 /// front each line with its bar-color chip and paint slow lines red;
 /// text-only surfaces (analysis prompt, tests) join the `text`s.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StageLine {
     /// [`STAGE_ORDER`] index; `None` for the unaccounted, transfer, and
     /// nested child lines
@@ -1049,14 +925,8 @@ fn exec_slot_child_lines(args: &Value) -> Vec<StageLine> {
     let mut out: Vec<StageLine> = Vec::new();
     let mut child = |text: String| {
         out.push(StageLine {
-            stage: None,
-            provenance: None,
             text,
-            slow: false,
-            bold: false,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     };
     child(format!(
@@ -1124,14 +994,9 @@ fn cache_diagnostic_lines(args: &Value, key: &str) -> Vec<StageLine> {
     let mut out = Vec::new();
     let mut child = |text| {
         out.push(StageLine {
-            stage: None,
             provenance: Some(StageProv::Client),
             text,
-            slow: false,
-            bold: false,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         })
     };
     if let (Some(measured), Some(records)) = (measured, records) {
@@ -1358,33 +1223,22 @@ fn upload_child_lines(args: &Value, parent_slow: bool, iu_inflight: Option<i64>)
     for (k, lbl) in subs {
         let Some(v) = iu(k) else { continue };
         out.push(StageLine {
-            stage: None,
-            provenance: None,
             text: format!("    {lbl} {}", fmt_dur(v)),
-            slow: false,
             // one level deeper than the parent's red: the dominant
             // sub-row bolds, teaching "upload time = queue time" at
             // a glance without a second red line
             bold: parent_slow && v > 0 && v == dominant,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
         if k == "iu_materialize_us"
             && let Some(query) = iu("iu_materializer_query_us")
         {
             out.push(StageLine {
-                stage: None,
-                provenance: None,
                 text: format!(
                     "      of which asking the materializer where each file is {}",
                     fmt_dur(query)
                 ),
-                slow: false,
-                bold: false,
-                chip: false,
-                hover: None,
-                parent: None,
+                ..Default::default()
             });
         }
         if k == "iu_materialize_us"
@@ -1392,18 +1246,12 @@ fn upload_child_lines(args: &Value, parent_slow: bool, iu_inflight: Option<i64>)
             && let Some(overlap) = upload_overlap_with_local_inputs(args)
         {
             out.push(StageLine {
-                stage: None,
-                provenance: None,
                 text: format!(
                     "      while the local attempt was preparing this action's inputs on this \
                      machine (overlapping {})",
                     fmt_dur(overlap)
                 ),
-                slow: false,
-                bold: false,
-                chip: false,
-                hover: None,
-                parent: None,
+                ..Default::default()
             });
         }
     }
@@ -1429,28 +1277,16 @@ fn upload_child_lines(args: &Value, parent_slow: bool, iu_inflight: Option<i64>)
         .map(|bytes| format!("sent {} \u{2014} ", fmt_bytes_f(bytes as f64)))
         .unwrap_or_default();
     out.push(StageLine {
-        stage: None,
-        provenance: None,
         text: format!("    {sent}{ab}{checked} digests not in storage"),
-        slow: false,
-        bold: false,
-        chip: false,
-        hover: None,
-        parent: None,
+        ..Default::default()
     });
     if let Some(n) = iu_inflight {
         out.push(StageLine {
-            stage: None,
-            provenance: None,
             text: format!(
                 "    other modeled upload bands at admission: ~{} (not queue depth)",
                 crate::analyses::fmt_n(n as f64)
             ),
-            slow: false,
-            bold: false,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     }
     out
@@ -1493,14 +1329,9 @@ fn daemon_child_lines(args: &Value, parent_red: bool) -> Vec<StageLine> {
             text.push_str(&format!(", of which {what} {}", fmt_dur(us.min(v))));
         }
         out.push(StageLine {
-            stage: None,
-            provenance: None,
             text,
-            slow: false,
             bold: parent_red && v == dominant,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     }
     out
@@ -1547,16 +1378,10 @@ pub fn stage_lines(
         .is_some_and(|keys| !keys.is_empty())
     {
         lines.push(StageLine {
-            stage: None,
-            provenance: None,
             text:
                 "Invalid counters are unavailable, not zero; valid phase measurements are retained."
                     .to_owned(),
-            slow: false,
-            bold: false,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     }
     for (i, us) in st.iter().enumerate() {
@@ -1583,7 +1408,7 @@ pub fn stage_lines(
         {
             "local output hashing"
         } else {
-            STAGE_LABEL[i]
+            STAGES[i].label
         };
         let mut text = if matches!(
             i,
@@ -1676,37 +1501,28 @@ pub fn stage_lines(
             && let Some(hash_us) = included_hashing
         {
             lines.push(StageLine {
-                stage: None,
                 provenance: Some(StageProv::DurationSum),
                 text: format!("    local output hashing {} (sum of file durations; included above, may overlap)", fmt_dur(hash_us)),
-                slow: false,
-                bold: false,
-                chip: false,
                 hover: Some(stage_hover_for_args(STAGE_HASH_IDX, args)),
                 parent: Some(i),
+                ..Default::default()
             });
         }
         if i == STAGE_FETCH_IDX && bin != 0.0 {
             // this stage's own data lives under it, not two screens
             // away: bytes, then the effective rate in build context
             lines.push(StageLine {
-                stage: None,
-                provenance: None,
                 text: format!(
                     "    logical inputs {} (may be cache-resident)",
                     fmt_bytes_f(bin)
                 ),
-                slow: false,
-                bold: false,
-                chip: false,
                 hover: Some(hover.clone()),
                 parent: Some(i),
+                ..Default::default()
             });
             if !local_fetch && let Some(downloaded) = re_i64(args, "worker_bytes_in") {
                 let downloaded = downloaded as f64;
                 lines.push(StageLine {
-                    stage: None,
-                    provenance: None,
                     text: if downloaded < bin {
                         format!(
                             "    worker downloaded {}; the rest was already cached on the worker",
@@ -1715,11 +1531,9 @@ pub fn stage_lines(
                     } else {
                         format!("    worker downloaded {}", fmt_bytes_f(downloaded))
                     },
-                    slow: false,
-                    bold: false,
-                    chip: false,
                     hover: Some(hover.clone()),
                     parent: Some(i),
+                    ..Default::default()
                 });
             }
             let rate = if *us >= 1000 {
@@ -1742,22 +1556,16 @@ pub fn stage_lines(
                     }
                 }
                 lines.push(StageLine {
-                    stage: None,
-                    provenance: None,
                     text,
-                    slow: false,
-                    bold: false,
-                    chip: false,
                     hover: Some(hover.clone()),
                     parent: Some(i),
+                    ..Default::default()
                 });
             }
         }
     }
     if let Some((local, stage, _, cancelled_us)) = cancelled_attempt(args) {
         lines.push(StageLine {
-            stage: None,
-            provenance: None,
             text: format!(
                 "{} attempt, cancelled when the {} result arrived: {} {} (alongside the stages \
                  above, not included in them)",
@@ -1766,9 +1574,6 @@ pub fn stage_lines(
                 attempt_phase(stage),
                 fmt_dur(cancelled_us)
             ),
-            slow: false,
-            bold: false,
-            chip: false,
             hover: Some(
                 if local && stage == "Local.MaterializeInputs" {
                     CANCELLED_LOCAL_INPUTS_HELP
@@ -1777,30 +1582,24 @@ pub fn stage_lines(
                 }
                 .to_owned(),
             ),
-            parent: None,
+            ..Default::default()
         });
     }
     let known: i64 = st.iter().fold(0i64, |a, &v| a.saturating_add(v));
     if dur > known {
         lines.push(StageLine {
-            stage: None,
-            provenance: None,
             text: format!(
                 "counter remainder {} (not a positioned wait)",
                 fmt_dur(dur.saturating_sub(known))
             ),
-            slow: false,
-            bold: false,
             chip: true,
             hover: Some(UNACCOUNTED_HELP.to_owned()),
-            parent: None,
+            ..Default::default()
         });
     }
     if bin != 0.0 && st[STAGE_FETCH_IDX] == 0 {
         // no fetch stage to nest under: keep the labeled standalone form
         lines.push(StageLine {
-            stage: None,
-            provenance: None,
             text: format!(
                 "logical inputs {}{} (may be cache-resident; not network bandwidth)",
                 fmt_bytes_f(bin),
@@ -1810,18 +1609,13 @@ pub fn stage_lines(
                     opt_stage_us(args, "materialize_us")
                 )
             ),
-            slow: false,
-            bold: false,
             chip: true,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     }
     let bout = num(args, "bytes_out");
     if bout != 0.0 {
         lines.push(StageLine {
-            stage: None,
-            provenance: None,
             text: format!(
                 "outputs {}{}",
                 fmt_bytes_f(bout),
@@ -1831,27 +1625,18 @@ pub fn stage_lines(
                     opt_stage_us(args, "upload_us")
                 )
             ),
-            slow: false,
-            bold: false,
             chip: true,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     }
     if known as f64 > dur as f64 * 1.05 {
         // Excess counters may overlap or be inconsistent; durations
         // alone do not establish concurrency or chronological positions.
         lines.push(StageLine {
-            stage: None,
-            provenance: None,
             text: "(stage counters exceed wall time \u{2014} the bar shows shares of \
                 total counters, not a timeline)"
                 .to_owned(),
-            slow: false,
-            bold: false,
-            chip: false,
-            hover: None,
-            parent: None,
+            ..Default::default()
         });
     }
     Some(lines)
@@ -2177,10 +1962,6 @@ impl Steps {
             Ran::Unknown => &mut self.unknown,
         } += 1;
     }
-
-    pub fn total(&self) -> usize {
-        self.remote + self.local + self.cache_hits + self.by_buck2 + self.unknown
-    }
 }
 
 /// "1 step", "2 steps".
@@ -2455,7 +2236,7 @@ impl PathEvidence {
         machine: Option<&str>,
         name_of: &dyn Fn(usize) -> String,
     ) -> StageBox {
-        let mut said = StageBox::of(STAGE_PLAIN[si], us, share, STAGE_SAYS[si]);
+        let mut said = StageBox::of(STAGES[si].plain, us, share, STAGES[si].says);
         if self.unread > 0 {
             // the sums would be of a part of the path
             said.mind.push(format!(
@@ -2507,7 +2288,7 @@ impl PathEvidence {
                 longest.place.of_one_step(machine)
             ));
         }
-        said.mind.extend(STAGE_MIND[si].map(str::to_owned));
+        said.mind.extend(STAGES[si].mind.map(str::to_owned));
         said
     }
 }
@@ -2547,6 +2328,7 @@ impl StageBox {
 
     /// The box as text, a line each, for a reader that draws no table: the cells of a line are
     /// set off by two spaces.
+    #[cfg(test)]
     pub fn text(&self) -> String {
         let mut lines = vec![self.title.clone(), self.says.clone()];
         if !self.lines.is_empty() {
@@ -2656,36 +2438,13 @@ pub struct PopupCtx {
     pub iu_inflight: Option<i64>,
 }
 
-/// The graph-context keys the strip above the stage bar lifts out of the
-/// "Graph & context" grid. One list, so the strip and the grid's filter
-/// cannot drift into showing the same line twice or losing it entirely.
+/// The keys of the "Graph & context" grid that say where an action sits relative to the
+/// critical path and to its peers.
 pub const CONTEXT_STRIP_KEYS: [&str; 2] = ["Critical path", "Among peers"];
 
 /// Kept separate from `Stages` so overlapping state observations cannot be
 /// mistaken for another additive band by either the popup or copied prompt.
 pub const RE_OBSERVATIONS_KEY: &str = "RE observations";
-
-/// Where this action sits relative to the critical path and to its
-/// peers, on one line. Composed from the values the grid would show, so
-/// the two cannot disagree. `None` when neither is known — the caller
-/// prints nothing rather than a placeholder.
-///
-/// Rank by raw duration is deliberately not here: on a build whose
-/// longest actions are off the critical path it reads as a list of
-/// things to fix. Slack leads instead, because it states what the
-/// reader would otherwise assume.
-pub fn context_strip(extra: &[(String, String)]) -> Option<String> {
-    let parts: Vec<&str> = CONTEXT_STRIP_KEYS
-        .iter()
-        .filter_map(|k| {
-            extra
-                .iter()
-                .find(|(kk, _)| kk == k)
-                .map(|(_, v)| v.as_str())
-        })
-        .collect();
-    (!parts.is_empty()).then(|| parts.join(" \u{2014} "))
-}
 
 /// The action's recorded command line, or `None` when the event log
 /// carries no usable `argv` — routine on remote captures, where the
@@ -4330,9 +4089,9 @@ mod tests {
             plain(name);
             plain(says);
         };
-        for si in 0..STAGE_N {
-            named(STAGE_PLAIN[si], STAGE_SAYS[si]);
-            STAGE_MIND[si].into_iter().for_each(plain);
+        for (si, stage) in STAGES.iter().enumerate() {
+            named(stage.plain, stage.says);
+            stage.mind.into_iter().for_each(plain);
             for (heading, _) in stage_numbers(si) {
                 plain(heading);
             }
@@ -4352,47 +4111,6 @@ mod tests {
             plain(&place.line(None));
             plain(&place.of_one_step(None));
         }
-    }
-
-    #[test]
-    fn exec_index_pins_to_execute_stage() {
-        assert_eq!(
-            STAGE_ORDER[STAGE_EXEC_IDX], "execute_us",
-            "STAGE_EXEC_IDX must track execute_us when stages are \
-             inserted or reordered"
-        );
-        assert_eq!(
-            STAGE_ORDER[STAGE_FETCH_IDX], "materialize_us",
-            "STAGE_FETCH_IDX must track materialize_us when stages are \
-             inserted or reordered"
-        );
-        assert_eq!(
-            STAGE_ORDER[STAGE_SLOT_IDX], "exec_slot_wait_us",
-            "STAGE_SLOT_IDX must track the synthetic exec_slot_wait_us slot"
-        );
-        assert_eq!(
-            STAGE_ORDER[STAGE_IU_IDX], "input_upload_us",
-            "STAGE_IU_IDX must track input_upload_us when stages are \
-             inserted or reordered"
-        );
-        assert_eq!(
-            STAGE_ORDER[STAGE_UPLOAD_IDX], "upload_us",
-            "STAGE_UPLOAD_IDX must track upload_us when stages are inserted or reordered"
-        );
-        assert_eq!(
-            STAGE_ORDER[STAGE_LOOKUP_IDX], "cache_query_us",
-            "STAGE_LOOKUP_IDX must track cache_query_us when stages are \
-             inserted or reordered"
-        );
-        assert_eq!(
-            STAGE_ORDER[STAGE_DAEMON_IDX], "daemon_us",
-            "STAGE_DAEMON_IDX must track daemon_us when stages are \
-             inserted or reordered"
-        );
-        assert_eq!(STAGE_ORDER[STAGE_HASH_IDX], "hashing_us");
-        assert_eq!(STAGE_ORDER[STAGE_CAS_ARTIFACT_IDX], "cas_artifact_us");
-        assert_eq!(STAGE_ORDER[STAGE_FINALIZE_IDX], "local_finalize_outputs_us");
-        assert_eq!(STAGE_ORDER[STAGE_LOCAL_CACHE_IDX], "local_cache_check_us");
     }
 
     /// `docs/stages.md` is the taxonomy's prose definition, and a reader
@@ -4431,7 +4149,7 @@ mod tests {
         for (i, (n, key, label)) in rows.iter().enumerate() {
             assert_eq!(*n, i, "docs/stages.md band rows must be in display order");
             assert_eq!(*key, STAGE_ORDER[i], "docs/stages.md band {i} key");
-            assert_eq!(*label, STAGE_LABEL[i], "docs/stages.md band {i} label");
+            assert_eq!(*label, STAGES[i].label, "docs/stages.md band {i} label");
         }
     }
 
@@ -4552,21 +4270,16 @@ mod tests {
 
     #[test]
     fn every_stage_has_a_composed_hover() {
-        for si in 0..STAGE_N {
-            assert!(
-                !STAGE_LABEL[si].is_empty() && !STAGE_HELP[si].is_empty(),
-                "{si}"
-            );
+        for (si, stage) in STAGES.iter().enumerate() {
+            assert!(!stage.label.is_empty() && !stage.help.is_empty(), "{si}");
             let h = stage_hover(si, false);
-            let prov = STAGE_PROV[si].text();
+            let prov = stage.prov.text();
             assert!(h.starts_with(prov), "provenance leads the hover: {h}");
-            let def = h
-                .find(STAGE_HELP[si])
-                .unwrap_or_else(|| panic!("{si}: {h}"));
+            let def = h.find(stage.help).unwrap_or_else(|| panic!("{si}: {h}"));
             assert!(def > prov.len(), "the definition follows it: {h}");
-            match STAGE_CAVEAT[si] {
+            match stage.caveat {
                 Some(c) => assert!(h.ends_with(c), "the caveat trails both: {h}"),
-                None => assert!(h.ends_with(STAGE_HELP[si]), "{h}"),
+                None => assert!(h.ends_with(stage.help), "{h}"),
             }
         }
         // the one entry that depends on where the action ran
@@ -4577,7 +4290,7 @@ mod tests {
         assert_eq!(stage_prov(STAGE_FETCH_IDX, false), StageProv::Worker);
         assert_eq!(stage_prov(STAGE_EXEC_IDX, true), StageProv::Client);
         for si in (0..STAGE_N).filter(|si| *si != STAGE_FETCH_IDX && *si != STAGE_EXEC_IDX) {
-            assert_eq!(stage_prov(si, true), STAGE_PROV[si], "{si}");
+            assert_eq!(stage_prov(si, true), STAGES[si].prov, "{si}");
         }
     }
 
@@ -4716,8 +4429,8 @@ mod tests {
             assert_eq!(stage_label(STAGE_FETCH_IDX, prepared), label);
             // no other stage is named by it
             for si in (0..STAGE_N).filter(|si| *si != STAGE_FETCH_IDX) {
-                assert_eq!(stage_chip(si, prepared), STAGE_CHIP[si]);
-                assert_eq!(stage_label(si, prepared), STAGE_LABEL[si]);
+                assert_eq!(stage_chip(si, prepared), STAGES[si].chip);
+                assert_eq!(stage_label(si, prepared), STAGES[si].label);
             }
         }
         assert_eq!(Prepared::for_action(true), Prepared::Locally);
@@ -4855,7 +4568,7 @@ mod tests {
             ),
             "{both}"
         );
-        let caveat = STAGE_CAVEAT[fetch].unwrap();
+        let caveat = STAGES[fetch].caveat.unwrap();
         for hover in [&on_workers, &locally, &both] {
             assert!(hover.ends_with(caveat), "{hover}");
         }
@@ -5201,7 +4914,6 @@ mod tests {
                 .contains("measured by the worker")
         );
         assert!(stages_prov_line(&lines, false).contains("execution: client-side span"));
-        assert!(stage_table_text(&lines, false).contains("execution: client-side span"));
         assert_eq!(
             stage_hover_for_args(STAGE_EXEC_IDX, &current),
             execution.hover.as_deref().unwrap(),
@@ -5773,13 +5485,6 @@ mod tests {
                 l.text
             );
         }
-        // the clipboard table is the whole list, so a screenshot of any
-        // layout can be replaced by text that lost nothing
-        let table = stage_table_text(&lines, false);
-        for l in &lines {
-            assert!(table.contains(l.text.as_str()), "{:?} missing", l.text);
-        }
-        assert!(table.contains("measured by"), "{table}");
     }
 
     #[test]
@@ -5797,64 +5502,11 @@ mod tests {
         assert_eq!(at("Why run"), at("Action") + 1);
     }
 
+    /// A chip stands for its stage where the label has no room, so it must name it: one
+    /// distinctive word of each. The labels are held to `docs/stages.md`.
     #[test]
-    fn every_stage_slot_is_pinned_across_all_parallel_arrays() {
-        // The full slot order, not just the named indices: a swap of
-        // two unpinned rows in any ONE parallel array silently mislabels
-        // a stage everywhere it is drawn.
-        assert_eq!(
-            STAGE_ORDER,
-            [
-                "cache_query_us",
-                "input_upload_us",
-                "exec_slot_wait_us",
-                "queue_us",
-                "materialize_us",
-                "hashing_us",
-                "execute_us",
-                "upload_us",
-                "result_wait_us",
-                "download_us",
-                "rtt_us",
-                "daemon_us",
-                "cache_hit_us",
-                "prepare_us",
-                "cas_artifact_us",
-                "local_finalize_outputs_us",
-                "local_cache_check_us",
-            ]
-        );
-        // Each parallel array's row must speak about the same stage as
-        // its STAGE_ORDER slot; pin one distinctive word per row.
-        let words = [
-            "lookup",
-            "upload",
-            "slot",
-            "queue",
-            "input preparation",
-            "hashing",
-            "execution",
-            "upload",
-            "result stage",
-            "download",
-            "trips",
-            "client-span residual",
-            "cache-hit result handling",
-            "request preparation",
-            "CAS artifact",
-            "local output finalization",
-            "local cache check",
-        ];
-        for (i, w) in words.iter().enumerate() {
-            assert!(
-                STAGE_LABEL[i].contains(w),
-                "STAGE_LABEL[{i}] ({:?}) does not describe {:?}",
-                STAGE_LABEL[i],
-                STAGE_ORDER[i]
-            );
-            assert!(!STAGE_HELP[i].is_empty(), "STAGE_HELP[{i}] empty");
-        }
-        let chip_words = [
+    fn every_chip_names_its_stage() {
+        let chip_words: [&str; STAGE_N] = [
             "lookup",
             "upload",
             "slot",
@@ -5875,16 +5527,12 @@ mod tests {
         ];
         for (i, w) in chip_words.iter().enumerate() {
             assert!(
-                STAGE_CHIP[i].contains(w),
-                "STAGE_CHIP[{i}] ({:?}) does not describe {:?}",
-                STAGE_CHIP[i],
+                STAGES[i].chip.contains(w),
+                "the chip of stage {i} ({:?}) does not describe {:?}",
+                STAGES[i].chip,
                 STAGE_ORDER[i]
             );
         }
-        // New classifications append slots without shifting legacy indices.
-        assert_eq!(STAGE_ORDER[STAGE_DAEMON_IDX], "daemon_us");
-        assert_eq!(STAGE_ORDER[STAGE_CACHE_HIT_IDX], "cache_hit_us");
-        assert_eq!(STAGE_ORDER[STAGE_PREPARE_IDX], "prepare_us");
     }
 
     #[test]
@@ -5970,36 +5618,6 @@ mod tests {
         assert!(!p.contains("download-action"));
         assert!(p.contains("does not establish this execution's output"));
         assert!(!p.contains("makelevel"), "make-era fields must be gone");
-    }
-
-    fn extra(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect()
-    }
-
-    #[test]
-    fn context_strip_reads_the_same_values_the_grid_would_show() {
-        let both = extra(&[
-            ("Among peers", "rank 3 of 10"),
-            ("Critical path", "on it (step 2)"),
-            ("Deps", "4"),
-        ]);
-        // strip order is CONTEXT_STRIP_KEYS, not the order on `d.extra`
-        assert_eq!(
-            context_strip(&both).unwrap(),
-            "on it (step 2) \u{2014} rank 3 of 10"
-        );
-
-        let one = extra(&[("Critical path", "off the critical path \u{2014} slack 2.0s")]);
-        assert_eq!(
-            context_strip(&one).unwrap(),
-            "off the critical path \u{2014} slack 2.0s"
-        );
-
-        assert_eq!(context_strip(&extra(&[("Deps", "4")])), None);
-        assert_eq!(context_strip(&[]), None);
     }
 
     #[test]

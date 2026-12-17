@@ -170,9 +170,6 @@ impl Rows {
     pub fn is_empty(&self) -> bool {
         self.t.is_empty()
     }
-    pub fn deps_of(&self, i: usize) -> &[u32] {
-        &self.deps[self.off[i] as usize..self.off[i + 1] as usize]
-    }
 }
 
 /// What a [`NameIndex`] keeps for one name.
@@ -628,7 +625,6 @@ fn scan_object(
     obuf: &mut Vec<u32>,
     t_id: &mut Option<u32>,
     j_flag: &mut bool,
-    need_deps: bool,
 ) -> Result<Rec, RowErr> {
     use RowErr::Malformed;
     let at = |i: usize| b.get(i).copied().ok_or(Malformed);
@@ -687,11 +683,7 @@ fn scan_object(
                 } else {
                     let (s, e, next, esc) = json_str(b, i).ok_or(Malformed)?;
                     let name = decode(&b[s..e], esc).ok_or(Malformed)?;
-                    *t_id = Some(if need_deps {
-                        it.get_or(name.as_ref())
-                    } else {
-                        0
-                    });
+                    *t_id = Some(it.get_or(name.as_ref()));
                     saw_row_key = true;
                     i = next;
                 }
@@ -746,9 +738,7 @@ fn scan_object(
                         b'"' if !need_sep => {
                             let (s, e, next, esc) = json_str(b, i).ok_or(Malformed)?;
                             let name = decode(&b[s..e], esc).ok_or(Malformed)?;
-                            if need_deps {
-                                into.push(it.get_or(name.as_ref()));
-                            }
+                            into.push(it.get_or(name.as_ref()));
                             i = next;
                             need_sep = true;
                             after_comma = false;
@@ -1121,7 +1111,6 @@ impl UnwrittenRows {
 fn scan_rows_serial<R: BufRead, F: Fn() -> anyhow::Result<()>>(
     rd: &mut R,
     path: &str,
-    need_deps: bool,
     check: &F,
 ) -> anyhow::Result<GraphRows> {
     let mut it = Interner::new();
@@ -1164,15 +1153,7 @@ fn scan_rows_serial<R: BufRead, F: Fn() -> anyhow::Result<()>>(
         let mut t_id: Option<u32> = None;
         let mut j_flag = false;
         let mark = it.mark();
-        let kind = match scan_object(
-            b,
-            &mut it,
-            &mut dbuf,
-            &mut obuf,
-            &mut t_id,
-            &mut j_flag,
-            need_deps,
-        ) {
+        let kind = match scan_object(b, &mut it, &mut dbuf, &mut obuf, &mut t_id, &mut j_flag) {
             Ok(k) => k,
             Err(e) => {
                 it.rollback(mark);
@@ -1203,9 +1184,6 @@ fn scan_rows_serial<R: BufRead, F: Fn() -> anyhow::Result<()>>(
                     // a row with no header above it means the head of the
                     // file is gone; the no-header refusal below says so
                     pending_drops += 1;
-                    continue;
-                }
-                if !need_deps {
                     continue;
                 }
                 let Some(t) = t_id else {
@@ -1239,10 +1217,6 @@ pub fn load_graph(path: &str) -> anyhow::Result<Graph> {
 pub struct GraphLoadOpts {
     /// Refuse inputs larger than this many bytes; 0 disables the cap.
     pub max_input_bytes: u64,
-    /// `false` skips materialising rows/deps entirely; row counts and
-    /// the header/format refusals still apply, but the refusals that
-    /// need the dep lists (undefined references, cycles) are skipped
-    pub need_deps: bool,
     /// suppress the stderr dropped-line notice
     pub quiet: bool,
     /// load a cyclic graph instead of refusing it; the walks then drop
@@ -1255,7 +1229,6 @@ impl Default for GraphLoadOpts {
     fn default() -> Self {
         GraphLoadOpts {
             max_input_bytes: crate::parse::DEFAULT_MAX_INPUT_BYTES,
-            need_deps: true,
             quiet: false,
             repair_cycles: false,
         }
@@ -1364,9 +1337,7 @@ fn load_graph_noting<F: Fn() -> anyhow::Result<()>>(
     note: &mut dyn FnMut(u64, u64),
 ) -> anyhow::Result<Graph> {
     let GraphLoadOpts {
-        need_deps,
-        max_input_bytes,
-        ..
+        max_input_bytes, ..
     } = opts;
     let t_start = Instant::now();
     let f = std::fs::File::open(path).with_context(|| path.to_owned())?;
@@ -1380,15 +1351,9 @@ fn load_graph_noting<F: Fn() -> anyhow::Result<()>>(
     let mut rd = std::io::BufReader::with_capacity(1 << 20, f);
 
     let scanned = if workers == 0 {
-        scan_rows_serial(&mut rd, path, need_deps, &check)?
+        scan_rows_serial(&mut rd, path, &check)?
     } else {
-        parallel::scan(
-            &mut rd,
-            path,
-            need_deps,
-            parallel::Config::new(workers),
-            &check,
-        )?
+        parallel::scan(&mut rd, path, parallel::Config::new(workers), &check)?
     };
     graph_from_rows(path, scanned, opts, &check, note, t_start)
 }
@@ -1406,9 +1371,7 @@ fn graph_from_rows<F: Fn() -> anyhow::Result<()>>(
     note: &mut dyn FnMut(u64, u64),
     t_start: Instant,
 ) -> anyhow::Result<Graph> {
-    let GraphLoadOpts {
-        need_deps, quiet, ..
-    } = opts;
+    let GraphLoadOpts { quiet, .. } = opts;
     let GraphRows {
         mut it,
         mut rows,
@@ -1473,7 +1436,7 @@ fn graph_from_rows<F: Fn() -> anyhow::Result<()>>(
     }
     // an interior malformed line is not evidence of a killed build, so
     // it does not relax this refusal; only a torn tail does
-    if (undefined_joins > 0 || undefined_deps > 0) && torn_tail == 0 && need_deps {
+    if (undefined_joins > 0 || undefined_deps > 0) && torn_tail == 0 {
         anyhow::bail!(
             "{path}: {undefined_joins} tset join(s) and {undefined_deps} dep target(s) are \
              referenced but never defined, and the file has no torn tail: the file is corrupt \
@@ -1586,7 +1549,7 @@ fn graph_from_rows<F: Fn() -> anyhow::Result<()>>(
     };
 
     let (targets_in_cycles, cycle_samples) = find_cycles(&pred_off, &preds, &it.targets, check)?;
-    if targets_in_cycles > 0 && need_deps && !opts.repair_cycles {
+    if targets_in_cycles > 0 && !opts.repair_cycles {
         anyhow::bail!(
             "{path}: {targets_in_cycles} target(s) lie on a dependency cycle; a build graph is \
              never cyclic, so the file is corrupt or two different actions share one name \
@@ -1991,71 +1954,58 @@ mod tests {
         assert!(m.contains("another-run") && m.contains("trace-run"), "{m}");
     }
 
+    /// A file that is not the whole graph of a build is refused, and the refusal says why.
     #[test]
-    fn missing_enc_is_refused_as_flattened() {
-        let p = tmp(
-            "noenc.json",
-            "{\"graph\":{\"dir\":\"/r\",\"kind\":\"full\"}}\n",
-        );
-        let err = format!("{:#}", load_graph(&p).unwrap_err());
-        assert!(
-            err.contains("enc <absent>") && err.contains("flattened"),
-            "{err}"
-        );
-        std::fs::remove_file(&p).ok();
-    }
-
-    #[test]
-    fn cp_chain_export_is_refused_with_capture_hint() {
-        let p = tmp(
-            "cpchain.json",
-            "{\"graph\":{\"dir\":\"/r\",\"note\":\"cp-chain-only: BuildGraphInfo\"}}\n",
-        );
-        let err = format!("{:#}", load_graph(&p).unwrap_err());
-        assert!(err.contains("--log-action-graph"), "{err}");
-        std::fs::remove_file(&p).ok();
-    }
-
-    #[test]
-    fn second_header_is_refused() {
-        let p = tmp(
-            "twohdr.json",
-            "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[]}\n{\"graph\":{\"enc\":2}}\n",
-        );
-        let err = format!("{:#}", load_graph(&p).unwrap_err());
-        assert!(err.contains("second graph header"), "{err}");
-        std::fs::remove_file(&p).ok();
-    }
-
-    #[test]
-    fn no_header_is_refused() {
-        let p = tmp("nohdr.json", "{\"t\":\"a\",\"d\":[]}\n");
-        let err = format!("{:#}", load_graph(&p).unwrap_err());
-        assert!(err.contains("no graph header"), "{err}");
-        std::fs::remove_file(&p).ok();
-    }
-
-    #[test]
-    fn undefined_refs_with_clean_file_are_corruption() {
-        let p = tmp(
-            "corrupt.json",
-            "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[\"tset:dead\",\"ghost\"]}\n",
-        );
-        let err = format!("{:#}", load_graph(&p).unwrap_err());
-        assert!(
-            err.contains("1 tset join(s)") && err.contains("1 dep target(s)"),
-            "{err}"
-        );
-        assert!(
-            err.contains("tset:dead") && err.contains("no torn tail"),
-            "{err}"
-        );
-        std::fs::remove_file(&p).ok();
+    fn a_file_that_is_not_a_whole_graph_is_refused_with_the_reason() {
+        // what the case shows, the file's name, what it holds, what the refusal says
+        for (what, name, body, said) in [
+            (
+                "a header with no encoding is refused as flattened",
+                "noenc.json",
+                "{\"graph\":{\"dir\":\"/r\",\"kind\":\"full\"}}\n",
+                &["enc <absent>", "flattened"][..],
+            ),
+            (
+                "an export of the critical path alone is refused with how to capture a graph",
+                "cpchain.json",
+                "{\"graph\":{\"dir\":\"/r\",\"note\":\"cp-chain-only: BuildGraphInfo\"}}\n",
+                &["--log-action-graph"],
+            ),
+            (
+                "a second header is refused",
+                "twohdr.json",
+                "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[]}\n{\"graph\":{\"enc\":2}}\n",
+                &["second graph header"],
+            ),
+            (
+                "a file with no header is refused",
+                "nohdr.json",
+                "{\"t\":\"a\",\"d\":[]}\n",
+                &["no graph header"],
+            ),
+            (
+                "undefined references in a file with no torn tail are corruption",
+                "corrupt.json",
+                "{\"graph\":{\"enc\":2}}\n{\"t\":\"a\",\"d\":[\"tset:dead\",\"ghost\"]}\n",
+                &[
+                    "1 tset join(s)",
+                    "1 dep target(s)",
+                    "tset:dead",
+                    "no torn tail",
+                ],
+            ),
+        ] {
+            let p = tmp(name, body);
+            let err = format!("{:#}", load_graph(&p).expect_err(what));
+            for part in said {
+                assert!(err.contains(*part), "{what}: no {part:?} in: {err}");
+            }
+            std::fs::remove_file(&p).ok();
+        }
     }
 
     const QUIET: GraphLoadOpts = GraphLoadOpts {
         max_input_bytes: crate::parse::DEFAULT_MAX_INPUT_BYTES,
-        need_deps: true,
         quiet: true,
         repair_cycles: false,
     };
@@ -2175,15 +2125,7 @@ mod tests {
             let (mut dbuf, mut obuf) = (Vec::new(), Vec::new());
             let mut t_id = None;
             let mut j_flag = false;
-            let got = scan_object(
-                b,
-                &mut it,
-                &mut dbuf,
-                &mut obuf,
-                &mut t_id,
-                &mut j_flag,
-                true,
-            );
+            let got = scan_object(b, &mut it, &mut dbuf, &mut obuf, &mut t_id, &mut j_flag);
             let want = oracle(b);
             let shown = String::from_utf8_lossy(b);
             match (got, want) {
@@ -2376,21 +2318,6 @@ mod tests {
         let g = load_graph(&p).unwrap();
         assert_eq!(g.bad_rows, 1);
         assert_eq!(g.rows.len(), 2);
-        std::fs::remove_file(&p).ok();
-    }
-
-    #[test]
-    fn need_deps_false_still_enforces_refusals() {
-        let p = fixture("smoke-graph.jsonl");
-        let shallow = GraphLoadOpts {
-            need_deps: false,
-            ..QUIET
-        };
-        let g = load_graph_opts(&p, &shallow).unwrap();
-        assert!(g.rows.is_empty());
-        assert_eq!(g.meta.enc, Some(2));
-        let p = tmp("noenc2.json", "{\"graph\":{\"kind\":\"full\"}}\n");
-        assert!(load_graph_opts(&p, &shallow).is_err());
         std::fs::remove_file(&p).ok();
     }
 

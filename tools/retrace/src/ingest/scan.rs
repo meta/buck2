@@ -498,9 +498,6 @@ pub struct Scan {
     /// action regardless of execution kind, and on a failed remote
     /// action that names the RE worker, not this machine.
     pub run_host: Option<String>,
-    /// Critical-path chain as ActionExecution span-id candidates, in
-    /// build order (each entry keeps every span id it named).
-    pub critical_path_span_ids: Vec<Vec<u64>>,
     pub footer: Option<buck2_data::ActionGraphFooter>,
     /// Why the scan covers less than the whole build, when it does.
     /// The graph emitter uses this the way the converter used its
@@ -750,6 +747,7 @@ impl DenseParentIndex {
 
 /// Decode and reduce the whole log.  Async because the decoder is;
 /// the caller wraps it in a current-thread runtime.
+#[cfg(test)]
 pub async fn scan(log: &EventLogPathBuf) -> anyhow::Result<Scan> {
     scan_with_phases(log, true).await
 }
@@ -800,6 +798,7 @@ impl Iterator for ScanBatch {
 /// Decode the whole log, optionally retaining the display-only build phases.
 /// Disabling their projection does not skip decoding or parent links: executor
 /// stages may be nested below a phase and still belong to an enclosing action.
+#[cfg(test)]
 pub async fn scan_with_phases(log: &EventLogPathBuf, phases: bool) -> anyhow::Result<Scan> {
     scan_with_workers(log, phases, crate::parallelism::decode_workers()).await
 }
@@ -807,6 +806,7 @@ pub async fn scan_with_phases(log: &EventLogPathBuf, phases: bool) -> anyhow::Re
 /// Spill command/output evidence during ordered reduction. The writer's I/O
 /// failures are fatal; unlike an undecodable input frame they must not publish
 /// an apparently successful partial conversion.
+#[cfg(test)]
 pub async fn scan_with_details(
     log: &EventLogPathBuf,
     phases: bool,
@@ -854,6 +854,7 @@ pub(crate) async fn scan_without_details_cancellable(
     .await
 }
 
+#[cfg(test)]
 async fn scan_with_workers(
     log: &EventLogPathBuf,
     phases: bool,
@@ -862,6 +863,7 @@ async fn scan_with_workers(
     scan_with_workers_and_details(log, phases, workers, None).await
 }
 
+#[cfg(test)]
 async fn scan_with_workers_and_details(
     log: &EventLogPathBuf,
     phases: bool,
@@ -1068,7 +1070,6 @@ async fn scan_input_with_details_cancellable(
         target_patterns: Vec::new(),
         project_root: None,
         run_host: None,
-        critical_path_span_ids: Vec::new(),
         footer: None,
         incomplete: None,
         action_ends_seen: 0,
@@ -1689,26 +1690,11 @@ async fn scan_input_with_details_cancellable(
                                 cpu_us: s.buck2_user_cpu_us.saturating_add(s.buck2_system_cpu_us),
                             });
                         }
-                        InstantKind::BuildGraphInfo => {
-                            let Some(buck2_data::instant_event::Data::BuildGraphInfo(b)) = i.data
-                            else {
-                                unreachable!("instant classifier preserves the payload kind");
-                            };
-                            out.critical_path_span_ids = b
-                                .critical_path2
-                                .iter()
-                                .filter(|e| {
-                                    matches!(
-                                e.entry,
-                                Some(buck2_data::critical_path_entry2::Entry::ActionExecution(..))
-                            )
-                                })
-                                .map(|e| e.span_ids.clone())
-                                .collect();
-                        }
                         // Capture kinds were handled before timestamp validation;
-                        // installation evidence belongs to the command profile.
-                        InstantKind::ActionGraphStart
+                        // installation evidence and the reported critical path belong to
+                        // the command profile.
+                        InstantKind::BuildGraphInfo
+                        | InstantKind::ActionGraphStart
                         | InstantKind::ActionGraphFooter
                         | InstantKind::TransitiveSetProjectionDef
                         | InstantKind::ActionGraphStructureDef
@@ -2044,7 +2030,7 @@ pub(super) fn analysis_detail(target: Option<buck2_data::analysis_start::Target>
     }
 }
 
-fn configured_label(c: &buck2_data::ConfiguredTargetLabel) -> String {
+pub(super) fn configured_label(c: &buck2_data::ConfiguredTargetLabel) -> String {
     match &c.label {
         Some(l) => format!("{}:{}", l.package, l.name),
         None => String::new(),
@@ -2324,6 +2310,23 @@ fn project_action(
             .collect(),
         dep_tset_ids: producers.tset_ids.clone(),
     }
+}
+
+/// What [`project_action`] makes of one start and end by themselves: the reference that the
+/// tests of `normalized` hold its projections to. With the record come the configuration and
+/// the category that its `cfg` and `category`, both 0, stand for.
+#[cfg(test)]
+pub(super) fn reference_action(
+    sid: u64,
+    ts: i64,
+    dur: i64,
+    start: &buck2_data::ActionExecutionStart,
+    end: &buck2_data::ActionExecutionEnd,
+) -> (ActionRec, String, String) {
+    let mut interners = Interners::default();
+    let action = project_action(sid, ts, dur, start, end, &mut interners);
+    let (mut cfg, mut category) = (interners.cfg.names, interners.category.names);
+    (action, cfg.remove(0), category.remove(0))
 }
 
 /// A worker-reported microsecond count as the signed microseconds the records hold.
@@ -2663,17 +2666,11 @@ mod execution_tests {
 
     use super::*;
     use crate::execution;
-
-    fn timestamp(us: i64) -> prost_types::Timestamp {
-        prost_types::Timestamp {
-            seconds: 1_700_000_000,
-            nanos: (us * 1000) as i32,
-        }
-    }
+    use crate::ingest::testlog;
 
     fn event(us: i64, sid: u64, parent: u64, data: buck2_data::buck_event::Data) -> StreamValue {
         StreamValue::Event(Box::new(buck2_data::BuckEvent {
-            timestamp: Some(timestamp(us)),
+            timestamp: Some(testlog::ts(us)),
             span_id: sid,
             parent_id: parent,
             data: Some(data),
@@ -2687,14 +2684,7 @@ mod execution_tests {
         parent: u64,
         data: buck2_data::span_start_event::Data,
     ) -> StreamValue {
-        event(
-            us,
-            sid,
-            parent,
-            buck2_data::buck_event::Data::SpanStart(buck2_data::SpanStartEvent {
-                data: Some(data),
-            }),
-        )
+        event(us, sid, parent, testlog::span_start(data))
     }
 
     fn end(
@@ -2703,19 +2693,7 @@ mod execution_tests {
         duration: i64,
         data: buck2_data::span_end_event::Data,
     ) -> StreamValue {
-        event(
-            us,
-            sid,
-            0,
-            buck2_data::buck_event::Data::SpanEnd(buck2_data::SpanEndEvent {
-                duration: Some(prost_types::Duration {
-                    seconds: 0,
-                    nanos: (duration * 1000) as i32,
-                }),
-                data: Some(data),
-                ..Default::default()
-            }),
-        )
+        event(us, sid, 0, testlog::span_end(duration, data))
     }
 
     fn local() -> buck2_data::LocalCommand {
@@ -2771,7 +2749,7 @@ mod execution_tests {
                             stage: Some(Local::WorkerInit(buck2_data::WorkerInit {
                                 command: Some(buck2_data::WorkerInitCommand {
                                     argv: vec!["worker".to_owned()],
-                                    env: Vec::new(),
+                                    ..Default::default()
                                 }),
                             })),
                         },
@@ -2816,7 +2794,7 @@ mod execution_tests {
                                 signed_exit_code: Some(0),
                                 metadata: Some(buck2_data::CommandExecutionMetadata {
                                     client_attempt: Some(buck2_data::ClientAttempt {
-                                        start_time: Some(timestamp(10)),
+                                        start_time: Some(testlog::ts(10)),
                                     }),
                                     wall_time: Some(prost_types::Duration {
                                         seconds: 0,
@@ -2847,7 +2825,7 @@ mod execution_tests {
         std::fs::create_dir_all(dir).unwrap();
         let mut bytes = buck2_data::Invocation {
             trace_id: Some(crate::ingest::testlog::RUN_ID.to_owned()),
-            start_time: Some(timestamp(0)),
+            start_time: Some(testlog::ts(0)),
             ..Default::default()
         }
         .encode_length_delimited_to_vec();
@@ -2868,12 +2846,7 @@ mod execution_tests {
                     buck2_cli_proto::command_progress::Progress::PartialResult(result)
                 }
             };
-            bytes.extend(
-                buck2_cli_proto::CommandProgress {
-                    progress: Some(progress),
-                }
-                .encode_length_delimited_to_vec(),
-            );
+            bytes.extend(testlog::frame(progress));
         }
         let path = dir.join("input.pb");
         std::fs::write(&path, bytes).unwrap();
@@ -2887,10 +2860,7 @@ mod execution_tests {
             std::process::id()
         ));
         let log = fixture_log(&dir, false);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let mut expected = None;
         for phases in [false, true] {
             for workers in [0, 1, 4] {
@@ -2913,11 +2883,8 @@ mod execution_tests {
                 );
                 let info = writer.finish().unwrap();
                 let bytes = std::fs::read(&staged.write_to).unwrap();
-                if let Some(expected) = &expected {
-                    assert_eq!(&bytes, expected);
-                } else {
-                    expected = Some(bytes);
-                }
+                let which = format!("phases={phases}, workers={workers}");
+                testlog::assert_same(&mut expected, bytes, &which);
                 execution::stamp(&staged.write_to, &scan.trace_id, "test-capture", &info).unwrap();
                 let reader = execution::DetailReader::open(
                     &staged.write_to,
@@ -2978,10 +2945,7 @@ mod execution_tests {
             std::process::id()
         ));
         let log = fixture_log(&dir, false);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let staged = crate::ingest::Staged::beside(dir.join("failed.bin"));
         let mut writer = execution::DetailWriter::create(&staged.write_to).unwrap();
         writer.fail_writes_after(0);
@@ -3036,11 +3000,7 @@ mod execution_tests {
             assert_eq!(scan.actions.len(), 1);
             writer.finish().unwrap();
             let bytes = std::fs::read(&staged.write_to).unwrap();
-            if let Some(expected) = &expected {
-                assert_eq!(&bytes, expected);
-            } else {
-                expected = Some(bytes);
-            }
+            testlog::assert_same(&mut expected, bytes, &format!("workers={workers}"));
         }
     }
 }
@@ -3048,6 +3008,7 @@ mod execution_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingest::testlog;
 
     #[test]
     fn timestamp_and_duration_microseconds_floor_negative_nanos() {
@@ -3118,10 +3079,7 @@ mod tests {
         let dir = crate::temp_path("ingest-compressed-parity");
         std::fs::create_dir_all(&dir).unwrap();
         let raw = crate::ingest::testlog::demo_log(&dir, Some(1), true, false);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for complete in [false, true] {
             let path = crate::ingest::testlog::zstd_copy(&raw, complete);
             let log = crate::ingest::infer(&path).unwrap();
@@ -3133,11 +3091,7 @@ mod tests {
                 assert!(matches!(scan.incomplete, Some(Incomplete::NoResult)));
                 assert_eq!(scan.actions.len(), 2);
                 let actual = (scan.capture_state(), scan.actions);
-                if let Some(expected) = &expected {
-                    assert_eq!(&actual, expected);
-                } else {
-                    expected = Some(actual);
-                }
+                testlog::assert_same(&mut expected, actual, &format!("workers={workers}"));
             }
         }
     }
@@ -3149,10 +3103,7 @@ mod tests {
         let log =
             crate::ingest::infer(&crate::ingest::testlog::demo_log(&dir, Some(1), true, true))
                 .unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let error = runtime
             .block_on(async {
                 let (invocation, stream) = log.unpack_stream().await.unwrap();
@@ -3221,10 +3172,7 @@ mod tests {
             records.push(foreign);
         });
         let log = crate::ingest::infer(&path).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let mut expected = None;
         for workers in [0, 1, 4] {
             let scan = runtime
@@ -3237,21 +3185,14 @@ mod tests {
             assert!(!scan.stages.contains_key(&20));
             assert_eq!(scan.tset_def_events_seen, 1);
             let state = scan.capture_state();
-            if let Some(expected) = &expected {
-                assert_eq!(&state, expected);
-            } else {
-                expected = Some(state);
-            }
+            testlog::assert_same(&mut expected, state, &format!("workers={workers}"));
         }
-        crate::ingest::testlog::rewrite(&path, |records| {
-            for record in records {
-                if let Some(Progress::Event(event)) = &mut record.progress
-                    && let Some(Data::Instant(instant)) = &mut event.data
-                    && let Some(Instant::ActionGraphStart(start)) = &mut instant.data
-                {
-                    start.schema = 999;
-                    event.timestamp = None;
-                }
+        testlog::rewrite_events(&path, |event| {
+            if let Some(Data::Instant(instant)) = &mut event.data
+                && let Some(Instant::ActionGraphStart(start)) = &mut instant.data
+            {
+                start.schema = 999;
+                event.timestamp = None;
             }
         });
         for workers in [0, 4] {
@@ -3265,36 +3206,28 @@ mod tests {
 
     #[test]
     fn cancelled_actions_stop_owning_later_stages_and_invalid_stage_ends_stay_countable() {
-        use buck2_cli_proto::command_progress::Progress;
         use buck2_data::buck_event::Data;
         use buck2_data::span_end_event::Data as End;
         let dir = crate::temp_path("ingest-cancel-stage-owner");
         std::fs::create_dir_all(&dir).unwrap();
         let path = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
-        crate::ingest::testlog::rewrite(&path, |records| {
-            for record in records {
-                if let Some(Progress::Event(event)) = &mut record.progress {
-                    if event.span_id == 21 {
-                        event.parent_id = 10;
-                    }
-                    if let Some(Data::SpanEnd(end)) = &mut event.data {
-                        if event.span_id == 10 {
-                            end.data = Some(End::SpanCancelled(Default::default()));
-                        } else if event.span_id == 22 {
-                            end.duration = Some(prost_types::Duration {
-                                seconds: -1,
-                                nanos: 0,
-                            });
-                        }
-                    }
+        testlog::rewrite_events(&path, |event| {
+            if event.span_id == 21 {
+                event.parent_id = 10;
+            }
+            if let Some(Data::SpanEnd(end)) = &mut event.data {
+                if event.span_id == 10 {
+                    end.data = Some(End::SpanCancelled(Default::default()));
+                } else if event.span_id == 22 {
+                    end.duration = Some(prost_types::Duration {
+                        seconds: -1,
+                        nanos: 0,
+                    });
                 }
             }
         });
         let log = crate::ingest::infer(&path).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for workers in [0, 4] {
             let scan = runtime
                 .block_on(scan_with_workers(&log, false, workers))
@@ -3415,10 +3348,7 @@ mod tests {
         use crate::ingest::testlog::zstd_copy;
         let dir = crate::temp_path("structural-bridge-native");
         std::fs::create_dir_all(&dir).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for case in [
             StructureCase::Complete,
             StructureCase::NoTouch,
@@ -3450,11 +3380,8 @@ mod tests {
                             | StructureCase::InputsOmitted
                     ))
                 );
-                if let Some(expected) = &expected {
-                    assert_eq!(&scan.capture_state(), expected);
-                } else {
-                    expected = Some(scan.capture_state());
-                }
+                let state = scan.capture_state();
+                testlog::assert_same(&mut expected, state, &format!("interface {interface}"));
                 if case == StructureCase::AliasCycle {
                     assert_eq!(scan.integrity.alias_cycles, 1);
                 }
@@ -3502,10 +3429,7 @@ mod tests {
         use crate::quality::Quality;
         let dir = crate::temp_path("activity-scope-native");
         std::fs::create_dir_all(&dir).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for empty in [false, true] {
             let path = crate::ingest::testlog::activity_log(&dir, empty);
             let log = crate::ingest::infer(&path).unwrap();
@@ -3555,7 +3479,6 @@ mod tests {
                         Dep::Graph,
                         claim,
                         "available",
-                        None,
                         vec![],
                         vec![],
                         serde_json::json!({"cp_us": bundle.dag.cp}),
@@ -3575,7 +3498,6 @@ mod tests {
                     Dep::Graph,
                     Claim::DescendantPath,
                     "available",
-                    None,
                     vec![],
                     vec![],
                     serde_json::Value::Null,
@@ -3594,36 +3516,27 @@ mod tests {
 
     #[test]
     fn tsets_without_contents_scope_a_capture_unless_nothing_was_reused() {
-        use buck2_cli_proto::command_progress::Progress;
         use buck2_data::buck_event::Data;
         use buck2_data::instant_event::Data as Instant;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for nothing_reused in [false, true] {
             let dir = crate::temp_path(&format!("nothing-reused-{nothing_reused}"));
             std::fs::create_dir_all(&dir).unwrap();
             let path = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
-            crate::ingest::testlog::rewrite(&path, |records| {
-                for record in records {
-                    let Some(Progress::Event(event)) = &mut record.progress else {
-                        continue;
-                    };
-                    let Some(Data::Instant(instant)) = &mut event.data else {
-                        continue;
-                    };
-                    match &mut instant.data {
-                        // As the recorder writes a tset with no action that ran below it.
-                        Some(Instant::TransitiveSetProjectionDef(def)) => {
-                            def.producers = None;
-                            def.contents_omitted = true;
-                        }
-                        Some(Instant::ActionGraphFooter(footer)) => {
-                            footer.nothing_reused = nothing_reused;
-                        }
-                        _ => {}
+            testlog::rewrite_events(&path, |event| {
+                let Some(Data::Instant(instant)) = &mut event.data else {
+                    return;
+                };
+                match &mut instant.data {
+                    // As the recorder writes a tset with no action that ran below it.
+                    Some(Instant::TransitiveSetProjectionDef(def)) => {
+                        def.producers = None;
+                        def.contents_omitted = true;
                     }
+                    Some(Instant::ActionGraphFooter(footer)) => {
+                        footer.nothing_reused = nothing_reused;
+                    }
+                    _ => {}
                 }
             });
             let log = crate::ingest::infer(&path).unwrap();
@@ -3645,36 +3558,27 @@ mod tests {
 
     #[test]
     fn unsupported_schema_fails_closed_on_every_scan_interface() {
-        use buck2_cli_proto::command_progress::Progress;
         use buck2_data::buck_event::Data;
         use buck2_data::instant_event::Data as Instant;
         let dir = crate::temp_path("capture-schema-errors");
         std::fs::create_dir_all(&dir).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for invalid_start in [false, true] {
             let path = crate::ingest::testlog::activity_log(&dir, true);
-            crate::ingest::testlog::rewrite(&path, |records| {
-                for record in records {
-                    let Some(Progress::Event(event)) = &mut record.progress else {
-                        continue;
-                    };
-                    let Some(Data::Instant(instant)) = &mut event.data else {
-                        continue;
-                    };
-                    match &mut instant.data {
-                        Some(Instant::ActionGraphStart(start)) if invalid_start => {
-                            start.schema = 999;
-                            event.timestamp = None;
-                        }
-                        Some(Instant::ActionGraphFooter(footer)) if !invalid_start => {
-                            footer.schema = 999;
-                            event.timestamp = None;
-                        }
-                        _ => {}
+            testlog::rewrite_events(&path, |event| {
+                let Some(Data::Instant(instant)) = &mut event.data else {
+                    return;
+                };
+                match &mut instant.data {
+                    Some(Instant::ActionGraphStart(start)) if invalid_start => {
+                        start.schema = 999;
+                        event.timestamp = None;
                     }
+                    Some(Instant::ActionGraphFooter(footer)) if !invalid_start => {
+                        footer.schema = 999;
+                        event.timestamp = None;
+                    }
+                    _ => {}
                 }
             });
             let log = crate::ingest::infer(&path).unwrap();
@@ -3710,10 +3614,7 @@ mod tests {
         let path = crate::ingest::testlog::local_cache_stage_log(&dir);
         let compressed = crate::ingest::testlog::zstd_copy(&path, true);
         let log = crate::ingest::infer(&compressed).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for phases in [false, true] {
             for interface in [0, 3, 4, 6, 7, 8] {
                 let scan = runtime
@@ -3793,10 +3694,7 @@ mod tests {
         }
         let json_path = dir.join("same-log.json-lines");
         std::fs::write(&json_path, json).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for phases in [false, true] {
             let mut expected = None;
             for path in [&proto_path, &json_path] {
@@ -3806,26 +3704,10 @@ mod tests {
                         .block_on(scan_with_workers(&log, phases, workers))
                         .unwrap();
                     assert!(scan.command_result_seen && scan.incomplete.is_none());
-                    let trace = crate::ingest::Staged::beside(dir.join("trace.json"));
-                    let graph = crate::ingest::Staged::beside(dir.join("graph.json"));
-                    let summary =
-                        super::super::emit::emit(scan, &trace, Some(&graph), phases).unwrap();
-                    assert!(matches!(
-                        summary.graph,
-                        super::super::emit::GraphOutcome::Written
-                    ));
-                    let actual = (
-                        std::fs::read(&trace.write_to).unwrap(),
-                        std::fs::read(&graph.write_to).unwrap(),
-                    );
-                    if let Some(expected) = &expected {
-                        assert_eq!(
-                            &actual, expected,
-                            "{path:?}, workers={workers}, phases={phases}"
-                        );
-                    } else {
-                        expected = Some(actual);
-                    }
+                    let actual = testlog::emitted(scan, &dir, phases);
+                    assert!(actual.1.is_some(), "a graph is written");
+                    let which = format!("{path:?}, workers={workers}, phases={phases}");
+                    testlog::assert_same(&mut expected, actual, &which);
                 }
             }
         }
@@ -3841,10 +3723,7 @@ mod tests {
         let log =
             crate::ingest::infer(&crate::ingest::testlog::demo_log(&dir, Some(1), true, true))
                 .unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for phases in [false, true] {
             let mut expected = None;
             for interface in 0..9 {
@@ -3852,38 +3731,22 @@ mod tests {
                     .block_on(fixture_interface_scan(&log, phases, interface))
                     .unwrap();
                 assert!(scan.command_result_seen && scan.incomplete.is_none());
-                let trace = crate::ingest::Staged::beside(
-                    dir.join(format!("trace-{phases}-{interface}.json")),
-                );
-                let graph = crate::ingest::Staged::beside(
-                    dir.join(format!("graph-{phases}-{interface}.json")),
-                );
-                super::super::emit::emit(scan, &trace, Some(&graph), phases).unwrap();
-                let actual = (
-                    std::fs::read(&trace.write_to).unwrap(),
-                    std::fs::read(&graph.write_to).unwrap(),
-                );
-                if let Some(expected) = &expected {
-                    assert_eq!(&actual, expected, "phases={phases}, interface={interface}");
-                } else {
-                    expected = Some(actual);
-                }
+                let actual = testlog::emitted(scan, &dir, phases);
+                assert!(actual.1.is_some(), "a graph is written");
+                let which = format!("phases={phases}, interface={interface}");
+                testlog::assert_same(&mut expected, actual, &which);
             }
         }
     }
 
     #[test]
     fn normalization_preserves_cache_retry_wait_and_missing_metadata_artifacts() {
-        use crate::ingest::testlog;
         let dir = std::env::temp_dir().join(format!(
             "retrace-normalized-artifacts-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let compare = |path: std::path::PathBuf| {
             let log = crate::ingest::infer(&path).unwrap();
             let mut expected = None;
@@ -3891,30 +3754,11 @@ mod tests {
                 let scan = runtime
                     .block_on(fixture_interface_scan(&log, false, interface))
                     .unwrap();
-                let trace =
-                    crate::ingest::Staged::beside(dir.join(format!("norm-{interface}-trace.json")));
-                let graph =
-                    crate::ingest::Staged::beside(dir.join(format!("norm-{interface}-graph.json")));
                 let state = scan.capture_state().to_json();
                 let host = scan.run_host.clone();
-                let summary = super::super::emit::emit(scan, &trace, Some(&graph), false).unwrap();
-                let graph_bytes = match summary.graph {
-                    super::super::emit::GraphOutcome::Written => {
-                        Some(std::fs::read(&graph.write_to).unwrap())
-                    }
-                    super::super::emit::GraphOutcome::NotWritten => None,
-                };
-                let actual = (
-                    std::fs::read(&trace.write_to).unwrap(),
-                    graph_bytes,
-                    state,
-                    host,
-                );
-                if let Some(expected) = &expected {
-                    assert_eq!(&actual, expected, "interface={interface}, log={path:?}");
-                } else {
-                    expected = Some(actual);
-                }
+                let actual = (testlog::emitted(scan, &dir, false), state, host);
+                let which = format!("interface={interface}, log={path:?}");
+                testlog::assert_same(&mut expected, actual, &which);
             }
         };
         compare(testlog::cache_hit_log(&dir));
@@ -3938,6 +3782,16 @@ mod tests {
             testlog::WaitStateCase::RemoteRetry,
         ] {
             compare(testlog::wait_state_log(&dir, case));
+        }
+        // What was uploaded to the caches, with values that buck2 does not know.
+        for (cache, dep_file) in [(0, 0), (6, 1), (i32::MAX, -1)] {
+            let path = testlog::demo_log(&dir, Some(1), true, true);
+            testlog::rewrite_action_ends(&path, |_, action| {
+                action.cache_upload_result = cache;
+                action.dep_file_cache_upload_result = dep_file;
+                action.allows_cache_upload = false;
+            });
+            compare(path);
         }
     }
 
@@ -3969,31 +3823,25 @@ mod tests {
                     }),
                     name: Some(buck2_data::ActionName {
                         category: cfg.to_owned(),
-                        identifier: String::new(),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 })),
             })
         }
         fn end(host: Option<&str>, deps: Vec<u64>) -> Data {
-            Data::SpanEnd(buck2_data::SpanEndEvent {
-                duration: Some(prost_types::Duration {
-                    seconds: 0,
-                    nanos: 2_000,
-                }),
-                data: Some(End::ActionExecution(Box::new(
-                    buck2_data::ActionExecutionEnd {
-                        execution_kind: buck2_data::ActionExecutionKind::Local as i32,
-                        hostname: host.map(str::to_owned),
-                        graph_producers: Some(buck2_data::ActionGraphProducers {
-                            span_ids: deps,
-                            ..Default::default()
-                        }),
+            testlog::span_end(
+                2,
+                End::ActionExecution(Box::new(buck2_data::ActionExecutionEnd {
+                    execution_kind: buck2_data::ActionExecutionKind::Local as i32,
+                    hostname: host.map(str::to_owned),
+                    graph_producers: Some(buck2_data::ActionGraphProducers {
+                        span_ids: deps,
                         ..Default::default()
-                    },
-                ))),
-                ..Default::default()
-            })
+                    }),
+                    ..Default::default()
+                })),
+            )
         }
         let event = |sid, parent_id, data, timestamp: bool| {
             Progress::Event(Box::new(buck2_data::BuckEvent {
@@ -4018,23 +3866,14 @@ mod tests {
             event(
                 21,
                 10,
-                Data::SpanStart(buck2_data::SpanStartEvent {
-                    data: Some(Start::ExecutorStage(Default::default())),
-                }),
+                testlog::span_start(Start::ExecutorStage(Default::default())),
                 true,
             ),
             event(10, 0, end(None, Vec::new()), true),
             event(
                 21,
                 10,
-                Data::SpanEnd(buck2_data::SpanEndEvent {
-                    duration: Some(prost_types::Duration {
-                        seconds: 0,
-                        nanos: 1_000,
-                    }),
-                    data: Some(End::ExecutorStage(Default::default())),
-                    ..Default::default()
-                }),
+                testlog::span_end(1, End::ExecutorStage(Default::default())),
                 true,
             ),
             event(10, 0, end(None, Vec::new()), true),
@@ -4046,11 +3885,7 @@ mod tests {
         }
         .encode_length_delimited_to_vec();
         for progress in values {
-            buck2_cli_proto::CommandProgress {
-                progress: Some(progress),
-            }
-            .encode_length_delimited(&mut bytes)
-            .unwrap();
+            bytes.extend(testlog::frame(progress));
         }
         let dir = std::env::temp_dir().join(format!(
             "retrace-normalized-lifecycle-{}",
@@ -4060,10 +3895,7 @@ mod tests {
         let path = dir.join("events.pb");
         std::fs::write(&path, bytes).unwrap();
         let log = crate::ingest::infer(&path).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let mut expected = None;
         for interface in 0..9 {
             let scan = runtime
@@ -4080,11 +3912,7 @@ mod tests {
             assert!(scan.capture_started && scan.command_result_seen);
             assert!(scan.incomplete.is_none() && scan.stages.is_empty());
             let actual = (scan.capture_state().to_json(), scan.actions);
-            if let Some(expected) = &expected {
-                assert_eq!(&actual, expected);
-            } else {
-                expected = Some(actual);
-            }
+            testlog::assert_same(&mut expected, actual, &format!("interface={interface}"));
         }
     }
 
@@ -4094,10 +3922,7 @@ mod tests {
             std::env::temp_dir().join(format!("retrace-command-profile-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = crate::ingest::infer(&crate::ingest::testlog::command_profile_log(&dir)).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         let mut expected_profile = None;
         for phases in [false, true] {
             let mut expected_bytes = None;
@@ -4132,11 +3957,8 @@ mod tests {
                 assert_eq!(cp.entries.len(), 5);
                 assert_eq!(cp.command_start_offset_us, profile.command_start_offset_us);
                 assert!(cp.approximate_alignment);
-                if let Some(expected) = &expected_profile {
-                    assert_eq!(&profile, expected);
-                } else {
-                    expected_profile = Some(profile.clone());
-                }
+                let which = format!("interface={interface}, phases={phases}");
+                testlog::assert_same(&mut expected_profile, profile.clone(), &which);
                 let trace = crate::ingest::Staged::beside(
                     dir.join(format!("{phases}-{interface}-trace.json")),
                 );
@@ -4151,11 +3973,7 @@ mod tests {
                     super::super::emit::GraphOutcome::NotWritten => None,
                 };
                 let bytes = (std::fs::read(&trace.write_to).unwrap(), graph_bytes);
-                if let Some(expected) = &expected_bytes {
-                    assert_eq!(&bytes, expected, "interface={interface}, phases={phases}");
-                } else {
-                    expected_bytes = Some(bytes);
-                }
+                testlog::assert_same(&mut expected_bytes, bytes, &which);
                 let parsed = crate::parse::parse(trace.write_to.to_str().unwrap()).unwrap();
                 assert_eq!(parsed.runs.len(), 1);
                 assert_eq!(parsed.runs[0].outcome, crate::types::Outcome::Success);
@@ -4174,16 +3992,9 @@ mod tests {
     #[test]
     fn batch_consumer_keeps_continues_local_and_first_error_exits_the_whole_scan() {
         use buck2_cli_proto::command_progress::Progress;
-        use prost::Message as _;
 
         fn frame(progress: Progress) -> buck2_error::Result<prost::bytes::BytesMut> {
-            Ok(prost::bytes::BytesMut::from(
-                buck2_cli_proto::CommandProgress {
-                    progress: Some(progress),
-                }
-                .encode_length_delimited_to_vec()
-                .as_slice(),
-            ))
+            Ok(testlog::frame(progress).as_slice().into())
         }
         fn instant(data: buck2_data::instant_event::Data, timestamp: bool) -> Progress {
             Progress::Event(Box::new(buck2_data::BuckEvent {
@@ -4191,16 +4002,11 @@ mod tests {
                     seconds: 123,
                     nanos: 0,
                 }),
-                data: Some(buck2_data::buck_event::Data::Instant(
-                    buck2_data::InstantEvent { data: Some(data) },
-                )),
+                data: Some(testlog::instant(data)),
                 ..Default::default()
             }))
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for phases in [false, true] {
             for batches in [false, true] {
                 for normalized in [false, true] {
@@ -4292,10 +4098,7 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for with_start_stamp in [false, true] {
             let log = crate::ingest::infer(&crate::ingest::testlog::demo_log_opts(
                 &dir,
@@ -4436,8 +4239,8 @@ mod tests {
             "CacheQuery",
             buck2_data::ExecutorStageEnd {
                 cache_query: Some(buck2_data::CacheQueryTimings {
-                    slot_wait_us: 0,
                     remote_lookup_us: 45,
+                    ..Default::default()
                 }),
                 ..Default::default()
             },
@@ -4542,26 +4345,12 @@ mod tests {
         use buck2_data::span_end_event::Data as End;
         use buck2_data::span_start_event::Data as Start;
         use prost::Message as _;
+        use testlog::span_start as start;
 
-        fn timestamp(us: i64) -> prost_types::Timestamp {
-            prost_types::Timestamp {
-                seconds: 1_700_000_000,
-                nanos: (us * 1_000) as i32,
-            }
-        }
-        fn duration(us: i64) -> prost_types::Duration {
-            prost_types::Duration {
-                seconds: 0,
-                nanos: (us * 1_000) as i32,
-            }
-        }
-        fn start(data: Start) -> Event {
-            Event::SpanStart(buck2_data::SpanStartEvent { data: Some(data) })
-        }
         fn end(data: End, us: Option<i64>) -> Event {
             Event::SpanEnd(buck2_data::SpanEndEvent {
                 data: Some(data),
-                duration: us.map(duration),
+                duration: us.map(testlog::dur),
                 ..Default::default()
             })
         }
@@ -4587,7 +4376,7 @@ mod tests {
 
         let mut bytes = buck2_data::Invocation {
             trace_id: Some(crate::ingest::testlog::RUN_ID.to_owned()),
-            start_time: Some(timestamp(0)),
+            start_time: Some(testlog::ts(0)),
             ..Default::default()
         }
         .encode_length_delimited_to_vec();
@@ -4671,27 +4460,11 @@ mod tests {
             ),
         ];
         for (us, sid, parent, data) in events {
-            buck2_cli_proto::CommandProgress {
-                progress: Some(buck2_cli_proto::command_progress::Progress::Event(
-                    Box::new(buck2_data::BuckEvent {
-                        timestamp: Some(timestamp(us)),
-                        trace_id: crate::ingest::testlog::RUN_ID.to_owned(),
-                        span_id: sid,
-                        parent_id: parent,
-                        data: Some(data),
-                    }),
-                )),
-            }
-            .encode_length_delimited(&mut bytes)
-            .unwrap();
+            bytes.extend(testlog::event(us, sid, parent, data));
         }
-        buck2_cli_proto::CommandProgress {
-            progress: Some(buck2_cli_proto::command_progress::Progress::Result(
-                Box::default(),
-            )),
-        }
-        .encode_length_delimited(&mut bytes)
-        .unwrap();
+        bytes.extend(testlog::frame(
+            buck2_cli_proto::command_progress::Progress::Result(Box::default()),
+        ));
         let dir = std::env::temp_dir().join(format!(
             "retrace-compact-stage-lifecycle-{}",
             std::process::id()
@@ -4700,10 +4473,7 @@ mod tests {
         let path = dir.join("fixture.pb");
         std::fs::write(&path, bytes).unwrap();
         let log = crate::ingest::infer(&path).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = testlog::runtime();
         for phases in [false, true] {
             for interface in [0, 4, 6, 7] {
                 let scan = runtime
@@ -4719,7 +4489,7 @@ mod tests {
                     .map(|s| {
                         (
                             s.name,
-                            s.ts - ts_us(&timestamp(0)),
+                            s.ts - ts_us(&testlog::ts(0)),
                             s.dur,
                             s.cancelled,
                             s.local_command().map(|c| c.argv.clone()),
@@ -5037,6 +4807,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn names_and_owner_fallbacks_are_preserved_before_interning() {
+        use buck2_data::action_key::Owner;
+
+        let start = buck2_data::ActionExecutionStart {
+            key: Some(buck2_data::ActionKey {
+                owner: Some(Owner::TargetLabel(buck2_data::ConfiguredTargetLabel {
+                    label: Some(buck2_data::TargetLabel {
+                        package: "fbcode//démo".to_owned(),
+                        name: "target".to_owned(),
+                    }),
+                    configuration: Some(buck2_data::Configuration {
+                        full_name: "cfg:x".to_owned(),
+                    }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            name: Some(buck2_data::ActionName {
+                category: " rustc ".to_owned(),
+                identifier: " lib.rs ".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let (action, cfg, category) = reference_action(17, 10, 20, &start, &Default::default());
+        assert_eq!(action.full_target, "fbcode//démo:target (rustc   lib.rs)");
+        assert_eq!(action.short(), "target (rustc   lib.rs)");
+        assert_eq!(cfg, "cfg:x");
+        assert_eq!(category, " rustc ");
+        assert_eq!((action.cfg, action.category), (0, 0));
+        for (owner, label) in [
+            (Some(Owner::BxlKey(Default::default())), "BxlKey"),
+            (
+                Some(Owner::TestTargetLabel(Default::default())),
+                "TestTargetLabel",
+            ),
+            (Some(Owner::AnonTarget(Default::default())), "AnonTarget"),
+            (
+                Some(Owner::LocalResourceSetup(Default::default())),
+                "LocalResourceSetup",
+            ),
+            (None, "?"),
+        ] {
+            let start = buck2_data::ActionExecutionStart {
+                key: Some(buck2_data::ActionKey {
+                    owner,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let (action, cfg, category) = reference_action(17, 10, 20, &start, &Default::default());
+            assert_eq!(action.full_target, format!("?:{label} ()"));
+            assert!(cfg.is_empty() && category.is_empty());
+        }
+    }
+
     fn label(package: &str, name: &str) -> buck2_data::TargetLabel {
         buck2_data::TargetLabel {
             package: package.to_owned(),
@@ -5047,16 +4873,15 @@ mod tests {
     fn configured(package: &str, name: &str) -> buck2_data::ConfiguredTargetLabel {
         buck2_data::ConfiguredTargetLabel {
             label: Some(label(package, name)),
-            configuration: None,
-            execution_configuration: None,
+            ..Default::default()
         }
     }
 
     fn anon(package: &str, name: &str) -> buck2_data::AnonTarget {
         buck2_data::AnonTarget {
             name: Some(label(package, name)),
-            execution_configuration: None,
             hash: "deadbeef".to_owned(),
+            ..Default::default()
         }
     }
 

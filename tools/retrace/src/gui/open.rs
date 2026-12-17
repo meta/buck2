@@ -34,6 +34,7 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
+use super::Gone;
 use super::Ready;
 use super::Worker;
 use super::driver;
@@ -290,19 +291,16 @@ impl Asked {
     /// Asks `source` for `query` on a thread of its own. Once this is dropped, nobody waits for
     /// the answer, and the source is told so.
     fn start(source: remote::Source, query: remote::Query) -> Self {
-        let (tx, worker, unwanted) = Worker::channel();
         let asked = query.clone();
-        let started = std::thread::Builder::new()
-            .name("retrace-elsewhere".into())
-            .spawn(move || {
-                // the list may be gone by now, and then nobody is waiting for the answer
-                drop(tx.send(source(&asked, &unwanted)));
-            });
+        let started = Worker::spawn("retrace-elsewhere", move |tx, unwanted| {
+            // the list may be gone by now, and then nobody is waiting for the answer
+            drop(tx.send(source(&asked, unwanted)));
+        });
         Self {
             query,
             found: remote::Found::default(),
             failed: started.is_err().then(|| "no thread to ask on".to_owned()),
-            asking: started.ok().map(|_| worker),
+            asking: started.ok(),
         }
     }
 
@@ -311,21 +309,14 @@ impl Asked {
         let Some(asking) = &self.asking else {
             return;
         };
-        let answer = match asking.try_recv() {
-            Ok(answer) => answer,
-            Err(mpsc::TryRecvError::Empty) => {
-                // nothing else wakes the window when the answer comes
-                ctx.request_repaint_after(Duration::from_millis(100));
-                return;
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Err(anyhow::anyhow!("the asking ended without an answer"))
-            }
+        let Some(answer) = asking.poll(ctx, Duration::from_millis(100)) else {
+            return;
         };
         self.asking = None;
         match answer {
-            Ok(found) => self.found = found,
-            Err(why) => self.failed = Some(format!("{why:#}")),
+            Ok(Ok(found)) => self.found = found,
+            Ok(Err(why)) => self.failed = Some(format!("{why:#}")),
+            Err(Gone) => self.failed = Some("the asking ended without an answer".to_owned()),
         }
     }
 }
@@ -718,11 +709,10 @@ impl RecentList {
                 search.poll(ctx);
             }
         }
-        let Some(reading) = &self.reading else {
-            return;
-        };
-        loop {
-            match reading.try_recv() {
+        while let Some(reading) = &self.reading
+            && let Some(read) = reading.poll(ctx, Duration::from_millis(100))
+        {
+            match read {
                 Ok((index, Read::Started(invoked))) => {
                     if let Some(slot) = self.invoked.get_mut(index) {
                         *slot = Some(invoked);
@@ -733,16 +723,10 @@ impl RecentList {
                         *slot = Some(outcome);
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    // nothing else wakes the window when the worker sends something
-                    ctx.request_repaint_after(Duration::from_millis(100));
-                    return;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Err(Gone) => {
                     self.reading = None;
                     // what this frame drew before now has not seen the last of what was read
                     ctx.request_repaint();
-                    return;
                 }
             }
         }
@@ -758,34 +742,30 @@ fn read_logs(logs: Vec<PathBuf>) -> Option<Worker<(usize, Read)>> {
     if logs.is_empty() {
         return None;
     }
-    let (tx, worker, cancel) = Worker::channel();
-    std::thread::Builder::new()
-        .name("retrace-recent".into())
-        .spawn(move || {
-            for (index, log) in logs.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Ok(invoked) = ingest::invoked(log)
-                    && tx.send((index, Read::Started(invoked))).is_err()
-                {
-                    // the list was dropped while this was still reading
-                    return;
-                }
+    Worker::spawn("retrace-recent", move |tx, cancel| {
+        for (index, log) in logs.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
             }
-            for (index, log) in logs.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Ok(outcome) = ingest::outcome(log, &cancel)
-                    && tx.send((index, Read::Ended(outcome))).is_err()
-                {
-                    return;
-                }
+            if let Ok(invoked) = ingest::invoked(log)
+                && tx.send((index, Read::Started(invoked))).is_err()
+            {
+                // the list was dropped while this was still reading
+                return;
             }
-        })
-        .ok()
-        .map(|_| worker)
+        }
+        for (index, log) in logs.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(outcome) = ingest::outcome(log, cancel)
+                && tx.send((index, Read::Ended(outcome))).is_err()
+            {
+                return;
+            }
+        }
+    })
+    .ok()
 }
 
 /// The columns of the recent-commands table, in the order they are drawn. A command line's
@@ -1537,7 +1517,7 @@ impl RecentRow {
 
 /// A Command ID cut down to its first group of digits, which is enough to tell the listed
 /// commands apart. The box searches the whole ID.
-fn short_id(id: &str) -> String {
+pub(super) fn short_id(id: &str) -> String {
     match id.split_once('-') {
         Some((first, _)) => format!("{first}\u{2026}"),
         None => id.to_owned(),

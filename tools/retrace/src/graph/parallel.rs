@@ -263,7 +263,6 @@ fn parse_batch(
     raw: RawBatch,
     names: &SharedNames,
     path: &str,
-    need_deps: bool,
     stop: &AtomicBool,
 ) -> anyhow::Result<ParsedBatch> {
     let mut it = Interner::new();
@@ -290,15 +289,7 @@ fn parse_batch(
         let mut target = None;
         let mut join = false;
         let mark = it.mark();
-        let kind = match scan_object(
-            b,
-            &mut it,
-            &mut dbuf,
-            &mut obuf,
-            &mut target,
-            &mut join,
-            need_deps,
-        ) {
+        let kind = match scan_object(b, &mut it, &mut dbuf, &mut obuf, &mut target, &mut join) {
             Ok(kind) => kind,
             Err(error) => {
                 it.rollback(mark);
@@ -360,7 +351,6 @@ fn merge_batch<F: Fn() -> anyhow::Result<()>>(
     batch: ParsedBatch,
     out: &mut Merged,
     path: &str,
-    need_deps: bool,
     check: &F,
 ) -> anyhow::Result<()> {
     // The batches arrive in the order of the file, and each lists its names in the order it
@@ -422,9 +412,6 @@ fn merge_batch<F: Fn() -> anyhow::Result<()>>(
                     out.pending_drops += 1;
                     continue;
                 }
-                if !need_deps {
-                    continue;
-                }
                 let Some(target) = target else {
                     out.bad_rows += 1;
                     continue;
@@ -481,25 +468,23 @@ fn receive<F: Fn() -> anyhow::Result<()>>(
 pub(super) fn scan<R: BufRead, F: Fn() -> anyhow::Result<()>>(
     reader: &mut R,
     path: &str,
-    need_deps: bool,
     config: Config,
     check: &F,
 ) -> anyhow::Result<GraphRows> {
-    scan_with_parser(reader, path, need_deps, config, check, parse_batch)
+    scan_with_parser(reader, path, config, check, parse_batch)
 }
 
 fn scan_with_parser<R: BufRead, F: Fn() -> anyhow::Result<()>, P>(
     reader: &mut R,
     path: &str,
-    need_deps: bool,
     config: Config,
     check: &F,
     parse: P,
 ) -> anyhow::Result<GraphRows>
 where
-    P: Fn(RawBatch, &SharedNames, &str, bool, &AtomicBool) -> anyhow::Result<ParsedBatch> + Sync,
+    P: Fn(RawBatch, &SharedNames, &str, &AtomicBool) -> anyhow::Result<ParsedBatch> + Sync,
 {
-    scan_starting(reader, path, need_deps, config, check, parse, &|_| Ok(()))
+    scan_starting(reader, path, config, check, parse, &|_| Ok(()))
 }
 
 /// `may_start` is asked before each worker's thread is started, and can refuse it as the
@@ -507,14 +492,13 @@ where
 fn scan_starting<R: BufRead, F: Fn() -> anyhow::Result<()>, P, S>(
     reader: &mut R,
     path: &str,
-    need_deps: bool,
     config: Config,
     check: &F,
     parse: P,
     may_start: &S,
 ) -> anyhow::Result<GraphRows>
 where
-    P: Fn(RawBatch, &SharedNames, &str, bool, &AtomicBool) -> anyhow::Result<ParsedBatch> + Sync,
+    P: Fn(RawBatch, &SharedNames, &str, &AtomicBool) -> anyhow::Result<ParsedBatch> + Sync,
     S: Fn(usize) -> std::io::Result<()>,
 {
     anyhow::ensure!(
@@ -541,10 +525,7 @@ where
                             if stop.load(Ordering::Relaxed) {
                                 break;
                             }
-                            if results
-                                .send(parse(raw, names, path, need_deps, stop))
-                                .is_err()
-                            {
+                            if results.send(parse(raw, names, path, stop)).is_err() {
                                 break;
                             }
                         }
@@ -577,7 +558,7 @@ where
                 // the next raw batch only after making a free slot.
                 if sent - consumed == started {
                     let batch = receive(&workers[consumed % started], check)?;
-                    merge_batch(batch, &mut out, path, need_deps, check)?;
+                    merge_batch(batch, &mut out, path, check)?;
                     consumed += 1;
                 }
                 let ordinal = u32::try_from(sent).context("too many batches of graph rows")?;
@@ -608,7 +589,7 @@ where
             }
             while consumed < sent {
                 let batch = receive(&workers[consumed % started], check)?;
-                merge_batch(batch, &mut out, path, need_deps, check)?;
+                merge_batch(batch, &mut out, path, check)?;
                 consumed += 1;
             }
             Ok(out)
@@ -668,15 +649,13 @@ mod tests {
         )
     }
 
-    fn compare(body: &[u8], need_deps: bool) {
-        let ordinary =
-            scan_rows_serial(&mut Cursor::new(body), "test-graph", need_deps, &|| Ok(()));
+    fn compare(body: &[u8]) {
+        let ordinary = scan_rows_serial(&mut Cursor::new(body), "test-graph", &|| Ok(()));
         for workers in [1, 2, 3, 4, MAX_WORKERS] {
             for bytes in [1, 53, 4096] {
                 let actual = scan(
                     &mut Cursor::new(body),
                     "test-graph",
-                    need_deps,
                     Config { workers, bytes },
                     &|| Ok(()),
                 );
@@ -719,13 +698,11 @@ mod tests {
             b"{\"graph\":{\"enc\":2}}\n{\"t\":\"\xff\"}\n{\"t\":\"a\"}\n",
         ];
         for case in cases {
-            compare(case, true);
-            compare(case, false);
+            compare(case);
         }
         let rows = scan(
             &mut Cursor::new(cases[2]),
             "test-graph",
-            true,
             Config {
                 workers: 2,
                 bytes: 53,
@@ -780,29 +757,26 @@ mod tests {
         ];
         for body in cases {
             std::fs::write(&path, body).unwrap();
-            for need_deps in [false, true] {
-                for repair_cycles in [false, true] {
-                    let opts = GraphLoadOpts {
-                        need_deps,
-                        quiet: true,
-                        repair_cycles,
-                        max_input_bytes: crate::parse::DEFAULT_MAX_INPUT_BYTES,
-                    };
-                    let expected = load_graph_with_workers(p, opts, || Ok(()), 0);
-                    for workers in [2, 3, 4] {
-                        let actual = load_graph_with_workers(p, opts, || Ok(()), workers);
-                        match (&expected, actual) {
-                            (Ok(a), Ok(mut b)) => {
-                                b.load_ms = a.load_ms;
-                                assert_eq!(a, &b);
-                            }
-                            (Err(a), Err(b)) => assert_eq!(format!("{a:#}"), format!("{b:#}")),
-                            pair => panic!(
-                                "full graph changed admission: {} vs {}",
-                                pair.0.is_ok(),
-                                pair.1.is_ok()
-                            ),
+            for repair_cycles in [false, true] {
+                let opts = GraphLoadOpts {
+                    quiet: true,
+                    repair_cycles,
+                    max_input_bytes: crate::parse::DEFAULT_MAX_INPUT_BYTES,
+                };
+                let expected = load_graph_with_workers(p, opts, || Ok(()), 0);
+                for workers in [2, 3, 4] {
+                    let actual = load_graph_with_workers(p, opts, || Ok(()), workers);
+                    match (&expected, actual) {
+                        (Ok(a), Ok(mut b)) => {
+                            b.load_ms = a.load_ms;
+                            assert_eq!(a, &b);
                         }
+                        (Err(a), Err(b)) => assert_eq!(format!("{a:#}"), format!("{b:#}")),
+                        pair => panic!(
+                            "full graph changed admission: {} vs {}",
+                            pair.0.is_ok(),
+                            pair.1.is_ok()
+                        ),
                     }
                 }
             }
@@ -888,7 +862,7 @@ mod tests {
         // and the scan hands that room on: what a parsed batch gives back is empty, and as
         // large as the batch it held
         let names = SharedNames::new();
-        let parsed = parse_batch(batch, &names, "room", true, &AtomicBool::new(false)).unwrap();
+        let parsed = parse_batch(batch, &names, "room", &AtomicBool::new(false)).unwrap();
         assert!(parsed.spent.is_empty());
         assert_eq!(parsed.spent.as_ptr(), before);
         assert_eq!(parsed.spent.capacity(), 4096);
@@ -989,14 +963,13 @@ mod tests {
             "{\"graph\":{\"enc\":2}}\n{\"graph\":{\"enc\":1}}",
         ] {
             let reader = || ErrorAtEnd(Cursor::new(body.as_bytes().to_vec()));
-            let expected = scan_rows_serial(&mut reader(), "read-failure", true, &|| Ok(()))
+            let expected = scan_rows_serial(&mut reader(), "read-failure", &|| Ok(()))
                 .err()
                 .unwrap();
             for bytes in [1, 4096] {
                 let actual = scan(
                     &mut reader(),
                     "read-failure",
-                    true,
                     Config { workers: 4, bytes },
                     &|| Ok(()),
                 )
@@ -1014,30 +987,28 @@ mod tests {
         let got = scan_with_parser(
             &mut Cursor::new(body),
             "ordered",
-            true,
             Config {
                 workers: 2,
                 bytes: 1,
             },
             &|| Ok(()),
-            |raw, names, path, need_deps, stop| {
+            |raw, names, path, stop| {
                 if raw.bytes.starts_with(b"{\"graph\"") {
                     let limit = Instant::now() + Duration::from_secs(5);
                     while !second_finished.load(Ordering::Acquire) {
                         anyhow::ensure!(Instant::now() < limit, "second worker never ran");
                         std::thread::yield_now();
                     }
-                    parse_batch(raw, names, path, need_deps, stop)
+                    parse_batch(raw, names, path, stop)
                 } else {
-                    let result = parse_batch(raw, names, path, need_deps, stop);
+                    let result = parse_batch(raw, names, path, stop);
                     second_finished.store(true, Ordering::Release);
                     result
                 }
             },
         )
         .unwrap();
-        let expected =
-            scan_rows_serial(&mut Cursor::new(body), "ordered", true, &|| Ok(())).unwrap();
+        let expected = scan_rows_serial(&mut Cursor::new(body), "ordered", &|| Ok(())).unwrap();
         assert_eq!(shown(&expected), shown(&got));
     }
 
@@ -1091,7 +1062,7 @@ mod tests {
             );
             row += 1;
         }
-        let expected = scan_rows_serial(&mut Cursor::new(&body[..]), "real-size", true, &|| Ok(()))
+        let expected = scan_rows_serial(&mut Cursor::new(&body[..]), "real-size", &|| Ok(()))
             .expect("should scan the rows with one thread");
         assert!(expected.dropped_interior > 0 && expected.bad_rows > 0);
         for workers in [2, MAX_WORKERS] {
@@ -1100,15 +1071,14 @@ mod tests {
             let got = scan_with_parser(
                 &mut Cursor::new(&body[..]),
                 "real-size",
-                true,
                 Config::new(workers),
                 &|| Ok(()),
-                |raw, names, path, need_deps, stop| {
+                |raw, names, path, stop| {
                     batches.fetch_add(1, Ordering::Relaxed);
                     if raw.bytes.len() < BATCH_BYTES {
                         short.fetch_add(1, Ordering::Relaxed);
                     }
-                    parse_batch(raw, names, path, need_deps, stop)
+                    parse_batch(raw, names, path, stop)
                 },
             )
             .expect("should scan the rows with several threads");
@@ -1125,9 +1095,8 @@ mod tests {
     #[test]
     fn a_scan_goes_on_with_the_workers_that_could_be_started() {
         let body = rows_that_share_names(600);
-        let expected =
-            scan_rows_serial(&mut Cursor::new(&body[..]), "few-threads", true, &|| Ok(()))
-                .expect("should scan the rows with one thread");
+        let expected = scan_rows_serial(&mut Cursor::new(&body[..]), "few-threads", &|| Ok(()))
+            .expect("should scan the rows with one thread");
         let config = Config {
             workers: 4,
             bytes: 53,
@@ -1138,13 +1107,12 @@ mod tests {
             let got = scan_starting(
                 &mut Cursor::new(&body[..]),
                 "few-threads",
-                true,
                 config,
                 &|| Ok(()),
-                |raw, names, path, need_deps, stop| {
+                |raw, names, path, stop| {
                     let worker = std::thread::current().name().map(str::to_owned);
                     used.lock().unwrap().extend(worker);
-                    parse_batch(raw, names, path, need_deps, stop)
+                    parse_batch(raw, names, path, stop)
                 },
                 &|index| {
                     if index < started {
@@ -1167,7 +1135,6 @@ mod tests {
         let refused = scan_starting(
             &mut Cursor::new(&body[..]),
             "few-threads",
-            true,
             config,
             &|| Ok(()),
             parse_batch,
@@ -1184,8 +1151,7 @@ mod tests {
     #[test]
     fn names_shared_by_many_batches_get_the_ids_of_a_scan_by_one_thread() {
         let body = rows_that_share_names(600);
-        compare(&body, true);
-        compare(&body, false);
+        compare(&body);
     }
 
     #[test]
@@ -1202,13 +1168,12 @@ mod tests {
         let got = scan_with_parser(
             &mut Cursor::new(body.as_bytes()),
             "reversed",
-            true,
             Config {
                 workers: 4,
                 bytes: 1,
             },
             &|| Ok(()),
-            |raw, names, path, need_deps, stop| {
+            |raw, names, path, stop| {
                 let ordinal = raw.ordinal as usize;
                 let limit = Instant::now() + Duration::from_secs(5);
                 while added
@@ -1218,7 +1183,7 @@ mod tests {
                     anyhow::ensure!(Instant::now() < limit, "the batch after never ran");
                     std::thread::yield_now();
                 }
-                let result = parse_batch(raw, names, path, need_deps, stop);
+                let result = parse_batch(raw, names, path, stop);
                 added[ordinal].store(true, Ordering::Release);
                 result
             },
@@ -1232,10 +1197,7 @@ mod tests {
                 .collect::<Vec<&str>>(),
             ["a", "x", "y", "b", "z"]
         );
-        let expected =
-            scan_rows_serial(&mut Cursor::new(body.as_bytes()), "reversed", true, &|| {
-                Ok(())
-            })
+        let expected = scan_rows_serial(&mut Cursor::new(body.as_bytes()), "reversed", &|| Ok(()))
             .expect("should scan the same rows with one thread");
         assert_eq!(shown(&expected), shown(&got));
     }
@@ -1250,7 +1212,6 @@ mod tests {
         let error = scan(
             &mut Cursor::new(body.as_bytes()),
             "cancel",
-            true,
             Config {
                 workers: 4,
                 bytes: 1,
@@ -1268,13 +1229,12 @@ mod tests {
         let failed = scan_with_parser(
             &mut Cursor::new(body.as_bytes()),
             "worker",
-            true,
             Config {
                 workers: 4,
                 bytes: 1,
             },
             &|| Ok(()),
-            |_, _, _, _, _| {
+            |_, _, _, _| {
                 parsed.fetch_add(1, Ordering::Relaxed);
                 anyhow::bail!("injected parser failure")
             },
@@ -1287,15 +1247,14 @@ mod tests {
         let failed = scan_with_parser(
             &mut Cursor::new(body),
             "earlier",
-            true,
             Config {
                 workers: 2,
                 bytes: 1,
             },
             &|| Ok(()),
-            |raw, names, path, need_deps, stop| {
+            |raw, names, path, stop| {
                 if raw.bytes.starts_with(b"{\"graph\"") {
-                    parse_batch(raw, names, path, need_deps, stop)
+                    parse_batch(raw, names, path, stop)
                 } else {
                     anyhow::bail!("later parser failure")
                 }
@@ -1314,15 +1273,14 @@ mod tests {
             let error = scan_with_parser(
                 &mut Cursor::new(body.as_bytes()),
                 "worker-panic",
-                true,
                 Config {
                     workers: 2,
                     bytes: 1,
                 },
                 &|| Ok(()),
-                |raw, names, path, need_deps, stop| {
+                |raw, names, path, stop| {
                     if raw.bytes.starts_with(b"{\"graph\"") {
-                        parse_batch(raw, names, path, need_deps, stop)
+                        parse_batch(raw, names, path, stop)
                     } else {
                         panic!("injected graph parser panic");
                     }

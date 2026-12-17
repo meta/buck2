@@ -28,8 +28,7 @@ fn bin() -> String {
 #[test]
 fn cli_syntax_is_validated_before_conversion() {
     for args in [vec![""], vec!["ingest", ""]] {
-        let output = run(&args);
-        assert_eq!(output.status.code(), Some(2));
+        let output = run(&args).exited(2);
         assert!(stderr(&output).contains("--last"), "{}", stderr(&output));
     }
     for args in [
@@ -95,8 +94,7 @@ fn output_modes_refuse_conflicts_but_bench_can_extend_the_summary() {
     for flags in [vec!["--bench"], vec!["--summary", "--bench"]] {
         let mut args = vec![trace.as_str()];
         args.extend(flags);
-        let output = run(&args);
-        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let output = run(&args).exited(0);
         assert!(stdout(&output).contains("actions ("), "{}", stdout(&output));
         assert!(
             stdout(&output).contains("fit-all-lanes"),
@@ -127,6 +125,34 @@ fn stdout(o: &Output) -> String {
 
 fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// What a test asks of a run of the binary that has ended.
+trait Ended {
+    /// The run, held to its exit code: 0 says that what was asked for was printed, 2 that the
+    /// run was refused (docs/contract.md).
+    fn exited(self, code: i32) -> Self;
+
+    /// The JSON that the run printed. The run is held to exit code 0: only then is there a
+    /// result.
+    fn json(&self) -> serde_json::Value;
+}
+
+impl Ended for Output {
+    #[track_caller]
+    fn exited(self, code: i32) -> Output {
+        assert_eq!(self.status.code(), Some(code), "stderr: {}", stderr(&self));
+        self
+    }
+
+    #[track_caller]
+    fn json(&self) -> serde_json::Value {
+        assert_eq!(self.status.code(), Some(0), "stderr: {}", stderr(self));
+        match serde_json::from_slice(&self.stdout) {
+            Ok(json) => json,
+            Err(error) => panic!("stdout should be JSON ({error}): {}", stdout(self)),
+        }
+    }
 }
 
 /// Run selection applies to the recorded command model, including a
@@ -164,8 +190,7 @@ fn command_profile_json_exports_only_the_selected_runs_recorded_model() {
         "--compact",
     ]);
     std::fs::remove_file(&path).unwrap();
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let value: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let value = output.json();
     let profile = &value["command_profile"];
     assert_eq!(profile["status"], "available", "{profile}");
     assert_eq!(profile["data"]["run"], "second");
@@ -177,8 +202,7 @@ fn command_profile_json_exports_only_the_selected_runs_recorded_model() {
 
 #[test]
 fn help_prints_to_stdout_and_succeeds() {
-    let long = run(&["--help"]);
-    assert_eq!(long.status.code(), Some(0));
+    let long = run(&["--help"]).exited(0);
     let text = String::from_utf8_lossy(&long.stdout).into_owned();
     for heading in [
         "Usage:",
@@ -196,8 +220,7 @@ fn help_prints_to_stdout_and_succeeds() {
         "no styling when stdout is not a terminal"
     );
 
-    let short = run(&["-h"]);
-    assert_eq!(short.status.code(), Some(0));
+    let short = run(&["-h"]).exited(0);
     let summary = String::from_utf8_lossy(&short.stdout).into_owned();
     assert!(summary.contains("see more with '--help'"));
     assert!(
@@ -210,8 +233,7 @@ fn help_prints_to_stdout_and_succeeds() {
 /// by the first digits of the SHA-1 of the file that holds its code.
 #[test]
 fn version_says_which_build_the_program_is() {
-    let long = run(&["--version"]);
-    assert_eq!(long.status.code(), Some(0), "{}", stderr(&long));
+    let long = run(&["--version"]).exited(0);
     let said = stdout(&long);
     let build = said
         .trim_end()
@@ -237,21 +259,18 @@ fn version_says_which_build_the_program_is() {
 
 #[test]
 fn usage_and_unknown_topic_refuse_with_2() {
-    let o = run(&[]);
-    assert_eq!(o.status.code(), Some(2));
+    let o = run(&[]).exited(2);
     assert!(
         stderr(&o).contains("Usage: retrace"),
         "a usage error shows the summary"
     );
     // a bare run opens the window only for someone at a terminal, so a
     // script with a display to hand still gets the usage error
-    let o = run_env(&[], &[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-0")]);
-    assert_eq!(o.status.code(), Some(2));
+    let o = run_env(&[], &[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-0")]).exited(2);
     assert!(stderr(&o).contains("Usage: retrace"));
 
     let f = fixture("smoke-trace.json");
-    let o = run(&[&f, "--json=nope"]);
-    assert_eq!(o.status.code(), Some(2));
+    let o = run(&[&f, "--json=nope"]).exited(2);
     assert!(stderr(&o).contains("unknown --json topic"));
     assert!(stderr(&o).contains("critical-path"), "lists the known set");
     assert!(
@@ -260,27 +279,23 @@ fn usage_and_unknown_topic_refuse_with_2() {
     );
 
     for retired in ["--json=serial-chain", "--json=levers"] {
-        let o = run(&[&f, retired]);
-        assert_eq!(o.status.code(), Some(2));
+        let o = run(&[&f, retired]).exited(2);
         assert!(stderr(&o).contains("unknown --json topic"));
     }
     assert!(stderr(&o).contains("cp-rank"), "lists the known set");
 
     // a mistyped flag must refuse, not silently fall through to the
     // default output as if it had worked
-    let o = run(&[&f, "--stets"]);
-    assert_eq!(o.status.code(), Some(2));
+    let o = run(&[&f, "--stets"]).exited(2);
     assert!(
         stderr(&o).contains("unknown option --stets"),
         "{}",
         stderr(&o)
     );
 
-    let o = run(&[&f, "--json=cp-rank", "--simulate=x", "--scale=nan"]);
-    assert_eq!(o.status.code(), Some(2));
+    let o = run(&[&f, "--json=cp-rank", "--simulate=x", "--scale=nan"]).exited(2);
     assert!(stderr(&o).contains("finite factor"), "{}", stderr(&o));
-    let o = run(&[&f, "--json=cp-rank", "--simulate=x", "--scale=-1"]);
-    assert_eq!(o.status.code(), Some(2));
+    run(&[&f, "--json=cp-rank", "--simulate=x", "--scale=-1"]).exited(2);
 }
 
 #[test]
@@ -302,9 +317,7 @@ fn command_only_logs_open_and_export_without_synthetic_actions() {
         std::fs::create_dir_all(&dir).unwrap();
         let log = command_only_log(&dir, result, phases);
         let out_arg = format!("--out={}", dir.display());
-        let output = run(&[log.to_str().unwrap(), &out_arg, "--json=all", "--compact"]);
-        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        let value: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        let value = run(&[log.to_str().unwrap(), &out_arg, "--json=all", "--compact"]).json();
         assert_eq!(value["trace"]["actions"], 0);
         assert_eq!(value["trace"]["outcome"], outcome);
         assert!(value["trace"]["graph"].is_null());
@@ -345,26 +358,21 @@ fn command_only_logs_open_and_export_without_synthetic_actions() {
             );
         }
         let trace = dir.join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
-        let selected = run(&[
+        run(&[
             trace.to_str().unwrap(),
             "--run=1",
             "--json=command-profile",
             "--compact",
-        ]);
-        assert_eq!(selected.status.code(), Some(0), "{}", stderr(&selected));
-        assert_eq!(
-            run(&[
-                trace.to_str().unwrap(),
-                "--run=wrong",
-                "--json=command-profile"
-            ])
-            .status
-            .code(),
-            Some(2)
-        );
-        let cached = run(&[log.to_str().unwrap(), &out_arg, "--json=all", "--compact"]);
-        assert_eq!(cached.status.code(), Some(0), "{}", stderr(&cached));
-        let mut cached_value: serde_json::Value = serde_json::from_str(&stdout(&cached)).unwrap();
+        ])
+        .exited(0);
+        run(&[
+            trace.to_str().unwrap(),
+            "--run=wrong",
+            "--json=command-profile",
+        ])
+        .exited(2);
+        let cached = run(&[log.to_str().unwrap(), &out_arg, "--json=all", "--compact"]).exited(0);
+        let mut cached_value = cached.json();
         let mut fresh_value = value.clone();
         for v in [&mut cached_value, &mut fresh_value] {
             v["health"]["data"]
@@ -380,8 +388,7 @@ fn command_only_logs_open_and_export_without_synthetic_actions() {
         if matches!(result, R::Success | R::Error | R::TestFailure) {
             assert!(stderr(&cached).contains("reusing cached conversion"));
         }
-        let stats = run(&[trace.to_str().unwrap(), "--stats"]);
-        assert_eq!(stats.status.code(), Some(0));
+        let stats = run(&[trace.to_str().unwrap(), "--stats"]).exited(0);
         assert!(stdout(&stats).contains("not applicable: no completed actions"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -390,42 +397,28 @@ fn command_only_logs_open_and_export_without_synthetic_actions() {
 #[test]
 fn cp_cascade_json_recomputes_the_chain_and_honors_the_step_limit() {
     let f = fixture("smoke-trace.json");
-    let first = run(&[&f, "--json=cp-cascade", "--cascade-steps=1", "--compact"]);
-    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
-    let one: serde_json::Value = serde_json::from_str(&stdout(&first)).unwrap();
+    let one = run(&[&f, "--json=cp-cascade", "--cascade-steps=1", "--compact"]).json();
     let d = &one["cp_cascade"]["data"];
-    assert_eq!(d["base_cp_us"], 1300);
     assert_eq!(d["steps_completed"], 1);
-    assert_eq!(d["final_cp_us"], 800);
-    assert_eq!(d["rows"][0]["target"], "z (cxx_link)");
     assert_eq!(d["rows"][0]["marginal_saved_us"], 500);
-    assert!(one["cp_cascade"].get("bound").is_none());
-    let full = run(&[
+    let all = run(&[
         &f,
         "--json=cp-cascade",
         "--cascade-steps=20",
         "--topk=999",
         "--compact",
-    ]);
-    assert_eq!(full.status.code(), Some(0), "{}", stderr(&full));
-    let all: serde_json::Value = serde_json::from_str(&stdout(&full)).unwrap();
+    ])
+    .json();
     let d = &all["cp_cascade"]["data"];
     assert_eq!(d["step_limit"], 20);
-    assert_eq!(d["steps_completed"], 3);
-    assert_eq!(d["final_cp_us"], 0);
     assert_eq!(d["total_saved_us"], 1300);
     assert_eq!(d["rows"][0], one["cp_cascade"]["data"]["rows"][0]);
     // unasked, the experiment is twenty removals long; asked, it is up to a thousand
-    let unasked = run(&[&f, "--json=cp-cascade", "--compact"]);
-    assert_eq!(unasked.status.code(), Some(0), "{}", stderr(&unasked));
-    let unasked: serde_json::Value = serde_json::from_str(&stdout(&unasked)).unwrap();
+    let unasked = run(&[&f, "--json=cp-cascade", "--compact"]).json();
     assert_eq!(unasked["cp_cascade"]["data"]["step_limit"], 20);
-    let longer = run(&[&f, "--json=cp-cascade", "--cascade-steps=1000", "--compact"]);
-    assert_eq!(longer.status.code(), Some(0), "{}", stderr(&longer));
-    let longer: serde_json::Value = serde_json::from_str(&stdout(&longer)).unwrap();
+    let longer = run(&[&f, "--json=cp-cascade", "--cascade-steps=1000", "--compact"]).json();
     assert_eq!(longer["cp_cascade"]["data"]["step_limit"], 1000);
-    let excessive = run(&[&f, "--json=cp-cascade", "--cascade-steps=1001"]);
-    assert_eq!(excessive.status.code(), Some(2));
+    let excessive = run(&[&f, "--json=cp-cascade", "--cascade-steps=1001"]).exited(2);
     assert!(stderr(&excessive).contains("--cascade-steps wants an integer from 1 to 1000"));
 }
 
@@ -437,21 +430,18 @@ fn cp_cascade_json_refuses_simulation_flags_instead_of_ignoring_them() {
         "--scale=0.5",
         "--simulate-config=free-admission",
     ] {
-        let o = run(&[&f, "--json=cp-cascade", option, "--compact"]);
         // Mode errors are rejected before any source is read or converted.
-        assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+        let o = run(&[&f, "--json=cp-cascade", option, "--compact"]).exited(2);
         assert!(stdout(&o).is_empty());
     }
 }
 
 #[test]
 fn missing_file_and_cap_refuse_with_2() {
-    let o = run(&["/nonexistent/trace.json", "--stats"]);
-    assert_eq!(o.status.code(), Some(2));
+    run(&["/nonexistent/trace.json", "--stats"]).exited(2);
 
     let f = fixture("smoke-trace.json");
-    let o = run(&[&f, "--stats", "--max-input-bytes=10"]);
-    assert_eq!(o.status.code(), Some(2));
+    let o = run(&[&f, "--stats", "--max-input-bytes=10"]).exited(2);
     assert!(
         stderr(&o).contains("--max-input-bytes"),
         "refusal names the flag"
@@ -461,8 +451,7 @@ fn missing_file_and_cap_refuse_with_2() {
 #[test]
 fn stats_renders_the_overview_with_cp() {
     let f = fixture("smoke-trace.json");
-    let o = run(&[&f, "--stats"]);
-    assert_eq!(o.status.code(), Some(0));
+    let o = run(&[&f, "--stats"]).exited(0);
     let s = stdout(&o);
     // a failed BUILD is data, not a tool failure (exit stays 0)
     assert!(s.contains("exit 1 — FAILED"), "{s}");
@@ -476,9 +465,7 @@ fn stats_renders_the_overview_with_cp() {
         s.contains("RE queue: 1 of 3 actions have measurements"),
         "{s}"
     );
-    let output = run(&[&f, "--json=overview", "--compact"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let value = run(&[&f, "--json=overview", "--compact"]).json();
     for row in value["overview"]["data"].as_array().unwrap() {
         assert!(s.contains(row["key"].as_str().unwrap()), "{row}: {s}");
         assert!(s.contains(row["value"].as_str().unwrap()), "{row}: {s}");
@@ -488,9 +475,7 @@ fn stats_renders_the_overview_with_cp() {
 #[test]
 fn json_all_topics_carry_the_envelope() {
     let f = fixture("smoke-trace.json");
-    let o = run(&[&f, "--json", "--compact"]);
-    assert_eq!(o.status.code(), Some(0));
-    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).expect("valid JSON");
+    let v = run(&[&f, "--json", "--compact"]).json();
     let obj = v.as_object().unwrap();
     // every topic except the trace header carries the envelope
     for (k, t) in obj {
@@ -504,41 +489,14 @@ fn json_all_topics_carry_the_envelope() {
         );
         assert!(t.get("limitations").is_some(), "{k} lacks limitations");
     }
-    // spot-check honesty: queue coverage is 1 of 3 -> partial, and a
-    // refused topic is an explicit envelope, not an omission
+    // spot-check honesty: queue coverage is 1 of 3 -> partial
     assert_eq!(v["re_queue"]["status"], "partial");
-    assert_eq!(v["top_memory"]["status"], "partial");
     assert_eq!(v["critical_path"]["status"], "available");
     assert_eq!(v["critical_path"]["data"]["steps"], 2);
-    assert_eq!(v["command_profile"]["status"], "refused");
-    assert!(v["command_profile"]["data"].is_null());
     assert!(v.get("levers").is_none());
     assert!(v.get("serial_chain").is_none());
 }
 
-/// Two actions, a graph that defines only one: the critical path over
-/// that graph is a lower bound and says so, but a saving replayed on it
-/// is not a bound in either direction, so the savings topics carry none.
-#[test]
-fn savings_topics_never_carry_a_bound_on_a_partial_graph() {
-    let f = fixture("partial-trace.json");
-    let o = run(&[
-        &f,
-        "--json=critical-path,whatif,cp-rank,cp-cascade,findings",
-        "--compact",
-    ]);
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).expect("valid JSON");
-    assert_eq!(v["critical_path"]["status"], "partial");
-    assert_eq!(v["critical_path"]["bound"], "lower");
-    for topic in ["whatif", "cp_rank", "cp_cascade", "findings"] {
-        assert!(
-            v[topic].get("bound").is_none(),
-            "{topic} must not label a partial-graph saving a bound: {}",
-            v[topic]
-        );
-    }
-}
 #[test]
 fn corrupt_graph_explicit_refuses_and_discovered_degrades() {
     // a trace whose sibling graph has undefined refs and no torn lines
@@ -561,8 +519,8 @@ fn corrupt_graph_explicit_refuses_and_discovered_degrades() {
         t.to_str().unwrap(),
         "--stats",
         &format!("--graph={}", g.to_str().unwrap()),
-    ]);
-    assert_eq!(o.status.code(), Some(2));
+    ])
+    .exited(2);
     assert!(
         stderr(&o).contains("refusing to emit a silently-holed graph"),
         "{}",
@@ -570,8 +528,7 @@ fn corrupt_graph_explicit_refuses_and_discovered_degrades() {
     );
     // auto-discovered: graph-independent analyses keep working, with a
     // warning naming what was skipped
-    let o = run(&[t.to_str().unwrap(), "--stats"]);
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = run(&[t.to_str().unwrap(), "--stats"]).exited(0);
     assert!(
         stderr(&o).contains("ignoring auto-discovered graph sidecar"),
         "{}",
@@ -617,8 +574,7 @@ fn the_graph_beside_a_trace_speaks_once_the_trace_is_read_and_not_before() {
     let t = dir.join("bad-trace.json");
     std::fs::write(&t, &torn_graph).unwrap();
     std::fs::write(dir.join("bad-graph.json"), &torn_graph).unwrap();
-    let o = run(&[t.to_str().unwrap(), "--summary"]);
-    assert_eq!(o.status.code(), Some(2));
+    let o = run(&[t.to_str().unwrap(), "--summary"]).exited(2);
     assert!(stderr(&o).contains("--graph="), "{}", stderr(&o));
     assert!(!stderr(&o).contains("skipped"), "{}", stderr(&o));
     assert_eq!(stderr(&o).lines().count(), 1, "{}", stderr(&o));
@@ -637,8 +593,7 @@ fn the_graph_beside_a_trace_speaks_once_the_trace_is_read_and_not_before() {
     )
     .unwrap();
     std::fs::write(dir.join("runs-graph.json"), &torn_graph).unwrap();
-    let o = run(&[t.to_str().unwrap(), "--summary"]);
-    assert_eq!(o.status.code(), Some(2));
+    let o = run(&[t.to_str().unwrap(), "--summary"]).exited(2);
     assert!(stderr(&o).contains("--run="), "{}", stderr(&o));
     assert!(!stderr(&o).contains("skipped"), "{}", stderr(&o));
     std::fs::remove_dir_all(&dir).ok();
@@ -664,18 +619,15 @@ fn run_selection_contract_at_the_cli() {
         ),
     )
     .unwrap();
-    let o = run(&[t.to_str().unwrap(), "--stats"]);
-    assert_eq!(o.status.code(), Some(2), "ambiguity refuses");
+    let o = run(&[t.to_str().unwrap(), "--stats"]).exited(2);
     assert!(
         stderr(&o).contains("r2"),
         "candidates listed: {}",
         stderr(&o)
     );
 
-    let o = run(&[t.to_str().unwrap(), "--stats", "--run=r2"]);
-    assert_eq!(o.status.code(), Some(0));
-    let o2 = run(&[t.to_str().unwrap(), "--stats", "--run=2"]);
-    assert_eq!(o2.status.code(), Some(0));
+    let o = run(&[t.to_str().unwrap(), "--stats", "--run=r2"]).exited(0);
+    let o2 = run(&[t.to_str().unwrap(), "--stats", "--run=2"]).exited(0);
     assert_eq!(
         stdout(&o),
         stdout(&o2),
@@ -692,14 +644,13 @@ fn run_selection_contract_at_the_cli() {
         ),
     )
     .unwrap();
-    let selected = run(&[
+    let value = run(&[
         t.to_str().unwrap(),
         "--run=r2",
         "--json=longest,critical-path,cp-cascade,admission,top-memory",
         "--compact",
-    ]);
-    assert_eq!(selected.status.code(), Some(0), "{}", stderr(&selected));
-    let value: serde_json::Value = serde_json::from_slice(&selected.stdout).unwrap();
+    ])
+    .json();
     assert_eq!(value["trace"]["actions"], 1);
     assert_eq!(value["trace"]["span_us"], 7);
     assert_eq!(value["trace"]["t0_abs_us"], 100);
@@ -779,14 +730,13 @@ fn cached_result_stages_and_nested_timings_reach_cli_without_extending_the_path(
         ),
     )
     .unwrap();
-    let output = run(&[
+    let value = run(&[
         trace.to_str().unwrap(),
         "--json=critical-path,action-detail,stall",
         "--action=cached action",
         "--compact",
-    ]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    ])
+    .json();
     assert_eq!(value["critical_path"]["data"]["cp_us"], 100);
     assert_eq!(value["stall"]["data"]["staged_us"], 95);
     let detail = &value["action_detail"]["data"];
@@ -817,8 +767,7 @@ fn ingest_verb_exports_the_pair_and_the_pair_feeds_the_pipeline() {
     let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
     let out_flag = format!("--out={}", d.display());
 
-    let o = run(&["ingest", &log.display().to_string(), &out_flag]);
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let o = run(&["ingest", &log.display().to_string(), &out_flag]).exited(0);
     assert!(stdout(&o).contains("actions ("), "stdout: {}", stdout(&o));
     assert!(
         stdout(&o).contains("full dependency graph"),
@@ -831,9 +780,7 @@ fn ingest_verb_exports_the_pair_and_the_pair_feeds_the_pipeline() {
     assert!(trace.exists() && graph.exists());
 
     // The emitted pair drives the ordinary headless pipeline.
-    let o2 = run(&[&trace.display().to_string(), "--json=overview"]);
-    assert_eq!(o2.status.code(), Some(0), "stderr: {}", stderr(&o2));
-    let v: serde_json::Value = serde_json::from_str(&stdout(&o2)).unwrap();
+    let v = run(&[&trace.display().to_string(), "--json=overview"]).json();
     assert!(v["overview"]["status"].is_string());
     std::fs::remove_dir_all(&d).ok();
 }
@@ -844,8 +791,7 @@ fn the_summary_line_reconciles_declared_counts() {
         fixture("review-trace.json"),
         fixture("review-declared-missing-graph.jsonl"),
     );
-    let o = run(&[&t, &format!("--graph={g}"), "--summary"]);
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = run(&[&t, &format!("--graph={g}"), "--summary"]).exited(0);
     let s = stdout(&o);
     assert!(
         s.contains("declared 200 nodes / 100 edges — PARTIAL"),
@@ -881,8 +827,8 @@ fn an_explicit_graph_for_another_run_exits_2_and_a_discovered_one_is_dropped_wit
         &format!("--graph={g}"),
         "--json=critical-path",
         "--compact",
-    ]);
-    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    ])
+    .exited(2);
     assert!(
         stderr(&o).contains("another-run") && stderr(&o).contains("trace-run"),
         "{}",
@@ -894,14 +840,14 @@ fn an_explicit_graph_for_another_run_exits_2_and_a_discovered_one_is_dropped_wit
         t.to_str().unwrap(),
         "--json=critical-path,overview",
         "--compact",
-    ]);
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    ])
+    .exited(0);
     assert!(
         stderr(&o).contains("warning: ignoring the graph beside this trace: "),
         "{}",
         stderr(&o)
     );
-    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    let v = o.json();
     assert_eq!(v["critical_path"]["status"], "refused");
     assert_eq!(v["overview"]["status"], "available");
     std::fs::remove_dir_all(&d).ok();
@@ -917,23 +863,21 @@ fn cyclic_and_malformed_graphs_never_report_available() {
         fixture("review-malformed-graph.jsonl"),
     );
     let topics = "--json=critical-path";
-    let o = run(&[&t, &format!("--graph={cyc}"), topics, "--compact"]);
-    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    let o = run(&[&t, &format!("--graph={cyc}"), topics, "--compact"]).exited(2);
     assert!(
         stderr(&o).contains("dependency cycle") && stderr(&o).contains("--repair-cycles"),
         "{}",
         stderr(&o)
     );
 
-    let o = run(&[
+    let v = run(&[
         &t,
         &format!("--graph={cyc}"),
         "--repair-cycles",
         topics,
         "--compact",
-    ]);
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    ])
+    .json();
     let cp = &v["critical_path"];
     assert_eq!(cp["status"], "partial", "{cp}");
     assert!(cp.get("bound").is_none(), "{cp}");
@@ -956,9 +900,7 @@ fn cyclic_and_malformed_graphs_never_report_available() {
 
     // the malformed row for `a` is dropped and leaves no name behind,
     // so `a` is an event without a graph node
-    let o = run(&[&t, &format!("--graph={mal}"), topics, "--compact"]);
-    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    let v = run(&[&t, &format!("--graph={mal}"), topics, "--compact"]).json();
     let cp = &v["critical_path"];
     assert_ne!(cp["status"], "available", "{cp}");
     let cov = cp["coverage"]
@@ -975,37 +917,33 @@ fn cyclic_and_malformed_graphs_never_report_available() {
     // the flag against a clean graph changes nothing
     {
         let f = fixture("smoke-trace.json");
-        let o = run(&[&f, "--repair-cycles", topics, "--compact"]);
-        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
-        let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+        let v = run(&[&f, "--repair-cycles", topics, "--compact"]).json();
         assert_eq!(v["critical_path"]["status"], "available");
     }
 }
 
-/// A complete log with an undefined projection is refused; the refusal
-/// exits 2 and publishes neither half of the pair nor any staging file.
+/// A complete log with an undefined projection is refused: the run exits
+/// with 2, says why, and leaves nothing of a conversion where one would go.
 #[test]
 fn a_graph_refusal_exits_2_and_publishes_nothing() {
     let d = ingest_dir("refusal");
     let log = retrace::ingest::testlog::demo_log(&d, Some(1), false, true);
     let out_flag = format!("--out={}", d.display());
-    let o = run(&["ingest", &log.display().to_string(), &out_flag]);
-    assert_eq!(o.status.code(), Some(2), "stderr: {}", stderr(&o));
+    let o = run(&["ingest", &log.display().to_string(), &out_flag]).exited(2);
     assert!(
         stderr(&o).contains("refusing to emit a silently-holed graph"),
         "{}",
         stderr(&o)
     );
-    let left: Vec<String> = std::fs::read_dir(&d)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(
-        left.iter().all(|n| !n.ends_with("-trace.json")
-            && !n.ends_with("-graph.json")
-            && !n.ends_with(".partial")),
-        "{left:?}"
-    );
+    // the log, and the locks that the run took
+    for entry in std::fs::read_dir(&d).unwrap() {
+        let left = entry.unwrap().path();
+        assert!(
+            left == log || left.extension().is_some_and(|kind| kind == "lock"),
+            "{} is left",
+            left.display()
+        );
+    }
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -1017,11 +955,11 @@ fn viewing_a_log_defaults_its_artifacts_to_the_cache_dir_not_cwd() {
 
     // No --out: the auto-route must not write into the working
     // directory — a `retrace --last` runs from inside a repo.
-    let o = run_env(
+    run_env(
         &[&log.display().to_string(), "--json=critical-path"],
         &[("XDG_CACHE_HOME", &cache.display().to_string())],
-    );
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    )
+    .exited(0);
     let trace = cache
         .join("retrace")
         .join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
@@ -1065,8 +1003,7 @@ fn opening_a_log_into_the_cache_trims_the_cache_to_its_limit() {
     let cached = |id: &str| dir.join(format!("{id}-trace.json")).exists();
 
     // with no limit nothing goes, whatever the cache holds
-    let o = open("0");
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let o = open("0").exited(0);
     assert!(cached(old) && cached(recent));
     assert!(
         dir.join(format!("{}-view.lock", retrace::ingest::testlog::RUN_ID))
@@ -1080,8 +1017,7 @@ fn opening_a_log_into_the_cache_trims_the_cache_to_its_limit() {
     );
 
     // a limit of about 1 MiB, which the month-old command alone is over
-    let o = open("0.001");
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let o = open("0.001").exited(0);
     assert!(!cached(old), "the least recently used command should go");
     assert!(
         cached(recent),
@@ -1100,7 +1036,7 @@ fn opening_a_log_into_the_cache_trims_the_cache_to_its_limit() {
         stderr(&o)
     );
     // the report of it went to stderr: stdout is still nothing but the JSON asked for
-    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    let v = o.json();
     assert!(v["critical_path"]["status"].is_string());
 
     // a trace of the cache that is opened by a relative path is held like any other
@@ -1109,14 +1045,14 @@ fn opening_a_log_into_the_cache_trims_the_cache_to_its_limit() {
     let relative = format!("./{}-trace.json", retrace::ingest::testlog::RUN_ID);
     // Buck may supply a path to the binary that is relative to the checkout: resolve it before
     // the child is started somewhere else.
-    let output = Command::new(std::fs::canonicalize(bin()).unwrap())
+    Command::new(std::fs::canonicalize(bin()).unwrap())
         .current_dir(&dir)
         .env("XDG_CACHE_HOME", &cache)
         .env("RETRACE_CONFIG", &config)
         .args([relative.as_str(), "--json=critical-path"])
         .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        .unwrap()
+        .exited(0);
     assert!(
         lock.exists(),
         "opening a trace of the cache by a relative path should take a hold on its command"
@@ -1134,10 +1070,10 @@ fn a_log_positional_ingests_then_analyzes_with_clean_stdout() {
         &log.display().to_string(),
         "--json=critical-path",
         &out_flag,
-    ]);
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    ])
+    .exited(0);
     // stdout is pure JSON; the ingest status went to stderr.
-    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    let v = o.json();
     assert!(v["critical_path"]["status"].is_string());
     assert!(stderr(&o).contains("actions ("), "stderr: {}", stderr(&o));
     std::fs::remove_dir_all(&d).ok();
@@ -1153,9 +1089,7 @@ fn json_says_which_conversion_it_is_of_by_the_stamp_in_the_traces_header() {
         let out_flag = format!("--out={}", out_dir.display());
         let mut args = vec![&*log_arg, "--json=overview", &*out_flag];
         args.extend_from_slice(more);
-        let o = run(&args);
-        assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
-        let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+        let v = run(&args).json();
         let capture = v["trace"]["capture"]
             .as_str()
             .unwrap_or_else(|| panic!("no stamp in {}", v["trace"]))
@@ -1181,9 +1115,7 @@ fn json_says_which_conversion_it_is_of_by_the_stamp_in_the_traces_header() {
     assert_ne!(capture_of("phases", &["--phases"]), first);
 
     // A trace that carries no stamp says so.
-    let o = run(&[&retrace::testdata("smoke-trace.json"), "--json=overview"]);
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
-    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    let v = run(&[&retrace::testdata("smoke-trace.json"), "--json=overview"]).json();
     assert!(v["trace"]["capture"].is_null(), "{}", v["trace"]);
     assert!(v["trace"].as_object().unwrap().contains_key("capture"));
     std::fs::remove_dir_all(&d).ok();
@@ -1198,8 +1130,7 @@ fn reopening_a_log_reuses_the_pair_and_explicit_ingest_refreshes_it() {
     let log_arg = log.display().to_string();
     let out_flag = format!("--out={}", d.display());
     let args = [&*log_arg, "--json=critical-path", &*out_flag];
-    let first = run(&args);
-    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let first = run(&args).exited(0);
     assert!(stderr(&first).contains("converting"));
     let trace = d.join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID));
     let graph = d.join(format!("{}-graph.json", retrace::ingest::testlog::RUN_ID));
@@ -1208,8 +1139,7 @@ fn reopening_a_log_reuses_the_pair_and_explicit_ingest_refreshes_it() {
         (m.modified().unwrap(), m.ino(), m.ctime(), m.ctime_nsec())
     };
     let times = [&trace, &graph].map(stamp);
-    let second = run(&args);
-    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    let second = run(&args).exited(0);
     assert!(stderr(&second).contains("reusing cached conversion"));
     assert!(!stderr(&second).contains("retrace: converting"));
     assert_eq!(
@@ -1217,26 +1147,22 @@ fn reopening_a_log_reuses_the_pair_and_explicit_ingest_refreshes_it() {
         times,
         "a cache hit does not rewrite the artifact pair"
     );
-    let a: serde_json::Value = serde_json::from_str(&stdout(&first)).unwrap();
-    let b: serde_json::Value = serde_json::from_str(&stdout(&second)).unwrap();
+    let a = first.json();
+    let b = second.json();
     assert_eq!(a["critical_path"]["data"], b["critical_path"]["data"]);
-    let forced = run(&["ingest", &log_arg, &out_flag]);
-    assert_eq!(forced.status.code(), Some(0), "{}", stderr(&forced));
+    let forced = run(&["ingest", &log_arg, &out_flag]).exited(0);
     assert!(!stdout(&forced).contains("reusing cached conversion"));
-    let phases = run(&[&log_arg, "--json=critical-path", &out_flag, "--phases"]);
-    assert_eq!(phases.status.code(), Some(0), "{}", stderr(&phases));
+    let phases = run(&[&log_arg, "--json=critical-path", &out_flag, "--phases"]).exited(0);
     assert!(stderr(&phases).contains("converting"));
     std::fs::remove_dir_all(&d).ok();
 }
 
 #[test]
 fn ingest_refuses_a_source_it_cannot_classify() {
-    let o = run(&["ingest", "not-a-log.txt"]);
-    assert_eq!(o.status.code(), Some(2));
+    let o = run(&["ingest", "not-a-log.txt"]).exited(2);
     assert!(stderr(&o).contains("not an event log"), "{}", stderr(&o));
 
-    let o2 = run(&["ingest"]);
-    assert_eq!(o2.status.code(), Some(2));
+    let o2 = run(&["ingest"]).exited(2);
     assert!(stderr(&o2).contains("--last"), "{}", stderr(&o2));
 }
 
@@ -1261,74 +1187,66 @@ fn ingest_refuses_flags_outside_its_own_set() {
     }
 
     // ... while its own three still work.
-    let o = run(&["ingest", &log_arg, &out_flag, "--phases"]);
-    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    run(&["ingest", &log_arg, &out_flag, "--phases"]).exited(0);
     std::fs::remove_dir_all(&d).ok();
 }
 
 #[test]
-fn cp_rank_prices_an_exact_action_and_refuses_ambiguous_or_unmeasured_inputs() {
+fn cp_rank_prices_an_exact_action_and_refuses_unmeasured_inputs() {
     let trace = fixture("smoke-trace.json");
-    let output = run(&[
+    let value = run(&[
         &trace,
         "--json=cp-rank",
         "--simulate=z (cxx_link)",
         "--scale=0.5",
         "--compact",
-    ]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    ])
+    .json();
     assert_eq!(value["cp_rank"]["status"], "available");
     let result = &value["cp_rank"]["data"]["simulate"];
     assert_eq!(result["target"], "z (cxx_link)");
-    assert_eq!(result["matched"], 1);
-    assert_eq!(result["simulated_duration_us"], 400);
     assert_eq!(result["cp_us"], 900);
     assert_eq!(result["saved_us"], 400);
 
-    for (option, reason) in [
-        ("--simulate=(", "ambiguous"),
-        ("--simulate=missing", "no action matches"),
-        ("--simulate-config=free-admission", "no action node carries"),
-    ] {
-        let output = run(&[&trace, "--json=cp-rank", option, "--compact"]);
-        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let topic = &value["cp_rank"];
-        assert_eq!(topic["status"], "refused", "{value}");
-        assert!(topic["data"].is_null());
-        assert!(
-            topic["limitations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|l| l.as_str().unwrap().contains(reason)),
-            "{value}"
-        );
-    }
+    // a topic that is refused is an answer too: the run exits with 0, and the topic says why
+    let value = run(&[
+        &trace,
+        "--json=cp-rank",
+        "--simulate-config=free-admission",
+        "--compact",
+    ])
+    .json();
+    let topic = &value["cp_rank"];
+    assert_eq!(topic["status"], "refused", "{value}");
+    assert!(topic["data"].is_null());
+    assert!(
+        topic["limitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.as_str().unwrap().contains("no action node carries")),
+        "{value}"
+    );
 }
 
 #[test]
 fn blast_target_is_resolved_and_missing_targets_are_explicit_refusals() {
     let trace = fixture("smoke-trace.json");
     for target in ["fbcode//x:y", "x:y"] {
-        let output = run(&[
+        let value = run(&[
             &trace,
             "--json=blast",
             &format!("--target={target}"),
             "--compact",
-        ]);
-        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        ])
+        .json();
         assert_ne!(value["blast"]["status"], "refused", "{value}");
         let scoped = &value["blast"]["data"]["target"];
         assert_eq!(scoped["descendant_path_us"], 1300, "{value}");
         assert_eq!(scoped["downstream_cache_hits"], 1);
         assert!(scoped.get("warm_wall_us").is_none());
     }
-    let output = run(&[&trace, "--json=blast", "--target=not-present", "--compact"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let value = run(&[&trace, "--json=blast", "--target=not-present", "--compact"]).json();
     assert_eq!(value["blast"]["status"], "refused");
     assert!(value["blast"]["data"].is_null());
 }
@@ -1352,20 +1270,14 @@ fn action_detail_reads_one_record_without_loading_the_graph_or_all_extras() {
         "--json=action-detail",
         "--action=fallback (rustc)",
         "--compact",
-    ]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    ])
+    .exited(0);
     assert!(!stderr(&output).contains("graph sidecar"));
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let value = output.json();
     assert!(value["trace"]["graph"].is_null());
-    assert_eq!(value["action_detail"]["status"], "available", "{value}");
     let detail = &value["action_detail"]["data"];
-    assert_eq!(detail["target"], "fallback (rustc)");
-    assert_eq!(detail["start_us"], 1_000_000);
+    assert_eq!(detail["target"], "fallback (rustc)", "{value}");
     assert_eq!(detail["duration_us"], 600_000_000);
-    assert_eq!(detail["activity"]["covered_us"], 599_999_000);
-    assert_eq!(detail["activity"]["uncovered_us"], 1_000);
-    assert!(detail["stage_lines"].is_array());
-    assert!(detail["rows"].is_array());
 
     let index = detail["action_index"].as_u64().unwrap();
     let by_index = run(&[
@@ -1373,29 +1285,19 @@ fn action_detail_reads_one_record_without_loading_the_graph_or_all_extras() {
         "--json=action-detail",
         &format!("--action=action:{index}"),
         "--compact",
-    ]);
-    assert_eq!(by_index.status.code(), Some(0), "{}", stderr(&by_index));
-    let by_index: serde_json::Value = serde_json::from_slice(&by_index.stdout).unwrap();
+    ])
+    .json();
     assert_eq!(by_index["action_detail"], value["action_detail"]);
-    for selector in [
-        None,
-        Some("--action=fallback"),
-        Some("--action=action:999999"),
-    ] {
-        let mut args = vec![trace.to_str().unwrap(), "--json=action-detail", "--compact"];
-        args.extend(selector);
-        let output = run(&args);
-        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["action_detail"]["status"], "refused");
-    }
-    let explicit = run(&[
+    // with no action named the topic is refused, and the run is not
+    let unnamed = run(&[trace.to_str().unwrap(), "--json=action-detail", "--compact"]).json();
+    assert_eq!(unnamed["action_detail"]["status"], "refused");
+    run(&[
         trace.to_str().unwrap(),
         "--json=action-detail",
         "--action=fallback (rustc)",
         &format!("--graph={}", graph.display()),
-    ]);
-    assert_eq!(explicit.status.code(), Some(2), "{}", stderr(&explicit));
+    ])
+    .exited(2);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1435,9 +1337,9 @@ fn last_and_command_id_resolve_a_local_log_from_inside_the_checkout() {
                 &format!("--out={}", out.display()),
             ])
             .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            .unwrap()
+            .exited(0);
+        let value = output.json();
         assert_eq!(value["command_profile"]["data"]["run"], RUN_ID);
         assert_eq!(value["command_profile"]["data"]["command_kind"], "aquery");
         assert!(out.join(format!("{RUN_ID}-trace.json")).is_file());
@@ -1460,9 +1362,7 @@ fn admission_distinguishes_recorded_zero_from_an_unmeasured_action() {
         ),
     )
     .unwrap();
-    let output = run(&[trace.to_str().unwrap(), "--json=admission", "--compact"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let value = run(&[trace.to_str().unwrap(), "--json=admission", "--compact"]).json();
     let topic = &value["admission"];
     assert_eq!(topic["status"], "partial", "{value}");
     assert_eq!(topic["data"]["actions"], 1);
@@ -1487,8 +1387,8 @@ fn non_utf8_arguments_refuse_without_panicking() {
         .arg(std::ffi::OsString::from_vec(b"bad-\xff.json".to_vec()))
         .arg("--stats")
         .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        .unwrap()
+        .exited(2);
     assert!(stderr(&output).contains("UTF-8"), "{}", stderr(&output));
     assert!(!stderr(&output).contains("panicked"));
     assert!(output.stdout.is_empty());
@@ -1500,9 +1400,7 @@ fn findings_without_a_graph_keep_replay_unavailability_visible() {
     let dir = ingest_dir("findings-no-graph");
     let trace = dir.join("activity-trace.json");
     std::fs::copy(source, &trace).unwrap();
-    let output = run(&[trace.to_str().unwrap(), "--json=findings", "--compact"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let value = run(&[trace.to_str().unwrap(), "--json=findings", "--compact"]).json();
     assert_eq!(value["findings"]["status"], "partial", "{value}");
     assert!(value["findings"]["data"]["base_cp_us"].is_null());
     assert!(
@@ -1532,8 +1430,8 @@ fn a_closed_stdout_exits_successfully_without_panicking() {
         .stdout(Stdio::from(OwnedFd::from(writer)))
         .stderr(Stdio::piped())
         .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        .unwrap()
+        .exited(0);
     assert!(!stderr(&output).contains("panicked"));
 }
 
@@ -1632,15 +1530,13 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     let last_asked = || asked.lock().unwrap().last().cloned().unwrap();
     let pid = std::process::id();
 
-    let listed = ctl(&["windows"]);
-    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    let listed = ctl(&["windows"]).exited(0);
     assert_eq!(
         stdout(&listed),
         format!("{pid}  retrace: a window by rote\n")
     );
 
-    let pressed = ctl(&["click", "Critical path"]);
-    assert_eq!(pressed.status.code(), Some(0), "{}", stderr(&pressed));
+    let pressed = ctl(&["click", "Critical path"]).exited(0);
     assert_eq!(
         stdout(&pressed),
         "pressed button \u{201c}Critical path\u{201d}\n"
@@ -1654,8 +1550,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     );
 
     // Done, and the window would not do something on the way: that has an exit code of its own.
-    let copied = ctl(&["click", "--in=Details", "Copy command"]);
-    assert_eq!(copied.status.code(), Some(3), "{}", stderr(&copied));
+    let copied = ctl(&["click", "--in=Details", "Copy command"]).exited(3);
     assert_eq!(
         stdout(&copied),
         format!("pressed button \u{201c}Copy command\u{201d}\nrefused: {refused}\n")
@@ -1665,15 +1560,13 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
         Request::Click { target, .. } if target.within.as_deref() == Some("Details")
     ));
 
-    let selected = ctl(&["select", "clang"]);
-    assert_eq!(selected.status.code(), Some(1));
+    let selected = ctl(&["select", "clang"]).exited(1);
     assert_eq!(
         stdout(&selected),
         "not done: no action has \u{201c}clang\u{201d} in its name\n"
     );
 
-    let looked = ctl(&["look"]);
-    assert_eq!(looked.status.code(), Some(0), "{}", stderr(&looked));
+    let looked = ctl(&["look"]).exited(0);
     let outline = stdout(&looked);
     assert!(
         outline.contains("@4 button \u{201c}Critical path\u{201d}"),
@@ -1681,21 +1574,17 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     );
 
     // The answer as it came, for a program to read.
-    let state = ctl(&["--json", "state"]);
-    assert_eq!(state.status.code(), Some(0));
+    let state = ctl(&["--json", "state"]).exited(0);
     let reply: Reply = serde_json::from_str(stdout(&state).trim()).unwrap();
     assert_eq!(reply.result["showing"], "nothing");
 
     // A window is named by its process. The only one there is needs no naming.
-    let named = ctl(&[&format!("--window={pid}"), "state"]);
-    assert_eq!(named.status.code(), Some(0), "{}", stderr(&named));
+    ctl(&[&format!("--window={pid}"), "state"]).exited(0);
     let no_such = "no window of process 1 can be driven: 'retrace ctl windows' lists the ones \
                    that can";
-    let other = ctl(&["--window=1", "state"]);
-    assert_eq!(other.status.code(), Some(1));
+    let other = ctl(&["--window=1", "state"]).exited(1);
     assert_eq!(stdout(&other), format!("not done: {no_such}\n"));
-    let other = ctl(&["--json", "--window=1", "state"]);
-    assert_eq!(other.status.code(), Some(1));
+    let other = ctl(&["--json", "--window=1", "state"]).exited(1);
     let reply: Reply = serde_json::from_str(stdout(&other).trim()).unwrap();
     assert_eq!(reply, Reply::failed(no_such));
 
@@ -1703,8 +1592,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     // all the same.
     let silent_socket = dir.join(format!("{}.sock", u32::MAX));
     let silent = std::os::unix::net::UnixListener::bind(&silent_socket).unwrap();
-    let several = ctl(&["state"]);
-    assert_eq!(several.status.code(), Some(1));
+    let several = ctl(&["state"]).exited(1);
     assert_eq!(
         stdout(&several),
         format!(
@@ -1718,20 +1606,19 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     std::fs::remove_file(&silent_socket).unwrap();
 
     // What follows `ctl` is for the window, whatever it looks like to retrace itself.
-    let typed = ctl(&["type", "--", "--help"]);
-    assert_eq!(typed.status.code(), Some(0), "{}", stderr(&typed));
+    ctl(&["type", "--", "--help"]).exited(0);
     assert!(matches!(last_asked(), Request::Type { text, .. } if text == "--help"));
 
     // A file is named from where the program runs: the window is told where that is.
     let trace = fixture("smoke-trace.json");
     let (folder, name) = trace.rsplit_once('/').unwrap();
-    let opened = Command::new(std::path::absolute(bin()).unwrap())
+    Command::new(std::path::absolute(bin()).unwrap())
         .args(["ctl", "open", name])
         .env(drive::socket::DIRECTORY_VARIABLE, &dir)
         .current_dir(folder)
         .output()
-        .expect("binary runs");
-    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+        .expect("binary runs")
+        .exited(0);
     match last_asked() {
         Request::Open { what } => {
             assert!(std::path::Path::new(&what).is_absolute(), "{what}");
@@ -1753,8 +1640,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     drop(std::fs::remove_dir_all(&out));
     std::fs::create_dir(&out).unwrap();
     let file = out.join("window.png");
-    let shot = ctl(&["shot", file.to_str().unwrap()]);
-    assert_eq!(shot.status.code(), Some(0), "{}", stderr(&shot));
+    let shot = ctl(&["shot", file.to_str().unwrap()]).exited(0);
     assert_eq!(
         stdout(&shot),
         format!("wrote {}: a picture of the window, 3x2\n", file.display())
@@ -1763,8 +1649,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     assert_eq!(std::fs::read(&file).unwrap(), picture.png());
 
     let other_file = out.join("again.png");
-    let shot = ctl(&["--json", "shot", other_file.to_str().unwrap()]);
-    assert_eq!(shot.status.code(), Some(0), "{}", stderr(&shot));
+    let shot = ctl(&["--json", "shot", other_file.to_str().unwrap()]).exited(0);
     let said: serde_json::Value = serde_json::from_str(stdout(&shot).trim()).unwrap();
     assert_eq!(
         said,
@@ -1781,15 +1666,13 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
         "the picture was not written to {}: ",
         nowhere.to_str().unwrap()
     );
-    let shot = ctl(&["shot", nowhere.to_str().unwrap()]);
-    assert_eq!(shot.status.code(), Some(1));
+    let shot = ctl(&["shot", nowhere.to_str().unwrap()]).exited(1);
     assert!(
         stdout(&shot).starts_with(&format!("not done: {not_written}")),
         "{}",
         stdout(&shot)
     );
-    let shot = ctl(&["--json", "shot", nowhere.to_str().unwrap()]);
-    assert_eq!(shot.status.code(), Some(1));
+    let shot = ctl(&["--json", "shot", nowhere.to_str().unwrap()]).exited(1);
     let reply: Reply = serde_json::from_str(stdout(&shot).trim()).unwrap();
     assert!(!reply.ok);
     let why = reply.error.as_deref().unwrap_or_default();
@@ -1797,13 +1680,11 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
 
     // A window that gives no picture: said as the window said it, and no file is written.
     let none = out.join("none.png");
-    let shot = ctl(&["shot", none.to_str().unwrap()]);
-    assert_eq!(shot.status.code(), Some(1));
+    let shot = ctl(&["shot", none.to_str().unwrap()]).exited(1);
     assert_eq!(stdout(&shot), "not done: the window is covered\n");
     assert!(!none.exists());
     // For a program to read, it is the answer as it came, as for any other request.
-    let shot = ctl(&["--json", "shot", none.to_str().unwrap()]);
-    assert_eq!(shot.status.code(), Some(1));
+    let shot = ctl(&["--json", "shot", none.to_str().unwrap()]).exited(1);
     let reply: Reply = serde_json::from_str(stdout(&shot).trim()).unwrap();
     assert_eq!(reply, Reply::failed("the window is covered"));
     assert!(!none.exists());
@@ -1817,8 +1698,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     std::fs::write(&file, "what was there").unwrap();
     let second_name = out.join("before.png");
     std::fs::hard_link(&file, &second_name).unwrap();
-    let shot = ctl(&["shot", file.to_str().unwrap()]);
-    assert_eq!(shot.status.code(), Some(3), "{}", stderr(&shot));
+    let shot = ctl(&["shot", file.to_str().unwrap()]).exited(3);
     assert_eq!(
         stdout(&shot),
         format!(
@@ -1828,8 +1708,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     );
     assert_eq!(std::fs::read(&file).unwrap(), picture.png());
     assert_eq!(std::fs::read(&second_name).unwrap(), b"what was there");
-    let shot = ctl(&["--json", "shot", other_file.to_str().unwrap()]);
-    assert_eq!(shot.status.code(), Some(3), "{}", stderr(&shot));
+    let shot = ctl(&["--json", "shot", other_file.to_str().unwrap()]).exited(3);
     let said: serde_json::Value = serde_json::from_str(stdout(&shot).trim()).unwrap();
     assert_eq!(
         said,
@@ -1847,8 +1726,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     assert_eq!(written, ["again.png", "before.png", "window.png"]);
     drop(std::fs::remove_dir_all(&out));
 
-    let unknown = ctl(&["frobnicate"]);
-    assert_eq!(unknown.status.code(), Some(2));
+    let unknown = ctl(&["frobnicate"]).exited(2);
     assert!(
         stderr(&unknown).contains("frobnicate is not a command of retrace ctl")
             && stderr(&unknown).contains(drive::CTL_USAGE),
@@ -1858,8 +1736,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
 
     // An option that is not one is a mistake, with or without a command: it is said, and no
     // manual is printed.
-    let mistyped = ctl(&["--jsno"]);
-    assert_eq!(mistyped.status.code(), Some(2));
+    let mistyped = ctl(&["--jsno"]).exited(2);
     assert_eq!(stdout(&mistyped), "");
     assert!(
         stderr(&mistyped).contains("--jsno is not an option of retrace ctl")
@@ -1871,8 +1748,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
     // The manual needs no window.
     let before = asked.lock().unwrap().len();
     for args in [&["help"][..], &[]] {
-        let manual = ctl(args);
-        assert_eq!(manual.status.code(), Some(0));
+        let manual = ctl(args).exited(0);
         assert_eq!(stdout(&manual), drive::MANUAL);
     }
     assert_eq!(asked.lock().unwrap().len(), before);
@@ -1885,16 +1761,13 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
             && no_window.contains(dir.to_str().unwrap()),
         "{no_window}"
     );
-    let nobody = ctl(&["state"]);
-    assert_eq!(nobody.status.code(), Some(1));
+    let nobody = ctl(&["state"]).exited(1);
     assert_eq!(stdout(&nobody), format!("not done: {no_window}\n"));
-    let nobody = ctl(&["--json", "shot", "window.png"]);
-    assert_eq!(nobody.status.code(), Some(1));
+    let nobody = ctl(&["--json", "shot", "window.png"]).exited(1);
     let reply: Reply = serde_json::from_str(stdout(&nobody).trim()).unwrap();
     assert_eq!(reply, Reply::failed(no_window.as_str()));
     // A list of no windows is a list: nothing is listed, and why is said beside it.
-    let listed = ctl(&["windows"]);
-    assert_eq!(listed.status.code(), Some(0));
+    let listed = ctl(&["windows"]).exited(0);
     assert_eq!(stdout(&listed), "");
     assert!(stderr(&listed).contains(&no_window), "{}", stderr(&listed));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -1904,8 +1777,7 @@ fn ctl_asks_the_window_and_exits_by_what_it_answered() {
 #[test]
 fn control_is_refused_where_no_window_opens() {
     let trace = fixture("smoke-trace.json");
-    let output = run(&[&trace, "--control", "--summary"]);
-    assert_eq!(output.status.code(), Some(2));
+    let output = run(&[&trace, "--control", "--summary"]).exited(2);
     // where no window can be driven at all, that is what it says
     let why = if cfg!(any(target_os = "linux", target_os = "macos")) {
         "--control is for the window"

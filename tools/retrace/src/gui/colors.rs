@@ -111,10 +111,6 @@ pub fn cache_hit_sheen() -> Color32 {
 
 /// The edge of a piece of a stage bar.
 pub const PIECE_EDGE: Color32 = Color32::from_gray(0x28);
-/// The ink of a name on a piece.
-pub const PIECE_NAME: Color32 = Color32::BLACK;
-/// The ink that takes its place on a piece it is hard to read on.
-pub const PIECE_NAME_LIGHT: Color32 = Color32::WHITE;
 /// The edge of a step in the strip of the critical path's steps.
 pub const STEP_EDGE: Color32 = Color32::from_gray(0x10);
 /// A step whose duration came from a what-if rather than a measurement.
@@ -144,11 +140,7 @@ pub fn darkened(color: Color32) -> Color32 {
 /// `ground` with the faint light of `added` over it, as egui lays the lighter rows of a
 /// striped table over its ground.
 pub fn lit(ground: Color32, added: Color32) -> Color32 {
-    Color32::from_rgb(
-        ground.r().saturating_add(added.r()),
-        ground.g().saturating_add(added.g()),
-        ground.b().saturating_add(added.b()),
-    )
+    ground + added
 }
 
 /// The color that is `part` of the way from `from` to `to`: `from` at 0, `to` at 1.

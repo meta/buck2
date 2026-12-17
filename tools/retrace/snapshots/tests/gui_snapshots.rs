@@ -542,10 +542,38 @@ fn select_fixture_action(stem: &str, name: &str) -> gui::Ready {
     app
 }
 
-fn click_disclosure(h: &mut egui_kittest::Harness<'_, gui::Ready>, label: &str) {
+/// A person's click on the part that says `label`, and the frames that follow it.
+#[track_caller]
+fn click<State>(h: &mut egui_kittest::Harness<'_, State>, label: &str) {
+    h.get_by_label(label).click();
+    h.run();
+}
+
+/// [`click`], on the button that says `label`: for words that another part says too.
+#[track_caller]
+fn click_button<State>(h: &mut egui_kittest::Harness<'_, State>, label: &str) {
     h.get_by_role_and_label(egui::accesskit::Role::Button, label)
         .click();
     h.run();
+}
+
+/// [`click`], in a window that asks for frames until a worker thread is done: see [`settle`].
+#[track_caller]
+fn click_and_settle<State>(h: &mut egui_kittest::Harness<'_, State>, label: &str) {
+    h.get_by_label(label).click();
+    settle(h);
+}
+
+/// [`click_button`], in a window that asks for frames until a worker thread is done.
+#[track_caller]
+fn click_button_and_settle<State>(h: &mut egui_kittest::Harness<'_, State>, label: &str) {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, label)
+        .click();
+    settle(h);
+}
+
+fn click_disclosure(h: &mut egui_kittest::Harness<'_, gui::Ready>, label: &str) {
+    click_button(h, label);
     // A hover tooltip must not become part of a layout snapshot.
     h.event(egui::Event::PointerGone);
     h.run();
@@ -620,9 +648,7 @@ fn conversion_warnings_show_until_dismissed() {
     h.run();
     h.get_by_label("Event-log warnings");
     h.get_by_label(warning);
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Dismiss")
-        .click();
-    h.run();
+    click_button(&mut h, "Dismiss");
     assert!(h.query_by_label("Event-log warnings").is_none());
     assert!(h.state().open_warnings.is_empty());
 }
@@ -759,12 +785,9 @@ fn command_only_profile_is_main_content_without_action_controls() {
         .click();
     h.run();
     assert!(h.query_by_label("Longest recorded examples").is_some());
-    h.get_by_label("Copy command ID").click();
-    h.run();
-    h.get_by_label("Help").click();
-    h.run();
-    h.get_by_label("Parts of the window, and keys ?").click();
-    h.run();
+    click(&mut h, "Copy command ID");
+    click(&mut h, "Help");
+    click(&mut h, "Parts of the window, and keys ?");
     assert!(h.state().panels.help);
 }
 
@@ -773,8 +796,7 @@ fn command_only_failure_shows_recorded_diagnostic() {
     let mut h = command_only_harness(true);
     h.get_by_label("Recorded command diagnostic");
     h.get_by_label("Query args supplied without any `%s` placeholder in the query");
-    h.get_by_label("Copy diagnostic").click();
-    h.run();
+    click(&mut h, "Copy diagnostic");
     h.event(egui::Event::PointerGone);
     h.run();
     snapshot(&mut h, "command_only_failure");
@@ -903,22 +925,16 @@ fn command_timeline_and_phase_selection() {
     gui::set_up(&h.ctx);
     h.run();
     snapshot(&mut h, "command_timeline");
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Analysis")
-        .click();
-    h.run();
+    click_button(&mut h, "Analysis");
     assert_eq!(h.state().1.selection, command_ui::Selection::Phase(1));
     assert!(h.query_by_label("Longest recorded examples").is_some());
     h.event(egui::Event::PointerGone);
     h.run();
     snapshot(&mut h, "command_analysis_phase");
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "File watcher")
-        .click();
-    h.run();
+    click_button(&mut h, "File watcher");
     assert_eq!(h.state().1.selection, command_ui::Selection::Lifecycle(0));
     h.get_by_label("synchronize source changes");
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Installer file-ready RPCs")
-        .click();
-    h.run();
+    click_button(&mut h, "Installer file-ready RPCs");
     assert_eq!(h.state().1.selection, command_ui::Selection::Lifecycle(1));
     h.get_by_label("This is an installer file-ready RPC, not total device installation time. Artifact production and installer activity may overlap.");
 }
@@ -945,14 +961,10 @@ fn command_path_inspection_keeps_clock_scope() {
     gui::set_up(&h.ctx);
     h.run();
     assert_eq!(h.state().1.selection, command_ui::Selection::Command);
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Next step")
-        .click();
-    h.run();
+    click_button(&mut h, "Next step");
     assert_eq!(h.state().1.selection, command_ui::Selection::Entry(0));
     h.get_by_label("buckd_command_init");
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Next step")
-        .click();
-    h.run();
+    click_button(&mut h, "Next step");
     assert_eq!(h.state().1.selection, command_ui::Selection::Entry(1));
     assert!(
         h.query_by_label("Reported critical path · Buck command clock")
@@ -1044,9 +1056,7 @@ fn incomplete_command_keeps_cancellation_partial_coverage_and_missing_end() {
             .is_none()
     );
     assert!(h.query_by_label("Buck reported path").is_none());
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "File watcher")
-        .click();
-    h.run();
+    click_button(&mut h, "File watcher");
     assert_eq!(h.state().1.selection, command_ui::Selection::Lifecycle(0));
     h.get_by_label("Canceled");
     h.get_by_label("watcher canceled while synchronizing changes");
@@ -1063,9 +1073,7 @@ fn incomplete_command_keeps_cancellation_partial_coverage_and_missing_end() {
         retrace::humanize::dur(1_000_000.0)
     ));
     snapshot(&mut h, "command_incomplete_phase");
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Browse reported path")
-        .click();
-    h.run();
+    click_button(&mut h, "Browse reported path");
     assert!(
         !h.state().1.path_table,
         "missing path control must remain disabled"
@@ -1135,15 +1143,12 @@ fn analysis_menu_order_and_command_timeline_is_opt_in() {
     assert!(!loaded.panels.command);
     let mut h = harness(loaded);
     assert!(h.query_by_label("Where the command spent time").is_none());
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Analysis")
-        .click();
-    h.run();
+    click_button(&mut h, "Analysis");
     let y = ["Build Overview", "Critical Path", "Build Timeline"]
         .map(|label| h.get_by_label(label).rect().center().y);
     assert!(y[0] < y[1] && y[1] < y[2]);
     assert!(h.query_by_label("Greedy CP cascade").is_none());
-    h.get_by_label("Build Timeline").click();
-    h.run();
+    click(&mut h, "Build Timeline");
     assert!(h.state().panels.command);
     h.get_by_label("Where the command spent time");
 }
@@ -1153,9 +1158,7 @@ fn analysis_menu_order_and_command_timeline_is_opt_in() {
 fn critical_path_opens_from_the_menu_bar() {
     let mut h = harness(ready());
     assert!(!h.state().panels.cp);
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Critical path")
-        .click();
-    h.run();
+    click_button(&mut h, "Critical path");
     assert!(h.state().panels.cp && !h.state().panels.reported_cp);
 }
 
@@ -1170,9 +1173,7 @@ fn critical_path_button_falls_back_to_the_path_buck2_reported() {
     app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
     app.gstate = gui::GState::Absent;
     let mut h = harness(app);
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Critical path")
-        .click();
-    h.run();
+    click_button(&mut h, "Critical path");
     assert!(h.state().panels.reported_cp && !h.state().panels.cp);
 }
 
@@ -1182,9 +1183,7 @@ fn critical_path_button_does_nothing_without_a_graph_or_a_reported_path() {
     let mut app = ready();
     app.gstate = gui::GState::Absent;
     let mut h = harness(app);
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Critical path")
-        .click();
-    h.run();
+    click_button(&mut h, "Critical path");
     assert!(!h.state().panels.cp && !h.state().panels.reported_cp);
 }
 
@@ -1276,9 +1275,7 @@ fn a_build_without_a_graph_is_offered_to_be_run_again_and_the_window_gives_the_c
     h.run();
     h.get_by_label("This command was run without recording its action graph.");
     snapshot(&mut h, "overview_offers_to_run_again");
-    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::OFFER)
-        .click();
-    h.run();
+    click_button(&mut h, gui::rerun_ui::OFFER);
     assert!(h.state().panels.rerun);
     h.state_mut().panels.overview = false;
     h.run();
@@ -1298,8 +1295,7 @@ fn a_build_without_a_graph_is_offered_to_be_run_again_and_the_window_gives_the_c
     );
 
     // building everything again is the same command in an isolation directory of its own
-    h.get_by_label("Build everything again").click();
-    h.run();
+    click(&mut h, "Build everything again");
     h.get_by_label(&commands_that_run_it_again(
         "buck2 --client-metadata id=retrace --isolation-dir retrace-aaaabbbb build @mode/opt \
          fbcode//x:y --log-action-graph",
@@ -1324,9 +1320,7 @@ fn a_build_whose_trace_does_not_say_is_not_said_to_be_run_without_its_graph() {
         h.query_by_label_contains("run without").is_none(),
         "the overview does not say what is not known"
     );
-    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::OFFER)
-        .click();
-    h.run();
+    click_button(&mut h, gui::rerun_ui::OFFER);
     h.state_mut().panels.overview = false;
     h.run();
     h.get_by_label_contains(
@@ -1362,12 +1356,7 @@ fn the_window_says_what_is_sent_and_starts_a_run_only_when_asked() {
     );
     snapshot(&mut h, "rerun_window");
 
-    h.get_by_role_and_label(
-        egui::accesskit::Role::Button,
-        "Run it on a machine of its own",
-    )
-    .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Run it on a machine of its own");
     h.get_by_label("A machine is running it.");
     h.get_by_label("https://example.com/runs/1");
     assert_eq!(MADE_UP_RUNS_STARTED.load(Ordering::SeqCst), 1);
@@ -1381,8 +1370,7 @@ fn the_window_says_what_is_sent_and_starts_a_run_only_when_asked() {
     );
 
     // Building everything again is another request, which nothing was started for yet.
-    h.get_by_label("Build everything again").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "Build everything again");
     assert!(h.query_by_label("A machine is running it.").is_none());
     h.get_by_role_and_label(
         egui::accesskit::Role::Button,
@@ -1391,8 +1379,7 @@ fn the_window_says_what_is_sent_and_starts_a_run_only_when_asked() {
     assert_eq!(MADE_UP_RUNS_STARTED.load(Ordering::SeqCst), 1);
 
     // Back on the first request, what was started for it is still said: it is not started twice.
-    h.get_by_label("Build everything again").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "Build everything again");
     h.get_by_label("A machine is running it.");
     assert!(
         h.query_by_role_and_label(
@@ -1490,19 +1477,9 @@ fn a_run_that_does_not_start_says_why_and_can_be_tried_again() {
     app.panels.rerun = true;
     let mut h = harness(app);
     settle(&mut h);
-    h.get_by_role_and_label(
-        egui::accesskit::Role::Button,
-        "Run it on a machine of its own",
-    )
-    .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Run it on a machine of its own");
     h.get_by_label("It did not start: no answer in 60 seconds");
-    h.get_by_role_and_label(
-        egui::accesskit::Role::Button,
-        "Run it on a machine of its own",
-    )
-    .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Run it on a machine of its own");
     h.get_by_label("A machine is running it.");
     assert_eq!(TRIED.load(Ordering::SeqCst), 2);
 }
@@ -1548,9 +1525,7 @@ fn the_reported_path_offers_to_run_the_build_again() {
     app.panels.reported_cp = true;
     let mut h = harness(app);
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::OFFER)
-        .click();
-    h.run();
+    click_button(&mut h, gui::rerun_ui::OFFER);
     assert!(h.state().panels.rerun);
 }
 
@@ -1579,11 +1554,8 @@ fn running_again_is_not_offered_with_a_graph_or_for_a_command_that_is_not_a_buil
 
 /// Opens the Help menu of the window `h` drives and chooses `item` in it.
 fn choose_help<State>(h: &mut egui_kittest::Harness<'_, State>, item: &str) {
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Help")
-        .click();
-    h.run();
-    h.get_by_label(item).click();
-    h.run();
+    click_button(h, "Help");
+    click(h, item);
 }
 
 /// Help is the last menu on the bar. It has the page to start with, what explains the window,
@@ -1610,9 +1582,7 @@ fn the_help_menu_is_last_on_the_bar_and_lists_the_help_pages() {
     });
     assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{x:?}");
 
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Help")
-        .click();
-    h.run();
+    click_button(&mut h, "Help");
     let y = [
         "Getting started",
         "Parts of the window, and keys ?",
@@ -1632,8 +1602,7 @@ fn the_help_menu_is_last_on_the_bar_and_lists_the_help_pages() {
     assert!(y.windows(2).all(|pair| pair[0] < pair[1]), "{y:?}");
     assert_eq!(gui::help_menu::showing(&h.ctx), None);
 
-    h.get_by_label("Getting started").click();
-    h.run();
+    click(&mut h, "Getting started");
     assert_eq!(gui::help_menu::showing(&h.ctx), Some("Getting started"));
     h.get_by_label("Open a command");
     h.get_by_label("retrace --last");
@@ -1643,9 +1612,7 @@ fn the_help_menu_is_last_on_the_bar_and_lists_the_help_pages() {
 #[test]
 fn the_keys_and_the_stage_glossary_open_from_the_help_menu() {
     let mut view = harness(ready());
-    view.get_by_role_and_label(egui::accesskit::Role::Button, "View")
-        .click();
-    view.run();
+    click_button(&mut view, "View");
     view.get_by_label_contains("Find action");
     assert!(view.query_by_label("Stage glossary").is_none());
     assert!(
@@ -1672,15 +1639,13 @@ fn a_help_page_leads_to_the_others() {
     // the link is near the end of the page, below what the window shows at first
     h.get_by_label("Settings").scroll_to_me();
     h.run();
-    h.get_by_label("Settings").click();
-    h.run();
+    click(&mut h, "Settings");
     assert_eq!(gui::help_menu::showing(&h.ctx), Some("Settings"));
     h.get_by_label("$RETRACE_CONFIG");
 
     h.get_by_role(egui::accesskit::Role::ComboBox).click();
     h.run();
-    h.get_by_label("Integration boundaries").click();
-    h.run();
+    click(&mut h, "Integration boundaries");
     assert_eq!(
         gui::help_menu::showing(&h.ctx),
         Some("Integration boundaries")
@@ -1764,16 +1729,13 @@ fn choose_help_page<State>(h: &mut egui_kittest::Harness<'_, State>, title: &str
 /// where the report goes.
 #[test]
 fn report_a_problem_starts_a_report_that_names_this_retrace_and_the_command() {
-    use egui::accesskit::Role;
     let version = gui::help_menu::VERSION;
     let mut h = harness(ready_over("chain"));
     // the lines can be copied once the build is known
     gui::help_menu::build_told_by(&h.ctx, build_known);
     h.run();
     assert_eq!(gui::help_menu::showing(&h.ctx), None);
-    h.get_by_role_and_label(Role::Button, gui::help_menu::REPORT)
-        .click();
-    h.run();
+    click_button(&mut h, gui::help_menu::REPORT);
     assert_eq!(
         gui::help_menu::showing(&h.ctx),
         Some(gui::help_menu::REPORT)
@@ -1820,9 +1782,7 @@ fn report_a_problem_starts_a_report_that_names_this_retrace_and_the_command() {
 fn the_version_on_the_bar_opens_the_about_page() {
     let mut h = harness(ready_over("chain"));
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::VERSION)
-        .click();
-    h.run();
+    click_button(&mut h, gui::help_menu::VERSION);
     assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
     h.get_by_label("A viewer for Buck2 build traces.");
 
@@ -1862,9 +1822,7 @@ fn a_report_names_the_command_on_screen_when_its_page_is_chosen_in_the_help_wind
     let mut h = harness(ready_over("chain"));
     gui::help_menu::build_told_by(&h.ctx, build_known);
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::VERSION)
-        .click();
-    h.run();
+    click_button(&mut h, gui::help_menu::VERSION);
     assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
     choose_help_page(&mut h, gui::help_menu::REPORT);
     assert_eq!(
@@ -1885,9 +1843,7 @@ fn a_report_names_the_command_that_is_on_screen_now() {
     let mut h = harness(ready_over("chain"));
     gui::help_menu::build_told_by(&h.ctx, build_known);
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
-        .click();
-    h.run();
+    click_button(&mut h, gui::help_menu::REPORT);
     h.get_by_label_contains("\nCommand ID: aaaa-bbbb");
 
     *h.state_mut() = ready_with_command("cccc-dddd");
@@ -1914,9 +1870,7 @@ fn copied_is_said_only_of_a_copy_since_the_page_that_starts_a_report_was_chosen(
     let mut h = harness(ready_over("chain"));
     gui::help_menu::build_told_by(&h.ctx, build_known);
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
-        .click();
-    h.run();
+    click_button(&mut h, gui::help_menu::REPORT);
     h.get_by_label("Copy these lines").click();
     copied_in(&mut h, 5).expect("the lines are copied");
     h.run();
@@ -1940,9 +1894,7 @@ fn copied_is_not_said_of_lines_that_were_not_copied() {
     let mut h = harness(ready_over("chain"));
     gui::help_menu::build_told_by(&h.ctx, build_known);
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
-        .click();
-    h.run();
+    click_button(&mut h, gui::help_menu::REPORT);
     h.get_by_label("Copy these lines").click();
     copied_in(&mut h, 5).expect("the lines are copied");
     h.run();
@@ -1977,9 +1929,7 @@ fn a_report_is_not_copied_or_sent_before_the_build_is_known() {
     let mut h = harness(ready_over("chain"));
     gui::help_menu::build_told_by(&h.ctx, build_not_known_yet);
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
-        .click();
-    h.run();
+    click_button(&mut h, gui::help_menu::REPORT);
     h.get_by_label_contains("(the build is still being read)");
     h.get_by_label(NOT_YET);
     assert!(disabled(&h, "Copy these lines"));
@@ -2115,9 +2065,7 @@ fn the_window_with_no_command_starts_a_report_that_names_no_command() {
     });
     assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{x:?}");
 
-    h.get_by_role_and_label(Role::Button, gui::help_menu::REPORT)
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, gui::help_menu::REPORT);
     assert_eq!(
         gui::help_menu::showing(&h.ctx),
         Some(gui::help_menu::REPORT)
@@ -2167,9 +2115,7 @@ fn a_build_with_its_own_way_to_start_a_report_offers_it_with_the_lines_in_it() {
     let mut h = harness(ready_over("chain"));
     gui::help_menu::build_told_by(&h.ctx, build_known);
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
-        .click();
-    h.run();
+    click_button(&mut h, gui::help_menu::REPORT);
     let y = [
         "Copy these lines",
         "Then fill them in and send them to",
@@ -2307,11 +2253,9 @@ fn a_help_page_draws_every_kind_of_block() {
     }
     snapshot(&mut h, "help_page_blocks");
 
-    h.get_by_label("reference").click();
-    h.run();
+    click(&mut h, "reference");
     assert_eq!(h.state().followed, None, "it leads to no page");
-    h.get_by_label("link").click();
-    h.run();
+    click(&mut h, "link");
     assert_eq!(h.state().followed.as_deref(), Some("other.md"));
 }
 
@@ -2331,14 +2275,13 @@ fn shift_escape_closes_every_popup() {
 #[test]
 fn timeline_canvas() {
     // no windows: the ruler, concurrency strip, gutter, bars with cache
-    // outlines, minimap, scrollbars
+    // outlines, minimap, scrollbars. `shell_smoke` compares the picture of this scene.
     let mut h = harness(ready());
     h.run();
     assert!(h.state().painted > 0);
     assert!(h.state().minimap.is_some());
     assert!(!h.state().conc.is_empty());
     assert!(h.state().canvas_w > 0.0 && h.state().canvas_h > 0.0);
-    snapshot(&mut h, "timeline_canvas");
 }
 
 #[test]
@@ -2418,8 +2361,7 @@ fn overview_context_menu_resets_view_without_clearing_filter_or_selection() {
     h.event(egui::Event::PointerGone);
     h.run();
     snapshot(&mut h, "overview_zoom_menu");
-    h.get_by_label("Reset view").click();
-    h.run();
+    click(&mut h, "Reset view");
     let app = h.state();
     assert_eq!(app.t_left, 0.0);
     assert!((app.upp * f64::from(app.canvas_w) - app.tr.span as f64).abs() < 0.01);
@@ -2592,7 +2534,6 @@ fn a_failed_actions_name_is_read_on_a_selected_row() {
 /// under the pointer and on a selected row, as on any other.
 #[test]
 fn the_asides_of_the_reported_path_are_read_on_the_row_under_the_pointer_and_when_selected() {
-    use egui::accesskit::Role;
     if !pictures_are_compared() {
         return;
     }
@@ -2604,17 +2545,14 @@ fn the_asides_of_the_reported_path_are_read_on_the_row_under_the_pointer_and_whe
     app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
     app.gstate = gui::GState::Absent;
     let mut h = harness(app);
-    h.get_by_role_and_label(Role::Button, "Critical path")
-        .click();
-    h.run();
+    click_button(&mut h, "Critical path");
     h.get_by_label("buckd_command_init").hover();
     h.run_steps(4);
     every_word_reads(
         &mut h,
         "the reported path, with the pointer over a step that is no action",
     );
-    h.get_by_label("buckd_command_init").click();
-    h.run();
+    click(&mut h, "buckd_command_init");
     h.event(egui::Event::PointerGone);
     h.run();
     every_word_reads(
@@ -2899,8 +2837,7 @@ fn detail_stage_totals_click_and_disclosure_toggle() {
     ));
     assert_compact_detail_order(&h);
     for _ in 0..2 {
-        h.get_by_label("Stage totals — show stages").click();
-        h.run();
+        click(&mut h, "Stage totals — show stages");
         h.event(egui::Event::PointerGone);
         h.run();
         h.get_by_label(STAGE_BODY_EXPLANATION);
@@ -3553,8 +3490,7 @@ fn the_wheel_over_an_actions_stage_bar_does_not_scroll_its_window() {
         "input_setup (cxx_compile)",
     ));
     // With its stages shown the window holds more than it has room for, and scrolls.
-    h.get_by_label(STAGE_TOTALS_BAR).click();
-    h.run();
+    click(&mut h, STAGE_TOTALS_BAR);
     let top =
         |h: &egui_kittest::Harness<'_, gui::Ready>| h.get_by_label(STAGE_TOTALS_BAR).rect().top();
     let at_first = top(&h);
@@ -3686,14 +3622,14 @@ fn assert_cp_legend_is_visible(h: &egui_kittest::Harness<'_, gui::Ready>) {
         1,
         "the legend names input preparation once: {fetch_names:?}"
     );
-    let mut labels = retrace::detail::STAGE_CHIP
+    let mut labels = retrace::detail::STAGES
         .iter()
         .enumerate()
-        .map(|(si, chip)| {
+        .map(|(si, stage)| {
             if si == retrace::detail::STAGE_FETCH_IDX {
                 fetch_names[0].clone()
             } else {
-                format!("\u{25a0} {chip}")
+                format!("\u{25a0} {}", stage.chip)
             }
         })
         .collect::<Vec<_>>();
@@ -3794,9 +3730,7 @@ fn cp_step_navigation_follows_sorted_rows_and_opens_cascade_without_editing() {
             .is_disabled()
     );
     for step in 1..=last_step {
-        h.get_by_role_and_label(egui::accesskit::Role::Button, "Next step")
-            .click();
-        h.run();
+        click_button(&mut h, "Next step");
         assert_eq!(h.state().cp_step, step);
     }
     assert!(
@@ -3863,9 +3797,7 @@ fn cp_step_navigation_follows_sorted_rows_and_opens_cascade_without_editing() {
     );
     // Explicit navigation, unlike sorting, must reveal the selected row.
     for label in ["Previous step", "Next step"] {
-        h.get_by_role_and_label(egui::accesskit::Role::Button, label)
-            .click();
-        h.run();
+        click_button(&mut h, label);
     }
     assert_eq!(h.state().cp_step, last_step);
     let row = h.get_by_role_and_label(egui::accesskit::Role::Button, &name);
@@ -3880,8 +3812,7 @@ fn cp_step_navigation_follows_sorted_rows_and_opens_cascade_without_editing() {
             > h.get_by_label("Simulate as cache hit").rect().bottom()
     );
     let before = h.state().cp_overrides.clone();
-    h.get_by_label("Cascade…").click();
-    h.run();
+    click(&mut h, "Cascade…");
     assert!(h.state().panels.cp && h.state().panels.cascade);
     assert_eq!(h.state().cp_overrides, before);
     assert!(!h.state().cascade.is_running());
@@ -4079,8 +4010,7 @@ fn cp_greedy_cascade() {
             .cmp(&a.marginal_saved_us)
             .then(a.index.cmp(&b.index))
     });
-    h.get_by_label("Marginal saving").click();
-    h.run();
+    click(&mut h, "Marginal saving");
     assert_eq!(h.state().cascade.steps, original);
     assert_eq!(h.state().cascade.prefix, 3);
     let y: Vec<_> = by_saving
@@ -4088,8 +4018,7 @@ fn cp_greedy_cascade() {
         .map(|step| h.get_by_label(&step.index.to_string()).rect().center().y)
         .collect();
     assert!(y.windows(2).all(|pair| pair[0] < pair[1]));
-    h.get_by_label("2").click();
-    h.run();
+    click(&mut h, "2");
     assert_eq!(h.state().cascade.prefix, 2);
     h.get_by_label("Apply first 2 removal(s) in experiment order");
 }
@@ -4157,35 +4086,27 @@ fn cp_cascade_folded() {
     snapshot(&mut h, "cp_cascade_folded");
     snapshot_in_light(&mut h, "cp_cascade_folded_light");
     // a run's arrow lists its removals under it, and folds them again
-    h.get_by_label("List these removals: 81 to 84").click();
-    h.run();
+    click(&mut h, "List these removals: 81 to 84");
     let run = h.get_by_label("81 to 84").rect();
     let listed = h.get_by_label("82").rect();
     assert!(run.bottom() <= listed.top() && run.left() < listed.left());
-    h.get_by_label("Fold these removals into one row: 81 to 84")
-        .click();
-    h.run();
+    click(&mut h, "Fold these removals into one row: 81 to 84");
     assert!(h.query_by_label("82").is_none());
     // a click on a run selects the removals through its last
-    h.get_by_label("1 to 44").click();
-    h.run();
+    click(&mut h, "1 to 44");
     assert_eq!(h.state().cascade.prefix, 44);
     h.get_by_label("Apply first 44 removal(s) in experiment order");
     // in another order nothing is folded: the removals of a run are apart there
-    h.get_by_label("Marginal saving").click();
-    h.run();
+    click(&mut h, "Marginal saving");
     assert!(h.query_by_label("1 to 44").is_none());
-    h.get_by_label("Step").click();
-    h.run();
+    click(&mut h, "Step");
     h.get_by_label("1 to 44");
     // and with the box unchecked every removal has its row
-    h.get_by_label("Fold runs that save little").click();
-    h.run();
+    click(&mut h, "Fold runs that save little");
     assert!(h.query_by_label("1 to 44").is_none());
     h.get_by_label("7");
     // and the box stays as it is for the next experiment, which here is over the fixture
-    h.get_by_label("Run experiment").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "Run experiment");
     assert!(!h.state().cascade.fold);
     assert_eq!(h.state().cascade.status, gui::cascade::Status::Complete);
     assert!(h.state().cascade.steps.len() < 84);
@@ -4200,7 +4121,7 @@ fn stage_glossary() {
     // Each stage's name is beside a square of its color, and is not written in that color:
     // the check of every picture finds a name in a pale color hard to read in the light look.
     for stage in [0, retrace::detail::STAGE_N - 1] {
-        let name = h.get_by_label(retrace::detail::STAGE_LABEL[stage]).rect();
+        let name = h.get_by_label(retrace::detail::STAGES[stage].label).rect();
         let square = h
             .query_all_by_label("■")
             .map(|square| square.rect())
@@ -4249,9 +4170,7 @@ fn longest_actions_show_the_data_each_action_moved() {
         .expect("the Analysis menu")
         .click();
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Longest actions")
-        .click();
-    h.run();
+    click_button(&mut h, "Longest actions");
     h.get_by_label_contains("Inputs");
     h.get_by_label_contains("Outputs");
     // `y (rustc emit)` recorded 5,000,000 bytes of inputs and ran locally, so it shows its
@@ -4616,17 +4535,14 @@ fn the_window_with_no_command_has_the_help_menu() {
     let checkout = DemoCheckout::new();
     let mut h = empty_window_harness(checkout.root.clone(), None);
     settle(&mut h);
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Help")
-        .click();
-    h.run();
+    click_button(&mut h, "Help");
     h.get_by_label("Getting started");
     assert!(h.query_by_label("Stage glossary").is_none());
     assert!(
         h.query_by_label("Parts of the window, and keys ?")
             .is_none()
     );
-    h.get_by_label("About retrace").click();
-    h.run();
+    click(&mut h, "About retrace");
     assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
     h.get_by_label("Settings file");
 
@@ -4813,9 +4729,7 @@ fn the_file_dialog_starts_among_the_logs_of_the_checkout() {
 #[test]
 fn the_open_menu_has_the_list_of_invocations_and_the_cache() {
     let mut h = harness(ready());
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
-        .click();
-    h.run();
+    click_button(&mut h, "Open");
     h.get_by_label("Buck2 invocations\u{2026}");
     h.get_by_label("Local cache\u{2026}");
     for gone in ["trace file", "Newest local", "Reload"] {
@@ -4861,9 +4775,7 @@ fn the_start_page_has_a_tile_for_each_way_to_open_a_command() {
 
     // The second puts the keyboard in the box, where a Command ID is pasted.
     assert!(!h.get_by_role(Role::TextInput).is_focused());
-    h.get_by_role_and_label(Role::Button, "Invocation by its ID")
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Invocation by its ID");
     assert!(h.get_by_role(Role::TextInput).is_focused());
 
     // The third opens the file dialog. The page has the one button for it: the row of the box
@@ -4876,9 +4788,7 @@ fn the_start_page_has_a_tile_for_each_way_to_open_a_command() {
 
     // The last opens the page of the Help window that a newcomer starts with.
     assert_eq!(gui::help_menu::showing(&h.ctx), None);
-    h.get_by_role_and_label(Role::Button, "New to retrace?")
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "New to retrace?");
     assert_eq!(gui::help_menu::showing(&h.ctx), Some("Getting started"));
 }
 
@@ -5224,17 +5134,14 @@ fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
         h.query_by_label_contains("audit, ").is_none(),
         "the listing is not re-read every frame"
     );
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Refresh");
     // an empty file has no header to read, so it keeps the name its file gives it
     h.get_by_label_contains("audit, ");
 
     checkout.run_later("query", "2c3d4e5f-6071-4829-93a4-b5c6d7e8f901");
     settle(&mut h);
     assert!(h.query_by_label_contains("query, ").is_none());
-    h.get_by_label(DEMO_BUILD).click();
-    settle(&mut h);
+    click_and_settle(&mut h, DEMO_BUILD);
     match h.state_mut().req.take() {
         Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
             assert_eq!(path, checkout.build);
@@ -5249,9 +5156,7 @@ fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
     input.focus();
     input.type_text(id);
     settle(&mut h);
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Open");
     match h.state_mut().req.take() {
         Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) => {
             assert_eq!(typed, id);
@@ -5319,9 +5224,7 @@ fn a_pasted_link_opens_the_command_it_names() {
     let link = format!("https://example.com/commands/{id}?tab=timeline");
     let mut h = empty_window_with_typed(&checkout, &link);
     h.get_by_label_contains("not in this list");
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Open");
     match h.state_mut().req.take() {
         Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(linked), _)) => {
             assert_eq!(linked, id);
@@ -5452,11 +5355,8 @@ fn commands_popup_harness(checkout: &DemoCheckout) -> egui_kittest::Harness<'sta
     h.ctx
         .all_styles_mut(|style| style.visuals.text_cursor.blink = false);
     assert!(h.state().open.chooser.is_none());
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
-        .click();
-    h.run();
-    h.get_by_label("Buck2 invocations\u{2026}").click();
-    settle(&mut h);
+    click_button(&mut h, "Open");
+    click_and_settle(&mut h, "Buck2 invocations\u{2026}");
     assert!(
         h.state().open.chooser.is_some(),
         "the list's item of the Open menu should open it"
@@ -5477,8 +5377,7 @@ fn the_open_menu_lists_this_checkouts_commands_over_the_build_on_screen() {
     snapshot(&mut h, "commands_window");
     snapshot_in_light(&mut h, "commands_window_light");
 
-    h.get_by_label(DEMO_BUILD).click();
-    settle(&mut h);
+    click_and_settle(&mut h, DEMO_BUILD);
     match h.state_mut().open.req.take() {
         Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
             assert_eq!(path, checkout.build);
@@ -5633,12 +5532,9 @@ fn a_filter_on_a_heading_chooses_which_commands_are_listed() {
     let mut h = empty_window_harness(checkout.root.clone(), None);
     settle(&mut h);
     h.get_by_role_and_label(Role::Button, "Filter Outcome");
-    h.get_by_role_and_label(Role::Button, "Filter Command")
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Filter Command");
     h.get_by_label("build (1)");
-    h.get_by_label("test (1)").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "test (1)");
     h.get_by_label(DEMO_BUILD);
     assert!(
         h.query_by_label(DEMO_TEST).is_none(),
@@ -5650,25 +5546,20 @@ fn a_filter_on_a_heading_chooses_which_commands_are_listed() {
     settle(&mut h);
     snapshot(&mut h, "empty_window_filter");
 
-    h.get_by_label("build (1)").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "build (1)");
     assert!(h.query_by_label(DEMO_BUILD).is_none());
     h.get_by_label("the filters on the headings leave out all 2 invocations");
     h.get_by_role_and_label(Role::Button, "Timestamp");
     h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out");
 
-    h.get_by_role_and_label(Role::Button, "Select all").click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Select all");
     h.get_by_label(DEMO_BUILD);
     h.get_by_label(DEMO_TEST);
     h.get_by_role_and_label(Role::Button, "Filter Command");
 
     h.get_by_label("build (1)").click();
-    h.get_by_label("test (1)").click();
-    settle(&mut h);
-    h.get_by_role_and_label(Role::Button, "Clear filters")
-        .click();
-    settle(&mut h);
+    click_and_settle(&mut h, "test (1)");
+    click_button_and_settle(&mut h, "Clear filters");
     h.get_by_label(DEMO_BUILD);
     h.get_by_label(DEMO_TEST);
 }
@@ -5684,9 +5575,7 @@ fn is_greyed_out<State>(h: &egui_kittest::Harness<'_, State>, label: &str) -> bo
 fn command_filter_harness(checkout: &DemoCheckout) -> egui_kittest::Harness<'static, EmptyWindow> {
     let mut h = empty_window_harness(checkout.root.clone(), None);
     settle(&mut h);
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Filter Command")
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Filter Command");
     h
 }
 
@@ -5721,8 +5610,7 @@ fn clear_unticks_every_value_and_one_tick_then_lists_that_value_alone() {
     use egui::accesskit::Role;
     let checkout = DemoCheckout::new();
     let mut h = command_filter_harness(&checkout);
-    h.get_by_role_and_label(Role::Button, "Clear").click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Clear");
     // the filter is still open: its boxes are there to be asked
     assert!(!is_ticked(&h, "build (1)"), "Clear unticks every value");
     assert!(!is_ticked(&h, "test (1)"), "Clear unticks every value");
@@ -5735,8 +5623,7 @@ fn clear_unticks_every_value_and_one_tick_then_lists_that_value_alone() {
     settle(&mut h);
     snapshot(&mut h, "empty_window_filter_cleared");
 
-    h.get_by_label("build (1)").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "build (1)");
     assert!(is_ticked(&h, "build (1)"));
     h.get_by_label(DEMO_BUILD);
     assert!(
@@ -5751,17 +5638,13 @@ fn clear_unticks_every_value_and_one_tick_then_lists_that_value_alone() {
 /// ticked every box of lists a kind that turns up later, whatever is unticked after it.
 #[test]
 fn a_kind_of_command_that_turns_up_after_clear_is_not_listed() {
-    use egui::accesskit::Role;
     let checkout = DemoCheckout::new();
     let mut h = command_filter_harness(&checkout);
-    h.get_by_role_and_label(Role::Button, "Clear").click();
-    settle(&mut h);
-    h.get_by_label("build (1)").click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Clear");
+    click_and_settle(&mut h, "build (1)");
 
     checkout.run_later("audit", "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
-    h.get_by_role_and_label(Role::Button, "Refresh").click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Refresh");
     h.get_by_label(DEMO_BUILD);
     assert!(h.query_by_label(DEMO_TEST).is_none());
     assert!(
@@ -5769,21 +5652,16 @@ fn a_kind_of_command_that_turns_up_after_clear_is_not_listed() {
         "only the builds were asked for"
     );
     // the press of Refresh closed the filter: its button says what it leaves out
-    h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out")
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Filter Command: 2 left out");
     assert!(is_ticked(&h, "build (1)"));
     assert!(!is_ticked(&h, "test (1)"));
     assert!(!is_ticked(&h, "audit (1)"), "its box is there, not ticked");
 
-    h.get_by_role_and_label(Role::Button, "Select all").click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Select all");
     h.get_by_label_contains("audit, ");
-    h.get_by_label("test (1)").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "test (1)");
     checkout.run_later("query", "2c3d4e5f-6071-4829-93a4-b5c6d7e8f901");
-    h.get_by_role_and_label(Role::Button, "Refresh").click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Refresh");
     h.get_by_label_contains("query, ");
     assert!(h.query_by_label(DEMO_TEST).is_none());
 }
@@ -5795,12 +5673,10 @@ fn select_all_ticks_every_value_of_a_filter_again() {
     use egui::accesskit::Role;
     let checkout = DemoCheckout::new();
     let mut h = command_filter_harness(&checkout);
-    h.get_by_role_and_label(Role::Button, "Clear").click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Clear");
     assert!(h.query_by_label(DEMO_BUILD).is_none());
 
-    h.get_by_role_and_label(Role::Button, "Select all").click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Select all");
     // the filter is still open: its boxes are there to be asked
     assert!(is_ticked(&h, "build (1)"), "Select all ticks every value");
     assert!(is_ticked(&h, "test (1)"), "Select all ticks every value");
@@ -5813,7 +5689,6 @@ fn select_all_ticks_every_value_of_a_filter_again() {
 /// value is ticked, "Clear" while none is.
 #[test]
 fn select_all_and_clear_are_greyed_out_when_they_would_change_nothing() {
-    use egui::accesskit::Role;
     let checkout = DemoCheckout::new();
     let mut h = command_filter_harness(&checkout);
     assert!(
@@ -5822,21 +5697,18 @@ fn select_all_and_clear_are_greyed_out_when_they_would_change_nothing() {
     );
     assert!(!is_greyed_out(&h, "Clear"));
 
-    h.get_by_label("test (1)").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "test (1)");
     assert!(
         !is_greyed_out(&h, "Select all"),
         "one value is ticked and one is not, so each button would change something"
     );
     assert!(!is_greyed_out(&h, "Clear"));
 
-    h.get_by_label("build (1)").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "build (1)");
     assert!(is_greyed_out(&h, "Clear"), "no value is ticked any more");
     assert!(!is_greyed_out(&h, "Select all"));
 
-    h.get_by_role_and_label(Role::Button, "Select all").click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Select all");
     assert!(is_greyed_out(&h, "Select all"));
     assert!(!is_greyed_out(&h, "Clear"));
 }
@@ -5849,8 +5721,7 @@ fn select_all_and_clear_take_in_a_value_that_no_listed_command_has() {
     use egui::accesskit::Role;
     let checkout = DemoCheckout::new();
     let mut h = command_filter_harness(&checkout);
-    h.get_by_label("test (1)").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "test (1)");
     // the text leaves the build alone in the list
     let input = h.get_by_role(Role::TextInput);
     input.focus();
@@ -5861,8 +5732,7 @@ fn select_all_and_clear_take_in_a_value_that_no_listed_command_has() {
     assert!(!is_greyed_out(&h, "Select all"));
     assert!(!is_greyed_out(&h, "Clear"));
 
-    h.get_by_role_and_label(Role::Button, "Clear").click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Clear");
     assert!(!is_ticked(&h, "build (1)"));
     assert!(
         !is_ticked(&h, "test (0)"),
@@ -5871,10 +5741,8 @@ fn select_all_and_clear_take_in_a_value_that_no_listed_command_has() {
     assert!(is_greyed_out(&h, "Clear"));
     h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out");
 
-    h.get_by_label("build (1)").click();
-    settle(&mut h);
-    h.get_by_role_and_label(Role::Button, "Select all").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "build (1)");
+    click_button_and_settle(&mut h, "Select all");
     assert!(is_ticked(&h, "build (1)"));
     assert!(
         h.query_by_label("test (0)").is_none(),
@@ -5891,8 +5759,7 @@ fn clear_is_greyed_out_when_every_value_on_offer_is_left_out() {
     use egui::accesskit::Role;
     let checkout = DemoCheckout::new();
     let mut h = command_filter_harness(&checkout);
-    h.get_by_label("build (1)").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "build (1)");
     assert!(!is_greyed_out(&h, "Clear"), "the tests are still ticked");
     // the text leaves the build alone in the list, and the build is left out
     let input = h.get_by_role(Role::TextInput);
@@ -5915,12 +5782,9 @@ fn clear_filters_lists_every_command_again_after_clear_unticked_every_value() {
     use egui::accesskit::Role;
     let checkout = DemoCheckout::new();
     let mut h = command_filter_harness(&checkout);
-    h.get_by_role_and_label(Role::Button, "Clear").click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Clear");
     h.get_by_label("the filters on the headings leave out all 2 invocations");
-    h.get_by_role_and_label(Role::Button, "Clear filters")
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Clear filters");
     h.get_by_label(DEMO_BUILD);
     h.get_by_label(DEMO_TEST);
     h.get_by_role_and_label(Role::Button, "Filter Command");
@@ -5944,9 +5808,7 @@ fn the_reported_critical_path_is_a_table_that_a_heading_puts_in_order() {
         .dep_capture = Some(retrace::types::CaptureState::NotEnabled);
     app.gstate = gui::GState::Absent;
     let mut h = harness(app);
-    h.get_by_role_and_label(Role::Button, "Critical path")
-        .click();
-    h.run();
+    click_button(&mut h, "Critical path");
     for title in ["Step", "Start", "Weight", "Could save", "Kind", "What"] {
         h.get_by_role_and_label(Role::Button, title);
     }
@@ -5963,15 +5825,13 @@ fn the_reported_critical_path_is_a_table_that_a_heading_puts_in_order() {
         first < second && second < third,
         "the steps are in the path's order to begin with"
     );
-    h.get_by_role_and_label(Role::Button, "Weight").click();
-    h.run();
+    click_button(&mut h, "Weight");
     let [light, middling, heavy] = tops(&h);
     assert!(
         heavy < middling && middling < light,
         "a click on Weight puts the heaviest step first"
     );
-    h.get_by_role_and_label(Role::Button, "Weight").click();
-    h.run();
+    click_button(&mut h, "Weight");
     let [light, middling, heavy] = tops(&h);
     assert!(
         light < middling && middling < heavy,
@@ -6139,16 +5999,12 @@ fn a_click_on_a_heading_reorders_the_table() {
         !build_is_first(&h),
         "the newest command should be first to begin with"
     );
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Size")
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Size");
     assert!(
         build_is_first(&h),
         "the command with the largest log should be first"
     );
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Size")
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Size");
     assert!(
         !build_is_first(&h),
         "a second click should turn the order round"
@@ -6276,10 +6132,8 @@ fn the_view_menu_does_what_the_timelines_keys_do() {
 
         let mut by_menu = zoomed_timeline();
         assert_eq!(timeline_view(&by_menu), before);
-        by_menu.get_by_label("View").click();
-        by_menu.run();
-        by_menu.get_by_label(&view_item(act)).click();
-        by_menu.run();
+        click(&mut by_menu, "View");
+        click(&mut by_menu, &view_item(act));
         assert_eq!(timeline_view(&by_menu), timeline_view(&by_key), "{act:?}");
     }
 }
@@ -6313,10 +6167,8 @@ fn the_view_menu_steps_through_find_matches_and_goes_back() {
         );
 
         let mut by_menu = with_matches();
-        by_menu.get_by_label("View").click();
-        by_menu.run();
-        by_menu.get_by_label(&view_item(act)).click();
-        by_menu.run();
+        click(&mut by_menu, "View");
+        click(&mut by_menu, &view_item(act));
         assert_eq!(
             by_menu.state().selected,
             Some(selected),
@@ -6341,8 +6193,7 @@ fn the_view_menu_shows_each_key_beside_what_it_does() {
     }
     h.state_mut().panels.help = false;
     h.run();
-    h.get_by_label("View").click();
-    h.run();
+    click(&mut h, "View");
     for act in ViewAct::ALL {
         h.get_by_label(&view_item(act));
     }
@@ -6374,8 +6225,7 @@ fn the_view_menu_offers_only_what_can_be_done() {
     // selected before: every item.
     let mut h = harness(with_all());
     h.run();
-    h.get_by_label("View").click();
-    h.run();
+    click(&mut h, "View");
     for act in ViewAct::ALL {
         assert!(offered(&h, act), "{act:?}");
     }
@@ -6385,8 +6235,7 @@ fn the_view_menu_offers_only_what_can_be_done() {
     app.cp_set = None;
     let mut h = harness(app);
     h.run();
-    h.get_by_label("View").click();
-    h.run();
+    click(&mut h, "View");
     for act in ViewAct::ALL {
         assert_eq!(offered(&h, act), act != outline, "{act:?}");
     }
@@ -6396,8 +6245,7 @@ fn the_view_menu_offers_only_what_can_be_done() {
     app.match_list.clear();
     let mut h = harness(app);
     h.run();
-    h.get_by_label("View").click();
-    h.run();
+    click(&mut h, "View");
     for act in ViewAct::ALL {
         assert_eq!(offered(&h, act), !steps.contains(&act), "{act:?}");
     }
@@ -6407,8 +6255,7 @@ fn the_view_menu_offers_only_what_can_be_done() {
     app.hist.clear();
     let mut h = harness(app);
     h.run();
-    h.get_by_label("View").click();
-    h.run();
+    click(&mut h, "View");
     for act in ViewAct::ALL {
         assert_eq!(offered(&h, act), act != back, "{act:?}");
     }
@@ -6416,8 +6263,7 @@ fn the_view_menu_offers_only_what_can_be_done() {
     // A command with no actions has no timeline, but its popups can still be closed.
     let mut h = command_only_harness(false);
     h.run();
-    h.get_by_label("View").click();
-    h.run();
+    click(&mut h, "View");
     for act in ViewAct::ALL {
         assert_eq!(offered(&h, act), act == close, "{act:?}");
     }
@@ -6432,17 +6278,13 @@ fn the_view_menu_ticks_the_outline_while_it_is_on() {
     };
     let mut h = harness(ready_over("chain"));
     h.run();
-    h.get_by_label("View").click();
-    h.run();
+    click(&mut h, "View");
     assert_eq!(ticked(&h), Some(egui::accesskit::Toggled::False));
-    h.get_by_label(&item).click();
-    h.run();
+    click(&mut h, &item);
     assert!(h.state().cp_on, "the item turns the outline on");
-    h.get_by_label("View").click();
-    h.run();
+    click(&mut h, "View");
     assert_eq!(ticked(&h), Some(egui::accesskit::Toggled::True));
-    h.get_by_label(&item).click();
-    h.run();
+    click(&mut h, &item);
     assert!(!h.state().cp_on, "the item turns the outline off again");
 }
 
@@ -6483,8 +6325,7 @@ fn timeline_with_something_for_every_key() -> egui_kittest::Harness<'static, gui
 fn a_key_typed_into_the_find_box_leaves_the_timeline_as_it_is() {
     let (plain, shift) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
     let mut h = timeline_with_something_for_every_key();
-    h.get_by_label("View").click();
-    h.run();
+    click(&mut h, "View");
     h.get_by_label_contains("Find action\u{2026} ").click();
     h.run();
     assert!(
@@ -6566,14 +6407,11 @@ fn a_key_with_ctrl_or_command_leaves_the_timeline_as_it_is() {
 fn the_view_menu_closes_every_popup() {
     let mut h = harness(ready_over("chain"));
     h.run();
-    h.get_by_label("View").click();
-    h.run();
+    click(&mut h, "View");
     // Opened under the menu: a popup drawn inside the window lies over the menu bar.
     h.state_mut().panels.cp = true;
     h.run();
-    h.get_by_label(&view_item(gui::keys::ViewAct::CloseEveryPopup))
-        .click();
-    h.run();
+    click(&mut h, &view_item(gui::keys::ViewAct::CloseEveryPopup));
     assert!(
         !h.state().panels.cp,
         "the Critical Path popup is still open"
@@ -6611,8 +6449,7 @@ fn press_the_i<State>(h: &mut egui_kittest::Harness<'_, State>, about: &str, say
         h.query_by_label_contains(says).is_none(),
         "{says} shows before it is asked for"
     );
-    h.get_by_label(&format!("About {about}")).click();
-    settle(h);
+    click_and_settle(h, &format!("About {about}"));
     h.get_by_label_contains(says);
 }
 
@@ -6638,15 +6475,13 @@ fn an_i_beside_a_label_says_what_the_label_means_when_it_is_pressed() {
     press_the_i(&mut h, "the path cost", SAYS);
     snapshot(&mut h, "info_pressed");
 
-    h.get_by_label("something else").click();
-    h.run();
+    click(&mut h, "something else");
     assert!(
         h.query_by_label(SAYS).is_none(),
         "a press elsewhere takes it away"
     );
     press_the_i(&mut h, "the path cost", SAYS);
-    h.get_by_label("About the path cost").click();
-    h.run();
+    click(&mut h, "About the path cost");
     assert!(
         h.query_by_label(SAYS).is_none(),
         "a second press takes it away"
@@ -6806,11 +6641,9 @@ fn labels_that_need_explaining_have_an_i_beside_them() {
         "Counters can overlap and come from different measurement sources.",
     );
     // its box lies over the bar below it: a second press takes it away
-    h.get_by_label("About the stage totals").click();
-    h.run();
+    click(&mut h, "About the stage totals");
     // nearly all of this action's bar is its counter remainder
-    h.get_by_label("Stage totals \u{2014} show stages").click();
-    h.run();
+    click(&mut h, "Stage totals \u{2014} show stages");
     h.get_by_label_contains("Counter remainder: wall time not covered by these totals");
     press_the_i(
         &mut h,
@@ -6949,8 +6782,7 @@ fn the_list_asks_for_as_many_commands_as_the_settings_say() {
     gui::prefs_ui::open(&h.ctx);
     settle(&mut h);
     type_in_place(&mut h, "Limit", "5");
-    h.get_by_label("Save").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "Save");
     assert_eq!(
         settings.text(),
         "[commands]\nmax_listed = 10\n\n[cache]\nmax_gb = 5.0\n"
@@ -6961,8 +6793,7 @@ fn the_list_asks_for_as_many_commands_as_the_settings_say() {
         "another setting is saved, and the list is left as it is"
     );
     type_in_place(&mut h, gui::prefs_ui::ASK_FOR, "20");
-    h.get_by_label("Save").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "Save");
     assert_eq!(
         settings.text(),
         "[commands]\nmax_listed = 20\n\n[cache]\nmax_gb = 5.0\n"
@@ -7091,10 +6922,8 @@ fn preferences_over(
     let mut h = harness(app);
     settings.used_in(&h.ctx);
     h.run();
-    h.get_by_label("View").click();
-    h.run();
-    h.get_by_label(gui::prefs_ui::ITEM).click();
-    h.run();
+    click(&mut h, "View");
+    click(&mut h, gui::prefs_ui::ITEM);
     h
 }
 
@@ -7171,15 +7000,13 @@ fn saving_preferences_writes_the_file_and_puts_the_settings_in_use() {
 
     type_in_place(&mut h, "Row height", "20");
     h.get_by_label(LANE_GUTTER).click();
-    h.get_by_label(FOR_COLOR_VISION).click();
-    h.run();
+    click(&mut h, FOR_COLOR_VISION);
     assert!(is_offered(&h, "Save"));
     assert!(
         settings_put_in_use().is_empty(),
         "nothing is in use before a save"
     );
-    h.get_by_label("Save").click();
-    h.run();
+    click(&mut h, "Save");
 
     assert_eq!(
         settings.text(),
@@ -7229,8 +7056,7 @@ fn a_settings_file_that_calls_the_scheme_colorblind_is_left_to_say_so() {
     );
 
     type_in_place(&mut h, "Row height", "20");
-    h.get_by_label("Save").click();
-    h.run();
+    click(&mut h, "Save");
     assert_eq!(
         settings.text(),
         "[colors]\nscheme = \"colorblind\" # mine\n[appearance]\nrow_height = 20.0\n"
@@ -7244,19 +7070,30 @@ fn a_settings_file_that_calls_the_scheme_colorblind_is_left_to_say_so() {
     assert!(is_ticked(&h, FOR_COLOR_VISION));
 
     // a scheme that is changed is written by its name
-    h.get_by_label("Built-in").click();
-    h.run();
-    h.get_by_label("Save").click();
-    h.run();
-    h.get_by_label(FOR_COLOR_VISION).click();
-    h.run();
-    h.get_by_label("Save").click();
-    h.run();
+    click(&mut h, "Built-in");
+    click(&mut h, "Save");
+    click(&mut h, FOR_COLOR_VISION);
+    click(&mut h, "Save");
     assert_eq!(
         settings.text(),
         "[colors]\nscheme = \"color-vision-deficiency\" # mine\n[appearance]\n\
          row_height = 20.0\n"
     );
+}
+
+/// A settings file that cannot be read at all is said to be that, and not to have an error:
+/// the window offers nothing to change, and nothing to save.
+#[test]
+fn a_settings_file_that_cannot_be_read_is_said_to_be_that() {
+    let settings = SettingsFile::new(None);
+    std::fs::write(&settings.file, [b'[', 0xff, 0xfe, b']']).unwrap();
+    let h = preferences_over(ready_over("chain"), &settings);
+    h.get_by_label(
+        "The settings file cannot be read, so it is left as it is: it holds something that is \
+         not text. Put that right, or remove the file, and open Preferences again.",
+    );
+    assert!(!is_offered(&h, "Row height"));
+    assert!(!is_offered(&h, "Save"));
 }
 
 /// A setting that a save leaves alone stays as it is in the window: a row height set with the
@@ -7270,8 +7107,7 @@ fn a_save_leaves_what_it_did_not_change_as_it_is_in_the_window() {
     let mut h = preferences_over(app, &settings);
     h.get_by_label("Save makes the settings file.");
     type_in_place(&mut h, "Limit", "5");
-    h.get_by_label("Save").click();
-    h.run();
+    click(&mut h, "Save");
     assert_eq!(settings.text(), "[cache]\nmax_gb = 5.0\n");
     assert_eq!(settings_put_in_use()[0].cache.max_gb, Some(5.0));
     assert_eq!(h.state().row_h, 30.0);
@@ -7279,10 +7115,8 @@ fn a_save_leaves_what_it_did_not_change_as_it_is_in_the_window() {
     h.get_by_label("Save writes to the settings file.");
 
     // popups, which the file says the other way round
-    h.get_by_label(POPUPS_INSIDE).click();
-    h.run();
-    h.get_by_label("Save").click();
-    h.run();
+    click(&mut h, POPUPS_INSIDE);
+    click(&mut h, "Save");
     assert_eq!(
         settings.text(),
         "[cache]\nmax_gb = 5.0\n\n[behavior]\nnative_popups = false\n"
@@ -7390,8 +7224,7 @@ fn a_save_takes_up_what_the_file_says_that_was_not_in_use() {
     assert_eq!(h.state().row_h, 11.0, "what the file says is not in use");
 
     type_in_place(&mut h, "Limit", "5");
-    h.get_by_label("Save").click();
-    h.run();
+    click(&mut h, "Save");
     assert_eq!(settings_put_in_use().len(), 1);
     assert_eq!(h.state().row_h, 20.0, "the file's row height is in use now");
     assert_ne!(
@@ -7404,8 +7237,7 @@ fn a_save_takes_up_what_the_file_says_that_was_not_in_use() {
     h.state_mut().row_h = 30.0;
     let overview_then = overview(&h);
     type_in_place(&mut h, "Limit", "6");
-    h.get_by_label("Save").click();
-    h.run();
+    click(&mut h, "Save");
     assert_eq!(settings_put_in_use().len(), 2);
     assert_eq!(h.state().row_h, 30.0);
     assert_eq!(overview(&h), overview_then);
@@ -7451,14 +7283,12 @@ fn the_menu_item_leaves_an_open_preferences_window_as_it_is() {
     let settings = SettingsFile::new(None);
     let mut h = preferences_over(ready_over("chain"), &settings);
     type_in_place(&mut h, "Row height", "20");
-    h.get_by_label(LANE_GUTTER).click();
-    h.run();
+    click(&mut h, LANE_GUTTER);
     // the window lies over the menu bar here, so the menu is opened as a screen reader
     // opens it
     h.get_by_label("View").click_accesskit();
     h.run();
-    h.get_by_label(gui::prefs_ui::ITEM).click();
-    h.run();
+    click(&mut h, gui::prefs_ui::ITEM);
     assert!(gui::prefs_ui::is_open(&h.ctx));
     assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("20"));
     assert!(!is_ticked(&h, LANE_GUTTER));
@@ -7521,8 +7351,7 @@ fn a_limit_of_minus_zero_is_saved_as_zero() {
     let settings = SettingsFile::new(Some("[cache]\nmax_gb = 5\n"));
     let mut h = preferences_over(ready_over("chain"), &settings);
     type_in_place(&mut h, "Limit", "-0");
-    h.get_by_label("Save").click();
-    h.run();
+    click(&mut h, "Save");
     assert_eq!(settings.text(), "[cache]\nmax_gb = 0.0\n");
     assert_eq!(h.get_by_label("Limit").value().as_deref(), Some("0"));
     h.get_by_label("Saved, and in use from now on.");
@@ -7537,20 +7366,16 @@ fn undo_changes_shows_again_what_the_settings_file_says() {
     h.get_by_label(LANE_GUTTER).click();
     type_in_place(&mut h, "Row height", "20");
     assert!(is_offered(&h, "Undo changes"));
-    h.get_by_label("Undo changes").click();
-    h.run();
+    click(&mut h, "Undo changes");
     assert!(is_ticked(&h, LANE_GUTTER));
     assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("11"));
     assert!(!is_offered(&h, "Save"));
     assert!(!settings.file.exists());
 
-    h.get_by_label(LANE_GUTTER).click();
-    h.run();
-    h.get_by_label("Save").click();
-    h.run();
+    click(&mut h, LANE_GUTTER);
+    click(&mut h, "Save");
     h.get_by_label("Saved, and in use from now on.");
-    h.get_by_label(LANE_GUTTER).click();
-    h.run();
+    click(&mut h, LANE_GUTTER);
     assert!(
         h.query_by_label("Saved, and in use from now on.").is_none(),
         "the window no longer shows what was saved"
@@ -7600,44 +7425,6 @@ fn a_settings_file_with_an_error_cannot_be_saved_over() {
     snapshot(&mut h, "preferences_file_with_an_error");
 }
 
-/// A settings file that cannot be read at all is said to be that, and not to have an error.
-#[test]
-fn a_settings_file_that_cannot_be_read_is_said_to_be_that() {
-    let settings = SettingsFile::new(None);
-    std::fs::write(&settings.file, [b'[', 0xff, 0xfe, b']']).unwrap();
-    let h = preferences_over(ready_over("chain"), &settings);
-    h.get_by_label(
-        "The settings file cannot be read, so it is left as it is: it holds something that is \
-         not text. Put that right, or remove the file, and open Preferences again.",
-    );
-    assert!(!is_offered(&h, "Row height"));
-    assert!(!is_offered(&h, "Save"));
-}
-
-/// A settings file that is read-only is left as it is, and the window says why.
-#[test]
-fn a_read_only_settings_file_is_left_alone_and_the_window_says_why() {
-    let text = "[cache]\nmax_gb = 5\n";
-    let settings = SettingsFile::new(Some(text));
-    let mut read_only = std::fs::metadata(&settings.file).unwrap().permissions();
-    read_only.set_readonly(true);
-    std::fs::set_permissions(&settings.file, read_only).unwrap();
-    let mut h = preferences_over(ready_over("chain"), &settings);
-    type_in_place(&mut h, "Limit", "6");
-    h.get_by_label("Save").click();
-    h.run();
-    h.get_by_label(&format!(
-        "The settings file could not be written: {}: it is read-only.",
-        settings.file.display()
-    ));
-    assert_eq!(settings.text(), text);
-    assert!(settings_put_in_use().is_empty());
-    assert!(
-        is_offered(&h, "Save"),
-        "what was asked is still there to save"
-    );
-}
-
 /// A settings file that says what this retrace does not use is not a file with an error. The
 /// window shows what the rest of the file says and takes changes, says each thing that is not
 /// used, and a save leaves those lines as they are. Where the file gives a setting a number
@@ -7667,8 +7454,7 @@ fn the_preferences_say_what_the_settings_file_says_that_is_not_used() {
     snapshot(&mut h, "preferences_not_used");
 
     type_in_place(&mut h, gui::prefs_ui::ASK_FOR, "2,500");
-    h.get_by_label("Save").click();
-    h.run();
+    click(&mut h, "Save");
     h.get_by_label("Saved, and in use from now on.");
     assert_eq!(
         settings.text(),
@@ -7707,8 +7493,7 @@ fn a_save_that_cannot_be_made_says_what_to_set_by_hand() {
     let mut h = preferences_over(ready_over("chain"), &settings);
     assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("12"));
     type_in_place(&mut h, "Row height", "20");
-    h.get_by_label("Save").click();
-    h.run();
+    click(&mut h, "Save");
     h.get_by_label(
         "The settings file is written in a way that cannot be changed safely from here, so it \
          is left as it is. To make the change, edit it by hand:\nIt already sets row_height of \
@@ -7763,15 +7548,11 @@ fn the_window_with_no_command_has_the_preferences_window() {
     );
     settings.used_in(&h.ctx);
     settle(&mut h);
-    h.get_by_label("View").click();
-    settle(&mut h);
-    h.get_by_label(gui::prefs_ui::ITEM).click();
-    settle(&mut h);
+    click_and_settle(&mut h, "View");
+    click_and_settle(&mut h, gui::prefs_ui::ITEM);
     assert!(gui::prefs_ui::is_open(&h.ctx));
-    h.get_by_label(FOR_COLOR_VISION).click();
-    settle(&mut h);
-    h.get_by_label("Save").click();
-    settle(&mut h);
+    click_and_settle(&mut h, FOR_COLOR_VISION);
+    click_and_settle(&mut h, "Save");
     assert_eq!(
         settings.text(),
         "[colors]\nscheme = \"color-vision-deficiency\"\n"
@@ -7965,9 +7746,7 @@ fn local_cache_harness_over(
     app.open.cache_dir = Some(cache.dir.clone());
     let mut h = harness(app);
     assert!(h.state().open.cache.is_none());
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
-        .click();
-    h.run();
+    click_button(&mut h, "Open");
     h.get_by_label("Local cache\u{2026}").click();
     // the popup has a worker thread list the cache, and asks for frames until that is in
     settle(&mut h);
@@ -7998,8 +7777,7 @@ fn the_local_cache_popup_lists_the_cache_and_removes_a_command() {
     h.run();
     snapshot(&mut h, "local_cache");
 
-    h.get_by_label(&format!("Remove {CACHED_OLD}")).click();
-    settle(&mut h);
+    click_and_settle(&mut h, &format!("Remove {CACHED_OLD}"));
     assert!(!cache.has(CACHED_OLD), "the command's files should be gone");
     assert!(cache.has(CACHED_BUILD) && cache.has(CACHED_TEST));
     h.get_by_label("3.2 MiB in 2 commands");
@@ -8014,8 +7792,7 @@ fn the_local_cache_popup_lists_the_cache_and_removes_a_command() {
     ] {
         std::fs::remove_file(cache.dir.join(format!("{CACHED_TEST}{file}"))).unwrap();
     }
-    h.get_by_label(&format!("Remove {CACHED_TEST}")).click();
-    settle(&mut h);
+    click_and_settle(&mut h, &format!("Remove {CACHED_TEST}"));
     h.get_by_label(&format!("{CACHED_TEST} was no longer in the cache."));
     h.get_by_label("3.0 MiB in 1 command");
 
@@ -8034,8 +7811,7 @@ fn the_local_cache_popup_opens_a_command_to_show_what_it_is() {
     let cache = DemoCache::new();
     let mut h = local_cache_harness(&cache);
     assert!(h.state().open.req.is_none());
-    h.get_by_label(&format!("Open {CACHED_TEST}")).click();
-    h.run();
+    click(&mut h, &format!("Open {CACHED_TEST}"));
     let trace = cache.dir.join(format!("{CACHED_TEST}-trace.json"));
     assert!(
         matches!(&h.state().open.req, Some(gui::open::Request::Trace(path)) if *path == trace),
@@ -8049,8 +7825,7 @@ fn the_local_cache_popup_opens_a_command_to_show_what_it_is() {
     // A command the cache has no trace of is opened by its Command ID.
     h.state_mut().open.req = None;
     std::fs::remove_file(cache.dir.join(format!("{CACHED_OLD}-trace.json"))).unwrap();
-    h.get_by_label(&format!("Open {CACHED_OLD}")).click();
-    h.run();
+    click(&mut h, &format!("Open {CACHED_OLD}"));
     assert!(
         matches!(
             &h.state().open.req,
@@ -8102,15 +7877,13 @@ fn the_local_cache_popup_leaves_a_command_that_is_open_alone() {
         "a command in use should have no Remove to click"
     );
 
-    h.get_by_label("Remove all\u{2026}").click();
-    h.run();
+    click(&mut h, "Remove all\u{2026}");
     assert!(
         cache.has(CACHED_TEST) && cache.has(CACHED_OLD),
         "Remove all should ask before it removes anything"
     );
     h.get_by_label_contains("Remove all 2 commands that are not in use");
-    h.get_by_label("Remove them").click();
-    settle(&mut h);
+    click_and_settle(&mut h, "Remove them");
     assert!(!cache.has(CACHED_TEST) && !cache.has(CACHED_OLD));
     assert!(cache.has(CACHED_BUILD), "the command in use should stay");
     h.get_by_label("3.0 MiB in 1 command");
@@ -8301,12 +8074,7 @@ fn looking(
     within: Option<&str>,
     find: Option<&str>,
 ) -> Vec<drive::Part> {
-    let request = Request::Look {
-        within: within.map(str::to_owned),
-        find: find.map(str::to_owned),
-        all: false,
-        max: None,
-    };
+    let request = a_look(within, find);
     let mut seen = done(h, driver, request)
         .look()
         .expect("the answer to a look is the parts of the window");
@@ -8324,9 +8092,91 @@ fn part<'a>(parts: &'a [drive::Part], role: &str, text: &str) -> &'a drive::Part
 
 /// A press of the part that says `text`, as the part itself takes one.
 fn press(text: &str) -> Request {
-    Request::Click {
-        target: words(text),
-        how: drive::Press::Part,
+    press_on(words(text))
+}
+
+/// A press of `target`, as the part itself takes one.
+fn press_on(target: drive::Target) -> Request {
+    press_as(target, drive::Press::Part)
+}
+
+/// A press of `target`, made as `how` says.
+fn press_as(target: drive::Target, how: drive::Press) -> Request {
+    Request::Click { target, how }
+}
+
+/// A request to put the pointer over `target`.
+fn hover(target: drive::Target) -> Request {
+    Request::Hover { target }
+}
+
+/// A request to type `text` into `target`, or into the box that has the keyboard. With `keep`
+/// the text is added to what the box holds, and with `enter` Enter is pressed after it.
+fn typing(text: &str, target: Option<drive::Target>, keep: bool, enter: bool) -> Request {
+    Request::Type {
+        target,
+        text: text.to_owned(),
+        keep,
+        enter,
+    }
+}
+
+/// A press of `keys`.
+fn key(keys: &str) -> Request {
+    Request::Key {
+        keys: keys.to_owned(),
+    }
+}
+
+/// A request to give the number box or the slider `target` the number `value`.
+fn set(target: drive::Target, value: f64) -> Request {
+    Request::Set { target, value }
+}
+
+/// A request to open what `what` names.
+fn open(what: &str) -> Request {
+    Request::Open {
+        what: what.to_owned(),
+    }
+}
+
+/// A request to select the action that `action` names.
+fn select(action: &str) -> Request {
+    Request::Select {
+        action: action.to_owned(),
+    }
+}
+
+/// A request to show the command from `from` to `to`, in seconds from its start.
+fn show(from: f64, to: f64) -> Request {
+    Request::Show { from, to }
+}
+
+/// A request to leave a note that says `note` at `target`.
+fn point(target: drive::Target, note: &str) -> Request {
+    Request::Point {
+        target,
+        note: note.to_owned(),
+    }
+}
+
+/// A request to wait, `seconds` at most, until `text` is on screen or `gone` is gone: with
+/// neither, until the window is at rest.
+fn wait_for(text: Option<&str>, gone: Option<&str>, seconds: Option<f64>) -> Request {
+    Request::Wait {
+        text: text.map(str::to_owned),
+        gone: gone.map(str::to_owned),
+        seconds,
+    }
+}
+
+/// A request to look at the parts inside the popup `within` that have `find` in their words.
+fn a_look(within: Option<&str>, find: Option<&str>) -> Request {
+    Request::Look {
+        within: within.map(str::to_owned),
+        find: find.map(str::to_owned),
+        all: false,
+        max: None,
     }
 }
 
@@ -8342,6 +8192,30 @@ fn words(text: &str) -> drive::Target {
 fn numbered(reference: u32) -> drive::Target {
     drive::Target {
         reference: Some(reference),
+        ..drive::Target::default()
+    }
+}
+
+/// The part of the kind `role` that says `text`.
+fn of_kind(role: &str, text: &str) -> drive::Target {
+    drive::Target {
+        role: Some(role.to_owned()),
+        ..words(text)
+    }
+}
+
+/// A place in the window, as a request names one.
+fn place(x: f32, y: f32) -> drive::Target {
+    drive::Target {
+        at: Some([x, y]),
+        ..drive::Target::default()
+    }
+}
+
+/// The bar of the selected action on the timeline.
+fn selection() -> drive::Target {
+    drive::Target {
+        selection: true,
         ..drive::Target::default()
     }
 }
@@ -8370,16 +8244,7 @@ fn action_named(app: &gui::Ready, text: &str) -> usize {
 #[test]
 fn look_lists_the_bar_and_an_open_popup_with_its_parts() {
     let (mut h, driver) = driven(ready());
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Look {
-            within: None,
-            find: None,
-            all: false,
-            max: None,
-        },
-    );
+    let reply = done(&mut h, &driver, a_look(None, None));
     let seen = reply.look().expect("a look answers with the window");
     assert_eq!(
         seen.windows.len(),
@@ -8467,16 +8332,7 @@ fn look_lists_the_bar_and_an_open_popup_with_its_parts() {
     assert!(inside[1..].iter().all(|part| part.depth >= 1));
     assert!(inside.iter().any(|part| part.text.starts_with("2 steps")));
     assert!(!inside.iter().any(|part| part.text == "Analysis"));
-    let why = not_done(
-        &mut h,
-        &driver,
-        Request::Look {
-            within: Some("Build overview".to_owned()),
-            find: None,
-            all: false,
-            max: None,
-        },
-    );
+    let why = not_done(&mut h, &driver, a_look(Some("Build overview"), None));
     assert_eq!(
         why,
         "no popup is titled \u{201c}Build overview\u{201d}: the ones that are open are \
@@ -8534,14 +8390,7 @@ fn a_reference_presses_the_same_part_later_and_fails_once_the_part_is_another() 
     let (mut h, driver) = driven(ready());
     let parts = look(&mut h, &driver);
     let critical_path = part(&parts, "button", "Critical path").reference;
-    done(
-        &mut h,
-        &driver,
-        Request::Click {
-            target: numbered(critical_path),
-            how: drive::Press::Part,
-        },
-    );
+    done(&mut h, &driver, press_on(numbered(critical_path)));
     assert!(h.state().panels.cp);
     // a worker thread works out what each step would save, however long that takes it
     settle(&mut h);
@@ -8555,14 +8404,7 @@ fn a_reference_presses_the_same_part_later_and_fails_once_the_part_is_another() 
     let simulate = part(&parts, "button", "Simulate: admission waits removed").reference;
     h.state_mut().panels.cp = false;
     h.run();
-    done(
-        &mut h,
-        &driver,
-        Request::Click {
-            target: numbered(critical_path),
-            how: drive::Press::Part,
-        },
-    );
+    done(&mut h, &driver, press_on(numbered(critical_path)));
     assert!(
         h.state().panels.cp,
         "the number presses the same button later"
@@ -8571,14 +8413,7 @@ fn a_reference_presses_the_same_part_later_and_fails_once_the_part_is_another() 
     // The part is gone with its popup.
     h.state_mut().panels.cp = false;
     h.run();
-    let why = not_done(
-        &mut h,
-        &driver,
-        Request::Click {
-            target: numbered(simulate),
-            how: drive::Press::Part,
-        },
-    );
+    let why = not_done(&mut h, &driver, press_on(numbered(simulate)));
     assert_eq!(
         why,
         format!(
@@ -8596,13 +8431,7 @@ fn a_reference_presses_the_same_part_later_and_fails_once_the_part_is_another() 
     h.state_mut().filter = "no action is called this".to_owned();
     h.state_mut().apply_filter();
     h.run();
-    let why = not_done(
-        &mut h,
-        &driver,
-        Request::Hover {
-            target: numbered(hint),
-        },
-    );
+    let why = not_done(&mut h, &driver, hover(numbered(hint)));
     assert_eq!(
         why,
         format!(
@@ -8611,13 +8440,7 @@ fn a_reference_presses_the_same_part_later_and_fails_once_the_part_is_another() 
         )
     );
 
-    let why = not_done(
-        &mut h,
-        &driver,
-        Request::Hover {
-            target: numbered(100_000),
-        },
-    );
+    let why = not_done(&mut h, &driver, hover(numbered(100_000)));
     assert_eq!(
         why,
         "@100000 is not a reference that look has given: look first"
@@ -8648,18 +8471,8 @@ fn words_that_fit_two_parts_name_neither_until_they_are_told_apart() {
     assert!(why.contains(&format!("@{button} button")), "{why}");
 
     // Its kind tells the button from the popup, whatever the case of the kind.
-    let by_kind = drive::Target {
-        role: Some("Button".to_owned()),
-        ..words("critical path")
-    };
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Click {
-            target: by_kind,
-            how: drive::Press::Part,
-        },
-    );
+    let by_kind = of_kind("Button", "critical path");
+    let reply = done(&mut h, &driver, press_on(by_kind));
     assert_eq!(
         reply.says(),
         Some("pressed button \u{201c}Critical path\u{201d}")
@@ -8673,7 +8486,7 @@ fn words_that_fit_two_parts_name_neither_until_they_are_told_apart() {
             nth: Some(nth),
             ..words("critical path")
         };
-        let reply = done(&mut h, &driver, Request::Hover { target: one });
+        let reply = done(&mut h, &driver, hover(one));
         assert_eq!(
             reply.says(),
             Some(format!("pointed the mouse at {named}").as_str())
@@ -8685,14 +8498,7 @@ fn words_that_fit_two_parts_name_neither_until_they_are_told_apart() {
         nth: Some(0),
         ..words("build timeline")
     };
-    done(
-        &mut h,
-        &driver,
-        Request::Click {
-            target: first,
-            how: drive::Press::Part,
-        },
-    );
+    done(&mut h, &driver, press_on(first));
     assert!(
         h.state().panels.command,
         "its place among them tells it apart"
@@ -8701,14 +8507,7 @@ fn words_that_fit_two_parts_name_neither_until_they_are_told_apart() {
         nth: Some(7),
         ..words("critical path")
     };
-    let why = not_done(
-        &mut h,
-        &driver,
-        Request::Click {
-            target: beyond,
-            how: drive::Press::Part,
-        },
-    );
+    let why = not_done(&mut h, &driver, press_on(beyond));
     assert_eq!(
         why,
         "2 parts say \u{201c}critical path\u{201d}, numbered from 0: there is no number 7"
@@ -8729,18 +8528,8 @@ fn words_that_fit_two_parts_name_neither_until_they_are_told_apart() {
         why,
         "no part says \u{201c}a part that is not there\u{201d}: look for what the window has"
     );
-    let knob = drive::Target {
-        role: Some("knob".to_owned()),
-        ..words("Open")
-    };
-    let why = not_done(
-        &mut h,
-        &driver,
-        Request::Click {
-            target: knob,
-            how: drive::Press::Part,
-        },
-    );
+    let knob = of_kind("knob", "Open");
+    let why = not_done(&mut h, &driver, press_on(knob));
     assert!(
         why.starts_with("knob is not a kind of part: the kinds are button, label, link, "),
         "{why}"
@@ -8771,10 +8560,7 @@ fn a_press_does_what_a_persons_press_does() {
     done(
         &mut h,
         &driver,
-        Request::Click {
-            target: words("Build timeline"),
-            how: drive::Press::Pointer,
-        },
+        press_as(words("Build timeline"), drive::Press::Pointer),
     );
     assert!(h.state().panels.command);
     h.state_mut().panels.command = false;
@@ -8795,17 +8581,7 @@ fn a_press_does_what_a_persons_press_does() {
     // A place on the timeline: the bar of an action.
     let link = action_named(h.state(), "cxx_link");
     let at = middle_of_bar(h.state(), link);
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Click {
-            target: drive::Target {
-                at: Some(at),
-                ..drive::Target::default()
-            },
-            how: drive::Press::Part,
-        },
-    );
+    let reply = done(&mut h, &driver, press_on(place(at[0], at[1])));
     assert_eq!(
         reply.says(),
         Some(format!("pressed the place {},{}", at[0], at[1]).as_str())
@@ -8819,30 +8595,14 @@ fn a_press_does_what_a_persons_press_does() {
     done(
         &mut h,
         &driver,
-        Request::Click {
-            target: drive::Target {
-                at: Some(at),
-                ..drive::Target::default()
-            },
-            how: drive::Press::Right,
-        },
+        press_as(place(at[0], at[1]), drive::Press::Right),
     );
     assert!(
         matches!(h.state().ctx_menu, Some((action, _)) if action == link),
         "a press of the second button opens the menu of the action there"
     );
 
-    let why = not_done(
-        &mut h,
-        &driver,
-        Request::Click {
-            target: drive::Target {
-                at: Some([5000.0, 40.0]),
-                ..drive::Target::default()
-            },
-            how: drive::Press::Part,
-        },
-    );
+    let why = not_done(&mut h, &driver, press_on(place(5000.0, 40.0)));
     assert_eq!(
         why,
         "the place 5000,40 is not inside the window: there is nothing to press at 5000,40"
@@ -8853,26 +8613,13 @@ fn a_press_does_what_a_persons_press_does() {
 #[test]
 fn typing_into_the_find_box_filters_the_actions() {
     let (mut h, driver) = driven(ready());
-    let typing =
-        |text: &str, target: Option<drive::Target>, keep: bool, enter: bool| Request::Type {
-            target,
-            text: text.to_owned(),
-            keep,
-            enter,
-        };
     let why = not_done(&mut h, &driver, typing("link", None, false, false));
     assert_eq!(
         why,
         "no text box has the keyboard: name the one to type into with --into"
     );
 
-    done(
-        &mut h,
-        &driver,
-        Request::Key {
-            keys: "cmd+f".to_owned(),
-        },
-    );
+    done(&mut h, &driver, key("cmd+f"));
     assert!(h.state().find_open, "the key opens the Find box");
     let reply = done(&mut h, &driver, typing("LINK", None, false, false));
     assert_eq!(
@@ -8920,10 +8667,7 @@ fn typing_into_the_find_box_filters_the_actions() {
     assert_eq!(h.state().selected, Some(genrule));
     assert!(!h.state().find_open);
 
-    let button = drive::Target {
-        role: Some("button".to_owned()),
-        ..words("Critical path")
-    };
+    let button = of_kind("button", "Critical path");
     let why = not_done(&mut h, &driver, typing("x", Some(button), false, false));
     assert_eq!(
         why,
@@ -8939,9 +8683,6 @@ fn a_key_closes_the_popups() {
     app.panels.cp = true;
     app.panels.command = true;
     let (mut h, driver) = driven(app);
-    let key = |keys: &str| Request::Key {
-        keys: keys.to_owned(),
-    };
     // Escape alone closes none of them.
     done(&mut h, &driver, key("escape"));
     assert!(h.state().panels.cp && h.state().panels.command);
@@ -8977,13 +8718,7 @@ fn select_and_show_move_the_timeline() {
     let (mut h, driver) = driven(ready());
     let link = action_named(h.state(), "cxx_link");
     let name = h.state().tr.names[h.state().tr.acts[link].name as usize].clone();
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Select {
-            action: "CXX_LINK".to_owned(),
-        },
-    );
+    let reply = done(&mut h, &driver, select("CXX_LINK"));
     assert_eq!(
         reply.says(),
         Some(format!("selected {name}, which starts at 0.000 s and takes 0.001 s").as_str())
@@ -9012,16 +8747,10 @@ fn select_and_show_move_the_timeline() {
     // The whole name is taken before a part of one.
     let genrule = action_named(h.state(), "genrule");
     let whole = h.state().tr.names[h.state().tr.acts[genrule].name as usize].clone();
-    done(&mut h, &driver, Request::Select { action: whole });
+    done(&mut h, &driver, select(&whole));
     assert_eq!(h.state().selected, Some(genrule));
 
-    let why = not_done(
-        &mut h,
-        &driver,
-        Request::Select {
-            action: "(".to_owned(),
-        },
-    );
+    let why = not_done(&mut h, &driver, select("("));
     assert!(
         why.starts_with("3 actions have \u{201c}(\u{201d} in their names, among them ")
             && why.ends_with(": give more of the name"),
@@ -9033,24 +8762,11 @@ fn select_and_show_move_the_timeline() {
         "nothing else is selected"
     );
     assert_eq!(
-        not_done(
-            &mut h,
-            &driver,
-            Request::Select {
-                action: "clang".to_owned(),
-            },
-        ),
+        not_done(&mut h, &driver, select("clang")),
         "no action has \u{201c}clang\u{201d} in its name"
     );
 
-    done(
-        &mut h,
-        &driver,
-        Request::Show {
-            from: 0.0002,
-            to: 0.0005,
-        },
-    );
+    done(&mut h, &driver, show(0.0002, 0.0005));
     let app = h.state();
     assert!((app.t_left - 200.0).abs() < 1e-6, "{}", app.t_left);
     assert!(
@@ -9064,7 +8780,7 @@ fn select_and_show_move_the_timeline() {
     assert!((in_view["from_s"].as_f64().unwrap() - 0.0002).abs() < 1e-9);
     assert!((in_view["to_s"].as_f64().unwrap() - 0.0005).abs() < 1e-9);
 
-    let why = not_done(&mut h, &driver, Request::Show { from: 5.0, to: 1.0 });
+    let why = not_done(&mut h, &driver, show(5.0, 1.0));
     assert_eq!(
         why,
         "show wants two times in seconds from the start, the earlier one first: not 5 and 1"
@@ -9120,14 +8836,7 @@ fn point_draws_a_note_and_unpoint_removes_it() {
             .map(|(_, at)| at)
     };
     assert!(noted(&h, note).is_none());
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: words("Critical path"),
-            note: note.to_owned(),
-        },
-    );
+    let reply = done(&mut h, &driver, point(words("Critical path"), note));
     assert_eq!(
         reply.says(),
         Some("left a note at button \u{201c}Critical path\u{201d}")
@@ -9161,58 +8870,17 @@ fn point_draws_a_note_and_unpoint_removes_it() {
     assert_eq!(state.result["notes"][0]["note"].as_str(), Some(note));
 
     // A second note at the same part takes the place of the first.
-    done(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: words("Critical path"),
-            note: "Then this.".to_owned(),
-        },
-    );
+    done(&mut h, &driver, point(words("Critical path"), "Then this."));
     h.run();
     assert!(noted(&h, note).is_none() && noted(&h, "Then this.").is_some());
 
     // The selected action on the timeline, and a place.
-    let selection = drive::Target {
-        selection: true,
-        ..drive::Target::default()
-    };
-    let why = not_done(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: selection.clone(),
-            note: "This one.".to_owned(),
-        },
-    );
+    let why = not_done(&mut h, &driver, point(selection(), "This one."));
     assert!(why.starts_with("no action is selected"), "{why}");
-    done(
-        &mut h,
-        &driver,
-        Request::Select {
-            action: "cxx_link".to_owned(),
-        },
-    );
+    done(&mut h, &driver, select("cxx_link"));
     h.state_mut().detail = None;
-    done(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: selection,
-            note: "This one.".to_owned(),
-        },
-    );
-    done(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: drive::Target {
-                at: Some([700.0, 600.0]),
-                ..drive::Target::default()
-            },
-            note: "And here.".to_owned(),
-        },
-    );
+    done(&mut h, &driver, point(selection(), "This one."));
+    done(&mut h, &driver, point(place(700.0, 600.0), "And here."));
     h.run();
     let link = action_named(h.state(), "cxx_link");
     let [x, y] = middle_of_bar(h.state(), link);
@@ -9243,11 +8911,8 @@ fn point_draws_a_note_and_unpoint_removes_it() {
 #[test]
 fn wait_answers_when_the_text_shows_and_fails_when_the_time_is_up() {
     let (mut h, driver) = driven(ready());
-    let wait = |text: Option<&str>, gone: Option<&str>, seconds: f64| Request::Wait {
-        text: text.map(str::to_owned),
-        gone: gone.map(str::to_owned),
-        seconds: Some(seconds),
-    };
+    let wait =
+        |text: Option<&str>, gone: Option<&str>, seconds: f64| wait_for(text, gone, Some(seconds));
     // What is on screen already is not waited for.
     let reply = done(&mut h, &driver, wait(Some("build TIMELINE"), None, 30.0));
     assert_eq!(
@@ -9309,11 +8974,7 @@ fn a_request_that_expired_is_not_carried_out() {
 
     // A request that is under way as its time runs out is given up, and says so.
     let slow = driver.submit_within(
-        Request::Wait {
-            text: Some("words that never show".to_owned()),
-            gone: None,
-            seconds: Some(100.0),
-        },
+        wait_for(Some("words that never show"), None, Some(100.0)),
         Duration::from_millis(500),
     );
     h.step();
@@ -9341,10 +9002,7 @@ fn two_presses_in_one_frame_are_a_double_click() {
     app.panels.cp = true;
     let (mut h, driver) = driven(app);
     let bar = "Counter composition of the critical path";
-    let pressed = |how: drive::Press| Request::Click {
-        target: words(bar),
-        how,
-    };
+    let pressed = |how: drive::Press| press_as(words(bar), how);
     // a part of the bar is in view, as after the wheel was turned over it
     let a_part = Some(1_000.0);
     h.state_mut().cp_shares_view.vw = a_part;
@@ -9490,14 +9148,12 @@ fn popups_are_inside_the_window_while_it_can_be_driven() {
     // Once "Stop it" was pressed, the popup is a window of its own again, as the setting
     // has it, and the View menu can be told otherwise.
     use egui::accesskit::Role;
-    h.get_by_role_and_label(Role::Button, "Stop it").click();
-    h.run();
+    click_button(&mut h, "Stop it");
     assert_eq!(own_windows(&h), 1);
     if h.query_by_role_and_label(Role::CheckBox, "Popups inside main window")
         .is_none()
     {
-        h.get_by_role_and_label(Role::Button, "View").click();
-        h.run();
+        click_button(&mut h, "View");
     }
     let inside = h.get_by_role_and_label(Role::CheckBox, "Popups inside main window");
     assert!(!inside.accesskit_node().is_disabled());
@@ -9566,28 +9222,12 @@ fn what_acts_outside_the_window_is_refused_while_the_window_is_in_a_programs_han
     assert!(!gui::driver::in_hands(&h.ctx));
 
     // A program that looks, waits or leaves a note has not acted on the window.
-    let place = drive::Target {
-        at: Some([700.0, 500.0]),
-        ..drive::Target::default()
-    };
     for request in [
         Request::Hello,
         Request::State,
-        Request::Look {
-            within: None,
-            find: None,
-            all: false,
-            max: None,
-        },
-        Request::Wait {
-            text: None,
-            gone: None,
-            seconds: None,
-        },
-        Request::Point {
-            target: place.clone(),
-            note: "a note".to_owned(),
-        },
+        a_look(None, None),
+        wait_for(None, None, None),
+        point(place(700.0, 500.0), "a note"),
         Request::Unpoint,
     ] {
         done(&mut h, &driver, request.clone());
@@ -9629,28 +9269,12 @@ fn what_acts_outside_the_window_is_refused_while_the_window_is_in_a_programs_han
     // not the window could do what was asked.
     for request in [
         press("Critical path"),
-        Request::Hover {
-            target: place.clone(),
-        },
-        Request::Type {
-            target: None,
-            text: "text".to_owned(),
-            keep: false,
-            enter: false,
-        },
-        Request::Key {
-            keys: "f9".to_owned(),
-        },
-        Request::Open {
-            what: "what names nothing".to_owned(),
-        },
-        Request::Select {
-            action: "cxx_link".to_owned(),
-        },
-        Request::Show {
-            from: 0.0002,
-            to: 0.0005,
-        },
+        hover(place(700.0, 500.0)),
+        typing("text", None, false, false),
+        key("f9"),
+        open("what names nothing"),
+        select("cxx_link"),
+        show(0.0002, 0.0005),
     ] {
         // a window that nothing has acted on, which stays in a program's hands for an hour
         // once something has
@@ -9669,13 +9293,7 @@ fn hover_rests_the_pointer_until_the_window_says_more_about_the_part() {
     let (mut h, driver) = driven(ready());
     let says = "Startup, analysis, actions and installation on one recorded clock";
     assert!(h.query_by_label(says).is_none());
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Hover {
-            target: words("Build timeline"),
-        },
-    );
+    let reply = done(&mut h, &driver, hover(words("Build timeline")));
     assert_eq!(
         reply.says(),
         Some("pointed the mouse at button \u{201c}Build timeline\u{201d}")
@@ -9688,9 +9306,7 @@ fn hover_rests_the_pointer_until_the_window_says_more_about_the_part() {
     // The pointer stays for as long as the program only looks. It goes when the program next
     // acts, and what the window said about the part goes with it: nothing is left on screen
     // for as long as the person leaves the mouse alone.
-    let a_key = || Request::Key {
-        keys: "f9".to_owned(),
-    };
+    let a_key = || key("f9");
     let pointer =
         |h: &egui_kittest::Harness<'_, gui::Ready>| h.ctx.input(|input| input.pointer.latest_pos());
     done(&mut h, &driver, Request::State);
@@ -9706,13 +9322,7 @@ fn hover_rests_the_pointer_until_the_window_says_more_about_the_part() {
     assert_eq!(pointer(&h), None);
 
     // A pointer that the person has moved since is the person's: it stays where it is.
-    done(
-        &mut h,
-        &driver,
-        Request::Hover {
-            target: words("Build timeline"),
-        },
-    );
+    done(&mut h, &driver, hover(words("Build timeline")));
     let theirs = egui::pos2(700.0, 500.0);
     h.hover_at(theirs);
     h.run();
@@ -9725,17 +9335,11 @@ fn hover_rests_the_pointer_until_the_window_says_more_about_the_part() {
     // The strip has nothing to say later either: the window is not in the program's hands
     // for a moment after.
     let driver = driver.hands_off(Duration::ZERO);
-    done(
-        &mut h,
-        &driver,
-        Request::Hover {
-            target: words("Build timeline"),
-        },
-    );
+    done(&mut h, &driver, hover(words("Build timeline")));
     settle(&mut h);
     h.get_by_label(says);
     assert!(!h.ctx.has_requested_repaint(), "the window is at rest");
-    done(&mut h, &driver, Request::Show { from: 1.0, to: 2.0 });
+    done(&mut h, &driver, show(1.0, 2.0));
     assert!(
         h.ctx.has_requested_repaint(),
         "the window draws again, to take the pointer away"
@@ -9800,9 +9404,7 @@ fn a_program_starts_no_run() {
     );
 
     // The person at the window presses the same button.
-    h.get_by_role_and_label(egui::accesskit::Role::Button, start)
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, start);
     assert_eq!(STARTED.load(Ordering::SeqCst), 1);
     h.get_by_label("A machine is running it.");
 }
@@ -9814,12 +9416,7 @@ fn a_copy_and_a_link_are_taken_out_of_what_the_window_hands_the_system() {
     let (mut h, driver) = driven(ready_to_run_again());
     let driver = driver.hands_off(Duration::ZERO);
     // a run that a person started has a link to follow
-    h.get_by_role_and_label(
-        egui::accesskit::Role::Button,
-        "Run it on a machine of its own",
-    )
-    .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Run it on a machine of its own");
     let link = "https://example.com/runs/1";
 
     let reply = ask_handing_nothing_over(&mut h, &driver, press(gui::rerun_ui::COPY));
@@ -9830,18 +9427,8 @@ fn a_copy_and_a_link_are_taken_out_of_what_the_window_hands_the_system() {
         Some(refusal(Outside::Copy)),
         "the window says so where it says what it has just done"
     );
-    let a_link = drive::Target {
-        role: Some("link".to_owned()),
-        ..words(link)
-    };
-    let reply = ask_handing_nothing_over(
-        &mut h,
-        &driver,
-        Request::Click {
-            target: a_link,
-            how: drive::Press::Part,
-        },
-    );
+    let a_link = of_kind("link", link);
+    let reply = ask_handing_nothing_over(&mut h, &driver, press_on(a_link));
     assert!(reply.ok, "{reply:?}");
     assert_eq!(reply.refused, [refusal(Outside::OpenLink)]);
 
@@ -9869,13 +9456,7 @@ fn a_copy_and_a_link_are_taken_out_of_what_the_window_hands_the_system() {
 #[test]
 fn the_person_is_refused_in_a_programs_hands_and_is_told_to_do_it_again() {
     let (mut h, driver) = driven(ready_to_run_again());
-    done(
-        &mut h,
-        &driver,
-        Request::Key {
-            keys: "f9".to_owned(),
-        },
-    );
+    done(&mut h, &driver, key("f9"));
     assert!(gui::driver::in_hands(&h.ctx));
 
     h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::COPY)
@@ -9942,8 +9523,7 @@ fn a_program_removes_nothing_from_the_local_cache() {
     assert!(reply.went_through(), "{reply:?}");
 
     // The person at the window presses Remove.
-    h.get_by_label(&format!("Remove {CACHED_OLD}")).click();
-    settle(&mut h);
+    click_and_settle(&mut h, &format!("Remove {CACHED_OLD}"));
     assert!(!cache.has(CACHED_OLD));
     assert!(cache.has(CACHED_BUILD) && cache.has(CACHED_TEST));
 }
@@ -9974,14 +9554,7 @@ fn a_program_is_shown_no_file_dialog_from_the_list_of_commands() {
         within: Some("Buck2 invocations".to_owned()),
         ..words(FILE_DIALOG)
     };
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Click {
-            target: in_the_list,
-            how: drive::Press::Part,
-        },
-    );
+    let reply = done(&mut h, &driver, press_on(in_the_list));
     settle(&mut h);
     assert_eq!(reply.refused, [refusal(Outside::ChooseFile)]);
     h.get_by_label(&refusal(Outside::ChooseFile));
@@ -10026,9 +9599,7 @@ fn a_program_saves_no_preferences() {
     assert!(h.query_by_label("Saved, and in use from now on.").is_none());
 
     // The person at the window presses Save.
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Save")
-        .click();
-    h.run();
+    click_button(&mut h, "Save");
     let saved = std::fs::read_to_string(&settings.file).unwrap();
     assert!(saved.contains("concurrency_strip = false"), "{saved}");
     assert_eq!(settings_put_in_use().len(), put_in_use + 1);
@@ -10099,13 +9670,7 @@ fn a_program_has_the_record_of_commands_asked_nothing() {
     );
 
     // The list is read for the first time a moment after a program's press of a key.
-    done(
-        &mut h,
-        &driver,
-        Request::Key {
-            keys: "f9".to_owned(),
-        },
-    );
+    done(&mut h, &driver, key("f9"));
     h.state_mut().open.chooser =
         Some(gui::open::Chooser::at_utc(demo_now()).asking(made_up_record));
     settle(&mut h);
@@ -10119,24 +9684,16 @@ fn a_program_has_the_record_of_commands_asked_nothing() {
 
     // The person at the window has it read again.
     let driver = driver.hands_off(Duration::ZERO);
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
-        .click();
-    settle(&mut h);
+    click_button_and_settle(&mut h, "Refresh");
     h.get_by_label_contains(elsewhere);
     assert!(h.query_by_label(&only_here).is_none());
 
     // A program's Enter in the box searches nobody's commands.
+    let the_box = words("search invocations, or paste a Command ID, a link or a path");
     let reply = done(
         &mut h,
         &driver,
-        Request::Type {
-            target: Some(words(
-                "search invocations, or paste a Command ID, a link or a path",
-            )),
-            text: "elsewhere".to_owned(),
-            keep: false,
-            enter: true,
-        },
+        typing("elsewhere", Some(the_box), false, true),
     );
     settle(&mut h);
     assert_eq!(reply.refused, [refusal(Outside::AskRecord)]);
@@ -10169,14 +9726,6 @@ fn stop_it(h: &egui_kittest::Harness<'_, gui::Ready>) -> egui::Rect {
         .rect()
 }
 
-/// A place in the window, as a request names one.
-fn place(x: f32, y: f32) -> drive::Target {
-    drive::Target {
-        at: Some([x, y]),
-        ..drive::Target::default()
-    }
-}
-
 /// The strip is the window's own, and so is its "Stop it". Whatever a program sends, however
 /// long and with whatever line breaks in it, the button is where it was, in the window, and
 /// is pressed. The strip says what a program last did only of a request that the window took
@@ -10196,7 +9745,7 @@ fn stop_it_stays_where_it_is_and_the_strip_says_nothing_as_a_program_wrote_it() 
     // Keys that are no keys, with the strip's own words among them: the window does not
     // take the request up, and the strip says nothing of it.
     let no_keys = format!("{}\n{NO_LONGER_DRIVEN}\n", "x".repeat(50_000));
-    let why = not_done(&mut h, &driver, Request::Key { keys: no_keys });
+    let why = not_done(&mut h, &driver, key(&no_keys));
     assert!(why.contains("is not a key"));
     h.run();
     h.get_by_label(CAN_BE_DRIVEN);
@@ -10204,23 +9753,14 @@ fn stop_it_stays_where_it_is_and_the_strip_says_nothing_as_a_program_wrote_it() 
     assert_eq!(stop_it(&h), stop);
 
     // A number of three hundred digits is said in a few.
-    done(
-        &mut h,
-        &driver,
-        Request::Show {
-            from: 0.0,
-            to: 1e300,
-        },
-    );
+    done(&mut h, &driver, show(0.0, 1e300));
     h.run();
     h.get_by_label("A program drove this window. Last: it showed 0 s to 1000000000 s.");
     assert_eq!(stop_it(&h), stop);
 
     // A request that the window does take up: a great many keys, a line to each. It is
     // under way for as long as it takes to press them all.
-    let under_way = driver.submit(Request::Key {
-        keys: "f13\n".repeat(16_000),
-    });
+    let under_way = driver.submit(key(&"f13\n".repeat(16_000)));
     for _ in 0..4 {
         h.step();
     }
@@ -10270,9 +9810,7 @@ fn a_program_does_not_spoil_the_persons_press_on_stop_it() {
     h.step();
 
     // The button is down. A program points the mouse at the middle of the window.
-    let hover = driver.submit(Request::Hover {
-        target: place(700.0, 600.0),
-    });
+    let hover = driver.submit(hover(place(700.0, 600.0)));
     for _ in 0..4 {
         h.step();
     }
@@ -10309,13 +9847,7 @@ fn a_button_that_a_program_gave_the_keyboard_to_does_not_keep_it() {
     let (mut h, driver) = driven(ready());
     // In the program's hands for as long as this test takes, however slow the machine.
     let driver = driver.hands_off(Duration::from_secs(3600));
-    done(
-        &mut h,
-        &driver,
-        Request::Key {
-            keys: "tab".to_owned(),
-        },
-    );
+    done(&mut h, &driver, key("tab"));
     h.run();
     let held = have_the_keyboard(&mut h, &driver);
     assert_eq!(held.len(), 1, "Tab gave the keyboard to a part: {held:?}");
@@ -10328,26 +9860,11 @@ fn a_button_that_a_program_gave_the_keyboard_to_does_not_keep_it() {
     assert!(held.is_empty(), "no part has the keyboard: {held:?}");
 
     // A text box keeps it: the program's next request types into it.
-    done(
-        &mut h,
-        &driver,
-        Request::Key {
-            keys: "cmd+f".to_owned(),
-        },
-    );
+    done(&mut h, &driver, key("cmd+f"));
     h.run();
     h.run();
     assert_eq!(have_the_keyboard(&mut h, &driver), ["text box"]);
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Type {
-            target: None,
-            text: "link".to_owned(),
-            keep: false,
-            enter: false,
-        },
-    );
+    let reply = done(&mut h, &driver, typing("link", None, false, false));
     assert!(
         reply
             .says()
@@ -10383,14 +9900,7 @@ fn ground_under(h: &egui_kittest::Harness<'_, gui::Ready>, words: egui::Rect) ->
 fn a_note_says_that_a_program_wrote_it_and_does_not_look_like_the_strip() {
     let (mut h, driver) = driven(ready());
     for (x, y) in [(-50.0, -50.0), (5000.0, 40.0), (700.0, 900.5)] {
-        let why = not_done(
-            &mut h,
-            &driver,
-            Request::Point {
-                target: place(x, y),
-                note: NO_LONGER_DRIVEN.to_owned(),
-            },
-        );
+        let why = not_done(&mut h, &driver, point(place(x, y), NO_LONGER_DRIVEN));
         assert_eq!(
             why,
             format!(
@@ -10407,10 +9917,7 @@ fn a_note_says_that_a_program_wrote_it_and_does_not_look_like_the_strip() {
     done(
         &mut h,
         &driver,
-        Request::Point {
-            target: place(700.0, 600.0),
-            note: NO_LONGER_DRIVEN.to_owned(),
-        },
+        point(place(700.0, 600.0), NO_LONGER_DRIVEN),
     );
     h.run();
     let drawn = drawn_over(&h);
@@ -10456,22 +9963,9 @@ fn a_note_at_the_selection_stays_with_the_action_it_was_left_at() {
     let noted = |h: &egui_kittest::Harness<'_, gui::Ready>| {
         drawn_over(h).into_iter().any(|(text, _)| text == note)
     };
-    let select = |action: &str| Request::Select {
-        action: action.to_owned(),
-    };
     done(&mut h, &driver, select("cxx_link"));
     h.state_mut().detail = None;
-    done(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: drive::Target {
-                selection: true,
-                ..drive::Target::default()
-            },
-            note: note.to_owned(),
-        },
-    );
+    done(&mut h, &driver, point(selection(), note));
     h.run();
     assert!(noted(&h));
     // It stays for as long as that action is the selection.
@@ -10513,12 +10007,8 @@ fn notes_at_two_parts_that_are_called_the_same_do_not_replace_each_other() {
         unnamed.len() >= 2,
         "the window has parts that are called the same: {parts:#?}"
     );
-    let point = |reference: u32, note: &str| Request::Point {
-        target: numbered(reference),
-        note: note.to_owned(),
-    };
     for (reference, note) in [(unnamed[0], "the first"), (unnamed[1], "the second")] {
-        let reply = done(&mut h, &driver, point(reference, note));
+        let reply = done(&mut h, &driver, point(numbered(reference), note));
         assert_eq!(reply.says(), Some("left a note at part"));
     }
     h.run();
@@ -10533,7 +10023,11 @@ fn notes_at_two_parts_that_are_called_the_same_do_not_replace_each_other() {
     };
     assert_eq!(notes(&mut h), ["the first", "the second"]);
 
-    done(&mut h, &driver, point(unnamed[0], "the first, again"));
+    done(
+        &mut h,
+        &driver,
+        point(numbered(unnamed[0]), "the first, again"),
+    );
     h.run();
     assert_eq!(notes(&mut h), ["the second", "the first, again"]);
 }
@@ -10555,24 +10049,15 @@ fn the_strip_goes_once_stop_it_was_pressed_and_the_notes_are_gone() {
     };
     let under_the_strip = top_of_the_bar(&h);
     assert!(gui::driver::can_be_driven(&h.ctx));
-    done(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: words("Help"),
-            note: "a note".to_owned(),
-        },
-    );
+    done(&mut h, &driver, point(words("Help"), "a note"));
     h.run();
-    h.get_by_role_and_label(Role::Button, "Stop it").click();
-    h.run();
+    click_button(&mut h, "Stop it");
     assert!(!gui::driver::can_be_driven(&h.ctx));
 
     // The note is still in the window, and so is the strip, with the button that removes it.
     h.get_by_label(NO_LONGER);
     assert_eq!(top_of_the_bar(&h), under_the_strip);
-    h.get_by_role_and_label(Role::Button, REMOVE_NOTES).click();
-    h.run();
+    click_button(&mut h, REMOVE_NOTES);
     assert!(h.query_by_label(NO_LONGER).is_none(), "the strip has gone");
     assert!(h.query_by_label(REMOVE_NOTES).is_none());
     assert!(
@@ -10585,8 +10070,7 @@ fn the_strip_goes_once_stop_it_was_pressed_and_the_notes_are_gone() {
     let (mut h, driver) = driven(ready());
     let stays = Duration::from_secs(60);
     let _driver = driver.strip_stays(stays);
-    h.get_by_role_and_label(Role::Button, "Stop it").click();
-    h.run();
+    click_button(&mut h, "Stop it");
     h.get_by_label(NO_LONGER);
     let again = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
     assert!(
@@ -10632,38 +10116,23 @@ fn the_strip_says_what_a_program_last_did_and_stop_it_ends_it() {
     ));
 
     // A note can be removed at the window.
-    done(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: words("Help"),
-            note: "a note".to_owned(),
-        },
-    );
+    done(&mut h, &driver, point(words("Help"), "a note"));
     h.run();
     // The button says whose notes, and the pointer resting on it says what a note is.
     h.get_by_role_and_label(egui::accesskit::Role::Button, REMOVE_NOTES)
         .hover();
     h.run();
     h.get_by_label_contains("every note that the program left in this window");
-    h.get_by_role_and_label(egui::accesskit::Role::Button, REMOVE_NOTES)
-        .click();
-    h.run();
+    click_button(&mut h, REMOVE_NOTES);
     let state = done(&mut h, &driver, Request::State);
     assert!(state.result["notes"].as_array().unwrap().is_empty());
     assert!(h.query_by_label(REMOVE_NOTES).is_none());
 
     // One request is under way and one waits behind it as the person presses Stop it.
-    let under_way = driver.submit(Request::Wait {
-        text: Some("words that never show".to_owned()),
-        gone: None,
-        seconds: Some(100.0),
-    });
+    let under_way = driver.submit(wait_for(Some("words that never show"), None, Some(100.0)));
     h.step();
     let waiting = driver.submit(press("Build timeline"));
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
-        .click();
-    h.run();
+    click_button(&mut h, "Stop it");
     let stopped = Some(
         "\u{201c}Stop it\u{201d} was pressed at the window: no program can drive it any more"
             .to_owned(),
@@ -10690,10 +10159,7 @@ const REMOVE_NOTES: &str = "Remove the program's notes";
 /// goes on to look at it. Its strip then says the same while a picture is drawn as it does
 /// once the picture is handed over: that a program is driving the window.
 fn in_a_programs_hands(h: &mut egui_kittest::Harness<'_, gui::Ready>, driver: &Driver) {
-    let a_key = Request::Key {
-        keys: "f9".to_owned(),
-    };
-    done(h, driver, a_key);
+    done(h, driver, key("f9"));
     assert!(gui::driver::in_hands(&h.ctx));
 }
 
@@ -10716,10 +10182,10 @@ fn a_program_is_handed_a_picture_of_the_window() {
     done(
         &mut h,
         &driver,
-        Request::Point {
-            target: words("Critical path"),
-            note: "The whole chain of steps is in here.".to_owned(),
-        },
+        point(
+            words("Critical path"),
+            "The whole chain of steps is in here.",
+        ),
     );
     let reply = done(&mut h, &driver, Request::Shot);
     let shot = drive::Shot::of(&reply).expect("the answer has the picture");
@@ -10934,25 +10400,12 @@ fn a_window_that_is_not_in_view_draws_a_picture_of_itself() {
     // Letters that the window has not written before: its fonts grow in a pass that the
     // harness, which paints the window, never sees.
     let note = "\u{a7}\u{b6} \u{c5}\u{d8}\u{e6}: the whole chain of steps is in here.";
-    let left = ask_unseen(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: words("Critical path"),
-            note: note.to_owned(),
-        },
-    );
+    let left = ask_unseen(&mut h, &driver, point(words("Critical path"), note));
     assert!(left.ok, "{left:?}");
     // An action is selected, and its popup comes up while the window is out of view. A
     // popup takes a few passes to find its size: it has had them by the pass that the
     // picture is of.
-    let selected = ask_unseen(
-        &mut h,
-        &driver,
-        Request::Select {
-            action: "symlink tree".to_owned(),
-        },
-    );
+    let selected = ask_unseen(&mut h, &driver, select("symlink tree"));
     assert!(selected.ok, "{selected:?}");
 
     let answer = driver.submit(Request::Shot);
@@ -11113,12 +10566,7 @@ fn a_window_that_is_not_drawn_answers_what_takes_no_frame_and_says_why_not_the_r
     let state = ask_unseen(&mut h, &driver, Request::State);
     assert!(state.ok, "{state:?}");
     assert_eq!(state.result["hidden"], true);
-    let look = Request::Look {
-        within: None,
-        find: None,
-        all: false,
-        max: None,
-    };
+    let look = a_look(None, None);
     let seen = ask_unseen(&mut h, &driver, look).look().expect("a look");
     assert!(seen.unseen);
     assert!(
@@ -11133,68 +10581,29 @@ fn a_window_that_is_not_drawn_answers_what_takes_no_frame_and_says_why_not_the_r
 
     // An action is selected, a stretch of the command is shown and a note is left. Each is
     // there once the window is drawn again.
-    let select = Request::Select {
-        action: "symlink tree".to_owned(),
-    };
-    let reply = ask_unseen(&mut h, &driver, select);
+    let reply = ask_unseen(&mut h, &driver, select("symlink tree"));
     assert!(reply.ok, "{reply:?}");
     assert!(h.state().selected.is_some());
-    let reply = ask_unseen(
-        &mut h,
-        &driver,
-        Request::Show {
-            from: 5.0,
-            to: 5.85,
-        },
-    );
+    let reply = ask_unseen(&mut h, &driver, show(5.0, 5.85));
     assert!(reply.ok, "{reply:?}");
     let note = "The whole chain of steps is in here.";
-    let point = Request::Point {
-        target: words("Critical path"),
-        note: note.to_owned(),
-    };
-    let reply = ask_unseen(&mut h, &driver, point);
+    let reply = ask_unseen(&mut h, &driver, point(words("Critical path"), note));
     assert!(reply.ok, "{reply:?}");
-    let at_rest = Request::Wait {
-        text: None,
-        gone: None,
-        seconds: None,
-    };
+    let at_rest = wait_for(None, None, None);
     let reply = ask_unseen(&mut h, &driver, at_rest);
     assert_eq!(reply.says(), Some("the window is at rest"));
 
     // The action that was selected has a popup that says "Critical path" too.
-    let the_button = || Request::Click {
-        target: drive::Target {
-            role: Some("button".to_owned()),
-            ..words("Critical path")
-        },
-        how: drive::Press::Part,
-    };
+    let the_button = || press_on(of_kind("button", "Critical path"));
 
     // What takes a frame is not done, and says why at once.
     let takes_a_frame = [
         the_button(),
-        Request::Hover {
-            target: words("Build timeline"),
-        },
-        Request::Type {
-            target: None,
-            text: "link".to_owned(),
-            keep: false,
-            enter: false,
-        },
-        Request::Key {
-            keys: "cmd+f".to_owned(),
-        },
-        Request::Open {
-            what: retrace::testdata("chain-trace.json"),
-        },
-        Request::Wait {
-            text: Some("steps".to_owned()),
-            gone: None,
-            seconds: None,
-        },
+        hover(words("Build timeline")),
+        typing("link", None, false, false),
+        key("cmd+f"),
+        open(&retrace::testdata("chain-trace.json")),
+        wait_for(Some("steps"), None, None),
     ];
     for request in takes_a_frame {
         let reply = ask_unseen(&mut h, &driver, request.clone());
@@ -11392,12 +10801,7 @@ fn a_program_reaches_the_window_through_its_socket_until_a_person_stops_it() {
     let seen = ask_through(
         &mut h,
         &socket,
-        Request::Look {
-            within: Some("Critical Path".to_owned()),
-            find: Some("steps".to_owned()),
-            all: false,
-            max: None,
-        },
+        a_look(Some("Critical Path"), Some("steps")),
     )
     .unwrap()
     .look()
@@ -11442,11 +10846,7 @@ fn a_program_that_hung_up_does_not_keep_the_window_from_the_next() {
     let socket = driver.listen(&h.ctx, Some(&dir)).unwrap();
 
     // It asks the window to wait a hundred seconds for words that never show.
-    let wait = Request::Wait {
-        text: Some("words that never show".to_owned()),
-        gone: None,
-        seconds: Some(100.0),
-    };
+    let wait = wait_for(Some("words that never show"), None, Some(100.0));
     let mut line = serde_json::to_vec(&wait).unwrap();
     line.push(b'\n');
     let mut left = std::os::unix::net::UnixStream::connect(&socket).unwrap();
@@ -11492,25 +10892,13 @@ fn a_window_that_closes_takes_its_socket_away() {
 fn open_asks_the_window_for_the_file_that_is_named() {
     let (mut h, driver) = driven(ready());
     let trace = testdata("chain-trace.json");
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Open {
-            what: trace.clone(),
-        },
-    );
+    let reply = done(&mut h, &driver, open(&trace));
     assert_eq!(reply.result["showing"].as_str(), Some("command"));
     match h.state_mut().open.req.take() {
         Some(gui::open::Request::Trace(path)) => assert_eq!(path, PathBuf::from(&trace)),
         _ => panic!("the window was not asked for the trace"),
     }
-    let why = not_done(
-        &mut h,
-        &driver,
-        Request::Open {
-            what: "what names nothing".to_owned(),
-        },
-    );
+    let why = not_done(&mut h, &driver, open("what names nothing"));
     assert!(
         why.starts_with("what names nothing names nothing to open: "),
         "{why}"
@@ -11523,10 +10911,7 @@ fn open_asks_the_window_for_the_file_that_is_named() {
 /// The slider of the critical path's steps, by its words and its kind: the label beside it
 /// says the same.
 fn step_slider() -> drive::Target {
-    drive::Target {
-        role: Some("slider".to_owned()),
-        ..words("Step")
-    }
+    of_kind("slider", "Step")
 }
 
 /// What the slider of the critical path's steps holds, and the number box beside it with
@@ -11559,14 +10944,7 @@ fn set_gives_a_slider_and_a_number_box_their_number() {
         (Some("1"), Some("1"))
     );
 
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Set {
-            target: step_slider(),
-            value: 3.0,
-        },
-    );
+    let reply = done(&mut h, &driver, set(step_slider(), 3.0));
     assert_eq!(
         said(&reply).as_deref(),
         Some("set slider \u{201c}Step\u{201d} to 3")
@@ -11582,14 +10960,7 @@ fn set_gives_a_slider_and_a_number_box_their_number() {
     );
 
     // the number box, which has no words on it, by its reference
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Set {
-            target: numbered(boxed),
-            value: 5.0,
-        },
-    );
+    let reply = done(&mut h, &driver, set(numbered(boxed), 5.0));
     assert_eq!(said(&reply).as_deref(), Some("set number box to 5"));
     assert_eq!(h.state().cp_step, 4);
     let (slider, _, holds) = step_numbers(&mut h, &driver);
@@ -11599,14 +10970,7 @@ fn set_gives_a_slider_and_a_number_box_their_number() {
     );
 
     // a slider of whole numbers does not hold 2.5, and the answer says what it holds
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Set {
-            target: step_slider(),
-            value: 2.5,
-        },
-    );
+    let reply = done(&mut h, &driver, set(step_slider(), 2.5));
     assert_eq!(
         said(&reply).as_deref(),
         Some("set slider \u{201c}Step\u{201d} to 2.5: it holds 3")
@@ -11622,14 +10986,7 @@ fn set_gives_no_number_that_the_part_does_not_take() {
     let steps = h.state().cp_list.len();
     assert!(steps > 2, "the tour's path has steps to walk: {steps}");
     for outside in [0.0, (steps + 1) as f64, 1e300] {
-        let why = not_done(
-            &mut h,
-            &driver,
-            Request::Set {
-                target: step_slider(),
-                value: outside,
-            },
-        );
+        let why = not_done(&mut h, &driver, set(step_slider(), outside));
         assert!(
             why.starts_with(&format!("slider \u{201c}Step\u{201d} takes 1 to {steps}: "))
                 && why.ends_with(" is outside that"),
@@ -11638,28 +10995,15 @@ fn set_gives_no_number_that_the_part_does_not_take() {
         assert_eq!(h.state().cp_step, 0, "{outside} was not set");
     }
     // the last step is one that it takes
-    done(
-        &mut h,
-        &driver,
-        Request::Set {
-            target: step_slider(),
-            value: steps as f64,
-        },
-    );
+    done(&mut h, &driver, set(step_slider(), steps as f64));
     assert_eq!(h.state().cp_step, steps - 1);
 
     // what is no number box and no slider
     for (target, called) in [
         (words("Fit"), "button \u{201c}Fit\u{201d}"),
-        (
-            drive::Target {
-                role: Some("label".to_owned()),
-                ..words("Step")
-            },
-            "label \u{201c}Step\u{201d}",
-        ),
+        (of_kind("label", "Step"), "label \u{201c}Step\u{201d}"),
     ] {
-        let why = not_done(&mut h, &driver, Request::Set { target, value: 2.0 });
+        let why = not_done(&mut h, &driver, set(target, 2.0));
         assert_eq!(
             why,
             format!("{called} is not a number box or a slider: a number is set in one")
@@ -11671,12 +11015,7 @@ fn set_gives_no_number_that_the_part_does_not_take() {
     let why = not_done(
         &mut h,
         &driver,
-        Request::Type {
-            target: Some(step_slider()),
-            text: "2".to_owned(),
-            keep: false,
-            enter: true,
-        },
+        typing("2", Some(step_slider()), false, true),
     );
     assert_eq!(
         why,
@@ -11685,12 +11024,7 @@ fn set_gives_no_number_that_the_part_does_not_take() {
     let why = not_done(
         &mut h,
         &driver,
-        Request::Type {
-            target: Some(words("Fit")),
-            text: "2".to_owned(),
-            keep: false,
-            enter: true,
-        },
+        typing("2", Some(words("Fit")), false, true),
     );
     assert_eq!(
         why,
@@ -11714,14 +11048,7 @@ fn set_gives_the_cascade_its_number_of_removals() {
     let most = retrace::sim::MAX_CASCADE_STEPS;
     let wanted = most - 1;
     assert_ne!(h.state().cascade.limit, wanted);
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Set {
-            target: numbered(boxed),
-            value: wanted as f64,
-        },
-    );
+    let reply = done(&mut h, &driver, set(numbered(boxed), wanted as f64));
     assert_eq!(
         reply.result["said"].as_str(),
         Some(format!("set number box to {wanted}").as_str())
@@ -11734,14 +11061,7 @@ fn set_gives_the_cascade_its_number_of_removals() {
         .and_then(|part| part.holds.clone());
     assert_eq!(holds, Some(wanted.to_string()));
 
-    let why = not_done(
-        &mut h,
-        &driver,
-        Request::Set {
-            target: numbered(boxed),
-            value: (most + 1) as f64,
-        },
-    );
+    let why = not_done(&mut h, &driver, set(numbered(boxed), (most + 1) as f64));
     assert_eq!(
         why,
         format!("number box takes 1 to {most}: {} is outside that", most + 1)
@@ -11839,38 +11159,20 @@ fn the_manual_shows_what_its_commands_print() {
 #[test]
 fn a_driven_window_says_so_and_shows_a_programs_notes() {
     let (mut h, driver) = driven(ready_over("tour"));
+    done(&mut h, &driver, select("buck2_build_api"));
+    done(&mut h, &driver, key("shift+escape"));
     done(
         &mut h,
         &driver,
-        Request::Select {
-            action: "buck2_build_api".to_owned(),
-        },
+        point(selection(), "The slowest step: 1.5 s of the 5.8 s."),
     );
     done(
         &mut h,
         &driver,
-        Request::Key {
-            keys: "shift+escape".to_owned(),
-        },
-    );
-    done(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: drive::Target {
-                selection: true,
-                ..drive::Target::default()
-            },
-            note: "The slowest step: 1.5 s of the 5.8 s.".to_owned(),
-        },
-    );
-    done(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: words("Critical path"),
-            note: "The whole chain of steps is in here.".to_owned(),
-        },
+        point(
+            words("Critical path"),
+            "The whole chain of steps is in here.",
+        ),
     );
     h.run();
     h.get_by_label(
@@ -11948,9 +11250,7 @@ fn the_strip_is_over_a_popup_that_was_moved_onto_it() {
         "the popup is where the strip's button is: {popup:?} and {stop:?}"
     );
 
-    h.get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
-        .click();
-    h.run();
+    click_button(&mut h, "Stop it");
     h.get_by_label("Programs can no longer drive this window.");
     let late = driver.submit(Request::Hello);
     assert_eq!(
@@ -11988,13 +11288,7 @@ fn no_note_is_drawn_over_the_strip() {
     done(
         &mut h,
         &driver,
-        Request::Point {
-            target: drive::Target {
-                at: Some([stop.center().x, stop.center().y]),
-                ..drive::Target::default()
-            },
-            note: note.to_owned(),
-        },
+        point(place(stop.center().x, stop.center().y), note),
     );
     h.run();
     let rings = rings(&h);
@@ -12028,17 +11322,7 @@ fn a_press_on_a_note_takes_the_note_away_and_reaches_nothing_under_it() {
     let bar = egui::pos2(x, y);
     // a note at a place up and to the left of the bar's middle: its card lies over the middle
     let note = "Look at this step first.";
-    done(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: drive::Target {
-                at: Some([x - 18.0, y - 30.0]),
-                ..drive::Target::default()
-            },
-            note: note.to_owned(),
-        },
-    );
+    done(&mut h, &driver, point(place(x - 18.0, y - 30.0), note));
     h.run();
     let card = h
         .get_by_role_and_label(egui::accesskit::Role::Button, &format!("Note: {note}"))
@@ -12076,14 +11360,7 @@ fn a_press_on_a_note_takes_the_note_away_and_reaches_nothing_under_it() {
     // Words that a part says in full name the part, and not a note that repeats them.
     h.state_mut().detail = None;
     h.run();
-    done(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: words("Help"),
-            note: "Critical path".to_owned(),
-        },
-    );
+    done(&mut h, &driver, point(words("Help"), "Critical path"));
     let reply = done(&mut h, &driver, press("Critical path"));
     assert_eq!(
         reply.says(),
@@ -12096,19 +11373,9 @@ fn a_press_on_a_note_takes_the_note_away_and_reaches_nothing_under_it() {
 #[test]
 fn a_window_keeps_eight_notes_of_three_hundred_characters() {
     let (mut h, driver) = driven(ready());
-    let at = |n: usize| drive::Target {
-        at: Some([100.0 + 40.0 * n as f32, 500.0]),
-        ..drive::Target::default()
-    };
+    let at = |n: usize| place(100.0 + 40.0 * n as f32, 500.0);
     for n in 0..8 {
-        let reply = done(
-            &mut h,
-            &driver,
-            Request::Point {
-                target: at(n),
-                note: format!("note {n}"),
-            },
-        );
+        let reply = done(&mut h, &driver, point(at(n), &format!("note {n}")));
         assert!(
             reply
                 .says()
@@ -12116,14 +11383,7 @@ fn a_window_keeps_eight_notes_of_three_hundred_characters() {
                 .starts_with("left a note at the place ")
         );
     }
-    let reply = done(
-        &mut h,
-        &driver,
-        Request::Point {
-            target: at(8),
-            note: "x".repeat(400),
-        },
-    );
+    let reply = done(&mut h, &driver, point(at(8), &"x".repeat(400)));
     assert!(
         reply
             .says()

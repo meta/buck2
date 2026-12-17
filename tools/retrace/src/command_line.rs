@@ -168,21 +168,68 @@ mod tests {
         line.iter().map(|arg| (*arg).to_owned()).collect()
     }
 
+    /// What a list of commands shows of a command line in its two columns.
     #[test]
-    fn a_build_gives_its_mode_and_its_targets_and_none_of_its_options() {
-        let line = args(&[
-            "build",
-            "--log-action-graph",
-            "@fbcode//mode/opt-mac-arm64",
-            "fbcode//eden/fs/cli:edenfsctl",
-            "fbcode//eden/fs/service:edenfs",
-            "--show-output",
-        ]);
-        assert_eq!(mode(&line), "opt-mac-arm64");
-        assert_eq!(
-            targets(&line),
-            "fbcode//eden/fs/cli:edenfsctl fbcode//eden/fs/service:edenfs"
-        );
+    fn a_command_line_gives_its_mode_and_its_targets() {
+        // what the case shows; the command line, with a space between its arguments; its mode;
+        // its targets
+        for (what, line, its_mode, its_targets) in [
+            (
+                "a build gives its mode and its targets and none of its options",
+                "build --log-action-graph @fbcode//mode/opt-mac-arm64 \
+                 fbcode//eden/fs/cli:edenfsctl fbcode//eden/fs/service:edenfs --show-output",
+                "opt-mac-arm64",
+                "fbcode//eden/fs/cli:edenfsctl fbcode//eden/fs/service:edenfs",
+            ),
+            (
+                "what follows a lone double dash belongs to the program being run",
+                "run @fbcode//mode/opt fbcode//demo:tool -- --input fbcode//not:a-target \
+                 @not-a-mode",
+                "opt",
+                "fbcode//demo:tool",
+            ),
+            (
+                "modifiers are part of the mode",
+                "build -m config//os:linux --modifier=asan --modifier release -m=tsan -mdebug \
+                 //demo:lib",
+                "config//os:linux asan release tsan debug",
+                "//demo:lib",
+            ),
+            (
+                "a flagfile is an argument file given the long way, and not one of the targets",
+                "build --flagfile fbcode//mode/opt fbcode//demo:lib",
+                "opt",
+                "fbcode//demo:lib",
+            ),
+            (
+                "buck2 takes a flagfile only as an argument of its own",
+                "build --flagfile=fbcode//mode/opt fbcode//demo:lib",
+                "",
+                "fbcode//demo:lib",
+            ),
+            (
+                "arguments read from standard input name no mode",
+                "build --skip-incompatible-targets --build-report=- @-",
+                "",
+                "",
+            ),
+            (
+                "a flagfile that is standard input names no mode",
+                "build --flagfile -",
+                "",
+                "",
+            ),
+            (
+                "every way of writing a pattern is a target",
+                "test :lib sub/dir:name sub/... //... cell//path:name=with-equals",
+                "",
+                ":lib sub/dir:name sub/... //... cell//path:name=with-equals",
+            ),
+        ] {
+            let line = args(&line.split(' ').collect::<Vec<_>>());
+            assert_eq!(mode(&line), its_mode, "{what}");
+            assert_eq!(targets(&line), its_targets, "{what}");
+        }
     }
 
     #[test]
@@ -210,91 +257,6 @@ mod tests {
         ]);
         assert_eq!(targets(&line), "fbcode//demo:lib");
         assert_eq!(mode(&line), "");
-    }
-
-    #[test]
-    fn what_follows_a_lone_double_dash_belongs_to_the_program_being_run() {
-        let line = args(&[
-            "run",
-            "@fbcode//mode/opt",
-            "fbcode//demo:tool",
-            "--",
-            "--input",
-            "fbcode//not:a-target",
-            "@not-a-mode",
-        ]);
-        assert_eq!(mode(&line), "opt");
-        assert_eq!(targets(&line), "fbcode//demo:tool");
-    }
-
-    #[test]
-    fn modifiers_are_part_of_the_mode() {
-        let line = args(&[
-            "build",
-            "-m",
-            "config//os:linux",
-            "--modifier=asan",
-            "--modifier",
-            "release",
-            "-m=tsan",
-            "-mdebug",
-            "//demo:lib",
-        ]);
-        assert_eq!(mode(&line), "config//os:linux asan release tsan debug");
-        assert_eq!(targets(&line), "//demo:lib");
-    }
-
-    #[test]
-    fn a_flagfile_is_an_argument_file_given_the_long_way() {
-        let line = args(&[
-            "build",
-            "--flagfile",
-            "fbcode//mode/opt",
-            "fbcode//demo:lib",
-        ]);
-        assert_eq!(mode(&line), "opt");
-        assert_eq!(
-            targets(&line),
-            "fbcode//demo:lib",
-            "the mode file is not one of the targets"
-        );
-
-        let joined = args(&["build", "--flagfile=fbcode//mode/opt", "fbcode//demo:lib"]);
-        assert_eq!(
-            mode(&joined),
-            "",
-            "buck2 takes the file only as an argument of its own"
-        );
-        assert_eq!(targets(&joined), "fbcode//demo:lib");
-    }
-
-    #[test]
-    fn arguments_read_from_standard_input_name_no_mode() {
-        let line = args(&[
-            "build",
-            "--skip-incompatible-targets",
-            "--build-report=-",
-            "@-",
-        ]);
-        assert_eq!(mode(&line), "");
-        assert_eq!(targets(&line), "");
-        assert_eq!(mode(&args(&["build", "--flagfile", "-"])), "");
-    }
-
-    #[test]
-    fn every_way_of_writing_a_pattern_is_a_target() {
-        let line = args(&[
-            "test",
-            ":lib",
-            "sub/dir:name",
-            "sub/...",
-            "//...",
-            "cell//path:name=with-equals",
-        ]);
-        assert_eq!(
-            targets(&line),
-            ":lib sub/dir:name sub/... //... cell//path:name=with-equals"
-        );
     }
 
     #[test]

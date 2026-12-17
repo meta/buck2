@@ -563,16 +563,11 @@ impl Quality {
     /// topics) in the graph, makes the status `partial`; a longest path
     /// over an omission-only gap keeps `lower`; a saving over any gap
     /// carries no bound. A refusal passes through unchanged.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one argument per envelope field plus dependency and claim"
-    )]
     pub fn seal(
         &self,
         dep: Dep,
         claim: Claim,
         status: &str,
-        bound: Option<&str>,
         mut coverage: Vec<(&'static str, u64, u64)>,
         mut lims: Vec<String>,
         data: Value,
@@ -634,7 +629,7 @@ impl Quality {
                 lims.push(SAVINGS_CONDITIONAL.to_owned());
                 None
             }
-            _ => bound,
+            _ => None,
         };
         coverage.extend(self.coverage(dep));
         lims.extend(self.limitations(dep));
@@ -730,7 +725,6 @@ mod tests {
             Dep::Graph,
             Claim::LongestPath,
             "available",
-            None,
             vec![],
             vec![],
             Value::Null,
@@ -746,7 +740,6 @@ mod tests {
             Dep::Trace,
             Claim::Measurement,
             "available",
-            None,
             vec![],
             vec![],
             Value::Null,
@@ -814,7 +807,6 @@ mod tests {
             Dep::Trace,
             Claim::Measurement,
             "available",
-            None,
             vec![],
             vec![],
             Value::Null,
@@ -861,7 +853,6 @@ mod tests {
                 Dep::Graph,
                 Claim::LongestPath,
                 "available",
-                Some("lower"),
                 vec![],
                 vec![],
                 Value::Null,
@@ -908,7 +899,6 @@ mod tests {
             Dep::Graph,
             Claim::Measurement,
             "available",
-            None,
             vec![],
             limitations,
             Value::Null,
@@ -941,7 +931,6 @@ mod tests {
             Dep::Graph,
             Claim::LongestPath,
             "available",
-            None,
             vec![],
             vec![],
             Value::Null,
@@ -962,7 +951,6 @@ mod tests {
             Dep::Graph,
             Claim::Savings,
             "available",
-            None,
             vec![],
             vec![],
             Value::Null,
@@ -983,7 +971,6 @@ mod tests {
             Dep::Graph,
             Claim::LongestPath,
             "available",
-            None,
             vec![],
             vec![],
             Value::Null,
@@ -1017,7 +1004,6 @@ mod tests {
             Dep::Trace,
             Claim::Measurement,
             "available",
-            None,
             vec![],
             vec![],
             Value::Null,
@@ -1038,7 +1024,6 @@ mod tests {
             Dep::Trace,
             Claim::Measurement,
             "available",
-            None,
             vec![],
             vec![],
             Value::Null,

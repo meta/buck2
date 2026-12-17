@@ -17,13 +17,15 @@
 
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::mpsc;
 use std::time::Duration;
 use std::time::SystemTime;
 
+use super::Gone;
 use super::Ready;
+use super::Worker;
 use super::driver;
 use super::open::Request;
+use super::open::short_id;
 use super::open::typed_root;
 use super::widgets;
 use crate::analyses;
@@ -71,7 +73,7 @@ enum Job {
 struct Working {
     /// What to say while it is under way.
     what: &'static str,
-    done: mpsc::Receiver<Done>,
+    done: Worker<Done>,
 }
 
 /// What a job hands back: the cache as it then is, and what there is to say of what was done.
@@ -135,7 +137,7 @@ impl CacheView {
             Job::Remove(_) | Job::Trim(_) | Job::RemoveAll => "Removing\u{2026}",
         };
         let dir = self.dir.clone();
-        let (finished, done) = mpsc::channel();
+        let (finished, done, _) = Worker::channel();
         std::thread::spawn(move || {
             let note = match job {
                 Job::List => None,
@@ -168,21 +170,17 @@ impl CacheView {
         let Some(working) = &self.working else {
             return;
         };
-        match working.done.try_recv() {
+        let Some(done) = working.done.poll(ctx, Duration::from_millis(100)) else {
+            return;
+        };
+        self.working = None;
+        match done {
             Ok(done) => {
                 self.list(done.entries);
                 self.note = done.note;
                 self.listed = true;
-                self.working = None;
             }
-            // nothing else wakes the window when the job finishes
-            Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(Duration::from_millis(100));
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.note = Some("The cache could not be read.".to_owned());
-                self.working = None;
-            }
+            Err(Gone) => self.note = Some("The cache could not be read.".to_owned()),
         }
     }
 
@@ -299,14 +297,6 @@ fn describe(argv: &[String]) -> String {
         .take(DESCRIBED - 1)
         .chain(['\u{2026}'])
         .collect()
-}
-
-/// A Command ID cut down to its first group of digits.
-fn short_id(id: &str) -> String {
-    match id.split_once('-') {
-        Some((first, _)) => format!("{first}\u{2026}"),
-        None => id.to_owned(),
-    }
 }
 
 /// What the popup says about the limit.
@@ -764,7 +754,7 @@ mod tests {
 
     #[test]
     fn a_job_that_is_under_way_is_left_to_end_when_the_popup_stays() {
-        let (removal, done) = mpsc::channel();
+        let (removal, done, _) = Worker::channel();
         let mut view = popup_over(PathBuf::from("/nowhere"));
         view.working = Some(Working {
             what: "Removing\u{2026}",

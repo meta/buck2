@@ -24,7 +24,7 @@ use std::time::Instant;
 use super::CpOverride;
 use super::GState;
 use super::Ready;
-use super::canvas::stage_color;
+use super::canvas::flash_color;
 use super::canvas::stage_tail;
 use super::canvas::stages_from_record;
 use super::canvas::unmeasured_color;
@@ -41,14 +41,11 @@ use super::widgets::popup;
 use super::widgets::popup_raise;
 use crate::activity;
 use crate::config;
+use crate::config::stage_color;
 use crate::dag;
 use crate::detail;
 use crate::humanize;
 use crate::types::Trace;
-
-fn flash_color() -> egui::Color32 {
-    config::ui_color(config::UI_FLASH)
-}
 
 /// Execution where it is read against the stages around it and not against the timeline: summed
 /// over many actions, or as one step of a path. An action drawn on its own keeps its class
@@ -287,7 +284,7 @@ fn shares_bar(
                 egui::Align2::CENTER_CENTER,
                 label,
                 font.clone(),
-                ink_on(piece.color),
+                config::black_or_white_on(piece.color),
             );
         }
         if pointer.is_some_and(|at| shown.contains(at)) {
@@ -298,12 +295,6 @@ fn shares_bar(
         let said = share_box(piece, bar_total, evidence, about);
         response.on_hover_ui_at_pointer(|ui| show_stage_box(ui, &said));
     }
-}
-
-/// Text colour for a label painted on `bg`: near-black or near-white, whichever
-/// contrasts more with it.
-fn ink_on(bg: egui::Color32) -> egui::Color32 {
-    config::readable_on(bg, colors::PIECE_NAME, colors::PIECE_NAME_LIGHT)
 }
 
 /// One open action-detail popup: the raw record plus everything derived
@@ -863,13 +854,13 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActiv
             match darker {
                 // The name lies across both parts of the piece, and no one ink is sure to
                 // be read on both: each part of it is in the ink for what is under it.
-                Some(sub) if ink_on(colors::darkened(c)) != ink_on(c) => {
+                Some(sub) if config::is_light(colors::darkened(c)) != config::is_light(c) => {
                     let galley = p.layout_no_wrap(name, font.clone(), egui::Color32::PLACEHOLDER);
                     let at = egui::Align2::CENTER_CENTER.anchor_size(r.center(), galley.size());
                     let rest = egui::Rect::from_min_max(egui::pos2(sub.right(), r.top()), r.max);
                     for (part, under) in [(sub, colors::darkened(c)), (rest, c)] {
-                        p.with_clip_rect(part)
-                            .galley(at.min, galley.clone(), ink_on(under));
+                        let ink = config::black_or_white_on(under);
+                        p.with_clip_rect(part).galley(at.min, galley.clone(), ink);
                     }
                 }
                 _ => {
@@ -878,7 +869,7 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActiv
                         egui::Align2::CENTER_CENTER,
                         name,
                         font.clone(),
-                        ink_on(c),
+                        config::black_or_white_on(c),
                     );
                 }
             }
@@ -1234,9 +1225,9 @@ fn det_activity(ui: &mut egui::Ui, d: &Detail, out: &mut DetOut) {
                         if s.cancelled && r.width() >= 2.0 { super::widgets::hatch(&p, r); }
                         if r.width() > 100.0 {
                             let label = format!("{}{}", s.label, if s.cancelled { " · canceled" } else { "" });
-                            let galley = p.layout_no_wrap(label, egui::FontId::proportional(10.5), ink_on(color));
+                            let galley = p.layout_no_wrap(label, egui::FontId::proportional(10.5), config::black_or_white_on(color));
                             if galley.size().x + 8.0 <= r.width() {
-                                p.galley(r.center() - galley.size() / 2.0, galley, ink_on(color));
+                                p.galley(r.center() - galley.size() / 2.0, galley, config::black_or_white_on(color));
                             }
                         }
                         if resp.hover_pos().is_some_and(|pos| r.expand(1.0).contains(pos)) {
@@ -3283,7 +3274,7 @@ mod tests {
         };
         let said = share_box(&execution, 12_000_000, &evidence, &about);
         assert_eq!(said.title, "Execution: 4.0 s (33% of this bar)");
-        assert_eq!(said.says, detail::STAGE_SAYS[exec]);
+        assert_eq!(said.says, detail::STAGES[exec].says);
         assert_eq!(
             said.lines,
             [["On RE workers", "4.0 s", "1", "3.0 s", "2.0 s", "1.0 s"]]
@@ -3320,7 +3311,7 @@ mod tests {
         assert_eq!(stage_bar_name(fetch, &local), "local input prep");
         assert_eq!(stage_bar_name(fetch, &remote), "worker input prep");
         for si in (0..detail::STAGE_N).filter(|si| *si != fetch) {
-            assert_eq!(stage_bar_name(si, &local), detail::STAGE_CHIP[si]);
+            assert_eq!(stage_bar_name(si, &local), detail::STAGES[si].chip);
         }
     }
 
@@ -3381,7 +3372,7 @@ mod tests {
         let mut remote = detail::PathEvidence::default();
         remote.add(0, &on_a_worker, Some(&worker_stages));
         let workers = piece(&remote, 45_000_000);
-        assert_eq!(workers.name, detail::STAGE_CHIP[fetch]);
+        assert_eq!(workers.name, detail::STAGES[fetch].chip);
         let said = share_box(&workers, 312_000_000, &remote, &about);
         assert_eq!(said.lines, [["On RE workers", "45 s", "1", "not recorded"]]);
     }
@@ -3400,15 +3391,10 @@ mod tests {
         backgrounds.extend((0..config::CLASS_N).map(config::class_color));
         for bg in backgrounds {
             assert!(
-                config::contrast(ink_on(bg), bg) >= looks::READABLE,
+                config::contrast(config::black_or_white_on(bg), bg) >= looks::READABLE,
                 "label on {bg:?}"
             );
         }
-        assert_eq!(
-            ink_on(egui::Color32::from_gray(0x30)),
-            colors::PIECE_NAME_LIGHT,
-            "a dark segment gets light text"
-        );
     }
 
     #[test]

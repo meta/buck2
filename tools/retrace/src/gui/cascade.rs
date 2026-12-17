@@ -14,7 +14,6 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -26,7 +25,9 @@ use egui_extras::TableRow;
 
 use super::CpOverride;
 use super::GState;
+use super::Gone;
 use super::Ready;
+use super::Worker;
 use super::widgets;
 use crate::dag;
 use crate::sim;
@@ -166,19 +167,6 @@ enum Message {
     Finished(Result<Option<&'static str>, String>),
 }
 
-struct Worker {
-    rx: mpsc::Receiver<Message>,
-    cancel: Arc<AtomicBool>,
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        // Never join on the UI thread. The worker releases its Arc<DagBundle>
-        // and scratch at its next cooperative check, even when Ready is dropped.
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-}
-
 pub struct CascadeState {
     pub limit: usize,
     /// Whether a run of removals that saves little is one row.
@@ -194,7 +182,9 @@ pub struct CascadeState {
     pub source_overrides: Vec<CpOverride>,
     stop_reason: Option<&'static str>,
     sort: CascadeSort,
-    worker: Option<Worker>,
+    /// The experiment under way. Once it is dropped, its thread lets go of the graph and of
+    /// its scratch at its next check, also when `Ready` is dropped.
+    worker: Option<Worker<Message>>,
     valid: bool,
 }
 
@@ -225,7 +215,7 @@ impl CascadeState {
 
     pub fn cancel(&mut self) {
         if let Some(worker) = &self.worker {
-            worker.cancel.store(true, Ordering::Relaxed);
+            worker.cancel();
             if self.valid {
                 self.status = Status::Canceling;
             }
@@ -267,12 +257,10 @@ impl CascadeState {
         }
     }
 
-    pub fn poll(&mut self) {
-        loop {
-            let Some(worker) = &self.worker else {
-                return;
-            };
-            let message = worker.rx.try_recv();
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        while let Some(worker) = &self.worker
+            && let Some(message) = worker.poll(ctx, std::time::Duration::from_millis(100))
+        {
             match message {
                 Ok(Message::Baseline { measured, start }) if self.valid => {
                     self.measured_cp_us = Some(measured);
@@ -300,18 +288,15 @@ impl CascadeState {
                             Err(error) => Status::Failed(error),
                         };
                     }
-                    return;
                 }
                 Ok(_) => {} // stale scenario's compact results
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Err(Gone) => {
                     self.worker = None;
                     if self.valid {
                         self.status = Status::Failed(
                             "Cascade worker stopped unexpectedly; see stderr".to_owned(),
                         );
                     }
-                    return;
                 }
             }
         }
@@ -437,31 +422,29 @@ impl Ready {
             return;
         }
         let limit = self.cascade.limit.clamp(1, sim::MAX_CASCADE_STEPS);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let canceled = cancel.clone();
-        let (tx, rx) = mpsc::channel();
         self.cascade = CascadeState {
             limit,
             source_overrides: source.clone(),
-            status: Status::Running,
             sort: self.cascade.sort,
             fold: self.cascade.fold,
-            worker: Some(Worker { rx, cancel }),
             ..CascadeState::default()
         };
-        let started = std::thread::Builder::new()
-            .name("retrace-cascade".into())
-            .spawn(move || {
-                let result = run(&b, admission.as_deref(), &source, limit, &canceled, &tx);
-                // Release graph/trace references before permitting another experiment.
-                drop(b);
-                drop(tx.send(Message::Finished(
-                    result.map_err(|error| format!("{error:#}")),
-                )));
-            });
-        if let Err(e) = started {
-            self.cascade.worker = None;
-            self.cascade.status = Status::Failed(format!("cannot start cascade worker: {e}"));
+        let started = Worker::spawn("retrace-cascade", move |tx, cancel| {
+            let result = run(&b, admission.as_deref(), &source, limit, cancel, tx);
+            // Release graph/trace references before permitting another experiment.
+            drop(b);
+            drop(tx.send(Message::Finished(
+                result.map_err(|error| format!("{error:#}")),
+            )));
+        });
+        match started {
+            Ok(worker) => {
+                self.cascade.status = Status::Running;
+                self.cascade.worker = Some(worker);
+            }
+            Err(e) => {
+                self.cascade.status = Status::Failed(format!("cannot start cascade worker: {e}"));
+            }
         }
     }
 
@@ -1003,6 +986,8 @@ pub fn contents(app: &mut Ready, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     fn step(index: usize, act: u32) -> sim::CascadeStep {
@@ -1429,14 +1414,10 @@ mod tests {
     }
 
     fn state_with_worker() -> (CascadeState, mpsc::Sender<Message>, Arc<AtomicBool>) {
-        let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, worker, cancel) = Worker::channel();
         let state = CascadeState {
             status: Status::Running,
-            worker: Some(Worker {
-                rx,
-                cancel: cancel.clone(),
-            }),
+            worker: Some(worker),
             ..CascadeState::default()
         };
         (state, tx, cancel)
@@ -1449,17 +1430,17 @@ mod tests {
             tx.send(Message::Step(step(index, 0)))
                 .expect("should deliver a step");
         }
-        state.poll();
+        state.poll(&egui::Context::default());
         assert_eq!(state.prefix, 2);
         state.prefix = 1;
         tx.send(Message::Step(step(3, 0)))
             .expect("should deliver a step");
-        state.poll();
+        state.poll(&egui::Context::default());
         assert_eq!(state.prefix, 1);
         state.prefix = 3;
         tx.send(Message::Step(step(4, 0)))
             .expect("should deliver a step");
-        state.poll();
+        state.poll(&egui::Context::default());
         assert_eq!(state.prefix, 4);
     }
 
@@ -1482,7 +1463,7 @@ mod tests {
             "reached the requested removal limit",
         ))))
         .unwrap();
-        state.poll();
+        state.poll(&egui::Context::default());
         assert!(!state.is_running());
         assert_eq!(state.status, Status::Invalidated);
         assert_eq!(state.start_cp_us, None);
@@ -1493,12 +1474,12 @@ mod tests {
     fn cancellation_retains_completed_rows_and_drop_signals_worker() {
         let (mut state, tx, cancel) = state_with_worker();
         tx.send(Message::Step(step(1, 0))).unwrap();
-        state.poll();
+        state.poll(&egui::Context::default());
         state.cancel();
         assert_eq!(state.status, Status::Canceling);
         assert!(cancel.load(Ordering::Relaxed));
         tx.send(Message::Finished(Ok(None))).unwrap();
-        state.poll();
+        state.poll(&egui::Context::default());
         assert_eq!(state.status, Status::Canceled);
         assert_eq!(state.steps.len(), 1);
         let (state, _tx, cancel) = state_with_worker();
@@ -1510,7 +1491,7 @@ mod tests {
     fn disconnected_worker_is_an_error_not_a_permanent_spinner() {
         let (mut state, tx, _) = state_with_worker();
         drop(tx);
-        state.poll();
+        state.poll(&egui::Context::default());
         assert!(matches!(state.status, Status::Failed(_)));
         assert!(!state.is_running());
     }
@@ -1565,7 +1546,7 @@ mod tests {
             "reached the requested removal limit",
         ))))
         .unwrap();
-        state.poll();
+        state.poll(&egui::Context::default());
         assert_eq!(state.steps.len(), sim::MAX_CASCADE_STEPS);
         assert_eq!(state.prefix, sim::MAX_CASCADE_STEPS);
         state.limit = 1;

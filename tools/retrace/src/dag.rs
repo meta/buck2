@@ -738,6 +738,7 @@ fn build_full_with_cancel<W: WalkTables>(
 /// different steps from `chain_from_bundle` while agreeing on total cost.
 /// Returns `None` under the same pairing, run-selection, recipe-presence
 /// and u32 name-space restrictions as [`build_full`].
+#[cfg(test)]
 pub fn cp_chain(tr: &Trace, g: &Graph, run_sel: Option<&str>) -> Option<(CpChain, Vec<Ev>)> {
     let p = prepare(tr, g, run_sel)?;
 
@@ -1483,7 +1484,6 @@ mod tests {
 
     const REPAIR: crate::graph::GraphLoadOpts = crate::graph::GraphLoadOpts {
         max_input_bytes: crate::parse::DEFAULT_MAX_INPUT_BYTES,
-        need_deps: true,
         quiet: true,
         repair_cycles: true,
     };
@@ -1577,7 +1577,6 @@ mod tests {
 
     const REPAIR_OFF_QUIET: crate::graph::GraphLoadOpts = crate::graph::GraphLoadOpts {
         max_input_bytes: crate::parse::DEFAULT_MAX_INPUT_BYTES,
-        need_deps: true,
         quiet: true,
         repair_cycles: false,
     };

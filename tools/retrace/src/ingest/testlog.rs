@@ -14,7 +14,8 @@
 //! integer-id tset projection, the schema footer and the client
 //! result) as real length-delimited protobuf frames.  Used by the
 //! in-crate ingest tests and the CLI acceptance suite; not part of
-//! the tool's API.
+//! the tool's API.  What the in-crate tests alone share is here too,
+//! under `#[cfg(test)]`.
 #![doc(hidden)]
 
 use std::path::Path;
@@ -62,20 +63,7 @@ pub fn command_only_log(dir: &Path, result: CommandOnlyResult, phases: bool) -> 
             buck2_data::command_start::Data::Aquery(Default::default()),
         ),
     };
-    let mut frames = vec![
-        buck2_data::Invocation {
-            command_line_args: vec![
-                "buck2".to_owned(),
-                name.to_owned(),
-                "fbcode//demo:t".to_owned(),
-            ],
-            working_dir: "/repo".to_owned(),
-            trace_id: Some(RUN_ID.to_owned()),
-            start_time: Some(ts(0)),
-            ..Default::default()
-        }
-        .encode_length_delimited_to_vec(),
-    ];
+    let mut frames = vec![header(&["buck2", name, "fbcode//demo:t"])];
     frames.push(event(
         1000,
         1,
@@ -137,14 +125,7 @@ pub fn command_only_log(dir: &Path, result: CommandOnlyResult, phases: bool) -> 
         CommandOnlyResult::Unrecognized => Some(R::NewGenericResponseMessage(Default::default())),
         CommandOnlyResult::Missing | CommandOnlyResult::Truncated => None,
     };
-    if let Some(response) = response {
-        frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
-            Box::new(buck2_cli_proto::CommandResult {
-                result: Some(response),
-                ..Default::default()
-            }),
-        )));
-    }
+    frames.extend(response.map(command_result));
     let path = dir.join(format!("command-only-{result:?}-{phases}.pb"));
     std::fs::write(&path, frames.concat()).unwrap();
     path
@@ -163,21 +144,34 @@ pub struct Start<'a> {
     pub user: Option<&'a str>,
 }
 
-fn invocation(trace_id: &str, start: &Start<'_>) -> buck2_data::Invocation {
+/// The first record of a log: how its command was started.
+fn invocation(
+    trace_id: &str,
+    args: &[&str],
+    working_dir: &str,
+    at: ::prost_types::Timestamp,
+) -> Vec<u8> {
     buck2_data::Invocation {
-        command_line_args: start.args.iter().map(|arg| (*arg).to_owned()).collect(),
-        working_dir: start.working_dir.to_owned(),
+        command_line_args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        working_dir: working_dir.to_owned(),
         trace_id: Some(trace_id.to_owned()),
-        start_time: Some(start.at.into()),
+        start_time: Some(at),
         ..Default::default()
     }
+    .encode_length_delimited_to_vec()
+}
+
+/// The first record of a log of the run [`RUN_ID`]: `args`, run in `/repo` at the time that the
+/// offsets of the log's events are from.
+fn header(args: &[&str]) -> Vec<u8> {
+    invocation(RUN_ID, args, "/repo", ts(0))
 }
 
 /// The start of a log: its invocation header, and the event that starts its command when the
 /// log says who ran it.
 fn started(trace_id: &str, start: &Start<'_>) -> Vec<u8> {
     use buck2_cli_proto::command_progress::Progress;
-    let mut log = invocation(trace_id, start).encode_length_delimited_to_vec();
+    let mut log = invocation(trace_id, start.args, start.working_dir, start.at.into());
     if let Some(user) = start.user {
         let command = buck2_data::CommandStart {
             metadata: [("username".to_owned(), user.to_owned())].into(),
@@ -187,10 +181,10 @@ fn started(trace_id: &str, start: &Start<'_>) -> Vec<u8> {
             timestamp: Some(start.at.into()),
             trace_id: trace_id.to_owned(),
             span_id: 1,
-            parent_id: 0,
             data: Some(span_start(buck2_data::span_start_event::Data::Command(
                 command,
             ))),
+            ..Default::default()
         }))));
     }
     log
@@ -215,20 +209,16 @@ pub struct End {
 /// header, what it printed, and its result. Enough for what reads how a command was started and
 /// how it ended.
 pub fn finished_log(path: &Path, trace_id: &str, start: &Start<'_>, end: &End) {
-    use buck2_cli_proto::command_progress::Progress;
     use buck2_cli_proto::command_result::Result as R;
     let header = started(trace_id, start);
-    let result = frame(Progress::Result(Box::new(buck2_cli_proto::CommandResult {
-        result: Some(if end.succeeded {
-            R::BuildResponse(Default::default())
-        } else {
-            R::Error(buck2_data::ErrorReport {
-                message: "the build failed".to_owned(),
-                ..Default::default()
-            })
-        }),
-        ..Default::default()
-    })));
+    let result = command_result(if end.succeeded {
+        R::BuildResponse(Default::default())
+    } else {
+        R::Error(buck2_data::ErrorReport {
+            message: "the build failed".to_owned(),
+            ..Default::default()
+        })
+    });
     let room = (end.bytes as usize).saturating_sub(header.len() + result.len());
     std::fs::write(path, [header, printed(room), result].concat())
         .expect("test fixture dir must be writable");
@@ -252,28 +242,36 @@ fn printed(room: usize) -> Vec<u8> {
     record(room.saturating_sub(framing))
 }
 
-fn ts(off_us: i64) -> ::prost_types::Timestamp {
+/// The time `off_us` microseconds after the start of a log built here.
+pub(super) fn ts(off_us: i64) -> ::prost_types::Timestamp {
     ::prost_types::Timestamp {
         seconds: T0 + off_us / 1_000_000,
         nanos: i32::try_from((off_us % 1_000_000) * 1_000).unwrap(),
     }
 }
 
-fn dur(us: i64) -> ::prost_types::Duration {
+pub(super) fn dur(us: i64) -> ::prost_types::Duration {
     ::prost_types::Duration {
         seconds: us / 1_000_000,
         nanos: i32::try_from((us % 1_000_000) * 1_000).unwrap(),
     }
 }
 
-fn frame(progress: buck2_cli_proto::command_progress::Progress) -> Vec<u8> {
+/// One record of a log, as the log holds it.
+pub(super) fn frame(progress: buck2_cli_proto::command_progress::Progress) -> Vec<u8> {
     buck2_cli_proto::CommandProgress {
         progress: Some(progress),
     }
     .encode_length_delimited_to_vec()
 }
 
-fn event(off_us: i64, span_id: u64, parent_id: u64, data: buck2_data::buck_event::Data) -> Vec<u8> {
+/// The record of an event of the run [`RUN_ID`], `off_us` microseconds after the log starts.
+pub(super) fn event(
+    off_us: i64,
+    span_id: u64,
+    parent_id: u64,
+    data: buck2_data::buck_event::Data,
+) -> Vec<u8> {
     frame(buck2_cli_proto::command_progress::Progress::Event(
         Box::new(buck2_data::BuckEvent {
             timestamp: Some(ts(off_us)),
@@ -285,11 +283,14 @@ fn event(off_us: i64, span_id: u64, parent_id: u64, data: buck2_data::buck_event
     ))
 }
 
-fn span_start(data: buck2_data::span_start_event::Data) -> buck2_data::buck_event::Data {
+pub(super) fn span_start(data: buck2_data::span_start_event::Data) -> buck2_data::buck_event::Data {
     buck2_data::buck_event::Data::SpanStart(buck2_data::SpanStartEvent { data: Some(data) })
 }
 
-fn span_end(dur_us_: i64, data: buck2_data::span_end_event::Data) -> buck2_data::buck_event::Data {
+pub(super) fn span_end(
+    dur_us_: i64,
+    data: buck2_data::span_end_event::Data,
+) -> buck2_data::buck_event::Data {
     buck2_data::buck_event::Data::SpanEnd(buck2_data::SpanEndEvent {
         duration: Some(dur(dur_us_)),
         data: Some(data),
@@ -297,7 +298,7 @@ fn span_end(dur_us_: i64, data: buck2_data::span_end_event::Data) -> buck2_data:
     })
 }
 
-fn instant(data: buck2_data::instant_event::Data) -> buck2_data::buck_event::Data {
+pub(super) fn instant(data: buck2_data::instant_event::Data) -> buck2_data::buck_event::Data {
     buck2_data::buck_event::Data::Instant(buck2_data::InstantEvent { data: Some(data) })
 }
 
@@ -326,9 +327,46 @@ fn action_start(n: u8, category: &str) -> buck2_data::span_start_event::Data {
         kind: 3, // Run
         name: Some(buck2_data::ActionName {
             category: category.to_owned(),
-            identifier: String::new(),
+            ..Default::default()
         }),
     })
+}
+
+/// How action `n` ended: a `run` action that was executed as `execution_kind` says (buck2's
+/// number: 1 is local, 2 remote, 3 the action cache) by `commands`. With a `category` the end
+/// names the action again, as its start does.
+fn action_end(
+    n: u8,
+    category: Option<&str>,
+    execution_kind: i32,
+    commands: Vec<buck2_data::CommandExecution>,
+) -> buck2_data::ActionExecutionEnd {
+    buck2_data::ActionExecutionEnd {
+        key: Some(action_key(n)),
+        kind: 3, // Run
+        name: category.map(|category| buck2_data::ActionName {
+            category: category.to_owned(),
+            ..Default::default()
+        }),
+        execution_kind,
+        commands,
+        ..Default::default()
+    }
+}
+
+/// What the event that ends an action's span holds.
+fn ended(end: buck2_data::ActionExecutionEnd) -> buck2_data::span_end_event::Data {
+    buck2_data::span_end_event::Data::ActionExecution(Box::new(end))
+}
+
+/// The record of the result that the client was given: the last of a log that is whole.
+fn command_result(result: buck2_cli_proto::command_result::Result) -> Vec<u8> {
+    frame(buck2_cli_proto::command_progress::Progress::Result(
+        Box::new(buck2_cli_proto::CommandResult {
+            result: Some(result),
+            ..Default::default()
+        }),
+    ))
 }
 
 fn local_success(argv: &[&str], exec_us: i64) -> buck2_data::CommandExecution {
@@ -351,7 +389,7 @@ fn local_success(argv: &[&str], exec_us: i64) -> buck2_data::CommandExecution {
             ..Default::default()
         }),
         status: Some(buck2_data::command_execution::Status::Success(
-            buck2_data::command_execution::Success {},
+            Default::default(),
         )),
         ..Default::default()
     }
@@ -439,16 +477,7 @@ pub fn demo_log_with(dir: &Path, o: DemoOpts) -> PathBuf {
         with_start_stamp,
         with_command_end,
     } = o;
-    let mut frames: Vec<Vec<u8>> = vec![
-        buck2_data::Invocation {
-            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
-            working_dir: "/repo".to_owned(),
-            trace_id: Some(RUN_ID.to_owned()),
-            start_time: Some(ts(0)),
-            ..Default::default()
-        }
-        .encode_length_delimited_to_vec(),
-    ];
+    let mut frames = vec![header(&["buck2", "build"])];
     frames.push(event(
         0,
         1,
@@ -476,28 +505,12 @@ pub fn demo_log_with(dir: &Path, o: DemoOpts) -> PathBuf {
     }
     // t1: local action, 100ms.
     frames.push(event(1_000, 10, 1, span_start(action_start(1, "rustc"))));
-    frames.push(event(
-        101_000,
-        10,
-        1,
-        span_end(
-            100_000,
-            buck2_data::span_end_event::Data::ActionExecution(Box::new(
-                buck2_data::ActionExecutionEnd {
-                    key: Some(action_key(1)),
-                    kind: 3,
-                    name: Some(buck2_data::ActionName {
-                        category: "rustc".to_owned(),
-                        identifier: String::new(),
-                    }),
-                    execution_kind: 1, // local
-                    commands: vec![local_success(&["rustc", "lib.rs"], 90_000)],
-                    output_size: 4096,
-                    ..Default::default()
-                },
-            )),
-        ),
-    ));
+    let rustc = local_success(&["rustc", "lib.rs"], 90_000);
+    let t1 = buck2_data::ActionExecutionEnd {
+        output_size: 4096,
+        ..action_end(1, Some("rustc"), 1, vec![rustc])
+    };
+    frames.push(event(101_000, 10, 1, span_end(100_000, ended(t1))));
     // The first projection has ID zero, matching the producer's dense allocator.
     if define_tset {
         frames.push(event(
@@ -616,48 +629,29 @@ pub fn demo_log_with(dir: &Path, o: DemoOpts) -> PathBuf {
             ..Default::default()
         }),
         status: Some(buck2_data::command_execution::Status::Cancelled(
-            buck2_data::command_execution::Cancelled {},
+            Default::default(),
         )),
         ..Default::default()
     };
-    frames.push(event(
-        305_000,
-        20,
-        1,
-        span_end(
-            200_000,
-            buck2_data::span_end_event::Data::ActionExecution(Box::new(
-                buck2_data::ActionExecutionEnd {
-                    key: Some(action_key(2)),
-                    kind: 3,
-                    name: Some(buck2_data::ActionName {
-                        category: "link".to_owned(),
-                        identifier: String::new(),
-                    }),
-                    execution_kind: 2, // remote
-                    commands: vec![
-                        cancelled_local,
-                        buck2_data::CommandExecution {
-                            details: Some(remote_details),
-                            status: Some(buck2_data::command_execution::Status::Success(
-                                buck2_data::command_execution::Success {},
-                            )),
-                            ..Default::default()
-                        },
-                    ],
-                    wall_time: Some(dur(200_000)),
-                    output_size: 1 << 16,
-                    input_files_bytes: Some(1 << 22),
-                    graph_producers: Some(buck2_data::ActionGraphProducers {
-                        span_ids: vec![10],
-                        tset_ids: vec![0],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            )),
-        ),
-    ));
+    let remote = buck2_data::CommandExecution {
+        details: Some(remote_details),
+        status: Some(buck2_data::command_execution::Status::Success(
+            Default::default(),
+        )),
+        ..Default::default()
+    };
+    let t2 = buck2_data::ActionExecutionEnd {
+        wall_time: Some(dur(200_000)),
+        output_size: 1 << 16,
+        input_files_bytes: Some(1 << 22),
+        graph_producers: Some(buck2_data::ActionGraphProducers {
+            span_ids: vec![10],
+            tset_ids: vec![0],
+            ..Default::default()
+        }),
+        ..action_end(2, Some("link"), 2, vec![cancelled_local, remote])
+    };
+    frames.push(event(305_000, 20, 1, span_end(200_000, ended(t2))));
     frames.push(event(
         306_000,
         0,
@@ -717,21 +711,18 @@ pub fn demo_log_with(dir: &Path, o: DemoOpts) -> PathBuf {
         ));
     }
     if with_result {
-        frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
-            Box::new(buck2_cli_proto::CommandResult {
-                result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
-                    buck2_cli_proto::BuildResponse {
-                        build_targets: vec![buck2_cli_proto::BuildTarget {
-                            target: "fbcode//demo:t2".to_owned(),
-                            ..Default::default()
-                        }],
-                        project_root: "/repo".to_owned(),
+        frames.push(command_result(
+            buck2_cli_proto::command_result::Result::BuildResponse(
+                buck2_cli_proto::BuildResponse {
+                    build_targets: vec![buck2_cli_proto::BuildTarget {
+                        target: "fbcode//demo:t2".to_owned(),
                         ..Default::default()
-                    },
-                )),
-                ..Default::default()
-            }),
-        )));
+                    }],
+                    project_root: "/repo".to_owned(),
+                    ..Default::default()
+                },
+            ),
+        ));
     }
     let path = dir.join("demo_events.pb");
     std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
@@ -759,6 +750,104 @@ pub(super) fn rewrite(
         record.encode_length_delimited(&mut output).unwrap();
     }
     std::fs::write(path, output).unwrap();
+}
+
+/// [`rewrite`] for a change to the events of a log: `change` is given each of them in turn.
+#[cfg(test)]
+pub(super) fn rewrite_events(path: &Path, mut change: impl FnMut(&mut buck2_data::BuckEvent)) {
+    rewrite(path, |records| {
+        for record in records {
+            if let Some(buck2_cli_proto::command_progress::Progress::Event(event)) =
+                &mut record.progress
+            {
+                change(event);
+            }
+        }
+    });
+}
+
+/// [`rewrite`] for a change to how actions ended: `change` is given the span of each action
+/// that the log sees end, and its end.
+#[cfg(test)]
+pub(super) fn rewrite_action_ends(
+    path: &Path,
+    mut change: impl FnMut(u64, &mut buck2_data::ActionExecutionEnd),
+) {
+    rewrite_events(path, |event| {
+        if let Some(buck2_data::buck_event::Data::SpanEnd(end)) = &mut event.data
+            && let Some(buck2_data::span_end_event::Data::ActionExecution(action)) = &mut end.data
+        {
+            change(event.span_id, action);
+        }
+    });
+}
+
+/// A runtime to scan a log on, made as the conversion makes its own.
+#[cfg(test)]
+pub(super) fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// What a scan is written as: the bytes of its trace and, where one is written, of its graph.
+/// The files are staged in `dir` and are gone again on return.
+#[cfg(test)]
+pub(super) fn emitted(
+    scan: super::scan::Scan,
+    dir: &Path,
+    phases: bool,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    use super::emit::GraphOutcome;
+    let trace = super::Staged::beside(dir.join("trace.json"));
+    let graph = super::Staged::beside(dir.join("graph.json"));
+    let summary = super::emit::emit(scan, &trace, Some(&graph), phases).unwrap();
+    let graph = match summary.graph {
+        GraphOutcome::Written => Some(std::fs::read(&graph.write_to).unwrap()),
+        GraphOutcome::NotWritten => None,
+    };
+    (std::fs::read(&trace.write_to).unwrap(), graph)
+}
+
+/// Asserts that `actual` is what the first call with this `expected` was given, so that a
+/// loop can hold every value it makes to the first. `which` says which value this one is.
+#[cfg(test)]
+#[track_caller]
+pub(super) fn assert_same<T: PartialEq + std::fmt::Debug>(
+    expected: &mut Option<T>,
+    actual: T,
+    which: &str,
+) {
+    match expected {
+        Some(expected) => assert_eq!(&actual, expected, "{which}"),
+        None => *expected = Some(actual),
+    }
+}
+
+/// A writer that takes `remaining` bytes, keeps them, and fails from then on.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct FailAfter {
+    pub remaining: usize,
+    pub bytes: Vec<u8>,
+}
+
+#[cfg(test)]
+impl std::io::Write for FailAfter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(std::io::Error::other("test write failure"));
+        }
+        let n = self.remaining.min(bytes.len());
+        self.bytes.extend_from_slice(&bytes[..n]);
+        self.remaining -= n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Standards-compliant Zstandard raw blocks, without an extra test-only
@@ -980,17 +1069,7 @@ pub(super) fn activity_log(dir: &Path, empty: bool) -> PathBuf {
 /// Two actions of one kind that differ only in how they were served:
 /// `t1` came out of the action cache, `t2` ran locally.
 pub fn cache_hit_log(dir: &Path) -> PathBuf {
-    let mut frames: Vec<Vec<u8>> = Vec::new();
-    frames.push(
-        buck2_data::Invocation {
-            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
-            working_dir: "/repo".to_owned(),
-            trace_id: Some(RUN_ID.to_owned()),
-            start_time: Some(ts(0)),
-            ..Default::default()
-        }
-        .encode_length_delimited_to_vec(),
-    );
+    let mut frames = vec![header(&["buck2", "build"])];
     for (n, execution_kind) in [(1u8, 3i32), (2, 1)] {
         let span = u64::from(n) * 10;
         let start_us = i64::from(n) * 1_000;
@@ -1000,27 +1079,11 @@ pub fn cache_hit_log(dir: &Path) -> PathBuf {
             1,
             span_start(action_start(n, "rustc")),
         ));
-        frames.push(event(
-            start_us + 500,
-            span,
-            1,
-            span_end(
-                500,
-                buck2_data::span_end_event::Data::ActionExecution(Box::new(
-                    buck2_data::ActionExecutionEnd {
-                        key: Some(action_key(n)),
-                        kind: 3,
-                        name: Some(buck2_data::ActionName {
-                            category: "rustc".to_owned(),
-                            identifier: String::new(),
-                        }),
-                        execution_kind,
-                        output_size: 4096,
-                        ..Default::default()
-                    },
-                )),
-            ),
-        ));
+        let end = buck2_data::ActionExecutionEnd {
+            output_size: 4096,
+            ..action_end(n, Some("rustc"), execution_kind, Vec::new())
+        };
+        frames.push(event(start_us + 500, span, 1, span_end(500, ended(end))));
     }
     frames.push(event(
         10_000,
@@ -1049,14 +1112,7 @@ pub fn local_cache_stage_log(dir: &Path) -> PathBuf {
     use buck2_data::span_end_event::Data as End;
     use buck2_data::span_start_event::Data as Start;
     let mut frames = vec![
-        buck2_data::Invocation {
-            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
-            working_dir: "/repo".to_owned(),
-            trace_id: Some(RUN_ID.to_owned()),
-            start_time: Some(ts(0)),
-            ..Default::default()
-        }
-        .encode_length_delimited_to_vec(),
+        header(&["buck2", "build"]),
         event(0, 10, 1, span_start(action_start(1, "local-cache-fixture"))),
     ];
     for (sid, at, elapsed, filtered, remote, outcome) in [
@@ -1155,28 +1211,12 @@ pub fn local_cache_stage_log(dir: &Path) -> PathBuf {
         10,
         span_start(Start::MatchDepFiles(Default::default())),
     ));
-    frames.push(event(
-        100,
-        10,
-        1,
-        span_end(
-            100,
-            End::ActionExecution(Box::new(buck2_data::ActionExecutionEnd {
-                key: Some(action_key(1)),
-                kind: 3,
-                execution_kind: buck2_data::ActionExecutionKind::LocalActionCache as i32,
-                ..Default::default()
-            })),
-        ),
+    let cached = buck2_data::ActionExecutionKind::LocalActionCache as i32;
+    let end = action_end(1, None, cached, Vec::new());
+    frames.push(event(100, 10, 1, span_end(100, ended(end))));
+    frames.push(command_result(
+        buck2_cli_proto::command_result::Result::BuildResponse(Default::default()),
     ));
-    frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
-        Box::new(buck2_cli_proto::CommandResult {
-            result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
-                Default::default(),
-            )),
-            ..Default::default()
-        }),
-    )));
     let path = dir.join("local_cache_stages.pb");
     std::fs::write(&path, frames.concat()).unwrap();
     path
@@ -1192,18 +1232,18 @@ pub fn cache_stage_log(dir: &Path, timings: bool) -> PathBuf {
     let path = cache_hit_log(dir);
     let query = buck2_data::ExecutorStageEnd {
         cache_query: timings.then_some(buck2_data::CacheQueryTimings {
-            slot_wait_us: 0,
             remote_lookup_us: 250,
+            ..Default::default()
         }),
         ..Default::default()
     };
     let hit = buck2_data::ExecutorStageEnd {
         cache_hit: timings.then_some(buck2_data::CacheHitTimings {
-            tree_admission_us: None,
             tree_fetch_us: Some(5),
             local_bookkeeping_us: Some(10),
             declare_us: Some(150),
             tree_count: 2,
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -1266,14 +1306,7 @@ pub fn cached_execution_log(
     with_local_attempt: bool,
 ) -> PathBuf {
     let mut frames = vec![
-        buck2_data::Invocation {
-            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
-            working_dir: "/repo".to_owned(),
-            trace_id: Some(RUN_ID.to_owned()),
-            start_time: Some(ts(0)),
-            ..Default::default()
-        }
-        .encode_length_delimited_to_vec(),
+        header(&["buck2", "build"]),
         event(1_000, 10, 1, span_start(action_start(1, "rustc"))),
     ];
     let mut commands = Vec::new();
@@ -1334,23 +1367,8 @@ pub fn cached_execution_log(
     });
     details.metadata.as_mut().unwrap().wall_time = Some(dur(5_000));
     commands.push(winner);
-    frames.push(event(
-        101_000,
-        10,
-        1,
-        span_end(
-            100_000,
-            buck2_data::span_end_event::Data::ActionExecution(Box::new(
-                buck2_data::ActionExecutionEnd {
-                    key: Some(action_key(1)),
-                    kind: 3,
-                    execution_kind,
-                    commands,
-                    ..Default::default()
-                },
-            )),
-        ),
-    ));
+    let end = action_end(1, None, execution_kind, commands);
+    frames.push(event(101_000, 10, 1, span_end(100_000, ended(end))));
     frames.push(event(
         102_000,
         2,
@@ -1391,14 +1409,7 @@ pub fn wait_state_log(dir: &Path, case: WaitStateCase) -> PathBuf {
     use buck2_data::span_start_event::Data as Start;
 
     let mut frames = vec![
-        buck2_data::Invocation {
-            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
-            working_dir: "/repo".to_owned(),
-            trace_id: Some(RUN_ID.to_owned()),
-            start_time: Some(ts(0)),
-            ..Default::default()
-        }
-        .encode_length_delimited_to_vec(),
+        header(&["buck2", "build"]),
         event(0, 10, 1, span_start(action_start(1, "wait-fixture"))),
     ];
     let mut sid = 11;
@@ -1509,30 +1520,12 @@ pub fn wait_state_log(dir: &Path, case: WaitStateCase) -> PathBuf {
             (1_622_235_649, 2, command, true)
         }
     };
-    frames.push(event(
-        wall,
-        10,
-        1,
-        span_end(
-            wall,
-            End::ActionExecution(Box::new(buck2_data::ActionExecutionEnd {
-                key: Some(action_key(1)),
-                kind: 3,
-                execution_kind,
-                commands: vec![command],
-                ..Default::default()
-            })),
-        ),
-    ));
+    let end = action_end(1, None, execution_kind, vec![command]);
+    frames.push(event(wall, 10, 1, span_end(wall, ended(end))));
     if complete {
-        frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
-            Box::new(buck2_cli_proto::CommandResult {
-                result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
-                    buck2_cli_proto::BuildResponse::default(),
-                )),
-                ..Default::default()
-            }),
-        )));
+        frames.push(command_result(
+            buck2_cli_proto::command_result::Result::BuildResponse(Default::default()),
+        ));
     }
     let path = dir.join("wait_states.pb");
     std::fs::write(&path, frames.concat()).unwrap();
@@ -1547,16 +1540,7 @@ pub fn wait_state_log(dir: &Path, case: WaitStateCase) -> PathBuf {
 /// row-name desynchronisation.  Every other log here has the two
 /// orders equal, which is why they could never catch it.
 pub fn reorder_log(dir: &Path) -> PathBuf {
-    let mut frames: Vec<Vec<u8>> = vec![
-        buck2_data::Invocation {
-            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
-            working_dir: "/repo".to_owned(),
-            trace_id: Some(RUN_ID.to_owned()),
-            start_time: Some(ts(0)),
-            ..Default::default()
-        }
-        .encode_length_delimited_to_vec(),
-    ];
+    let mut frames = vec![header(&["buck2", "build"])];
     frames.push(event(
         500,
         0,
@@ -1566,53 +1550,19 @@ pub fn reorder_log(dir: &Path) -> PathBuf {
         )),
     ));
     frames.push(event(150_000, 20, 1, span_start(action_start(2, "link"))));
-    frames.push(event(
-        200_000,
-        20,
-        1,
-        span_end(
-            50_000,
-            buck2_data::span_end_event::Data::ActionExecution(Box::new(
-                buck2_data::ActionExecutionEnd {
-                    key: Some(action_key(2)),
-                    kind: 3,
-                    name: Some(buck2_data::ActionName {
-                        category: "link".to_owned(),
-                        identifier: String::new(),
-                    }),
-                    execution_kind: 1,
-                    commands: vec![local_success(&["ld", "t2"], 40_000)],
-                    graph_producers: Some(buck2_data::ActionGraphProducers {
-                        span_ids: vec![10],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            )),
-        ),
-    ));
+    let ld = local_success(&["ld", "t2"], 40_000);
+    let t2 = buck2_data::ActionExecutionEnd {
+        graph_producers: Some(buck2_data::ActionGraphProducers {
+            span_ids: vec![10],
+            ..Default::default()
+        }),
+        ..action_end(2, Some("link"), 1, vec![ld])
+    };
+    frames.push(event(200_000, 20, 1, span_end(50_000, ended(t2))));
     frames.push(event(1_000, 10, 1, span_start(action_start(1, "rustc"))));
-    frames.push(event(
-        201_000,
-        10,
-        1,
-        span_end(
-            200_000,
-            buck2_data::span_end_event::Data::ActionExecution(Box::new(
-                buck2_data::ActionExecutionEnd {
-                    key: Some(action_key(1)),
-                    kind: 3,
-                    name: Some(buck2_data::ActionName {
-                        category: "rustc".to_owned(),
-                        identifier: String::new(),
-                    }),
-                    execution_kind: 1,
-                    commands: vec![local_success(&["rustc", "lib.rs"], 90_000)],
-                    ..Default::default()
-                },
-            )),
-        ),
-    ));
+    let rustc = local_success(&["rustc", "lib.rs"], 90_000);
+    let t1 = action_end(1, Some("rustc"), 1, vec![rustc]);
+    frames.push(event(201_000, 10, 1, span_end(200_000, ended(t1))));
     frames.push(event(
         300_000,
         0,
@@ -1640,14 +1590,9 @@ pub fn reorder_log(dir: &Path) -> PathBuf {
             }),
         ),
     ));
-    frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
-        Box::new(buck2_cli_proto::CommandResult {
-            result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
-                buck2_cli_proto::BuildResponse::default(),
-            )),
-            ..Default::default()
-        }),
-    )));
+    frames.push(command_result(
+        buck2_cli_proto::command_result::Result::BuildResponse(Default::default()),
+    ));
     let path = dir.join("reorder_events.pb");
     std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
     path
@@ -1681,19 +1626,10 @@ pub fn many_actions_log(dir: &Path) -> PathBuf {
     };
     let name = |n: u64| buck2_data::ActionName {
         category: categories[(n % 5) as usize].to_owned(),
-        identifier: String::new(),
+        ..Default::default()
     };
     let span = |n: u64| 100 + n;
-    let mut frames: Vec<Vec<u8>> = vec![
-        buck2_data::Invocation {
-            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
-            working_dir: "/repo".to_owned(),
-            trace_id: Some(RUN_ID.to_owned()),
-            start_time: Some(ts(0)),
-            ..Default::default()
-        }
-        .encode_length_delimited_to_vec(),
-    ];
+    let mut frames = vec![header(&["buck2", "build"])];
     frames.push(event(
         500,
         0,
@@ -1732,7 +1668,7 @@ pub fn many_actions_log(dir: &Path) -> PathBuf {
             }),
             ..Default::default()
         };
-        let end = buck2_data::span_end_event::Data::ActionExecution(Box::new(end));
+        let end = ended(end);
         frames.push(event(started + took, span(n), 1, span_end(took, end)));
     }
     let done = 2_000 + 50 * MANY_ACTIONS as i64;
@@ -1763,14 +1699,9 @@ pub fn many_actions_log(dir: &Path) -> PathBuf {
             }),
         ),
     ));
-    frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
-        Box::new(buck2_cli_proto::CommandResult {
-            result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
-                buck2_cli_proto::BuildResponse::default(),
-            )),
-            ..Default::default()
-        }),
-    )));
+    frames.push(command_result(
+        buck2_cli_proto::command_result::Result::BuildResponse(Default::default()),
+    ));
     let path = dir.join("many_actions_events.pb");
     std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
     path
@@ -1780,22 +1711,13 @@ pub fn many_actions_log(dir: &Path) -> PathBuf {
 /// whose dependency graph has a cycle.
 #[cfg(test)]
 pub(crate) fn cyclic_log(dir: &Path) -> PathBuf {
-    use buck2_cli_proto::command_progress::Progress;
-    use buck2_data::buck_event::Data;
-    use buck2_data::span_end_event::Data as End;
     let path = reorder_log(dir);
-    rewrite(&path, |records| {
-        for record in records {
-            if let Some(Progress::Event(event)) = &mut record.progress
-                && event.span_id == 10
-                && let Some(Data::SpanEnd(end)) = &mut event.data
-                && let Some(End::ActionExecution(action)) = &mut end.data
-            {
-                action.graph_producers = Some(buck2_data::ActionGraphProducers {
-                    span_ids: vec![20],
-                    ..Default::default()
-                });
-            }
+    rewrite_action_ends(&path, |span, action| {
+        if span == 10 {
+            action.graph_producers = Some(buck2_data::ActionGraphProducers {
+                span_ids: vec![20],
+                ..Default::default()
+            });
         }
     });
     path
@@ -1805,16 +1727,7 @@ pub(crate) fn cyclic_log(dir: &Path) -> PathBuf {
 /// worklist their children seed is where map iteration order could
 /// reach the bytes of `graph.json`.  Complete log, footer schema 1.
 pub fn many_tsets_log(dir: &Path) -> PathBuf {
-    let mut frames: Vec<Vec<u8>> = vec![
-        buck2_data::Invocation {
-            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
-            working_dir: "/repo".to_owned(),
-            trace_id: Some(RUN_ID.to_owned()),
-            start_time: Some(ts(0)),
-            ..Default::default()
-        }
-        .encode_length_delimited_to_vec(),
-    ];
+    let mut frames = vec![header(&["buck2", "build"])];
     frames.push(event(
         500,
         0,
@@ -1824,31 +1737,15 @@ pub fn many_tsets_log(dir: &Path) -> PathBuf {
         )),
     ));
     frames.push(event(1_000, 10, 1, span_start(action_start(1, "rustc"))));
-    frames.push(event(
-        101_000,
-        10,
-        1,
-        span_end(
-            100_000,
-            buck2_data::span_end_event::Data::ActionExecution(Box::new(
-                buck2_data::ActionExecutionEnd {
-                    key: Some(action_key(1)),
-                    kind: 3,
-                    name: Some(buck2_data::ActionName {
-                        category: "rustc".to_owned(),
-                        identifier: String::new(),
-                    }),
-                    execution_kind: 1,
-                    commands: vec![local_success(&["rustc", "lib.rs"], 90_000)],
-                    graph_producers: Some(buck2_data::ActionGraphProducers {
-                        tset_ids: vec![0],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            )),
-        ),
-    ));
+    let rustc = local_success(&["rustc", "lib.rs"], 90_000);
+    let end = buck2_data::ActionExecutionEnd {
+        graph_producers: Some(buck2_data::ActionGraphProducers {
+            tset_ids: vec![0],
+            ..Default::default()
+        }),
+        ..action_end(1, Some("rustc"), 1, vec![rustc])
+    };
+    frames.push(event(101_000, 10, 1, span_end(100_000, ended(end))));
     let def = |id: u64, child_ids: Vec<u64>| {
         instant(buck2_data::instant_event::Data::TransitiveSetProjectionDef(
             buck2_data::TransitiveSetProjectionDef {
@@ -1893,14 +1790,9 @@ pub fn many_tsets_log(dir: &Path) -> PathBuf {
             }),
         ),
     ));
-    frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
-        Box::new(buck2_cli_proto::CommandResult {
-            result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
-                buck2_cli_proto::BuildResponse::default(),
-            )),
-            ..Default::default()
-        }),
-    )));
+    frames.push(command_result(
+        buck2_cli_proto::command_result::Result::BuildResponse(Default::default()),
+    ));
     let path = dir.join("many_tsets_events.pb");
     std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
     path
@@ -1911,16 +1803,7 @@ pub fn many_tsets_log(dir: &Path) -> PathBuf {
 /// client `Result`.  The shape a build killed mid-flight leaves
 /// behind, which is exactly what the start stamp exists for.
 pub fn torn_log_with_start_stamp(dir: &Path, schema: u32) -> PathBuf {
-    let mut frames: Vec<Vec<u8>> = vec![
-        buck2_data::Invocation {
-            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
-            working_dir: "/repo".to_owned(),
-            trace_id: Some(RUN_ID.to_owned()),
-            start_time: Some(ts(0)),
-            ..Default::default()
-        }
-        .encode_length_delimited_to_vec(),
-    ];
+    let mut frames = vec![header(&["buck2", "build"])];
     frames.push(event(
         500,
         0,
@@ -1930,28 +1813,12 @@ pub fn torn_log_with_start_stamp(dir: &Path, schema: u32) -> PathBuf {
         )),
     ));
     frames.push(event(1_000, 10, 1, span_start(action_start(1, "rustc"))));
-    frames.push(event(
-        101_000,
-        10,
-        1,
-        span_end(
-            100_000,
-            buck2_data::span_end_event::Data::ActionExecution(Box::new(
-                buck2_data::ActionExecutionEnd {
-                    key: Some(action_key(1)),
-                    kind: 3,
-                    name: Some(buck2_data::ActionName {
-                        category: "rustc".to_owned(),
-                        identifier: String::new(),
-                    }),
-                    execution_kind: 1, // local
-                    commands: vec![local_success(&["rustc", "lib.rs"], 90_000)],
-                    output_size: 4096,
-                    ..Default::default()
-                },
-            )),
-        ),
-    ));
+    let rustc = local_success(&["rustc", "lib.rs"], 90_000);
+    let end = buck2_data::ActionExecutionEnd {
+        output_size: 4096,
+        ..action_end(1, Some("rustc"), 1, vec![rustc])
+    };
+    frames.push(event(101_000, 10, 1, span_end(100_000, ended(end))));
     let path = dir.join("torn_events.pb");
     std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
     path
@@ -1965,16 +1832,7 @@ pub fn command_profile_log(dir: &Path) -> PathBuf {
     use buck2_data::instant_event::Data as Instant;
     use buck2_data::span_end_event::Data as End;
     use buck2_data::span_start_event::Data as Start;
-    let mut frames = vec![
-        buck2_data::Invocation {
-            command_line_args: vec!["buck2".to_owned(), "install".to_owned(), "fb4a".to_owned()],
-            working_dir: "/repo".to_owned(),
-            trace_id: Some(RUN_ID.to_owned()),
-            start_time: Some(ts(0)),
-            ..Default::default()
-        }
-        .encode_length_delimited_to_vec(),
-    ];
+    let mut frames = vec![header(&["buck2", "install", "fb4a"])];
     frames.push(event(
         100,
         1,
@@ -2048,25 +1906,8 @@ pub fn command_profile_log(dir: &Path) -> PathBuf {
         10,
         span_end(40, End::ExecutorStage(Default::default())),
     ));
-    frames.push(event(
-        500,
-        10,
-        3,
-        span_end(
-            100,
-            End::ActionExecution(Box::new(buck2_data::ActionExecutionEnd {
-                key: Some(action_key(1)),
-                kind: 3,
-                name: Some(buck2_data::ActionName {
-                    category: "compile".to_owned(),
-                    identifier: String::new(),
-                }),
-                execution_kind: 1,
-                commands: vec![local_success(&["cc"], 40)],
-                ..Default::default()
-            })),
-        ),
-    ));
+    let end = action_end(1, Some("compile"), 1, vec![local_success(&["cc"], 40)]);
+    frames.push(event(500, 10, 3, span_end(100, ended(end))));
     frames.push(event(
         600,
         3,
@@ -2193,14 +2034,9 @@ pub fn command_profile_log(dir: &Path) -> PathBuf {
             }),
         ),
     ));
-    frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
-        Box::new(buck2_cli_proto::CommandResult {
-            result: Some(buck2_cli_proto::command_result::Result::InstallResponse(
-                Default::default(),
-            )),
-            ..Default::default()
-        }),
-    )));
+    frames.push(command_result(
+        buck2_cli_proto::command_result::Result::InstallResponse(Default::default()),
+    ));
     let path = dir.join("command_profile_events.pb");
     std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
     path

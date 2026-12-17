@@ -15,10 +15,10 @@
 //! Where this build of retrace has a way to run them on a machine of its own, it shows what
 //! would be sent, word for word, and starts nothing until its button is pressed.
 
-use std::sync::mpsc;
 use std::time::Duration;
 
 use super::GState;
+use super::Gone;
 use super::Ready;
 use super::Worker;
 use super::command_ui::profile_run;
@@ -85,18 +85,15 @@ impl State {
 
     /// Starts a run of `again` on a thread of its own.
     fn start(&mut self, runner: rerun::Runner, again: rerun::Again) {
-        let (tx, worker, unwanted) = Worker::channel();
         let fresh = self.fresh;
-        let spawned = std::thread::Builder::new()
-            .name("retrace-rerun".into())
-            .spawn(move || {
-                // the window may be gone by now, and then nobody is waiting for the answer
-                drop(tx.send((runner.start)(&again, fresh, &unwanted)));
-            });
+        let spawned = Worker::spawn("retrace-rerun", move |tx, unwanted| {
+            // the window may be gone by now, and then nobody is waiting for the answer
+            drop(tx.send((runner.start)(&again, fresh, unwanted)));
+        });
         self.started[usize::from(fresh)] = spawned
             .is_err()
             .then(|| Start::Failed("no thread to start it on".to_owned()));
-        self.starting = spawned.ok().map(|_| (fresh, worker));
+        self.starting = spawned.ok().map(|worker| (fresh, worker));
     }
 
     /// Takes in how a start went, if that has come since the last frame.
@@ -105,21 +102,14 @@ impl State {
             return;
         };
         let fresh = *fresh;
-        let answer = match starting.try_recv() {
-            Ok(answer) => answer,
-            Err(mpsc::TryRecvError::Empty) => {
-                // nothing else wakes the window when the answer comes
-                ctx.request_repaint_after(Duration::from_millis(100));
-                return;
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Err(anyhow::anyhow!("the start ended without an answer"))
-            }
+        let Some(answer) = starting.poll(ctx, Duration::from_millis(100)) else {
+            return;
         };
         self.starting = None;
         self.started[usize::from(fresh)] = Some(match answer {
-            Ok(started) => Start::Went(started),
-            Err(why) => Start::Failed(format!("{why:#}")),
+            Ok(Ok(started)) => Start::Went(started),
+            Ok(Err(why)) => Start::Failed(format!("{why:#}")),
+            Err(Gone) => Start::Failed("the start ended without an answer".to_owned()),
         });
     }
 }

@@ -14,11 +14,12 @@
 
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::time::Duration;
 
+use super::Gone;
+use super::Worker;
 use super::driver;
 use crate::drive::Outside;
 use crate::execution;
@@ -77,14 +78,13 @@ struct PreviewKey {
 
 struct PendingPreview {
     key: PreviewKey,
-    rx: mpsc::Receiver<Result<TextPreview, String>>,
+    worker: Worker<Result<TextPreview, String>>,
 }
 
 struct PendingFetch {
     key: PreviewKey,
     request: FetchRequest,
-    cancel: Arc<AtomicBool>,
-    rx: mpsc::Receiver<FetchResult>,
+    worker: Worker<FetchResult>,
 }
 
 struct Fetched {
@@ -120,7 +120,7 @@ pub struct ExecutionUi {
     search: [String; 3],
     preview: Option<(PreviewKey, Result<TextPreview, String>)>,
     pending: Option<PendingPreview>,
-    saving: Option<mpsc::Receiver<Result<Option<PathBuf>, String>>>,
+    saving: Option<Worker<Result<Option<PathBuf>, String>>>,
     notice: Option<String>,
     fetching: Option<PendingFetch>,
     fetched: Option<Fetched>,
@@ -224,77 +224,58 @@ impl ExecutionUi {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(pending) = &self.pending {
-            match pending.rx.try_recv() {
+        if let Some(pending) = &self.pending
+            && let Some(done) = pending.worker.poll(ctx, Duration::from_millis(80))
+        {
+            match done {
                 Ok(result) => {
                     if pending.key == self.key() {
                         self.preview = Some((pending.key, result));
                     }
-                    self.pending = None;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Err(Gone) => {
                     self.preview = Some((pending.key, Err("Output preview worker stopped".into())));
-                    self.pending = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
                 }
             }
+            self.pending = None;
         }
-        if let Some(rx) = &self.saving {
-            let result = match rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Save worker stopped".into())),
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
-                    None
-                }
-            };
-            if let Some(result) = result {
-                self.notice = Some(match result {
-                    Ok(Some(path)) => format!("Saved {}", path.display()),
-                    Ok(None) => "Save canceled".to_owned(),
-                    Err(error) => format!("Save failed: {error}"),
-                });
-                self.saving = None;
-            }
+        if let Some(saving) = &self.saving
+            && let Some(done) = saving.poll(ctx, Duration::from_millis(120))
+        {
+            let saved = done.unwrap_or_else(|Gone| Err("Save worker stopped".into()));
+            self.notice = Some(match saved {
+                Ok(Some(path)) => format!("Saved {}", path.display()),
+                Ok(None) => "Save canceled".to_owned(),
+                Err(error) => format!("Save failed: {error}"),
+            });
+            self.saving = None;
         }
-        if let Some(pending) = &self.fetching {
-            let result = match pending.rx.try_recv() {
-                Ok(result) => Some(Ok(result)),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Metadata fetch worker stopped")),
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
-                    None
+        if let Some(pending) = &self.fetching
+            && let Some(done) = pending.worker.poll(ctx, Duration::from_millis(120))
+        {
+            match done {
+                Ok(result)
+                    if accepts_fetch(
+                        pending.key,
+                        pending.key,
+                        &pending.request,
+                        &result.request,
+                    ) =>
+                {
+                    let mut preview = CappedText::default();
+                    preview.push(&result.text);
+                    let mut preview = preview.finish();
+                    preview.truncated |= result.text_truncated;
+                    self.fetched = Some(Fetched {
+                        key: pending.key,
+                        result,
+                        preview,
+                    });
                 }
-            };
-            if let Some(result) = result {
-                match result {
-                    Ok(result)
-                        if accepts_fetch(
-                            pending.key,
-                            pending.key,
-                            &pending.request,
-                            &result.request,
-                        ) =>
-                    {
-                        let mut preview = CappedText::default();
-                        preview.push(&result.text);
-                        let mut preview = preview.finish();
-                        preview.truncated |= result.text_truncated;
-                        self.fetched = Some(Fetched {
-                            key: pending.key,
-                            result,
-                            preview,
-                        });
-                    }
-                    Ok(_) => {} // mismatched echoed request; never adopt foreign evidence
-                    Err(message) => {
-                        self.notice = Some(message.to_owned());
-                    }
-                }
-                self.fetching = None;
+                Ok(_) => {} // mismatched echoed request; never adopt foreign evidence
+                Err(Gone) => self.notice = Some("Metadata fetch worker stopped".to_owned()),
             }
+            self.fetching = None;
         }
     }
 
@@ -334,17 +315,14 @@ impl ExecutionUi {
                 .expect("output requires loaded action")
                 .reader
                 .clone();
-            let (tx, rx) = mpsc::channel();
-            let started = std::thread::Builder::new()
-                .name("retrace-output-preview".into())
-                .spawn(move || {
-                    let result = reader
-                        .preview(reference, execution::PREVIEW_BYTES)
-                        .map_err(|error| format!("{error:#}"));
-                    drop(tx.send(result));
-                });
+            let started = Worker::spawn("retrace-output-preview", move |tx, _| {
+                let result = reader
+                    .preview(reference, execution::PREVIEW_BYTES)
+                    .map_err(|error| format!("{error:#}"));
+                drop(tx.send(result));
+            });
             match started {
-                Ok(_) => self.pending = Some(PendingPreview { key, rx }),
+                Ok(worker) => self.pending = Some(PendingPreview { key, worker }),
                 Err(e) => {
                     self.preview = Some((key, Err(format!("cannot start preview worker: {e}"))))
                 }
@@ -619,30 +597,25 @@ impl ExecutionUi {
             );
             return;
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
         let worker_request = request.clone();
-        let (tx, rx) = mpsc::channel();
         let permit = FetchPermit;
-        let worker = std::thread::Builder::new()
-            .name("retrace-execution-fetch".into())
-            .spawn(move || {
-                let _permit = permit;
-                drop(tx.send(execution_fetch::run(&worker_request, &worker_cancel)));
-            });
-        if let Err(error) = worker {
-            self.notice = Some(format!("Could not start metadata fetch: {error}"));
-            return;
-        }
-        self.fetching = Some(PendingFetch {
-            key: self.key(),
-            request,
-            cancel,
-            rx,
+        let worker = Worker::spawn("retrace-execution-fetch", move |tx, cancel| {
+            let _permit = permit;
+            drop(tx.send(execution_fetch::run(&worker_request, cancel)));
         });
-        self.fetched = None;
-        self.fetch_search.clear();
-        self.notice = None;
+        match worker {
+            Ok(worker) => {
+                self.fetching = Some(PendingFetch {
+                    key: self.key(),
+                    request,
+                    worker,
+                });
+                self.fetched = None;
+                self.fetch_search.clear();
+                self.notice = None;
+            }
+            Err(error) => self.notice = Some(format!("Could not start metadata fetch: {error}")),
+        }
     }
 
     fn fetch_ui(&mut self, ui: &mut egui::Ui) -> Option<&'static str> {
@@ -676,7 +649,7 @@ impl ExecutionUi {
                 }
                 if let Some(pending) = &self.fetching {
                     ui.spinner();
-                    if ui.small_button("Cancel fetch").clicked() { pending.cancel.store(true, Ordering::Relaxed); }
+                    if ui.small_button("Cancel fetch").clicked() { pending.worker.cancel(); }
                 }
             });
             if self.tab != Tab::Command {
@@ -770,45 +743,35 @@ impl ExecutionUi {
         } else {
             format!("retrace-{}.txt", self.tab.label().to_ascii_lowercase())
         };
-        let (tx, rx) = mpsc::channel();
-        let started = std::thread::Builder::new()
-            .name("retrace-save-evidence".into())
-            .spawn(move || {
-                let result = (|| {
-                    let Some(path) = rfd::FileDialog::new()
-                        .set_title("Save execution evidence")
-                        .set_file_name(file_name)
-                        .save_file()
-                    else {
-                        return Ok(None);
-                    };
-                    match payload {
-                        SavePayload::Stored(reader, reference) => reader.copy_to(reference, &path),
-                        SavePayload::Text(text) | SavePayload::Metadata(text) => {
-                            execution::write_new_file(&path, |file| {
-                                Ok(file.write_all(text.as_bytes())?)
-                            })
-                        }
+        let started = Worker::spawn("retrace-save-evidence", move |tx, _| {
+            let result = (|| {
+                let Some(path) = rfd::FileDialog::new()
+                    .set_title("Save execution evidence")
+                    .set_file_name(file_name)
+                    .save_file()
+                else {
+                    return Ok(None);
+                };
+                match payload {
+                    SavePayload::Stored(reader, reference) => reader.copy_to(reference, &path),
+                    SavePayload::Text(text) | SavePayload::Metadata(text) => {
+                        execution::write_new_file(
+                            &path,
+                            |file| Ok(file.write_all(text.as_bytes())?),
+                        )
                     }
-                    .map_err(|error| format!("{}: {error:#}", path.display()))?;
-                    Ok(Some(path))
-                })();
-                drop(tx.send(result));
-            });
+                }
+                .map_err(|error| format!("{}: {error:#}", path.display()))?;
+                Ok(Some(path))
+            })();
+            drop(tx.send(result));
+        });
         match started {
-            Ok(_) => {
-                self.saving = Some(rx);
+            Ok(saving) => {
+                self.saving = Some(saving);
                 self.notice = None;
             }
             Err(e) => self.notice = Some(format!("cannot start save worker: {e}")),
-        }
-    }
-}
-
-impl Drop for ExecutionUi {
-    fn drop(&mut self) {
-        if let Some(pending) = &self.fetching {
-            pending.cancel.store(true, Ordering::Relaxed);
         }
     }
 }

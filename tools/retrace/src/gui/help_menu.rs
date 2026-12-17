@@ -22,6 +22,7 @@ use eframe::egui;
 use super::Ready;
 use super::markdown;
 use super::markdown::Block;
+use super::panels;
 use super::widgets;
 use crate::build_id;
 use crate::config;
@@ -392,12 +393,11 @@ pub fn menu(ui: &mut egui::Ui, app: Option<&mut Ready>) {
         if ui
             .add_enabled(
                 app.command_view.actions.is_some(),
-                egui::Button::new("Stage glossary"),
+                egui::Button::new(panels::GLOSSARY.title),
             )
             .clicked()
         {
-            app.panels.glossary = true;
-            widgets::popup_raise(ui.ctx(), "Stage glossary");
+            panels::GLOSSARY.open(app, ui.ctx());
             ui.close();
         }
     }

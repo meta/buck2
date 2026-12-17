@@ -64,10 +64,10 @@ use std::sync::atomic::Ordering;
 
 use serde::Deserialize;
 
-use crate::detail::STAGE_COLOR;
 use crate::detail::STAGE_EXEC_IDX;
 use crate::detail::STAGE_N;
 use crate::detail::STAGE_ORDER;
+use crate::detail::STAGES;
 use crate::types::CLASS_NAMES;
 
 /// Number of action classes, from the class-name table.
@@ -160,7 +160,7 @@ impl Palette {
         }
         Self {
             class: CLASS_COLORS,
-            stage: STAGE_COLOR,
+            stage: std::array::from_fn(|i| STAGES[i].color),
             ui,
         }
     }

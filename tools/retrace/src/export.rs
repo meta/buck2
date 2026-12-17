@@ -267,7 +267,6 @@ fn action_detail(f: &Facts, query: Option<&str>, q: &quality::Quality) -> Value 
         Dep::Trace,
         Claim::Measurement,
         if complete { "available" } else { "partial" },
-        None,
         activity.covered_us.zip(activity.duration_us).map(|(n, d)| vec![("action-microseconds-covered-by-observations", n as u64, d as u64)]).unwrap_or_default(),
         limits,
         json!({
@@ -606,7 +605,6 @@ pub fn export(
                         Dep::Trace,
                         Claim::Measurement,
                         if incomplete { "partial" } else { "available" },
-                        None,
                         Vec::new(),
                         limitations,
                         data,
@@ -637,7 +635,6 @@ pub fn export(
                 if g.is_some() { Dep::Graph } else { Dep::Trace },
                 Claim::Measurement,
                 part,
-                None,
                 if nsel == 0 {
                     Vec::new()
                 } else {
@@ -661,7 +658,6 @@ pub fn export(
                 Dep::Trace,
                 Claim::Measurement,
                 part,
-                None,
                 vec![args_cov],
                 args_lim(),
                 Value::Array(
@@ -697,7 +693,6 @@ pub fn export(
                 Dep::Trace,
                 Claim::Measurement,
                 if with_cat < nsel { "partial" } else { part },
-                None,
                 vec![("actions-with-category", with_cat, nsel.max(1))],
                 lims,
                 Value::Array(
@@ -723,7 +718,6 @@ pub fn export(
                 Dep::Trace,
                 Claim::Measurement,
                 part,
-                None,
                 vec![args_cov],
                 args_lim(),
                 Value::Array(
@@ -759,7 +753,6 @@ pub fn export(
                 } else {
                     "available"
                 },
-                None,
                 vec![(
                     "actions-with-stages",
                     r.with_stages as u64,
@@ -810,7 +803,6 @@ pub fn export(
                             Dep::Graph,
                             Claim::LongestPath,
                             "available",
-                            None,
                             Vec::new(),
                             Vec::new(),
                             json!({
@@ -859,7 +851,6 @@ pub fn export(
                 Dep::Trace,
                 Claim::Measurement,
                 part,
-                None,
                 vec![args_cov],
                 args_lim(),
                 Value::Array(idx.iter().map(|&e| data_moved_json(f, e)).collect()),
@@ -890,7 +881,6 @@ pub fn export(
                     Dep::Trace,
                     Claim::Measurement,
                     if with < nsel as usize { "partial" } else { part },
-                    None,
                     vec![("actions-with-maxrss", with as u64, nsel.max(1))],
                     {
                         let mut lims = args_lim();
@@ -935,7 +925,6 @@ pub fn export(
                     } else {
                         "available"
                     },
-                    None,
                     vec![(
                         "actions-with-queue-stage",
                         q.covered as u64,
@@ -970,7 +959,6 @@ pub fn export(
                 Dep::Trace,
                 Claim::Measurement,
                 if o.n < nsel as usize { "partial" } else { part },
-                None,
                 vec![("actions-with-admission-measurements", o.n as u64, nsel)],
                 vec!["Client-side execution admission, not the RE server queue. Sums overlap across actions and are not build wall time; measured zero waits remain included.".into()],
                 json!({
@@ -1021,7 +1009,6 @@ pub fn export(
                             Dep::Graph,
                             Claim::Savings,
                             if full { "available" } else { "partial" },
-                            None,
                             vec![(
                                 "action-nodes-with-stages",
                                 rep.n_with_stages as u64,
@@ -1104,7 +1091,6 @@ pub fn export(
                                 Dep::Graph,
                                 Claim::Savings,
                                 if recorded < total { "partial" } else { "available" },
-                                None,
                                 vec![("action-nodes-with-admission-measurements", recorded as u64, total as u64)],
                                 {
                                     let mut lims = lims;
@@ -1149,7 +1135,6 @@ pub fn export(
                                     Dep::Graph,
                                     Claim::Savings,
                                     "available",
-                                    None,
                                     Vec::new(),
                                     lims,
                                     json!({"simulate": {
@@ -1186,7 +1171,6 @@ pub fn export(
                             Dep::Graph,
                             Claim::Savings,
                             "available",
-                            None,
                             Vec::new(),
                             lims,
                             json!({
@@ -1253,7 +1237,6 @@ pub fn export(
                             Dep::Graph,
                             Claim::Savings,
                             "available",
-                            None,
                             Vec::new(),
                             lims,
                             cascade_json(tr, b, ta.cascade_steps, topk),
@@ -1308,7 +1291,6 @@ pub fn export(
                     } else {
                         "available"
                     },
-                    None,
                     vec![
                         ("actions-that-retried", c.actions as u64, nsel.max(1)),
                         (
@@ -1404,7 +1386,6 @@ pub fn export(
                 } else {
                     "available"
                 },
-                None,
                 vec![(
                     "actions-with-stages",
                     rep.with_stages as u64,
@@ -1493,7 +1474,6 @@ pub fn export(
                             } else {
                                 "available"
                             },
-                            None,
                             vec![("actions-with-target-label", labeled, nsel.max(1))],
                             {
                                 let mut lims = lims();
@@ -1537,7 +1517,6 @@ pub fn export(
                         } else {
                             "available"
                         },
-                        None,
                         vec![(
                             "uploading-actions-with-breakdown",
                             r.n_with_breakdown as u64,

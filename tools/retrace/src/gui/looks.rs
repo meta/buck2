@@ -78,12 +78,6 @@ pub fn made_for(ground: Color32) -> egui::Visuals {
     look
 }
 
-/// The ground that words are hardest to read on, of those the look of `ui` puts under them:
-/// in the dark look that is the lighter row of a striped table.
-pub fn ground(ui: &egui::Ui) -> Color32 {
-    Row::Plain.ground(ui)
-}
-
 /// What a row of a table is filled with. A table fills the row that the pointer is over, and
 /// a row that is selected, with a color of their own, and the look's inks are not made for
 /// either: an aside is hard to read on the first, and the failure color on both.
@@ -106,11 +100,7 @@ impl Row {
         }
     }
 
-    /// What the look of `ui` fills such a row with.
-    pub fn ground(self, ui: &egui::Ui) -> Color32 {
-        self.ground_in(ui.visuals())
-    }
-
+    /// What `look` fills such a row with.
     fn ground_in(self, look: &egui::Visuals) -> Color32 {
         match self {
             Self::Plain if look.dark_mode => colors::lit(look.panel_fill, look.faint_bg_color),

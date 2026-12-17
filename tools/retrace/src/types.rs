@@ -111,8 +111,6 @@ pub struct RunInfo {
     /// Exact RE correlation ID, when recorded; distinct from the build UUID.
     pub re_session: Option<String>,
     pub ts: i64,
-    /// job limit; buck2 runs unbounded, shown as "default (parallel)"
-    pub jobs: Option<i64>,
     pub ncpu: Option<i64>,
     /// the trace format's build-tool tag, always the literal "buck2" on
     /// buck2 captures.  For the machine, see `hostname`.
@@ -121,12 +119,6 @@ pub struct RunInfo {
     pub hostname: Option<String>,
     /// who (or which agent) ran the build
     pub user: Option<String>,
-    pub os: Option<String>,
-    pub arch: Option<String>,
-    pub mem: Option<i64>,
-    pub load: Option<String>,
-    pub version: Option<String>,
-    pub tool: Option<String>,
     /// the workspace root; popups confine trace-named paths to it
     pub cwd: Option<String>,
     pub argv: Option<String>,
@@ -144,7 +136,6 @@ pub struct RunInfo {
     /// `igios-no-extensions` — the short name a human uses for the
     /// capture, as opposed to the whole `argv`
     pub targets: Option<Vec<String>>,
-    pub git: Option<String>,
     pub result: Option<i64>,
     /// how the build ended, as the `run_end` record says; a record with
     /// no result is `Unknown`, never success
@@ -152,12 +143,8 @@ pub struct RunInfo {
     /// the dependency capture's state as the `run_end` record says;
     /// `None` on traces written before the record carried one
     pub dep_capture: Option<CaptureState>,
-    pub remade: Option<i64>,
-    pub uptodate: Option<i64>,
     pub failed: Option<i64>,
     pub cache_hits: Option<i64>,
-    pub cache_misses: Option<i64>,
-    pub cache_stores: Option<i64>,
     /// watcher-reported changed files (first 50) — the recorded root
     /// cause of an incremental rebuild — plus the untruncated count.
     pub file_changes: Option<Vec<String>>,

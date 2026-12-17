@@ -230,24 +230,16 @@ fn merge_run_info(r: &mut RunInfo, v: &serde_json::Value, ts: i64, end: bool) {
         r.started = true;
         r.ts = ts;
         r.re_session = s("re_session");
-        r.jobs = g("jobs");
         r.ncpu = g("ncpu");
         r.host = s("host");
         r.hostname = s("hostname");
         r.user = s("user");
-        r.os = s("os");
-        r.arch = s("arch");
-        r.mem = g("mem");
-        r.load = s("load");
-        r.version = s("version");
         r.capture = s("capture");
         r.execution_store = a
             .get("execution_store")
             .and_then(|v| serde_json::from_value(v.clone()).ok());
-        r.tool = s("tool");
         r.cwd = s("cwd");
         r.recorded = crate::rerun::Recorded::read(a);
-        r.git = s("git");
         r.argv = a.get("argv").map(|x| match x {
             serde_json::Value::Array(items) => items
                 .iter()
@@ -299,13 +291,9 @@ fn merge_run_info(r: &mut RunInfo, v: &serde_json::Value, ts: i64, end: bool) {
         r.result = g("result").or_else(|| g("exit"));
         r.outcome = Outcome::from_run_end_args(a);
         r.dep_capture = a.get("dep_capture").and_then(CaptureState::from_json);
-        r.remade = g("remade");
-        r.uptodate = g("uptodate");
         r.failed = g("failed");
         if let Some(c) = a.get("cache") {
             r.cache_hits = c.get("hits").and_then(|x| x.as_i64());
-            r.cache_misses = c.get("misses").and_then(|x| x.as_i64());
-            r.cache_stores = c.get("stores").and_then(|x| x.as_i64());
         }
     }
 }

@@ -185,9 +185,7 @@ mod tests {
     }
 
     fn started(data: buck2_data::span_start_event::Data) -> StreamValue {
-        event(buck2_data::buck_event::Data::SpanStart(
-            buck2_data::SpanStartEvent { data: Some(data) },
-        ))
+        event(super::super::testlog::span_start(data))
     }
 
     fn ended(data: buck2_data::span_end_event::Data) -> StreamValue {
@@ -207,9 +205,7 @@ mod tests {
     }
 
     fn instant(data: buck2_data::instant_event::Data) -> StreamValue {
-        event(buck2_data::buck_event::Data::Instant(
-            buck2_data::InstantEvent { data: Some(data) },
-        ))
+        event(super::super::testlog::instant(data))
     }
 
     fn expected_outer_cleanup(mut value: StreamValue) -> StreamValue {
@@ -333,7 +329,7 @@ mod tests {
                 outcome: 99,
                 persisted_probe_us: Some(0),
                 persisted_fetch_us: Some(u64::MAX),
-                persisted_fetches: None,
+                ..Default::default()
             }),
             End::SpanCancelled(Default::default()),
         ] {

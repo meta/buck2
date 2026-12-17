@@ -55,7 +55,7 @@ impl<'a, Env: QueryEnvironment> DepsContextFunctions<'a, Env> {
                     deps.insert(dep);
                 }
                 Err(e) if env.allow_partial_graph() => {
-                    tracing::warn!(
+                    tracing::trace!(
                         "query allow-partial-graph: skipping `{label}` due to error: {e:#}"
                     );
                 }

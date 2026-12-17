@@ -534,7 +534,6 @@ def prepare_cd_exe(
     compiler: Artifact,
     main_class: str,
     worker: WorkerInfo | None,
-    remote_worker: WorkerInfo | None,
     target_specified_debug_port: [int, None],
     toolchain_specified_debug_port: [int, None],
     toolchain_specified_debug_target: [Label, None],
@@ -608,20 +607,14 @@ def prepare_cd_exe(
     # The training action runs locally, outside workers, to write the cache where the training build expects it.
     local_only = local_only or training
     if local_only or not worker:
-        # buck doesn't support the case where remote_worker is provided but worker is not.
-        if not worker:
-            expect(remote_worker == None, "When worker is not provided, remote_worker must be None.")
         return RunInfo(args = non_worker_args), local_only
     else:
         worker_run_info = WorkerRunInfo(
             # Specifies the command to compile using a non-worker process, on RE or if workers are disabled
-            # RE workers need exe to run the action, but RE persistent workers need it to be empty
-            # we should make this less confusing, but it is how things currently work.
-            exe = [] if remote_worker else non_worker_args,
+            exe = non_worker_args,
             # Specifies the command to initialize a new worker process.
             # This is used for local execution if `build.use_persistent_workers=True`
             worker = worker,
-            remote_worker = remote_worker,
         )
         return worker_run_info, FORCE_PERSISTENT_WORKERS
 

@@ -67,7 +67,6 @@ JavaToolchainInfo = provider(
         "javacd_jvm_args": provider_field(typing.Any, default = None),
         "javacd_jvm_args_target": provider_field(typing.Any, default = None),
         "javacd_main_class": provider_field(typing.Any, default = None),
-        "javacd_remote_worker": provider_field(typing.Any, default = None),
         # Temporary A/B experiment: targets in the `javacd_small_action_ab_target_percent` arm get
         # `javacd_small_action_jvm_args` on compiles of at most `javacd_small_action_ab_max_srcs` sources, or on
         # every compile when that is `None`.

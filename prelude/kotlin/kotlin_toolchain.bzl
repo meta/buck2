@@ -54,7 +54,6 @@ KotlinToolchainInfo = provider(
         "kotlincd_jvm_args": provider_field(typing.Any, default = None),
         "kotlincd_jvm_args_target": provider_field(typing.Any, default = None),
         "kotlincd_main_class": provider_field(typing.Any, default = None),
-        "kotlincd_remote_worker": provider_field(typing.Any, default = None),
         # Temporary A/B experiment: targets in the `kotlincd_small_action_ab_target_percent` arm get
         # `kotlincd_small_action_jvm_args` on compiles of at most `kotlincd_small_action_ab_max_srcs` sources, or on
         # every compile when that is `None`.

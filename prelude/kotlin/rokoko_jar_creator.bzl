@@ -229,7 +229,6 @@ def create_rokoko_library_action(
             compiler = compiler,
             main_class = kotlin_toolchain.kotlincd_main_class,
             worker = None,
-            remote_worker = None,
             target_specified_debug_port = debug_port,
             toolchain_specified_debug_port = kotlin_toolchain.kotlincd_debug_port,
             toolchain_specified_debug_target = kotlin_toolchain.kotlincd_debug_target,

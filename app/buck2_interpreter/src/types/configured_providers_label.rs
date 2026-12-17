@@ -352,7 +352,6 @@ mod tests {
     use buck2_core::provider::label::ProvidersName;
     use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
     use buck2_core::target::label::label::TargetLabel;
-    use buck2_util::arc_str::ArcSlice;
     use starlark::assert::Assert;
     use starlark::environment::GlobalsBuilder;
     use starlark::starlark_module;
@@ -373,7 +372,7 @@ mod tests {
                     ConfigurationData::testing_new(),
                 ),
                 ProvidersName::NonDefault(triomphe::Arc::new(NonDefaultProvidersName::Named(
-                    ArcSlice::new([
+                    Box::new([
                         ProviderName::new("qux".to_owned())?,
                         ProviderName::new("quux".to_owned())?,
                     ]),
@@ -389,7 +388,7 @@ mod tests {
                 label: ProvidersLabel::new(
                     TargetLabel::testing_parse("foo//bar:baz"),
                     ProvidersName::NonDefault(triomphe::Arc::new(NonDefaultProvidersName::Named(
-                        ArcSlice::new([
+                        Box::new([
                             ProviderName::new("qux".to_owned())?,
                             ProviderName::new("quux".to_owned())?,
                         ]),

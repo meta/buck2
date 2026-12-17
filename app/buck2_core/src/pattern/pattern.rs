@@ -146,7 +146,7 @@ pub(crate) fn split_providers_name(s: &str) -> buck2_error::Result<(&str, Provid
         Ok((
             t,
             ProvidersName::NonDefault(triomphe::Arc::new(NonDefaultProvidersName::Named(
-                buck2_util::arc_str::ArcSlice::from_iter(names),
+                names.into_iter().collect(),
             ))),
         ))
     } else {
@@ -1334,11 +1334,9 @@ mod tests {
             ProvidersPatternExtra {
                 providers: providers.map_or(ProvidersName::Default, |n| {
                     ProvidersName::NonDefault(triomphe::Arc::new(NonDefaultProvidersName::Named(
-                        buck2_util::arc_str::ArcSlice::from_iter(
-                            n.iter()
-                                .map(|s| ProviderName::new((*s).to_owned()).unwrap())
-                                .collect::<Vec<_>>(),
-                        ),
+                        n.iter()
+                            .map(|s| ProviderName::new((*s).to_owned()).unwrap())
+                            .collect(),
                     )))
                 }),
             },

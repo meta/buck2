@@ -14,7 +14,6 @@ use std::fmt::Formatter;
 use std::iter;
 
 use allocative::Allocative;
-use buck2_util::arc_str::ArcSlice;
 use buck2_util::size_assert;
 use derive_more::Display;
 use dupe::Dupe;
@@ -91,7 +90,6 @@ impl ProviderName {
 
 #[derive(
     Clone,
-    Dupe,
     Debug,
     Hash,
     StrongHash,
@@ -105,7 +103,7 @@ impl ProviderName {
     Pagable
 )]
 pub enum NonDefaultProvidersName {
-    Named(ArcSlice<ProviderName>),
+    Named(Box<[ProviderName]>),
 }
 
 ///
@@ -168,7 +166,7 @@ impl ProvidersName {
             },
         };
         ProvidersName::NonDefault(Arc::new(NonDefaultProvidersName::Named(
-            ArcSlice::from_iter(items),
+            items.into_boxed_slice(),
         )))
     }
 }
@@ -383,11 +381,9 @@ pub mod testing {
                 target,
                 match name {
                     Some(n) => ProvidersName::NonDefault(Arc::new(NonDefaultProvidersName::Named(
-                        ArcSlice::from_iter(
-                            n.iter()
-                                .map(|s| ProviderName::new((*s).to_owned()).unwrap())
-                                .collect::<Vec<_>>(),
-                        ),
+                        n.iter()
+                            .map(|s| ProviderName::new((*s).to_owned()).unwrap())
+                            .collect(),
                     ))),
                     _ => ProvidersName::Default,
                 },

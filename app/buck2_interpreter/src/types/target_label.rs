@@ -334,7 +334,7 @@ fn value_to_providers_name(subtarget_name: SubtargetNameArg) -> buck2_error::Res
         ProvidersName::Default
     } else {
         ProvidersName::NonDefault(triomphe::Arc::new(NonDefaultProvidersName::Named(
-            buck2_util::arc_str::ArcSlice::from_iter(subtarget),
+            subtarget.into_iter().collect(),
         )))
     })
 }

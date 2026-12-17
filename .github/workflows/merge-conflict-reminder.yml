@@ -1,0 +1,77 @@
+name: Merge conflict reminder
+on:
+  schedule:
+    - cron: '0 16 * * *'
+  workflow_dispatch: # allows manual triggering
+
+permissions:
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: merge-conflict-reminder
+
+jobs:
+  # Asks the authors of open pull requests with merge conflicts to rebase. Each
+  # conflict is asked about once: the label marks the pull request until the
+  # conflict is resolved. Pull requests already imported into Phabricator are
+  # left alone.
+  remind:
+    if: github.repository_owner == 'meta'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LABEL: merge-conflict
+    steps:
+    - name: Remind
+      run: |
+        set -euo pipefail
+        repo=$GITHUB_REPOSITORY
+
+        # Runs with `set -e` off, as the condition of `if`, so every command
+        # that can fail returns explicitly.
+        check_pr() {
+          local pr=$1 attempt info comments mergeable base labeled
+          # GitHub computes `mergeable` in the background after a read and
+          # leaves it null until then.
+          for attempt in 1 2; do
+            info=$(gh api "repos/$repo/pulls/$pr" \
+              --jq '[(.mergeable | tostring), .base.ref, any(.labels[]; .name == env.LABEL)] | @tsv') || return 1
+            IFS=$'\t' read -r mergeable base labeled <<< "$info"
+            if [[ $mergeable != null || $attempt == 2 ]]; then
+              break
+            fi
+            sleep 5
+          done
+
+          if [[ $mergeable == true && $labeled == true ]]; then
+            gh api -X DELETE "repos/$repo/issues/$pr/labels/$LABEL" > /dev/null || return 1
+          fi
+          if [[ $mergeable != false || $labeled == true ]]; then
+            return 0
+          fi
+          comments=$(gh api --paginate "repos/$repo/issues/$pr/comments?per_page=100" --jq \
+            'any(.[]; (.user.login | IN("meta-codesync[bot]", "facebook-github-bot"))
+                     and (.body | test("has (\\*\\*)?imported(\\*\\*)? this pull request")))') || return 1
+          if [[ $comments == *true* ]]; then
+            return 0
+          fi
+          echo "Reminding #$pr"
+          gh api "repos/$repo/issues/$pr/comments" \
+            -f body="Recent changes on \`$base\` now conflict with this PR. Rebasing and resolving the conflicts lets review pick up right where it left off. Thanks for contributing to Buck2!" \
+            > /dev/null || return 1
+          gh api "repos/$repo/issues/$pr/labels" -f "labels[]=$LABEL" > /dev/null || return 1
+        }
+
+        gh label create "$LABEL" --repo "$repo" --force --color d93f0b \
+          --description "Has merge conflicts with its base branch"
+        prs=$(gh api --paginate "repos/$repo/pulls?state=open&per_page=100" --jq '.[] | select(.draft | not) | .number')
+        failed=0
+        for pr in $prs; do
+          if ! check_pr "$pr"; then
+            echo "::warning::Could not check #$pr"
+            failed=1
+          fi
+        done
+        exit "$failed"

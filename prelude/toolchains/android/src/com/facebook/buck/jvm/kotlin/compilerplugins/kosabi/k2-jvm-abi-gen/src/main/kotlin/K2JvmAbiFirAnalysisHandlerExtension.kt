@@ -395,7 +395,13 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       if (
           updatedConfiguration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) == true
       ) {
-        pipeline.composeAbi.inferComposableTargets(analysisResults, sourceFiles, pipeline.repairLog)
+        pipeline.composeAbi.inferComposableTargets(
+            analysisResults,
+            sourceFiles,
+            pipeline.repairLog,
+            shapeDefaults =
+                updatedConfiguration.get(K2JvmAbiConfigurationKeys.COMPOSE_SHAPE_DEFAULTS) == true,
+        )
       }
 
       // Collect class usage from the resolved FIR tree for dep file tracking.

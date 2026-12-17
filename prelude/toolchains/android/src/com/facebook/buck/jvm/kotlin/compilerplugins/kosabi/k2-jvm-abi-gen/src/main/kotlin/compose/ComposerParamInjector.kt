@@ -12,9 +12,12 @@
 
 package com.facebook
 
+import org.jetbrains.kotlin.KtPsiSourceElement
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.createIrBuilder
+import org.jetbrains.kotlin.com.intellij.psi.PsiElement
 import org.jetbrains.kotlin.descriptors.InlineClassRepresentation
+import org.jetbrains.kotlin.fir.backend.FirMetadataSource
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationContainer
@@ -24,6 +27,7 @@ import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrProperty
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter
+import org.jetbrains.kotlin.ir.expressions.IrConstructorCall
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
 import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
@@ -34,6 +38,7 @@ import org.jetbrains.kotlin.ir.types.defaultType
 import org.jetbrains.kotlin.ir.types.isNullable
 import org.jetbrains.kotlin.ir.types.isPrimitiveType
 import org.jetbrains.kotlin.ir.types.makeNullable
+import org.jetbrains.kotlin.ir.util.classId
 import org.jetbrains.kotlin.ir.util.constructors
 import org.jetbrains.kotlin.ir.util.hasAnnotation
 import org.jetbrains.kotlin.ir.util.isPublishedApi
@@ -62,7 +67,10 @@ import org.jetbrains.kotlin.name.Name
  *   params)
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
-internal class ComposerParamInjector(private val pluginContext: IrPluginContext) {
+internal class ComposerParamInjector(
+    private val pluginContext: IrPluginContext,
+    private val inferredTargets: Map<PsiElement, ComposableTargetAnnotation>,
+) {
 
   companion object {
     val COMPOSABLE_FQ_NAME = FqName("androidx.compose.runtime.Composable")
@@ -70,6 +78,16 @@ internal class ComposerParamInjector(private val pluginContext: IrPluginContext)
         ClassId(FqName("androidx.compose.runtime"), Name.identifier("Composer"))
     private val JVM_NAME_CLASS_ID = ClassId(FqName("kotlin.jvm"), Name.identifier("JvmName"))
     private val JVM_NAME_FQ_NAME = FqName("kotlin.jvm.JvmName")
+
+    /** The applier annotations the annotator writes, which a stamped `@JvmName` precedes. */
+    private val APPLIER_CLASS_IDS = setOf(
+        ClassId(FqName("androidx.compose.runtime"), Name.identifier("ComposableTarget")),
+        ClassId(FqName("androidx.compose.runtime"), Name.identifier("ComposableOpenTarget")),
+        ClassId(
+            FqName("androidx.compose.runtime"),
+            Name.identifier("ComposableInferredTarget"),
+        ),
+    )
 
     /** Each parameter uses 3 bits in the $changed bitmask. 32 / 3 = 10 slots per Int. */
     private const val SLOTS_PER_INT = 10
@@ -278,8 +296,33 @@ internal class ComposerParamInjector(private val pluginContext: IrPluginContext)
                   IrConstImpl.string(-1, -1, pluginContext.irBuiltIns.stringType, accessorName)
             }
           }
-      function.annotations = function.annotations + annotation
+      // kotlinc writes the stamped `@JvmName` before an inferred applier annotation
+      // (`@Composable`, `@JvmName`, `@ComposableTarget` on a composable getter), so the stamp
+      // goes before the annotator's applier on a function that got one; otherwise it is
+      // appended, as before.
+      val insertAt =
+          if (hasInferredApplier(function)) {
+            function.annotations.indexOfLast { it.isApplierAnnotation() }.takeIf { it >= 0 }
+          } else {
+            null
+          }
+      function.annotations =
+          if (insertAt == null) function.annotations + annotation
+          else function.annotations.toMutableList().also { it.add(insertAt, annotation) }
     }
+
+    /**
+     * Whether the annotator wrote an inferred applier annotation on [function] (the same
+     * FIR-to-source lookup the annotator uses).
+     */
+    private fun hasInferredApplier(function: IrSimpleFunction): Boolean {
+      val fir = (function.metadata as? FirMetadataSource.Function)?.fir ?: return false
+      val psi = (fir.source as? KtPsiSourceElement)?.psi ?: return false
+      return inferredTargets.containsKey(psi)
+    }
+
+    private fun IrConstructorCall.isApplierAnnotation(): Boolean =
+        type.classOrNull?.owner?.classId in APPLIER_CLASS_IDS
   }
 
   /**

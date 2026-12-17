@@ -29,6 +29,9 @@ object K2JvmAbiConfigurationKeys {
   val ENABLE_COMPOSE_ABI_EMULATION: CompilerConfigurationKey<Boolean> =
       CompilerConfigurationKey.create("enable Compose ABI emulation for K2 JVM ABI generation")
 
+  val COMPOSE_SHAPE_DEFAULTS: CompilerConfigurationKey<Boolean> =
+      CompilerConfigurationKey.create("write each undecided composable's shape default applier")
+
   val AST_PACKAGE_NAMES: CompilerConfigurationKey<Boolean> =
       CompilerConfigurationKey.create("read source packages from the AST, not PSI stub trees")
 

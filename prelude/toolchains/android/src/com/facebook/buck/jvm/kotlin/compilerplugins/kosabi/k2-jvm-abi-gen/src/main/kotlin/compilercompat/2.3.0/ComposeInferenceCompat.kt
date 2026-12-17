@@ -17,7 +17,7 @@ import androidx.compose.compiler.plugins.kotlin.inference.Scheme
 import org.jetbrains.kotlin.fir.expressions.FirExpression
 
 /** Whether abi-gen infers the Compose applier annotations with this compiler. */
-internal const val COMPOSE_APPLIER_INFERENCE_SUPPORTED = true
+const val COMPOSE_APPLIER_INFERENCE_SUPPORTED = true
 
 /** The expression a function-type conversion wraps; this compiler has no such node. */
 internal fun functionTypeConversionArgument(expression: FirExpression): FirExpression? = null

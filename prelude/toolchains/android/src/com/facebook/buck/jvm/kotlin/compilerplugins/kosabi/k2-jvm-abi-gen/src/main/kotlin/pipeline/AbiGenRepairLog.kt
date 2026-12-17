@@ -145,39 +145,6 @@ data class UnknownReturnValueStatus(
     val evidence: String? = null,
 )
 
-/** How an unresolvable applier reference was written: a call, or a property read. */
-enum class UnresolvedApplierReferenceKind {
-  CALL,
-  READ,
-}
-
-/**
- * A reference the Compose applier inference could not resolve, blocking a declaration's applier
- * annotation.
- *
- * [name] is the reference as written (`WaScaffold`, or `colors` for `WdsTheme.colors`); [receiver]
- * is the qualifier's root identifier when the reference has one (`WdsTheme`); [importFqn] is the
- * file import that root resolves through, when it is an explicit import.
- */
-data class UnresolvedApplierReference(
-    val name: String,
-    val kind: UnresolvedApplierReferenceKind,
-    val receiver: String? = null,
-    val importFqn: String? = null,
-    val file: String? = null,
-)
-
-/**
- * A declaration left without the applier annotation it may need, and the unresolved references that
- * block it: references in its own body, its nested lambdas, and the in-module callees whose scheme
- * it shares.
- */
-data class UncomputedApplier(
-    val declaration: String,
-    val reason: String,
-    val references: List<UnresolvedApplierReference>,
-)
-
 /**
  * Record of every place the ABI generator knowingly emitted something other than what the source
  * says, plus every place a best-effort repair failed outright.

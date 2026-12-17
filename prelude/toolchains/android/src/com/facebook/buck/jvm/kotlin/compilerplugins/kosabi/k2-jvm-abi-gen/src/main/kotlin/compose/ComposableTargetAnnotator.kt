@@ -12,17 +12,21 @@
 
 package com.facebook
 
+import org.jetbrains.kotlin.KtFakeSourceElementKind
 import org.jetbrains.kotlin.KtPsiSourceElement
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.createIrBuilder
 import org.jetbrains.kotlin.com.intellij.psi.PsiElement
 import org.jetbrains.kotlin.fir.backend.FirMetadataSource
+import org.jetbrains.kotlin.fir.declarations.FirDeclarationOrigin
+import org.jetbrains.kotlin.fir.declarations.FirFunction
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
 import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
+import org.jetbrains.kotlin.ir.types.classFqName
 import org.jetbrains.kotlin.ir.util.constructors
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
@@ -37,6 +41,13 @@ import org.jetbrains.kotlin.name.Name
 internal class ComposableTargetAnnotator(
     private val pluginContext: IrPluginContext,
     private val annotations: Map<PsiElement, ComposableTargetAnnotation>,
+    private val delegated: (FirFunction) -> ComposableTargetAnnotation? = { null },
+    /** The wrapper's applier, from the member and the annotation written on it, if any. */
+    private val defaultWrappers:
+        (FirFunction, ComposableTargetAnnotation?) -> ComposableTargetAnnotation? =
+        { _, _ ->
+          null
+        },
 ) {
   private val targetClass by lazy { pluginContext.referenceClass(COMPOSABLE_TARGET) }
   private val openTargetClass by lazy { pluginContext.referenceClass(COMPOSABLE_OPEN_TARGET) }
@@ -45,7 +56,6 @@ internal class ComposableTargetAnnotator(
   }
 
   fun transform(moduleFragment: IrModuleFragment) {
-    if (annotations.isEmpty()) return
     // The backend only infers when the runtime declares all three annotations.
     if (targetClass == null || openTargetClass == null || inferredTargetClass == null) return
     moduleFragment.accept(
@@ -61,8 +71,43 @@ internal class ComposableTargetAnnotator(
 
   private fun annotate(function: IrFunction) {
     val fir = (function.metadata as? FirMetadataSource.Function)?.fir ?: return
-    val psi = (fir.source as? KtPsiSourceElement)?.psi ?: return
-    val annotation = annotations[psi] ?: return
+    val annotation =
+        if (fir.origin == FirDeclarationOrigin.Delegated) {
+          delegated(fir) ?: return
+        } else {
+          sourceAnnotation(fir) ?: return
+        }
+    write(function, annotation)
+  }
+
+  private fun sourceAnnotation(fir: FirFunction): ComposableTargetAnnotation? {
+    val source = fir.source as? KtPsiSourceElement ?: return null
+    // A declaration the compiler generates, like a data class's `copy`, shares the PSI of what it
+    // is generated from, and the backend infers none.
+    if (source.kind is KtFakeSourceElementKind) return null
+    return annotations[source.psi]
+  }
+
+  /**
+   * Writes the applier the backend infers for [wrapper], the `ComposeDefaultImpls` wrapper of
+   * [member], in place of the inferred applier [wrapper] copies from [member]: the backend infers
+   * the wrapper, whose body calls [member], in the wrapper's own parameter order.
+   */
+  fun annotateDefaultWrapper(wrapper: IrFunction, member: IrFunction) {
+    if (!COMPOSE_APPLIER_INFERENCE_SUPPORTED) return
+    if (targetClass == null || openTargetClass == null || inferredTargetClass == null) return
+    val fir = (member.metadata as? FirMetadataSource.Function)?.fir ?: return
+    val memberAnnotation = sourceAnnotation(fir)
+    if (memberAnnotation != null) {
+      wrapper.annotations =
+          wrapper.annotations.filterNot {
+            it.type.classFqName in INFERRED_APPLIER_ANNOTATIONS
+          }
+    }
+    write(wrapper, defaultWrappers(fir, memberAnnotation) ?: return)
+  }
+
+  private fun write(function: IrFunction, annotation: ComposableTargetAnnotation) {
     val (annotationClass, argument) =
         when (annotation) {
           is ComposableTargetAnnotation.Target ->
@@ -90,6 +135,11 @@ internal class ComposableTargetAnnotator(
         pluginContext.irBuiltIns.createIrBuilder(function.symbol).run {
           irAnnotationCompat(constructor, emptyList()).apply { arguments[0] = argument }
         }
+    // A function the emulation generates, like the default wrapper, has no metadata to carry it.
+    if (function.metadata == null) {
+      function.annotations += irAnnotation
+      return
+    }
     pluginContext.metadataDeclarationRegistrar.addMetadataVisibleAnnotationsToElement(
         function,
         irAnnotation,
@@ -101,5 +151,9 @@ internal class ComposableTargetAnnotator(
     val COMPOSABLE_TARGET = ClassId(RUNTIME, Name.identifier("ComposableTarget"))
     val COMPOSABLE_OPEN_TARGET = ClassId(RUNTIME, Name.identifier("ComposableOpenTarget"))
     val COMPOSABLE_INFERRED_TARGET = ClassId(RUNTIME, Name.identifier("ComposableInferredTarget"))
+    val INFERRED_APPLIER_ANNOTATIONS =
+        setOf(COMPOSABLE_TARGET, COMPOSABLE_OPEN_TARGET, COMPOSABLE_INFERRED_TARGET).map {
+          it.asSingleFqName()
+        }
   }
 }

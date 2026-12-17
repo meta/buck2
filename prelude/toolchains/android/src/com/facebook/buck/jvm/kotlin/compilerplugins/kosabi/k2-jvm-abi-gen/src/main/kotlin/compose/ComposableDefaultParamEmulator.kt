@@ -51,10 +51,18 @@ import org.jetbrains.kotlin.name.Name
  * - an open function also gets Compose metadata, which tells consumers to call the wrapper, and, if
  *   it is public, a hidden synthetic stub with the shape older compilers called.
  *
+ * The wrapper copies the function's annotations, applier annotations included. The backend infers
+ * the wrapper itself, in the wrapper's parameter order, and from the declared scheme of an abstract
+ * function, which it never infers: [annotateWrapper] writes the wrapper's.
+ *
  * Runs before [ComposerParamInjector], which then adds the Composer parameters to all three.
  */
 @OptIn(UnsafeDuringIrConstructionAPI::class)
-internal class ComposableDefaultParamEmulator(private val pluginContext: IrPluginContext) {
+internal class ComposableDefaultParamEmulator(
+    private val pluginContext: IrPluginContext,
+    /** Writes the applier the backend infers for the wrapper of a function. */
+    private val annotateWrapper: (IrSimpleFunction, IrSimpleFunction) -> Unit = { _, _ -> },
+) {
 
   private companion object {
     val DEFAULT_IMPLS = Name.identifier("ComposeDefaultImpls")
@@ -89,7 +97,9 @@ internal class ComposableDefaultParamEmulator(private val pluginContext: IrPlugi
 
   private fun emulate(function: IrSimpleFunction) {
     val parentClass = function.parent as IrClass
-    defaultImpls(parentClass).addChild(wrapper(function))
+    val wrapper = wrapper(function)
+    defaultImpls(parentClass).addChild(wrapper)
+    annotateWrapper(wrapper, function)
     if (function.modality == Modality.OPEN && function.origin == IrDeclarationOrigin.DEFINED) {
       pluginContext.metadataDeclarationRegistrar.addCustomMetadataExtension(
           function,

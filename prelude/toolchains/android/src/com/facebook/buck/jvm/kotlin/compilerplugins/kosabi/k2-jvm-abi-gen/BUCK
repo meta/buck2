@@ -70,6 +70,20 @@ _KOTLIN_2520_COMPAT_SRCS = _KOTLIN_2520_OWN_COMPAT_SRCS + [
     f for f in _KOTLIN_25_SHARED_COMPAT_SRCS + glob(["src/main/kotlin/compilercompat/2.5.0/*.kt"]) if f.split("/")[-1] not in _KOTLIN_2520_OWN_NAMES
 ]
 
+# The compilercompat bucket the selected compiler compiles.
+_COMPAT_SRCS = (
+    _KOTLIN_2520_COMPAT_SRCS
+    if KOTLIN_VERSION == "2.5.20"
+    else (
+        glob(["src/main/kotlin/compilercompat/" + KOTLIN_VERSION + "/*.kt"])
+        or fail("No k2-jvm-abi-gen compilercompat bucket for Kotlin " + _KOTLIN_FULL_VERSION)
+    )
+    + (_KOTLIN_25_SHARED_COMPAT_SRCS if KOTLIN_VERSION == "2.5.0" else [])
+)
+
+# The bucket's ComposeInferenceCompat.kt belongs to the services-free applier-inference library below.
+_COMPOSE_INFERENCE_COMPAT_SRCS = [f for f in _COMPAT_SRCS if f.endswith("/ComposeInferenceCompat.kt")]
+
 # The Compose compiler's applier inference (androidx.compose.compiler.plugins.kotlin.inference), cut
 # out of the toolchain's Compose compiler plugin jar. The whole jar would also register the Compose
 # compiler plugin in every compilation that loads abi-gen.
@@ -89,17 +103,14 @@ buck_kotlin_library(
     name = "k2-jvm-abi-gen-lib",
     srcs = glob(
         ["**/*.kt"],
-        exclude = ["src/main/kotlin/compilercompat/*/*.kt"],
+        exclude = [
+            "src/main/kotlin/compilercompat/*/*.kt",
+            # Services-free applier-inference library below: no META-INF/services may reach it.
+            "src/main/kotlin/compose/ApplierInferenceRecords.kt",
+            "src/main/kotlin/compose/ComposableTargetInference.kt",
+        ],
     )
-    + (
-        _KOTLIN_2520_COMPAT_SRCS
-        if KOTLIN_VERSION == "2.5.20"
-        else (
-            glob(["src/main/kotlin/compilercompat/" + KOTLIN_VERSION + "/*.kt"])
-            or fail("No k2-jvm-abi-gen compilercompat bucket for Kotlin " + _KOTLIN_FULL_VERSION)
-        )
-        + (_KOTLIN_25_SHARED_COMPAT_SRCS if KOTLIN_VERSION == "2.5.0" else [])
-    ),
+    + [f for f in _COMPAT_SRCS if f not in _COMPOSE_INFERENCE_COMPAT_SRCS],
     labels = ["codegen_rule"],
     provided_deps = [
         "prelude//toolchains/android/third-party:kotlin-compiler-embeddable",
@@ -154,6 +165,7 @@ buck_kotlin_library(
         "prelude//toolchains/android/third-party:kotlin-stdlib",
         "prelude//toolchains/android/third-party:kotlinx-coroutines-core-jvm",
         ":compose-applier-inference-jar",
+        ":compose-applier-inference-lib",
     ],
 )
 
@@ -161,4 +173,30 @@ buck_java_binary(
     name = "k2-jvm-abi-gen",
     visibility = ["PUBLIC"],
     deps = [":k2-jvm-abi-gen-lib"],
+)
+
+# Services-free applier-inference library for the applier rule. The applicability
+# (library-compile) plugin cannot depend on k2-jvm-abi-gen-lib: its META-INF/services would
+# register abi-gen in every library compile. This target carries no resources, so its jar holds
+# no META-INF/services (guarded by ApplierInferenceHooksTest); k2-jvm-abi-gen-lib depends on it.
+buck_kotlin_library(
+    name = "compose-applier-inference-lib",
+    srcs = _COMPOSE_INFERENCE_COMPAT_SRCS
+    + [
+        "src/main/kotlin/compose/ApplierInferenceRecords.kt",
+        "src/main/kotlin/compose/ComposableTargetInference.kt",
+    ],
+    provided_deps = [
+        "prelude//toolchains/android/third-party:kotlin-compiler-embeddable",
+    ],
+    tests = [
+        "fbsource//fbandroid/javatests/com/facebook/kotlin/compilerplugins/kosabi/kosabi-jvm-abi-gen:composable-target-emulation",
+    ],
+    visibility = [
+        "PUBLIC",
+    ],
+    deps = [
+        "prelude//toolchains/android/third-party:kotlin-stdlib",
+        ":compose-applier-inference-jar",
+    ],
 )

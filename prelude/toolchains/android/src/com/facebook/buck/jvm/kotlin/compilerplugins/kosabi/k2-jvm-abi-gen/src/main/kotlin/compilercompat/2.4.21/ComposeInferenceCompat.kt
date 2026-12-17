@@ -18,7 +18,7 @@ import org.jetbrains.kotlin.fir.expressions.FirExpression
 import org.jetbrains.kotlin.fir.expressions.FirFunctionTypeConversionExpression
 
 /** Whether abi-gen infers the Compose applier annotations with this compiler. */
-internal const val COMPOSE_APPLIER_INFERENCE_SUPPORTED = true
+const val COMPOSE_APPLIER_INFERENCE_SUPPORTED = true
 
 /** The expression a function-type conversion wraps. */
 internal fun functionTypeConversionArgument(expression: FirExpression): FirExpression? =

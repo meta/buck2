@@ -23,33 +23,42 @@ import androidx.compose.compiler.plugins.kotlin.inference.Open
 import androidx.compose.compiler.plugins.kotlin.inference.Scheme
 import androidx.compose.compiler.plugins.kotlin.inference.Token
 import androidx.compose.compiler.plugins.kotlin.inference.TypeAdapter
+import org.jetbrains.kotlin.KtFakeSourceElementKind
 import org.jetbrains.kotlin.KtPsiSourceElement
 import org.jetbrains.kotlin.KtRealSourceElementKind
 import org.jetbrains.kotlin.com.intellij.psi.PsiElement
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
+import org.jetbrains.kotlin.descriptors.EffectiveVisibility
 import org.jetbrains.kotlin.descriptors.Modality
 import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
 import org.jetbrains.kotlin.fir.declarations.FirAnonymousFunction
+import org.jetbrains.kotlin.fir.declarations.FirAnonymousInitializer
 import org.jetbrains.kotlin.fir.declarations.FirClass
 import org.jetbrains.kotlin.fir.declarations.FirConstructor
 import org.jetbrains.kotlin.fir.declarations.FirDeclaration
+import org.jetbrains.kotlin.fir.declarations.FirDeclarationOrigin
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirFunction
 import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.declarations.FirPropertyAccessor
+import org.jetbrains.kotlin.fir.declarations.FirReceiverParameter
+import org.jetbrains.kotlin.fir.declarations.FirRegularClass
+import org.jetbrains.kotlin.fir.declarations.FirResolvedDeclarationStatus
 import org.jetbrains.kotlin.fir.declarations.FirValueParameter
 import org.jetbrains.kotlin.fir.declarations.impl.FirDefaultPropertyAccessor
 import org.jetbrains.kotlin.fir.declarations.toAnnotationClassIdSafe
 import org.jetbrains.kotlin.fir.declarations.utils.isFun
 import org.jetbrains.kotlin.fir.declarations.utils.sourceElement
+import org.jetbrains.kotlin.fir.delegatedWrapperData
 import org.jetbrains.kotlin.fir.expressions.FirAnnotation
 import org.jetbrains.kotlin.fir.expressions.FirAnonymousFunctionExpression
 import org.jetbrains.kotlin.fir.expressions.FirAnonymousObjectExpression
 import org.jetbrains.kotlin.fir.expressions.FirBlock
 import org.jetbrains.kotlin.fir.expressions.FirCallableReferenceAccess
+import org.jetbrains.kotlin.fir.expressions.FirCheckNotNullCall
 import org.jetbrains.kotlin.fir.expressions.FirCheckedSafeCallSubject
 import org.jetbrains.kotlin.fir.expressions.FirElvisExpression
 import org.jetbrains.kotlin.fir.expressions.FirExpression
@@ -60,23 +69,31 @@ import org.jetbrains.kotlin.fir.expressions.FirOperation
 import org.jetbrains.kotlin.fir.expressions.FirPropertyAccessExpression
 import org.jetbrains.kotlin.fir.expressions.FirQualifiedAccessExpression
 import org.jetbrains.kotlin.fir.expressions.FirResolvedQualifier
+import org.jetbrains.kotlin.fir.expressions.FirReturnExpression
 import org.jetbrains.kotlin.fir.expressions.FirSafeCallExpression
 import org.jetbrains.kotlin.fir.expressions.FirSmartCastExpression
 import org.jetbrains.kotlin.fir.expressions.FirSuperReceiverExpression
 import org.jetbrains.kotlin.fir.expressions.FirThisReceiverExpression
 import org.jetbrains.kotlin.fir.expressions.FirTypeOperatorCall
 import org.jetbrains.kotlin.fir.expressions.FirVarargArgumentsExpression
+import org.jetbrains.kotlin.fir.expressions.FirVariableAssignment
 import org.jetbrains.kotlin.fir.expressions.FirWhenExpression
 import org.jetbrains.kotlin.fir.expressions.FirWrappedArgumentExpression
 import org.jetbrains.kotlin.fir.expressions.resolvedArgumentMapping
 import org.jetbrains.kotlin.fir.java.VirtualFileBasedSourceElement
+import org.jetbrains.kotlin.fir.moduleData
 import org.jetbrains.kotlin.fir.references.FirNamedReference
 import org.jetbrains.kotlin.fir.references.FirResolvedErrorReference
 import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference
+import org.jetbrains.kotlin.fir.resolve.ScopeSession
 import org.jetbrains.kotlin.fir.resolve.fullyExpandedType
 import org.jetbrains.kotlin.fir.resolve.providers.firProvider
 import org.jetbrains.kotlin.fir.resolve.providers.symbolProvider
 import org.jetbrains.kotlin.fir.resolve.toRegularClassSymbol
+import org.jetbrains.kotlin.fir.scopes.ProcessorAction
+import org.jetbrains.kotlin.fir.scopes.ScopeFunctionRequiresPrewarm
+import org.jetbrains.kotlin.fir.scopes.processOverriddenFunctions
+import org.jetbrains.kotlin.fir.scopes.unsubstitutedScope
 import org.jetbrains.kotlin.fir.symbols.FirBasedSymbol
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.fir.symbols.impl.FirCallableSymbol
@@ -87,13 +104,20 @@ import org.jetbrains.kotlin.fir.symbols.impl.FirPropertyAccessorSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirPropertySymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirRegularClassSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirValueParameterSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirVariableSymbol
+import org.jetbrains.kotlin.fir.types.ConeClassLikeType
 import org.jetbrains.kotlin.fir.types.ConeDefinitelyNotNullType
 import org.jetbrains.kotlin.fir.types.ConeErrorType
 import org.jetbrains.kotlin.fir.types.ConeKotlinType
 import org.jetbrains.kotlin.fir.types.ConeKotlinTypeProjection
 import org.jetbrains.kotlin.fir.types.ConeTypeParameterType
 import org.jetbrains.kotlin.fir.types.ConeTypeProjection
+import org.jetbrains.kotlin.fir.types.FirFunctionTypeRef
+import org.jetbrains.kotlin.fir.types.FirResolvedTypeRef
 import org.jetbrains.kotlin.fir.types.FirTypeProjectionWithVariance
+import org.jetbrains.kotlin.fir.types.FirTypeRef
+import org.jetbrains.kotlin.fir.types.FirUserTypeRef
+import org.jetbrains.kotlin.fir.types.abbreviatedType
 import org.jetbrains.kotlin.fir.types.classId
 import org.jetbrains.kotlin.fir.types.coneTypeOrNull
 import org.jetbrains.kotlin.fir.types.contains
@@ -101,8 +125,11 @@ import org.jetbrains.kotlin.fir.types.customAnnotations
 import org.jetbrains.kotlin.fir.types.isAny
 import org.jetbrains.kotlin.fir.types.isMarkedNullable
 import org.jetbrains.kotlin.fir.types.isNullableAny
+import org.jetbrains.kotlin.fir.types.isSubtypeOf
+import org.jetbrains.kotlin.fir.types.isUnit
 import org.jetbrains.kotlin.fir.types.lowerBoundIfFlexible
 import org.jetbrains.kotlin.fir.types.resolvedType
+import org.jetbrains.kotlin.fir.unwrapFakeOverrides
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
 import org.jetbrains.kotlin.load.kotlin.JvmPackagePartSource
 import org.jetbrains.kotlin.load.kotlin.KotlinJvmBinarySourceElement
@@ -112,8 +139,27 @@ import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.util.OperatorNameConventions
 
+/**
+ * A composable's shape. Where code off the reduced classpath leaves its applier undecided,
+ * source-only ABI generation writes the annotation the shape almost always has: [UNIT] composables
+ * (no composable-lambda parameter, returning Unit) emit UI, [VALUE] composables return a value and
+ * emit nothing, and [SCHEME] declarations have no safe default. An [UNKNOWN] declaration calls one
+ * of its parameters whose type does not resolve here, which can be a composable lambda: it has no
+ * shape to take a default from. A parameter of such a type that it only reads, as a model class,
+ * leaves its shape as it is.
+ */
+enum class ApplierShape {
+  UNIT,
+  VALUE,
+  SCHEME,
+  UNKNOWN,
+}
+
+/** The applier a [ApplierShape.UNIT] composable defaults to. */
+const val DEFAULT_UI_APPLIER: String = "androidx.compose.ui.UiComposable"
+
 /** An applier annotation the Compose backend writes on a declaration. */
-internal sealed class ComposableTargetAnnotation {
+sealed class ComposableTargetAnnotation {
   data class Target(val applier: String) : ComposableTargetAnnotation()
 
   data class OpenTarget(val index: Int) : ComposableTargetAnnotation()
@@ -150,16 +196,21 @@ internal sealed class ComposableTargetAnnotation {
  * unresolved references that block it and the import each reference resolves through, so the
  * applicability rule, the codemod and the driver can act before the compare.
  */
-internal class ComposableTargetInference(
+class ComposableTargetInference(
     private val session: FirSession,
     private val stubSourcePaths: Set<String> = emptySet(),
     /**
-     * Whether a call to an in-module generic function the backend has not annotated yet, whose
-     * scheme then comes from the call's argument types, links the lambdas passed to it with the
-     * caller. The backend does not always make that link, so [ComposeAbiEmulationStage] keeps only
-     * what holds both with and without it.
+     * Whether a call to an in-module generic function the backend infers but has not annotated yet,
+     * whose scheme then comes from the call's argument types, links the lambdas passed to it with
+     * the caller. The backend has annotated such a callee by then exactly when this compile has
+     * written its scheme (visiting in the backend's order), unless code that does not resolve here
+     * shapes that scheme: for those callees, [uncertainCallees], [ComposeAbiEmulationStage] keeps
+     * only what holds both with and without the link. A function the backend does not infer is
+     * never annotated, and the backend always links through its call.
      */
     private val linkThroughCallTypes: Boolean = true,
+    /** The in-module declarations whose scheme depends on code that does not resolve here. */
+    private val uncertainCallees: Set<FirBasedSymbol<*>> = emptySet(),
     /**
      * Lambdas that do not capture the caller's applier in this run. The backend lets a lambda whose
      * applier is still unbound when the enclosing call is inferred capture the caller's applier
@@ -171,7 +222,49 @@ internal class ComposableTargetInference(
      * them here.
      */
     private val nonCapturing: Set<FirAnonymousFunction> = emptySet(),
+    /**
+     * Visibility the caller sees beyond this classpath, for predicting what the stub compile
+     * computes from a fuller one. All three default to null, which keeps today's behavior: only
+     * code that fails to resolve here counts as hidden.
+     *
+     * - [isHiddenClass]: classes absent from the reduced classpath, consulted in [isStandInClass]
+     *   (types, and members of hidden classes through [isStandIn]).
+     * - [isHiddenCallable]: callables absent from the reduced classpath, consulted in [isStandIn]
+     *   with the symbol exactly as resolved (fake and substitution overrides reach it unwrapped).
+     * - [isUnresolvableAccess]: calls and reads that resolve here but cannot on the reduced
+     *   classpath (hidden-typed receiver or arguments), consulted before the known-call path and
+     *   routed through the existing unknown handling.
+     */
+    private val isHiddenClass: ((ClassId) -> Boolean)? = null,
+    private val isHiddenCallable: ((FirCallableSymbol<*>) -> Boolean)? = null,
+    private val isUnresolvableAccess: ((FirQualifiedAccessExpression) -> Boolean)? = null,
+    /**
+     * Whether PSI-keyed results are computed. Abi-gen needs them (the IR stage keys annotations by
+     * PSI); library compiles have no PSI (LightTree), so the rule runs symbol-keyed: the PSI-keyed
+     * map stays empty and the no-source-element record never fires.
+     */
+    private val requirePsiKeys: Boolean = true,
+    /**
+     * Declarations of the module inferred as if they declared no applier: their applier
+     * annotations, and those on the types of their composable-lambda positions, are ignored. The
+     * applicability rule recomputes declared appliers with it, to tell a stale declaration.
+     */
+    private val ignoreDeclaredAppliersOf: Set<FirBasedSymbol<*>> = emptySet(),
 ) {
+  /** The position types of [ignoreDeclaredAppliersOf], whose applier annotations are ignored. */
+  private val ignoredTypes: Set<ConeKotlinType> =
+      java.util.Collections.newSetFromMap(java.util.IdentityHashMap<ConeKotlinType, Boolean>())
+          .also { types ->
+            for (symbol in ignoreDeclaredAppliersOf) {
+              val callable = symbol as? FirCallableSymbol<*> ?: continue
+              receiverTypeOf(callable)?.let(types::add)
+              types += callable.resolvedReturnType
+              (callable as? FirFunctionSymbol<*>)?.valueParameterSymbols?.forEach {
+                types += it.resolvedReturnType
+              }
+            }
+          }
+
   /** Keyed by the declaration's PSI, which survives the FIR copies later stages make. */
   val annotations: MutableMap<PsiElement, ComposableTargetAnnotation> = LinkedHashMap()
 
@@ -180,6 +273,16 @@ internal class ComposableTargetInference(
 
   /** Declarations whose applier scheme could not be fully computed on this classpath. */
   val notComputed: MutableList<UncomputedApplier> = mutableListOf()
+
+  /**
+   * Every declaration an applier annotation was computed for, by symbol. Populated in both modes:
+   * without PSI keys this is the result the rule predicts with.
+   */
+  internal val symbolDecisions: MutableMap<FirFunctionSymbol<*>, ComposableTargetAnnotation> =
+      LinkedHashMap()
+
+  /** Declarations whose region holds code not on the classpath, decided or not. */
+  internal val reachesHiddenCode: MutableMap<FirFunctionSymbol<*>, FirFunction> = LinkedHashMap()
 
   private val fileOf = HashMap<FirBasedSymbol<*>, FirFile>()
   private val ownerMap = HashMap<Any, FirFunction>()
@@ -236,6 +339,20 @@ internal class ComposableTargetInference(
   private val enclosingReceiverTypes = ArrayDeque<ConeKotlinType>()
   private var currentOwner: FirFunction? = null
 
+  /**
+   * Depth of the non-composable lambdas being visited: their calls cannot be composable, so code
+   * that does not resolve there cannot set an applier and is not reported.
+   */
+  private var nonComposableDepth = 0
+
+  /**
+   * Depth of the calls being visited that take part in inference, as the backend's `visitCall`
+   * takes any call with composable-lambda arguments: inside a non-composable lambda (`LazyColumn {
+   * items(x) { ... } }`) such a call still links the applier of the composable around it, so the
+   * references that decide it are reported.
+   */
+  private var inferenceCallDepth = 0
+
   private val infer = ApplierInferencer(
       typeAdapter =
           object : TypeAdapter<InferenceFunction> {
@@ -276,6 +393,14 @@ internal class ComposableTargetInference(
       errorReporter = silentErrorReporter(),
   )
 
+  /**
+   * The positions of [symbol]'s applier scheme, as the backend counts them: the extension receiver,
+   * then the value parameters in declaration order, each whose type is or holds a composable
+   * lambda.
+   */
+  fun composableLambdaPositions(symbol: FirCallableSymbol<*>): List<FirBasedSymbol<*>> =
+      targetParameters(symbol).filter { isOrHasComposableLambda(it.second) }.map { it.first }
+
   fun analyze(files: List<FirFile>) {
     // The backend reads files in name-sorted order, so a callee sorts before its
     // caller exactly when its file name does: visit in the same order so calls see
@@ -291,10 +416,284 @@ internal class ComposableTargetInference(
     val decided = LinkedHashSet(trackedFunctions)
     for ((symbol, function) in declarations) if (symbol in inferredSchemes) decided += function
     for (function in decided) decide(function)
+    for (function in decided) {
+      if (function is FirAnonymousFunction || function.symbol.isLocalCallable()) continue
+      if (
+          function in unknownCalls ||
+              function in incomplete ||
+              function in tainted ||
+              function in uncertain
+      ) {
+        reachesHiddenCode[function.symbol] = function
+      }
+    }
   }
+
+  /**
+   * The annotation source-only ABI generation defaults [function] to: the UI applier for a
+   * [ApplierShape.UNIT] composable, a scheme with the UI applier at every position for a
+   * [ApplierShape.SCHEME] declaration, none (null) for a [ApplierShape.VALUE] composable. A
+   * [ApplierShape.SCHEME] declaration without a composable-lambda parameter takes the UI applier as
+   * its target, as the backend writes no scheme without a parameter position
+   * (`InferenceFunctionDeclaration.updateScheme`): its result is not written.
+   *
+   * A constructor has no applier of its own: the backend leaves its scheme's target `_`, as no call
+   * it makes takes part in inference. A constructor whose every position declares its applier gets
+   * no default, as the backend writes no scheme for it: inference cannot change it. A value
+   * parameter the declaration's code never reads keeps `_`: nothing binds it.
+   */
+  fun defaultAnnotation(function: FirFunction): ComposableTargetAnnotation? =
+      when (shapeOf(function)) {
+        ApplierShape.UNIT -> ComposableTargetAnnotation.Target(DEFAULT_UI_APPLIER)
+        ApplierShape.VALUE,
+        ApplierShape.UNKNOWN -> null
+        ApplierShape.SCHEME -> {
+          val constructor = function is FirConstructor
+          val ui = Token(DEFAULT_UI_APPLIER)
+          val symbol = function.symbol
+          val returnType = expand(symbol.resolvedReturnType)
+          val result = if (isOrHasComposableLambda(returnType)) typeScheme(returnType, ui) else null
+          val positions = targetParameters(symbol).filter { isOrHasComposableLambda(it.second) }
+          val positionTypes = positions.map { it.second }
+          val read = readParameters(function)
+          val parameters = positions.map { (parameter, type) ->
+            val unread = read != null && parameter is FirValueParameterSymbol && parameter !in read
+            parameterScheme(type, if (unread) Open(-1) else ui)
+          }
+          val target = if (constructor) Open(-1) else ui
+          when {
+            // The backend serializes a scheme only on a declaration with a composable-lambda
+            // position; on any other it writes the target alone, and nothing for `_`.
+            parameters.isEmpty() ->
+                (target as? Token)?.let { ComposableTargetAnnotation.Target(it.value) }
+            constructor &&
+                (positionTypes + listOfNotNull(returnType.takeIf { result != null })).all {
+                  declaresApplier(it)
+                } -> null
+            else ->
+                ComposableTargetAnnotation.InferredTarget(
+                    Scheme(target, parameters, result).serializeCompat(),
+                )
+          }
+        }
+      }
+
+  /**
+   * The value parameters [function]'s code reads: its body and its parameters' default values. Null
+   * when code elsewhere can read them too: a constructor's, through the class's initializers, and a
+   * bodyless member's, through the bodies that implement it.
+   */
+  private fun readParameters(function: FirFunction): Set<FirBasedSymbol<*>>? {
+    if (function is FirConstructor || function.body == null) return null
+    val read = HashSet<FirBasedSymbol<*>>()
+    val visitor =
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            if (element is FirPropertyAccessExpression) {
+              (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol?.let {
+                read += it
+              }
+            }
+            element.acceptChildren(this)
+          }
+        }
+    function.body?.accept(visitor)
+    function.valueParameters.forEach { it.defaultValue?.accept(visitor) }
+    return read
+  }
+
+  /** Whether a composable-lambda position of [type] declares its applier, on its type or SAM. */
+  private fun declaresApplier(type: ConeKotlinType): Boolean {
+    if (type in ignoredTypes) return false
+    val samAnnotations = samOwnerOf(type)?.let { annotationsOf(it) }.orEmpty()
+    return annotationTarget(expand(type).customAnnotations + samAnnotations) !== UNSPECIFIED
+  }
+
+  /**
+   * Whether the backend can annotate [callee] while it compiles this module: a declaration of the
+   * module it infers ([isInferredByBackend]). It never annotates any other.
+   */
+  private fun isAnnotatedByBackend(callee: FirCallableSymbol<*>): Boolean =
+      sourceFunctionOf(callee)?.let { isInferredByBackend(it) } == true
+
+  /**
+   * Whether this run takes the backend to have annotated [callee], which this compile has not, by
+   * the time it reaches a call to it ([linkThroughCallTypes]).
+   */
+  private fun takenAsAnnotated(callee: FirCallableSymbol<*>): Boolean =
+      !linkThroughCallTypes &&
+          isAnnotatedByBackend(callee) &&
+          sourceFunctionOf(callee)?.symbol?.let { it in uncertainCallees } == true
+
+  /** The declarations whose inference depends on code that does not resolve here. */
+  fun uncertainDeclarations(): Set<FirBasedSymbol<*>> =
+      (unknownCalls.asSequence() + incomplete + tainted + uncertain).mapTo(
+          HashSet<FirBasedSymbol<*>>(),
+      ) {
+        it.symbol
+      }
+
+  /** Whether a parameter of [type] may take a composable lambda: as an argument of unknown type. */
+  fun mayHoldComposableLambdaType(type: ConeKotlinType): Boolean = mayHoldComposableLambda(type)
+
+  /** Whether [type] is or holds a composable lambda, as the backend's inference reads types. */
+  fun isComposableRelevantType(type: ConeKotlinType): Boolean = isOrHasComposableLambda(type)
+
+  /**
+   * Whether the backend decides from the parameter's type, not from [argument]'s own, whether it
+   * infers through [argument]: a safe call, an elvis, a block, a `when` with a subject, or `null`.
+   */
+  fun isTypedByParameter(argument: FirExpression): Boolean =
+      isBlockLike(argument) || isNullLiteral(argument)
+
+  /**
+   * Whether [scheme] (as the backend serializes it) is kept by source-only ABI generation where
+   * code off the classpath leaves its declaration uncertain but complete: nothing elsewhere can
+   * bind it. Null when it does not parse.
+   */
+  fun isFixedScheme(scheme: String): Boolean? =
+      parseScheme(scheme)?.let { !it.mayBeBoundElsewhere() }
+
+  /**
+   * The shape that decides the applier source-only ABI generation defaults [function] to when code
+   * not on the classpath leaves it undecided ([ApplierShape]).
+   */
+  fun shapeOf(function: FirFunction): ApplierShape {
+    val symbol = function.symbol
+    if (callsUnresolvedParameter(function)) return ApplierShape.UNKNOWN
+    if (
+        targetParameters(symbol).any { (_, type) -> isOrHasComposableLambda(type) } ||
+            isOrHasComposableLambda(symbol.resolvedReturnType)
+    ) {
+      return ApplierShape.SCHEME
+    }
+    return if (expand(symbol.resolvedReturnType).isUnit) ApplierShape.UNIT else ApplierShape.VALUE
+  }
+
+  /**
+   * Whether the Compose backend infers [function]'s applier: a composable, or a declaration taking
+   * a composable lambda, without an explicit applier annotation or parameters too wide to infer.
+   */
+  fun isInferredByBackend(function: FirFunction): Boolean {
+    val symbol = function.symbol
+    // The backend infers only declarations with source, not a data class's generated `copy`.
+    if (
+        function.origin is FirDeclarationOrigin.Synthetic ||
+            function.source?.kind is KtFakeSourceElementKind.DataClassGeneratedMembers
+    ) {
+      return false
+    }
+    return !hasSchemeSpecified(symbol) &&
+        (isComposableFunction(function) || hasComposableParameter(symbol)) &&
+        !hasOverlyWideParameters(symbol) &&
+        !hasOpenTypeParameters(symbol)
+  }
+
+  /**
+   * The applier the backend infers for [function] when interface delegation (`by`) generated it.
+   * Its body forwards every parameter to the member it wraps, so it takes that member's declared
+   * scheme, one applier variable shared by every position the member leaves unwritten. A member
+   * that writes its own scheme passes it on through the copied annotations instead.
+   */
+  fun delegatedMemberAnnotation(function: FirFunction): ComposableTargetAnnotation? {
+    if (function.origin != FirDeclarationOrigin.Delegated) return null
+    val wrappedFunction = function.delegatedWrapperData?.wrapped as? FirFunction ?: return null
+    val wrapped = wrappedFunction.symbol
+    val symbol = function.symbol
+    if (hasSchemeSpecified(symbol) || hasSchemeSpecified(wrapped)) return null
+    if (!isComposableFunction(function) && !hasComposableParameter(symbol)) return null
+    if (hasOverlyWideParameters(symbol) || hasOpenTypeParameters(symbol)) return null
+    val scheme = declarationScheme(wrapped, Open(0))
+    if (scheme.parameters.isEmpty()) return null
+    return ComposableTargetAnnotation.InferredTarget(scheme.serializeCompat())
+  }
+
+  /**
+   * The applier the backend infers for the `ComposeDefaultImpls` wrapper of the abstract composable
+   * [function] (`ComposableDefaultParamLowering`). The wrapper's body calls [function], which the
+   * backend never infers without a body, so the wrapper takes its declared scheme, one applier
+   * variable shared by every position it leaves unwritten, with the receiver after the value
+   * parameters, as the wrapper takes them. A variable in one position only is no more than the
+   * wrapper declares itself, and the backend writes nothing then. A function that writes its own
+   * scheme passes it on through the copied annotations instead.
+   */
+  fun defaultWrapperAnnotation(function: FirFunction): ComposableTargetAnnotation? {
+    val symbol = function.symbol
+    if (hasSchemeSpecified(symbol) || !isComposableFunction(function)) return null
+    if (function.body != null) return null
+    if (hasOverlyWideParameters(symbol) || hasOpenTypeParameters(symbol)) return null
+    val scheme = declarationScheme(symbol, Open(0))
+    if (scheme.parameters.isEmpty() || scheme.unwrittenPositions() < 2) return null
+    val receivers =
+        if (receiverTypeOf(symbol)?.let { isOrHasComposableLambda(it) } == true) 1 else 0
+    val parameters = scheme.parameters.drop(receivers) + scheme.parameters.take(receivers)
+    return ComposableTargetAnnotation.InferredTarget(
+        Scheme(scheme.target, parameters, scheme.result).serializeCompat(),
+    )
+  }
+
+  /**
+   * The applier the backend infers for the `ComposeDefaultImpls` wrapper of the open composable
+   * [function], to which source-only ABI generation writes [annotation]. The backend infers the
+   * wrapper after it moves the receivers after the value parameters, and the wrapper's body passes
+   * each parameter to [function], so the wrapper takes [function]'s applier with its scheme in the
+   * wrapper's parameter order.
+   */
+  fun openDefaultWrapperAnnotation(
+      function: FirFunction,
+      annotation: ComposableTargetAnnotation,
+  ): ComposableTargetAnnotation? {
+    if (annotation !is ComposableTargetAnnotation.InferredTarget) return annotation
+    val receivers =
+        if (receiverTypeOf(function.symbol)?.let { isOrHasComposableLambda(it) } == true) 1 else 0
+    val scheme = parseScheme(annotation.scheme) ?: return null
+    val parameters = scheme.parameters.drop(receivers) + scheme.parameters.take(receivers)
+    return ComposableTargetAnnotation.InferredTarget(
+        Scheme(scheme.target, parameters, scheme.result).serializeCompat(),
+    )
+  }
+
+  /**
+   * The ABI-visible [reachesHiddenCode] declarations whose shape takes a default, with their PSI
+   * keys.
+   */
+  internal fun shapeDefaults():
+      Map<FirFunctionSymbol<*>, Pair<PsiElement?, ComposableTargetAnnotation>> =
+      reachesHiddenCode
+          .filterValues { isAbiVisible(it) && !hasSchemeSpecified(it.symbol) }
+          .mapNotNull { (symbol, function) ->
+            defaultAnnotation(function)?.let { symbol to (function.psiKey() to it) }
+          }
+          .toMap()
+
+  /**
+   * The ABI-visible declarations among [symbols] whose shape takes a default, with their PSI keys.
+   */
+  internal fun shapeDefaultsOf(
+      symbols: Collection<FirFunctionSymbol<*>>,
+  ): Map<FirFunctionSymbol<*>, Pair<PsiElement?, ComposableTargetAnnotation>> =
+      symbols
+          .mapNotNull { symbol ->
+            declarations[symbol]
+                ?.takeIf { isAbiVisible(it) && !hasSchemeSpecified(it.symbol) }
+                ?.let { function ->
+                  defaultAnnotation(function)?.let { symbol to (function.psiKey() to it) }
+                }
+          }
+          .toMap()
+
+  private fun isAbiVisible(function: FirFunction): Boolean =
+      when ((function.status as? FirResolvedDeclarationStatus)?.effectiveVisibility) {
+        EffectiveVisibility.Local,
+        EffectiveVisibility.PrivateInClass,
+        EffectiveVisibility.PrivateInFile -> false
+        else -> true
+      }
 
   private fun decide(function: FirFunction) {
     if (function is FirAnonymousFunction || function.symbol.isLocalCallable()) return
+    // The backend writes no scheme on a declaration that declares its applier.
+    if (hasSchemeSpecified(function.symbol)) return
     val key = function.psiKey()
     val name = function.displayName()
     val scheme = inferredSchemes[function.symbol]
@@ -304,6 +703,14 @@ internal class ComposableTargetInference(
             function,
             name,
             "no applier inferred; its body uses code not on the classpath",
+        )
+      } else if (function in uncertain) {
+        // Undecided only through a same-module callee or a nested lambda that uses code not on
+        // the classpath: its references are that code's.
+        recordNotComputed(
+            function,
+            name,
+            "no applier inferred; a callee in this module uses code not on the classpath",
         )
       }
       if (scheme == null) return
@@ -338,7 +745,12 @@ internal class ComposableTargetInference(
                 } else ComposableTargetAnnotation.OpenTarget(target.index)
           }
         }
+    // Decided per symbol in both modes: the library compile has no PSI, so the symbol map is
+    // what the rule predicts with there.
+    symbolDecisions[function.symbol] = annotation
+    if (!requirePsiKeys) return
     if (key == null) {
+      // Without PSI keys there is nothing to record here: the symbol map above is the result.
       // An annotation was computed but no source element can carry it: the IR stage keys
       // annotations by PSI, so without an entry this declaration would vanish silently.
       recordNotComputed(
@@ -393,6 +805,44 @@ internal class ComposableTargetInference(
           )
         }
   }
+
+  /**
+   * Symbol-keyed form of [disagreementEntries] for runs without PSI keys: declarations the runs
+   * computed differently, excluding ones already in either run's [notComputed]. Declarations are
+   * named as [notComputed] names them.
+   */
+  internal fun symbolDisagreementEntries(
+      other: ComposableTargetInference,
+  ): List<UncomputedApplier> {
+    val reported = (notComputed + other.notComputed).mapTo(HashSet()) { it.declaration }
+    return (symbolDecisions.keys + other.symbolDecisions.keys)
+        .filter { symbol -> symbolDecisions[symbol] != other.symbolDecisions[symbol] }
+        .mapNotNull { symbol ->
+          val name = symbolName(symbol) ?: return@mapNotNull null
+          if (name in reported) return@mapNotNull null
+          name to
+              ((symbolFunction(symbol)?.let { propagatedRefs[it] }.orEmpty() +
+                      other.symbolFunction(symbol)?.let { other.propagatedRefs[it] }.orEmpty())
+                  .distinct()
+                  .sortedWith(REF_ORDER))
+        }
+        .groupBy({ it.first }, { it.second })
+        .map { (name, refLists) ->
+          UncomputedApplier(
+              declaration = name,
+              reason = "inference runs disagree; applier not reliably computable on this classpath",
+              references = refLists.flatten().distinct().sortedWith(REF_ORDER),
+          )
+        }
+  }
+
+  private fun symbolFunction(symbol: FirFunctionSymbol<*>): FirFunction? = runCatching {
+    symbol.fir as? FirFunction
+  }
+      .getOrNull()
+
+  private fun symbolName(symbol: FirFunctionSymbol<*>): String? =
+      symbolFunction(symbol)?.displayName() ?: symbol.callableId?.toString()
 
   private fun propagateIncompleteness() {
     for ((nested, outer) in enclosingOwner) {
@@ -490,8 +940,12 @@ internal class ComposableTargetInference(
 
   /**
    * Records a call or read that does not resolve here. [name] is the reference as written;
-   * [receiver] the qualifier's root identifier when it has one. The import is looked up for the
-   * root identifier: the receiver when present, else the name.
+   * [receiver] the qualifier's root identifier when it has one. The import is the one the reference
+   * resolves through: the name's own explicit import (a top-level function, or an extension such as
+   * `Modifier.tagged()`), else the root identifier's (a qualifier such as `WdsTheme.colors`). A
+   * root without an explicit import (a local, a parameter, an implicit `this`) names the class of
+   * [receiverExpression]'s type the reduced classpath lacks instead: providing that class is what
+   * lets the reference resolve.
    */
   private fun recordUnknownReference(
       owner: FirFunction,
@@ -499,6 +953,7 @@ internal class ComposableTargetInference(
       name: String?,
       receiver: String?,
       kind: UnresolvedApplierReferenceKind,
+      receiverExpression: FirExpression? = null,
   ) {
     val file = fileOf[owner.symbol]
     val imports = file?.let(::importsOf).orEmpty()
@@ -506,15 +961,21 @@ internal class ComposableTargetInference(
     // When a qualified access invokes an imported extension function or property (e.g.
     // `modifier.onVisibleWithLifecycle()` or `LocalContext.current.activityOrNull`), the member
     // name's own explicit import identifies its provider rather than the receiver's root.
-    val importFqn = (if (receiver != null && name != null) imports[name] else null) ?: imports[root]
-    unknownRefs.getOrPut(owner) { LinkedHashSet() } +=
+    val importFqn =
+        imports[name]?.takeUnless { resolvesToMember(element) }
+            ?: imports[receiver]
+            ?: receiverExpression?.let { classNamedBy(owner, unwrap(it)) }
+            ?: resolvedDeclarationFqn(element)
+    recordReference(
+        owner,
         UnresolvedApplierReference(
             name = name ?: root ?: sourceTextOf(element) ?: "?",
             kind = kind,
             receiver = receiver,
             importFqn = importFqn,
             file = file?.sourceFile?.path,
-        )
+        ),
+    )
     if (element is FirQualifiedAccessExpression) {
       recordReceiverStandInTypes(owner, element)
       if (
@@ -578,14 +1039,16 @@ internal class ComposableTargetInference(
   private fun recordStandInClassId(owner: FirFunction, classId: ClassId) {
     if (!isMissingOrStandInClass(classId)) return
     val file = fileOf[owner.symbol]
-    unknownRefs.getOrPut(owner) { LinkedHashSet() } +=
+    recordReference(
+        owner,
         UnresolvedApplierReference(
             name = classId.shortClassName.asString(),
             kind = UnresolvedApplierReferenceKind.READ,
             receiver = null,
             importFqn = classId.asSingleFqName().asString(),
             file = file?.sourceFile?.path,
-        )
+        ),
+    )
   }
 
   private fun recordStandInTypeReferences(
@@ -595,19 +1058,23 @@ internal class ComposableTargetInference(
     val seen = HashSet<ClassId>()
     fun walk(t: ConeKotlinType) {
       val expanded = expand(t)
-      expanded.classId?.let { classId ->
-        if (seen.add(classId)) {
-          recordStandInClassId(owner, classId)
-          if (!classId.isLocal && !isStandInClass(classId)) {
-            val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId)
-            if (symbol is FirRegularClassSymbol) {
-              for (superType in symbol.resolvedSuperTypes) {
-                walk(superType)
+      // An error type names no class (its lookup tag is `<error>`); its type arguments still can.
+      expanded
+          .takeUnless { it is ConeErrorType }
+          ?.classId
+          ?.let { classId ->
+            if (seen.add(classId)) {
+              recordStandInClassId(owner, classId)
+              if (!classId.isLocal && !isStandInClass(classId)) {
+                val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId)
+                if (symbol is FirRegularClassSymbol) {
+                  for (superType in symbol.resolvedSuperTypes) {
+                    walk(superType)
+                  }
+                }
               }
             }
           }
-        }
-      }
       for (arg in expanded.typeArguments) {
         (arg as? ConeKotlinTypeProjection)?.type?.let(::walk)
       }
@@ -619,6 +1086,30 @@ internal class ComposableTargetInference(
       !classId.isLocal &&
           (isStandInClass(classId) ||
               session.symbolProvider.getClassLikeSymbolByClassId(classId) == null)
+
+  /**
+   * Whether [type], or a supertype of a class it names, is a class no classpath entry provides and
+   * no stand-in replaces: code off the stub classpath, found by the walk of
+   * [recordStandInTypeReferences].
+   */
+  private fun namesOffClasspathClass(type: ConeKotlinType): Boolean {
+    val seen = HashSet<ClassId>()
+    fun walk(t: ConeKotlinType): Boolean {
+      val expanded = expand(t)
+      // An error type names no class (its lookup tag is `<error>`); its type arguments still can.
+      val classId = expanded.takeUnless { it is ConeErrorType }?.classId
+      if (classId != null && seen.add(classId) && !classId.isLocal && !isStandInClass(classId)) {
+        val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId) ?: return true
+        if (symbol is FirRegularClassSymbol && symbol.resolvedSuperTypes.any { walk(it) }) {
+          return true
+        }
+      }
+      return expanded.typeArguments.any { argument ->
+        (argument as? ConeKotlinTypeProjection)?.type?.let { walk(it) } == true
+      }
+    }
+    return walk(type)
+  }
 
   /**
    * Diagnostic-only walk over a lambda skipped by [visitUnknownContext], so unresolved or stand-in
@@ -678,6 +1169,327 @@ internal class ComposableTargetInference(
           }
         },
     )
+  }
+
+  /**
+   * Whether [element] resolves in this compile to a member (not a constructor): an import of its
+   * name, such as a readable top-level function of the same name, does not provide it.
+   */
+  private fun resolvesToMember(element: FirElement): Boolean {
+    val reference =
+        (element as? FirQualifiedAccessExpression)?.calleeReference as? FirResolvedNamedReference
+            ?: return false
+    if (reference is FirResolvedErrorReference) return false
+    val symbol = reference.resolvedSymbol as? FirCallableSymbol<*> ?: return false
+    return symbol !is FirConstructorSymbol && symbol.dispatchReceiverType != null
+  }
+
+  /**
+   * The declaration [element] resolves to in this compile, by FQN: the class of a member or a
+   * constructor, else the top-level callable. Only a library compile resolves hidden code, so this
+   * names what a reference needs where it is written without an import (same package, implicit
+   * receiver).
+   */
+  private fun resolvedDeclarationFqn(element: FirElement): String? {
+    val access = element as? FirQualifiedAccessExpression ?: return null
+    val reference = access.calleeReference as? FirResolvedNamedReference ?: return null
+    if (reference is FirResolvedErrorReference) return null
+    val symbol = reference.resolvedSymbol as? FirCallableSymbol<*> ?: return null
+    if (symbol.isLocalCallable()) return null
+    val callableId = symbol.callableId ?: return null
+    val classId = callableId.classId
+    if (classId != null) return classId.takeUnless { it.isLocal }?.asSingleFqName()?.asString()
+    return callableId.asSingleFqName().asString()
+  }
+
+  /**
+   * Whether the code being visited cannot call composables: a non-composable lambda a call does not
+   * inline, or the body of a declaration that is not composable. The library compiles, so a call or
+   * read there that does not resolve here is not composable either.
+   */
+  private fun inNonComposableCode(): Boolean = nonComposableDepth > 0
+
+  private fun recordReference(owner: FirFunction, reference: UnresolvedApplierReference) {
+    if (nonComposableDepth > 0 && inferenceCallDepth == 0) return
+    unknownRefs.getOrPut(owner) { LinkedHashSet() } += reference
+  }
+
+  /** Records each class in [type] the reduced classpath lacks as a type reference of [owner]. */
+  private fun recordUnknownTypes(owner: FirFunction, type: ConeKotlinType?) {
+    if (type == null) return
+    val file = fileOf[owner.symbol]?.sourceFile?.path
+    for (classId in unknownClassesOf(type)) {
+      recordReference(
+          owner,
+          UnresolvedApplierReference(
+              name = classId.shortClassName.asString(),
+              kind = UnresolvedApplierReferenceKind.TYPE,
+              importFqn = classId.asSingleFqName().asString(),
+              file = file,
+          ),
+      )
+    }
+  }
+
+  /**
+   * Records the classes a type written in [owner]'s file names through explicit imports, for a type
+   * that does not resolve here and so names no class itself.
+   */
+  private fun recordWrittenTypes(owner: FirFunction, typeRef: FirTypeRef?) {
+    val file = fileOf[owner.symbol] ?: return
+    for ((name, fqName) in writtenTypeImports(file, typeRef)) {
+      recordReference(
+          owner,
+          UnresolvedApplierReference(
+              name = name,
+              kind = UnresolvedApplierReferenceKind.TYPE,
+              importFqn = fqName,
+              file = file.sourceFile?.path,
+          ),
+      )
+    }
+  }
+
+  /** The explicitly imported names [typeRef] is written with, with their imports. */
+  private fun writtenTypeImports(file: FirFile, typeRef: FirTypeRef?): List<Pair<String, String>> {
+    val imports = importsOf(file)
+    return writtenTypeNames(typeRef)
+        .mapNotNull { name -> imports[name]?.let { name to it } }
+        .filter { (_, fqName) -> !resolvesToRealClass(FqName(fqName)) }
+        .distinct()
+  }
+
+  /**
+   * The names a type is written with, read from FIR rather than source text (a light-tree build has
+   * no PSI): a user type's root identifier and its type arguments' names, and a function type's
+   * receiver, parameter and return types' names.
+   */
+  private fun writtenTypeNames(typeRef: FirTypeRef?): List<String> =
+      when (val written = (typeRef as? FirResolvedTypeRef)?.delegatedTypeRef ?: typeRef) {
+        is FirUserTypeRef ->
+            listOfNotNull(written.qualifier.firstOrNull()?.name?.asString()) +
+                written.qualifier.flatMap { part ->
+                  part.typeArgumentList.typeArguments.flatMap { argument ->
+                    writtenTypeNames((argument as? FirTypeProjectionWithVariance)?.typeRef)
+                  }
+                }
+        is FirFunctionTypeRef ->
+            (listOfNotNull(written.receiverTypeRef, written.returnTypeRef) +
+                    written.parameters.map { it.returnTypeRef })
+                .flatMap { writtenTypeNames(it) }
+        else -> emptyList()
+      }
+
+  /** Whether [fqName] names a class this classpath provides (any package/class split). */
+  private fun resolvesToRealClass(fqName: FqName): Boolean {
+    val segments = fqName.pathSegments()
+    for (split in segments.size - 1 downTo 0) {
+      val packageFqName = FqName.fromSegments(segments.take(split).map { it.asString() })
+      val relative = FqName.fromSegments(segments.drop(split).map { it.asString() })
+      val classId = ClassId(packageFqName, relative, isLocal = false)
+      if (session.symbolProvider.getClassLikeSymbolByClassId(classId) != null) {
+        return !isStandInClass(classId)
+      }
+    }
+    return false
+  }
+
+  /**
+   * The class [expression]'s type names that the reduced classpath lacks, as an FQN: a stand-in, a
+   * class missing from the classpath, or a class the declared type of a local or parameter names
+   * through an explicit import where the type does not resolve at all.
+   */
+  private fun classNamedBy(owner: FirFunction, expression: FirExpression): String? {
+    unknownClassesOf(expression.resolvedType).firstOrNull()?.let {
+      return it.asSingleFqName().asString()
+    }
+    if (!expression.resolvedType.hasError()) return null
+    val file = fileOf[owner.symbol] ?: return null
+    return writtenTypeImports(file, declaredTypeRefOf(expression)).firstOrNull()?.second
+  }
+
+  /** The declared type of a parameter or local [expression] reads, as written. */
+  private fun declaredTypeRefOf(expression: FirExpression): FirTypeRef? {
+    val access = unwrap(expression) as? FirPropertyAccessExpression ?: return null
+    val symbol =
+        (access.calleeReference as? FirResolvedNamedReference)
+            ?.takeUnless { it is FirResolvedErrorReference }
+            ?.resolvedSymbol ?: return null
+    return when (symbol) {
+      is FirValueParameterSymbol -> runCatching { symbol.fir.returnTypeRef }.getOrNull()
+      is FirPropertySymbol ->
+          if (symbol.isLocal) runCatching { symbol.fir.returnTypeRef }.getOrNull() else null
+      else -> null
+    }
+  }
+
+  /**
+   * The classes in [type] the reduced classpath lacks: stubsgen stand-ins, named after the import
+   * they replace, and classes a resolved signature names that no classpath entry provides.
+   */
+  private fun unknownClassesOf(type: ConeKotlinType): Set<ClassId> {
+    val found = LinkedHashSet<ClassId>()
+    fun visit(part: ConeKotlinType) {
+      // An error type names no class (its lookup tag is `<error>`).
+      if (part is ConeErrorType) return
+      val bound = part.lowerBoundIfFlexible()
+      val unwrapped = (bound as? ConeDefinitelyNotNullType)?.original ?: bound
+      unwrapped.classId?.let { classId ->
+        if (isMissingOrStandInClass(classId)) {
+          found += classId
+        }
+      }
+      for (argument in unwrapped.typeArguments) {
+        (argument as? ConeKotlinTypeProjection)?.type?.let { visit(it) }
+      }
+    }
+    visit(type)
+    return found
+  }
+
+  /**
+   * Records what blocks a call that resolves to its real callee but is inapplicable here: the
+   * classes the reduced classpath lacks in the callee's own parameter types, and in what decides
+   * the type of each argument (a lambda's result, a local's initializer, an unresolved reference
+   * the argument is built from).
+   */
+  private fun recordInapplicableCall(
+      owner: FirFunction,
+      call: FirFunctionCall,
+      candidate: FirCallableSymbol<*>,
+  ) {
+    for (type in targetParameterTypes(candidate)) recordUnknownTypes(owner, type)
+    for (argument in call.typeArguments) {
+      recordUnknownTypes(
+          owner,
+          (argument as? FirTypeProjectionWithVariance)?.typeRef?.coneTypeOrNull,
+      )
+    }
+    val seen = HashSet<FirElement>()
+    call.explicitReceiver?.let { recordBlockingRefs(owner, it, seen) }
+    for (argument in flatten(call.argumentList.arguments)) recordBlockingRefs(owner, argument, seen)
+  }
+
+  /** Records what decides [expression]'s type where that type is unknown here. */
+  private fun recordBlockingRefs(
+      owner: FirFunction,
+      expression: FirExpression,
+      seen: MutableSet<FirElement>,
+  ) {
+    val e = unwrap(expression)
+    if (!seen.add(e)) return
+    recordUnknownTypes(owner, e.resolvedType)
+    when (e) {
+      is FirAnonymousFunctionExpression -> {
+        val lambda = e.anonymousFunction
+        recordUnknownTypes(owner, lambda.returnTypeRef.coneTypeOrNull)
+        for (result in lambdaResults(lambda)) recordBlockingRefs(owner, result, seen)
+      }
+      is FirFunctionCall -> {
+        val callee = resolvedCallee(e)
+        if (callee == null || isStandIn(callee)) {
+          recordUnknownReference(
+              owner,
+              e,
+              e.calleeReference.name.asString(),
+              receiverRootOf(e),
+              UnresolvedApplierReferenceKind.CALL,
+              e.explicitReceiver ?: e.dispatchReceiver ?: e.extensionReceiver,
+          )
+        }
+        // A scope function such as `apply` takes its receiver's type.
+        receiverOf(e)?.let { recordBlockingRefs(owner, it, seen) }
+      }
+      is FirPropertyAccessExpression -> {
+        val reference = e.calleeReference
+        val symbol =
+            (reference as? FirResolvedNamedReference)
+                ?.takeUnless { it is FirResolvedErrorReference }
+                ?.resolvedSymbol
+        if (
+            symbol == null ||
+                (symbol is FirCallableSymbol<*> && !symbol.isLocalCallable() && isStandIn(symbol))
+        ) {
+          recordUnknownReference(
+              owner,
+              e,
+              (reference as? FirNamedReference)?.name?.asString(),
+              receiverRootOf(e),
+              UnresolvedApplierReferenceKind.READ,
+              e.explicitReceiver ?: e.dispatchReceiver ?: e.extensionReceiver,
+          )
+        } else {
+          if (symbol is FirPropertySymbol && symbol.isLocal) {
+            val local = runCatching { symbol.fir }.getOrNull()
+            (local?.initializer ?: local?.delegate)?.let { recordBlockingRefs(owner, it, seen) }
+          }
+          // An unknown read already names its receiver's root and import.
+          e.explicitReceiver?.let { recordBlockingRefs(owner, it, seen) }
+        }
+      }
+      is FirSmartCastExpression -> recordBlockingRefs(owner, e.originalExpression, seen)
+      is FirTypeOperatorCall ->
+          e.argumentList.arguments.firstOrNull()?.let { recordBlockingRefs(owner, it, seen) }
+      else -> {}
+    }
+  }
+
+  /** The expressions [lambda] returns: its explicit returns and its implicit last expression. */
+  private fun lambdaResults(lambda: FirAnonymousFunction): List<FirExpression> {
+    val results = ArrayList<FirExpression>()
+    lambda.body?.accept(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            if (element is FirReturnExpression && element.target.labeledElement == lambda) {
+              results += element.result
+            }
+            if (element !is FirAnonymousFunction) element.acceptChildren(this)
+          }
+        },
+    )
+    if (results.isEmpty()) {
+      (lambda.body?.statements?.lastOrNull() as? FirExpression)?.let { results += it }
+    }
+    return results
+  }
+
+  /**
+   * The callee an inapplicable call resolves to, when that is the real declaration: such a call
+   * fails on a type the reduced classpath lacks, not on the callee.
+   */
+  private fun visibleCandidateOf(call: FirFunctionCall): FirCallableSymbol<*>? {
+    val reference = call.calleeReference as? FirResolvedErrorReference ?: return null
+    val candidate = reference.resolvedSymbol as? FirCallableSymbol<*> ?: return null
+    return candidate.takeUnless { isStandIn(it) }
+  }
+
+  /**
+   * Whether [argument] is a lambda whose calls cannot be composable: passed to a non-composable
+   * function-type parameter of a non-inline callee, a `noinline` one, or one marked
+   * `@DisallowComposableCalls`.
+   */
+  fun isNonComposableLambdaArgument(
+      call: FirQualifiedAccessExpression,
+      callee: FirCallableSymbol<*>,
+      argument: FirExpression,
+  ): Boolean {
+    val lambda = (unwrap(argument) as? FirAnonymousFunctionExpression)?.anonymousFunction
+    if (lambda == null || isComposableFunction(lambda)) return false
+    val mapping = (call as? FirFunctionCall)?.resolvedArgumentMapping ?: return false
+    val parameter = mapping[argument] ?: mapping[unwrap(argument)] ?: return false
+    val type = parameter.returnTypeRef.coneTypeOrNull ?: return false
+    if (isOrHasComposableLambda(type)) return false
+    if (expand(type).customAnnotations.any { classIdOf(it) == DISALLOW_COMPOSABLE_CALLS }) {
+      return true
+    }
+    val classId = expand(type).classId ?: return false
+    val functionType =
+        isKotlinFunctionClass(classId) ||
+            (classId.packageFqName == KOTLIN_COROUTINES &&
+                classId.shortClassName.asString().startsWith("SuspendFunction"))
+    if (!functionType) return false
+    val function = runCatching { callee.fir as? FirFunction }.getOrNull() ?: return false
+    return !function.status.isInline || parameter.isNoinline
   }
 
   /** The root identifier of a call or read qualifier, e.g. `WdsTheme` for `WdsTheme.colors`. */
@@ -744,17 +1556,126 @@ internal class ComposableTargetInference(
   private inner class InferenceVisitor : FirVisitorVoid() {
     /** Enclosing public-API inline functions: their lambdas stay inline at the use site. */
     private var publicInlineDepth = 0
+    private val classes = ArrayDeque<FirRegularClass>()
 
     override fun visitElement(element: FirElement) {
       when (element) {
         is FirFunction -> handleFunctionDeclaration(element)
+        is FirRegularClass -> {
+          classes.addLast(element)
+          try {
+            element.acceptChildren(this)
+          } finally {
+            classes.removeLast()
+          }
+        }
         is FirProperty ->
-            if (element.isLocal) handleLocalVariable(element) else element.acceptChildren(this)
+            if (element.isLocal) handleLocalVariable(element)
+            else visitInitialized(element, listOfNotNull(element.initializer, element.delegate))
+        is FirAnonymousInitializer -> visitInitialized(element, listOfNotNull(element.body))
         is FirFunctionCall -> handleFunctionCall(element)
         is FirPropertyAccessExpression -> handlePropertyAccess(element)
         is FirSafeCallExpression -> handleSafeCall(element)
+        is FirVariableAssignment -> handleAssignment(element)
         else -> element.acceptChildren(this)
       }
+    }
+
+    /**
+     * A member property or an `init` block. The backend compiles [initializers] into the primary
+     * constructor: where they use one of its composable parameters, code in them decides the
+     * constructor's applier as code in its body does.
+     */
+    private fun visitInitialized(element: FirDeclaration, initializers: List<FirElement>) {
+      val constructor = constructorInitializedBy(initializers)
+      if (constructor == null) {
+        element.acceptChildren(this)
+        return
+      }
+      val visitor = this
+      element.acceptChildren(
+          object : FirVisitorVoid() {
+            override fun visitElement(child: FirElement) {
+              if (initializers.none { it === child }) return child.accept(visitor)
+              val depth = nonComposableDepth
+              val callDepth = inferenceCallDepth
+              currentOwner = constructor
+              nonComposableDepth++
+              inferenceCallDepth = 0
+              try {
+                child.accept(visitor)
+              } finally {
+                currentOwner = null
+                nonComposableDepth = depth
+                inferenceCallDepth = callDepth
+              }
+            }
+          },
+      )
+    }
+
+    /**
+     * The enclosing class's primary constructor, when [initializers] use a composable parameter.
+     */
+    private fun constructorInitializedBy(initializers: List<FirElement>): FirConstructor? {
+      if (currentOwner != null || initializers.isEmpty()) return null
+      val constructor =
+          classes.lastOrNull()?.declarations?.firstOrNull { it is FirConstructor && it.isPrimary }
+              as? FirConstructor ?: return null
+      if (constructor !in trackedFunctions) return null
+      var uses = false
+      for (initializer in initializers) {
+        initializer.accept(
+            object : FirVisitorVoid() {
+              override fun visitElement(element: FirElement) {
+                if (uses) return
+                val reference =
+                    (element as? FirQualifiedAccessExpression)?.calleeReference
+                        as? FirResolvedNamedReference
+                if (
+                    reference != null &&
+                        parameterOwners[reference.resolvedSymbol]?.first === constructor
+                ) {
+                  uses = true
+                  return
+                }
+                element.acceptChildren(this)
+              }
+            },
+        )
+      }
+      return constructor.takeIf { uses }
+    }
+
+    /**
+     * The backend sees a write through another module's setter (`state.value = content`) as a call
+     * to the setter, which takes part in inference as any call with a composable argument does: its
+     * scheme comes from the stored value's type.
+     */
+    private fun handleAssignment(assignment: FirVariableAssignment) {
+      assignment.acceptChildren(this)
+      val owner = currentOwner ?: return
+      val access = assignment.lValue as? FirQualifiedAccessExpression ?: return
+      val reference = access.calleeReference as? FirResolvedNamedReference ?: return
+      if (reference is FirResolvedErrorReference) return
+      val property =
+          (reference.resolvedSymbol as? FirPropertySymbol)?.unwrapFakeOverrides()
+              as? FirPropertySymbol ?: return
+      if (property.isLocal || property.moduleData == session.moduleData) return
+      val setter = property.setterSymbol ?: return
+      val value = assignment.rValue
+      val type = value.resolvedType
+      if (!isOrHasComposableLambda(type)) return
+      if (isStandIn(property) || isUnresolvableAccess?.invoke(access) == true) {
+        unknownCalls += owner
+        return
+      }
+      ownerMap[assignment] = owner
+      infer.visitCall(
+          AssignmentNode(assignment),
+          SetterTargetNode(assignment, setter, type),
+          listOf(resolveExpressionOrNull(value) ?: inferenceNodeOf(value)),
+      )
     }
 
     /**
@@ -786,6 +1707,18 @@ internal class ComposableTargetInference(
     }
 
     private fun handleFunctionDeclarationBody(function: FirFunction) {
+      // A composable body is a composable context again inside a non-composable lambda
+      // (`LazyColumn { item { ... } }`): its calls can set appliers, so they are reported.
+      if (nonComposableDepth == 0 || !isComposableFunction(function)) {
+        return handleFunctionBody(function)
+      }
+      val depth = nonComposableDepth
+      nonComposableDepth = 0
+      handleFunctionBody(function)
+      nonComposableDepth = depth
+    }
+
+    private fun handleFunctionBody(function: FirFunction) {
       val symbol = function.symbol
       val tracked =
           !hasSchemeNow(symbol) &&
@@ -806,10 +1739,10 @@ internal class ComposableTargetInference(
         if (hasSchemeNow(symbol)) {
           val oldUntrackedOwner = currentOwner
           currentOwner = function
-          function.acceptChildren(this)
+          visitBody(function)
           currentOwner = oldUntrackedOwner
         } else {
-          function.acceptChildren(this)
+          visitBody(function)
         }
         if (publicInline) publicInlineDepth--
         return
@@ -828,10 +1761,36 @@ internal class ComposableTargetInference(
         tainted += function
         for ((_, type) in targetParameters(symbol)) recordStandInTypeReferences(function, type)
         recordStandInTypeReferences(function, symbol.resolvedReturnType)
+        val written =
+            listOfNotNull(function.receiverParameter?.typeRef, function.returnTypeRef) +
+                function.valueParameters.map { it.returnTypeRef }
+        for (typeRef in written) {
+          if (typeRef.coneTypeOrNull?.hasError() == true) recordWrittenTypes(function, typeRef)
+        }
       }
-      function.acceptChildren(this)
+      visitBody(function)
       currentOwner = oldOwner
       if (publicInline) publicInlineDepth--
+    }
+
+    /**
+     * Visits [function]'s body. The body of a declaration that is not composable, a constructor's
+     * default values included, is code that calls no composable ([inNonComposableCode]).
+     */
+    private fun visitBody(function: FirFunction) {
+      if (function is FirAnonymousFunction || isComposableFunction(function)) {
+        function.acceptChildren(this)
+        return
+      }
+      val callDepth = inferenceCallDepth
+      nonComposableDepth++
+      inferenceCallDepth = 0
+      try {
+        function.acceptChildren(this)
+      } finally {
+        nonComposableDepth--
+        inferenceCallDepth = callDepth
+      }
     }
 
     private fun handleLocalVariable(variable: FirProperty) {
@@ -870,8 +1829,29 @@ internal class ComposableTargetInference(
         return
       }
       val callee = resolvedCallee(call)
+      if (callee != null && isUnresolvableAccess?.invoke(call) == true) {
+        // Resolves here but cannot on the reduced classpath (hidden-typed receiver or
+        // arguments): the stub compile cannot make this link.
+        handleUnknownCall(call, owner)
+        return
+      }
+      if (callee == null) {
+        val candidate = visibleCandidateOf(call)
+        if (candidate != null && isKnownValueInvoke(call, candidate)) {
+          handleInapplicableInvoke(call, candidate, owner)
+          return
+        }
+      }
       if (callee == null || isStandIn(callee)) {
         handleUnknownCall(call, owner)
+        return
+      }
+      if (
+          callee.origin == FirDeclarationOrigin.SamConstructor && isSamComposable(call.resolvedType)
+      ) {
+        // A composable `fun interface` built from a lambda is an object of its own, as Compose
+        // lowers it: no call links the lambda to the value.
+        visitCallChildren(call, emptyMap(), owner)
         return
       }
       val arguments = targetArguments(call, callee)
@@ -885,7 +1865,7 @@ internal class ComposableTargetInference(
       }
       if (callee is FirConstructorSymbol) {
         // A constructor call is not an IrCall; the backend transformer ignores it.
-        visitCallChildren(call, unknownContexts, owner)
+        visitCallChildren(call, unknownContexts, owner, callee = callee)
         return
       }
       val composableCall =
@@ -896,7 +1876,7 @@ internal class ComposableTargetInference(
         it != null && unwrap(it).resolvedType.let { t -> isOrHasComposableLambda(t) }
       }
       if ((!composableCall && !hasComposableArguments) || isExcluded(callee)) {
-        visitCallChildren(call, unknownContexts, owner)
+        visitCallChildren(call, unknownContexts, owner, callee = callee)
         return
       }
       processCall(call, callee, owner, arguments, parameterTypes, receiverOf(call))
@@ -911,29 +1891,31 @@ internal class ComposableTargetInference(
       val reference = access.calleeReference
       if (reference !is FirResolvedNamedReference || reference is FirResolvedErrorReference) {
         // An unresolved read can only constrain the applier of the code it sits in.
-        unknownCalls += owner
-        recordUnknownReference(
-            owner,
+        handleUnknownRead(
             access,
+            owner,
             (reference as? FirNamedReference)?.name?.asString(),
-            receiverRootOf(access),
-            UnresolvedApplierReferenceKind.READ,
         )
-        access.acceptChildren(this)
         return
       }
       val symbol = reference.resolvedSymbol as? FirCallableSymbol<*>
       if (symbol != null && !symbol.isLocalCallable() && isStandIn(symbol)) {
         // A stand-in's real getter may be composable.
-        unknownCalls += owner
-        recordUnknownReference(
-            owner,
+        handleUnknownRead(
             access,
+            owner,
             (reference as? FirNamedReference)?.name?.asString(),
-            receiverRootOf(access),
-            UnresolvedApplierReferenceKind.READ,
         )
-        access.acceptChildren(this)
+        return
+      }
+      if (isUnresolvableAccess?.invoke(access) == true) {
+        // Resolves here but cannot on the reduced classpath: the stub compile cannot make
+        // this link.
+        handleUnknownRead(
+            access,
+            owner,
+            (reference as? FirNamedReference)?.name?.asString(),
+        )
         return
       }
       val property = symbol as? FirPropertySymbol
@@ -960,36 +1942,60 @@ internal class ComposableTargetInference(
         parameterTypes: List<ConeKotlinType?>,
         receiver: FirExpression?,
     ) {
+      inferenceCallDepth++
+      try {
+        processCallIn(call, callee, owner, arguments, parameterTypes, receiver)
+      } finally {
+        inferenceCallDepth--
+      }
+    }
+
+    private fun processCallIn(
+        call: FirQualifiedAccessExpression,
+        callee: FirCallableSymbol<*>,
+        owner: FirFunction,
+        arguments: List<FirExpression?>,
+        parameterTypes: List<ConeKotlinType?>,
+        receiver: FirExpression?,
+    ) {
       // Arguments the backend would pass to inference, in parameter order. An argument whose
       // inclusion depends on an unresolved type makes the parameter alignment unknown.
       var alignmentUnknown = false
       val unknownContexts = HashMap<FirExpression, ConeKotlinType?>()
+      // An argument, or what the backend passes for one left at its default
+      // ([CallArgument.Default]).
       val included = ArrayList<CallArgument>()
       // Lambdas the backend hoists into singletons are read after their call site: their bodies
       // are visited after the call below, so the call still sees them unbound and they capture.
       val deferred = HashSet<FirExpression>()
       val hasReceiver = receiverTypeOf(callee) != null
-      val composableCall = call is FirFunctionCall && hasComposableAnnotation(callee)
-      val targetParams = if (composableCall) targetParameters(callee) else emptyList()
+      val defaulted =
+          if (hasComposableAnnotation(callee)) defaultedPositions(callee) else emptySet()
+      // The first defaulted position whose inclusion depends on an unresolved type: it shifts the
+      // alignment of every argument included after it.
+      var unknownDefault = Int.MAX_VALUE
+      var receiverIncluded = false
       arguments.forEachIndexed { index, argument ->
         val parameterType = parameterTypes.getOrNull(index)
         if (argument == null) {
           // ComposerParamTransformer replaces omitted default arguments on @Composable calls with
           // IrComposite(origin = DEFAULT_VALUE), which ComposableTargetAnnotationsTransformer
-          // includes when the parameter type is/has a composable lambda.
-          if (composableCall) {
-            val param = targetParams.getOrNull(index)?.first as? FirValueParameterSymbol
-            if (param != null && !param.isVararg) {
-              if (parameterType == null) {
-                alignmentUnknown = true
-              } else if (isOrHasComposableLambda(parameterType)) {
-                val defaultType =
-                    if (expand(parameterType).isMarkedNullable) null else parameterType
-                included += CallArgument.Default(call, index, defaultType)
-              } else if (parameterType.isUnknown() && mayHoldComposableLambda(parameterType)) {
-                alignmentUnknown = true
+          // includes when the parameter type is/has a composable lambda. A scheme the callee
+          // declares holds that parameter, which keeps later arguments in place; one built from the
+          // call's types ([CallTypeFunction]) holds only the arguments passed, so the later ones
+          // shift.
+          if (index !in defaulted) return@forEachIndexed
+          when {
+            parameterType == null || parameterType.isUnknown() -> {
+              unknownDefault = minOf(unknownDefault, index)
+              if (parameterType != null && mayHoldComposableLambda(parameterType)) {
                 recordStandInTypeReferences(owner, parameterType)
               }
+            }
+            isOrHasComposableLambda(parameterType) -> {
+              if (index > unknownDefault) alignmentUnknown = true
+              val defaultType = if (expand(parameterType).isMarkedNullable) null else parameterType
+              included += CallArgument.Default(call, index, defaultType)
             }
           }
           return@forEachIndexed
@@ -998,8 +2004,11 @@ internal class ComposableTargetInference(
         if (parameterType == null || parameterType.isUnknown()) {
           unknownContexts[expression] = parameterType
         }
-        when (includeArgument(expression, parameterType)) {
+        val inclusion = includeArgument(expression, parameterType)
+        if (index > unknownDefault && inclusion != false) alignmentUnknown = true
+        when (inclusion) {
           true -> {
+            if (hasReceiver && index == 0) receiverIncluded = true
             included += CallArgument.Expr(expression)
             (expression as? FirAnonymousFunctionExpression)?.let {
               if (isSingletonizable(it.anonymousFunction, callee, index, hasReceiver)) {
@@ -1014,12 +2023,13 @@ internal class ComposableTargetInference(
               recordStandInTypeReferences(owner, parameterType)
             }
             recordStandInTypeReferences(owner, expression.resolvedType)
+            recordAlignmentBlockers(owner, callee, index, expression, parameterType)
           }
         }
       }
       if (alignmentUnknown) markIncomplete(owner)
       ownerMap[call] = owner
-      visitCallChildren(call, unknownContexts, owner, deferred)
+      visitCallChildren(call, unknownContexts, owner, deferred, callee)
       if (alignmentUnknown) {
         visitDeferred(deferred)
         return
@@ -1040,22 +2050,18 @@ internal class ComposableTargetInference(
           sharedCallees.getOrPut(owner) { HashSet() } += it
         }
       }
-      val unlinked =
-          !linkThroughCallTypes &&
-              target.function is CallTypeFunction &&
-              target.referenceContainer == null &&
-              sourceFunctionOf(callee)?.let(::hasBody) == true
-      // Forwarded composable parameter references (IrGetValue) are never rewritten into
-      // ComposableLambda wrappers or hoisted singletons, so real Compose's
-      // InferenceFunctionCallType always links them.
       val linked =
-          if (unlinked)
-              included.filter { arg ->
-                val resolved =
-                    (arg as? CallArgument.Expr)?.expression?.let(::resolveExpressionOrNull)
-                resolved is ResolvedParameterNode
-              }
-          else included
+          if (
+              target.function is CallTypeFunction &&
+                  target.referenceContainer == null &&
+                  takenAsAnnotated(callee)
+          )
+              emptyList()
+          // The call to another module's `ComposeDefaultImpls` wrapper passes the receiver after
+          // the value arguments ([defaultWrapperParameters]).
+          else if (receiverIncluded && target is CallTargetNode && target.callsWrapper) {
+            included.drop(1) + included.take(1)
+          } else included
       val calleeDeclaration = (target.referenceContainer?.element as? FirFunction)
       for (argument in linked) {
         ((argument as? CallArgument.Expr)?.expression as? FirAnonymousFunctionExpression)?.let {
@@ -1080,19 +2086,95 @@ internal class ComposableTargetInference(
     }
 
     /**
+     * Whether [call] invokes a composable lambda value the inference tracks, whatever its
+     * arguments: an argument the source-only compile cannot type makes such an invoke inapplicable,
+     * but it still calls that value.
+     */
+    private fun isKnownValueInvoke(
+        call: FirFunctionCall,
+        candidate: FirCallableSymbol<*>,
+    ): Boolean {
+      if (!isInvoke(call, candidate)) return false
+      val receiver = receiverOf(call) ?: return false
+      return isComposableFunctionType(receiver.resolvedType) &&
+          resolveExpressionOrNull(receiver) != null
+    }
+
+    /**
+     * An invoke [isKnownValueInvoke] accepts links its value's applier as the backend's resolved
+     * call does. Arguments the source-only compile cannot type still hide code: a composable
+     * position they fill leaves the caller incomplete.
+     */
+    private fun handleInapplicableInvoke(
+        call: FirFunctionCall,
+        candidate: FirCallableSymbol<*>,
+        owner: FirFunction,
+    ) {
+      unknownCalls += owner
+      recordInapplicableCall(owner, call, candidate)
+      val arguments = targetArguments(call, candidate)
+      val parameterTypes = targetParameterTypes(candidate)
+      arguments.forEachIndexed { index, argument ->
+        val type = argument?.let { unwrap(it).resolvedType } ?: return@forEachIndexed
+        val parameterType = parameterTypes.getOrNull(index)
+        if (type.isUnknown() && (parameterType == null || isOrHasComposableLambda(parameterType))) {
+          markIncomplete(owner)
+        }
+      }
+      processCall(call, candidate, owner, arguments, parameterTypes, receiverOf(call))
+    }
+
+    /**
      * A call that does not resolve on this classpath, or resolves to a guessed stand-in. Its own
      * contribution is dropped; lambdas passed to it are not attributed, since whether they are
      * composable (and to which applier they bind) is unknown.
      */
     private fun handleUnknownCall(call: FirFunctionCall, owner: FirFunction) {
-      unknownCalls += owner
-      recordUnknownReference(
-          owner,
-          call,
-          call.calleeReference.name.asString(),
-          receiverRootOf(call),
-          UnresolvedApplierReferenceKind.CALL,
-      )
+      val mayBeComposable = !inNonComposableCode()
+      val takesPart = mayTakeComposableArguments(call)
+      if (takesPart) inferenceCallDepth++
+      try {
+        handleUnknownCallIn(call, owner, mayBeComposable)
+      } finally {
+        if (takesPart) inferenceCallDepth--
+      }
+    }
+
+    /**
+     * Whether an unknown call may take a composable lambda: it is passed a lambda, a value of a
+     * composable function type, or a value whose type is unknown here.
+     */
+    private fun mayTakeComposableArguments(call: FirFunctionCall): Boolean =
+        call.argumentList.arguments.any { argument ->
+          val expression = unwrap(argument)
+          expression is FirAnonymousFunctionExpression ||
+              expression.resolvedType.hasError() ||
+              isOrHasComposableLambda(expression.resolvedType)
+        }
+
+    private fun handleUnknownCallIn(
+        call: FirFunctionCall,
+        owner: FirFunction,
+        mayBeComposable: Boolean,
+    ) {
+      // Only a composable call can bind the owner's applier; what it is passed still can.
+      if (mayBeComposable) unknownCalls += owner
+      // A call to a real callee only some argument, receiver or type argument blocks (the reduced
+      // view of a library compile, or a candidate the call is inapplicable to) names those.
+      val candidate = visibleCandidateOf(call) ?: resolvedCallee(call)?.takeUnless { isStandIn(it) }
+      val recorded = unknownRefs[owner]?.size ?: 0
+      if (candidate != null) recordInapplicableCall(owner, call, candidate)
+      // A call whose blocking types name nothing is reported as the call itself.
+      if (candidate == null || (unknownRefs[owner]?.size ?: 0) == recorded) {
+        recordUnknownReference(
+            owner,
+            call,
+            call.calleeReference.name.asString(),
+            receiverRootOf(call),
+            UnresolvedApplierReferenceKind.CALL,
+            call.explicitReceiver ?: call.dispatchReceiver ?: call.extensionReceiver,
+        )
+      }
       val arguments = call.argumentList.arguments.map { unwrap(it) }
       for (expression in flatten(arguments)) {
         if (expression is FirResolvedQualifier) {
@@ -1113,7 +2195,87 @@ internal class ComposableTargetInference(
         // code: the pre-binding of arguments to it is uncertain.
         calleesWithParamIntoUnknown += paramOwnersIntoUnknown(expression)
       }
-      visitCallChildren(call, arguments.associateWith { null }, owner)
+      // A lambda the call's one inapplicable candidate takes as a non-composable function is that
+      // kind of code wherever the call resolves: the caller's own code through an inline callee,
+      // or code that cannot call composables.
+      val typed = candidateTypedLambdas(call)
+      visitCallChildren(
+          call,
+          (arguments.toSet() - typed).associateWith { null },
+          owner,
+          callee = candidate?.takeIf { typed.isNotEmpty() },
+      )
+    }
+
+    /**
+     * The lambda arguments [call]'s inapplicable candidate maps to non-composable functions, where
+     * stand-ins block the call. Where an argument the candidate does not take as it is
+     * ([candidateTakes]) has a type that is or extends a class off the stub classpath
+     * ([namesOffClasspathClass]), what the call resolves to with that class is unknown here: its
+     * lambdas stay unknown, the caller stays uncomputed, and its report names the class.
+     */
+    private fun candidateTypedLambdas(call: FirFunctionCall): Set<FirExpression> {
+      if (visibleCandidateOf(call) == null) return emptySet()
+      val mapping = call.resolvedArgumentMapping ?: return emptySet()
+      val parameters = HashMap<FirExpression, FirValueParameter>()
+      for ((argument, parameter) in mapping) {
+        parameters[argument] = parameter
+        parameters[unwrap(argument)] = parameter
+      }
+      val blocking =
+          flatten(call.argumentList.arguments).filterNot { candidateTakes(it, parameters[it]) }
+      if (blocking.any { namesOffClasspathClass(it.resolvedType) }) return emptySet()
+      val result = HashSet<FirExpression>()
+      for ((argument, parameter) in mapping) {
+        val expression = unwrap(argument)
+        val lambda = (expression as? FirAnonymousFunctionExpression)?.anonymousFunction ?: continue
+        if (isComposableFunction(lambda)) continue
+        val type = parameter.returnTypeRef.coneTypeOrNull ?: continue
+        val expanded = expand(type)
+        if (expanded.hasError() || isOrHasComposableLambda(type)) continue
+        val classId = expanded.classId ?: continue
+        val functionType =
+            isKotlinFunctionClass(classId) ||
+                (classId.packageFqName == KOTLIN_COROUTINES &&
+                    classId.shortClassName.asString().startsWith("SuspendFunction"))
+        if (functionType) result += expression
+      }
+      return result
+    }
+
+    /**
+     * Whether the inapplicable candidate takes [argument] as it is: the argument's type is a
+     * subtype of its [parameter]'s here. An argument mapped to no parameter or to a vararg one, or
+     * a type with an error in it, is never taken so.
+     */
+    private fun candidateTakes(argument: FirExpression, parameter: FirValueParameter?): Boolean {
+      if (parameter == null || parameter.isVararg) return false
+      val parameterType = parameter.returnTypeRef.coneTypeOrNull ?: return false
+      val argumentType = argument.resolvedType
+      if (argumentType.hasError() || parameterType.hasError()) return false
+      return argumentType.isSubtypeOf(parameterType, session, false)
+    }
+
+    /**
+     * A read that does not resolve here, resolves to a guessed stand-in, or resolves only through
+     * code hidden on the reduced classpath. Its contribution is dropped; the read can only
+     * constrain the applier of the code it sits in.
+     */
+    private fun handleUnknownRead(
+        access: FirPropertyAccessExpression,
+        owner: FirFunction,
+        name: String?,
+    ) {
+      if (!inNonComposableCode()) unknownCalls += owner
+      recordUnknownReference(
+          owner,
+          access,
+          name,
+          receiverRootOf(access),
+          UnresolvedApplierReferenceKind.READ,
+          access.explicitReceiver ?: access.dispatchReceiver ?: access.extensionReceiver,
+      )
+      access.acceptChildren(this)
     }
 
     /**
@@ -1153,6 +2315,7 @@ internal class ComposableTargetInference(
         unknownContexts: Map<FirExpression, ConeKotlinType?>,
         owner: FirFunction,
         deferred: Set<FirExpression> = emptySet(),
+        callee: FirCallableSymbol<*>? = null,
     ) {
       val receivers =
           listOfNotNull(call.explicitReceiver, call.dispatchReceiver, call.extensionReceiver)
@@ -1164,8 +2327,46 @@ internal class ComposableTargetInference(
         val expression = unwrap(argument)
         if (expression in unknownContexts) {
           visitUnknownContext(expression, owner, unknownContexts[expression])
-        } else if (expression !in deferred) expression.accept(this)
+        } else if (expression !in deferred) {
+          val nonComposable =
+              callee != null && isNonComposableLambdaArgument(call, callee, argument)
+          val depth = inferenceCallDepth
+          if (nonComposable) {
+            nonComposableDepth++
+            inferenceCallDepth = 0
+          }
+          expression.accept(this)
+          if (nonComposable) {
+            nonComposableDepth--
+            inferenceCallDepth = depth
+          }
+        }
       }
+    }
+
+    /**
+     * An argument whose inclusion in inference depends on a type that does not resolve here: the
+     * classes hiding it, in the parameter's type and in the argument's.
+     */
+    private fun recordAlignmentBlockers(
+        owner: FirFunction,
+        callee: FirCallableSymbol<*>,
+        index: Int,
+        expression: FirExpression,
+        parameterType: ConeKotlinType?,
+    ) {
+      recordUnknownTypes(owner, parameterType)
+      recordUnknownTypes(owner, expression.resolvedType)
+      if (parameterType?.hasError() == true) {
+        val hasReceiver = receiverTypeOf(callee) != null
+        val parameterIndex = index - (if (hasReceiver) 1 else 0)
+        val parameter =
+            if (parameterIndex < 0) sourceFunctionOf(callee)?.receiverParameter?.typeRef
+            else sourceFunctionOf(callee)?.valueParameters?.getOrNull(parameterIndex)?.returnTypeRef
+        recordWrittenTypes(owner, parameter)
+      }
+      if (expression.resolvedType.hasError())
+          recordWrittenTypes(owner, declaredTypeRefOf(expression))
     }
 
     /** Visits lambdas [visitCallChildren] skipped, with the call inferred before them. */
@@ -1218,16 +2419,19 @@ internal class ComposableTargetInference(
           object : FirVisitorVoid() {
             override fun visitElement(element: FirElement) {
               when (element) {
-                is FirAnonymousFunctionExpression -> {
-                  markIncomplete(owner)
-                  if (unknownParameterType != null) {
-                    recordStandInTypeReferences(owner, unknownParameterType)
-                  }
-                  element.anonymousFunction.receiverParameter?.typeRef?.coneTypeOrNull?.let {
-                    recordStandInTypeReferences(owner, it)
-                  }
-                  recordUnknownReferencesInSkippedSubtree(owner, element)
-                }
+                // Code that cannot call composables passes on only the composable values the
+                // lambda reads.
+                is FirAnonymousFunctionExpression ->
+                    if (!inNonComposableCode() || readsComposableValue(element)) {
+                      markIncomplete(owner)
+                      if (unknownParameterType != null) {
+                        recordStandInTypeReferences(owner, unknownParameterType)
+                      }
+                      element.anonymousFunction.receiverParameter?.typeRef?.coneTypeOrNull?.let {
+                        recordStandInTypeReferences(owner, it)
+                      }
+                      recordUnknownReferencesInSkippedSubtree(owner, element)
+                    }
                 is FirQualifiedAccessExpression,
                 is FirAnonymousObjectExpression,
                 is FirDeclaration -> element.accept(visitor)
@@ -1237,6 +2441,28 @@ internal class ComposableTargetInference(
           },
       )
     }
+  }
+
+  /** Whether [lambda] reads a value of a type that holds a composable lambda. */
+  fun readsComposableValue(lambda: FirAnonymousFunctionExpression): Boolean {
+    var found = false
+    lambda.anonymousFunction.body?.accept(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            if (found) return
+            val symbol =
+                ((element as? FirQualifiedAccessExpression)?.calleeReference
+                        as? FirResolvedNamedReference)
+                    ?.resolvedSymbol as? FirVariableSymbol<*>
+            if (symbol != null && isOrHasComposableLambda(symbol.resolvedReturnType)) {
+              found = true
+              return
+            }
+            element.acceptChildren(this)
+          }
+        },
+    )
+    return found
   }
 
   // --- Inference nodes, mirroring ComposableTargetAnnotationsTransformer -----------------------
@@ -1352,11 +2578,21 @@ internal class ComposableTargetInference(
     override val kind: NodeKind
       get() = NodeKind.Function
 
+    private val wrappedMember =
+        defaultImplsMember(callee) ?: callee.takeIf { callsLibraryDefaultImpls(it) }
+
+    val callsWrapper: Boolean
+      get() = wrappedMember != null && fileOf[wrappedMember.unwrapFakeOverrides()] == null
+
     override val function: InferenceFunction =
-        if (hasSchemeNow(callee)) DeclarationFunction(callee) else CallTypeFunction(element, callee)
+        when {
+          wrappedMember != null -> CallTypeFunction(element, wrappedMember)
+          hasSchemeNow(callee) -> DeclarationFunction(callee)
+          else -> CallTypeFunction(element, callee)
+        }
 
     override val referenceContainer: Node? =
-        if (isGenericFunction(callee)) null
+        if (wrappedMember != null || isGenericFunction(callee)) null
         else
             sourceFunctionOf(callee)
                 ?.takeIf { hasBody(it) && it.typeParameters.isEmpty() }
@@ -1385,6 +2621,11 @@ internal class ComposableTargetInference(
 
   private fun inferenceNodeOf(element: FirElement): Node {
     (element as? FirExpression)?.let(::functionTypeConversionArgument)?.let {
+      // A lambda converted to a composable `fun interface` becomes an object of its own, as
+      // Compose lowers it: its applier binds nothing where it is converted.
+      if (isSamComposable((element as FirExpression).resolvedType)) {
+        return ElementExpressionNode(element)
+      }
       return inferenceNodeOf(it)
     }
     return when (element) {
@@ -1409,7 +2650,22 @@ internal class ComposableTargetInference(
               e.argumentList.arguments.firstOrNull()?.let { resolveExpressionOrNull(it) }
             } else null
         is FirSmartCastExpression -> resolveExpressionOrNull(e.originalExpression)
+        // The backend infers through `!!` as through any generic call that returns its argument.
+        is FirCheckNotNullCall ->
+            e.argumentList.arguments.firstOrNull()?.let { resolveExpressionOrNull(it) }
         is FirCheckedSafeCallSubject -> safeCallSubjects[e]
+        // `this` of a composable extension receiver, as the backend reads its receiver parameter.
+        is FirThisReceiverExpression ->
+            e.calleeReference.boundSymbol
+                ?.let { parameterOwners[it] }
+                ?.let { (function, index) ->
+                  ResolvedParameterNode(
+                      e,
+                      DeclarationFunction(function.symbol),
+                      FunctionDeclarationNode(function),
+                      index,
+                  )
+                }
         is FirPropertyAccessExpression -> {
           val reference = e.calleeReference
           val symbol =
@@ -1464,6 +2720,52 @@ internal class ComposableTargetInference(
         other is DeclarationFunction && other.symbol == symbol
   }
 
+  /** A property write as the setter call the backend sees: it gives no value. */
+  private inner class AssignmentNode(override val element: FirVariableAssignment) : Node() {
+    override val kind: NodeKind
+      get() = NodeKind.Expression
+
+    override val function: InferenceFunction = TypeFunction(session.builtinTypes.unitType.coneType)
+  }
+
+  /** The setter a property write calls ([InferenceVisitor.handleAssignment]). */
+  private inner class SetterTargetNode(
+      private val assignment: FirVariableAssignment,
+      setter: FirCallableSymbol<*>,
+      valueType: ConeKotlinType,
+  ) : Node() {
+    override val element: Any
+      get() = assignment.lValue
+
+    override fun equals(other: Any?): Boolean = other is SetterTargetNode && super.equals(other)
+
+    override fun hashCode(): Int = super.hashCode() * 37
+
+    override val kind: NodeKind
+      get() = NodeKind.Function
+
+    override val function: InferenceFunction = SetterCallFunction(setter, valueType)
+  }
+
+  /** The scheme of a call to another module's setter, from the type of the value it stores. */
+  private inner class SetterCallFunction(
+      private val setter: FirCallableSymbol<*>,
+      private val valueType: ConeKotlinType,
+  ) : InferenceFunction() {
+    override val schemeIsUpdatable: Boolean
+      get() = false
+
+    override fun updateScheme(scheme: Scheme) {}
+
+    override fun toDeclaredScheme(defaultTarget: Item): Scheme {
+      val target =
+          annotationTarget(annotationsOf(setter)).let {
+            if (it === UNSPECIFIED) defaultTarget else it
+          }
+      return Scheme(target, listOf(typeScheme(valueType, defaultTarget)), null)
+    }
+  }
+
   /** The scheme of a call to a callee without a declared scheme, from the substituted types. */
   private inner class CallTypeFunction(
       private val call: FirQualifiedAccessExpression,
@@ -1482,30 +2784,18 @@ internal class ComposableTargetInference(
       val arguments =
           if (call is FirFunctionCall) targetArguments(call, callee)
           else listOf(call.extensionReceiver).takeIf { receiverTypeOf(callee) != null }.orEmpty()
-      val composableCall = call is FirFunctionCall && hasComposableAnnotation(callee)
-      val targetParams = if (composableCall) targetParameters(callee) else emptyList()
-      val parameterTypes = if (composableCall) targetParameterTypes(callee) else emptyList()
-      val unlinked = !linkThroughCallTypes && sourceFunctionOf(callee)?.let(::hasBody) == true
-      val parameters = arguments.mapIndexedNotNull { index, arg ->
-        if (unlinked && (arg == null || resolveExpressionOrNull(arg) !is ResolvedParameterNode)) {
-          return@mapIndexedNotNull null
-        }
-        val type =
-            if (arg != null) unwrap(arg).resolvedType
-            else if (composableCall) {
-              val param = targetParams.getOrNull(index)?.first as? FirValueParameterSymbol
-              val paramType = parameterTypes.getOrNull(index)
-              if (
-                  param != null &&
-                      !param.isVararg &&
-                      paramType != null &&
-                      !expand(paramType).isMarkedNullable
-              )
-                  paramType
-              else null
-            } else null
-        type?.takeIf { isOrHasComposableLambda(it) }?.let { typeScheme(it, defaultTarget) }
-      }
+      val parameterDefault = if (callsDefaultImpls(callee)) UNSPECIFIED else defaultTarget
+      val parameters =
+          when {
+            takenAsAnnotated(callee) -> emptyList()
+            callsLibraryDefaultImpls(callee) -> defaultWrapperParameters(callee)
+            else ->
+                arguments
+                    .filterNotNull()
+                    .map { unwrap(it).resolvedType }
+                    .filter { isOrHasComposableLambda(it) }
+                    .map { typeScheme(it, parameterDefault) }
+          }
       val callType = call.resolvedType
       val result =
           if (isOrHasComposableLambda(callType)) typeScheme(callType, defaultTarget) else null
@@ -1552,7 +2842,13 @@ internal class ComposableTargetInference(
     return Scheme(target, parameters, result)
   }
 
+  private fun Scheme.unwrittenPositions(): Int =
+      (if ((target as? Open)?.index == 0) 1 else 0) +
+          parameters.sumOf { it.unwrittenPositions() } +
+          (result?.unwrittenPositions() ?: 0)
+
   private fun parameterScheme(type: ConeKotlinType, defaultTarget: Item): Scheme {
+    if (type in ignoredTypes) return typeScheme(type, defaultTarget)
     val samAnnotations = samOwnerOf(type)?.let { annotationsOf(it) }.orEmpty()
     val target =
         annotationTarget(expand(type).customAnnotations + samAnnotations).let {
@@ -1561,25 +2857,85 @@ internal class ComposableTargetInference(
     return typeScheme(type, target)
   }
 
-  private fun typeScheme(rawType: ConeKotlinType, defaultTarget: Item): Scheme {
+  private fun typeScheme(
+      rawType: ConeKotlinType,
+      defaultTarget: Item,
+      ignoreAppliers: Boolean = rawType in ignoredTypes,
+  ): Scheme =
+      walkSchemeType(rawType) { type, parameters, result ->
+        val target =
+            (if (ignoreAppliers) UNSPECIFIED else annotationTarget(type.customAnnotations)).let {
+              if (it === UNSPECIFIED) defaultTarget else it
+            }
+        Scheme(target, parameters, result)
+      }
+
+  /**
+   * The positions [typeScheme] reads in [rawType], folded by [build]: the type as expanded, and,
+   * for a scheme function type, each of its type arguments that is or holds a composable lambda,
+   * the parameters before the result, walked the same way. [typeScheme] and [maskingOf] both walk
+   * with it, so what an ignored declaration's position type masks is what [maskingOf] reports.
+   */
+  private fun <T> walkSchemeType(
+      rawType: ConeKotlinType,
+      build: (type: ConeKotlinType, parameters: List<T>, result: T?) -> T,
+  ): T {
     val type = expand(rawType)
     val typeArguments: List<ConeTypeProjection> =
         if (isSchemeFunctionType(type)) type.typeArguments.toList() else emptyList()
-    val target =
-        annotationTarget(type.customAnnotations).let {
-          if (it === UNSPECIFIED) defaultTarget else it
-        }
 
-    fun schemeOf(argument: ConeTypeProjection): Scheme? =
+    fun valueOf(argument: ConeTypeProjection): T? =
         (argument as? ConeKotlinTypeProjection)
             ?.type
             ?.takeIf { isOrHasComposableLambda(it) }
-            ?.let { typeScheme(it, defaultTarget) }
+            ?.let { walkSchemeType(it, build) }
 
-    val parameters =
-        typeArguments.take(maxOf(0, typeArguments.size - 1)).mapNotNull { schemeOf(it) }
-    val result = typeArguments.lastOrNull()?.let { schemeOf(it) }
-    return Scheme(target, parameters, result)
+    val parameters = typeArguments.take(maxOf(0, typeArguments.size - 1)).mapNotNull { valueOf(it) }
+    val result = typeArguments.lastOrNull()?.let { valueOf(it) }
+    return build(type, parameters, result)
+  }
+
+  /**
+   * What ignoring a declaration whose position type is [type] can mask: the declaration's
+   * `ignoredTypes` entry suppresses the appliers on every position [walkSchemeType] reaches in it
+   * ([typeScheme]), and a SAM's applier ([parameterScheme], [declaresApplier]).
+   * [TypeMasking.UNCLASSIFIABLE] for a position whose type the walk does not model.
+   */
+  fun maskingOf(type: ConeKotlinType): TypeMasking {
+    var unclassifiable = false
+    val masks =
+        walkSchemeType<Boolean>(type) { position, parameters, result ->
+          if (
+              position.hasError() ||
+                  (position !is ConeClassLikeType && position !is ConeTypeParameterType)
+          ) {
+            unclassifiable = true
+          }
+          annotationTarget(position.customAnnotations) !== UNSPECIFIED ||
+              parameters.any { it } ||
+              result == true
+        }
+    val samMasks =
+        samOwnerOf(type)?.let {
+          annotationTarget(it.resolvedAnnotationsWithArguments) !== UNSPECIFIED
+        } == true
+    return when {
+      unclassifiable -> TypeMasking.UNCLASSIFIABLE
+      masks || samMasks -> TypeMasking.APPLIERS
+      else -> TypeMasking.NOTHING
+    }
+  }
+
+  /**
+   * [type]'s scheme as a parameter position reads it, its appliers read or, as for an ignored
+   * declaration's position type, ignored ([ignored]), under a default target no annotation names:
+   * what [maskingOf] predicts the difference of.
+   */
+  fun positionScheme(type: ConeKotlinType, ignored: Boolean): String {
+    val default = Token("<default>")
+    return (if (ignored) typeScheme(type, default, ignoreAppliers = true)
+        else parameterScheme(type, default))
+        .serializeCompat()
   }
 
   private fun annotationTarget(annotations: List<FirAnnotation>): Item =
@@ -1678,7 +3034,8 @@ internal class ComposableTargetInference(
             isTargetMarked(it)
       }
 
-  private fun isComposableFunction(function: FirFunction): Boolean =
+  /** Whether [function] is composable: annotated, or a lambda of a composable function type. */
+  fun isComposableFunction(function: FirFunction): Boolean =
       hasComposableAnnotation(function.symbol) ||
           (function is FirAnonymousFunction &&
               function.typeRef.coneTypeOrNull?.let { isComposableFunctionType(it) } == true)
@@ -1696,6 +3053,8 @@ internal class ComposableTargetInference(
           override fun visitElement(element: FirElement) {
             when (element) {
               is FirValueParameter -> declared += element.symbol
+              // The lambda's own extension receiver, which `this` binds to.
+              is FirReceiverParameter -> declared += element.symbol
               is FirProperty -> declared += element.symbol
               is FirFunction -> declared += element.symbol
               is FirClass -> declared += element.symbol
@@ -1762,6 +3121,40 @@ internal class ComposableTargetInference(
         bound is ConeTypeParameterType ||
             (bound is ConeDefinitelyNotNullType && bound.original is ConeTypeParameterType)
       }
+
+  /**
+   * Whether [function]'s code calls one of its value parameters whose type does not resolve here,
+   * as `body()` does: the parameter can then be a composable lambda the declaration's scheme lacks.
+   */
+  private fun callsUnresolvedParameter(function: FirFunction): Boolean {
+    val unresolved =
+        function.valueParameters
+            .filter { it.returnTypeRef.coneTypeOrNull?.hasError() == true }
+            .map { it.symbol }
+            .toSet()
+    if (unresolved.isEmpty()) return false
+    val names = unresolved.map { it.name }.toSet()
+    var calls = false
+    function.body?.accept(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            if (calls) return
+            if (element is FirFunctionCall) {
+              val receiver =
+                  element.explicitReceiver?.let { unwrap(it) } as? FirPropertyAccessExpression
+              val receiverSymbol =
+                  (receiver?.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol
+              if (receiverSymbol in unresolved || element.calleeReference.name in names) {
+                calls = true
+                return
+              }
+            }
+            element.acceptChildren(this)
+          }
+        },
+    )
+    return calls
+  }
 
   private fun signatureHasErrors(symbol: FirCallableSymbol<*>): Boolean =
       symbol.resolvedReturnType.hasError() ||
@@ -1836,6 +3229,14 @@ internal class ComposableTargetInference(
       expression is FirLiteralExpression && expression.value == null
 
   private fun isOrHasComposableLambda(rawType: ConeKotlinType): Boolean {
+    // A stand-in, or a type alias the classpath lacks, holds nothing the backend could see here.
+    if (
+        listOfNotNull(rawType.abbreviatedType, rawType).any { part ->
+          part.classId?.let { isStandInClass(it) } == true
+        }
+    ) {
+      return false
+    }
     val type = expand(rawType)
     return isComposableLambda(type) ||
         isSamComposable(type) ||
@@ -1926,6 +3327,19 @@ internal class ComposableTargetInference(
   private fun targetParameterTypes(symbol: FirCallableSymbol<*>): List<ConeKotlinType?> =
       targetParameters(symbol).map { it.second }
 
+  /**
+   * The positions of [callee]'s value parameters with a default value in [targetArguments]'s order,
+   * the vararg excluded: a call leaves them out only to pass that value.
+   */
+  private fun defaultedPositions(callee: FirCallableSymbol<*>): Set<Int> {
+    val function = callee as? FirFunctionSymbol<*> ?: return emptySet()
+    val offset = if (receiverTypeOf(callee) != null) 1 else 0
+    return function.valueParameterSymbols
+        .withIndex()
+        .filter { (_, parameter) -> parameter.hasDefaultValue && !parameter.isVararg }
+        .mapTo(HashSet()) { it.index + offset }
+  }
+
   /** Extension receiver followed by one argument per value parameter (null when defaulted). */
   private fun targetArguments(
       call: FirFunctionCall,
@@ -1964,8 +3378,86 @@ internal class ComposableTargetInference(
     return symbol.fir as? FirFunction
   }
 
+  /**
+   * Whether a call to [callee] goes through the static wrapper the backend generates in
+   * `ComposeDefaultImpls` for an open, abstract or interface composable with default values. The
+   * backend infers that wrapper's composable parameters independently of its applier, as for a
+   * function with a body.
+   */
+  private fun callsDefaultImpls(callee: FirCallableSymbol<*>): Boolean {
+    val function = callee.unwrapFakeOverrides() as? FirNamedFunctionSymbol ?: return false
+    val status = function.resolvedStatus
+    return hasComposableAnnotation(function) &&
+        !status.isExpect &&
+        !status.isOverride &&
+        (status.modality == Modality.OPEN || status.modality == Modality.ABSTRACT) &&
+        function.dispatchReceiverType != null &&
+        function.valueParameterSymbols.any { it.hasDefaultValue }
+  }
+
+  /**
+   * Whether a call to [callee] goes through the `ComposeDefaultImpls` wrapper of another module's
+   * member.
+   */
+  private fun callsLibraryDefaultImpls(callee: FirCallableSymbol<*>): Boolean =
+      fileOf[callee.unwrapFakeOverrides()] == null && callsDefaultImpls(callee)
+
+  /**
+   * The parameter positions of the `ComposeDefaultImpls` wrapper the backend builds for another
+   * module's [member] (`ComposableDefaultParamLowering.makeDefaultParameterWrapper`): its value
+   * parameters, then its extension receiver. The wrapper has a body, so a position its type leaves
+   * unwritten binds nothing. It copies the member's annotations, and the backend reads a scheme
+   * written there against the wrapper's parameters in their order.
+   */
+  private fun defaultWrapperParameters(member: FirCallableSymbol<*>): List<Scheme> {
+    declaredInferredScheme(member.unwrapFakeOverrides())?.let {
+      return it.parameters
+    }
+    val types = targetParameterTypes(member).filterNotNull()
+    val receivers = if (receiverTypeOf(member) != null) 1 else 0
+    return (types.drop(receivers) + types.take(receivers))
+        .filter { isOrHasComposableLambda(it) }
+        .map { parameterScheme(it, UNSPECIFIED) }
+  }
+
+  /**
+   * The member of another module that [callee], an override, overrides and whose
+   * `ComposeDefaultImpls` wrapper a call to [callee] goes through ([callsDefaultImpls]): the
+   * backend infers the call as one to that member, not to the override. A function read from a jar
+   * carries no `override` status, so its owner's scope decides what it overrides.
+   */
+  @OptIn(ScopeFunctionRequiresPrewarm::class)
+  private fun defaultImplsMember(callee: FirCallableSymbol<*>): FirNamedFunctionSymbol? {
+    val override = callee.unwrapFakeOverrides() as? FirNamedFunctionSymbol ?: return null
+    if (!hasComposableAnnotation(override)) return null
+    val owner = override.dispatchReceiverType?.toRegularClassSymbol(session) ?: return null
+    val scope =
+        owner.unsubstitutedScope(
+            session,
+            ScopeSession(),
+            withForcedTypeCalculator = false,
+            memberRequiredPhase = null,
+        )
+    scope.processFunctionsByName(override.name) {}
+    var found: FirNamedFunctionSymbol? = null
+    scope.processOverriddenFunctions(override) { overridden ->
+      if (fileOf[overridden] == null && callsDefaultImpls(overridden)) {
+        found = overridden
+        ProcessorAction.STOP
+      } else {
+        ProcessorAction.NEXT
+      }
+    }
+    return found
+  }
+
+  /**
+   * Whether the backend sees [function] with a body. A constructor always has one there, with the
+   * class's initializers in the primary constructor's, so its composable parameters are as
+   * independent as a function body's.
+   */
   private fun hasBody(function: FirFunction): Boolean =
-      function.body != null || function is FirDefaultPropertyAccessor
+      function.body != null || function is FirDefaultPropertyAccessor || function is FirConstructor
 
   /**
    * A declaration stubsgen fabricated for a missing dependency, or a member of such a class: its
@@ -1974,6 +3466,8 @@ internal class ComposableTargetInference(
    */
   private fun isStandIn(symbol: FirCallableSymbol<*>): Boolean {
     if (fileOf[symbol] != null) return false
+    // A callable the caller knows is hidden counts as a stand-in as resolved.
+    if (isHiddenCallable?.invoke(symbol) == true) return true
     symbol.callableId?.classId?.let { if (isStandInClass(it)) return true }
     session.firProvider.getFirCallableContainerFile(symbol)?.sourceFile?.path?.let {
       return it in stubSourcePaths
@@ -1993,6 +3487,9 @@ internal class ComposableTargetInference(
       standInClasses.getOrPut(classId) {
         // Local classes are declared in this module's own sources.
         if (classId.isLocal) return@getOrPut false
+        // A class the caller knows is hidden on the reduced classpath counts as a stand-in even
+        // where it resolves here.
+        if (isHiddenClass?.invoke(classId) == true) return@getOrPut true
         val symbol =
             session.symbolProvider.getClassLikeSymbolByClassId(classId) ?: return@getOrPut false
         session.firProvider.getFirClassifierContainerFileIfAny(classId)?.sourceFile?.path?.let {
@@ -2018,7 +3515,19 @@ internal class ComposableTargetInference(
       (this as? FirCallableSymbol<*>)?.let { it.isLocal || it.callableId?.isLocal == true } == true
 
   private fun annotationsOf(symbol: FirBasedSymbol<*>): List<FirAnnotation> =
-      symbol.resolvedAnnotationsWithArguments
+      if (symbol in ignoreDeclaredAppliersOf) {
+        symbol.resolvedAnnotationsWithArguments.filterNot { isApplierAnnotation(it) }
+      } else {
+        symbol.resolvedAnnotationsWithArguments
+      }
+
+  private fun isApplierAnnotation(annotation: FirAnnotation): Boolean {
+    val classId = classIdOf(annotation)
+    return classId == COMPOSABLE_TARGET ||
+        classId == COMPOSABLE_OPEN_TARGET ||
+        classId == COMPOSABLE_INFERRED_TARGET ||
+        isTargetMarked(annotation)
+  }
 
   private fun hasComposableAnnotation(symbol: FirBasedSymbol<*>): Boolean =
       annotationsOf(symbol).any { classIdOf(it) == COMPOSABLE }
@@ -2077,6 +3586,8 @@ internal class ComposableTargetInference(
     val COMPOSABLE_OPEN_TARGET = ClassId(RUNTIME, Name.identifier("ComposableOpenTarget"))
     val COMPOSABLE_INFERRED_TARGET = ClassId(RUNTIME, Name.identifier("ComposableInferredTarget"))
     val COMPOSABLE_TARGET_MARKER = ClassId(RUNTIME, Name.identifier("ComposableTargetMarker"))
+    val DISALLOW_COMPOSABLE_CALLS = ClassId(RUNTIME, Name.identifier("DisallowComposableCalls"))
+    val KOTLIN_COROUTINES = FqName("kotlin.coroutines")
     val COMPOSER = ClassId(RUNTIME, Name.identifier("Composer"))
     val COMPOSABLE_LAMBDA_TYPE = ClassId(INTERNAL, Name.identifier("ComposableLambda"))
     val CURRENT_COMPOSER = CallableId(RUNTIME, Name.identifier("currentComposer"))
@@ -2112,4 +3623,157 @@ internal class ComposableTargetInference(
         classId.packageFqName == INTERNAL &&
             classId.shortClassName.asString().startsWith("KComposableFunction")
   }
+}
+
+/**
+ * One declaration's outcome per inference run: what each pass computed, and what holds when both
+ * agree. A null side was not computed there (recorded in [DecidedAppliers.notComputed]).
+ */
+data class SymbolDecision(
+    val linked: ComposableTargetAnnotation?,
+    val unlinked: ComposableTargetAnnotation?,
+    val decided: ComposableTargetAnnotation?,
+)
+
+/**
+ * What the two applier-inference runs hold for a module: the annotations abi-gen writes keyed by
+ * PSI ([annotations], empty without PSI keys), every declaration's per-run and agreed outcome keyed
+ * by symbol ([symbols], populated in both modes), and the declarations left without the annotation
+ * they may need ([notComputed]).
+ */
+data class DecidedAppliers(
+    val annotations: Map<PsiElement, ComposableTargetAnnotation>,
+    val symbols: Map<FirFunctionSymbol<*>, SymbolDecision>,
+    val notComputed: List<UncomputedApplier>,
+)
+
+/**
+ * Runs the two applier-inference passes exactly as abi-gen does and returns what both agree on, so
+ * the applicability rule predicts precisely what abi-gen emits.
+ *
+ * [session] is the module's FIR session, [files] its FIR files, [stubPaths] the paths of stubsgen
+ * stub files among the sources. The visibility hooks ([isHiddenClass], [isHiddenCallable],
+ * [isUnresolvableAccess]) mark code the fuller classpath sees but the reduced one does not; all
+ * default to null (abi-gen's behavior). [requirePsiKeys] selects abi-gen mode (PSI-keyed
+ * annotations plus the no-source-element record); without it only the symbol-keyed results are
+ * computed (library compiles have no PSI).
+ *
+ * Throws like the passes do; callers that must not fail (abi-gen) catch and record instead.
+ */
+/**
+ * The positions of [symbol]'s applier scheme
+ * ([ComposableTargetInference.composableLambdaPositions]), for tools that name a scheme's positions
+ * in source.
+ */
+fun composableLambdaPositions(
+    session: FirSession,
+    symbol: FirCallableSymbol<*>,
+): List<FirBasedSymbol<*>> =
+    if (!COMPOSE_APPLIER_INFERENCE_SUPPORTED) emptyList()
+    else
+        ComposableTargetInference(session, requirePsiKeys = false).composableLambdaPositions(symbol)
+
+/** What ignoring a declaration can mask through one of its position types. */
+enum class TypeMasking {
+  /** Nothing: no position of the type carries an applier. */
+  NOTHING,
+
+  /** Appliers on positions of the type or of its SAM. */
+  APPLIERS,
+
+  /** Unknown: a position's type is one the walk does not model. */
+  UNCLASSIFIABLE,
+}
+
+/**
+ * What ignoring a declaration's appliers masks through each of its position types, in [session]
+ * ([ComposableTargetInference.maskingOf]), with the walk the inference reads them by.
+ */
+fun typeMasking(session: FirSession): (ConeKotlinType) -> TypeMasking {
+  if (!COMPOSE_APPLIER_INFERENCE_SUPPORTED) return { TypeMasking.UNCLASSIFIABLE }
+  val inference = ComposableTargetInference(session, requirePsiKeys = false)
+  return inference::maskingOf
+}
+
+/** [ComposableTargetInference.positionScheme] in [session], for tests of [typeMasking]. */
+fun positionScheme(session: FirSession, type: ConeKotlinType, ignored: Boolean): String =
+    ComposableTargetInference(session, requirePsiKeys = false).positionScheme(type, ignored)
+
+fun decideAppliers(
+    session: FirSession,
+    files: List<FirFile>,
+    stubPaths: Set<String> = emptySet(),
+    isHiddenClass: ((ClassId) -> Boolean)? = null,
+    isHiddenCallable: ((FirCallableSymbol<*>) -> Boolean)? = null,
+    isUnresolvableAccess: ((FirQualifiedAccessExpression) -> Boolean)? = null,
+    requirePsiKeys: Boolean = true,
+    shapeDefaults: Boolean = false,
+    ignoreDeclaredAppliersOf: Set<FirBasedSymbol<*>> = emptySet(),
+): DecidedAppliers {
+  if (!COMPOSE_APPLIER_INFERENCE_SUPPORTED) {
+    return DecidedAppliers(emptyMap(), emptyMap(), emptyList())
+  }
+  // The backend makes some links only depending on what it has inferred so far, which can
+  // depend on code that does not resolve here. One run makes every such link, the other
+  // none; an annotation is written only when both agree.
+  val linked = ComposableTargetInference(
+      session,
+      stubPaths,
+      isHiddenClass = isHiddenClass,
+      isHiddenCallable = isHiddenCallable,
+      isUnresolvableAccess = isUnresolvableAccess,
+      requirePsiKeys = requirePsiKeys,
+      ignoreDeclaredAppliersOf = ignoreDeclaredAppliersOf,
+  )
+      .also { it.analyze(files) }
+  val unlinked = ComposableTargetInference(
+      session,
+      stubPaths,
+      linkThroughCallTypes = false,
+      uncertainCallees = linked.uncertainDeclarations(),
+      nonCapturing = linked.captureUncertainLambdas(),
+      isHiddenClass = isHiddenClass,
+      isHiddenCallable = isHiddenCallable,
+      isUnresolvableAccess = isUnresolvableAccess,
+      requirePsiKeys = requirePsiKeys,
+      ignoreDeclaredAppliersOf = ignoreDeclaredAppliersOf,
+  )
+      .also { it.analyze(files) }
+  val decided =
+      linked.annotations.filter { (key, annotation) ->
+        unlinked.annotations[key] == annotation
+      }
+  val agreed =
+      linked.symbolDecisions.filter { (symbol, annotation) ->
+        unlinked.symbolDecisions[symbol] == annotation
+      }
+  // Declarations the runs do not agree on take their shape's default: the runs differ only where
+  // code off the classpath is involved, in the declaration's region or in a callee of the module.
+  val disagreed =
+      (linked.symbolDecisions.keys + unlinked.symbolDecisions.keys).filterTo(HashSet()) { symbol ->
+        linked.symbolDecisions[symbol] != unlinked.symbolDecisions[symbol]
+      }
+  val defaults =
+      if (!shapeDefaults) emptyMap()
+      else
+          (unlinked.shapeDefaults() + linked.shapeDefaults() + linked.shapeDefaultsOf(disagreed))
+              .filterKeys { it !in agreed }
+  val symbols =
+      (linked.symbolDecisions.keys + unlinked.symbolDecisions.keys + defaults.keys).associateWith {
+          symbol ->
+        SymbolDecision(
+            linked = linked.symbolDecisions[symbol],
+            unlinked = unlinked.symbolDecisions[symbol],
+            decided = agreed[symbol] ?: defaults[symbol]?.second,
+        )
+      }
+  // Whatever the runs agree to emit, the declarations neither could compute are recorded
+  // for the applicability rule, the codemod and the driver.
+  val notComputed =
+      (linked.notComputed + unlinked.notComputed).distinct() +
+          if (requirePsiKeys) linked.disagreementEntries(unlinked)
+          else linked.symbolDisagreementEntries(unlinked)
+  val withDefaults =
+      decided + defaults.values.mapNotNull { (key, annotation) -> key?.let { it to annotation } }
+  return DecidedAppliers(withDefaults, symbols, notComputed)
 }

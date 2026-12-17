@@ -74,6 +74,17 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         false,
     )
 
+    val COMPOSE_SHAPE_DEFAULTS_OPTION: CliOption = CliOption(
+        "composeShapeDefaults",
+        "<boolean>",
+        "Write its shape's default applier on each ABI-visible composable whose applier code off " +
+            "the classpath leaves undecided; without it, such a composable carries no applier " +
+            "annotation. Default is false. Pass it only where the applicability rule " +
+            "composable-applier-parity runs: that rule fails a library whose default differs " +
+            "from the applier the Compose compiler writes.",
+        false,
+    )
+
     val AST_PACKAGE_NAMES_OPTION: CliOption = CliOption(
         "astPackageNames",
         "<boolean>",
@@ -167,6 +178,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         ENABLE_MIXED_COMPILATION,
         DEBUG_OUTPUT_OPTION,
         ENABLE_COMPOSE_ABI_EMULATION_OPTION,
+        COMPOSE_SHAPE_DEFAULTS_OPTION,
         AST_PACKAGE_NAMES_OPTION,
         ABI_VALIDATION_MODE_OPTION,
         SHALLOW_CLASS_USAGE_OPTION,
@@ -196,6 +208,8 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
               K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION,
               value == "true",
           )
+      COMPOSE_SHAPE_DEFAULTS_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.COMPOSE_SHAPE_DEFAULTS, value == "true")
       AST_PACKAGE_NAMES_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.AST_PACKAGE_NAMES, value != "false")
       ABI_VALIDATION_MODE_OPTION ->

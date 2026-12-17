@@ -23,7 +23,7 @@ import org.jetbrains.kotlin.fir.expressions.FirFunctionTypeConversionExpression
  * `@ComposableInferredTargetConstraints`) that the emulation does not model, so it writes no
  * applier annotations here rather than ones that may differ from the library's.
  */
-internal const val COMPOSE_APPLIER_INFERENCE_SUPPORTED = false
+const val COMPOSE_APPLIER_INFERENCE_SUPPORTED = false
 
 /** The expression a function-type conversion wraps. */
 internal fun functionTypeConversionArgument(expression: FirExpression): FirExpression? =

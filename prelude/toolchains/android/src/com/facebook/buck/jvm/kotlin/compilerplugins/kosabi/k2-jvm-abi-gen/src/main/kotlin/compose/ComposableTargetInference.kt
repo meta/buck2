@@ -2648,16 +2648,7 @@ class ComposableTargetInference(
         is FirCheckedSafeCallSubject -> safeCallSubjects[e]
         // `this` of a composable extension receiver, as the backend reads its receiver parameter.
         is FirThisReceiverExpression ->
-            e.calleeReference.boundSymbol
-                ?.let { parameterOwners[it] }
-                ?.let { (function, index) ->
-                  ResolvedParameterNode(
-                      e,
-                      DeclarationFunction(function.symbol),
-                      FunctionDeclarationNode(function),
-                      index,
-                  )
-                }
+            e.calleeReference.boundSymbol?.let { parameterReference(e, it) }
         is FirPropertyAccessExpression -> {
           val reference = e.calleeReference
           val symbol =
@@ -2665,20 +2656,23 @@ class ComposableTargetInference(
                   ?.takeUnless { it is FirResolvedErrorReference }
                   ?.resolvedSymbol
           when (symbol) {
-            is FirValueParameterSymbol ->
-                parameterOwners[symbol]?.let { (function, index) ->
-                  ResolvedParameterNode(
-                      e,
-                      DeclarationFunction(function.symbol),
-                      FunctionDeclarationNode(function),
-                      index,
-                  )
-                }
+            is FirValueParameterSymbol -> parameterReference(e, symbol)
             is FirPropertySymbol -> variableDeclarations[symbol]
             else -> null
           }
         }
         else -> null
+      }
+
+  /** A read of [parameter], when it is a composable-lambda position of a declaration inferred. */
+  private fun parameterReference(expression: FirExpression, parameter: FirBasedSymbol<*>): Node? =
+      parameterOwners[parameter]?.let { (function, index) ->
+        ResolvedParameterNode(
+            expression,
+            DeclarationFunction(function.symbol),
+            FunctionDeclarationNode(function),
+            index,
+        )
       }
 
   // --- Scheme construction -------------------------------------------------------------------
@@ -3306,7 +3300,7 @@ class ComposableTargetInference(
     for (parameter in contextParametersOf(symbol)) result +=
         parameter to parameter.resolvedReturnType
     receiverTypeOf(symbol)?.let { receiver ->
-      result += (symbol.receiverParameterSymbol ?: symbol) to receiver
+      result += (receiverOwnerOf(symbol).receiverParameterSymbol ?: symbol) to receiver
     }
     if (symbol is FirFunctionSymbol<*>) {
       for (parameter in symbol.valueParameterSymbols) result +=
@@ -3315,10 +3309,12 @@ class ComposableTargetInference(
     return result
   }
 
-  /** An accessor's extension receiver belongs to its property. */
+  /** An accessor's extension receiver belongs to its property: `this` in its body binds to it. */
+  private fun receiverOwnerOf(symbol: FirCallableSymbol<*>): FirCallableSymbol<*> =
+      if (symbol is FirPropertyAccessorSymbol) symbol.propertySymbol else symbol
+
   private fun receiverTypeOf(symbol: FirCallableSymbol<*>): ConeKotlinType? =
-      if (symbol is FirPropertyAccessorSymbol) symbol.propertySymbol.resolvedReceiverType
-      else symbol.resolvedReceiverType
+      receiverOwnerOf(symbol).resolvedReceiverType
 
   /** An accessor's context parameters belong to its property. */
   private fun contextParametersOf(symbol: FirCallableSymbol<*>): List<FirValueParameterSymbol> =

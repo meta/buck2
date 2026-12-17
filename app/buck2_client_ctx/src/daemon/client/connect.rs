@@ -1469,6 +1469,29 @@ fn refuse_stopping_unreachable_parent(
     .into())
 }
 
+#[derive(Clone, Copy)]
+enum ColdStartupPhase {
+    CleanDaemonDir,
+    WaitForOutputs,
+    LaunchDaemon,
+    ConnectChannel,
+    AwaitStatus,
+    FinishConnection,
+}
+
+impl ColdStartupPhase {
+    fn invocation_tag(self) -> &'static str {
+        match self {
+            Self::CleanDaemonDir => "cold-start-timeout:clean-daemon-dir",
+            Self::WaitForOutputs => "cold-start-timeout:wait-for-outputs",
+            Self::LaunchDaemon => "cold-start-timeout:launch-daemon",
+            Self::ConnectChannel => "cold-start-timeout:connect-channel",
+            Self::AwaitStatus => "cold-start-timeout:await-status",
+            Self::FinishConnection => "cold-start-timeout:finish-connection",
+        }
+    }
+}
+
 async fn establish_connection(
     paths: &InvocationPaths,
     options: &BuckdConnectDaemonOptions,
@@ -1478,12 +1501,29 @@ async fn establish_connection(
     // If it does, better print something to the user instead of hanging quietly forever.
     let timeout = buckd_startup_init_timeout()?;
     let deadline = StartupDeadline::duration_from_now(timeout)?;
-    deadline
+    let mut cold_startup_phase = None;
+    let result = deadline
         .down(
             "establishing connection to Buck daemon or start a daemon",
-            |timeout| establish_connection_inner(paths, options, timeout, events_ctx),
+            |timeout| {
+                establish_connection_inner(
+                    paths,
+                    options,
+                    timeout,
+                    events_ctx,
+                    &mut cold_startup_phase,
+                )
+            },
         )
-        .await
+        .await;
+    // Read the phase after the timed future is dropped, including on the outer timeout.
+    if let (Err(error), Some(phase)) = (&result, cold_startup_phase)
+        && error.has_tag(ErrorTag::ClientStartupTimeout)
+        && let Some(recorder) = events_ctx.recorder.as_mut()
+    {
+        recorder.record_client_tag(phase.invocation_tag());
+    }
+    result
 }
 
 fn explain_failed_to_connect_reason(reason: buck2_data::DaemonWasStartedReason) -> &'static str {
@@ -1513,6 +1553,7 @@ async fn establish_connection_inner(
     options: &BuckdConnectDaemonOptions,
     deadline: StartupDeadline,
     events_ctx: &mut EventsCtx,
+    cold_startup_phase: &mut Option<ColdStartupPhase>,
 ) -> buck2_error::Result<BootstrapBuckdClient> {
     let constraints = &options.constraints;
     let daemon_dir = paths.daemon_dir()?;
@@ -1769,11 +1810,11 @@ async fn establish_connection_inner(
                 start_new_buckd_and_connect(
                     deadline,
                     &lifecycle_lock,
-                    paths,
                     options,
                     events_ctx,
                     daemon_was_started_reason,
                     unstopped_daemon,
+                    cold_startup_phase,
                 )
             },
         )
@@ -1783,21 +1824,24 @@ async fn establish_connection_inner(
 async fn start_new_buckd_and_connect(
     deadline: StartupDeadline,
     lifecycle_lock: &BuckdLifecycle<'_>,
-    paths: &InvocationPaths,
     options: &BuckdConnectDaemonOptions,
     events_ctx: &mut EventsCtx,
     daemon_was_started_reason: buck2_data::DaemonWasStartedReason,
     unstopped_daemon: Option<(i64, BuckdConnectError)>,
+    cold_startup_phase: &mut Option<ColdStartupPhase>,
 ) -> buck2_error::Result<BootstrapBuckdClient> {
+    let paths = lifecycle_lock.paths;
     let constraints = &options.constraints;
 
     // Daemon dir may be corrupted. Safer to delete it.
+    *cold_startup_phase = Some(ColdStartupPhase::CleanDaemonDir);
     lifecycle_lock.clean_daemon_dir().await?;
 
     // A previous daemon of this isolation directory may still be releasing its outputs, and the
     // new daemon cannot start until it has. A running `buck2 clean` holds the lifecycle lock, so
     // it has finished by now.
     if !paths.routing()?.is_shared() {
+        *cold_startup_phase = Some(ColdStartupPhase::WaitForOutputs);
         // All the remaining time: when the previous daemon was killed above, that is the half the
         // kill left.
         let wait =
@@ -1817,15 +1861,19 @@ async fn start_new_buckd_and_connect(
     }
 
     // Now there's definitely no server that can be connected to
+    *cold_startup_phase = Some(ColdStartupPhase::LaunchDaemon);
     lifecycle_lock
         .start_server(options, &deadline)
         .await
         .buck_error_context("Error starting buck2 daemon")?;
 
+    *cold_startup_phase = Some(ColdStartupPhase::ConnectChannel);
     let channel = connect_to_started_daemon(&paths.daemon_dir()?, &deadline).await?;
 
+    *cold_startup_phase = Some(ColdStartupPhase::AwaitStatus);
     let client = channel.upgrade().await?;
 
+    *cold_startup_phase = Some(ColdStartupPhase::FinishConnection);
     if let Err(reason) = constraints.satisfied(&client.constraints) {
         return Err(BuckdConnectError::BuckDaemonConstraintWrongAfterStart {
             reason,

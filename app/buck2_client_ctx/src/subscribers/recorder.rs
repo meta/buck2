@@ -1829,6 +1829,10 @@ impl InvocationRecorder {
         Ok(())
     }
 
+    pub(crate) fn record_client_tag(&mut self, tag: &'static str) {
+        self.tags.push(tag.to_owned());
+    }
+
     fn handle_tag(&mut self, tag: &buck2_data::TagEvent) -> buck2_error::Result<()> {
         self.tags.extend(tag.tags.iter().cloned());
         Ok(())

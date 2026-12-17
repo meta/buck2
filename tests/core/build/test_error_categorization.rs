@@ -942,6 +942,17 @@ async fn test_action_error_has_categorization(buck: &Buck) -> anyhow::Result<()>
     Ok(())
 }
 
+#[buck_test(write_invocation_record = true)]
+async fn test_healthy_start_has_no_cold_start_timeout_tag(buck: &Buck) -> anyhow::Result<()> {
+    let res = buck.targets(&[":"]).await?;
+    let record = res.invocation_record()?;
+    assert!(!record["tags"].as_array().into_iter().flatten().any(|tag| {
+        tag.as_str()
+            .is_some_and(|tag| tag.starts_with("cold-start-timeout:"))
+    }));
+    Ok(())
+}
+
 #[buck_test(
     write_invocation_record = true,
     skip_for_os = ["windows"],
@@ -953,6 +964,19 @@ async fn test_init_data_timeout(buck: &Buck) -> anyhow::Result<()> {
     let error = record.single_error();
 
     assert_eq!(error["category_key"], "CLIENT_STARTUP_TIMEOUT");
+    let phase_tags: Vec<_> = record["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| tag.as_str())
+        .filter(|tag| tag.starts_with("cold-start-timeout:"))
+        .collect();
+    // Depending on the transport, the client can still be establishing the channel
+    // while the listener is present but the server is not yet serving RPCs.
+    assert!(matches!(
+        phase_tags.as_slice(),
+        ["cold-start-timeout:connect-channel" | "cold-start-timeout:await-status"]
+    ));
     // How far the daemon has got with its startup when the client gives up on it depends on
     // how busy the host is, so what the daemon logged until then is left out.
     let stderr: String = sanitize_daemon_stderr(&res.stderr)

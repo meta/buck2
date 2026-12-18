@@ -6,7 +6,9 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+load("@prelude//:artifacts.bzl", "single_artifact")
 load("@prelude//:prelude_rule.bzl", "prelude_rule")
+load("@prelude//:resources.bzl", "create_resource_db")
 load("@prelude//cxx:attrs.bzl", "BUILD_INFO_ATTR", "cxx_common")
 load("@prelude//decls:common.bzl", "buck")
 load("@prelude//decls:re_test_common.bzl", "re_test_common")
@@ -161,8 +163,23 @@ def go_test_impl(ctx: AnalysisContext) -> list[Provider]:
     # Copy resources next to the binary. Dict keys are the copy
     # destination; list entries are named by their short path.
     copied_resources = []
+    resources = {}
     for name, resource in from_named_set(ctx.attrs.resources).items():
-        copied_resources.append(ctx.actions.copy_file(name, resource, has_content_based_path = False))
+        copied = ctx.actions.copy_file(name, resource, has_content_based_path = False)
+        copied_resources.append(copied)
+        resources[name] = single_artifact(copied)
+
+    # The resource DB next to the executable (`<binary file>.resources.json`),
+    # so code under test resolves a resource by alias as a binary does.
+    if resources:
+        copied_resources.append(
+            create_resource_db(
+                ctx = ctx,
+                name = bin.basename + ".resources.json",
+                binary = bin,
+                resources = resources,
+            )
+        )
 
     run_cmd = cmd_args(bin, hidden = [runtime_files, external_debug_info] + copied_resources)
 

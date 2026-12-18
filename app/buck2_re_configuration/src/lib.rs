@@ -126,8 +126,6 @@ mod fbcode {
         /// Client-side cap on concurrent action cache RPCs (reads and writes).
         pub action_cache_semaphore_size: Option<usize>,
         // End gRPC settings
-        pub verbose_logging: bool,
-
         pub use_manifold_rich_client: bool,
         pub use_zippy_rich_client: bool,
         pub use_p2p: bool,
@@ -137,7 +135,6 @@ mod fbcode {
 
         pub rich_client_channels_per_blob: Option<i32>,
         pub rich_client_attempt_timeout_ms: Option<i32>,
-        pub rich_client_retries_count: Option<i32>,
         pub force_enable_deduplicate_find_missing: Option<bool>,
 
         pub features_config_path: Option<String>,
@@ -261,12 +258,6 @@ mod fbcode {
                     section: BUCK2_RE_CLIENT_CFG_SECTION,
                     property: "action_cache_semaphore_size",
                 })?,
-                verbose_logging: legacy_config
-                    .parse(BuckconfigKeyRef {
-                        section: BUCK2_RE_CLIENT_CFG_SECTION,
-                        property: "verbose_logging",
-                    })?
-                    .unwrap_or(false),
                 cas_thread_count: legacy_config
                     .parse(BuckconfigKeyRef {
                         section: BUCK2_RE_CLIENT_CFG_SECTION,
@@ -304,10 +295,6 @@ mod fbcode {
                 rich_client_attempt_timeout_ms: legacy_config.parse(BuckconfigKeyRef {
                     section: BUCK2_RE_CLIENT_CFG_SECTION,
                     property: "rich_client_attempt_timeout_ms",
-                })?,
-                rich_client_retries_count: legacy_config.parse(BuckconfigKeyRef {
-                    section: BUCK2_RE_CLIENT_CFG_SECTION,
-                    property: "rich_client_retries_count",
                 })?,
                 force_enable_deduplicate_find_missing: legacy_config.parse(BuckconfigKeyRef {
                     section: BUCK2_RE_CLIENT_CFG_SECTION,

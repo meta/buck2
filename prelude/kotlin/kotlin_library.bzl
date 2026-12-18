@@ -58,7 +58,7 @@ load(
     "get_java_version_attributes",
 )
 load("@prelude//jvm:attrs.bzl", "is_exec_platform_attr", "jvm_common", "min_sdk_version", "pre_dex_desugar_classpath_view")
-load("@prelude//jvm:cd_jar_creator_util.bzl", "checks_source_only_abi_classpath")
+load("@prelude//jvm:cd_jar_creator_util.bzl", "checks_source_only_abi_classpath", "get_source_only_abi_compiling_deps")
 load("@prelude//jvm:launcher_runtime.bzl", "KSP2_RUNNER_JVM_ARGS", "KSP2_RUNNER_MAIN_CLASS", "jvm_tool_command")
 load("@prelude//jvm:nullsafe.bzl", "get_nullsafe_info")
 load(
@@ -633,6 +633,7 @@ def build_kotlin_library(
                     annotation_processor_properties,
                     ksp_annotation_processor_properties,
                     target_level,
+                    abi_generation_mode,
                 )
 
             class_to_src_map, sources_jar, class_to_src_map_sub_targets = get_class_to_source_map_info(
@@ -816,6 +817,7 @@ def _typecheck_subtarget(
     annotation_processor_properties,
     ksp_annotation_processor_properties,
     target_level: int,
+    abi_generation_mode: AbiGenerationMode | None = None,
 ) -> dict:
     if not kotlin_toolchain.typechecker_enabled:
         return extra_sub_targets
@@ -865,6 +867,39 @@ def _typecheck_subtarget(
         or ctx.attrs.annotation_processor_deps
     )
     has_plugins = bool(ctx.attrs.kotlin_compiler_plugins) or has_processors
+
+    # Reduced source-only ABI classpath for the Kosabi applicability plugin.
+    # Gated to `not has_processors`: for KSP/KAPT targets, kotlincd prepends
+    # `kspClasspaths`/`kaptClasspaths` and passes `own-generated-class-roots`
+    # (DaemonKotlincToJarStepFactory.java:260-266, 306) which `[typecheck]`
+    # does not produce; those processor targets explicitly record
+    # `--kosabi-applicability-unchecked` so callers never treat them as complete.
+    # When `not has_processors`, those lists are empty and
+    # `source_only_abi_jars` + `bootclasspath_entries` matches non-incremental
+    # kotlincd (kotlincd_jar_creator.bzl:234-235; availability jars + origins
+    # are an incremental-compilation cache optimization only).
+    kosabi_applicability_enabled = abi_generation_mode == AbiGenerationMode("source_only") and kotlin_toolchain.kosabi_applicability_plugin != None
+    kosabi_applicability_runs = kosabi_applicability_enabled and not has_processors
+    kosabi_applicability_unchecked = kosabi_applicability_enabled and has_processors
+    kosabi_applicability_classpath = None
+    kosabi_applicability_classpath_file = None
+    if kosabi_applicability_runs:
+        so_abi_deps = get_source_only_abi_compiling_deps(
+            ctx.actions,
+            compiling_deps_tset,
+            ctx.attrs.source_only_abi_deps,
+            check_classpath = checks_source_only_abi_classpath(ctx),
+        )
+        kosabi_applicability_classpath = cmd_args()
+        kosabi_applicability_classpath.add(so_abi_deps.project_as_args("source_only_abi_jars"))
+        kosabi_applicability_classpath.add(bootclasspath_entries)
+        kosabi_applicability_classpath_args = cmd_args(kosabi_applicability_classpath, delimiter = ":")
+        kosabi_applicability_classpath_file, _ = ctx.actions.write(
+            "typecheck_kosabi_applicability_classpath",
+            kosabi_applicability_classpath_args,
+            allow_args = True,
+            has_content_based_path = False,
+        )
 
     # Of what kotlincd generates, only annotation processor output is compiler
     # input; compiler plugins run inside kotlinc. kotlincd runs KSP processors
@@ -976,6 +1011,11 @@ def _typecheck_subtarget(
     # avoids materializing compiler-plugin fat JARs as action inputs.
     for plugin, _options in ctx.attrs.kotlin_compiler_plugins:
         args.add(["--kotlin-plugin", plugin[DefaultInfo].default_outputs[0].basename])
+    if kosabi_applicability_runs:
+        args.add(["--kotlin-plugin", kotlin_toolchain.kosabi_applicability_plugin.basename])
+        args.add(["--kosabi-applicability-classpath-file", kosabi_applicability_classpath_file])
+    elif kosabi_applicability_unchecked:
+        args.add("--kosabi-applicability-unchecked")
 
     # Friend jars ride the classpath like any dep; the checker must also know
     # they are friends (kotlinc -Xfriend-paths) to see their internals.
@@ -986,6 +1026,8 @@ def _typecheck_subtarget(
     if jdk_base_jar:
         args.add(["--jdk-base", jdk_base_jar])
     hidden = cmd_args([compiling_classpath, kt_srcs, zip_srcs, java_srcs, checked_generated_sources, classpath_file])
+    if kosabi_applicability_classpath_file != None:
+        hidden.add(kosabi_applicability_classpath, kosabi_applicability_classpath_file)
     ctx.actions.run(cmd_args(args, hidden = hidden), category = "typecheck")
     extra_sub_targets = extra_sub_targets | {
         "typecheck": [DefaultInfo(default_output = report)],

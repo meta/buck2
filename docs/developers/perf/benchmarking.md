@@ -56,6 +56,26 @@ buck run @fbcode//mode/opt fbcode//buck2/scripts/abtest:abtest -- \
   shards, so if the reported interval is wider than the effect you're hunting, more shards help
   there too.
 
+### Builds without a benchmark
+
+A measurement made by hand (a profile, instruction counts, `debug allocative`) often needs Buck at
+several revisions. `abtest build` schedules a workflow that only builds them, each in its own job,
+the way `abtest` builds its rows, and `abtest fetch-builds` downloads the executables:
+
+```sh
+buck run @fbcode//mode/opt fbcode//buck2/scripts/abtest:abtest -- \
+  build --remote --release -b DBASE -b DCHANGED
+
+# Waits for the workflow, then prints the path and revision of each executable
+buck run @fbcode//mode/opt fbcode//buck2/scripts/abtest:abtest -- \
+  fetch-builds --workflow-run-id <id-or-url> -o /tmp/bucks
+```
+
+Prefer this to building each revision for release builds primarily: the builds run at
+once instead of one after another, and the machine and its checkouts stay free meanwhile.
+`fetch-builds` also takes the workflow of an `abtest` run, so the executables an A/B measured can
+be looked at afterwards without building them again.
+
 ## Metrics and `--daemon-lifecycle`
 
 `--daemon-lifecycle` decides how buckd is managed around each sample, and thereby which metric

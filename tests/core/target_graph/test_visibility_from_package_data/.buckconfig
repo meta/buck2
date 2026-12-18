@@ -4,3 +4,6 @@
 [repositories]
     root = .
     prelude = .
+
+[cell_aliases]
+    consumer = root

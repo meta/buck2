@@ -21,7 +21,9 @@ use buck2_core::target::label::label::TargetLabel;
 use buck2_core::target::name_glob::TargetNameGlob;
 use buck2_error::internal_error;
 use buck2_util::arc_str::ThinArcSlice;
+use buck2_util::arc_str::ThinArcStr;
 use dupe::Dupe;
+use either::Either;
 use pagable::Pagable;
 use serde::Serialize;
 use starlark::any::ProvidesStaticType;
@@ -33,6 +35,7 @@ use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
+use starlark::values::ValueTyped;
 use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
@@ -58,6 +61,97 @@ pub enum VisibilityError {
         VisibilitySpecification,
         VisibilityIntersection,
     ),
+}
+
+#[derive(Debug, Clone, Dupe, Allocative, Pagable)]
+enum VisibilityGroupPattern {
+    String(ThinArcStr),
+    Glob(StarlarkTargetNameGlob),
+}
+
+#[derive(Debug, ProvidesStaticType, Allocative, StarlarkPagable, NoSerialize)]
+pub struct StarlarkVisibilityGroup {
+    #[starlark_pagable(pagable)]
+    patterns: ThinArcSlice<VisibilityGroupPattern>,
+    #[starlark_pagable(pagable)]
+    pub message: ThinArcStr,
+}
+
+starlark_simple_value!(StarlarkVisibilityGroup);
+
+impl StarlarkVisibilityGroup {
+    pub fn patterns(&self) -> impl Iterator<Item = Either<&str, &StarlarkTargetNameGlob>> {
+        self.patterns.iter().map(|p| match p {
+            VisibilityGroupPattern::String(s) => Either::Left(s.as_str()),
+            VisibilityGroupPattern::Glob(g) => Either::Right(g),
+        })
+    }
+}
+
+impl Display for StarlarkVisibilityGroup {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "visibility_group(patterns = ")?;
+        display_container::fmt_container(
+            f,
+            "[",
+            "]",
+            self.patterns().map(|p| match p {
+                Either::Left(s) => StarlarkStr::repr(s),
+                Either::Right(g) => g.to_string(),
+            }),
+        )?;
+        write!(f, ", message = {})", StarlarkStr::repr(&self.message))
+    }
+}
+
+#[starlark_value(type = "visibility_group")]
+impl<'v> StarlarkValue<'v> for StarlarkVisibilityGroup {
+    /// Annotate alternatives in a target's incoming `visibility` list with hard-denial guidance.
+    /// Leaves are snapshotted here; cell aliases resolve at the target declaration.
+    /// String-processing or `list[str]` forwarding macros must opt in to accepting groups.
+    ///
+    /// A hard visibility denial renders every note of the denying policy; notes are not
+    /// routed per consumer. Use `patterns = []` to annotate a private target. A note next to
+    /// `PUBLIC` never renders. Notes do not appear in `uquery` or attribute output and do not
+    /// affect `target_hash`. `message` must not be empty or only whitespace.
+    #[starlark(constructor)]
+    fn visibility_group(
+        #[starlark(require = named)] patterns: ValueOf<
+            'v,
+            StarlarkListOrTuple<'v, Either<StarlarkStr, StarlarkTargetNameGlob>>,
+        >,
+        #[starlark(require = named)] message: &str,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkVisibilityGroup>> {
+        if message.trim().is_empty() {
+            return Err(
+                buck2_error::Error::from(StarlarkVisibilityGroupError::BlankMessage).into(),
+            );
+        }
+        let patterns = patterns
+            .try_items::<Either<&str, ValueTyped<'v, StarlarkTargetNameGlob>>>()
+            .map(|p| {
+                p.map(|p| match p {
+                    Either::Left(s) => VisibilityGroupPattern::String(ThinArcStr::from(s)),
+                    Either::Right(g) => VisibilityGroupPattern::Glob((*g).dupe()),
+                })
+            })
+            .collect::<starlark::Result<_>>()?;
+        Ok(ValueOf::alloc(
+            heap,
+            Self {
+                patterns,
+                message: ThinArcStr::from(message),
+            },
+        ))
+    }
+}
+
+#[derive(Debug, buck2_error::Error)]
+#[buck2(input)]
+enum StarlarkVisibilityGroupError {
+    #[error("`visibility_group(...)` requires a `message` that is not empty or only whitespace")]
+    BlankMessage,
 }
 
 #[derive(Debug, buck2_error::Error)]
@@ -169,7 +263,16 @@ impl Serialize for TargetNameGlobRecord {
 /// `NoSerialize`: as a Starlark value a `target_name_glob(...)` has no JSON form,
 /// so BXL `json.encode` on it errors. The `uquery --output-attribute ... --json`
 /// shape instead comes from [`TargetNameGlobRecord`]'s `Serialize` impl.
-#[derive(Debug, ProvidesStaticType, Allocative, StarlarkPagable, NoSerialize)]
+#[derive(
+    Debug,
+    Clone,
+    Dupe,
+    ProvidesStaticType,
+    Allocative,
+    Pagable,
+    StarlarkPagable,
+    NoSerialize
+)]
 pub struct StarlarkTargetNameGlob {
     #[starlark_pagable(pagable)]
     name_globs: ThinArcSlice<TargetNameGlob>,

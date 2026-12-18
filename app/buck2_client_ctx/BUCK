@@ -19,6 +19,7 @@ rust_library(
                 "dependencies": [
                     (None, "//common/rust/shed/detect_eden:detect_eden"),
                     (None, "//common/rust/shed/fbinit:fbinit"),
+                    (None, "//common/rust/shed/hostcaps:hostcaps"),
                     "fbsource//third-party/rust:fbinit",
                 ],
             },
@@ -94,6 +95,8 @@ rust_library(
         "//buck2/superconsole:superconsole",
         # @oss-disable[end= ]: "//common/rust/shed/detect_eden:detect_eden",
         "//common/rust/shed/fbinit:fbinit",
+        # @oss-disable[end= ]: "//common/rust/shed/hostcaps:hostcaps",
+        # @oss-disable[end= ]: "//common/rust/user:user",
     ] + select({
         "DEFAULT": [],
         "ovr_config//os:linux": [

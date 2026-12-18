@@ -42,6 +42,7 @@ use buck2_build_signals::env::CriticalPathBackendName;
 use buck2_build_signals::env::HasCriticalPathBackend;
 use buck2_certs::validate::CertState;
 use buck2_cli_proto::ClientContext;
+use buck2_cli_proto::CommandOrigin;
 use buck2_cli_proto::CommonBuildOptions;
 use buck2_cli_proto::ConfigOverride;
 use buck2_cli_proto::client_context::ExitWhen;
@@ -332,6 +333,7 @@ pub struct ServerCommandContext<'a> {
 
     /// The client's `CODING_AGENT_METADATA`, for its local tests.
     client_coding_agent_metadata: Option<String>,
+    pub(crate) command_origin: CommandOrigin,
 
     cancellations: &'a CancellationContext,
 
@@ -487,6 +489,7 @@ impl<'a> ServerCommandContext<'a> {
             sanitized_argv: client_context.sanitized_argv.clone(),
             agent_context: client_context.agent_context.clone(),
             client_coding_agent_metadata: client_context.coding_agent_metadata.clone(),
+            command_origin: client_context.command_origin(),
             debugger_handle,
             cancellations,
             preemptible: client_context.preemptible(),
@@ -1613,6 +1616,11 @@ impl ServerCommandContextTrait for ServerCommandContext<'_> {
         if let Some(agent_identity) = buck2_events::metadata::agent_identity_from_env() {
             metadata.insert("daemon_agent_identity_from_env".to_owned(), agent_identity);
         }
+
+        metadata.insert(
+            "re_command_origin".to_owned(),
+            self.command_origin.as_str_name().to_owned(),
+        );
 
         if let Some(oncall) = &self.oncall {
             metadata.insert("oncall".to_owned(), oncall.clone());

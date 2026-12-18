@@ -23,6 +23,7 @@ import org.jetbrains.kotlin.fir.declarations.FirFunction
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.expressions.IrConst
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
 import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
@@ -53,6 +54,10 @@ internal class ComposableTargetAnnotator(
   private val openTargetClass by lazy { pluginContext.referenceClass(COMPOSABLE_OPEN_TARGET) }
   private val inferredTargetClass by lazy {
     pluginContext.referenceClass(COMPOSABLE_INFERRED_TARGET)
+  }
+  // A runtime without it (before Compose 1.13) gets no constraints, as from the backend.
+  private val inferredTargetConstraintsClass by lazy {
+    pluginContext.referenceClass(COMPOSABLE_INFERRED_TARGET_CONSTRAINTS)
   }
 
   fun transform(moduleFragment: IrModuleFragment) {
@@ -108,58 +113,80 @@ internal class ComposableTargetAnnotator(
   }
 
   private fun write(function: IrFunction, annotation: ComposableTargetAnnotation) {
-    val (annotationClass, argument) =
+    // In the order the backend writes them (`Item.toAnnotations`, `Scheme.toAnnotations`).
+    val written: List<Pair<IrClassSymbol?, List<IrConst>>> =
         when (annotation) {
           is ComposableTargetAnnotation.Target ->
-              targetClass to
-                  IrConstImpl.string(
-                      -1,
-                      -1,
-                      pluginContext.irBuiltIns.stringType,
-                      annotation.applier,
-                  )
+              listOf(targetClass to listOf(string(annotation.applier)))
           is ComposableTargetAnnotation.OpenTarget ->
-              openTargetClass to
-                  IrConstImpl.int(-1, -1, pluginContext.irBuiltIns.intType, annotation.index)
+              listOf(openTargetClass to listOf(int(annotation.index)))
+          is ComposableTargetAnnotation.ConstrainedTarget ->
+              listOfNotNull(
+                  (openTargetClass to listOf(int(annotation.index))).takeIf {
+                    annotation.index >= 0
+                  },
+              ) + annotation.appliers.map { targetClass to listOf(string(it)) }
           is ComposableTargetAnnotation.InferredTarget ->
-              inferredTargetClass to
-                  IrConstImpl.string(
-                      -1,
-                      -1,
-                      pluginContext.irBuiltIns.stringType,
-                      annotation.scheme,
-                  )
+              listOfNotNull(
+                  inferredTargetClass to listOf(string(annotation.scheme)),
+                  if (annotation.hasConstraints) {
+                    inferredTargetConstraintsClass?.let {
+                      it to listOf(string(annotation.positional), string(annotation.indexed))
+                    }
+                  } else {
+                    null
+                  },
+              )
         }
-    val constructor = (annotationClass as IrClassSymbol).constructors.singleOrNull() ?: return
-    val irAnnotation =
-        pluginContext.irBuiltIns.createIrBuilder(function.symbol).run {
-          irAnnotationCompat(constructor, emptyList()).apply { arguments[0] = argument }
-        }
-    // A function the emulation generates, like the default wrapper, has no metadata to carry it.
-    if (function.metadata == null) {
-      function.annotations += irAnnotation
-      return
+    for ((annotationClass, values) in written) {
+      val constructor = annotationClass?.constructors?.singleOrNull() ?: return
+      val irAnnotation =
+          pluginContext.irBuiltIns.createIrBuilder(function.symbol).run {
+            irAnnotationCompat(constructor, emptyList()).apply {
+              values.forEachIndexed { index, value -> arguments[index] = value }
+            }
+          }
+      // A function the emulation generates, like the default wrapper, has no metadata to carry it.
+      if (function.metadata == null) {
+        function.annotations += irAnnotation
+        continue
+      }
+      pluginContext.metadataDeclarationRegistrar.addMetadataVisibleAnnotationsToElement(
+          function,
+          irAnnotation,
+      )
     }
-    pluginContext.metadataDeclarationRegistrar.addMetadataVisibleAnnotationsToElement(
-        function,
-        irAnnotation,
-    )
   }
+
+  internal fun string(value: String): IrConst =
+      IrConstImpl.string(-1, -1, pluginContext.irBuiltIns.stringType, value)
+
+  private fun int(value: Int): IrConst =
+      IrConstImpl.int(-1, -1, pluginContext.irBuiltIns.intType, value)
 
   internal companion object {
     private val RUNTIME = FqName("androidx.compose.runtime")
     val COMPOSABLE_TARGET = ClassId(RUNTIME, Name.identifier("ComposableTarget"))
     val COMPOSABLE_OPEN_TARGET = ClassId(RUNTIME, Name.identifier("ComposableOpenTarget"))
     val COMPOSABLE_INFERRED_TARGET = ClassId(RUNTIME, Name.identifier("ComposableInferredTarget"))
+    val COMPOSABLE_INFERRED_TARGET_CONSTRAINTS =
+        ClassId(RUNTIME, Name.identifier("ComposableInferredTargetConstraints"))
     /**
      * The applier annotation classes the backend looks up to write what abi-gen infers: a runtime
      * that gains or loses one gives another ABI, so the class-usage report names them.
      */
-    val WRITTEN_APPLIER_ANNOTATION_CLASSES =
-        listOf(COMPOSABLE_TARGET, COMPOSABLE_OPEN_TARGET, COMPOSABLE_INFERRED_TARGET)
-    val INFERRED_APPLIER_ANNOTATIONS =
-        setOf(COMPOSABLE_TARGET, COMPOSABLE_OPEN_TARGET, COMPOSABLE_INFERRED_TARGET).map {
-          it.asSingleFqName()
-        }
+    val WRITTEN_APPLIER_ANNOTATION_CLASSES = listOf(
+        COMPOSABLE_TARGET,
+        COMPOSABLE_OPEN_TARGET,
+        COMPOSABLE_INFERRED_TARGET,
+        COMPOSABLE_INFERRED_TARGET_CONSTRAINTS,
+    )
+    val INFERRED_APPLIER_ANNOTATIONS = setOf(
+        COMPOSABLE_TARGET,
+        COMPOSABLE_OPEN_TARGET,
+        COMPOSABLE_INFERRED_TARGET,
+        COMPOSABLE_INFERRED_TARGET_CONSTRAINTS,
+    )
+        .map { it.asSingleFqName() }
   }
 }

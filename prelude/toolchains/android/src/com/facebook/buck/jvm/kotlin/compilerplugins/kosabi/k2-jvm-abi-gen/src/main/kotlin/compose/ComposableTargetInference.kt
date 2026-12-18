@@ -166,7 +166,37 @@ sealed class ComposableTargetAnnotation {
 
   data class OpenTarget(val index: Int) : ComposableTargetAnnotation()
 
-  data class InferredTarget(val scheme: String) : ComposableTargetAnnotation()
+  /**
+   * `@ComposableInferredTarget([scheme])`, with `@ComposableInferredTargetConstraints([positional],
+   * [indexed])` beside it when either is not empty.
+   */
+  data class InferredTarget(
+      val scheme: String,
+      val positional: String = "",
+      val indexed: String = "",
+  ) : ComposableTargetAnnotation() {
+    val hasConstraints: Boolean
+      get() = positional.isNotEmpty() || indexed.isNotEmpty()
+  }
+
+  /**
+   * A target constrained to [appliers], one `@ComposableTarget` each, after a
+   * `@ComposableOpenTarget([index])` when [index] is not negative.
+   */
+  data class ConstrainedTarget(val index: Int, val appliers: List<String>) :
+      ComposableTargetAnnotation()
+}
+
+/** An applier annotation as a declaration or type carries it, in the order they are written. */
+sealed class ApplierAnnotationRead {
+  /** `@ComposableTarget([applier])`. */
+  data class Target(val applier: String?) : ApplierAnnotationRead()
+
+  /** `@ComposableOpenTarget([index])`. */
+  data class OpenTarget(val index: Int?) : ApplierAnnotationRead()
+
+  /** An annotation class marked `@ComposableTargetMarker`, by its FQ name. */
+  data class Marked(val marker: String?) : ApplierAnnotationRead()
 }
 
 /**
@@ -470,10 +500,7 @@ class ComposableTargetInference(
                 (positionTypes + listOfNotNull(returnType.takeIf { result != null })).all {
                   declaresApplier(it)
                 } -> null
-            else ->
-                ComposableTargetAnnotation.InferredTarget(
-                    Scheme(target, parameters, result).serializeCompat(),
-                )
+            else -> Scheme(target, parameters, result).inferredTargetCompat()
           }
         }
       }
@@ -610,7 +637,7 @@ class ComposableTargetInference(
     if (hasOverlyWideParameters(symbol) || hasOpenTypeParameters(symbol)) return null
     val scheme = declarationScheme(wrapped, Open(0))
     if (scheme.parameters.isEmpty()) return null
-    return ComposableTargetAnnotation.InferredTarget(scheme.serializeCompat())
+    return scheme.inferredTargetCompat()
   }
 
   /**
@@ -635,9 +662,7 @@ class ComposableTargetInference(
           isOrHasComposableLambda(type)
         }
     val parameters = scheme.parameters.drop(receivers) + scheme.parameters.take(receivers)
-    return ComposableTargetAnnotation.InferredTarget(
-        Scheme(scheme.target, parameters, scheme.result).serializeCompat(),
-    )
+    return Scheme(scheme.target, parameters, scheme.result).inferredTargetCompat()
   }
 
   /**
@@ -657,11 +682,12 @@ class ComposableTargetInference(
         targetParameters(symbol).take(valueParameterOffset(symbol)).count { (_, type) ->
           isOrHasComposableLambda(type)
         }
-    val scheme = parseScheme(annotation.scheme) ?: return null
+    val scheme =
+        inferredSchemeCompat(annotation.scheme, annotation.positional, annotation.indexed) {
+          parseScheme(it)
+        } ?: return null
     val parameters = scheme.parameters.drop(receivers) + scheme.parameters.take(receivers)
-    return ComposableTargetAnnotation.InferredTarget(
-        Scheme(scheme.target, parameters, scheme.result).serializeCompat(),
-    )
+    return Scheme(scheme.target, parameters, scheme.result).inferredTargetCompat()
   }
 
   /**
@@ -740,20 +766,22 @@ class ComposableTargetInference(
             )
             return
           }
-          ComposableTargetAnnotation.InferredTarget(scheme.serializeCompat())
+          scheme.inferredTargetCompat()
         } else {
           when (val target = scheme.target) {
             is Token -> ComposableTargetAnnotation.Target(target.value)
-            is Open ->
-                if (target.index < 0) return
-                else if (function in incomplete || function in uncertain) {
-                  recordNotComputed(
-                      function,
-                      name,
-                      "open target depends on code not on the classpath",
-                  )
-                  return
-                } else ComposableTargetAnnotation.OpenTarget(target.index)
+            is Open -> {
+              val written = openTargetAnnotationCompat(target) ?: return
+              if (function in incomplete || function in uncertain) {
+                recordNotComputed(
+                    function,
+                    name,
+                    "open target depends on code not on the classpath",
+                )
+                return
+              }
+              written
+            }
           }
         }
     // Decided per symbol in both modes: the library compile has no PSI, so the symbol map is
@@ -2817,11 +2845,23 @@ class ComposableTargetInference(
     override fun toDeclaredScheme(defaultTarget: Item): Scheme = typeScheme(type, defaultTarget)
   }
 
-  private fun declaredInferredScheme(symbol: FirBasedSymbol<*>): Scheme? =
-      annotationsOf(symbol)
-          .firstOrNull { classIdOf(it) == COMPOSABLE_INFERRED_TARGET }
-          ?.let { stringArgument(it, SCHEME) }
-          ?.let { parseScheme(it) }
+  private fun declaredInferredScheme(symbol: FirBasedSymbol<*>): Scheme? {
+    val annotations = annotationsOf(symbol)
+    val scheme =
+        annotations
+            .firstOrNull { classIdOf(it) == COMPOSABLE_INFERRED_TARGET }
+            ?.let { stringArgument(it, SCHEME) } ?: return null
+    val constraints = annotations.firstOrNull {
+      classIdOf(it) == COMPOSABLE_INFERRED_TARGET_CONSTRAINTS
+    }
+    return inferredSchemeCompat(
+        scheme,
+        constraints?.let { stringArgument(it, POSITIONAL) },
+        constraints?.let { stringArgument(it, INDEXED) },
+    ) {
+      parseScheme(it)
+    }
+  }
 
   private fun declarationScheme(symbol: FirCallableSymbol<*>, defaultTarget: Item): Scheme {
     var target = writtenScheme(symbol)?.target ?: annotationTarget(annotationsOf(symbol))
@@ -2942,16 +2982,32 @@ class ComposableTargetInference(
   }
 
   private fun annotationTarget(annotations: List<FirAnnotation>): Item =
-      annotations
-          .firstOrNull { classIdOf(it) == COMPOSABLE_TARGET }
-          ?.let { annotation -> stringArgument(annotation, APPLIER)?.let { Token(it) } }
-          ?: annotations
-              .firstOrNull { classIdOf(it) == COMPOSABLE_OPEN_TARGET }
-              ?.let { annotation -> intArgument(annotation, INDEX)?.let { Open(it) } }
-          ?: annotations
-              .firstOrNull { isTargetMarked(it) }
-              ?.let { classIdOf(it)?.asSingleFqName()?.asString()?.let { name -> Token(name) } }
-          ?: UNSPECIFIED
+      annotationTargetCompat(applierAnnotationReads(annotations), UNSPECIFIED) {
+        annotations
+            .firstOrNull { classIdOf(it) == COMPOSABLE_TARGET }
+            ?.let { annotation -> stringArgument(annotation, APPLIER)?.let { Token(it) } }
+            ?: annotations
+                .firstOrNull { classIdOf(it) == COMPOSABLE_OPEN_TARGET }
+                ?.let { annotation -> intArgument(annotation, INDEX)?.let { Open(it) } }
+            ?: annotations
+                .firstOrNull { isTargetMarked(it) }
+                ?.let { classIdOf(it)?.asSingleFqName()?.asString()?.let { name -> Token(name) } }
+            ?: UNSPECIFIED
+      }
+
+  private fun applierAnnotationReads(
+      annotations: List<FirAnnotation>,
+  ): List<ApplierAnnotationRead> = annotations.mapNotNull {
+    when {
+      classIdOf(it) == COMPOSABLE_TARGET ->
+          ApplierAnnotationRead.Target(stringArgument(it, APPLIER))
+      classIdOf(it) == COMPOSABLE_OPEN_TARGET ->
+          ApplierAnnotationRead.OpenTarget(intArgument(it, INDEX))
+      isTargetMarked(it) ->
+          ApplierAnnotationRead.Marked(classIdOf(it)?.asSingleFqName()?.asString())
+      else -> null
+    }
+  }
 
   /**
    * Reads a `@ComposableInferredTarget` scheme in the format the Compose compiler writes: `[target
@@ -3020,9 +3076,7 @@ class ComposableTargetInference(
    */
   private fun writtenScheme(symbol: FirBasedSymbol<*>): Scheme? =
       inferredSchemes[symbol]?.takeIf {
-        it.parameters.isNotEmpty() ||
-            it.target is Token ||
-            (it.target as? Open)?.let { target -> target.index >= 0 } == true
+        it.parameters.isNotEmpty() || isWrittenTargetCompat(it.target)
       }
 
   private fun hasSchemeNow(symbol: FirBasedSymbol<*>): Boolean =
@@ -3686,6 +3740,8 @@ class ComposableTargetInference(
     val COMPOSABLE_TARGET = ClassId(RUNTIME, Name.identifier("ComposableTarget"))
     val COMPOSABLE_OPEN_TARGET = ClassId(RUNTIME, Name.identifier("ComposableOpenTarget"))
     val COMPOSABLE_INFERRED_TARGET = ClassId(RUNTIME, Name.identifier("ComposableInferredTarget"))
+    val COMPOSABLE_INFERRED_TARGET_CONSTRAINTS =
+        ClassId(RUNTIME, Name.identifier("ComposableInferredTargetConstraints"))
     val COMPOSABLE_TARGET_MARKER = ClassId(RUNTIME, Name.identifier("ComposableTargetMarker"))
     val DISALLOW_COMPOSABLE_CALLS = ClassId(RUNTIME, Name.identifier("DisallowComposableCalls"))
     val KOTLIN_COROUTINES = FqName("kotlin.coroutines")
@@ -3696,6 +3752,8 @@ class ComposableTargetInference(
     val APPLIER = Name.identifier("applier")
     val INDEX = Name.identifier("index")
     val SCHEME = Name.identifier("scheme")
+    val POSITIONAL = Name.identifier("positional")
+    val INDEXED = Name.identifier("indexed")
     val UNIT = ClassId(KOTLIN, Name.identifier("Unit"))
 
     /** How many type aliases deep an expansion is recorded. */

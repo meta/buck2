@@ -91,12 +91,6 @@ impl Component for SessionInfoComponent<'_> {
                 }
             }
         }
-        if self.session_info.legacy_dice {
-            headers.push(Line::unstyled("Note:")?);
-            ids.push(Span::new_unstyled(
-                "Using deprecated legacy dice".to_owned(),
-            )?);
-        }
         // pad all headers to the max width.
         headers.justify();
         headers.pad_lines_right(1);

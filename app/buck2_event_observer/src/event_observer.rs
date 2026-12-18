@@ -55,7 +55,6 @@ where
             session_info: SessionInfo {
                 trace_id: trace_id.clone(),
                 test_session: None,
-                legacy_dice: false,
             },
             test_state: TestState::default(),
             starlark_debugger_state: StarlarkDebuggerState::new(),
@@ -117,11 +116,6 @@ where
                         DebugAdapterSnapshot(snapshot) => {
                             self.starlark_debugger_state
                                 .update(event.timestamp(), snapshot)?;
-                        }
-                        TagEvent(tags) => {
-                            if tags.tags.contains(&"which-dice:Legacy".to_owned()) {
-                                self.session_info.legacy_dice = true;
-                            }
                         }
                         DiceStateSnapshot(dice) => {
                             self.dice_state.update(dice);

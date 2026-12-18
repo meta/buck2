@@ -2052,7 +2052,6 @@ mod tests {
                 info: (0..100).map(|_| "a").collect(),
                 test_session_id: None,
             }),
-            legacy_dice: false,
         };
 
         let re_state = ReState::new();
@@ -2116,7 +2115,6 @@ mod tests {
         let info = SessionInfo {
             trace_id: TraceId::null(),
             test_session: None,
-            legacy_dice: false,
         };
 
         let mut re_state = ReState::new();

@@ -445,14 +445,6 @@ where
                     buck2_data::instant_event::Data::TestResult(result) => {
                         self.handle_test_result(result, event).await
                     }
-                    buck2_data::instant_event::Data::TagEvent(tags) => {
-                        if tags.tags.contains(&"which-dice:Legacy".to_owned()) {
-                            self.handle_stderr("Note: using deprecated legacy dice.")
-                                .await?;
-                        }
-
-                        Ok(())
-                    }
                     buck2_data::instant_event::Data::ActionError(error) => {
                         self.handle_action_error(error).await
                     }

@@ -128,10 +128,7 @@ clean_stale_start_offset_hours = 12
   `clean_stale_low_disk_threshold`) sets the free-disk percentage that active
   unmaterialization recovers to. It must not exceed
   `clean_stale_low_disk_threshold` and only applies when
-  `clean_stale_low_disk_adaptive_unmaterialize_active` is enabled. Active
-  unmaterialization is also suppressed unless `ttl_refresh_enabled` is enabled
-  for the daemon, because CAS blobs must remain available for future
-  rematerialization.
+  `clean_stale_low_disk_adaptive_unmaterialize_active` is enabled.
 
 If clean stale is running in the background at the same time that a build begins
 to materialize artifacts, the clean will be interrupted and not run again until
@@ -147,4 +144,4 @@ controls periodic scheduling.
 An explicit duration or adaptive low-disk flag selects an explicit command-line
 policy instead. The equivalent explicit manual escalation is
 `--adaptive-unmaterialize-active`, which requires
-`--adaptive-low-disk-threshold` and the same TTL-refresh support.
+`--adaptive-low-disk-threshold`.

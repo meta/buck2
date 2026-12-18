@@ -1467,18 +1467,15 @@ async fn drop_in_parallel(
 async fn commit_in_batches(
     state_handle: &CoreStateHandle,
     storage: &DiceStorage,
-    mut keys: Vec<(DiceKey, PageOutResult)>,
+    keys: Vec<(DiceKey, PageOutResult)>,
     eviction_policy: EvictionPolicy,
 ) {
     const COMMIT_BATCH_SIZE: usize = 1000;
-    while !keys.is_empty() {
+    let mut keys = keys.into_iter().peekable();
+    while keys.peek().is_some() {
         let drop_permit = storage.drop_permit().await;
-        let rest = keys.split_off(keys.len().min(COMMIT_BATCH_SIZE));
-        state_handle.commit_page_out(
-            std::mem::replace(&mut keys, rest),
-            eviction_policy,
-            drop_permit,
-        );
+        let batch = keys.by_ref().take(COMMIT_BATCH_SIZE).collect();
+        state_handle.commit_page_out(batch, eviction_policy, drop_permit);
     }
 }
 

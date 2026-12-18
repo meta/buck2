@@ -33,7 +33,7 @@ load("@prelude//linking:types.bzl", "Linkage")
 load("@prelude//os_lookup:defs.bzl", "Os", "OsLookup")
 load("@prelude//python:attrs.bzl", "python_common")
 load("@prelude//rust:attrs.bzl", "rust_analyzer_target_kind", "rust_common", "rust_common_attributes")
-load("@prelude//rust:build.bzl", "generate_rustdoc", "rust_compile", "rust_link_shared")
+load("@prelude//rust:build.bzl", "generate_rustdoc", "global_allocator_scan", "rust_compile", "rust_link_shared")
 load(
     "@prelude//rust:build_params.bzl",
     "BuildParams",
@@ -212,6 +212,14 @@ def rust_python_extension_impl(ctx: AnalysisContext) -> list[Provider]:
     )
 
     if advanced_unstable_linking:
+        metadata = rust_compile(
+            ctx = ctx,
+            compile_ctx = compile_ctx,
+            emit = Emit("metadata-fast"),
+            params = rust_params,
+            default_roots = _DEFAULT_ROOTS,
+            incremental_enabled = ctx.attrs.incremental_enabled,
+        )
         extension = rust_link_shared(
             ctx = ctx,
             compile_ctx = compile_ctx,
@@ -219,6 +227,7 @@ def rust_python_extension_impl(ctx: AnalysisContext) -> list[Provider]:
             output = soname,
             set_soname = False,
             static_lib = archive_link_info,
+            allocator_scan = global_allocator_scan(ctx, compile_ctx, metadata.product.output),
         )
     else:
         cdylib_params = library_build_params(

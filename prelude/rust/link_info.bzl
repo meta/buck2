@@ -78,7 +78,7 @@ load(
 )
 load(
     "@prelude//linking:types.bzl",
-    "Linkage",  # @unused Used as a type
+    "Linkage",
 )
 load(
     "@prelude//rust/tools:attrs.bzl",
@@ -201,6 +201,9 @@ RustCrate = record(
     # The proc macros among the crate's dependencies, as keys into `get_available_proc_macros`.
     # A dependent has to load them too, and each dependent gets them from its own plugins.
     proc_macro_deps = field(list[TargetLabel]),
+    preferred_linkage = field(Linkage),
+    # See `global_allocator_scan`.
+    global_allocator_scan = field(Artifact | None),
 )
 
 # One node of a `RustGraph`.
@@ -715,6 +718,7 @@ def crate_graph(
     srcs: Artifact,
     merged_link_info: MergedLinkInfo | None = None,
     linkable_graph: LinkableGraph | None = None,
+    global_allocator_scan: Artifact | None = None,
 ) -> RustGraph:
     """
     The value of `RustLinkInfo.graph` for the library being analyzed. The link
@@ -731,6 +735,8 @@ def crate_graph(
                 outputs = {link_strategy: info.outputs for link_strategy, info in strategies.items()},
                 srcs = srcs,
                 proc_macro_deps = [dep.dep.label.raw_target() for dep in deps.direct if not isinstance(dep.info, RustLinkInfo)],
+                preferred_linkage = Linkage(ctx.attrs.preferred_linkage),
+                global_allocator_scan = global_allocator_scan,
             ),
             merged_link_infos = [(ctx.label.configured_target(), merged_link_info)] if merged_link_info else [],
             linkable_graphs = [linkable_graph] if linkable_graph else [],

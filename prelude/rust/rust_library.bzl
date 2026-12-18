@@ -90,6 +90,7 @@ load(
     "generate_rustdoc",
     "generate_rustdoc_coverage",
     "generate_rustdoc_test",
+    "global_allocator_scan",
     "rust_compile",
     "rust_link_shared",
 )
@@ -295,6 +296,15 @@ def rust_library_impl(ctx: AnalysisContext) -> list[Provider]:
         param_artifact = param_output,
     )
 
+    # A proc macro links into no program.
+    allocator_scan = None
+    if toolchain_info.advanced_unstable_linking and not ctx.attrs.proc_macro:
+        allocator_scan = global_allocator_scan(
+            ctx,
+            compile_ctx,
+            param_metadata_outputs[meta_params][MetadataKind("full")].product.output,
+        )
+
     if (
         toolchain_info.advanced_unstable_linking
         and (LibOutputStyle("shared_lib") in get_output_styles_for_linkage(Linkage(ctx.attrs.preferred_linkage)))
@@ -316,6 +326,7 @@ def rust_library_impl(ctx: AnalysisContext) -> list[Provider]:
                 # always use the shared link strategy.
                 dep_link_style = LinkStrategy("shared"),
                 static_lib = link_infos[LibOutputStyle("pic_archive")].default,
+                allocator_scan = allocator_scan,
             )
             link_infos[LibOutputStyle("shared_lib")] = _make_shared_lib_link_infos(
                 ctx,
@@ -553,6 +564,7 @@ def rust_library_impl(ctx: AnalysisContext) -> list[Provider]:
                 rust_artifacts = rust_artifacts,
                 link_infos = link_infos,
                 linked_object = linked_object,
+                global_allocator_scan = allocator_scan,
             )
         else:
             providers += _stable_link_providers(
@@ -919,6 +931,7 @@ def _advanced_unstable_link_providers(
     rust_artifacts: dict[LinkStrategy, RustLinkStrategyInfo],
     link_infos: dict[LibOutputStyle, LinkInfos],
     linked_object: LinkedObject | None,
+    global_allocator_scan: Artifact | None,
 ) -> list[Provider]:
     crate = attr_crate(ctx)
     pic_behavior = compile_ctx.cxx_toolchain_info.pic_behavior
@@ -1023,7 +1036,7 @@ def _advanced_unstable_link_providers(
         RustLinkInfo(
             crate = crate,
             strategies = rust_artifacts,
-            graph = crate_graph(ctx, compile_ctx.crate_deps, rust_artifacts, compile_ctx.symlinked_srcs, merged_link_info, linkable_graph),
+            graph = crate_graph(ctx, compile_ctx.crate_deps, rust_artifacts, compile_ctx.symlinked_srcs, merged_link_info, linkable_graph, global_allocator_scan),
             shared_libs = shared_library_info,
             third_party_build_info = third_party_build_info,
         )

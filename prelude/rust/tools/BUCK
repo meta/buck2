@@ -50,6 +50,13 @@ prelude.python_bootstrap_binary(
 )
 
 prelude.python_bootstrap_binary(
+    name = "check_global_allocator",
+    has_content_based_path = True,
+    main = "check_global_allocator.py",
+    visibility = ["PUBLIC"],
+)
+
+prelude.python_bootstrap_binary(
     name = "windows_export_def",
     has_content_based_path = True,
     main = "windows_export_def.py",
@@ -190,6 +197,7 @@ prelude.python_library(
     srcs = [
         "buildscript_run.py",
         "cd_run.py",
+        "check_global_allocator.py",
         "extract_link_action.py",
         "failure_filter_action.py",
         "redirect_stdout.py",

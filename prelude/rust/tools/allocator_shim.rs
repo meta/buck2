@@ -17,6 +17,11 @@
 #![feature(rustc_attrs)]
 #![no_std]
 
+/// Marks this crate as buck's allocator shim for `check_global_allocator.py`,
+/// since rustc reports any crate that defines `__rust_alloc` as declaring a
+/// `#[global_allocator]`.
+pub const BUCK2_ALLOCATOR_SHIM: () = ();
+
 unsafe extern "C" {
     #[rustc_std_internal_symbol]
     fn __rdl_alloc(size: usize, align: usize) -> *mut u8;

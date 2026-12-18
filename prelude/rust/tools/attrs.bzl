@@ -14,6 +14,7 @@ def _internal_tool(default: str) -> Attr:
 # expected to grow.
 _internal_tool_attrs = {
     "cd_run": _internal_tool("prelude//rust/tools:cd_run"),
+    "check_global_allocator": _internal_tool("prelude//rust/tools:check_global_allocator"),
     "extract_link_action": _internal_tool("prelude//rust/tools:extract_link_action"),
     "failure_filter_action": _internal_tool("prelude//rust/tools:failure_filter_action"),
     "from_any_dir": _internal_tool("prelude//rust/tools:from_any_dir"),

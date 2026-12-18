@@ -63,13 +63,14 @@ load(
     "@prelude//linking:link_info.bzl",
     "Archive",
     "ArchiveLinkable",
-    "LibOutputStyle",  # @unused Used as a type
+    "LibOutputStyle",
     "LinkArgs",
     "LinkInfo",
     "LinkInfos",  # @unused Used as a type
     "LinkStrategy",
     "LinkedObject",  # @unused Used as a type
     "create_merged_link_info",
+    "get_lib_output_style",
     "get_link_args_for_strategy",
     "set_link_info_link_whole",
     "unpack_external_debug_info",
@@ -2573,6 +2574,77 @@ def inherited_external_debug_info(ctx: AnalysisContext, compile_ctx: CompileCont
         children = inherited_debug_infos,
     )
 
+def global_allocator_scan(ctx: AnalysisContext, compile_ctx: CompileContext, metadata: Artifact) -> Artifact | None:
+    """
+    A file that is empty unless the crate whose `metadata` it reads declares a
+    `#[global_allocator]`. None without shared libraries, which no link checks.
+    """
+    if not compile_ctx.cxx_toolchain_info.linker_info.supports_shared_libraries:
+        return None
+    out = ctx.actions.declare_output("global_allocator_scan", has_content_based_path = True)
+    ctx.actions.run(
+        cmd_args(
+            compile_ctx.internal_tools_info.check_global_allocator,
+            "scan",
+            cmd_args(out.as_output(), format = "--out={}"),
+            cmd_args(metadata, format = "--metadata={}"),
+            compile_ctx.toolchain_info.compiler,
+        ),
+        # For the unstable `-Zls`.
+        env = {"RUSTC_BOOTSTRAP": "1"},
+        category = "rust_global_allocator_scan",
+    )
+    return out
+
+def _scan_arg(flag: str, label: TargetLabel, scan: Artifact) -> cmd_args:
+    return cmd_args(flag, str(label), scan)
+
+# What a link that `_check_global_allocator` checks produces.
+_ModuleKind = enum("binary", "library", "extension")
+
+# Fails the link if the module gets a `#[global_allocator]` that other modules
+# with Rust code would not use, or more than one. On ELF, every module's
+# fallbacks forward to the executable's (see `allocator_shim.rs`). `own_scan` is
+# that of the crate being linked into a shared library; a bin crate has no
+# metadata to scan.
+def _check_global_allocator(
+    ctx: AnalysisContext,
+    compile_ctx: CompileContext,
+    name: str,
+    kind: _ModuleKind,
+    dep_link_strategy: LinkStrategy,
+    own_scan: Artifact | None = None,
+) -> LinkArgs | None:
+    pic_behavior = compile_ctx.cxx_toolchain_info.pic_behavior
+    static_libs = [_scan_arg("--static-lib", ctx.label.raw_target(), own_scan)] if own_scan else []
+    shared_libs = []
+    for crate in graph_crates(compile_ctx.crate_deps.graph):
+        if not crate.global_allocator_scan:
+            continue
+        if get_lib_output_style(dep_link_strategy, crate.preferred_linkage, pic_behavior) == LibOutputStyle("shared_lib"):
+            shared_libs.append(_scan_arg("--shared-lib", crate.label.raw_target(), crate.global_allocator_scan))
+        else:
+            static_libs.append(_scan_arg("--static-lib", crate.label.raw_target(), crate.global_allocator_scan))
+    if not shared_libs:
+        return None
+
+    stamp = ctx.actions.declare_output(name + ".global_allocator_check", has_content_based_path = True)
+    ctx.actions.run(
+        cmd_args(
+            compile_ctx.internal_tools_info.check_global_allocator,
+            "check",
+            cmd_args(stamp.as_output(), format = "--out={}"),
+            cmd_args(str(ctx.label.raw_target()), format = "--label={}"),
+            "--kind=" + kind.value,
+            ["--forwarded"] if kind == _ModuleKind("binary") and compile_ctx.cxx_toolchain_info.linker_info.type == LinkerType("gnu") else [],
+            static_libs,
+            shared_libs,
+        ),
+        category = "rust_global_allocator_check",
+        identifier = name,
+    )
+    return LinkArgs(flags = [cmd_args(hidden = stamp)])
+
 def _windows_export_def(ctx: AnalysisContext, compile_ctx: CompileContext, static_lib: LinkInfo) -> Artifact:
     deffile = ctx.actions.declare_output("{}.def".format(compile_ctx.soname), has_content_based_path = True)
     ctx.actions.run(
@@ -2600,6 +2672,8 @@ def rust_link_shared(
     compile_ctx: CompileContext,
     dep_link_style: LinkStrategy,
     static_lib: LinkInfo,
+    # What `global_allocator_scan` gave for `static_lib`.
+    allocator_scan: Artifact | None,
     # Defaults to `shared/<soname>`, carrying the soname as `DT_SONAME`.
     # A Python extension is loaded by file path and has no soname.
     output: str | None = None,
@@ -2640,10 +2714,14 @@ def rust_link_shared(
 
     if compile_ctx.cxx_toolchain_info.linker_info.type == LinkerType("windows"):
         link_args.append(LinkArgs(flags = [cmd_args(_windows_export_def(ctx, compile_ctx, static_lib), format = "/DEF:{}")]))
+    output = output or "shared/" + compile_ctx.soname
+    allocator_check = _check_global_allocator(ctx, compile_ctx, output, _ModuleKind("library" if set_soname else "extension"), dep_link_style, allocator_scan)
+    if allocator_check:
+        link_args.append(allocator_check)
 
     return cxx_link_shared_library(
         ctx = ctx,
-        output = output or "shared/" + compile_ctx.soname,
+        output = output,
         opts = link_options(
             links = link_args,
             link_execution_preference = LinkExecutionPreference("any"),
@@ -2792,6 +2870,10 @@ def rust_link_binary(
             flags.append("-Wl,-u,__llvm_profile_runtime")
 
         links.append(LinkArgs(flags = flags))
+
+    allocator_check = _check_global_allocator(ctx, compile_ctx, output.short_path, _ModuleKind("binary"), dep_link_strategy)
+    if allocator_check:
+        links.append(allocator_check)
 
     links += [
         rust_objects,

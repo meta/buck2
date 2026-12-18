@@ -1682,11 +1682,17 @@ pub(crate) struct StarlarkDeserializerImpl<'a, 'de, 'fv> {
     pagable: &'a mut dyn PagableDeserializer<'de>,
     /// Shared registry of per-heap deserialization state. Cross-heap pointer
     /// resolution looks up the target heap by `heap_id` here.
-    scope: Arc<StarlarkDeserScope>,
+    ///
+    /// Borrowed, as the storage and the origin are: a context is made for every value
+    /// that is built, on every thread that builds one, and a handle of its own to each
+    /// would have all those threads write to the same three reference counts.
+    scope: &'a Arc<StarlarkDeserScope>,
+    /// The storage that `pagable` reads from.
+    storage: &'a PagableStorageHandle,
     /// The heap whose values this context deserializes, when known: where a
     /// pointer into a heap not bound yet is looked for, and what retains it
     /// once found (see `resolve_missing_heap`).
-    origin: Option<FrozenHeapArc>,
+    origin: Option<&'a FrozenHeapArc>,
     /// The brand this context deserializes at; see [`recover_from_pagable`](Self::recover_from_pagable).
     brand: PhantomData<Value<'fv>>,
 }
@@ -1723,7 +1729,25 @@ impl<'de> StarlarkDeserializerImpl<'_, 'de, '_> {
         origin: &FrozenHeapArc,
         f: impl for<'fv> FnOnce(&mut StarlarkDeserializerImpl<'_, 'de, 'fv>) -> R,
     ) -> R {
-        Self::recover_from_pagable_impl(deserializer, Some(origin.dupe()), f)
+        Self::recover_from_pagable_impl(deserializer, Some(origin), f)
+    }
+
+    /// [`recover_from_pagable_in`](Self::recover_from_pagable_in) for a caller that has the
+    /// storage `deserializer` reads from and its scope at hand.
+    fn recover_in_scope<R>(
+        deserializer: &mut dyn PagableDeserializer<'de>,
+        origin: &FrozenHeapArc,
+        scope: &Arc<StarlarkDeserScope>,
+        storage: &PagableStorageHandle,
+        f: impl for<'fv> FnOnce(&mut StarlarkDeserializerImpl<'_, 'de, 'fv>) -> R,
+    ) -> R {
+        f(&mut StarlarkDeserializerImpl {
+            pagable: deserializer,
+            scope,
+            storage,
+            origin: Some(origin),
+            brand: PhantomData,
+        })
     }
 
     /// Owning results can escape independently of an enclosing constructor.
@@ -1739,13 +1763,15 @@ impl<'de> StarlarkDeserializerImpl<'_, 'de, '_> {
 
     fn recover_from_pagable_impl<R>(
         deserializer: &mut dyn PagableDeserializer<'de>,
-        origin: Option<FrozenHeapArc>,
+        origin: Option<&FrozenHeapArc>,
         f: impl for<'fv> FnOnce(&mut StarlarkDeserializerImpl<'_, 'de, 'fv>) -> R,
     ) -> R {
         let scope = Self::get_or_create_scope(deserializer);
+        let storage = deserializer.storage();
         f(&mut StarlarkDeserializerImpl {
             pagable: deserializer,
-            scope,
+            scope: &scope,
+            storage: &storage,
             origin,
             brand: PhantomData,
         })
@@ -1783,13 +1809,12 @@ impl<'de, 'fv> StarlarkDeserializeContext<'de, 'fv> for StarlarkDeserializerImpl
 
     fn deserialize_value(&mut self) -> crate::Result<Value<'fv>> {
         let serialized = SerializedFrozenValue::pagable_deserialize(self.pagable)?;
-        let storage = self.pagable.storage();
         StarlarkValueResolver {
-            scope: &self.scope,
-            storage: &storage,
+            scope: self.scope,
+            storage: self.storage,
             #[cfg(not(fbcode_build))]
             storage_context: self.pagable.storage_context(),
-            origin: self.origin.as_ref(),
+            origin: self.origin,
             brand: PhantomData,
         }
         .resolve(&serialized)
@@ -1805,8 +1830,8 @@ impl<'de, 'fv> StarlarkDeserializeContext<'de, 'fv> for StarlarkDeserializerImpl
         Some(unsafe {
             DeferredReadContext::new(
                 self.scope.dupe(),
-                self.pagable.storage(),
-                self.origin.as_ref()?.downgrade()?,
+                self.storage.dupe(),
+                self.origin?.downgrade()?,
             )
         })
     }
@@ -1950,7 +1975,7 @@ impl<'fv> StarlarkValueResolver<'_, 'fv> {
 
 /// Construction guards must leave scope before the caller waits for readiness.
 fn deserialize_claim(
-    scope: &StarlarkDeserScope,
+    scope: &Arc<StarlarkDeserScope>,
     storage: &PagableStorageHandle,
     target_heap: &FrozenHeapArc,
     slot_claim: SlotClaimGuard<'_>,
@@ -1973,9 +1998,13 @@ fn deserialize_claim(
         // SAFETY: metadata parsing computed this position from the target
         // heap's offset table, so it is valid in this recipe's bytes.
         unsafe { de.seek(target.abs_pos) };
-        StarlarkDeserializerImpl::recover_from_pagable_in(&mut *de, target_heap, |nested_ctx| {
-            (target.vtable.starlark_deserialize)(target.raw_ptr, nested_ctx)
-        })
+        StarlarkDeserializerImpl::recover_in_scope(
+            &mut *de,
+            target_heap,
+            scope,
+            storage,
+            |nested_ctx| (target.vtable.starlark_deserialize)(target.raw_ptr, nested_ctx),
+        )
     };
     if let Err(e) = result {
         slot_claim.abort(&e);
@@ -1997,7 +2026,7 @@ fn deserialize_claim(
 /// recording a readiness dependency on the current claim. Outside construction
 /// it waits for transitive readiness before letting the pointer escape.
 pub(crate) fn resolve_in_loaded_heap(
-    scope: &StarlarkDeserScope,
+    scope: &Arc<StarlarkDeserScope>,
     storage: &PagableStorageHandle,
     target_heap: &FrozenHeapArc,
     value_index: u32,

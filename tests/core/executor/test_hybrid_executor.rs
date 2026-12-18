@@ -345,6 +345,52 @@ async fn test_hybrid_executor_prefer_remote_local_fallback(buck: &Buck) -> anyho
 }
 
 #[buck_test(meta_only = "remote execution")]
+async fn test_hybrid_over_quota_local_fallback(buck: &mut Buck) -> anyhow::Result<()> {
+    const FULL: &str = "root//executor_race_tests:slower_remotely_and_works_on_both_full_hybrid";
+    const FALLBACK: &str =
+        "root//executor_race_tests:slower_remotely_and_works_on_both_fallback_only";
+
+    buck.set_env(
+        "BUCK2_TEST_INJECTED_RE_EXCEEDED_QUOTAS",
+        "worker_units:global:buck2-testing:linux-remote-execution",
+    );
+    for (target, preference, enabled, expected_executor) in [
+        (FULL, Some("--prefer-remote"), true, "Local"),
+        (FALLBACK, None, true, "Local"),
+        (FULL, Some("--prefer-remote"), false, "Re"),
+        (FULL, Some("--remote-only"), true, "Re"),
+    ] {
+        let setting = format!("remote_execution.fallback_on_over_quota={enabled}");
+        let cache_buster = format!("test.cache_buster={}", random_string());
+        let mut args = vec![
+            target,
+            "--no-remote-cache",
+            "--setting",
+            &setting,
+            "-c",
+            &cache_buster,
+        ];
+        args.extend(preference);
+        buck.build(&args).await?;
+
+        let submissions =
+            filter_events(buck, &["Event", "data", "SpanStart", "data", "ReSubmit"]).await?;
+        assert_eq!(
+            submissions.len(),
+            1,
+            "{target}, {preference:?}, enabled={enabled}"
+        );
+        let commands = read_what_ran(buck, &[]).await?;
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        assert_eq!(
+            commands[0]["reproducer"]["executor"], expected_executor,
+            "{target}, {preference:?}, enabled={enabled}"
+        );
+    }
+    Ok(())
+}
+
+#[buck_test(meta_only = "remote execution")]
 async fn test_hybrid_executor_prefer_remote(buck: &Buck) -> anyhow::Result<()> {
     // Build execution is sequential and remote first with --prefer-remote
     // using an action that succeeds slowly on RE and fails fast locally

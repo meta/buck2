@@ -29,6 +29,13 @@ pub struct RemoteExecution {
         overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     fallback_on_estimated_queue_time_exceeds_s: Option<u64>,
+    /// Cancels an over-quota remote queue wait when an unused local fallback
+    /// is available. Intended for CI lanes with spare local capacity.
+    #[setting(
+        buckconfig_fallback = "buck2.re_fallback_on_over_quota",
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    fallback_on_over_quota: Option<bool>,
     /// Bytes of output directory listings a command downloads at once; a
     /// download that would exceed this waits. Unset for no limit.
     #[setting(

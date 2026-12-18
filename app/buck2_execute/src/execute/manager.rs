@@ -60,6 +60,8 @@ pub struct CommandExecutionManagerInner {
     /// local leg's `liveliness_observer` also carries the remote leg's claim guard, which the
     /// remote leg restores when it fails after claiming, so it is set apart there.
     pub command_liveliness_observer: Arc<dyn LivelinessObserver>,
+    /// Whether this remote leg has a local executor waiting to take over if it cancels.
+    has_pending_local_fallback: bool,
     pub intend_to_fallback_on_failure: bool,
     pub execution_kind: Option<CommandExecutionKind>,
     pub was_result_delayed: Arc<AtomicBool>,
@@ -84,6 +86,7 @@ impl CommandExecutionManager {
                 events,
                 command_liveliness_observer: liveliness_observer.dupe(),
                 liveliness_observer,
+                has_pending_local_fallback: false,
                 intend_to_fallback_on_failure: false,
                 execution_kind: None,
                 was_result_delayed: Arc::new(AtomicBool::new(false)),
@@ -99,6 +102,7 @@ impl CommandExecutionManager {
             events,
             liveliness_observer,
             command_liveliness_observer: _,
+            has_pending_local_fallback: _,
             intend_to_fallback_on_failure: _,
             execution_kind,
             was_result_delayed: _,
@@ -149,6 +153,19 @@ impl CommandExecutionManager {
     ) -> Self {
         self.inner.intend_to_fallback_on_failure = intend_to_fallback_on_failure;
         self
+    }
+
+    pub fn with_pending_local_fallback(mut self, has_pending_local_fallback: bool) -> Self {
+        self.inner.has_pending_local_fallback = has_pending_local_fallback;
+        self
+    }
+
+    pub fn has_pending_local_fallback(&self) -> bool {
+        self.inner.has_pending_local_fallback
+            && !self
+                .inner
+                .was_result_delayed
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn with_execution_kind(mut self, execution_kind: CommandExecutionKind) -> Self {

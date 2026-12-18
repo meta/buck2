@@ -183,6 +183,13 @@ where
             manager.inner.waiting_data.clone(),
         );
 
+        let fallback_only = fallback_only && !command.request.force_full_hybrid_if_capable();
+        let has_pending_local_fallback = !is_limited
+            && !executor_preference.requires_remote()
+            && !executor_preference.requires_local()
+            && !executor_preference.prefers_local()
+            && (executor_preference.prefers_remote() || fallback_only);
+
         let remote_manager = CommandExecutionManager::new(
             Box::new(ReClaimManager::new(
                 local_execution_liveliness_guard,
@@ -193,7 +200,8 @@ where
             manager.inner.liveliness_observer.dupe(),
             manager.inner.waiting_data.clone(),
         )
-        .with_intend_to_fallback_on_failure(fallback_on_failure);
+        .with_intend_to_fallback_on_failure(fallback_on_failure)
+        .with_pending_local_fallback(has_pending_local_fallback);
         let was_result_delayed = remote_manager.inner.was_result_delayed.dupe();
         let remote_result = self.remote_exec_cmd(command, remote_manager, cancellations);
 
@@ -283,8 +291,6 @@ where
                     }
                 }
             };
-
-        let fallback_only = fallback_only && !command.request.force_full_hybrid_if_capable();
 
         let scheduling_mode: SchedulingMode;
         let ((mut first_res, first_priority), second) =

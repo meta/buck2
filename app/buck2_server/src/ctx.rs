@@ -1106,6 +1106,9 @@ impl DiceCommandUpdater<'_, '_> {
             enable_miniperf,
             re_cancel_on_estimated_queue_time_exceeds,
             re_fallback_on_estimated_queue_time_exceeds,
+            re_fallback_on_over_quota: remote_execution
+                .fallback_on_over_quota(&mut buckconfig)?
+                .unwrap_or_default(),
             re_affinity_sketch_min_input_bytes,
         };
 

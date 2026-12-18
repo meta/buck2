@@ -1656,6 +1656,7 @@ impl RemoteExecutionClientImpl {
         let action_digest_str = action_digest.to_string();
         let mut queue_stats = QueueStats::default();
         let mut exe_stage = Stage::QUEUED;
+        let mut stayed_queued = true;
         let mut execution_started = ExecutionStarted::No;
         let mut operation_metadata = None;
         let mut log_stream_emitted = false;
@@ -1695,6 +1696,27 @@ impl RemoteExecutionClientImpl {
                     has_affinity_sketch,
                 ),
             };
+            if knobs.re_fallback_on_over_quota
+                && stayed_queued
+                && matches!(&report_stage, re_stage::Stage::QueueOverQuota(_))
+                && manager.has_pending_local_fallback()
+            {
+                // Dropping the Execute stream stops this client from waiting. Dispatch
+                // can race against cancellation, as with other hybrid fallbacks.
+                return executor_stage_async(
+                    buck2_data::ReStage {
+                        stage: Some(report_stage),
+                    },
+                    async {
+                        Ok(ExecuteResponseOrCancelled::Cancelled(
+                            Cancelled::default(),
+                            queue_stats,
+                            execution_started,
+                        ))
+                    },
+                )
+                .await;
+            }
             let progress_response = wait_for_response_or_stage_change(
                 &mut receiver,
                 exe_stage,
@@ -1730,6 +1752,7 @@ impl RemoteExecutionClientImpl {
 
             // Change the stage
             exe_stage = progress_response.stage;
+            stayed_queued &= exe_stage == Stage::QUEUED;
             if exe_stage == Stage::EXECUTING {
                 execution_started = ExecutionStarted::Yes;
             }

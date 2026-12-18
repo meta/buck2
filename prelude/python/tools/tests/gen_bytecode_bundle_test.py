@@ -16,6 +16,7 @@ import py_compile
 import tempfile
 import tracemalloc
 import unittest
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from importlib.util import cache_from_source, MAGIC_NUMBER
 from pathlib import Path
@@ -64,7 +65,10 @@ class BundleTestBase(unittest.TestCase):
         self.root = Path(tmpdir.name)
 
     def _library(
-        self, name: str, sources: dict[str, str], pyc_field: str | None = None
+        self,
+        name: str,
+        sources: Mapping[str, str | Callable[[], str]],
+        pyc_field: str | None = None,
     ) -> Library:
         """Compile one `python_library` the way `compile.py` does.
 
@@ -79,7 +83,7 @@ class BundleTestBase(unittest.TestCase):
         for source_relpath, source in sources.items():
             src = self.root / name / "src" / source_relpath
             src.parent.mkdir(parents=True, exist_ok=True)
-            src.write_text(source, encoding="utf8")
+            src.write_text(source() if callable(source) else source, encoding="utf8")
 
             dest = cache_from_source(source_relpath)
             pyc = bytecode_dir / dest
@@ -247,8 +251,10 @@ class BuildTest(BundleTestBase):
 
     def test_payload_is_streamed_rather_than_buffered(self) -> None:
         # A binary's whole bytecode must never be resident at once.
-        blob = "x" * (8 * 1024 * 1024)
-        library = self._library("large", {"large.py": f"VALUE = '{blob}'"})
+        blob_size = 8 * 1024 * 1024
+        library = self._library(
+            "large", {"large.py": lambda: f"VALUE = '{'x' * blob_size}'"}
+        )
 
         # `get_traced_memory` reports the whole process, and `start()` is a
         # no-op while tracing is already on, so measure what `_build` adds on
@@ -264,8 +270,8 @@ class BuildTest(BundleTestBase):
             if not was_tracing:
                 tracemalloc.stop()
 
-        self.assertGreater(out.stat().st_size, len(blob))
-        self.assertLess(peak - baseline, len(blob) // 2)
+        self.assertGreater(out.stat().st_size, blob_size)
+        self.assertLess(peak - baseline, blob_size // 2)
 
 
 class CollectTest(unittest.TestCase):

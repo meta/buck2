@@ -621,16 +621,7 @@ impl DaemonStartupConfig {
                 config,
             )?,
             log_download_method,
-            macos_qos_class: {
-                if buck2_env!("BUCK2_DISABLE_MACOS_QOS", bool)? {
-                    return Err(buck2_error::buck2_error!(
-                        buck2_error::ErrorTag::Input,
-                        "`BUCK2_DISABLE_MACOS_QOS` is not supported, set \
-                         `daemon.macos_qos_class = \"skip_lowering\"` in `.bucksettings.toml` instead"
-                    ));
-                }
-                settings.daemon.macos_qos_class(&mut buckconfig)?
-            },
+            macos_qos_class: settings.daemon.macos_qos_class(&mut buckconfig)?,
             daemon_idle_timeout_s: settings.daemon.idle_timeout_s(&mut buckconfig)?,
             hydration: HydrationConfig::from_settings(settings),
         };

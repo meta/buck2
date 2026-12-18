@@ -24,7 +24,7 @@ path = "top/main.rs"
 test = false
 
 [dependencies]
-annotate-snippets = "0.12.17"
+annotate-snippets = "0.12.18"
 anstyle-parse = "1.0.1"
 anyhow = "1.0.105"
 anymap3 = "1.1.0"

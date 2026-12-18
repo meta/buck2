@@ -57,7 +57,8 @@ load(
     "get_default_info",
     "get_java_version_attributes",
 )
-load("@prelude//jvm:attrs.bzl", "jvm_common", "min_sdk_version", "pre_dex_desugar_classpath_view")
+load("@prelude//jvm:attrs.bzl", "is_exec_platform_attr", "jvm_common", "min_sdk_version", "pre_dex_desugar_classpath_view")
+load("@prelude//jvm:cd_jar_creator_util.bzl", "checks_source_only_abi_classpath")
 load("@prelude//jvm:launcher_runtime.bzl", "KSP2_RUNNER_JVM_ARGS", "KSP2_RUNNER_MAIN_CLASS", "jvm_tool_command")
 load("@prelude//jvm:nullsafe.bzl", "get_nullsafe_info")
 load(
@@ -545,6 +546,7 @@ def build_kotlin_library(
                     source_only_abi_annotation_processor_param_overrides = annotation_processor_properties.source_only_abi_annotation_processor_param_overrides,
                 ),
                 "bootclasspath_entries": bootclasspath_for_kotlinc,
+                "check_source_only_abi_classpath": checks_source_only_abi_classpath(ctx),
                 "ctx": ctx,
                 "custom_jdk_info": custom_jdk_info,
                 "debug_port": getattr(ctx.attrs, "debug_port", None),
@@ -1206,6 +1208,7 @@ kotlin_library = prelude_rule(
             "_dex_toolchain": toolchains_common.dex(),
             "_exec_os_type": buck.exec_os_type_arg(),
             "_is_building_android_binary": is_building_android_binary_attr(),
+            "_is_exec_platform": is_exec_platform_attr(),
             "_java_toolchain": toolchains_common.java(),
             "_kotlin_toolchain": toolchains_common.kotlin(),
         }

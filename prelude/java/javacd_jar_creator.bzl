@@ -42,6 +42,7 @@ load(
     "OutputPaths",
     "TargetType",
     "base_qualified_name",
+    "checks_source_only_abi_classpath",
     "declare_prefixed_output",
     "define_output_paths",
     "encode_command",
@@ -120,8 +121,9 @@ def create_jar_artifact_javacd(
 
     compiling_deps_tset = get_compiling_deps_tset(actions, deps, [additional_classpath_entries] if additional_classpath_entries else [])
     full_library_compiler_depth = compiler_depth_for_action(label, "javacd_jar", compiling_deps_tset, identifier = actions_identifier)
+    check_source_only_abi_classpath = checks_source_only_abi_classpath(ctx)
     source_only_abi_compiling_deps = (
-        get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps)
+        get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps, check_classpath = check_source_only_abi_classpath)
         if abi_generation_mode == AbiGenerationMode("source_only")
         else None
     )
@@ -207,6 +209,7 @@ def create_jar_artifact_javacd(
             compiling_deps_tset = compiling_deps_tset,
             source_only_abi_deps = source_only_abi_deps,
             source_only_abi_compiling_deps = source_only_abi_compiling_deps,
+            check_source_only_abi_classpath = check_source_only_abi_classpath,
             class_abi_jar = class_abi_jar,
             class_abi_output_dir = class_abi_output_dir,
             track_class_usage = track_class_usage,

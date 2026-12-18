@@ -56,7 +56,7 @@ load(
     "get_java_version_attributes",
     "to_java_version",
 )
-load("@prelude//jvm:attrs.bzl", "jvm_common", "min_sdk_version", "pre_dex_desugar_classpath_view")
+load("@prelude//jvm:attrs.bzl", "is_exec_platform_attr", "jvm_common", "min_sdk_version", "pre_dex_desugar_classpath_view")
 load("@prelude//jvm:cd_jar_creator_util.bzl", "postprocess_jar")
 load("@prelude//jvm:nullsafe.bzl", "get_nullsafe_info")
 load("@prelude//linking:shared_libraries.bzl", "SharedLibraryInfo")
@@ -403,8 +403,6 @@ def compile_to_jar(
         annotation_processor_properties = AnnotationProcessorProperties(annotation_processors = [], annotation_processor_params = [])
     if not source_only_abi_deps:
         source_only_abi_deps = []
-
-    # TODO(cjhopman): Should verify that source_only_abi_deps are contained within the normal classpath.
 
     java_toolchain = ctx.attrs._java_toolchain[JavaToolchainInfo]
     if not source_level:
@@ -1079,6 +1077,7 @@ java_library = prelude_rule(
             "_dex_toolchain": toolchains_common.dex(),
             "_exec_os_type": buck.exec_os_type_arg(),
             "_is_building_android_binary": is_building_android_binary_attr(),
+            "_is_exec_platform": is_exec_platform_attr(),
             "_java_toolchain": toolchains_common.java(),
         }
         | buck.licenses_arg()

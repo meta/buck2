@@ -88,6 +88,7 @@ def create_jar_artifact_kotlincd(
     deps: list[Dependency],
     required_for_source_only_abi: bool,
     source_only_abi_deps: list[Dependency],
+    check_source_only_abi_classpath: bool,
     extra_arguments: cmd_args,
     additional_classpath_entries: JavaCompilingDepsTSet | None,
     bootclasspath_entries: list[Artifact],
@@ -214,7 +215,7 @@ def create_jar_artifact_kotlincd(
     source_only_abi_applicability_classpath_origins = []
     so_abi_deps = None
     if actual_abi_generation_mode == AbiGenerationMode("source_only"):
-        so_abi_deps = get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps)
+        so_abi_deps = get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps, check_classpath = check_source_only_abi_classpath)
         # Availability jars cost one extra action per source_only library; only
         # incrementally-compiled targets recover that cost, so the rest keep
         # the full source-only-ABI jars on the applicability classpath.
@@ -548,6 +549,7 @@ def create_jar_artifact_kotlincd(
             final_jar = define_library,
             compiling_deps_tset = compiling_deps_tset,
             source_only_abi_deps = source_only_abi_deps,
+            check_source_only_abi_classpath = check_source_only_abi_classpath,
             class_abi_jar = class_abi_jar,
             class_abi_output_dir = class_abi_output_dir,
             track_class_usage = kotlin_toolchain.track_class_usage_plugin != None,

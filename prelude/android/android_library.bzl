@@ -38,7 +38,7 @@ load(
     "get_java_version_attributes",
     "get_string_concat_inline_javac_args",
 )
-load("@prelude//jvm:attrs.bzl", "jvm_common", "min_sdk_version", "pre_dex_desugar_classpath_view")
+load("@prelude//jvm:attrs.bzl", "is_exec_platform_attr", "jvm_common", "min_sdk_version", "pre_dex_desugar_classpath_view")
 load("@prelude//kotlin:kotlin_library.bzl", "build_kotlin_library")
 load("@prelude//target_stats:target_stats.bzl", "CycleMode", "target_stats_providers_and_subtargets")
 load("@prelude//target_stats:target_stats_config.bzl", "TARGET_STATS_ENABLED")
@@ -375,6 +375,7 @@ android_library = prelude_rule(
             "_dex_toolchain": toolchains_common.dex(),
             "_exec_os_type": buck.exec_os_type_arg(),
             "_is_building_android_binary": is_building_android_binary_attr(),
+            "_is_exec_platform": is_exec_platform_attr(),
             "_java_toolchain": toolchains_common.java_for_android(),
             "_kotlin_toolchain": toolchains_common.kotlin_for_android(),
         }

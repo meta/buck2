@@ -202,27 +202,43 @@ def get_source_only_abi_compiling_deps(
     actions: AnalysisActions,
     compiling_deps_tset: [JavaCompilingDepsTSet, None],
     source_only_abi_deps: list[Dependency],
+    check_classpath: bool = True,
 ) -> JavaCompilingDepsTSet | SourceOnlyAbiCompilingDepsTSet:
     if not source_only_abi_deps and compiling_deps_tset != None:
         return compiling_deps_tset
-    source_only_abi_compiling_deps = []
-    if compiling_deps_tset:
-        source_only_abi_deps_filter = {}
-        for d in source_only_abi_deps:
-            info = d.get(JavaLibraryInfo)
-            if not info:
-                fail("source_only_abi_deps must produce a JavaLibraryInfo but '{}' does not, please remove it".format(d.label))
-            if info.library_output:
-                source_only_abi_deps_filter[info.library_output.abi] = True
-            elif info.compiling_deps:
-                for exported in info.compiling_deps.traverse():
-                    source_only_abi_deps_filter[exported.abi] = True
+    if not check_classpath and not compiling_deps_tset:
+        # Unchecked, an entry is not validated: with no compile classpath it selects nothing.
+        return actions.tset(SourceOnlyAbiCompilingDepsTSet, value = [])
+    compiling_deps = list(compiling_deps_tset.traverse()) if compiling_deps_tset else []
+    on_compile_classpath = {dep.abi: True for dep in compiling_deps}
+    source_only_abi_deps_filter = {}
+    for d in source_only_abi_deps:
+        info = d.get(JavaLibraryInfo)
+        if not info:
+            fail("source_only_abi_deps must produce a JavaLibraryInfo but '{}' does not, please remove it".format(d.label))
+        if info.library_output:
+            # The reduced classpath is a filter over the compile classpath: an entry off it would be dropped silently.
+            if check_classpath and info.library_output.abi not in on_compile_classpath:
+                fail(
+                    "source_only_abi_deps entry '{}' is not on the compile classpath: add it to deps, directly or through a dep's exported_deps, or remove it".format(
+                        d.label
+                    )
+                )
+            source_only_abi_deps_filter[info.library_output.abi] = True
+        elif info.compiling_deps:
+            for exported in info.compiling_deps.traverse():
+                source_only_abi_deps_filter[exported.abi] = True
 
-        def filter_compiling_deps(dep):
-            return dep.abi in source_only_abi_deps_filter or dep.required_for_source_only_abi
+    def filter_compiling_deps(dep):
+        return dep.abi in source_only_abi_deps_filter or dep.required_for_source_only_abi
 
-        source_only_abi_compiling_deps = [compiling_dep for compiling_dep in list(compiling_deps_tset.traverse()) if filter_compiling_deps(compiling_dep)]
-    return actions.tset(SourceOnlyAbiCompilingDepsTSet, value = source_only_abi_compiling_deps)
+    return actions.tset(SourceOnlyAbiCompilingDepsTSet, value = [dep for dep in compiling_deps if filter_compiling_deps(dep)])
+
+def checks_source_only_abi_classpath(ctx: AnalysisContext) -> bool:
+    """Whether a `source_only_abi_deps` entry off the compile classpath fails
+    analysis. On an execution platform such an entry is inert: a select() can
+    drop its provider there, and the library compile cannot see it either."""
+    return not getattr(ctx.attrs, "_is_exec_platform", False)
 
 def get_source_only_abi_jars(
     source_only_abi_compiling_deps: JavaCompilingDepsTSet | SourceOnlyAbiCompilingDepsTSet,
@@ -753,6 +769,7 @@ def generate_abi_jars(
     kotlin_extra_params_builder: typing.Callable | None = None,
     source_only_abi_compiling_deps: JavaCompilingDepsTSet | SourceOnlyAbiCompilingDepsTSet | None = None,
     source_only_abi_override: typing.Any = None,
+    check_source_only_abi_classpath: bool = True,
 ) -> tuple:
     class_abi = None
     source_abi = None
@@ -827,7 +844,12 @@ def generate_abi_jars(
                 source_only_abi_classpath_jars_tag = actions.artifact_tag()
                 source_only_abi_dir = declare_prefixed_output(actions, source_only_abi_identifier, "dir", uses_content_based_paths, dir = True)
                 if source_only_abi_compiling_deps == None:
-                    source_only_abi_compiling_deps = get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps)
+                    source_only_abi_compiling_deps = get_source_only_abi_compiling_deps(
+                        actions,
+                        compiling_deps_tset,
+                        source_only_abi_deps,
+                        check_classpath = check_source_only_abi_classpath,
+                    )
 
                 if kotlin_extra_params_builder:
                     source_only_abi_kotlin_extra_params = kotlin_extra_params_builder()

@@ -26,7 +26,7 @@ load("@prelude//decls:common.bzl", "TargetCpuType", "buck")
 load("@prelude//decls:toolchains_common.bzl", "toolchains_common")
 load("@prelude//java:java_providers.bzl", "create_java_packaging_dep", "get_all_java_packaging_deps", "get_all_java_packaging_deps_from_packaging_infos")
 load("@prelude//java:java_toolchain.bzl", "JavaToolchainInfo")
-load("@prelude//jvm:attrs.bzl", "jvm_common")
+load("@prelude//jvm:attrs.bzl", "is_exec_platform_attr", "jvm_common")
 load("@prelude//target_stats:target_stats.bzl", "target_stats_aggregate_providers_and_subtargets")
 load("@prelude//utils:argfile.bzl", "argfile")
 load("@prelude//utils:utils.bzl", "flatten")
@@ -356,6 +356,7 @@ android_aar = prelude_rule(
             "runtime_deps": attrs.list(attrs.dep(), default = []),
             "source": attrs.option(attrs.string(), default = None),
             "source_only_abi_deps": attrs.list(attrs.dep(), default = []),
+            "_is_exec_platform": is_exec_platform_attr(),
             "srcs": attrs.list(attrs.source(), default = []),
             "strip_libraries": attrs.default_only(attrs.bool(default = not DISABLE_STRIPPING)),
             "target": attrs.option(attrs.string(), default = None),

@@ -22,7 +22,7 @@ load("@prelude//java:java_library.bzl", "build_java_library", "jvm_target_stats"
 load("@prelude//java:java_providers.bzl", "JavaLibraryInfo", "JavaPackagingInfo", "get_all_java_packaging_deps_tset")
 load("@prelude//java:java_toolchain.bzl", "JavaTestToolchainInfo", "JavaToolchainInfo")
 load("@prelude//java/utils:java_more_utils.bzl", "get_path_separator_for_exec_os")
-load("@prelude//jvm:attrs.bzl", "jvm_common")
+load("@prelude//jvm:attrs.bzl", "is_exec_platform_attr", "jvm_common")
 load(
     "@prelude//linking:shared_libraries.bzl",
     "SharedLibraryInfo",
@@ -432,6 +432,7 @@ java_test = prelude_rule(
             "_build_only_native_code": attrs.default_only(attrs.bool(default = is_build_only_native_code())),
             "_exec_os_type": buck.exec_os_type_arg(),
             "_is_building_android_binary": attrs.default_only(attrs.bool(default = False)),
+            "_is_exec_platform": is_exec_platform_attr(),
             "_java_test_toolchain": toolchains_common.java_test(),
             "_java_toolchain": toolchains_common.java(),
         }

@@ -8,6 +8,7 @@
 
 load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
 load("@prelude//android:min_sdk_version.bzl", "get_min_sdk_version_constraint_value_name", "get_min_sdk_version_range")
+load("@prelude//cfg/exec_platform:marker.bzl", "get_exec_platform_marker")
 load("@prelude//decls:common.bzl", "AbiGenerationMode")
 
 def _test_env():
@@ -145,6 +146,12 @@ def _exported_provided_deps():
 """,
         ),
     }
+
+def is_exec_platform_attr() -> Attr:
+    """True in an execution platform's configuration. Meta's execution platforms
+    carry the transitioned constraint also when one is the target platform."""
+    marker = "ovr_config//platform/execution/constraints:execution-platform-transitioned" if is_full_meta_repo() else get_exec_platform_marker()
+    return attrs.default_only(attrs.bool(default = select({"DEFAULT": False, marker: True})))
 
 def _source_only_abi_deps():
     return {

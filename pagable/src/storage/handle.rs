@@ -28,6 +28,7 @@ use crate::storage::data::DataKey;
 use crate::storage::data::PagableData;
 #[cfg(feature = "tokio")]
 use crate::storage::overlap::WaitedFor;
+use crate::storage::overlap::row_was_read;
 use crate::storage::traits::PagableStorage;
 use crate::traits::StorageContext;
 
@@ -162,6 +163,7 @@ impl PagableStorageHandle {
         storage.arc_cache().get_or_page_in(type_id, key, || {
             let _held = HeldCell::enter();
             let data = storage.fetch_data_blocking(&key)?;
+            row_was_read();
             let mut deserializer = PagableDeserializerImpl::new(&data, self);
             let recipe: Arc<dyn PagableDeserializerRecipe> =
                 Arc::new(PagableDeserializerRecipeImpl::new(data.dupe()));
@@ -208,6 +210,7 @@ impl PagableStorageHandle {
         key: DataKey,
     ) -> crate::Result<Arc<dyn PagableDeserializerRecipe>> {
         let data = self.backing_storage().fetch_data_blocking(&key)?;
+        row_was_read();
         Ok(Arc::new(PagableDeserializerRecipeImpl::new(data)))
     }
 

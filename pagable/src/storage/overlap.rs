@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -70,7 +71,34 @@ const HELP_AFTER: Duration = Duration::from_micros(200);
 /// the pool is full, and it can be full of threads that wait for this reader.
 const STARVED_AFTER: Duration = Duration::from_millis(10);
 
+/// How many waits of [`STARVED_AFTER`] in a row the reader of a list gives its helpers,
+/// while they finish no load and no thread reads a row, before it gives up on them: a
+/// minute.
+///
+/// Nothing keeps track of the reader's wait for its helpers, so a helper that came to wait
+/// for the reader would wait for good. Giving up fails the read, and with it the reader
+/// lets go of what it holds.
+const GIVE_UP_AFTER_WAITS: u32 = 6_000;
+
 static HELPERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Rows read for arcs so far, by any thread.
+static ROWS_READ: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a row read for an arc. The reader of a list does not give up on its helpers
+/// while rows are read.
+pub(crate) fn row_was_read() {
+    ROWS_READ.fetch_add(1, Ordering::Relaxed);
+}
+
+/// What the read of a list fails with when its reader gave up on its helpers.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Gave up on the helper threads of a list after {waits} waits of {wait:?} in which nothing was read",
+    waits = .0,
+    wait = STARVED_AFTER
+)]
+pub(crate) struct HelpersStalled(u32);
 
 thread_local! {
     static WAITED_FOR: Cell<u32> = const { Cell::new(0) };
@@ -243,6 +271,8 @@ pub(crate) struct Helpers {
     permits: Vec<HelperPermit>,
     #[cfg(feature = "tokio")]
     runtime: tokio::runtime::Handle,
+    /// [`GIVE_UP_AFTER_WAITS`], or fewer in a test.
+    give_up_after: u32,
 }
 
 impl Helpers {
@@ -271,7 +301,11 @@ impl Helpers {
     fn take(wanted: usize) -> Option<Helpers> {
         let runtime = tokio::runtime::Handle::try_current().ok()?;
         let permits = HelperPermit::take(wanted);
-        (permits.len() > 1).then_some(Helpers { permits, runtime })
+        (permits.len() > 1).then_some(Helpers {
+            permits,
+            runtime,
+            give_up_after: GIVE_UP_AFTER_WAITS,
+        })
     }
 
     #[cfg(not(feature = "tokio"))]
@@ -282,6 +316,9 @@ impl Helpers {
     /// Calls `load` for every index below `count` on the helpers, waits for them, and
     /// returns the results in index order, or the failure with the lowest index. After a
     /// failure no further load is started.
+    ///
+    /// Fails with [`HelpersStalled`] when the helpers finish no load, and no thread reads
+    /// a row, for [`GIVE_UP_AFTER_WAITS`].
     pub(crate) fn load_all<T: Send + 'static>(
         self,
         count: usize,
@@ -301,6 +338,10 @@ impl Helpers {
         }
 
         let mut state = list.state();
+        // The loads this list has finished and the rows any thread has read, at the last
+        // wait that timed out, and how many such waits in a row have found them unchanged.
+        let mut progress = (0, 0);
+        let mut stalled_waits = 0;
         while state.loading > 0 || (!state.failed && state.next < count) {
             let (woken, waited) = list
                 .done
@@ -310,6 +351,23 @@ impl Helpers {
             if waited.timed_out() && state.loading == 0 {
                 list.load_rest(state, false);
                 state = list.state();
+            } else if waited.timed_out() {
+                let now = (
+                    state.next - state.loading,
+                    ROWS_READ.load(Ordering::Relaxed),
+                );
+                stalled_waits = if now == progress {
+                    stalled_waits + 1
+                } else {
+                    0
+                };
+                progress = now;
+                if stalled_waits == self.give_up_after {
+                    // No further load is started. One in flight ends when what it waits
+                    // for does.
+                    state.failed = true;
+                    return Err(HelpersStalled(stalled_waits).into());
+                }
             }
         }
         if let Some(panic) = state.panic.take() {
@@ -329,6 +387,7 @@ impl Helpers {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
     use std::thread;
 
     use super::*;
@@ -533,6 +592,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(thread_alloc_since(started_at), (6400, 640));
+    }
+
+    // Helpers park, and `parking_lot_core`'s wait queue casts integers to pointers.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_reader_gives_up_on_helpers_that_finish_no_load() {
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let reader = thread::current().id();
+        // A load on a helper waits for the reader to give up, as one that waited for
+        // something the reader holds would. The reader loads what no helper has taken
+        // yet: its loads wait for a helper to have one in flight.
+        let helping = Arc::new(AtomicBool::new(false));
+        let gave_up = Arc::new(AtomicBool::new(false));
+        let mut helpers = helpers(32);
+        helpers.give_up_after = 5;
+        let error = helpers
+            .load_all(
+                32,
+                Box::new({
+                    let (helping, gave_up) = (helping.clone(), gave_up.clone());
+                    move |index| {
+                        let waits_for = if thread::current().id() == reader {
+                            &helping
+                        } else {
+                            helping.store(true, Ordering::Relaxed);
+                            &gave_up
+                        };
+                        while !waits_for.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Ok(index)
+                    }
+                }),
+            )
+            .unwrap_err();
+        gave_up.store(true, Ordering::Relaxed);
+        assert!(crate::is_transient_read_error(&error), "{error:?}");
     }
 
     #[test]

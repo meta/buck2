@@ -16,6 +16,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use crate::storage::data::DataKey;
+use crate::storage::overlap::HelpersStalled;
 use crate::traits::StorageState;
 
 /// Deferred reads that failed on stored data, kept for the storage's lifetime.
@@ -62,7 +63,9 @@ impl DeferredReadFailures {
 /// Whether `error` says the read failed rather than the data, so a retry can
 /// succeed. Anything not typed as such counts as a failure of the data.
 pub fn is_transient_read_error(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<ReadTimedOut>().is_some() || error.downcast_ref::<ReadRefused>().is_some()
+    error.downcast_ref::<ReadTimedOut>().is_some()
+        || error.downcast_ref::<ReadRefused>().is_some()
+        || error.downcast_ref::<HelpersStalled>().is_some()
 }
 
 /// Why a deferred field could not be read: the error of

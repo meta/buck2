@@ -18,13 +18,6 @@ use std::process;
 /// others may copy-paste code.
 #[macro_export]
 macro_rules! rtabort {
-    ($m:literal) => {
-        $crate::rtabort::rtabort_impl_fixed_string(
-            file!(),
-            line!(),
-            $m,
-        )
-    };
     ($($t:tt)*) => {
         $crate::rtabort::rtabort_impl(
             file!(),
@@ -32,11 +25,6 @@ macro_rules! rtabort {
             format_args!($($t)*),
         )
     };
-}
-
-#[cold]
-pub fn rtabort_impl_fixed_string(file: &str, line: u32, message: &str) -> ! {
-    rtabort_impl(file, line, format_args!("{message}"));
 }
 
 #[cold]
@@ -78,5 +66,42 @@ mod tests {
         // Uncomment to test.
         // rtabort!("test {}", 17);
         // rtabort!("test {}", { panic!(); 17 });
+    }
+
+    // Re-runs the test binary as a subprocess, which Miri cannot.
+    #[cfg(not(miri))]
+    mod message {
+        use crate::process::background_command;
+
+        const HELPER_ENV: &str = "BUCK2_UTIL_RTABORT_MESSAGE_HELPER";
+
+        /// Aborts, but only in the subprocess spawned by `names_a_captured_variable`.
+        #[test]
+        fn helper() {
+            if std::env::var_os(HELPER_ENV).is_none() {
+                return;
+            }
+            let reason = "out of luck";
+            rtabort!("gave up: {reason}");
+        }
+
+        #[test]
+        fn names_a_captured_variable() {
+            let output = background_command(std::env::current_exe().unwrap())
+                .args(["--exact", "rtabort::tests::message::helper", "--nocapture"])
+                .env(HELPER_ENV, "1")
+                .output()
+                .unwrap();
+            // The test harness may run the helper in a child of its own and report the child's
+            // fate in its own output, so look at everything.
+            let report = format!(
+                "{:?}\n{}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!output.status.success(), "{report}");
+            assert!(report.contains("abort: gave up: out of luck"), "{report}");
+        }
     }
 }

@@ -32,15 +32,15 @@ public abstract class StubJarEntry {
       @Nullable InlineFunctionScope inlineFunctionScope,
       boolean keepSynthetic)
       throws IOException {
-    if (isStubbableResource(input, path)) {
-      return StubJarResourceEntry.of(input, path);
-    } else if (input.isClass(path)) {
+    if (input.isClass(path)) {
       if (existingAbiInput != null && existingAbiPathStrings.contains(path.toString())) {
         return StubJarExistingEntry.of(existingAbiInput, path);
       } else {
         return StubJarClassEntry.of(
             input, path, compatibilityMode, inlineFunctionScope, keepSynthetic);
       }
+    } else if (isStubbableResource(input, path)) {
+      return StubJarResourceEntry.of(input, path);
     }
 
     return null;
@@ -80,7 +80,7 @@ public abstract class StubJarEntry {
     return null;
   }
 
-  private static boolean isStubbableResource(LibraryReader input, Path path) {
-    return input.isResource(path);
+  private static boolean isStubbableResource(LibraryReader input, Path path) throws IOException {
+    return input.isResource(path) && !AbiResourceFilter.isNativeBinaryResource(input, path);
   }
 }

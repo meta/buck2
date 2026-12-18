@@ -341,8 +341,9 @@ def create_jar_artifact_kotlincd(
         )
 
     # The library compile, defined once its own source-only ABI is: with the composable applier
-    # parity rule on, it reads that jar and compares the appliers it writes with the ones there. A
-    # Rokoko compiler route, which a target that checks the rule never takes, defines it first.
+    # parity rule on, it reads that jar and compares the appliers it writes with the ones there,
+    # and writes its report when it passes. A Rokoko compiler route, which a target that checks the
+    # rule never takes, defines it first.
     library = {}
 
     rokoko_library_outputs = None
@@ -405,13 +406,24 @@ def create_jar_artifact_kotlincd(
         library["proto"] = rokoko_library_outputs.proto
         library["used_jars_json"] = rokoko_library_outputs.used_jars_json
         library["final_jar_output"] = prepare_library_jar()
+        library["applicability_report"] = None
 
     def define_library(own_source_only_abi: Artifact | None) -> Artifact:
         if "final_jar_output" in library:
             return library["final_jar_output"].final_jar
         library_kotlinc_arguments = extra_kotlinc_arguments
+        applicability_report = None
         if own_source_only_abi != None and kosabi_applicability_cell_root != None and _checks_composable_applier_parity(extra_kotlinc_arguments):
             library_kotlinc_arguments = extra_kotlinc_arguments + ["-P", cmd_args(own_source_only_abi, format = _OWN_SOURCE_ONLY_ABI_OPTION + "{}")]
+
+            # Only a compile that enforces the rule writes the report its validation reads: one that
+            # only logs the rule's findings passes with them.
+            if _composable_applier_parity_mode(extra_kotlinc_arguments) == "true":
+                applicability_report = declare_prefixed_output(actions, actions_identifier, "applicability_report.json", has_content_based_path = True)
+                library_kotlinc_arguments = library_kotlinc_arguments + [
+                    "-P",
+                    cmd_args(applicability_report.as_output(), format = _READY_REPORT_FILE_OPTION + "{}"),
+                ]
         library_command_builder = command_builder(
             kotlin_extra_params = library_extra_params(library_kotlinc_arguments),
             provide_classpath_snapshot = should_kotlinc_run_incrementally,
@@ -442,6 +454,7 @@ def create_jar_artifact_kotlincd(
         library["proto"] = proto
         library["used_jars_json"] = used_jars_json
         library["final_jar_output"] = final_jar_output
+        library["applicability_report"] = applicability_report
         return final_jar_output.final_jar
 
     if not is_creating_subtarget:
@@ -566,15 +579,17 @@ def create_jar_artifact_kotlincd(
         abi_jar_snapshot = generate_java_classpath_snapshot(
             actions, java_toolchain.cp_snapshot_generator, ClasspathSnapshotGranularity("CLASS_MEMBER_LEVEL"), classpath_abi, actions_identifier
         )
-        tracking_outputs = {}
+        sub_target_outputs = {}
         if files_which_skipped_compilation:
-            tracking_outputs["files_which_skipped_compilation"] = files_which_skipped_compilation
+            sub_target_outputs["files_which_skipped_compilation"] = files_which_skipped_compilation
         if jvm_abi_files_which_skipped_compilation:
-            tracking_outputs["jvm_abi_files_which_skipped_compilation"] = jvm_abi_files_which_skipped_compilation
+            sub_target_outputs["jvm_abi_files_which_skipped_compilation"] = jvm_abi_files_which_skipped_compilation
         if rokoko_library_outputs != None:
-            tracking_outputs["kotlin_compile_spec_json"] = rokoko_library_outputs.spec_json
+            sub_target_outputs["kotlin_compile_spec_json"] = rokoko_library_outputs.spec_json
             if rokoko_library_outputs.shadow_report != None:
-                tracking_outputs["rokoko_shadow_report"] = rokoko_library_outputs.shadow_report
+                sub_target_outputs["rokoko_shadow_report"] = rokoko_library_outputs.shadow_report
+        if library["applicability_report"]:
+            sub_target_outputs[APPLICABILITY_REPORT_SUB_TARGET] = library["applicability_report"]
         return (
             make_compile_outputs(
                 full_library = library["final_jar_output"].final_jar,
@@ -595,7 +610,7 @@ def create_jar_artifact_kotlincd(
                 class_names = output_paths.class_names,
             ),
             library["proto"],
-            tracking_outputs,
+            sub_target_outputs,
         )
     else:
         define_library(None)
@@ -627,6 +642,44 @@ _COMPOSABLE_APPLIER_PARITY_OPTION = _APPLICABILITY_PLUGIN_OPTION_PREFIX + "check
 # `true` enforces the rule; `log` runs it with its findings logged. Both read the own source-only ABI.
 _COMPOSABLE_APPLIER_PARITY_MODES = ("true", "log")
 _OWN_SOURCE_ONLY_ABI_OPTION = _APPLICABILITY_PLUGIN_OPTION_PREFIX + "own-source-only-abi="
+_READY_REPORT_FILE_OPTION = _APPLICABILITY_PLUGIN_OPTION_PREFIX + "ready-report-file="
+
+# The sub-target holding the applicability report of a library compile that runs the composable
+# applier parity rule. The compile writes the report only when it passes.
+APPLICABILITY_REPORT_SUB_TARGET = "applicability_report"
+
+def composable_applier_parity_validation(actions: AnalysisActions, applicability_report: Artifact) -> ValidationSpec:
+    """The validation that the library compile passed the composable applier parity rule. Every
+    build whose graph holds the library runs it, so a build that only compiles against the library's
+    source-only ABI also fails when that compile does."""
+    result = actions.declare_output("composable_applier_parity.json")
+
+    def write_result(ctx: AnalysisContext, artifacts, outputs):
+        ctx.actions.write_json(outputs[result], _validation_result(artifacts[applicability_report].read_json()))
+
+    actions.dynamic_output(dynamic = [applicability_report], inputs = [], outputs = [result.as_output()], f = write_result)
+    return ValidationSpec(name = "composable_applier_parity", validation_result = result)
+
+def _validation_result(report: dict) -> dict:
+    """Success for a READY report; for any other, a failure naming its findings and analysis issues."""
+    if report.get("status") == "READY" and report.get("complete") == True:
+        return {"data": {"status": "success"}, "version": 1}
+    lines = ["{}: composable applier parity is {}".format(report.get("target"), report.get("status"))]
+    for finding in report.get("findings", []):
+        location = finding.get("location", {})
+        lines.append(
+            "- {} at {}//{}:{}: {} Fix: {}".format(
+                finding.get("ruleId"),
+                location.get("cell"),
+                location.get("path", "<generated>"),
+                location.get("startLine", "?"),
+                finding.get("summary"),
+                finding.get("bestFix", {}).get("summary"),
+            )
+        )
+    for issue in report.get("analysisIssues", []):
+        lines.append("- {}: {}".format(issue.get("reasonCode"), issue.get("explanation")))
+    return {"data": {"message": "\n".join(lines), "status": "failure"}, "version": 1}
 
 def _composable_applier_parity_mode(extra_kotlinc_arguments: list) -> str | None:
     """The composable applier parity rule's mode, `true` or `log`, or None when the rule is off: its

@@ -66,7 +66,14 @@ load(
     "KotlinToolchainInfo",
 )
 load("@prelude//kotlin:kotlin_utils.bzl", "get_friend_paths", "get_kotlinc_compatible_target", "kotlinc_arg_text")
-load("@prelude//kotlin:kotlincd_jar_creator.bzl", "create_jar_artifact_kotlincd", "ksp2_jvm_default_mode", "library_ksp_options")
+load(
+    "@prelude//kotlin:kotlincd_jar_creator.bzl",
+    "APPLICABILITY_REPORT_SUB_TARGET",
+    "composable_applier_parity_validation",
+    "create_jar_artifact_kotlincd",
+    "ksp2_jvm_default_mode",
+    "library_ksp_options",
+)
 load("@prelude//utils:argfile.bzl", "at_argfile")
 load("@prelude//utils:expect.bzl", "expect")
 load("@prelude//utils:lazy.bzl", "lazy")
@@ -572,7 +579,7 @@ def build_kotlin_library(
                 "target_level": target_level,
             }
 
-            outputs, proto, tracking_outputs = create_jar_artifact_kotlincd(
+            outputs, proto, sub_target_outputs = create_jar_artifact_kotlincd(
                 plugin_params = create_plugin_params(ctx, ctx.attrs.plugins + ctx.attrs.non_exec_dep_plugins_deprecated),
                 extra_arguments = extra_arguments,
                 actions_identifier = "",
@@ -591,10 +598,10 @@ def build_kotlin_library(
                     ]
                 }
 
-            for subtarget_name, tracking_artifact in tracking_outputs.items():
+            for subtarget_name, sub_target_output in sub_target_outputs.items():
                 extra_sub_targets = extra_sub_targets | {
                     subtarget_name: [
-                        DefaultInfo(default_output = tracking_artifact),
+                        DefaultInfo(default_output = sub_target_output),
                     ]
                 }
 
@@ -683,6 +690,8 @@ def build_kotlin_library(
             )
 
             validation_specs = get_attrs_validation_specs(ctx)
+            if APPLICABILITY_REPORT_SUB_TARGET in sub_target_outputs:
+                validation_specs.append(composable_applier_parity_validation(ctx.actions, sub_target_outputs[APPLICABILITY_REPORT_SUB_TARGET]))
             validation_info = ValidationInfo(validations = validation_specs) if validation_specs else None
 
             return JavaProviders(

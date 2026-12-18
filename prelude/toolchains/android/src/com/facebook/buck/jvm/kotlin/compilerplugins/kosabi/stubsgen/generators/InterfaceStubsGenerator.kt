@@ -90,28 +90,28 @@ class InterfaceStubsGenerator : StubsGenerator {
         starImportedStub(context, iType, qualifierList)?.let {
           return it
         }
-      }
-      val full =
-          if (written.pkg.isEmpty()) {
-            val filePkg = context.packageSegmentsOf(iType.containingKtFile)
-            if (filePkg.isEmpty()) {
-              if (log) {
-                Logger.log(
-                    """
+        val filePkg = context.packageSegmentsOf(iType.containingKtFile)
+        if (filePkg.isEmpty()) {
+          if (log) {
+            Logger.log(
+                """
         |  [Warning] ImportTypes not found
         |    - name: $qualifierList
       """
-                        .trimMargin(),
-                )
-              }
-              return null
-            }
-            FullTypeQualifier(filePkg + qualifierList).withMemberAsNestedName()
-          } else written
-      if (full.names.isEmpty()) return null
-      pkg = full.pkgAsString()
-      name = full.names.first()
-      inners = full.names.drop(1)
+                    .trimMargin(),
+            )
+          }
+          return null
+        }
+        pkg = filePkg.joinToString(".")
+        name = qualifierList.first()
+        inners = qualifierList.drop(1)
+      } else {
+        if (written.names.isEmpty()) return null
+        pkg = written.pkgAsString()
+        name = written.names.first()
+        inners = written.names.drop(1)
+      }
     } else {
       pkg = imp.pkgAsString()
       name = imp.names.first()
@@ -147,11 +147,13 @@ class InterfaceStubsGenerator : StubsGenerator {
     if (boundBeforeStarImports(context, iType, qualifierList.first())) return null
     val file = iType.containingKtFile
     val filePkg = context.packageSegmentsOf(file)
-    val own = FullTypeQualifier(filePkg + qualifierList).withMemberAsNestedName()
     if (
-        own.names.isNotEmpty() &&
-            context.stubsContainer.find(own.pkgAsString(), own.names.first(), own.names.drop(1)) !=
-                null
+        filePkg.isNotEmpty() &&
+            context.stubsContainer.find(
+                filePkg.joinToString("."),
+                qualifierList.first(),
+                qualifierList.drop(1),
+            ) != null
     ) {
       return null
     }
@@ -209,13 +211,9 @@ class InterfaceStubsGenerator : StubsGenerator {
     val qualifierList = type.calculateQualifierList()
     val imp = context.resolveImportedType(candidates, qualifierList.first(), type.containingKtFile)
     return when {
-      imp != null ->
-          (imp.names.drop(1) + qualifierList.drop(1)).isNotEmpty() ||
-              imp.pkgAsString().isNestedOwner()
+      imp != null -> (imp.names.drop(1) + qualifierList.drop(1)).isNotEmpty()
       qualifierList.size > 1 ->
-          FullTypeQualifier(qualifierList).let {
-            it.names.drop(1).isNotEmpty() || it.pkgAsString().isNestedOwner()
-          }
+          FullTypeQualifier(qualifierList).withMemberAsNestedName().names.drop(1).isNotEmpty()
       else -> false
     }
   }
@@ -237,7 +235,8 @@ class InterfaceStubsGenerator : StubsGenerator {
       name = imp.names.first()
       inners = imp.names.drop(1) + qualifierList.drop(1)
     } else if (qualifierList.size > 1) {
-      val full = FullTypeQualifier(qualifierList)
+      val full = FullTypeQualifier(qualifierList).withMemberAsNestedName()
+      if (full.names.isEmpty()) return false
       pkg = full.pkgAsString()
       name = full.names.first()
       inners = full.names.drop(1)
@@ -251,8 +250,3 @@ class InterfaceStubsGenerator : StubsGenerator {
     return context.stubsContainer.find(pkg, name, inners) != null
   }
 }
-
-// StubBytecodeRender.internalName treats an uppercase trailing package segment as an outer
-// class, so a stub owned by one renders as `Outer$Inner`.
-private fun String.isNestedOwner(): Boolean =
-    substringAfterLast('.').firstOrNull()?.isUpperCase() == true

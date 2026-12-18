@@ -78,6 +78,11 @@ class KStub(val pkg: String?, val name: String) {
   var isInternal: Boolean = false
   var doNotRenderAsKotlinObject: Boolean = false
 
+  // True when a lowercase inner stub was proven to be a nested class (explicitly imported and
+  // used in type position — packages cannot be explicitly imported without `.*`), so stubs nested
+  // beneath it render with `$` rather than starting a package path with `/`.
+  var isProvenNestedClass: Boolean = false
+
   // TODO: We might want to optimise [innerStubs] for find operation
   val innerStubs: MutableSet<KStub> = mutableSetOf()
   var funStubs: MutableList<KFunStub> = mutableListOf()

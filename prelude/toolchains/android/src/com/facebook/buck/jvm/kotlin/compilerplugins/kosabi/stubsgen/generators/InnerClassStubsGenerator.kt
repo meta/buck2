@@ -25,8 +25,8 @@ class InnerClassStubsGenerator : StubsGenerator {
     // UserType => val x: A.B.C = ...
     // ClassReference => @Throws(A.B.C::class)
     val typeNameSegments =
-        UserTypeUtil.collectMultiSegmentQualifiers(context) +
-            ClassReferenceUtil.collectMultiSegmentQualifiers(context)
+        UserTypeUtil.collectMultiSegmentQualifiersByFile(context) +
+            ClassReferenceUtil.collectMultiSegmentQualifiersByFile(context)
 
     val undeclaredImports =
         (context.importedTypes + context.javaImportedTypes) - context.declaredTypes
@@ -41,28 +41,60 @@ class InnerClassStubsGenerator : StubsGenerator {
         undeclaredImports
             .filter { context.isProvenNestedClassImport(it) }
             .map { it.withMemberAsNestedName() }
+    val provenNestedSegments: Set<List<String>> =
+        provenNestedImports.mapTo(HashSet()) { it.segments }
 
     // import: com.A
     // usage: A.B
     val candidatesWithComplexUsage =
         typeNameSegments
-            .map { segment ->
-              // Here we have a match:
-              // imp:           com.foo.T1.T2
-              // segment:       T2.T3...
-              val imp: FullTypeQualifier? =
-                  context.resolveImportedType(context.importedTypes, segment.first())
-              if (imp == null) {
-                Logger.log("  [Warning] ImportedType matches $segment not found!")
-              }
-              imp to segment
+            .filterNot { (_, segment) ->
+              // A multi-segment lowercase prefix (`com.dep.Foo`) is a fully-qualified package
+              // name handled by FullQualifiedClassStubsGenerator, never an imported nested class.
+              segment.first().firstOrNull()?.isLowerCase() == true &&
+                  segment.getOrNull(1)?.firstOrNull()?.isLowerCase() == true
             }
-            .filter { (imp, _) -> imp != null }
-            .map { (imp, segment) ->
-              // Extend the type path, not the raw import: a member-carrying import (a const or
-              // fun) would otherwise nest the usage under the member instead of its owner.
-              val base = if (imp!!.member != null) imp.segments.dropLast(1) else imp.segments
-              FullTypeQualifier(base + segment.drop(1)).withMemberAsNestedName()
+            .mapNotNull { (file, segment) ->
+              val first = segment.first()
+              val fileCandidates = context.importedTypesByFile[file] ?: context.importedTypes
+              val explicitImp = context.resolveImportedType(fileCandidates, first, file)
+              if (explicitImp != null) {
+                val base =
+                    if (explicitImp.member != null) explicitImp.segments.dropLast(1)
+                    else explicitImp.segments
+                return@mapNotNull FullTypeQualifier(base + segment.drop(1)).withMemberAsNestedName()
+              }
+              // Kotlin resolves same-package declarations before star imports: when another file
+              // in the module imported `filePkg.Outer`, its root stub is already in stubsContainer
+              // (so SamePackageClassStubsGenerator skips `Outer`), and a file in `filePkg` can
+              // write `Outer.Inner` with no explicit import.
+              val explicitlyBoundInFile =
+                  file.importDirectives.any { directive ->
+                    !directive.isAllUnder &&
+                        (directive.aliasName
+                            ?: directive.importedFqName?.shortName()?.asString()) == first
+                  }
+              if (first.firstOrNull()?.isUpperCase() == true && !explicitlyBoundInFile) {
+                val filePkg = context.packageSegmentsOf(file)
+                if (
+                    filePkg.isNotEmpty() &&
+                        context.stubsContainer.find(filePkg.joinToString("."), first) != null
+                ) {
+                  return@mapNotNull FullTypeQualifier.unsafeBuildQualifier(
+                      filePkg + segment,
+                      filePkg,
+                      segment,
+                  )
+                }
+              }
+              val starImp = context.resolveStarImportedType(context.importedTypes, first, file)
+              if (starImp != null) {
+                val base =
+                    if (starImp.member != null) starImp.segments.dropLast(1) else starImp.segments
+                return@mapNotNull FullTypeQualifier(base + segment.drop(1)).withMemberAsNestedName()
+              }
+              Logger.log("  [Warning] ImportedType matches $segment not found!")
+              null
             }
 
     // The member filter runs before the dedupe: equality is segments-only, so deduping first
@@ -89,7 +121,7 @@ class InnerClassStubsGenerator : StubsGenerator {
       stub?.let {
         var stubToEdit = it
         var innerQualifier = stub.name
-        for (qualifierPart in inners) {
+        for ((index, qualifierPart) in inners.withIndex()) {
           // find or create and register
           val innerStub =
               stubToEdit.innerStubs.find { it.name == qualifierPart }
@@ -107,6 +139,10 @@ class InnerClassStubsGenerator : StubsGenerator {
                             .trimMargin(),
                     )
                   }
+          val prefixSegments = qualifier.pkg + qualifier.names.take(index + 2)
+          if (prefixSegments in provenNestedSegments) {
+            innerStub.isProvenNestedClass = true
+          }
           innerQualifier = "${innerQualifier}.${qualifierPart}"
           stubToEdit = innerStub
         }

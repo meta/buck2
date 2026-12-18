@@ -11,6 +11,7 @@
 package com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util
 
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.generators.GenerationContext
+import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtNullableType
 import org.jetbrains.kotlin.psi.KtTypeReference
 import org.jetbrains.kotlin.psi.KtUserType
@@ -28,15 +29,23 @@ object UserTypeUtil {
    * - Type
    */
   fun collectMultiSegmentQualifiers(context: GenerationContext): List<List<String>> {
-    return collectUserTypeQualifiers(context).filter { it.size >= 2 }
+    return collectMultiSegmentQualifiersByFile(context)
+        .map { (_, qualifier) -> qualifier }
+        .distinct()
   }
 
-  private fun collectUserTypeQualifiers(context: GenerationContext): List<List<String>> {
-    return context.projectFiles
-        .flatMap { it.collectDescendantsOfType<KtTypeReference>() }
-        .mapNotNull { it.getUserType() }
-        .map { it.calculateQualifierList() }
-        .distinct()
+  fun collectMultiSegmentQualifiersByFile(
+      context: GenerationContext,
+  ): List<Pair<KtFile, List<String>>> {
+    return context.projectFiles.flatMap { file ->
+      file
+          .collectDescendantsOfType<KtTypeReference>()
+          .mapNotNull { it.getUserType() }
+          .map { it.calculateQualifierList() }
+          .filter { it.size >= 2 }
+          .distinct()
+          .map { file to it }
+    }
   }
 
   /**

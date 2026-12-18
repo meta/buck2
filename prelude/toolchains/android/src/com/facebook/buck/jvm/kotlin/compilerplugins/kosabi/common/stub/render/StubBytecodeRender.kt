@@ -86,38 +86,39 @@ object StubBytecodeRender {
   }
 
   // The internal name of a class is its FQN,
-  // where '.' are replaced by '/') for the package name part, and $ are use to concat the name of
-  // inner classes
+  // where '.' are replaced by '/' for the package name part, and '$' separates inner classes
   // e.g com.foo.bar.Outer.Inner -> com/foo/bar/Outer$Inner
-  private fun KStub.internalName(): String {
-
-    var internalName = "$pkg.$name".replace(".", "/")
-
-    var currentSlash = internalName.lastIndexOf('/')
-    while (currentSlash > 0) {
-      val previousSlash = internalName.lastIndexOf('/', currentSlash - 1)
-      internalName =
-          if (previousSlash > 0 && Character.isUpperCase(internalName[previousSlash + 1])) {
-            ("${internalName.substring(0, currentSlash)}$${internalName.substring(currentSlash + 1)}")
-          } else {
-            break
-          }
-      currentSlash = previousSlash
+  //     com.foo.bar.Outer.lower_mid.Deep -> com/foo/bar/Outer$lower_mid$Deep
+  // Root stubs derive their internal name solely from `pkg` and `name` so packages containing
+  // uppercase segments (e.g. `com.foo.CTA.plugins`) keep `/` separators; nested stubs derive
+  // structurally from their enclosing stub's internal name.
+  private fun KStub.internalName(enclosingInternalName: String?): String {
+    if (enclosingInternalName != null) {
+      // Root-package stubs (`import Lib.Marker` with empty pkg) have `enclosingInternalName ==
+      // "/Lib"`. Kosabi files `Marker` under `Lib/Marker.class` (`/Lib/Marker`), not
+      // `Lib$Marker.class`.
+      return if (
+          enclosingInternalName.startsWith("/") && !enclosingInternalName.drop(1).contains("/")
+      ) {
+        "$enclosingInternalName/$name"
+      } else {
+        "$enclosingInternalName$$name"
+      }
     }
-    return internalName
+    return "$pkg.$name".replace(".", "/")
   }
 
   // Where should we put the class file, respecting the package name hierarchy
-  // e.g com/foor/bar/Outer$Inner -> File(root, "com/foo/bar")
-  private fun KStub.classFilePath(root: File): File {
+  // e.g com/foo/bar/Outer$Inner -> File(root, "com/foo/bar")
+  private fun KStub.classFilePath(root: File, internalName: String): File {
     return if (pkg == null) root
-    else File(root, internalName().substring(0, internalName().lastIndexOf('/')))
+    else File(root, internalName.substring(0, internalName.lastIndexOf('/')))
   }
 
   // The name of the class file output
-  // e.g com/foor/bar/Outer$Inner -> "Outer$Inner.class"
-  private fun KStub.classFileName(): String {
-    return "${internalName().split("/").last()}.class"
+  // e.g com/foo/bar/Outer$Inner -> "Outer$Inner.class"
+  private fun classFileName(internalName: String): String {
+    return "${internalName.split("/").last()}.class"
   }
 
   private fun KStub.superClass(): String {
@@ -140,18 +141,33 @@ object StubBytecodeRender {
     return "<$typeParameters>$supertypes"
   }
 
-  private fun KStub.renderInnerClass(visitor: ClassVisitor, dir: File) {
+  private fun KStub.renderInnerClass(
+      visitor: ClassVisitor,
+      dir: File,
+      containerClassInternalName: String,
+  ) {
     if (innerStubs.isEmpty()) return
 
-    val containerClassInternalName = internalName()
+    // An unproven lowercase segment inside a flat import (e.g. `plugins` in
+    // `com.instagram.feed.sponsored.util.CTA.plugins.CTATypeUtilPlugin`) is a package segment,
+    // not a nested class, so its children render as root classes in that package (`/`), not `$`.
+    val childEnclosing =
+        if (name.firstOrNull()?.isUpperCase() == true || isProvenNestedClass) {
+          containerClassInternalName
+        } else {
+          null
+        }
     innerStubs.forEach { innerStub ->
-      renderKStubBytecode(innerStub, dir)
-      visitor.visitInnerClass(
-          innerStub.internalName(),
-          containerClassInternalName,
-          innerStub.name,
-          innerStub.accessFlags() or Opcodes.ACC_STATIC,
-      )
+      renderKStubBytecode(innerStub, dir, childEnclosing)
+      if (childEnclosing != null) {
+        val innerInternalName = innerStub.internalName(childEnclosing)
+        visitor.visitInnerClass(
+            innerInternalName,
+            containerClassInternalName,
+            innerStub.name,
+            innerStub.accessFlags() or Opcodes.ACC_STATIC,
+        )
+      }
     }
   }
 
@@ -259,13 +275,21 @@ object StubBytecodeRender {
 
   fun renderKStubBytecode(stub: KStub?, outputRoot: File) {
     if (stub == null) return
+    renderKStubBytecode(stub, outputRoot, enclosingInternalName = null)
+  }
 
+  private fun renderKStubBytecode(
+      stub: KStub,
+      outputRoot: File,
+      enclosingInternalName: String?,
+  ) {
+    val internalName = stub.internalName(enclosingInternalName)
     val classWriter = ClassWriter(ClassWriter.COMPUTE_MAXS)
 
     classWriter.visit(
         Opcodes.V1_8,
         stub.accessFlags(),
-        stub.internalName(),
+        internalName,
         stub.signature(),
         stub.superClass(),
         stub.interfaces(),
@@ -289,7 +313,7 @@ object StubBytecodeRender {
         renderFileFacadeMetadata(classWriter, topLevelFuns)
         renderTopLevelFunctions(classWriter, topLevelFuns)
       } else {
-        renderInnerClass(classWriter, outputRoot)
+        renderInnerClass(classWriter, outputRoot, internalName)
         renderConstructor(classWriter)
       }
     }
@@ -298,10 +322,10 @@ object StubBytecodeRender {
 
     val bytecode = classWriter.toByteArray()
 
-    val folder = stub.classFilePath(outputRoot)
+    val folder = stub.classFilePath(outputRoot, internalName)
     if (!folder.exists()) folder.mkdirs()
 
-    val classFile = File(folder, stub.classFileName())
+    val classFile = File(folder, classFileName(internalName))
     FileOutputStream(classFile).apply {
       write(bytecode)
       close()

@@ -16,6 +16,7 @@ import org.jetbrains.kotlin.com.intellij.psi.PsiElement
 import org.jetbrains.kotlin.psi.KtClassLiteralExpression
 import org.jetbrains.kotlin.psi.KtDotQualifiedExpression
 import org.jetbrains.kotlin.psi.KtExpression
+import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType
 
@@ -29,14 +30,24 @@ import org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType
 object ClassReferenceUtil {
 
   fun collectMultiSegmentQualifiers(context: GenerationContext): List<List<String>> {
-    return context.projectFiles
-        .flatMap { it.collectDescendantsOfType<KtClassLiteralExpression>() }
-        .mapNotNull { it.lhs }
-        .map { it.calculateQualifiers() }
-        .filter { it.isNotEmpty() }
-        .filter { FullTypeQualifier(it)?.isTopLevelDeclaration() == false }
+    return collectMultiSegmentQualifiersByFile(context)
+        .map { (_, qualifier) -> qualifier }
         .distinct()
-        .toList()
+  }
+
+  fun collectMultiSegmentQualifiersByFile(
+      context: GenerationContext,
+  ): List<Pair<KtFile, List<String>>> {
+    return context.projectFiles.flatMap { file ->
+      file
+          .collectDescendantsOfType<KtClassLiteralExpression>()
+          .mapNotNull { it.lhs }
+          .map { it.calculateQualifiers() }
+          .filter { it.isNotEmpty() }
+          .filter { FullTypeQualifier(it)?.isTopLevelDeclaration() == false }
+          .distinct()
+          .map { file to it }
+    }
   }
 }
 

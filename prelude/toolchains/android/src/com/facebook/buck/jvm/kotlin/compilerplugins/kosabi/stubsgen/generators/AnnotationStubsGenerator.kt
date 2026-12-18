@@ -34,10 +34,13 @@ import org.jetbrains.kotlin.psi.psiUtil.getChildOfType
  */
 class AnnotationStubsGenerator : StubsGenerator {
   override fun generateStubs(context: GenerationContext) {
-    val candidates =
-        context.importedTypes.filterDifferentOuterClassIn(context.declaredTypes).filterNot {
+    fun filterCandidates(imports: Collection<FullTypeQualifier>): List<FullTypeQualifier> =
+        imports.filterDifferentOuterClassIn(context.declaredTypes).filterNot {
           context.externalTypeReferences.contains(it.outerClassOnlyQualifier())
         }
+    val candidatesByFile =
+        context.importedTypesByFile.mapValues { (_, imports) -> filterCandidates(imports) }
+    val pooledCandidates = filterCandidates(context.importedTypes)
     val modulePkg = context.packageName()?.split(".").orEmpty()
 
     context.annotationEntries
@@ -45,7 +48,8 @@ class AnnotationStubsGenerator : StubsGenerator {
         .forEach { annotationType ->
           stubFor(
               context,
-              candidates,
+              candidatesByFile,
+              pooledCandidates,
               modulePkg,
               annotationType.calculateQualifierList(),
               annotationType.containingKtFile,
@@ -69,21 +73,33 @@ class AnnotationStubsGenerator : StubsGenerator {
         .forEach { marker ->
           val qualifiers = marker.qualifiers()
           if (qualifiers.isEmpty()) return@forEach
-          stubFor(context, candidates, modulePkg, qualifiers, marker.containingKtFile)?.let {
-            it.type = KStub.Type.ANNOTATION
-            it.requiresOptIn = true
-          }
+          stubFor(
+              context,
+              candidatesByFile,
+              pooledCandidates,
+              modulePkg,
+              qualifiers,
+              marker.containingKtFile,
+          )
+              ?.let {
+                it.type = KStub.Type.ANNOTATION
+                it.requiresOptIn = true
+              }
         }
   }
 
   private fun stubFor(
       context: GenerationContext,
-      candidates: Collection<FullTypeQualifier>,
+      candidatesByFile: Map<KtFile, List<FullTypeQualifier>>,
+      pooledCandidates: Collection<FullTypeQualifier>,
       modulePkg: List<String>,
       genFullQualifier: List<String>,
       file: KtFile,
   ): KStub? {
-    val imp = context.resolveImportedType(candidates, genFullQualifier.first(), file)
+    val fileCandidates = candidatesByFile[file] ?: pooledCandidates
+    val imp =
+        context.resolveImportedType(fileCandidates, genFullQualifier.first(), file)
+            ?: context.resolveStarImportedType(pooledCandidates, genFullQualifier.first(), file)
 
     val pkg: String
     val name: String
@@ -97,17 +113,17 @@ class AnnotationStubsGenerator : StubsGenerator {
       // that carries none names a type of the module's own package. Either way this only
       // retypes a stub that already exists, so it cannot invent an annotation: an annotation
       // left as a plain class is what makes the use site unresolvable.
-      val written = FullTypeQualifier(genFullQualifier)
-      val qualifier =
-          if (written.pkg.isEmpty() && modulePkg.isNotEmpty()) {
-            FullTypeQualifier(modulePkg + genFullQualifier)
-          } else {
-            written
-          }
-      if (qualifier.names.isEmpty()) return null
-      pkg = qualifier.pkgAsString()
-      name = qualifier.names.first()
-      inners = qualifier.names.drop(1)
+      val written = FullTypeQualifier(genFullQualifier).withMemberAsNestedName()
+      if (written.pkg.isEmpty() && modulePkg.isNotEmpty()) {
+        pkg = modulePkg.joinToString(".")
+        name = genFullQualifier.first()
+        inners = genFullQualifier.drop(1)
+      } else {
+        if (written.names.isEmpty()) return null
+        pkg = written.pkgAsString()
+        name = written.names.first()
+        inners = written.names.drop(1)
+      }
     }
 
     val stub =

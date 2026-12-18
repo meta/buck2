@@ -33,11 +33,37 @@ enum FileLoaderError {
     NativeMustBeStruct,
 }
 
-#[derive(Default, Clone, Allocative, Debug, pagable::Pagable)]
+#[derive(Default, Clone, Allocative, Debug)]
 pub struct LoadedModules {
     /// In the order of the file's `load` statements, which `targets --imports` and the `audit`
     /// commands print.
     pub map: BuckFixedInsertionMap<OwnedStarlarkModulePath, LoadedModule>,
+}
+
+/// Written as the paths and then the modules, each as a list, so that the modules are read
+/// back as one list of arcs: a module is read with every module it loads below it.
+impl pagable::PagableSerialize for LoadedModules {
+    fn pagable_serialize(
+        &self,
+        serializer: &mut dyn pagable::PagableSerializer,
+    ) -> pagable::Result<()> {
+        let paths: Vec<OwnedStarlarkModulePath> = self.map.keys().cloned().collect();
+        let modules: Vec<LoadedModule> = self.map.values().map(Dupe::dupe).collect();
+        paths.pagable_serialize(serializer)?;
+        modules.pagable_serialize(serializer)
+    }
+}
+
+impl<'de> pagable::PagableDeserialize<'de> for LoadedModules {
+    fn pagable_deserialize<D: pagable::PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> pagable::Result<Self> {
+        let paths = Vec::<OwnedStarlarkModulePath>::pagable_deserialize(deserializer)?;
+        let modules = Vec::<LoadedModule>::pagable_deserialize(deserializer)?;
+        Ok(LoadedModules {
+            map: paths.into_iter().zip(modules).collect(),
+        })
+    }
 }
 
 impl LoadedModules {
@@ -74,6 +100,7 @@ impl ModuleDeps {
 }
 
 #[derive(Clone, Dupe, Allocative, Debug, pagable::Pagable)]
+#[pagable(overlap_vec)]
 pub struct LoadedModule(Arc<LoadedModuleData>);
 
 #[derive(Derivative, Allocative, pagable::Pagable)]
@@ -194,6 +221,10 @@ impl FileLoader for InterpreterFileLoader {
 #[cfg(test)]
 mod tests {
     use buck2_error::buck2_error;
+    use pagable::PagableDeserialize;
+    use pagable::PagableSerialize;
+    use pagable::testing::TestingDeserializer;
+    use pagable::testing::TestingSerializer;
     use starlark::environment::Module;
 
     use super::*;
@@ -261,6 +292,29 @@ mod tests {
             "cell1//next/package:import.bzl",
             "alias2//last/package:import.bzl",
         ])
+    }
+
+    #[test]
+    fn loaded_modules_are_read_back_in_the_order_of_the_loads() -> pagable::Result<()> {
+        let modules = loaded_modules();
+        let mut serializer = TestingSerializer::new();
+        modules.pagable_serialize(&mut serializer)?;
+        let bytes = serializer.finish();
+        let read = LoadedModules::pagable_deserialize(&mut TestingDeserializer::new(&bytes))?;
+
+        let paths = |modules: &LoadedModules| {
+            modules
+                .map
+                .iter()
+                .map(|(path, module)| {
+                    assert_eq!(path.borrow(), module.path());
+                    path.to_string()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&read), paths(&modules));
+        assert_eq!(read.map.len(), 3);
+        Ok(())
     }
 
     #[test]

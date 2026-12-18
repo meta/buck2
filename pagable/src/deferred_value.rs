@@ -46,6 +46,7 @@ use crate::read_failures::ReadRefused;
 use crate::storage::data::DataKey;
 use crate::storage::handle::PagableStorageHandle;
 use crate::storage::handle::WeakPagableStorageHandle;
+use crate::traits::StorageState;
 
 /// A resident value, or a fallible loader shared by all clones of the field.
 ///
@@ -412,6 +413,25 @@ impl<A: ArcErase, M> DeferredValue<A, M> {
     }
 }
 
+/// Storage state that has deferred fields read from storage when they are first used.
+/// Without it they are read with the value that holds them.
+pub struct DeferredFieldReadsEnabled;
+
+impl StorageState for DeferredFieldReadsEnabled {}
+
+/// Deferred where the storage has [`DeferredFieldReadsEnabled`].
+impl<'de, A: ArcErase> crate::PagableDeserialize<'de> for DeferredValue<A> {
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> crate::Result<Self> {
+        let enabled = deserializer
+            .storage_context()
+            .get::<DeferredFieldReadsEnabled>()
+            .is_some();
+        Self::deserialize_arc(deserializer, enabled)
+    }
+}
+
 impl<T: PagableSerialize, M> PagableSerialize for DeferredValue<T, M> {
     fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> crate::Result<()> {
         self.read()?.pagable_serialize(serializer)
@@ -673,6 +693,40 @@ mod tests {
         graph.visit_root(&deferred);
         let flame = graph.finish_and_write_flame_graph();
         assert!(flame.contains("ArcLoader"), "{flame}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_field_is_deferred_where_the_storage_says_so() -> crate::Result<()> {
+        use crate::PagableDeserialize;
+        use crate::storage::in_memory::InMemoryPagableStorage;
+        use crate::storage::support::SerializerForPaging;
+        use crate::storage::traits::ArcSerCache;
+
+        for defer in [true, false] {
+            let mem = InMemoryPagableStorage::new();
+            let storage = mem.handle();
+            if defer {
+                storage
+                    .storage_context()
+                    .get_or_init(|| DeferredFieldReadsEnabled);
+            }
+            let field: DeferredValue<Arc<Vec<u8>>> = DeferredValue::new(Arc::new(vec![4, 5, 6]));
+            let mut serializer = SerializerForPaging::new(storage.storage_context());
+            field.pagable_serialize(&mut serializer)?;
+            let (data, arcs) = serializer.finish();
+            let key = storage
+                .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            storage.arc_cache().clear();
+            let handle = PagableStorageHandle::new(storage.clone());
+            let row = storage.fetch_data_blocking(&key)?;
+            let read: DeferredValue<Arc<Vec<u8>>> =
+                PagableDeserialize::pagable_deserialize(&mut handle.root_deserializer(key, &row))?;
+
+            assert_eq!(read.is_resolved(), !defer);
+            assert_eq!(**read.read()?, [4, 5, 6]);
+        }
         Ok(())
     }
 

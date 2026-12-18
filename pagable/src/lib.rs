@@ -67,6 +67,7 @@ pub mod traits;
 pub mod typetag;
 pub mod value_serialize;
 
+pub use deferred_value::DeferredFieldReadsEnabled;
 pub use deferred_value::DeferredValue;
 pub use deser_recipe::PagableDeserializerRecipe;
 pub use deser_recipe::PagableDeserializerRecipeImpl;

@@ -44,6 +44,7 @@ use dashmap::mapref::entry::Entry;
 use derive_more::From;
 use dupe::Dupe;
 use pagable::DataKey;
+use pagable::DeferredFieldReadsEnabled;
 #[cfg(fbcode_build)]
 use pagable::DeferredReadFailures;
 use pagable::PagableCursor;
@@ -1104,12 +1105,6 @@ pub(crate) struct StarlarkDeserScope {
     #[allocative(skip)]
     wait_graph: Arc<StarlarkDeserWaitGraph>,
 }
-
-/// Marks a storage whose deferred Starlark fields materialize only when read.
-/// Install before deserializing any values; absent, fields are read eagerly.
-pub struct DeferredFieldReadsEnabled;
-
-impl StorageState for DeferredFieldReadsEnabled {}
 
 /// Records a deferred read that failed on `heap` in the storage's
 /// [`DeferredReadFailures`]. Only deferred reads report: an eager page-in

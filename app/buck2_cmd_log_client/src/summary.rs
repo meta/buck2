@@ -21,8 +21,8 @@ use buck2_client_ctx::event_log_options::EventLogOptions;
 use buck2_client_ctx::events_ctx::EventsCtx;
 use buck2_client_ctx::exit_result::ExitResult;
 use buck2_client_ctx::subscribers::recorder::process_memory;
-use buck2_data::ActionExecutionKind;
 use buck2_event_log::stream_value::StreamValue;
+use buck2_event_observer::action_stats::ActionStats;
 use buck2_event_observer::fmt_duration;
 use buck2_event_observer::humanized::HumanizedBytes;
 use buck2_event_observer::humanized::HumanizedBytesPerSecond;
@@ -40,11 +40,9 @@ struct Stats {
     initial_http_download_bytes: Option<u64>,
     total_files_materialized: u64,
     total_bytes_materialized: u64,
-    total_local_actions: u64,
     // TODO(yurysamkevich): split by RE platform - mac/windows/linux once available in log
-    total_remote_actions: u64,
-    total_cached_actions: u64,
-    total_other_actions: u64,
+    action_stats: ActionStats,
+    total_actions: u64,
     total_targets_analysed: u64,
     peak_process_memory_bytes: Option<u64>,
     re_avg_download_speed: NetworkSpeedAverage,
@@ -72,15 +70,8 @@ impl Stats {
                     self.total_bytes_materialized += data.total_bytes;
                 }
                 Some(buck2_data::span_end_event::Data::ActionExecution(data)) => {
-                    match ActionExecutionKind::try_from(data.execution_kind) {
-                        Ok(ActionExecutionKind::Local) => self.total_local_actions += 1,
-                        Ok(ActionExecutionKind::Remote)
-                        | Ok(ActionExecutionKind::RemoteDeduplicated) => {
-                            self.total_remote_actions += 1
-                        }
-                        Ok(ActionExecutionKind::ActionCache) => self.total_cached_actions += 1,
-                        _ => self.total_other_actions += 1,
-                    }
+                    self.action_stats.update(data);
+                    self.total_actions += 1;
                 }
                 Some(buck2_data::span_end_event::Data::Analysis(_)) => {
                     self.total_targets_analysed += 1;
@@ -186,10 +177,18 @@ impl Display for Stats {
 
         // Actions section
         writeln!(f, "Actions")?;
-        writeln!(f, "- Local actions: {}", self.total_local_actions)?;
-        writeln!(f, "- Remote actions: {}", self.total_remote_actions)?;
-        writeln!(f, "- Cached actions: {}", self.total_cached_actions)?;
-        writeln!(f, "- Other actions: {}", self.total_other_actions)?;
+        writeln!(f, "- Local actions: {}", self.action_stats.local_actions)?;
+        writeln!(f, "- Remote actions: {}", self.action_stats.remote_actions)?;
+        writeln!(
+            f,
+            "- Cached actions: {}",
+            self.action_stats.total_cached_actions()
+        )?;
+        writeln!(
+            f,
+            "- Other actions: {}",
+            self.total_actions - self.action_stats.total_executed_and_cached_actions()
+        )?;
         writeln!(f)?;
 
         // File & Data section
@@ -368,5 +367,108 @@ impl BuckSubcommand for SummaryCommand {
         }
         buck2_client_ctx::println!("{}", stats)?;
         ExitResult::success()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use buck2_data::ActionExecutionEnd;
+    use buck2_data::ActionExecutionKind;
+    use buck2_data::ActionKind;
+    use buck2_data::RemoteCommandOrigin;
+    use buck2_data::command_execution_kind::Command;
+
+    use super::*;
+
+    fn action_end(action: ActionExecutionEnd) -> buck2_data::BuckEvent {
+        buck2_data::BuckEvent {
+            data: Some(buck2_data::buck_event::Data::SpanEnd(
+                buck2_data::SpanEndEvent {
+                    data: Some(buck2_data::span_end_event::Data::ActionExecution(Box::new(
+                        action,
+                    ))),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn run_action(execution_kind: ActionExecutionKind, command: Command) -> ActionExecutionEnd {
+        ActionExecutionEnd {
+            kind: ActionKind::Run as i32,
+            execution_kind: execution_kind as i32,
+            commands: vec![buck2_data::CommandExecution {
+                details: Some(buck2_data::CommandExecutionDetails {
+                    command_kind: Some(buck2_data::CommandExecutionKind {
+                        command: Some(command),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn remote_command(origin: RemoteCommandOrigin) -> Command {
+        Command::RemoteCommand(buck2_data::RemoteCommand {
+            cache_hit_type: origin.into(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn test_actions_are_counted_as_the_console_counts_them() {
+        let actions = [
+            run_action(
+                ActionExecutionKind::LocalWorker,
+                Command::WorkerCommand(Default::default()),
+            ),
+            run_action(
+                ActionExecutionKind::RemoteDepFileCache,
+                remote_command(RemoteCommandOrigin::RemoteDepFileCache),
+            ),
+            run_action(
+                ActionExecutionKind::RemoteServedFromCache,
+                remote_command(RemoteCommandOrigin::ReServedFromCache),
+            ),
+            run_action(
+                ActionExecutionKind::RemoteDeduplicated,
+                remote_command(RemoteCommandOrigin::ReDeduplicated),
+            ),
+            ActionExecutionEnd {
+                kind: ActionKind::Write as i32,
+                execution_kind: ActionExecutionKind::Simple as i32,
+                ..Default::default()
+            },
+        ];
+
+        let mut stats = Stats::default();
+        let mut console = ActionStats::default();
+        for action in actions {
+            console.update(&action);
+            stats.update_with_event(&action_end(action));
+        }
+
+        let console = console.to_string();
+        assert!(
+            console.contains("Commands: 4 (cached: 2, remote: 1, local: 1)"),
+            "{console}"
+        );
+        let summary = stats.to_string();
+        let counts: Vec<&str> = summary
+            .lines()
+            .filter(|line| line.contains(" actions: "))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                "- Local actions: 1",
+                "- Remote actions: 1",
+                "- Cached actions: 2",
+                "- Other actions: 1",
+            ]
+        );
     }
 }

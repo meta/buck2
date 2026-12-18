@@ -3299,8 +3299,11 @@ impl DaemonState {
 fn digest_algorithms(
     startup_config: &DaemonStartupConfig,
 ) -> buck2_error::Result<Vec<DigestAlgorithm>> {
-    let default_digest_algorithm =
-        buck2_env!("BUCK_DEFAULT_DIGEST_ALGORITHM", type=DigestAlgorithmFamily)?;
+    let default_digest_algorithm = buck2_env!(
+        "BUCK_DEFAULT_DIGEST_ALGORITHM",
+        type = DigestAlgorithmFamily,
+        applicability = testing
+    )?;
 
     let default_digest_algorithm = default_digest_algorithm.unwrap_or_else(|| {
         if is_open_source() {

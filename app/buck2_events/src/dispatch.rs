@@ -561,7 +561,8 @@ pub fn get_dispatcher_opt() -> Option<EventDispatcher> {
 }
 
 pub fn get_dispatcher() -> EventDispatcher {
-    let enforce_event_dispatcher_set = buck2_env!("ENFORCE_DISPATCHER_SET", bool).unwrap();
+    let enforce_event_dispatcher_set =
+        buck2_env!("ENFORCE_DISPATCHER_SET", bool, applicability = testing).unwrap();
 
     match get_dispatcher_opt() {
         Some(dispatcher) => dispatcher,

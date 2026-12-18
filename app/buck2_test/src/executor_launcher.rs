@@ -198,9 +198,8 @@ pub struct OutOfProcessTestExecutor {
 #[async_trait]
 impl ExecutorLauncher for OutOfProcessTestExecutor {
     async fn launch(&self, tpx_args: Vec<String>) -> buck2_error::Result<ExecutorLaunch> {
-        // Declare outside of `cfg(unix)` so `buck2 help-env` would include it on Windows
-        // even if it is no-op on Windows.
-        let use_tcp = buck2_env!("BUCK2_TEST_TPX_USE_TCP", bool)?;
+        // Register it for `buck2 help-env --self-testing` even on Windows, which always uses TCP.
+        let use_tcp = buck2_env!("BUCK2_TEST_TPX_USE_TCP", bool, applicability = testing)?;
 
         if !use_tcp {
             #[cfg(unix)]

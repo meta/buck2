@@ -90,6 +90,7 @@ load(
     "get_incremental_remote_outputs_enabled",
     "get_incremental_split_actions",
     "get_incremental_swiftmodule_compilation_flags",
+    "get_swift_incremental_logging_enabled",
     "get_uses_content_based_paths",
     "should_build_swift_incrementally",
     "should_build_swiftmodule_incrementally",
@@ -1115,6 +1116,7 @@ def _compile_swiftmodule(
         skip_incremental_outputs = skip_incremental_outputs,
         objects = [],
         incremental_artifacts = incremental_artifacts,
+        always_print_stderr = build_swiftmodule_incrementally and get_swift_incremental_logging_enabled(ctx),
     )
     return ret
 
@@ -1243,6 +1245,7 @@ def _compile_object(
         objects = objects,
         incremental_artifacts = incremental_artifacts,
         artifact_tag = inputs_tag,
+        always_print_stderr = should_build_swift_incrementally(ctx) and get_swift_incremental_logging_enabled(ctx),
     )
 
     return SwiftObjectOutput(
@@ -1390,6 +1393,7 @@ def _compile_with_argsfile(
     objects = [],
     incremental_artifacts: IncrementalCompilationInput | None = None,
     artifact_tag: ArtifactTag | None = None,
+    always_print_stderr: bool = False,
 ) -> (CompileArgsfiles | None, Artifact | None):
     build_swift_incrementally = incremental_build_allowed and should_build_swift_incrementally(ctx)
 
@@ -1426,6 +1430,9 @@ def _compile_with_argsfile(
         incremental_artifacts = incremental_artifacts,
         artifact_tag = artifact_tag,
         incremental_remote_outputs = get_incremental_remote_outputs_enabled(ctx) and build_swift_incrementally,
+        # Buck2 does not download the large stderr of a successful remote
+        # command unless the action sets this, which drops the incremental log.
+        always_print_stderr = always_print_stderr,
     )
 
     if extension:

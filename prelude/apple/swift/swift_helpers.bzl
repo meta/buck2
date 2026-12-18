@@ -232,6 +232,7 @@ def compile_with_argsfile(
     objects = [],
     incremental_artifacts: IncrementalCompilationInput | None = None,
     artifact_tag: ArtifactTag | None = None,
+    always_print_stderr: bool = False,
 ) -> (CompileArgsfile, Artifact | None):
     cmd_output = compile_with_argsfile_cmd(
         ctx = ctx,
@@ -262,6 +263,7 @@ def compile_with_argsfile(
     ctx.actions.run(
         cmd_output.cmd,
         allow_cache_upload = allow_cache_upload,
+        always_print_stderr = always_print_stderr,
         allow_dep_file_cache_upload = (len(dep_files) > 0),
         category = category,
         dep_files = dep_files,

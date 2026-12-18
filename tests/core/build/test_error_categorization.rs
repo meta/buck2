@@ -787,6 +787,33 @@ async fn test_download_failure(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[buck_test(meta_only = "remote execution", skip_for_os = ["windows"])]
+async fn test_empty_output_tree_avoids_cas_download(buck: &Buck) -> anyhow::Result<()> {
+    let result = buck
+        .build(&[
+            "//:empty_output_tree",
+            "--remote-only",
+            "--no-remote-cache",
+            "--show-output",
+        ])
+        .env("BUCK2_TEST_FAIL_RE_DOWNLOADS", "true")
+        .await?;
+    let outputs = result.target_to_build_output()?;
+    let path = buck.cwd().join(&outputs["root//:empty_output_tree"]);
+    assert!(path.read_dir()?.next().is_none());
+
+    buck.build(&[
+        "//:mixed_output_trees",
+        "--remote-only",
+        "--no-remote-cache",
+    ])
+    .env("BUCK2_TEST_FAIL_RE_DOWNLOADS", "true")
+    .await
+    .expect_failure()
+    .assert_stderr_matches("Injected error");
+    Ok(())
+}
+
 #[buck_test(write_invocation_record = true, meta_only = "remote execution")]
 async fn test_declared_tree_download_failure(buck: &Buck) -> anyhow::Result<()> {
     fs::OpenOptions::new()

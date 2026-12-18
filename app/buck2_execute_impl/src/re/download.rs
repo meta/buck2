@@ -32,6 +32,7 @@ use buck2_events::dispatch::span_async;
 use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::digest::CasDigestFromReExt;
 use buck2_execute::digest_config::DigestConfig;
+use buck2_execute::directory::ActionDirectoryBuilder;
 use buck2_execute::directory::ActionDirectoryMember;
 use buck2_execute::directory::extract_artifact_value;
 use buck2_execute::directory::re_tree_to_directory;
@@ -526,57 +527,70 @@ impl CasDownloader<'_> {
         }
         *phases.local_bookkeeping.get_or_insert_default() += Instant::now() - start;
 
+        let output_directories = output_spec.output_directories();
+        let remote_digests: Vec<_> = output_directories
+            .iter()
+            .map(|dir| &dir.tree_digest)
+            .filter(|digest| !self.digest_config.is_empty_re_tree(digest))
+            .cloned()
+            .collect();
+
+        let tree_permit = if let Some(semaphore) = self.output_trees_download_config.semaphore()
+            && !remote_digests.is_empty()
         {
-            let _permit = if let Some(semaphore) = self.output_trees_download_config.semaphore() {
-                let blob_size = output_spec
-                    .output_directories()
-                    .iter()
-                    .map(|x| x.tree_digest.size_in_bytes)
-                    .sum::<i64>();
+            let blob_size = remote_digests
+                .iter()
+                .map(|digest| digest.size_in_bytes)
+                .sum::<i64>();
+            let blob_size: u32 = blob_size
+                .try_into()
+                .unwrap_or(semaphore.max_concurrent_bytes);
 
-                let blob_size: u32 = blob_size
-                    .try_into()
-                    .unwrap_or(semaphore.max_concurrent_bytes);
+            start = Instant::now();
+            let permit = semaphore
+                .semaphore
+                .acquire_many(blob_size.min(semaphore.max_concurrent_bytes))
+                .await?;
+            phases.tree_admission = Some(Instant::now() - start);
+            Some(permit)
+        } else {
+            None
+        };
 
-                start = Instant::now();
-                let permit = semaphore
-                    .semaphore
-                    .acquire_many(blob_size.min(semaphore.max_concurrent_bytes))
-                    .await?;
-                phases.tree_admission = Some(Instant::now() - start);
-                Some(permit)
-            } else {
-                None
-            };
-
-            // Compute the re_outputs from the output_directories
-            // This requires traversing the trees to find symlinks that point outside such trees
+        let mut remote_trees = if remote_digests.is_empty() {
+            Vec::new().into_iter()
+        } else {
             start = Instant::now();
             let trees = self
                 .re_client
-                .download_typed_blobs::<RE::Tree>(
-                    Some(identity),
-                    output_spec
-                        .output_directories()
-                        .iter()
-                        .map(|x| x.tree_digest.clone())
-                        .collect::<Vec<_>>(),
-                    info,
-                )
+                .download_typed_blobs::<RE::Tree>(Some(identity), remote_digests, info)
                 .boxed()
                 .await
                 .buck_error_context("Failed to download trees")?;
             phases.tree_fetch = Some(Instant::now() - start);
+            trees.into_iter()
+        };
 
-            start = Instant::now();
-            for (dir, tree) in output_spec.output_directories().iter().zip(trees) {
-                let entry = re_tree_to_directory(&tree, &expires, self.digest_config)?;
-                input_dir.insert(
-                    re_forward_path(dir.path.as_str())?,
-                    DirectoryEntry::Dir(entry),
-                )?;
-            }
+        start = Instant::now();
+        for dir in output_directories {
+            let entry = if self.digest_config.is_empty_re_tree(&dir.tree_digest) {
+                ActionDirectoryBuilder::empty_exhaustive()
+            } else {
+                let tree = remote_trees.next().ok_or_else(|| {
+                    buck2_error::buck2_error!(
+                        buck2_error::ErrorTag::CasBlobCountMismatch,
+                        "Missing downloaded tree for `{}`",
+                        dir.tree_digest
+                    )
+                })?;
+                re_tree_to_directory(&tree, &expires, self.digest_config)?
+            };
+            input_dir.insert(
+                re_forward_path(dir.path.as_str())?,
+                DirectoryEntry::Dir(entry),
+            )?;
         }
+        drop(tree_permit);
 
         let mut outputs = BuckMutInsertionMap::with_capacity(output_paths.len());
 

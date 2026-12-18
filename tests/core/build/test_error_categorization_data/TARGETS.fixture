@@ -1,4 +1,4 @@
-load(":defs.bzl", "action_fail", "bad_url", "declared_cas_artifact", "missing_outputs", "run_action", "slow")
+load(":defs.bzl", "action_fail", "bad_url", "declared_cas_artifact", "missing_outputs", "run_action", "run_with_output_trees", "slow")
 
 action_fail(
     name = "action_fail",
@@ -19,6 +19,15 @@ run_action(
 run_action(
     name = "local_run_action",
     local_only = True,
+)
+
+run_with_output_trees(
+    name = "empty_output_tree",
+)
+
+run_with_output_trees(
+    name = "mixed_output_trees",
+    include_nonempty_tree = True,
 )
 
 declared_cas_artifact(

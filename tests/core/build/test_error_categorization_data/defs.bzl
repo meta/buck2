@@ -48,6 +48,23 @@ run_action = rule(
     },
 )
 
+def _run_with_output_trees(ctx):
+    empty = ctx.actions.declare_output("empty", dir = True, has_content_based_path = False)
+    if ctx.attrs.include_nonempty_tree:
+        nonempty = ctx.actions.declare_output("nonempty", dir = True, has_content_based_path = False)
+        ctx.actions.run(
+            ["sh", "-c", 'mkdir -p "$1" "$2" && printf data > "$2/file"', "--", empty.as_output(), nonempty.as_output()],
+            category = "output_trees",
+        )
+        return [DefaultInfo(default_outputs = [empty, nonempty])]
+    ctx.actions.run(["mkdir", "-p", empty.as_output()], category = "output_trees")
+    return [DefaultInfo(default_output = empty)]
+
+run_with_output_trees = rule(
+    impl = _run_with_output_trees,
+    attrs = {"include_nonempty_tree": attrs.bool(default = False)},
+)
+
 def _declared_cas_artifact(ctx):
     out = ctx.actions.cas_artifact(
         ctx.label.name,

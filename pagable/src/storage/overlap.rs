@@ -20,6 +20,10 @@
 //! no helper gets a thread. Lists nest as deep as the values they hold, and a thread that
 //! kept loading would have the frames that wait for the helpers on its stack at every
 //! level.
+//!
+//! Nothing keeps track of the thread's wait for its helpers. So a list gets none while
+//! its thread holds something that a helper could come to wait for ([`WaitedFor`]), and
+//! is read by that thread alone.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -69,33 +73,34 @@ const STARVED_AFTER: Duration = Duration::from_millis(10);
 static HELPERS: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    static ON_HELPER_THREAD: Cell<bool> = const { Cell::new(false) };
+    static WAITED_FOR: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Whether the calling thread is loading for a thread that waits for it, as the helpers
-/// of a list do.
+/// Held by a thread for as long as other threads may come to wait for it, where
+/// something keeps track of those waits to find a cycle of them, as Starlark's heap
+/// deserialization does for the values that a thread is building.
 ///
-/// The thread that waits may hold something while it does, and nothing records that it
-/// is waiting. So work on a helper thread that would wait for something another thread
-/// holds, where waits can form a cycle, must fail instead: the cycle would not be seen.
-pub fn on_helper_thread() -> bool {
-    ON_HELPER_THREAD.get()
-}
+/// A list read by such a thread gets no helpers. The thread would wait for them, and
+/// nothing keeps track of that wait, so a helper that came to wait for the thread would
+/// close a cycle that is not found.
+pub struct WaitedFor(std::marker::PhantomData<*const ()>);
 
-/// Runs `load` with [`on_helper_thread`] set, for a thread that loads for a thread that
-/// waits for it.
-pub fn as_helper_thread<R>(load: impl FnOnce() -> R) -> R {
-    /// Puts back what the thread was, also when the load panics.
-    struct Restore(bool);
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ON_HELPER_THREAD.set(self.0);
-        }
+impl WaitedFor {
+    pub fn enter() -> WaitedFor {
+        WAITED_FOR.set(WAITED_FOR.get() + 1);
+        WaitedFor(std::marker::PhantomData)
     }
 
-    let _restore = Restore(ON_HELPER_THREAD.replace(true));
-    load()
+    /// Whether the calling thread holds one.
+    pub fn is_held() -> bool {
+        WAITED_FOR.get() > 0
+    }
+}
+
+impl Drop for WaitedFor {
+    fn drop(&mut self) {
+        WAITED_FOR.set(WAITED_FOR.get() - 1);
+    }
 }
 
 /// The right to run one helper.
@@ -227,7 +232,7 @@ impl<T> SharedList<T> {
 
     /// Loads what is left of the list, as a helper.
     fn help(&self) {
-        as_helper_thread(|| self.load_rest(self.state(), true))
+        self.load_rest(self.state(), true)
     }
 }
 
@@ -247,7 +252,11 @@ impl Helpers {
         left: usize,
         enabled: impl FnOnce() -> bool,
     ) -> Option<Helpers> {
-        if left < MIN_ARCS_LEFT || started.elapsed() < HELP_AFTER || !enabled() {
+        if left < MIN_ARCS_LEFT
+            || started.elapsed() < HELP_AFTER
+            || WaitedFor::is_held()
+            || !enabled()
+        {
             return None;
         }
         Self::take(1 + left / ARCS_PER_HELPER)
@@ -375,19 +384,15 @@ mod tests {
                     move |index| {
                         threads.lock().unwrap().insert(thread::current().id());
                         thread::sleep(Duration::from_millis(5));
-                        Ok((index, on_helper_thread()))
+                        Ok(index)
                     }
                 }),
             )
             .unwrap();
-        assert_eq!(
-            loaded,
-            (0..32).map(|index| (index, true)).collect::<Vec<_>>()
-        );
+        assert_eq!(loaded, (0..32).collect::<Vec<_>>());
         let threads = threads.lock().unwrap();
         assert!(threads.len() > 1, "one thread loaded the list");
         assert!(!threads.contains(&thread::current().id()));
-        assert!(!on_helper_thread());
     }
 
     // Miri's clock advances with every basic block, and so past `HELP_AFTER` within a few calls.
@@ -411,6 +416,20 @@ mod tests {
         let runtime = runtime();
         let _entered = runtime.enter();
         assert!(Helpers::for_list(slow_list(), 100, || false).is_none());
+    }
+
+    #[test]
+    fn a_list_gets_no_helpers_while_its_thread_is_waited_for() {
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let started = slow_list();
+        {
+            let _waited_for = WaitedFor::enter();
+            let _nested = WaitedFor::enter();
+            assert!(Helpers::for_list(started, 100, || true).is_none());
+        }
+        assert!(!WaitedFor::is_held());
+        drop(helpers(100));
     }
 
     #[test]

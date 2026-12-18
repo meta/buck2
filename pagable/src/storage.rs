@@ -17,5 +17,4 @@ pub mod support;
 pub mod traits;
 
 pub use overlap::OverlapListLoads;
-pub use overlap::as_helper_thread;
-pub use overlap::on_helper_thread;
+pub use overlap::WaitedFor;

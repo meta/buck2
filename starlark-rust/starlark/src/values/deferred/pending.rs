@@ -64,7 +64,6 @@ use crate::pagable::starlark_deserialize_context::DeferredResolveContext;
 use crate::pagable::starlark_deserialize_context::DeserWaitKey;
 use crate::pagable::starlark_deserialize_context::StarlarkDeserScope;
 use crate::pagable::starlark_deserialize_context::StarlarkDeserWaitGraph;
-use crate::pagable::starlark_deserialize_context::refuse_on_helper_thread;
 use crate::pagable::starlark_deserialize_context::with_deferred_values;
 use crate::values::Value;
 use crate::values::layout::heap::sealed::WeakFrozenHeapRef;
@@ -274,7 +273,6 @@ impl ActiveRead {
         if *done {
             return Ok(());
         }
-        refuse_on_helper_thread()?;
         let (_wait, cycle) = self.graph.begin_wait_and_check_cycle(
             std::thread::current().id(),
             DeserWaitKey::Field(self.field),
@@ -360,7 +358,6 @@ pub(super) fn resolve<T: DeferredWord>(field: &Deferred<T>) -> crate::Result<()>
                 active.wait()?;
             }
             State::Pending(pending) => {
-                refuse_on_helper_thread()?;
                 // SAFETY: every claim/publication holds `reads`, so the box
                 // cannot be removed while inspecting it here.
                 let storage = unsafe { pending.as_ref() }

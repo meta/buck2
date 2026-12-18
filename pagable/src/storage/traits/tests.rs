@@ -746,6 +746,9 @@ fn parked_item_finds_out_that_it_is_cancelled() {
 /// stored them. Here the first item claims `holder` and waits in the arc that `holder`
 /// holds, with `extra` still to write. The second item waits for `holder`, so it is idle
 /// and may be handed `extra` to write: that row is still the first item's.
+// May park a thread on the store's map, and `parking_lot_core`'s wait queue casts integers
+// to pointers.
+#[cfg(not(miri))]
 #[test]
 fn rows_are_counted_for_the_item_that_claimed_their_arcs() {
     let mem = InMemoryPagableStorage::new();

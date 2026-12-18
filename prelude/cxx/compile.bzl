@@ -76,6 +76,7 @@ load(
     "CHeader",
     "CPrecompiledHeaderInfo",
     "CxxPrecompiledHeader",  # @unused Used in type annotation
+    "TRACK_HEADER_MAP_LAYOUT_IN_DEP_FILES",
     "add_headers_dep_files",
 )
 load(
@@ -2621,6 +2622,10 @@ def _mk_argsfiles(
 
     args = create_cmd_args(is_nasm, is_xcode_argsfile, args_list)
     input_args = [inputs_list, file_args]
+    if TRACK_HEADER_MAP_LAYOUT_IN_DEP_FILES and not is_precompile:
+        # A header map can make a previously missing include resolve. A dep file
+        # only lists the headers that the compiler found, so keep the map layout untagged.
+        input_args.append(preprocessor.set.project_as_args("header_map_dep_file_keys"))
     if argsfile_for_buck_action_rerun != None:
         input_args.append(argsfile_for_buck_action_rerun)
 

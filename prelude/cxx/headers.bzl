@@ -24,6 +24,7 @@ load("@prelude//utils:utils.bzl", "value_or")
 
 _HEADER_PREFIX_MAP_SOURCE_ROOT = read_string("cxx", "header_prefix_map_source_root", "false", root_cell = True) == "true"
 _NATIVE_HMAP = read_string("buck2", "native_hmap", "false", root_cell = True) == "true"
+TRACK_HEADER_MAP_LAYOUT_IN_DEP_FILES = read_string("cxx", "track_header_map_layout_in_dep_files", "false", root_cell = True) == "true"
 
 # Defines the varying bits of implementation affecting on how the end user
 # should include the headers.
@@ -55,6 +56,7 @@ Headers = record(
     include_path = field(cmd_args),
     # The header map on the include path, when the header mode uses one.
     header_map = field(Artifact | None, None),
+    header_map_dep_file_key = field(Artifact | None, None),
     # NOTE(agallagher): Used for module hack replacement.
     symlink_tree = field(Artifact | None, None),
     # -ffile-prefix-map args that map symlinked headers to source path. The compiler drivers
@@ -256,12 +258,13 @@ def prepare_headers(
 
     if header_mode == HeaderMode("header_map_only"):
         headers = {h: (a, "") for h, a in srcs.items()}
-        hmap = _mk_hmap(
+        hmap, dep_file_key = _mk_hmap(
             actions, cxx_toolchain_info, output_name, headers, allow_cache_upload, uses_content_based_paths, group_toolchain_info = group_toolchain_info
         )
         return Headers(
             include_path = cmd_args(hmap, hidden = srcs.values()),
             header_map = hmap,
+            header_map_dep_file_key = dep_file_key,
         )
     symlink_dir = actions.symlinked_dir(
         output_name,
@@ -281,7 +284,7 @@ def prepare_headers(
         )
     if header_mode == HeaderMode("symlink_tree_with_header_map"):
         headers = {h: (symlink_dir, h) for h in srcs}
-        hmap = _mk_hmap(
+        hmap, dep_file_key = _mk_hmap(
             actions, cxx_toolchain_info, output_name, headers, allow_cache_upload, uses_content_based_paths, group_toolchain_info = group_toolchain_info
         )
         replacement = _get_prefix_map_replacement(cxx_toolchain_info, symlink_dir, srcs, header_namespace)
@@ -291,6 +294,7 @@ def prepare_headers(
         return Headers(
             include_path = cmd_args(hmap, hidden = symlink_dir),
             header_map = hmap,
+            header_map_dep_file_key = dep_file_key,
             symlink_tree = symlink_dir,
             file_prefix_args = file_prefix_args,
         )
@@ -525,21 +529,32 @@ def _mk_hmap(
     allow_cache_upload: bool,
     uses_content_based_paths: bool = False,
     group_toolchain_info: [CxxToolchainInfo, None] = None,
-) -> Artifact:
+) -> (Artifact, Artifact | None):
     output = actions.declare_output(
         name + ".hmap",
         has_content_based_path = uses_content_based_paths,
     )
 
-    if _NATIVE_HMAP:
-        native_hmap = write_hmap(actions, output, headers)
-        if native_hmap != None:
-            return native_hmap
+    native_hmap = write_hmap(actions, output, headers) if _NATIVE_HMAP else None
+    if native_hmap != None and not TRACK_HEADER_MAP_LAYOUT_IN_DEP_FILES:
+        return (native_hmap, None)
 
     header_args = cmd_args()
     for n, (path, subpath) in headers.items():
         header_args.add(n)
         header_args.add(cmd_args(path, format = "{}/" + subpath) if subpath else path)
+
+    dep_file_key = None
+    if TRACK_HEADER_MAP_LAYOUT_IN_DEP_FILES:
+        dep_file_key = actions.write(
+            name + ".hmap_dep_file_key",
+            cmd_args(header_args, quote = "shell"),
+            has_content_based_path = uses_content_based_paths,
+            use_dep_files_placeholder_for_content_based_paths = True,
+        )
+
+    if native_hmap != None:
+        return (native_hmap, dep_file_key)
 
     hmap_args_file = actions.write(
         output.basename + ".cxx_hmap_argsfile",
@@ -561,7 +576,7 @@ def _mk_hmap(
         allow_cache_upload = allow_cache_upload,
         exec_group = MultiArchFatCompile if group_toolchain_info != None else None,
     )
-    return output
+    return (output, dep_file_key)
 
 def add_headers_dep_files(
     actions: AnalysisActions, cmd: cmd_args, headers_dep_files: HeadersDepFiles, src: Artifact, filename_base: str, action_dep_files: dict[str, ArtifactTag]

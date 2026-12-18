@@ -938,8 +938,6 @@ impl TenantState {
                 "dice-sharing:{}",
                 init_ctx.daemon_startup_config.startup_options.share_dice
             ),
-            // TODO(scottcao): Delete this tag since now hash all commands is always enabled.
-            "hash-all-commands:true".to_owned(),
             format!(
                 "sqlite-materializer-state:{}",
                 disk_state_options.sqlite_materializer_state
@@ -951,11 +949,9 @@ impl TenantState {
                 "respect-file-symlinks:{}",
                 re_client_manager.static_metadata().respect_file_symlinks
             ),
-            "disable-eager-write-dispatch-v2:true".to_owned(),
             format!("use-eden-thrift-read:{}", use_eden_thrift_read),
             format!("memory_tracker-enabled:{}", shared.memory_tracker.is_some()),
             format!("action-freezing-enabled:{}", action_freezing_enabled),
-            format!("has-cgroup:{}", shared.memory_tracker.is_some()),
         ];
 
         let repo = Arc::new(RepoState {

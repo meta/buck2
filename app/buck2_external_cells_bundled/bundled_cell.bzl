@@ -31,7 +31,7 @@ def _impl(ctx: AnalysisContext) -> list[Provider]:
         data_rel_path = "includes/" + path + "/__data"
 
         # In the future, this can be extended to additionally compress the data
-        exec_bit = ctx.actions.declare_output("processed/" + path + "/__exec_bit.txt", has_content_based_path = False)
+        exec_bit = ctx.actions.declare_output("processed/" + path + "/__exec_bit.txt", has_content_based_path = True)
         ctx.actions.run(
             cmd_args(
                 ctx.attrs._processor[RunInfo],
@@ -52,10 +52,10 @@ def _impl(ctx: AnalysisContext) -> list[Provider]:
 
     parts.append("];")
 
-    contents = ctx.actions.write("contents.rs", cmd_args(parts, delimiter = "\n"), with_inputs = True, has_content_based_path = False)
+    contents = ctx.actions.write("contents.rs", cmd_args(parts, delimiter = "\n"), with_inputs = True, has_content_based_path = True)
     files["contents.rs"] = contents
 
-    out = ctx.actions.symlinked_dir("out", files, has_content_based_path = False)
+    out = ctx.actions.symlinked_dir("out", files, has_content_based_path = True)
 
     return [DefaultInfo(default_output = out)]
 

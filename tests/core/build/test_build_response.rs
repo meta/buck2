@@ -44,6 +44,17 @@ async fn check_targets(
 }
 
 #[buck_test]
+async fn test_invalid_build_delay_warns_without_failing(buck: &Buck) -> anyhow::Result<()> {
+    for value in ["invalid", "-1", "NaN", "inf", "1e300"] {
+        let config = format!("buck2.build_delay_multiplier={value}");
+        buck.build(&["-c", &config, "//:a_one"])
+            .await?
+            .assert_stderr_matches(r"Ignoring `buck2\.build_delay_multiplier=");
+    }
+    Ok(())
+}
+
+#[buck_test]
 async fn test_build_one_fails(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()> {
     let report = tmp_path.join("build-report.json");
     buck.build(&[

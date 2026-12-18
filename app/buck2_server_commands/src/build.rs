@@ -10,6 +10,8 @@
 
 use std::hash::Hash;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
@@ -40,6 +42,7 @@ use buck2_cli_proto::build_request::Uploads;
 use buck2_cli_proto::build_request::build_providers::Action as BuildProviderAction;
 use buck2_common::dice::cells::HasCellResolver;
 use buck2_common::legacy_configs::dice::HasLegacyConfigs;
+use buck2_common::legacy_configs::key::BuckconfigKeyRef;
 use buck2_common::liveliness_observer::LivelinessObserver;
 use buck2_common::liveliness_observer::TimeoutLivelinessObserver;
 use buck2_common::pattern::parse_from_cli::parse_patterns_with_modifiers_from_cli_args;
@@ -64,6 +67,7 @@ use buck2_data::action_graph_footer::Incomplete;
 use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_events::dispatch::console_message;
+use buck2_events::dispatch::console_warning;
 use buck2_events::dispatch::span_async;
 use buck2_execute::digest_config::HasDigestConfig;
 use buck2_execute::materialize::materializer::HasMaterializer;
@@ -107,15 +111,49 @@ pub(crate) async fn build_command(
     partial_result_dispatcher: PartialResultDispatcher<NoPartialResult>,
     req: buck2_cli_proto::BuildRequest,
 ) -> buck2_error::Result<buck2_cli_proto::BuildResponse> {
-    run_server_command(BuildServerCommand { req }, ctx, partial_result_dispatcher).await
+    let delay = OnceLock::new();
+    let command = BuildServerCommand { req, delay: &delay };
+    let result = run_server_command(command, ctx, partial_result_dispatcher).await;
+    // Sleep outside the DICE critical section so other commands can change the graph.
+    if let Some(delay) = delay.into_inner() {
+        tokio::time::sleep(delay).await;
+    }
+    result
 }
 
-struct BuildServerCommand {
+const BUILD_DELAY_MULTIPLIER: BuckconfigKeyRef<'static> = BuckconfigKeyRef {
+    section: "buck2",
+    property: "build_delay_multiplier",
+};
+
+fn build_delay_multiplier(value: &str) -> f64 {
+    match value.parse::<f64>() {
+        Ok(multiplier) if multiplier.is_finite() && multiplier >= 0.0 => multiplier,
+        _ => {
+            console_warning(format!(
+                "Ignoring `{BUILD_DELAY_MULTIPLIER}={value}`: expected a finite, non-negative number"
+            ));
+            0.0
+        }
+    }
+}
+
+fn build_delay(wall_time: Duration, multiplier: f64) -> Duration {
+    Duration::try_from_secs_f64(wall_time.as_secs_f64() * multiplier).unwrap_or_else(|e| {
+        console_warning(format!(
+            "Ignoring `{BUILD_DELAY_MULTIPLIER}={multiplier}`: cannot represent build delay: {e}"
+        ));
+        Duration::ZERO
+    })
+}
+
+struct BuildServerCommand<'a> {
     req: buck2_cli_proto::BuildRequest,
+    delay: &'a OnceLock<Duration>,
 }
 
 #[async_trait]
-impl ServerCommandTemplate for BuildServerCommand {
+impl ServerCommandTemplate for BuildServerCommand<'_> {
     type StartEvent = buck2_data::BuildCommandStart;
     type EndEvent = buck2_data::BuildCommandEnd;
     type Response = buck2_cli_proto::BuildResponse;
@@ -138,7 +176,28 @@ impl ServerCommandTemplate for BuildServerCommand {
         _partial_result_dispatcher: PartialResultDispatcher<Self::PartialResult>,
         ctx: DiceTransaction,
     ) -> buck2_error::Result<Self::Response> {
-        build(server_ctx, ctx, &self.req).await
+        // `run` and other commands also use the build RPC.
+        if server_ctx.command_name() != "build" {
+            return build(server_ctx, ctx, &self.req).await;
+        }
+        let multiplier = {
+            let mut dice = ctx.ctx();
+            dice.get_legacy_root_config_on_dice()
+                .await?
+                .lookup(&mut dice, BUILD_DELAY_MULTIPLIER)?
+                .as_deref()
+                .map_or(0.0, build_delay_multiplier)
+        };
+
+        let result = build(server_ctx, ctx, &self.req).await;
+        if multiplier > 0.0 {
+            let wall_time = Instant::now() - server_ctx.command_start();
+            let delay = build_delay(wall_time, multiplier);
+            if !delay.is_zero() {
+                self.delay.set(delay).expect("command runs only once");
+            }
+        }
+        result
     }
 
     fn build_result(&self, response: &Self::Response) -> Option<BuildResult> {
@@ -896,4 +955,33 @@ async fn build_target(
     )
     .await;
     Some(providers_label)
+}
+
+#[cfg(test)]
+mod tests {
+    use buck2_events::dispatch::EventDispatcher;
+    use buck2_events::dispatch::with_dispatcher;
+
+    use super::*;
+
+    #[test]
+    fn build_delay_scales_wall_time() {
+        let wall_time = Duration::from_millis(2500);
+        assert_eq!(build_delay(wall_time, 0.0), Duration::ZERO);
+        assert_eq!(build_delay(wall_time, 0.5), Duration::from_millis(1250));
+        assert_eq!(build_delay(wall_time, 2.0), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn invalid_multiplier_or_overflow_disables_delay() {
+        with_dispatcher(EventDispatcher::null(), || {
+            for value in ["invalid", "-1", "NaN", "inf", "-inf"] {
+                assert_eq!(build_delay_multiplier(value), 0.0);
+            }
+            assert_eq!(
+                build_delay(Duration::from_secs(2), f64::MAX),
+                Duration::ZERO
+            );
+        });
+    }
 }

@@ -600,9 +600,12 @@ pub enum PathErrorKind {
 ///
 /// Raised both when parsing a string, by [`RelativePath::new`] and friends, and when converting
 /// a native path, by [`RelativePathBuf::from_system_path`].
+///
+/// Reported as a buck2 bug, because most paths are ones buck2 assembled. Where the path came
+/// from outside buck2 - a command line, a build file, a config file, the output of a tool - the
+/// caller tags the error `Input`.
 #[derive(buck2_error::Error, Debug)]
 #[error("{kind}: `{path}`")]
-#[buck2(input)]
 #[buck2(tag = RelativePath)]
 pub struct PathError {
     kind: PathErrorKind,
@@ -771,6 +774,17 @@ impl Clone for Box<RelativePath> {
 mod tests {
     use super::*;
     use crate::paths::forward_rel_path::ForwardRelativePath;
+
+    #[test]
+    fn path_error_is_input_only_when_tagged() {
+        let error = RelativePath::new("/foo").unwrap_err();
+        assert_ne!(error.get_tier(), Some(buck2_error::Tier::Input));
+        assert_eq!(error.category_key(), "RELATIVE_PATH");
+
+        let error = error.tag([buck2_error::ErrorTag::Input]);
+        assert_eq!(error.get_tier(), Some(buck2_error::Tier::Input));
+        assert_eq!(error.category_key(), "RELATIVE_PATH");
+    }
 
     #[test]
     fn from_system_path_unix() {

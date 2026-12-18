@@ -1269,6 +1269,7 @@ mod tests {
     use std::marker::PhantomData;
 
     use assert_matches::assert_matches;
+    use buck2_error::Tier;
     use buck2_hash::IntentionallyStdHashMap;
     use dupe::Dupe;
     use test_case::test_case;
@@ -2086,6 +2087,22 @@ mod tests {
                 "You may be trying to use a macro instead of a target pattern. Macro usage is invalid here",
             ],
         );
+    }
+
+    #[test_case("//package/../path:target"; "parent component")]
+    #[test_case("//package//path:target"; "empty component")]
+    #[test_case("//package/./path:target"; "current dir component")]
+    #[test_case("cell1///package/path:target"; "leading slash")]
+    fn unnormalized_package_is_input_error(pattern: &str) {
+        let err = ParsedPattern::<TargetPatternExtra>::parse_precise(
+            pattern,
+            CellName::testing_new("root"),
+            &resolver(),
+            &alias_resolver(),
+        )
+        .unwrap_err();
+
+        assert_eq!(err.get_tier(), Some(Tier::Input), "{err:#}");
     }
 
     #[test]

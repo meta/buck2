@@ -29,14 +29,13 @@ async fn test_exit_code_build_fail(buck: &Buck) {
         .assert_exit_code(ExitCode::UserError);
 }
 
-// FIXME: A malformed target pattern is a mistake on the command line, not an infra error.
 #[buck_test]
 async fn test_exit_code_malformed_target_pattern(buck: &Buck) {
     buck.build(&["//foo//bar:baz"])
         .await
         .expect_failure()
         .assert_stderr_matches("Relative path contains an empty path component")
-        .assert_exit_code(ExitCode::InfraError);
+        .assert_exit_code(ExitCode::UserError);
 }
 
 // FIXME: A target label where a buck-out path belongs is a mistake on the command line, not an

@@ -320,7 +320,6 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::Nix => rank!(tier0),
         ErrorTag::Prost => rank!(tier0),
         ErrorTag::Regex => rank!(tier0),
-        ErrorTag::RelativePath => rank!(tier0),
         ErrorTag::Rusqlite => rank!(tier0),
         ErrorTag::Uuid => rank!(tier0),
         ErrorTag::SerdeJson => rank!(tier0),
@@ -549,6 +548,13 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // - Something that isn't actually an error.
         // - A phase of the build.
         // By default these are generic (excluded from category keys)
+        //
+        // A malformed path is the user's mistake only when it came from them, which the `Input`
+        // tag of the error says. Without it the path is one buck2 assembled. First of this group,
+        // so that such an error exits as an infra error whichever other of these tags it carries.
+        ErrorTag::RelativePath => rank!(unspecified)
+            .generic(false)
+            .exit_code(ExitCode::InfraError),
         ErrorTag::ClientGrpc => rank!(unspecified),
         ErrorTag::ClientGrpcStream => rank!(unspecified),
         ErrorTag::CompatibilityError => rank!(unspecified),
@@ -805,6 +811,32 @@ mod tests {
         assert_eq!(
             best_error(&errors).map(|e| e.category()),
             Some(Tier::Environment)
+        );
+    }
+
+    #[test]
+    fn test_malformed_path_tier_follows_input_tag() {
+        let report = |tags: &[ErrorTag]| ErrorReport {
+            tags: tags.iter().map(|tag| *tag as i32).collect(),
+            ..ErrorReport::default()
+        };
+
+        assert_eq!(
+            report(&[ErrorTag::Input, ErrorTag::RelativePath]).category(),
+            Tier::Input
+        );
+        assert_eq!(report(&[ErrorTag::RelativePath]).category(), Tier::Tier0);
+        assert!(matches!(
+            ErrorTag::RelativePath.exit_code(),
+            ExitCode::InfraError
+        ));
+        assert_eq!(
+            best_tag([ErrorTag::IoNotFound, ErrorTag::RelativePath]),
+            Some(ErrorTag::RelativePath)
+        );
+        assert!(
+            !tag_is_generic(&ErrorTag::RelativePath),
+            "`RELATIVE_PATH` is the category key of these errors"
         );
     }
 

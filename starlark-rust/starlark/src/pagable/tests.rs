@@ -18,6 +18,10 @@
 //! Round-trip serialize/deserialize tests for Starlark values.
 
 mod cycle_readiness;
+// Lists get helper threads in this build only. The helpers park, and `parking_lot_core`'s
+// wait queue casts integers to pointers, which Miri rejects.
+#[cfg(all(fbcode_build, not(miri)))]
+mod listed_arcs;
 
 use std::sync::Arc;
 

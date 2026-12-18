@@ -94,6 +94,7 @@ def resolve_go_version(actions: AnalysisActions, go_root: Artifact | None, versi
 
 # buildifier: disable=unused-variable
 def _resolve_go_version_impl(actions: AnalysisActions, version: GoVersion | None, goversion_src: ArtifactValue | None) -> list[Provider]:
+    _ = actions
     if version != None:
         return [version]
 

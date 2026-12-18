@@ -232,7 +232,7 @@ def rewrite_static_symbols(
         cxx_toolchain = cxx_toolchain,
         suffix_all = suffix_all,
         suffix_exclude_rtti = suffix_exclude_rtti,
-        _group_toolchain_info = group_toolchain_info,
+        group_toolchain_info = group_toolchain_info,
     )
     static_objects, stripped_static_objects = suffix_symbols(ctx, suffix, non_pic_objects, symbols_file, cxx_toolchain, group_toolchain_info)
 
@@ -244,7 +244,7 @@ def rewrite_static_symbols(
         cxx_toolchain = cxx_toolchain,
         suffix_all = suffix_all,
         suffix_exclude_rtti = suffix_exclude_rtti,
-        _group_toolchain_info = group_toolchain_info,
+        group_toolchain_info = group_toolchain_info,
     )
     static_pic_objects, stripped_static_pic_objects = suffix_symbols(ctx, suffix, pic_objects, symbols_file_pic, cxx_toolchain, group_toolchain_info)
 
@@ -329,14 +329,14 @@ def _write_syms_file(
     cxx_toolchain: CxxToolchainInfo,
     suffix_all: bool = False,
     suffix_exclude_rtti: bool = False,
-    _group_toolchain_info = None,
+    group_toolchain_info = None,
 ) -> Artifact:
     """
     Take a list of objects and append a suffix to all  defined symbols.
     """
-    toolchain = _group_toolchain_info or cxx_toolchain
+    toolchain = group_toolchain_info or cxx_toolchain
     nm = toolchain.binary_utilities_info.nm
-    exec_group = MultiArchFatCompile if _group_toolchain_info else None
+    exec_group = MultiArchFatCompile if group_toolchain_info else None
     symbols_file = ctx.actions.declare_output(name, has_content_based_path = True)
 
     objects_argsfile = ctx.actions.write(name + ".py_objects_argsfile", objects, has_content_based_path = True)

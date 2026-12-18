@@ -19,11 +19,36 @@ JvmLauncherRuntimeInfo = provider(
     fields = {
         # The image's `bin/java` with the launch flags, and the whole image as a hidden input.
         "java": provider_field(RunInfo),
+        # The `--add-exports` and `--add-opens` that let classes on the classpath and in `module` use the internal
+        # `jdk.compiler` APIs. Built once here and shared by every compile action that starts this runtime.
+        "jdk_compiler_access_jvm_args": provider_field(list[str]),
         # `<module>/<main class>`, the argument to `-m`.
         "main_module": provider_field(str),
         "module": provider_field(str),
     },
 )
+
+def jdk_compiler_access_jvm_args(readers: str) -> list[str]:
+    """
+    The `--add-exports` and `--add-opens` that let `readers`, a comma-separated list of modules where
+    `ALL-UNNAMED` stands for the classpath, use the internal `jdk.compiler` APIs that JVM compiler daemons need.
+    """
+    return [
+        "--add-exports=jdk.compiler/com.sun.tools.javac.code={}".format(readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.comp={}".format(readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.file={}".format(readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.jvm={}".format(readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.main={}".format(readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.model={}".format(readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.processing={}".format(readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.parser={}".format(readers),
+        "--add-exports=jdk.compiler/com.sun.tools.javac.tree={}".format(readers),
+        "--add-opens=jdk.compiler/com.sun.tools.javac.api={}".format(readers),
+        "--add-opens=jdk.compiler/com.sun.tools.javac.code={}".format(readers),
+        "--add-opens=jdk.compiler/com.sun.tools.javac.jvm={}".format(readers),
+        "--add-opens=jdk.compiler/com.sun.tools.javac.processing={}".format(readers),
+        "--add-opens=jdk.compiler/com.sun.tools.javac.util={}".format(readers),
+    ]
 
 # This file is the one place that defines the JVM arguments for Java AOT caches: the ones a JVM started from a
 # launcher runtime maps a cache with, the ones it trains a cache with, and how both follow from what the cache holds
@@ -156,6 +181,7 @@ def _jvm_launcher_runtime_impl(ctx: AnalysisContext) -> list[Provider]:
         DefaultInfo(default_output = image),
         java,
         JvmLauncherRuntimeInfo(
+            jdk_compiler_access_jvm_args = jdk_compiler_access_jvm_args("ALL-UNNAMED,{}".format(ctx.attrs.module)),
             main_module = "{}/{}".format(ctx.attrs.module, ctx.attrs.main_class),
             module = ctx.attrs.module,
             java = java,

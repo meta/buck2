@@ -35,6 +35,7 @@ load(
     "JvmAotConfig",  # @unused Used as type
     "JvmLauncherRuntimeInfo",  # @unused Used as type
     "aot_jvm_args",
+    "jdk_compiler_access_jvm_args",
 )
 load("@prelude//utils:expect.bzl", "expect")
 
@@ -405,26 +406,12 @@ FORCE_PERSISTENT_WORKERS = read_root_config("build", "require_persistent_workers
 def compiler_daemon_base_jvm_args(java_runtime_version: [int, None]) -> list[str]:
     return ["-XX:-MaxFDLimit"] + unsafe_memory_access_jvm_args(java_runtime_version)
 
+_CLASSPATH_JDK_COMPILER_ACCESS_JVM_ARGS = jdk_compiler_access_jvm_args("ALL-UNNAMED")
+
 def compiler_daemon_jdk_access_jvm_args(launcher_runtime: JvmLauncherRuntimeInfo | None) -> list[str]:
     # Allow JVM compiler daemon to access internal jdk.compiler APIs. Launched from a launcher runtime, the
     # bootstrapper's own classes are in a named module rather than the unnamed one.
-    jdk_compiler_readers = "ALL-UNNAMED,{}".format(launcher_runtime.module) if launcher_runtime else "ALL-UNNAMED"
-    return [
-        "--add-exports=jdk.compiler/com.sun.tools.javac.code={}".format(jdk_compiler_readers),
-        "--add-exports=jdk.compiler/com.sun.tools.javac.comp={}".format(jdk_compiler_readers),
-        "--add-exports=jdk.compiler/com.sun.tools.javac.file={}".format(jdk_compiler_readers),
-        "--add-exports=jdk.compiler/com.sun.tools.javac.jvm={}".format(jdk_compiler_readers),
-        "--add-exports=jdk.compiler/com.sun.tools.javac.main={}".format(jdk_compiler_readers),
-        "--add-exports=jdk.compiler/com.sun.tools.javac.model={}".format(jdk_compiler_readers),
-        "--add-exports=jdk.compiler/com.sun.tools.javac.processing={}".format(jdk_compiler_readers),
-        "--add-exports=jdk.compiler/com.sun.tools.javac.parser={}".format(jdk_compiler_readers),
-        "--add-exports=jdk.compiler/com.sun.tools.javac.tree={}".format(jdk_compiler_readers),
-        "--add-opens=jdk.compiler/com.sun.tools.javac.api={}".format(jdk_compiler_readers),
-        "--add-opens=jdk.compiler/com.sun.tools.javac.code={}".format(jdk_compiler_readers),
-        "--add-opens=jdk.compiler/com.sun.tools.javac.jvm={}".format(jdk_compiler_readers),
-        "--add-opens=jdk.compiler/com.sun.tools.javac.processing={}".format(jdk_compiler_readers),
-        "--add-opens=jdk.compiler/com.sun.tools.javac.util={}".format(jdk_compiler_readers),
-    ]
+    return launcher_runtime.jdk_compiler_access_jvm_args if launcher_runtime else _CLASSPATH_JDK_COMPILER_ACCESS_JVM_ARGS
 
 def _is_small_compile(
     srcs: list[Artifact],

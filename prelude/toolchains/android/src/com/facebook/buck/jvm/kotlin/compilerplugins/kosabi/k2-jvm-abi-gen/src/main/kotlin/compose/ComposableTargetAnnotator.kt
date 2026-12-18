@@ -146,11 +146,17 @@ internal class ComposableTargetAnnotator(
     )
   }
 
-  private companion object {
+  internal companion object {
     private val RUNTIME = FqName("androidx.compose.runtime")
     val COMPOSABLE_TARGET = ClassId(RUNTIME, Name.identifier("ComposableTarget"))
     val COMPOSABLE_OPEN_TARGET = ClassId(RUNTIME, Name.identifier("ComposableOpenTarget"))
     val COMPOSABLE_INFERRED_TARGET = ClassId(RUNTIME, Name.identifier("ComposableInferredTarget"))
+    /**
+     * The applier annotation classes the backend looks up to write what abi-gen infers: a runtime
+     * that gains or loses one gives another ABI, so the class-usage report names them.
+     */
+    val WRITTEN_APPLIER_ANNOTATION_CLASSES =
+        listOf(COMPOSABLE_TARGET, COMPOSABLE_OPEN_TARGET, COMPOSABLE_INFERRED_TARGET)
     val INFERRED_APPLIER_ANNOTATIONS =
         setOf(COMPOSABLE_TARGET, COMPOSABLE_OPEN_TARGET, COMPOSABLE_INFERRED_TARGET).map {
           it.asSingleFqName()

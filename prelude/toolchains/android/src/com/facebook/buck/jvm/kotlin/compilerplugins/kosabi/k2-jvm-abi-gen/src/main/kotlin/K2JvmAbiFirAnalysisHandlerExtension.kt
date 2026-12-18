@@ -392,6 +392,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
             deferredStandIns?.resolveImplicitTypesReadBy(function)
           },
       )
+      val applierReads = ApplierInferenceReads()
       if (
           updatedConfiguration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) == true
       ) {
@@ -401,14 +402,30 @@ class K2JvmAbiFirAnalysisHandlerExtension(
             pipeline.repairLog,
             shapeDefaults =
                 updatedConfiguration.get(K2JvmAbiConfigurationKeys.COMPOSE_SHAPE_DEFAULTS) == true,
+            reads = applierReads,
         )
+        // The backend looks up the applier annotation classes it writes.
+        val session = analysisResults.outputs.lastOrNull()?.session
+        if (COMPOSE_APPLIER_INFERENCE_SUPPORTED && session != null) {
+          for (classId in ComposableTargetAnnotator.WRITTEN_APPLIER_ANNOTATION_CLASSES) {
+            val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId)
+            if (symbol != null) {
+              applierReads.declarations += symbol
+            } else {
+              applierReads.missingClasses += classId
+            }
+          }
+        }
       }
 
       // Collect class usage from the resolved FIR tree for dep file tracking.
       // The DependencyTracker compiler plugin's FIR checkers don't run in kosabi's
       // inner session (separate project, checkers skipped), so we walk the FIR tree
-      // directly to extract classpath class references.
-      KosabiClassUsageCollector().collectAndDump(analysisResults, configuration)
+      // directly to extract classpath class references. It runs before missing supertypes
+      // are stripped below, and is written after the backend, which infers the appliers of
+      // the members it generates.
+      val classUsage = KosabiClassUsageCollector(configuration)
+      classUsage.collect(analysisResults)
 
       // Detect missing transitive dependencies by checking if all supertypes can be resolved.
       // If any are found, strip their supertype references from FIR to prevent crashes
@@ -429,6 +446,10 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           analysisResults,
           sourceFiles,
       )
+      analysisResults.outputs.lastOrNull()?.let {
+        classUsage.recordApplierInferenceReads(applierReads, it.session)
+      }
+      classUsage.dump()
     } finally {
       Disposer.dispose(disposable)
     }

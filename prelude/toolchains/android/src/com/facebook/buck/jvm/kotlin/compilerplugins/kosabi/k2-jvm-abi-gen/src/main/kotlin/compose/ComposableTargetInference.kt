@@ -103,6 +103,7 @@ import org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirPropertyAccessorSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirPropertySymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirRegularClassSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirTypeAliasSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirValueParameterSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirVariableSymbol
 import org.jetbrains.kotlin.fir.types.ConeClassLikeType
@@ -119,6 +120,7 @@ import org.jetbrains.kotlin.fir.types.FirTypeRef
 import org.jetbrains.kotlin.fir.types.FirUserTypeRef
 import org.jetbrains.kotlin.fir.types.abbreviatedType
 import org.jetbrains.kotlin.fir.types.classId
+import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.fir.types.coneTypeOrNull
 import org.jetbrains.kotlin.fir.types.contains
 import org.jetbrains.kotlin.fir.types.customAnnotations
@@ -250,6 +252,8 @@ class ComposableTargetInference(
      * applicability rule recomputes declared appliers with it, to tell a stale declaration.
      */
     private val ignoreDeclaredAppliersOf: Set<FirBasedSymbol<*>> = emptySet(),
+    /** Where this run records what it reads besides the module's own sources, if anywhere. */
+    private val reads: ApplierInferenceReads? = null,
 ) {
   /** The position types of [ignoreDeclaredAppliersOf], whose applier annotations are ignored. */
   private val ignoredTypes: Set<ConeKotlinType> =
@@ -1467,6 +1471,7 @@ class ComposableTargetInference(
   private fun visibleCandidateOf(call: FirFunctionCall): FirCallableSymbol<*>? {
     val reference = call.calleeReference as? FirResolvedErrorReference ?: return null
     val candidate = reference.resolvedSymbol as? FirCallableSymbol<*> ?: return null
+    recordRead(candidate)
     return candidate.takeUnless { isStandIn(it) }
   }
 
@@ -1584,6 +1589,13 @@ class ComposableTargetInference(
         is FirPropertyAccessExpression -> handlePropertyAccess(element)
         is FirSafeCallExpression -> handleSafeCall(element)
         is FirVariableAssignment -> handleAssignment(element)
+        is FirCallableReferenceAccess -> {
+          // Its type, which inference reads where it is passed, is its declaration's.
+          if (currentOwner != null) {
+            recordRead((element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol)
+          }
+          element.acceptChildren(this)
+        }
         else -> element.acceptChildren(this)
       }
     }
@@ -1665,6 +1677,7 @@ class ComposableTargetInference(
       val access = assignment.lValue as? FirQualifiedAccessExpression ?: return
       val reference = access.calleeReference as? FirResolvedNamedReference ?: return
       if (reference is FirResolvedErrorReference) return
+      recordRead(reference.resolvedSymbol)
       val property =
           (reference.resolvedSymbol as? FirPropertySymbol)?.unwrapFakeOverrides()
               as? FirPropertySymbol ?: return
@@ -1903,6 +1916,7 @@ class ComposableTargetInference(
         return
       }
       val symbol = reference.resolvedSymbol as? FirCallableSymbol<*>
+      recordRead(symbol)
       if (symbol != null && !symbol.isLocalCallable() && isStandIn(symbol)) {
         // A stand-in's real getter may be composable.
         handleUnknownRead(
@@ -2450,6 +2464,7 @@ class ComposableTargetInference(
                 ((element as? FirQualifiedAccessExpression)?.calleeReference
                         as? FirResolvedNamedReference)
                     ?.resolvedSymbol as? FirVariableSymbol<*>
+            recordRead(symbol)
             if (symbol != null && isOrHasComposableLambda(symbol.resolvedReturnType)) {
               found = true
               return
@@ -3273,7 +3288,14 @@ class ComposableTargetInference(
       samOwnerOf(type)?.let { hasComposableAnnotation(it) } == true
 
   private fun samOwnerOf(type: ConeKotlinType): FirNamedFunctionSymbol? {
-    val classSymbol = expand(type).toRegularClassSymbol(session) ?: return null
+    val expanded = expand(type)
+    val classSymbol = expanded.toRegularClassSymbol(session)
+    if (classSymbol == null) {
+      recordMissing(expanded.classId)
+      return null
+    }
+    // Its kind is read, and a `fun interface`'s abstract member too.
+    recordRead(classSymbol)
     if (classSymbol.classKind != ClassKind.INTERFACE || !classSymbol.resolvedStatus.isFun) {
       return null
     }
@@ -3287,7 +3309,12 @@ class ComposableTargetInference(
     if (classId == COMPOSABLE || classId == COMPOSABLE_TARGET) return false
     val annotationClass =
         expand(annotation.annotationTypeRef.coneTypeOrNull ?: return false)
-            .toRegularClassSymbol(session) ?: return false
+            .toRegularClassSymbol(session)
+    if (annotationClass == null) {
+      recordMissing(classId)
+      return false
+    }
+    recordRead(annotationClass)
     return annotationClass.resolvedAnnotationClassIds.any { it == COMPOSABLE_TARGET_MARKER }
   }
 
@@ -3385,7 +3412,7 @@ class ComposableTargetInference(
     if (reference !is FirResolvedNamedReference || reference is FirResolvedErrorReference) {
       return null
     }
-    return reference.resolvedSymbol as? FirCallableSymbol<*>
+    return (reference.resolvedSymbol as? FirCallableSymbol<*>)?.also { recordRead(it) }
   }
 
   /** The declaration in this module's sources, if [symbol] is one. */
@@ -3506,19 +3533,30 @@ class ComposableTargetInference(
         // A class the caller knows is hidden on the reduced classpath counts as a stand-in even
         // where it resolves here.
         if (isHiddenClass?.invoke(classId) == true) return@getOrPut true
-        val symbol =
-            session.symbolProvider.getClassLikeSymbolByClassId(classId) ?: return@getOrPut false
-        session.firProvider.getFirClassifierContainerFileIfAny(classId)?.sourceFile?.path?.let {
-          return@getOrPut it in stubSourcePaths
+        val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId)
+        if (symbol == null) {
+          recordMissing(classId)
+          return@getOrPut false
         }
-        // Stubsgen compiles its stand-ins as Java classes into `__<target>_stubgen_stubs.jar`.
-        isStubLocation(
-            when (val source = symbol.sourceElement) {
-              is KotlinJvmBinarySourceElement -> source.binaryClass.location
-              is VirtualFileBasedSourceElement -> source.virtualFile.path
-              else -> null
-            },
-        )
+        val sourcePath =
+            session.firProvider.getFirClassifierContainerFileIfAny(classId)?.sourceFile?.path
+        val standIn =
+            if (sourcePath != null) {
+              sourcePath in stubSourcePaths
+            } else {
+              // Stubsgen compiles its stand-ins as Java classes into
+              // `__<target>_stubgen_stubs.jar`.
+              isStubLocation(
+                  when (val source = symbol.sourceElement) {
+                    is KotlinJvmBinarySourceElement -> source.binaryClass.location
+                    is VirtualFileBasedSourceElement -> source.virtualFile.path
+                    else -> null
+                  },
+              )
+            }
+        // A stand-in stands for a class the reduced classpath misses, which can appear there.
+        if (standIn) recordMissing(classId) else recordRead(symbol)
+        standIn
       }
 
   private fun isStubLocation(location: String?): Boolean {
@@ -3530,12 +3568,48 @@ class ComposableTargetInference(
   private fun FirBasedSymbol<*>.isLocalCallable(): Boolean =
       (this as? FirCallableSymbol<*>)?.let { it.isLocal || it.callableId?.isLocal == true } == true
 
-  private fun annotationsOf(symbol: FirBasedSymbol<*>): List<FirAnnotation> =
-      if (symbol in ignoreDeclaredAppliersOf) {
-        symbol.resolvedAnnotationsWithArguments.filterNot { isApplierAnnotation(it) }
-      } else {
-        symbol.resolvedAnnotationsWithArguments
-      }
+  private fun annotationsOf(symbol: FirBasedSymbol<*>): List<FirAnnotation> {
+    recordRead(symbol)
+    return if (symbol in ignoreDeclaredAppliersOf) {
+      symbol.resolvedAnnotationsWithArguments.filterNot { isApplierAnnotation(it) }
+    } else {
+      symbol.resolvedAnnotationsWithArguments
+    }
+  }
+
+  /** Records in [reads] that [symbol]'s declaration was read. */
+  private fun recordRead(symbol: FirBasedSymbol<*>?) {
+    if (symbol != null) reads?.declarations?.add(symbol)
+  }
+
+  /** Records in [reads] that [classId] was looked up and missed. */
+  private fun recordMissing(classId: ClassId?) {
+    if (classId != null && !classId.isLocal) reads?.missingClasses?.add(classId)
+  }
+
+  /** Records in [reads] the classes the unresolved parts of [type] name, where they name one. */
+  private fun recordErrorTypes(type: ConeKotlinType) {
+    if (reads == null) return
+    type.contains { part ->
+      if (part is ConeErrorType) recordMissing(runCatching { part.lookupTag.classId }.getOrNull())
+      false
+    }
+  }
+
+  /** Records in [reads] the type aliases [type] is written with: expanding it reads them. */
+  private fun recordTypeAliases(type: ConeKotlinType) {
+    if (reads == null) return
+    var part: ConeKotlinType? = type.abbreviatedType ?: type.lowerBoundIfFlexible()
+    // An alias can expand to another one.
+    repeat(MAX_ALIAS_DEPTH) {
+      val classId = part?.classId ?: return
+      val alias =
+          session.symbolProvider.getClassLikeSymbolByClassId(classId) as? FirTypeAliasSymbol
+              ?: return
+      if (!reads.declarations.add(alias)) return
+      part = alias.resolvedExpandedTypeRef.coneType
+    }
+  }
 
   private fun isApplierAnnotation(annotation: FirAnnotation): Boolean {
     val classId = classIdOf(annotation)
@@ -3569,14 +3643,25 @@ class ComposableTargetInference(
     }
   }
 
-  private fun expand(type: ConeKotlinType): ConeKotlinType =
-      type.fullyExpandedType(session).lowerBoundIfFlexible()
+  private fun expand(type: ConeKotlinType): ConeKotlinType {
+    val expanded = type.fullyExpandedType(session)
+    if (expanded !== type || type.abbreviatedType != null) recordTypeAliases(type)
+    return expanded.lowerBoundIfFlexible()
+  }
 
-  private fun ConeKotlinType.hasError(): Boolean = contains { it is ConeErrorType }
+  private fun ConeKotlinType.hasError(): Boolean {
+    val hasError = contains { it is ConeErrorType }
+    if (hasError) recordErrorTypes(this)
+    return hasError
+  }
 
   /** An unresolved type, or a stubsgen stand-in whose real shape is unknown. */
-  private fun ConeKotlinType.isUnknown(): Boolean = contains {
-    it is ConeErrorType || it.classId?.let { classId -> isStandInClass(classId) } == true
+  private fun ConeKotlinType.isUnknown(): Boolean {
+    val unknown = contains {
+      it is ConeErrorType || it.classId?.let { classId -> isStandInClass(classId) } == true
+    }
+    if (unknown) recordErrorTypes(this)
+    return unknown
   }
 
   private fun FirFunction.psiKey(): PsiElement? {
@@ -3612,6 +3697,9 @@ class ComposableTargetInference(
     val INDEX = Name.identifier("index")
     val SCHEME = Name.identifier("scheme")
     val UNIT = ClassId(KOTLIN, Name.identifier("Unit"))
+
+    /** How many type aliases deep an expansion is recorded. */
+    const val MAX_ALIAS_DEPTH = 8
 
     /** Stable order for reported references: file, then kind, then the reference itself. */
     val REF_ORDER = compareBy<UnresolvedApplierReference>(
@@ -3725,6 +3813,7 @@ fun decideAppliers(
     requirePsiKeys: Boolean = true,
     shapeDefaults: Boolean = false,
     ignoreDeclaredAppliersOf: Set<FirBasedSymbol<*>> = emptySet(),
+    reads: ApplierInferenceReads? = null,
 ): DecidedAppliers {
   if (!COMPOSE_APPLIER_INFERENCE_SUPPORTED) {
     return DecidedAppliers(emptyMap(), emptyMap(), emptyList())
@@ -3740,6 +3829,7 @@ fun decideAppliers(
       isUnresolvableAccess = isUnresolvableAccess,
       requirePsiKeys = requirePsiKeys,
       ignoreDeclaredAppliersOf = ignoreDeclaredAppliersOf,
+      reads = reads,
   )
       .also { it.analyze(files) }
   val unlinked = ComposableTargetInference(
@@ -3753,6 +3843,7 @@ fun decideAppliers(
       isUnresolvableAccess = isUnresolvableAccess,
       requirePsiKeys = requirePsiKeys,
       ignoreDeclaredAppliersOf = ignoreDeclaredAppliersOf,
+      reads = reads,
   )
       .also { it.analyze(files) }
   val decided =

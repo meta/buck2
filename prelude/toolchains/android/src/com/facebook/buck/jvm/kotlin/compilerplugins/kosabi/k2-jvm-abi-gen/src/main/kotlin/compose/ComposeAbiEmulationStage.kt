@@ -60,13 +60,15 @@ class ComposeAbiEmulationStage : AbiGenStage {
    * shape's default; without, it carries no applier annotation. Returns the decided annotations
    * (also kept for [createExtension]). The members the compiler generates, which [decideAppliers]
    * never sees, are decided when IR generation reaches them; what they leave undecided, and their
-   * failures, are recorded in [repairLog] too.
+   * failures, are recorded in [repairLog] too. What the inference reads besides the module's own
+   * sources, those members' included, is recorded in [reads].
    */
   fun inferComposableTargets(
       analysisResults: FrontendOutputCompat,
       sourceFiles: List<KtFile>,
       repairLog: AbiGenRepairLog,
       shapeDefaults: Boolean = false,
+      reads: ApplierInferenceReads? = null,
   ): Map<PsiElement, ComposableTargetAnnotation> {
     val stubPaths =
         sourceFiles.filter { it.isStub() }.map { it.viewProvider.virtualFile.path }.toSet()
@@ -77,10 +79,15 @@ class ComposeAbiEmulationStage : AbiGenStage {
     val files = analysisResults.outputs.flatMap { module -> module.fir }
     targetAnnotations =
         try {
-          val decided =
-              decideAppliers(output.session, files, stubPaths, shapeDefaults = shapeDefaults)
+          val decided = decideAppliers(
+              output.session,
+              files,
+              stubPaths,
+              shapeDefaults = shapeDefaults,
+              reads = reads,
+          )
           decided.notComputed.forEach(repairLog::recordUncomputedApplier)
-          val delegation = ComposableTargetInference(output.session, stubPaths)
+          val delegation = ComposableTargetInference(output.session, stubPaths, reads = reads)
           delegatedTargets = { function ->
             generatedApplier(delegation, repairLog) { delegatedMemberAnnotation(function) }
           }

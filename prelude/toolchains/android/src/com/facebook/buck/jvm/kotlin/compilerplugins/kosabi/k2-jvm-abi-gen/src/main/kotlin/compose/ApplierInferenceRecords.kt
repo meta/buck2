@@ -12,6 +12,9 @@
 
 package com.facebook
 
+import org.jetbrains.kotlin.fir.symbols.FirBasedSymbol
+import org.jetbrains.kotlin.name.ClassId
+
 /**
  * How an unresolvable applier reference was written: a call, a property read, or a class the
  * reduced classpath lacks where it decides whether a call resolves.
@@ -50,3 +53,20 @@ data class UncomputedApplier(
     val reason: String,
     val references: List<UnresolvedApplierReference>,
 )
+
+/**
+ * What the Compose applier inference reads besides the module's own sources, for the source-only
+ * ABI's dep file: a change to any of it can change the appliers written, so abi-gen records the
+ * class files that hold it.
+ */
+class ApplierInferenceReads {
+  /**
+   * The declarations whose annotations, signature or modifiers were read: callees, properties and
+   * their accessors, `fun interface`s and other classes whose kind was checked, annotation classes
+   * checked for `@ComposableTargetMarker`, and type aliases expanded.
+   */
+  val declarations: MutableSet<FirBasedSymbol<*>> = LinkedHashSet()
+
+  /** The classes looked up and not found, or found only as stubsgen stand-ins. */
+  val missingClasses: MutableSet<ClassId> = LinkedHashSet()
+}

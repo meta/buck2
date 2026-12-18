@@ -140,8 +140,8 @@ def create_jar_artifact_kotlincd(
 
     # The composable applier parity rule compares the library compile with the target's own
     # source-only ABI, and only kotlincd's library and source-only ABI actions carry that contract
-    # (the own-ABI option, shape defaults and no ABI dep files): a target that checks the rule keeps
-    # kotlincd for both.
+    # (the own-ABI option, shape defaults and an ABI dep file that records what applier inference
+    # reads): a target that checks the rule keeps kotlincd for both.
     checks_composable_applier_parity = _checks_composable_applier_parity(extra_kotlinc_arguments)
     if checks_composable_applier_parity:
         rokoko_compiler_mode, rokoko_compiler_tier = None, None
@@ -265,10 +265,6 @@ def create_jar_artifact_kotlincd(
         class_abi_output_dir,
         optional_dirs,
         track_class_usage,
-        # A source-only ABI's composable applier inference reads callee annotations its used-classes
-        # list can miss. Under composable-applier-parity, whose library compile reads that ABI, the
-        # ABI keeps no dep file, so the rule never compares against a stale one.
-        kosabi_applicability_cell_root == None or not _checks_composable_applier_parity(extra_kotlinc_arguments),
         compiling_deps_tset,
         debug_port,
         incremental_metadata_ignored_inputs_tag,
@@ -1486,7 +1482,6 @@ def _define_kotlincd_action(
     class_abi_output_dir: [Artifact, None],
     optional_dirs: list[OutputArtifact],
     track_class_usage: bool,
-    source_only_abi_dep_files: bool,
     compiling_deps_tset: [JavaCompilingDepsTSet, None],
     debug_port: [int, None],
     incremental_metadata_ignored_inputs_tag: ArtifactTag,
@@ -1564,7 +1559,6 @@ def _define_kotlincd_action(
         and srcs
         and (kotlin_toolchain.dep_files == DepFiles("per_jar") or kotlin_toolchain.dep_files == DepFiles("per_class"))
         and track_class_usage
-        and (source_only_abi_dep_files or target_type != TargetType("source_only_abi"))
     ):
         used_classes_json_outputs = [
             cmd_args(output_paths.jar.as_output(), format = "{}/used-classes.json", parent = 1),

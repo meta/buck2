@@ -47,8 +47,12 @@ import org.jetbrains.kotlin.fir.expressions.FirResolvedQualifier
 import org.jetbrains.kotlin.fir.java.declarations.FirJavaClass
 import org.jetbrains.kotlin.fir.references.symbol
 import org.jetbrains.kotlin.fir.resolve.providers.symbolProvider
+import org.jetbrains.kotlin.fir.symbols.FirBasedSymbol
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.fir.symbols.impl.FirCallableSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirClassLikeSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirPropertyAccessorSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirTypeAliasSymbol
 import org.jetbrains.kotlin.fir.types.ConeClassLikeType
 import org.jetbrains.kotlin.fir.types.ConeErrorType
 import org.jetbrains.kotlin.fir.types.ConeKotlinType
@@ -58,6 +62,7 @@ import org.jetbrains.kotlin.fir.types.classId
 import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.fir.types.resolvedType
 import org.jetbrains.kotlin.fir.types.upperBoundIfFlexible
+import org.jetbrains.kotlin.fir.unwrapFakeOverrides
 import org.jetbrains.kotlin.fir.visitors.FirDefaultVisitorVoid
 import org.jetbrains.kotlin.load.java.structure.JavaClass
 import org.jetbrains.kotlin.load.java.structure.JavaClassifier
@@ -83,33 +88,92 @@ private const val STUBSGEN_STUBS_JAR = "stubgen_stubs.jar"
  *
  * Imports are intentionally untracked: Kosabi stubs missing types by design, so unused-import
  * resolution never affects ABI bytes.
+ *
+ * Function bodies are not walked, but the Compose applier inference reads them:
+ * [recordApplierInferenceReads] adds what it read there.
  */
-class KosabiClassUsageCollector {
+class KosabiClassUsageCollector(configuration: CompilerConfiguration) {
 
+  private val outputPath = getDepTrackerOutputPath(configuration)
+  private val classpathRoots = configuration.jvmClasspathRoots
+  private val shallowClassUsage =
+      configuration.get(K2JvmAbiConfigurationKeys.SHALLOW_CLASS_USAGE) == true
   private val uriUsages: MutableSet<URI> = mutableSetOf()
   private val visitedClasses = mutableSetOf<String>()
   private val missingClassIds = mutableSetOf<ClassId>()
   private val visitedShallow = mutableSetOf<String>()
   private val visitedHierarchy = mutableSetOf<String>()
-  private var shallowClassUsage = false
 
   /**
-   * Walk the resolved FIR tree and collect all referenced classpath classes. Writes results to the
-   * dep-tracker output path if available in the configuration.
+   * Walk the resolved FIR tree and collect all referenced classpath classes, if the configuration
+   * has a dep-tracker output path. [dump] writes them.
    */
-  fun collectAndDump(analysisResults: FirResultCompat, configuration: CompilerConfiguration) {
-    val outputPath = getDepTrackerOutputPath(configuration) ?: return
-    shallowClassUsage = configuration.get(K2JvmAbiConfigurationKeys.SHALLOW_CLASS_USAGE) == true
-
+  fun collect(analysisResults: FirResultCompat) {
+    if (outputPath == null) return
     for (output in analysisResults.outputs) {
       val session = output.session
       for (firFile in output.fir.toList()) {
         firFile.accept(ClassUsageVisitor(session))
       }
     }
+  }
 
-    addMissingTypeGuards(configuration.jvmClasspathRoots)
-    dump(outputPath)
+  /**
+   * Collects the class files that hold what the Compose applier inference read in [reads]: the
+   * class or file facade that declares a callee, a property or an accessor, and the one that
+   * declares what it overrides; a class whose kind or annotations were read; the file facade of a
+   * type alias. A class looked up and missed gets a missing-type guard. Class names are resolved in
+   * [session], the module's.
+   */
+  fun recordApplierInferenceReads(reads: ApplierInferenceReads, session: FirSession) {
+    if (outputPath == null) return
+    for (symbol in reads.declarations) recordRead(symbol, session)
+    for (classId in reads.missingClasses) {
+      if (!isStdlibOrJdkPackage(classId.packageFqName.asString())) missingClassIds += classId
+    }
+  }
+
+  /**
+   * Writes what [collect] and [recordApplierInferenceReads] collected, with the missing-type
+   * guards, to the dep-tracker output path, if the configuration has one.
+   */
+  fun dump() {
+    val path = outputPath ?: return
+    addMissingTypeGuards(classpathRoots)
+    dump(path)
+  }
+
+  @OptIn(SymbolInternals::class)
+  private fun recordRead(symbol: FirBasedSymbol<*>, session: FirSession) {
+    when (symbol) {
+      is FirPropertyAccessorSymbol -> recordRead(symbol.propertySymbol, session)
+      is FirCallableSymbol<*> -> {
+        recordCallableDeclaration(symbol, session)
+        val original = symbol.unwrapFakeOverrides()
+        if (original !== symbol) recordCallableDeclaration(original, session)
+      }
+      is FirTypeAliasSymbol -> {
+        symbol.fir.sourceElement?.let(::recordSource)
+        recordClassDeclaration(symbol.fir, session)
+      }
+      is FirClassLikeSymbol<*> -> recordClassDeclaration(symbol.fir, session)
+      else -> {}
+    }
+  }
+
+  /** Records the class, or the file facade, that declares [symbol]. */
+  @OptIn(SymbolInternals::class)
+  private fun recordCallableDeclaration(symbol: FirCallableSymbol<*>, session: FirSession) {
+    val callableId = symbol.callableId ?: return
+    if (callableId.isLocal || isStdlibOrJdkPackage(callableId.packageName.asString())) return
+    symbol.containerSource?.let(::recordSource)
+    val owner = callableId.classId ?: return
+    val ownerSymbol = session.symbolProvider.getClassLikeSymbolByClassId(owner)
+    if (ownerSymbol == null) {
+      missingClassIds += owner
+      return
+    }
+    recordClassDeclaration(ownerSymbol.fir, session)
   }
 
   @OptIn(SymbolInternals::class)
@@ -167,8 +231,11 @@ class KosabiClassUsageCollector {
       it.relativeClassName.pathSegments().any { name -> name.isSpecial }
     }
     if (recordableIds.isEmpty()) return
+    // A guard goes under the JARs only: a recorded JDK class names the JDK's module root.
     val jarPrefixes =
-        (uriUsages.map { it.rawSchemeSpecificPart.substringBefore(JAR_FILE_SEPARATOR) } +
+        (uriUsages
+                .map { it.rawSchemeSpecificPart.substringBefore(JAR_FILE_SEPARATOR) }
+                .filter { it.endsWith(".jar") } +
                 classpathRoots
                     .filter { it.isFile && it.extension == "jar" && !isStubJarPath(it.path) }
                     .map { "file://${it.absolutePath}" })

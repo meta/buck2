@@ -80,9 +80,11 @@ thread_local! {
 /// something keeps track of those waits to find a cycle of them, as Starlark's heap
 /// deserialization does for the values that a thread is building.
 ///
-/// A list read by such a thread gets no helpers. The thread would wait for them, and
-/// nothing keeps track of that wait, so a helper that came to wait for the thread would
-/// close a cycle that is not found.
+/// A list read by such a thread gets no helpers, and it runs the loads of
+/// [`PagableStorageHandle::load_many`](crate::storage::handle::PagableStorageHandle::load_many)
+/// itself. The thread would wait for the threads that load for it, and nothing keeps track
+/// of that wait, so one of them that came to wait for the thread would close a cycle that is
+/// not found.
 pub struct WaitedFor(std::marker::PhantomData<*const ()>);
 
 impl WaitedFor {

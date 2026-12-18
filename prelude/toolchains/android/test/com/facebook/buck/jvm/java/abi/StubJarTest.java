@@ -10523,6 +10523,303 @@ public class StubJarTest {
     "}"
   };
 
+  /**
+   * {@code Base}, {@code Sub}, an interface {@code GH} with {@code <T> Base m(T)} and a class
+   * {@code OCH} that has a covariant {@code <T> Sub m(T)} without implementing {@code GH}, on every
+   * classpath; {@code Missing} only where dependencies are present.
+   */
+  private void compileCovariantHierarchyAndMissing() throws IOException {
+    tester
+        .setSourceFile("Base.java", "package com.example.buck.dep;", "public class Base { }")
+        .addSourceFile(
+            "Sub.java", "package com.example.buck.dep;", "public class Sub extends Base { }")
+        .addSourceFile(
+            "GH.java", "package com.example.buck.dep;", "public interface GH { <T> Base m(T t); }")
+        .addSourceFile(
+            "OCH.java",
+            "package com.example.buck.dep;",
+            "public abstract class OCH { public <T> Sub m(T t) { return null; } }")
+        .compileFullJar()
+        .addFullJarToClasspathAlways()
+        .setSourceFile(
+            "Missing.java", "package com.example.buck.missing;", "public class Missing { }")
+        .compileFullJar()
+        .addFullJarToClasspath();
+  }
+
+  @Test
+  public void shouldNotIncludeBridgeToSuperclassArrayMethodForGenericOverloadOfMissingClass()
+      throws IOException {
+    // While `Missing` is missing, javac reads `Foo.m(Missing)` as overriding `Mid.m(String[])`.
+    // A class is never an array, so `Mid.m(String[])` stays its own implementation, and javac
+    // gives `Foo` only the bridge from `GH.m` to `OCH.m`.
+    compileCovariantHierarchyAndMissing();
+    tester
+        .setSourceFile(
+            "Mid.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.OCH;",
+            "import com.example.buck.dep.Sub;",
+            "public abstract class Mid extends OCH {",
+            "  public <T> Sub m(String[] p) { return null; }",
+            "}")
+        .addSourceFile(
+            "Foo.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.GH;",
+            "import com.example.buck.missing.Missing;",
+            "public class Foo extends Mid implements GH {",
+            "  public <T> String m(Missing p) { return null; }",
+            "}")
+        .addExpectedFullAbi("com/example/buck/Foo", GENERIC_OVERLOAD_OF_MISSING_CLASS_ABI)
+        .addExpectedStub("com/example/buck/Foo", GENERIC_OVERLOAD_OF_MISSING_CLASS_ABI)
+        .addExpectedStub("com/example/buck/Mid")
+        .createAndCheckStubJar();
+  }
+
+  private static final String[] GENERIC_OVERLOAD_OF_MISSING_CLASS_ABI = {
+    "JDK8:// class version 52.0 (52)",
+    "JDK11:// class version 55.0 (55)",
+    "// access flags 0x21",
+    "public class com/example/buck/Foo extends com/example/buck/Mid implements"
+        + " com/example/buck/dep/GH {",
+    "",
+    "",
+    "  // access flags 0x1",
+    "  public <init>()V",
+    "",
+    "  // access flags 0x1",
+    "  // signature <T:Ljava/lang/Object;>(Lcom/example/buck/missing/Missing;)Ljava/lang/String;",
+    "  // declaration: java.lang.String m<T>(com.example.buck.missing.Missing)",
+    "  public m(Lcom/example/buck/missing/Missing;)Ljava/lang/String;",
+    "",
+    "  // access flags 0x1041",
+    "  public synthetic bridge m(Ljava/lang/Object;)Lcom/example/buck/dep/Base;",
+    "}"
+  };
+
+  @Test
+  public void shouldNotIncludeBridgeToSuperclassArrayMethodForOverloadOfMissingClass()
+      throws IOException {
+    compileCovariantHierarchyAndMissing();
+    tester
+        .setSourceFile(
+            "Mid.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.OCH;",
+            "public abstract class Mid extends OCH {",
+            "  public String m(String[] p) { return null; }",
+            "}")
+        .addSourceFile(
+            "Foo.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.GH;",
+            "import com.example.buck.dep.Sub;",
+            "import com.example.buck.missing.Missing;",
+            "public class Foo extends Mid implements GH {",
+            "  public Sub m(Missing p) { return null; }",
+            "}")
+        .addExpectedFullAbi("com/example/buck/Foo", OVERLOAD_OF_MISSING_CLASS_ABI)
+        .addExpectedStub("com/example/buck/Foo", OVERLOAD_OF_MISSING_CLASS_ABI)
+        .addExpectedStub("com/example/buck/Mid")
+        .createAndCheckStubJar();
+  }
+
+  private static final String[] OVERLOAD_OF_MISSING_CLASS_ABI = {
+    "JDK8:// class version 52.0 (52)",
+    "JDK11:// class version 55.0 (55)",
+    "// access flags 0x21",
+    "public class com/example/buck/Foo extends com/example/buck/Mid implements"
+        + " com/example/buck/dep/GH {",
+    "",
+    "",
+    "  // access flags 0x1",
+    "  public <init>()V",
+    "",
+    "  // access flags 0x1",
+    "  public m(Lcom/example/buck/missing/Missing;)Lcom/example/buck/dep/Sub;",
+    "",
+    "  // access flags 0x1041",
+    "  public synthetic bridge m(Ljava/lang/Object;)Lcom/example/buck/dep/Base;",
+    "}"
+  };
+
+  /** {@code Base} and {@code Sub} on every classpath; {@code Missing} only with dependencies. */
+  private void compileBaseSubAndMissing() throws IOException {
+    tester
+        .setSourceFile("Base.java", "package com.example.buck.dep;", "public class Base { }")
+        .addSourceFile(
+            "Sub.java", "package com.example.buck.dep;", "public class Sub extends Base { }")
+        .compileFullJar()
+        .addFullJarToClasspathAlways()
+        .setSourceFile(
+            "Missing.java", "package com.example.buck.missing;", "public class Missing { }")
+        .compileFullJar()
+        .addFullJarToClasspath();
+  }
+
+  @Test
+  public void shouldNotIncludeBridgesToAbstractSuperclassArrayMethodForOverloadOfMissingClass()
+      throws IOException {
+    // `Mid` implements `Top.m(String[])` covariantly and holds the bridge to it; `Foo.m(Missing)`
+    // overrides neither method, so javac gives `Foo` no bridge.
+    compileBaseSubAndMissing();
+    tester
+        .setSourceFile(
+            "Top.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.Base;",
+            "public abstract class Top {",
+            "  public abstract Base m(String[] p);",
+            "}")
+        .addSourceFile(
+            "Mid.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.Sub;",
+            "public abstract class Mid extends Top {",
+            "  @Override",
+            "  public Sub m(String[] p) { return null; }",
+            "}")
+        .addSourceFile(
+            "Foo.java",
+            "package com.example.buck;",
+            "import com.example.buck.missing.Missing;",
+            "public class Foo extends Mid {",
+            "  public String m(Missing p) { return null; }",
+            "}")
+        .addExpectedFullAbi("com/example/buck/Foo", OVERLOAD_BELOW_COVARIANT_OVERRIDE_ABI)
+        .addExpectedStub("com/example/buck/Foo", OVERLOAD_BELOW_COVARIANT_OVERRIDE_ABI)
+        .addExpectedStub("com/example/buck/Mid")
+        .addExpectedStub("com/example/buck/Top")
+        .createAndCheckStubJar();
+  }
+
+  private static final String[] OVERLOAD_BELOW_COVARIANT_OVERRIDE_ABI = {
+    "JDK8:// class version 52.0 (52)",
+    "JDK11:// class version 55.0 (55)",
+    "// access flags 0x21",
+    "public class com/example/buck/Foo extends com/example/buck/Mid {",
+    "",
+    "",
+    "  // access flags 0x1",
+    "  public <init>()V",
+    "",
+    "  // access flags 0x1",
+    "  public m(Lcom/example/buck/missing/Missing;)Ljava/lang/String;",
+    "}"
+  };
+
+  @Test
+  public void shouldIncludeBridgeForSuperclassArrayMethodOverriddenAfterOverloadOfMissingClass()
+      throws IOException {
+    // javac does not enter `Foo.m(String[])`, whose arguments match the earlier `m(Missing)` while
+    // `Missing` is missing; `m(Missing)` stands in for it, and the covariant bridge stays.
+    compileBaseSubAndMissing();
+    tester
+        .setSourceFile(
+            "Mid.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.Base;",
+            "public abstract class Mid {",
+            "  public Base m(String[] p) { return null; }",
+            "}")
+        .addSourceFile(
+            "Foo.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.Sub;",
+            "import com.example.buck.missing.Missing;",
+            "public class Foo extends Mid {",
+            "  public String m(Missing p) { return null; }",
+            "  @Override",
+            "  public Sub m(String[] p) { return null; }",
+            "}")
+        .addExpectedFullAbi("com/example/buck/Foo", OVERRIDE_AFTER_OVERLOAD_OF_MISSING_CLASS_ABI)
+        .addExpectedStub("com/example/buck/Foo", OVERRIDE_AFTER_OVERLOAD_OF_MISSING_CLASS_ABI)
+        .addExpectedStub("com/example/buck/Mid")
+        .createAndCheckStubJar();
+  }
+
+  private static final String[] OVERRIDE_AFTER_OVERLOAD_OF_MISSING_CLASS_ABI = {
+    "JDK8:// class version 52.0 (52)",
+    "JDK11:// class version 55.0 (55)",
+    "// access flags 0x21",
+    "public class com/example/buck/Foo extends com/example/buck/Mid {",
+    "",
+    "",
+    "  // access flags 0x1",
+    "  public <init>()V",
+    "",
+    "  // access flags 0x1",
+    "  public m(Lcom/example/buck/missing/Missing;)Ljava/lang/String;",
+    "",
+    "  // access flags 0x1",
+    "  public m([Ljava/lang/String;)Lcom/example/buck/dep/Sub;",
+    "",
+    "  // access flags 0x1041",
+    "  public synthetic bridge m([Ljava/lang/String;)Lcom/example/buck/dep/Base;",
+    "}"
+  };
+
+  @Test
+  public void shouldIncludeBridgeForInterfaceMethodWhoseImplementationAnArrayOverloadHides()
+      throws IOException {
+    // While `Result` is missing, `Leaf.post(String[])` matches `Mid.post(Result)`, the
+    // implementation of `Sink.post`, and hides it; it stands in for it, so the bridge stays.
+    tester
+        .setSourceFile(
+            "Sink.java",
+            "package com.example.buck.dep;",
+            "public interface Sink<T> { void post(T t); }")
+        .compileFullJar()
+        .addFullJarToClasspathAlways()
+        .setSourceFile(
+            "Result.java", "package com.example.buck.missing;", "public class Result { }")
+        .compileFullJar()
+        .addFullJarToClasspath()
+        .setSourceFile(
+            "Mid.java",
+            "package com.example.buck;",
+            "import com.example.buck.missing.Result;",
+            "public class Mid {",
+            "  public void post(Result r) {}",
+            "}")
+        .addSourceFile(
+            "Leaf.java",
+            "package com.example.buck;",
+            "import com.example.buck.dep.Sink;",
+            "import com.example.buck.missing.Result;",
+            "public class Leaf extends Mid implements Sink<Result> {",
+            "  public void post(String[] s) {}",
+            "}")
+        .addExpectedFullAbi("com/example/buck/Leaf", ARRAY_OVERLOAD_OVER_HIDDEN_IMPLEMENTATION_ABI)
+        .addExpectedStub("com/example/buck/Leaf", ARRAY_OVERLOAD_OVER_HIDDEN_IMPLEMENTATION_ABI)
+        .addExpectedStub("com/example/buck/Mid")
+        .createAndCheckStubJar();
+  }
+
+  private static final String[] ARRAY_OVERLOAD_OVER_HIDDEN_IMPLEMENTATION_ABI = {
+    "JDK8:// class version 52.0 (52)",
+    "JDK11:// class version 55.0 (55)",
+    "// access flags 0x21",
+    "// signature"
+        + " Lcom/example/buck/Mid;Lcom/example/buck/dep/Sink<Lcom/example/buck/missing/Result;>;",
+    "// declaration: com/example/buck/Leaf extends com.example.buck.Mid implements"
+        + " com.example.buck.dep.Sink<com.example.buck.missing.Result>",
+    "public class com/example/buck/Leaf extends com/example/buck/Mid implements"
+        + " com/example/buck/dep/Sink {",
+    "",
+    "",
+    "  // access flags 0x1",
+    "  public <init>()V",
+    "",
+    "  // access flags 0x1",
+    "  public post([Ljava/lang/String;)V",
+    "",
+    "  // access flags 0x1041",
+    "  public synthetic bridge post(Ljava/lang/Object;)V",
+    "}"
+  };
+
   @Test
   public void shouldIncludeBridgeToInheritedGenericImplementationOfMissingTypeArgument()
       throws IOException {

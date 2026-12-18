@@ -237,6 +237,11 @@ public class ElementsExtendedImpl extends DelegatingElements implements Elements
    * baseMethod}, the earlier method stands in for it, as javac's own lookup has it. The dropped
    * method is read from its attributed tree; when its types cannot be compared, the earlier method
    * stands in, so the bridge is kept.
+   *
+   * <p>An array compares as unknown against a missing class only when {@code baseMethod} belongs to
+   * an interface: its implementation can then be a superclass method that a method of this class
+   * hides, and that method stands in for it. A superclass that implements a method of a class holds
+   * the bridge to it itself.
    */
   private boolean standsInForDroppedOverload(
       ExecutableElement candidate, ExecutableElement baseMethod, TypeElement inType) {
@@ -252,6 +257,8 @@ public class ElementsExtendedImpl extends DelegatingElements implements Elements
     if (baseParameters == null) {
       return false;
     }
+    boolean arrayNeverMatchesMissingClass =
+        !baseMethod.getEnclosingElement().getKind().isInterface();
     for (ExecutableElement entered :
         getDeclaredMethods((TypeElement) owner, candidate.getSimpleName())) {
       if (Boolean.TRUE.equals(
@@ -260,7 +267,8 @@ public class ElementsExtendedImpl extends DelegatingElements implements Elements
               entered,
               baseParameters,
               baseMethod,
-              inType))) {
+              inType,
+              arrayNeverMatchesMissingClass))) {
         return false;
       }
     }
@@ -290,7 +298,13 @@ public class ElementsExtendedImpl extends DelegatingElements implements Elements
         return true;
       }
       Boolean same =
-          sameParameters(declaredParameters, candidate, baseParameters, baseMethod, inType);
+          sameParameters(
+              declaredParameters,
+              candidate,
+              baseParameters,
+              baseMethod,
+              inType,
+              arrayNeverMatchesMissingClass);
       if (same == null || same) {
         return true;
       }
@@ -311,6 +325,7 @@ public class ElementsExtendedImpl extends DelegatingElements implements Elements
 
   /**
    * TRUE or FALSE when the parameter lists are decided, null when a missing class leaves it open.
+   * With {@code arrayNeverMatchesMissingClass}, an array facing a missing class decides FALSE.
    */
   @Nullable
   private Boolean sameParameters(
@@ -318,7 +333,8 @@ public class ElementsExtendedImpl extends DelegatingElements implements Elements
       Element context,
       List<? extends TypeMirror> baseParameters,
       ExecutableElement baseMethod,
-      TypeElement inType) {
+      TypeElement inType,
+      boolean arrayNeverMatchesMissingClass) {
     if (parameters.size() != baseParameters.size()) {
       return false;
     }
@@ -330,7 +346,7 @@ public class ElementsExtendedImpl extends DelegatingElements implements Elements
               context,
               baseParameters.get(i),
               baseParameterContext(baseMethod, i, inType),
-              false);
+              arrayNeverMatchesMissingClass);
       if (same == null) {
         result = null;
       } else if (!same) {

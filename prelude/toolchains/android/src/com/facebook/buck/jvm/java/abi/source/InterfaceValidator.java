@@ -2366,7 +2366,9 @@ class InterfaceValidator {
      * ({@code ElementsExtendedImpl.standsInForDroppedOverload}): no method javac enters there has
      * the bridged method's parameters as members of the checked class, and a declaration of the
      * class, entered or not, compares with them as the same or as unknown, an array facing a
-     * missing class.
+     * missing class. Source-only ABI generation keeps that unknown only when the bridged method
+     * belongs to an interface; this check keeps it for a class method too, the conservative answer
+     * for finding lost bridges. Making the two match needs a census of the check's findings.
      */
     private boolean standsIn(
         TypeElement owner, ExecutableElement overridden, ExecutableType asMember) {
@@ -2388,8 +2390,8 @@ class InterfaceValidator {
 
     /**
      * How {@code method}'s declared parameters compare with the bridged method's as members of the
-     * checked class ({@code ElementsExtendedImpl.sameParameters}): TRUE, FALSE, or null when an
-     * array faces a missing class.
+     * checked class ({@code ElementsExtendedImpl.sameParameters} without {@code
+     * arrayNeverMatchesMissingClass}): TRUE, FALSE, or null when an array faces a missing class.
      */
     @Nullable
     private Boolean looseParameters(ExecutableElement method, ExecutableType asMember) {

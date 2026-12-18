@@ -459,7 +459,7 @@ mod tests {
         assert_matches!(
             read_path_metadata(
                 AbsPath::new(t.path())?,
-                ForwardRelativePath::new("x")?,
+                ForwardRelativePath::new("x").unwrap(),
                 FileDigestConfig::source(CasDigestConfig::testing_default())
             ),
             Ok(Some(RawPathMetadata::File(..)))
@@ -475,7 +475,7 @@ mod tests {
         unix::fs::symlink("y/z", t.path().join("x"))?;
 
         assert_matches!(
-            read_path_metadata(AbsPath::new(t.path())?, ForwardRelativePath::new("x")?, FileDigestConfig::source(CasDigestConfig::testing_default())),
+            read_path_metadata(AbsPath::new(t.path())?, ForwardRelativePath::new("x").unwrap(), FileDigestConfig::source(CasDigestConfig::testing_default())),
             Ok(Some(RawPathMetadata::Symlink{at:_, to: RawSymlink::Relative(r, r_rel)})) => {
                 assert_eq!(r.as_str(), "y/z");
                 assert_eq!(r_rel.target().as_str(), "y/z");
@@ -494,7 +494,7 @@ mod tests {
         unix::fs::symlink("../y", t.join("x/xx/xxx"))?;
 
         assert_matches!(
-            read_path_metadata(AbsPath::new(t)?, ForwardRelativePath::new("x/xx/xxx")?, FileDigestConfig::source(CasDigestConfig::testing_default())),
+            read_path_metadata(AbsPath::new(t)?, ForwardRelativePath::new("x/xx/xxx").unwrap(), FileDigestConfig::source(CasDigestConfig::testing_default())),
             Ok(Some(RawPathMetadata::Symlink{at:_, to: RawSymlink::Relative(r, r_rel)})) => {
                 assert_eq!(r.as_str(), "x/y");
                 assert_eq!(r_rel.target().as_str(), "../y");
@@ -511,7 +511,7 @@ mod tests {
         unix::fs::symlink("../y", t.path().join("x"))?;
 
         assert_matches!(
-            read_path_metadata(AbsPath::new(t.path())?, ForwardRelativePath::new("x")?, FileDigestConfig::source(CasDigestConfig::testing_default())),
+            read_path_metadata(AbsPath::new(t.path())?, ForwardRelativePath::new("x").unwrap(), FileDigestConfig::source(CasDigestConfig::testing_default())),
             Err(e) if format!("{e:#}").contains("Invalid symlink")
         );
 
@@ -531,7 +531,7 @@ mod tests {
         assert_matches!(
             read_unchecked(
                 root,
-                ForwardRelativePathBuf::new("link".to_owned())?,
+                ForwardRelativePathBuf::new("link".to_owned()).unwrap(),
                 digest_config,
                 ReadUncheckedOptions::Symlink
             ),
@@ -544,7 +544,7 @@ mod tests {
         assert_matches!(
             read_unchecked(
                 root,
-                ForwardRelativePathBuf::new("abs_link".to_owned())?,
+                ForwardRelativePathBuf::new("abs_link".to_owned()).unwrap(),
                 digest_config,
                 ReadUncheckedOptions::Symlink
             ),
@@ -557,7 +557,7 @@ mod tests {
         assert_matches!(
             read_unchecked(
                 root,
-                ForwardRelativePathBuf::new("file".to_owned())?,
+                ForwardRelativePathBuf::new("file".to_owned()).unwrap(),
                 digest_config,
                 ReadUncheckedOptions::Symlink
             ),
@@ -567,7 +567,7 @@ mod tests {
         assert_matches!(
             read_unchecked(
                 root,
-                ForwardRelativePathBuf::new("file".to_owned())?,
+                ForwardRelativePathBuf::new("file".to_owned()).unwrap(),
                 digest_config,
                 ReadUncheckedOptions::Anything
             ),
@@ -577,7 +577,7 @@ mod tests {
         assert_matches!(
             read_unchecked(
                 root,
-                ForwardRelativePathBuf::new("does_not_exist".to_owned())?,
+                ForwardRelativePathBuf::new("does_not_exist".to_owned()).unwrap(),
                 digest_config,
                 ReadUncheckedOptions::Symlink,
             ),

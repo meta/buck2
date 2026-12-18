@@ -344,7 +344,7 @@ mod tests {
                 IProjectRelativePath::intern_directly(ProjectRelativePath::new(path).unwrap());
             Ok((proj_root.resolve(path).into_abs_path_buf(), path))
         };
-        let dir1 = proj_root.resolve(ProjectRelativePath::new("dir1")?);
+        let dir1 = proj_root.resolve(ProjectRelativePath::new("dir1").unwrap());
         let (file1, file1_project) = get_path("dir1/file1")?;
         let (dir2, dir2_project) = get_path("dir2")?;
         let (file2, file2_project) = get_path("dir2/file2")?;

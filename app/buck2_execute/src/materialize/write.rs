@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn test_rewrites_never_expose_a_missing_file() -> buck2_error::Result<()> {
         let project = ProjectRootTemp::new()?;
-        let path = ProjectRelativePath::new("gen/__t__/0a1b/artifacts.json")?;
+        let path = ProjectRelativePath::new("gen/__t__/0a1b/artifacts.json").unwrap();
         let content = b"[\"some plausible artifact contents\"]\n";
         maybe_locked_write(
             project.path(),
@@ -375,7 +375,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let project = ProjectRootTemp::new()?;
-        let path = ProjectRelativePath::new("gen/__t__/0a1b/artifacts.json")?;
+        let path = ProjectRelativePath::new("gen/__t__/0a1b/artifacts.json").unwrap();
         let content = b"[\"some plausible artifact contents\"]\n";
         maybe_locked_write(
             project.path(),
@@ -397,7 +397,7 @@ mod tests {
         // assert a failure the environment cannot produce.
         let probe = project
             .path()
-            .resolve(ProjectRelativePath::new("gen/__t__/0a1b/.dac-probe")?);
+            .resolve(ProjectRelativePath::new("gen/__t__/0a1b/.dac-probe").unwrap());
         if fs_util::write(&probe, b"probe").is_ok() {
             fs_util::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
                 .categorize_internal()?;
@@ -432,7 +432,7 @@ mod tests {
     fn test_near_name_max_destination_publishes() -> buck2_error::Result<()> {
         let project = ProjectRootTemp::new()?;
         let name = "x".repeat(250);
-        let path = ProjectRelativePathBuf::try_from(format!("gen/__t__/0a1b/{name}"))?;
+        let path = ProjectRelativePathBuf::try_from(format!("gen/__t__/0a1b/{name}")).unwrap();
         let content = b"[\"some plausible artifact contents\"]\n";
 
         maybe_locked_write(
@@ -458,12 +458,12 @@ mod tests {
     #[test]
     fn test_file_in_parent_position_is_repaired() -> buck2_error::Result<()> {
         let project = ProjectRootTemp::new()?;
-        let path = ProjectRelativePath::new("gen/__t__/0a1b/artifacts.json")?;
+        let path = ProjectRelativePath::new("gen/__t__/0a1b/artifacts.json").unwrap();
         let content = b"[\"some plausible artifact contents\"]\n";
 
         let parent_file = project
             .path()
-            .resolve(ProjectRelativePath::new("gen/__t__/0a1b")?);
+            .resolve(ProjectRelativePath::new("gen/__t__/0a1b").unwrap());
         fs_util::create_dir_all(parent_file.parent().unwrap())?;
         fs_util::write(&parent_file, b"stale file where a directory belongs")
             .categorize_internal()?;
@@ -504,7 +504,7 @@ mod windows_tests {
         const FILE_SHARE_WRITE: u32 = 0x2;
 
         let project = ProjectRootTemp::new()?;
-        let path = ProjectRelativePath::new("gen/__t__/0a1b/out.txt")?;
+        let path = ProjectRelativePath::new("gen/__t__/0a1b/out.txt").unwrap();
         maybe_locked_write(
             project.path(),
             path,

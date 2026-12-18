@@ -2539,8 +2539,8 @@ mod tests {
         let tempdir = tempfile::tempdir()?;
         let canonical = tempdir.path().canonicalize()?;
         let root = AbsNormPath::new(&canonical)?;
-        let src = root.join(ForwardRelativePath::new("src")?);
-        let dest = root.join(ForwardRelativePath::new("dest")?);
+        let src = root.join(ForwardRelativePath::new("src").unwrap());
+        let dest = root.join(ForwardRelativePath::new("dest").unwrap());
 
         fs_util::create_dir_all(src.join(ForwardRelativePath::new("sub/subsub")?))?;
         fs_util::write(src.join(ForwardRelativePath::new("top")?), b"top")?;
@@ -2553,22 +2553,27 @@ mod tests {
         fs_util::reflink_or_copy_all(&src, &dest)?;
 
         assert_eq!(
-            fs_util::read_to_string(dest.join(ForwardRelativePath::new("top")?))?,
+            fs_util::read_to_string(dest.join(ForwardRelativePath::new("top").unwrap()))?,
             "top"
         );
         assert_eq!(
-            fs_util::read_to_string(dest.join(ForwardRelativePath::new("sub/mid")?))?,
+            fs_util::read_to_string(dest.join(ForwardRelativePath::new("sub/mid").unwrap()))?,
             "mid"
         );
         assert_eq!(
-            fs_util::read_to_string(dest.join(ForwardRelativePath::new("sub/subsub/leaf")?))?,
+            fs_util::read_to_string(
+                dest.join(ForwardRelativePath::new("sub/subsub/leaf").unwrap())
+            )?,
             "leaf"
         );
 
         // The trees must not share storage that a write can be observed through.
-        fs_util::write(src.join(ForwardRelativePath::new("sub/mid")?), b"changed")?;
+        fs_util::write(
+            src.join(ForwardRelativePath::new("sub/mid").unwrap()),
+            b"changed",
+        )?;
         assert_eq!(
-            fs_util::read_to_string(dest.join(ForwardRelativePath::new("sub/mid")?))?,
+            fs_util::read_to_string(dest.join(ForwardRelativePath::new("sub/mid").unwrap()))?,
             "mid"
         );
 
@@ -2580,16 +2585,19 @@ mod tests {
         let tempdir = tempfile::tempdir()?;
         let canonical = tempdir.path().canonicalize()?;
         let root = AbsNormPath::new(&canonical)?;
-        let src = root.join(ForwardRelativePath::new("src")?);
-        let dest = root.join(ForwardRelativePath::new("dest")?);
+        let src = root.join(ForwardRelativePath::new("src").unwrap());
+        let dest = root.join(ForwardRelativePath::new("dest").unwrap());
 
         fs_util::create_dir_all(&src)?;
-        fs_util::write(src.join(ForwardRelativePath::new("file")?), b"content")?;
-        fs_util::symlink("file", src.join(ForwardRelativePath::new("link")?))?;
+        fs_util::write(
+            src.join(ForwardRelativePath::new("file").unwrap()),
+            b"content",
+        )?;
+        fs_util::symlink("file", src.join(ForwardRelativePath::new("link").unwrap()))?;
 
         fs_util::reflink_or_copy_all(&src, &dest)?;
 
-        let dest_link = dest.join(ForwardRelativePath::new("link")?);
+        let dest_link = dest.join(ForwardRelativePath::new("link").unwrap());
         assert!(fs_util::symlink_metadata(&dest_link)?.is_symlink());
         assert_eq!(fs_util::read_to_string(&dest_link)?, "content");
 

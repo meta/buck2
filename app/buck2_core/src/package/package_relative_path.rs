@@ -665,8 +665,8 @@ mod tests {
     fn paths_work_in_maps() -> buck2_error::Result<()> {
         let mut map = BuckMutMap::default();
 
-        let p1 = PackageRelativePath::new("foo")?;
-        let p2 = PackageRelativePath::new("bar")?;
+        let p1 = PackageRelativePath::new("foo").unwrap();
+        let p2 = PackageRelativePath::new("bar").unwrap();
 
         map.insert(p1.to_buf(), p2.to_buf());
 
@@ -681,9 +681,9 @@ mod tests {
         let path2_buf = PackageRelativePathBuf::unchecked_new("foo".into());
         let path3_buf = PackageRelativePathBuf::unchecked_new("bar".into());
 
-        let path1 = PackageRelativePath::new("foo")?;
-        let path2 = PackageRelativePath::new("foo")?;
-        let path3 = PackageRelativePath::new("bar")?;
+        let path1 = PackageRelativePath::new("foo").unwrap();
+        let path2 = PackageRelativePath::new("foo").unwrap();
+        let path3 = PackageRelativePath::new("bar").unwrap();
 
         assert_eq!(path1_buf, path2_buf);
         assert_ne!(path1_buf, path3_buf);

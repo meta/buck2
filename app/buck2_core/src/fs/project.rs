@@ -566,17 +566,17 @@ mod tests {
     #[test]
     fn copy_works() -> buck2_error::Result<()> {
         let fs = ProjectRootTemp::new()?;
-        let dir1 = ProjectRelativePath::new("dir1")?;
-        let dir2 = ProjectRelativePath::new("dir1/dir2")?;
-        let dir3 = ProjectRelativePath::new("dir1/dir2/dir3")?;
-        let link_dir2 = ProjectRelativePath::new("dir1/link_dir2")?;
-        let link_dir3 = ProjectRelativePath::new("dir1/link_dir3")?;
-        let link_file3 = ProjectRelativePath::new("dir1/link_file3")?;
-        let file1 = ProjectRelativePath::new("dir1/file1")?;
-        let file2 = ProjectRelativePath::new("dir1/dir2/file2")?;
-        let file3 = ProjectRelativePath::new("dir1/dir2/dir3/file3")?;
-        let file4 = ProjectRelativePath::new("dir1/dir2/dir3/file4")?;
-        let out_dir = ProjectRelativePath::new("out")?;
+        let dir1 = ProjectRelativePath::new("dir1").unwrap();
+        let dir2 = ProjectRelativePath::new("dir1/dir2").unwrap();
+        let dir3 = ProjectRelativePath::new("dir1/dir2/dir3").unwrap();
+        let link_dir2 = ProjectRelativePath::new("dir1/link_dir2").unwrap();
+        let link_dir3 = ProjectRelativePath::new("dir1/link_dir3").unwrap();
+        let link_file3 = ProjectRelativePath::new("dir1/link_file3").unwrap();
+        let file1 = ProjectRelativePath::new("dir1/file1").unwrap();
+        let file2 = ProjectRelativePath::new("dir1/dir2/file2").unwrap();
+        let file3 = ProjectRelativePath::new("dir1/dir2/dir3/file3").unwrap();
+        let file4 = ProjectRelativePath::new("dir1/dir2/dir3/file4").unwrap();
+        let out_dir = ProjectRelativePath::new("out").unwrap();
 
         fs_util::create_dir_all(fs.path.resolve(dir1))?;
         fs_util::create_dir_all(fs.path.resolve(dir2))?;
@@ -595,27 +595,28 @@ mod tests {
 
         fs.path
             .copy(
-                ProjectRelativePath::new("dir1/file1")?,
-                ProjectRelativePath::new("out")?,
+                ProjectRelativePath::new("dir1/file1").unwrap(),
+                ProjectRelativePath::new("out").unwrap(),
             )
             .expect_err("should fail because out exists");
 
-        let expected_dir1 = ProjectRelativePath::new("out/dir1")?;
-        let expected_dir2 = ProjectRelativePath::new("out/dir1/dir2")?;
-        let expected_dir3 = ProjectRelativePath::new("out/dir1/dir2/dir3")?;
-        let expected_link_dir2 = ProjectRelativePath::new("out/dir1/link_dir2")?;
-        let expected_link_dir3 = ProjectRelativePath::new("out/dir1/link_dir3")?;
-        let expected_link_file3 = ProjectRelativePath::new("out/dir1/link_file3")?;
-        let expected_file1 = ProjectRelativePath::new("out/dir1/file1")?;
-        let expected_file2 = ProjectRelativePath::new("out/dir1/dir2/file2")?;
-        let expected_file3 = ProjectRelativePath::new("out/dir1/dir2/dir3/file3")?;
-        let expected_file4 = ProjectRelativePath::new("out/other1/file4")?;
+        let expected_dir1 = ProjectRelativePath::new("out/dir1").unwrap();
+        let expected_dir2 = ProjectRelativePath::new("out/dir1/dir2").unwrap();
+        let expected_dir3 = ProjectRelativePath::new("out/dir1/dir2/dir3").unwrap();
+        let expected_link_dir2 = ProjectRelativePath::new("out/dir1/link_dir2").unwrap();
+        let expected_link_dir3 = ProjectRelativePath::new("out/dir1/link_dir3").unwrap();
+        let expected_link_file3 = ProjectRelativePath::new("out/dir1/link_file3").unwrap();
+        let expected_file1 = ProjectRelativePath::new("out/dir1/file1").unwrap();
+        let expected_file2 = ProjectRelativePath::new("out/dir1/dir2/file2").unwrap();
+        let expected_file3 = ProjectRelativePath::new("out/dir1/dir2/dir3/file3").unwrap();
+        let expected_file4 = ProjectRelativePath::new("out/other1/file4").unwrap();
 
-        fs.path.copy(dir1, ProjectRelativePath::new("out/dir1")?)?;
+        fs.path
+            .copy(dir1, ProjectRelativePath::new("out/dir1").unwrap())?;
 
         // Ensure copying a file creates any parent dirs properly
         fs.path
-            .copy(file4, ProjectRelativePath::new("out/other1/file4")?)?;
+            .copy(file4, ProjectRelativePath::new("out/other1/file4").unwrap())?;
 
         assert!(std::path::Path::is_dir(
             fs.path.resolve(expected_dir1).as_ref()
@@ -683,9 +684,9 @@ mod tests {
     #[test]
     fn test_copy_symlink() -> buck2_error::Result<()> {
         let fs = ProjectRootTemp::new()?;
-        let symlink1 = ProjectRelativePath::new("symlink1")?;
-        let symlink2 = ProjectRelativePath::new("symlink2")?;
-        let file = ProjectRelativePath::new("file")?;
+        let symlink1 = ProjectRelativePath::new("symlink1").unwrap();
+        let symlink2 = ProjectRelativePath::new("symlink2").unwrap();
+        let file = ProjectRelativePath::new("file").unwrap();
         fs.path.write_file(file, "hello", false)?;
         fs.path.soft_link_raw(fs.path.resolve(file), symlink1)?;
         fs.path.copy(symlink1, symlink2)?;
@@ -699,15 +700,15 @@ mod tests {
     fn test_symlink_relativized() -> buck2_error::Result<()> {
         let fs = ProjectRootTemp::new()?;
 
-        let target1 = ProjectRelativePath::new("foo1/bar1/target")?;
-        let target2 = ProjectRelativePath::new("foo2/bar")?;
-        let file = target2.join(ForwardRelativePath::new("file")?);
+        let target1 = ProjectRelativePath::new("foo1/bar1/target").unwrap();
+        let target2 = ProjectRelativePath::new("foo2/bar").unwrap();
+        let file = target2.join(ForwardRelativePath::new("file").unwrap());
 
-        let dest1 = ProjectRelativePath::new("foo1/target-link")?;
-        let dest2 = ProjectRelativePath::new("foo1/bar2/target")?;
-        let dest3 = ProjectRelativePath::new("foo1-link/bar1/target")?;
-        let dest4 = ProjectRelativePath::new("foo2/bar-link")?;
-        let dest5 = ProjectRelativePath::new("foo2-link/bar")?;
+        let dest1 = ProjectRelativePath::new("foo1/target-link").unwrap();
+        let dest2 = ProjectRelativePath::new("foo1/bar2/target").unwrap();
+        let dest3 = ProjectRelativePath::new("foo1-link/bar1/target").unwrap();
+        let dest4 = ProjectRelativePath::new("foo2/bar-link").unwrap();
+        let dest5 = ProjectRelativePath::new("foo2-link/bar").unwrap();
 
         fs.path.write_file(target1, "foo1 contents", false)?;
         fs.path.write_file(&file, "foo2 contents", false)?;
@@ -739,12 +740,12 @@ mod tests {
         let contents4 = fs_util::read_to_string(
             fs.path
                 .resolve(dest4)
-                .join(ForwardRelativePath::new("file")?),
+                .join(ForwardRelativePath::new("file").unwrap()),
         )?;
         let contents5 = fs_util::read_to_string(
             fs.path
                 .resolve(dest5)
-                .join(ForwardRelativePath::new("file")?),
+                .join(ForwardRelativePath::new("file").unwrap()),
         )?;
 
         if cfg!(unix) {
@@ -774,12 +775,12 @@ mod tests {
     #[test]
     fn test_symlink_to_directory() -> buck2_error::Result<()> {
         let fs = ProjectRootTemp::new()?;
-        let source_dir = ProjectRelativePath::new("foo")?;
-        let source_file = ProjectRelativePath::new("foo/file")?;
-        let dest_dir = ProjectRelativePath::new("bar")?;
-        let dest_file = ProjectRelativePath::new("bar/file")?;
-        let new_file1 = ProjectRelativePath::new("bar/new_file")?;
-        let new_file2 = ProjectRelativePath::new("foo/new_file")?;
+        let source_dir = ProjectRelativePath::new("foo").unwrap();
+        let source_file = ProjectRelativePath::new("foo/file").unwrap();
+        let dest_dir = ProjectRelativePath::new("bar").unwrap();
+        let dest_file = ProjectRelativePath::new("bar/file").unwrap();
+        let new_file1 = ProjectRelativePath::new("bar/new_file").unwrap();
+        let new_file2 = ProjectRelativePath::new("foo/new_file").unwrap();
 
         fs.path.write_file(source_file, "file content", false)?;
         fs.path.soft_link_relativized(source_dir, dest_dir)?;
@@ -816,8 +817,8 @@ mod tests {
 
         for (target_str, dest_str, expected_str) in test_cases {
             let expected = PathBuf::from(expected_str);
-            let target = ProjectRelativePath::new(target_str)?;
-            let dest = ProjectRelativePath::new(dest_str)?;
+            let target = ProjectRelativePath::new(target_str).unwrap();
+            let dest = ProjectRelativePath::new(dest_str).unwrap();
 
             let actual =
                 ProjectRoot::find_relative_path(&fs.path.resolve(target), &fs.path.resolve(dest));
@@ -843,7 +844,7 @@ mod tests {
         let fs = ProjectRootTemp::new()?;
 
         // We can delete a read-only file
-        let file = ProjectRelativePath::new("foo/bar/file")?;
+        let file = ProjectRelativePath::new("foo/bar/file").unwrap();
         let real_file = fs.path.resolve(file);
 
         fs.path.write_file(file, "Hello", false)?;
@@ -970,26 +971,35 @@ mod tests {
     fn copy_keeps_a_relative_symlink_inside_the_copy() -> buck2_error::Result<()> {
         let fs = ProjectRootTemp::new()?;
         // What `git reset --hard` leaves for a repository with `b` and a relative link `a -> b`.
-        let checkout = ProjectRelativePath::new("buck-out/v2/external_cells/git/0123abcd")?;
+        let checkout = ProjectRelativePath::new("buck-out/v2/external_cells/git/0123abcd").unwrap();
         fs.path.write_file(
-            ProjectRelativePath::new("buck-out/v2/external_cells/git/0123abcd/b")?,
+            ProjectRelativePath::new("buck-out/v2/external_cells/git/0123abcd/b").unwrap(),
             "content of b",
             false,
         )?;
         fs.path.soft_link_raw(
             "b",
-            ProjectRelativePath::new("buck-out/v2/external_cells/git/0123abcd/a")?,
+            ProjectRelativePath::new("buck-out/v2/external_cells/git/0123abcd/a").unwrap(),
         )?;
         fs.path
-            .copy(checkout, ProjectRelativePath::new("libfoo")?)?;
+            .copy(checkout, ProjectRelativePath::new("libfoo").unwrap())?;
 
-        let link = fs_util::read_link(fs.path.resolve(ProjectRelativePath::new("libfoo/a")?))?;
+        let link = fs_util::read_link(
+            fs.path
+                .resolve(ProjectRelativePath::new("libfoo/a").unwrap()),
+        )?;
         assert_eq!(link, PathBuf::from("b"));
 
-        fs_util::remove_dir_all(fs.path.resolve(ProjectRelativePath::new("buck-out")?))?;
+        fs_util::remove_dir_all(
+            fs.path
+                .resolve(ProjectRelativePath::new("buck-out").unwrap()),
+        )?;
         assert_eq!(
             "content of b",
-            fs_util::read_to_string(fs.path.resolve(ProjectRelativePath::new("libfoo/a")?))?
+            fs_util::read_to_string(
+                fs.path
+                    .resolve(ProjectRelativePath::new("libfoo/a").unwrap())
+            )?
         );
         Ok(())
     }

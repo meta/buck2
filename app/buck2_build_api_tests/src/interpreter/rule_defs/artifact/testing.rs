@@ -88,7 +88,7 @@ pub(crate) fn artifactory(builder: &mut GlobalsBuilder) {
             ctx.cell_name(),
             CellRelativePath::from_path(package).unwrap(),
         )?;
-        let path = PackageRelativePath::new(path)?;
+        let path = PackageRelativePath::new(path).unwrap();
         let path = SourcePath::new(package, PackedStr::new(path));
         Ok(ValueOf::alloc(
             eval.heap(),

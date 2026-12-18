@@ -1256,9 +1256,9 @@ mod tests {
         let path2_buf = ForwardRelativePathBuf::unchecked_new("foo".into());
         let path3_buf = ForwardRelativePathBuf::unchecked_new("bar".into());
 
-        let path1 = ForwardRelativePath::new("foo")?;
-        let path2 = ForwardRelativePath::new("foo")?;
-        let path3 = ForwardRelativePath::new("bar")?;
+        let path1 = ForwardRelativePath::new("foo").unwrap();
+        let path2 = ForwardRelativePath::new("foo").unwrap();
+        let path3 = ForwardRelativePath::new("bar").unwrap();
 
         assert_eq!(path1_buf, path2_buf);
         assert_ne!(path1_buf, path3_buf);
@@ -1442,15 +1442,18 @@ mod tests {
         // A segment added at the start of the buffer, on an empty buffer or after `..` removed the
         // first component, must not get a leading `/`.
         let mut path = ForwardRelativePathBuf::unchecked_new("".to_owned());
-        path.push_normalized(RelativePath::unchecked_new("a"))?;
+        path.push_normalized(RelativePath::unchecked_new("a"))
+            .unwrap();
         assert_eq!("a", path.as_str());
 
         let mut path = ForwardRelativePathBuf::unchecked_new("foo".to_owned());
-        path.push_normalized(RelativePath::unchecked_new("../bar"))?;
+        path.push_normalized(RelativePath::unchecked_new("../bar"))
+            .unwrap();
         assert_eq!("bar", path.as_str());
 
         let mut path = ForwardRelativePathBuf::unchecked_new("a/b".to_owned());
-        path.push_normalized(RelativePath::unchecked_new("../../a"))?;
+        path.push_normalized(RelativePath::unchecked_new("../../a"))
+            .unwrap();
         assert_eq!("a", path.as_str());
 
         // An error leaves the buffer unchanged.

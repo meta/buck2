@@ -482,7 +482,8 @@ mod tests {
                 ))?;
                 updater
                     .set_file_system_baseline(FileSystemBaseline::Revision(Arc::from("base")))?;
-                let out = ProjectRelativePathBuf::try_from(format!("buck-out/{isolation}"))?;
+                let out =
+                    ProjectRelativePathBuf::try_from(format!("buck-out/{isolation}")).unwrap();
                 updater.set_buck_out_path(Some(out.clone()))?;
                 updater.set_isolation_dir(fs.path().resolve(&out))?;
                 let expected = fs.path().resolve(&out).to_string();
@@ -546,7 +547,7 @@ mod tests {
             let mut updater = second.unsafe_dice().updater(*root);
             let mut changes = FileChangeTracker::new();
             changes.file_contents_changed(IProjectRelativePath::intern_directly(
-                ProjectRelativePath::new("f")?,
+                ProjectRelativePath::new("f").unwrap(),
             ));
             changes.write_to_dice(&mut updater)?;
             let tx = updater.commit().await;

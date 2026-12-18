@@ -612,7 +612,7 @@ mod tests {
             } => {
                 assert_eq!(
                     short_path,
-                    ForwardRelativePathBuf::new("output".to_owned())?,
+                    ForwardRelativePathBuf::new("output".to_owned()).unwrap(),
                 );
                 assert_eq!(target_label, expected_target_label);
                 assert_eq!(path, expected_cell_path);
@@ -649,7 +649,7 @@ mod tests {
             } => {
                 assert_eq!(
                     short_path,
-                    ForwardRelativePathBuf::new("output".to_owned())?,
+                    ForwardRelativePathBuf::new("output".to_owned()).unwrap(),
                 );
                 assert_eq!(target_label, expected_target_label);
                 assert_eq!(path, expected_cell_path);
@@ -694,7 +694,7 @@ mod tests {
             } => {
                 assert_eq!(
                     short_path,
-                    ForwardRelativePathBuf::new("output".to_owned())?,
+                    ForwardRelativePathBuf::new("output".to_owned()).unwrap(),
                 );
                 assert_eq!(target_label, expected_target_label_with_slashes);
                 assert_eq!(path, expected_cell_path);
@@ -735,7 +735,7 @@ mod tests {
             } => {
                 assert_eq!(
                     short_path,
-                    ForwardRelativePathBuf::new("output".to_owned())?,
+                    ForwardRelativePathBuf::new("output".to_owned()).unwrap(),
                 );
                 assert_eq!(target_label, expected_target_label_with_equal_sign);
                 assert_eq!(path, expected_cell_path);

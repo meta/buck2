@@ -1518,7 +1518,7 @@ mod tests {
         path: &str,
         contents: &str,
     ) -> buck2_error::Result<ExternalPathBuckconfigData> {
-        let origin_path = ConfigPath::Project(ProjectRelativePath::new(path)?.to_owned());
+        let origin_path = ConfigPath::Project(ProjectRelativePath::new(path).unwrap().to_owned());
         let mut file_ops = TestConfigParserFileOps::new(&[(path, contents)])?;
         let mut parse_state = LegacyConfigParser::new();
         parse_state

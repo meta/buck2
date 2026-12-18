@@ -147,18 +147,22 @@ mod tests {
         let temp = ProjectRootTemp::new()?;
         let fs = temp.path();
         let dir = rel("buck-out/v2/gen/dir");
-        fs.write_file(dir.join(ForwardRelativePath::new("a")?), "a", false)?;
-        fs.write_file(dir.join(ForwardRelativePath::new("sub/b")?), "b", true)?;
+        fs.write_file(dir.join(ForwardRelativePath::new("a").unwrap()), "a", false)?;
+        fs.write_file(
+            dir.join(ForwardRelativePath::new("sub/b").unwrap()),
+            "b",
+            true,
+        )?;
         let mut builder = ActionDirectoryBuilder::empty_exhaustive();
         builder
             .insert(
-                ForwardRelativePath::new("a")?,
+                ForwardRelativePath::new("a").unwrap(),
                 DirectoryEntry::Leaf(file("a", false)),
             )
             .unwrap();
         builder
             .insert(
-                ForwardRelativePath::new("sub/b")?,
+                ForwardRelativePath::new("sub/b").unwrap(),
                 DirectoryEntry::Leaf(file("b", true)),
             )
             .unwrap();

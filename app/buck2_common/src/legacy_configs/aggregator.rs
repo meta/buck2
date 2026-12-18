@@ -169,7 +169,8 @@ mod tests {
         let root_path = CellRootPathBuf::new(ProjectRelativePath::empty().to_owned());
         let other1 = CellName::testing_new("other1");
         let other2 = CellName::testing_new("other2");
-        let other_path = CellRootPathBuf::new(ProjectRelativePath::new("random/path")?.to_owned());
+        let other_path =
+            CellRootPathBuf::new(ProjectRelativePath::new("random/path").unwrap().to_owned());
 
         let cell_resolver = CellsAggregator::new(
             vec![

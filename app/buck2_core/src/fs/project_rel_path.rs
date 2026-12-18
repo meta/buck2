@@ -723,7 +723,7 @@ mod tests {
 
     #[test]
     fn path_display_is_readable() -> buck2_error::Result<()> {
-        let buf = ProjectRelativePathBuf::try_from("foo/bar".to_owned())?;
+        let buf = ProjectRelativePathBuf::try_from("foo/bar".to_owned()).unwrap();
         assert_eq!("foo/bar", format!("{buf}"));
         assert_eq!("ProjectRelativePathBuf(\"foo/bar\")", format!("{buf:?}"));
         let refpath: &ProjectRelativePath = &buf;
@@ -735,13 +735,13 @@ mod tests {
 
     #[test]
     fn path_is_comparable() -> buck2_error::Result<()> {
-        let path1_buf = ProjectRelativePathBuf::try_from("foo".to_owned())?;
-        let path2_buf = ProjectRelativePathBuf::try_from("foo".to_owned())?;
-        let path3_buf = ProjectRelativePathBuf::try_from("bar".to_owned())?;
+        let path1_buf = ProjectRelativePathBuf::try_from("foo".to_owned()).unwrap();
+        let path2_buf = ProjectRelativePathBuf::try_from("foo".to_owned()).unwrap();
+        let path3_buf = ProjectRelativePathBuf::try_from("bar".to_owned()).unwrap();
 
-        let path1 = ProjectRelativePath::new("foo")?;
-        let path2 = ProjectRelativePath::new("foo")?;
-        let path3 = ProjectRelativePath::new("bar")?;
+        let path1 = ProjectRelativePath::new("foo").unwrap();
+        let path2 = ProjectRelativePath::new("foo").unwrap();
+        let path3 = ProjectRelativePath::new("bar").unwrap();
 
         assert_eq!(path1_buf, path2_buf);
         assert_ne!(path1_buf, path3_buf);
@@ -780,8 +780,8 @@ mod tests {
     fn wrapped_paths_work_in_maps() -> buck2_error::Result<()> {
         let mut map = BuckMutMap::default();
 
-        let p1 = ForwardRelativePath::new("foo")?;
-        let p2 = ProjectRelativePath::new("bar")?;
+        let p1 = ForwardRelativePath::new("foo").unwrap();
+        let p2 = ProjectRelativePath::new("bar").unwrap();
 
         map.insert(p1.to_buf(), p2.to_buf());
 

@@ -617,7 +617,7 @@ mod tests {
         assert!(
             !root
                 .path()
-                .resolve(ProjectRelativePath::new("marker")?)
+                .resolve(ProjectRelativePath::new("marker").unwrap())
                 .exists()
         );
         Ok(())
@@ -625,7 +625,7 @@ mod tests {
 
     impl IoRequest for WriteMarker {
         fn execute(self: Box<Self>, project_fs: &ProjectRoot) -> buck2_error::Result<()> {
-            project_fs.write_file(ProjectRelativePath::new("marker")?, self.0, false)
+            project_fs.write_file(ProjectRelativePath::new("marker").unwrap(), self.0, false)
         }
     }
 
@@ -677,7 +677,7 @@ mod tests {
             )
             .await?;
 
-        let marker = ProjectRelativePath::new("marker")?;
+        let marker = ProjectRelativePath::new("marker").unwrap();
         assert_eq!(
             fs_util::read_to_string(first_root.path().resolve(marker)).categorize_internal()?,
             "first"

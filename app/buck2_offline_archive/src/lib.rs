@@ -253,7 +253,7 @@ mod tests {
         let external_link = ExternalSymlink {
             link: ProjectRelativePathBuf::unchecked_new("foo/bar/baz".to_owned()),
             target: AbsPathBuf::new("/some/absolute/path")?,
-            remaining_path: Some(ForwardRelativePathBuf::new("and/some/extra".to_owned())?),
+            remaining_path: Some(ForwardRelativePathBuf::new("and/some/extra".to_owned()).unwrap()),
         };
         assert_eq!(
             AbsPathBuf::new("/some/absolute/path/and/some/extra")?,
@@ -294,7 +294,7 @@ mod tests {
                 .join(ForwardRelativePath::unchecked_new("foo/bar/baz"))
                 .as_abs_path()
                 .to_owned(),
-            remaining_path: Some(ForwardRelativePathBuf::new("link/stuff.txt".to_owned())?),
+            remaining_path: Some(ForwardRelativePathBuf::new("link/stuff.txt".to_owned()).unwrap()),
         };
 
         assert_eq!(
@@ -331,7 +331,7 @@ mod tests {
                 .join(ForwardRelativePath::unchecked_new("foo/bar/baz"))
                 .as_abs_path()
                 .to_owned(),
-            remaining_path: Some(ForwardRelativePathBuf::new("link/stuff.txt".to_owned())?),
+            remaining_path: Some(ForwardRelativePathBuf::new("link/stuff.txt".to_owned()).unwrap()),
         };
 
         assert_eq!(

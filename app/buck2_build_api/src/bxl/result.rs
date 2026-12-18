@@ -9,7 +9,9 @@
  */
 
 use allocative::Allocative;
+use buck2_artifact::artifact::artifact_type::Artifact;
 use buck2_hash::BuckMutInsertionSet;
+use dupe::IterDupedExt;
 use pagable::Pagable;
 
 use crate::analysis::registry::RecordedAnalysisValues;
@@ -25,7 +27,11 @@ pub struct BxlResult {
     /// The streaming output string bytes. This is where all streaming outputs not related to ensured artifacts will be written to.
     streaming: Vec<u8>,
     /// The artifacts that were called `ensure` during the execution of the bxl function.
-    artifacts: Vec<ArtifactGroup>,
+    /// The plain artifacts are a list of their own: a result can hold a great many of them,
+    /// and a list of artifacts is read back from storage with the loads overlapping.
+    artifacts: Vec<Artifact>,
+    /// The other artifact groups that were called `ensure`.
+    other_artifact_groups: Vec<ArtifactGroup>,
     /// The streaming output that is waiting on ensured artifacts to be materialized.
     pending_streaming_outputs: Vec<PendingStreamingOutput>,
     analysis_values: RecordedAnalysisValues,
@@ -40,11 +46,20 @@ impl BxlResult {
         pending_streaming_outputs: Vec<(BuckMutInsertionSet<ArtifactGroup>, Vec<u8>)>,
         analysis_values: RecordedAnalysisValues,
     ) -> Self {
+        let mut artifacts = Vec::new();
+        let mut other_artifact_groups = Vec::new();
+        for group in ensured_artifacts {
+            match group {
+                ArtifactGroup::Artifact(artifact) => artifacts.push(artifact),
+                group => other_artifact_groups.push(group),
+            }
+        }
         Self {
             output,
             error,
             streaming,
-            artifacts: ensured_artifacts.into_iter().collect(),
+            artifacts,
+            other_artifact_groups,
             pending_streaming_outputs: pending_streaming_outputs
                 .into_iter()
                 .map(|(waits_on, output)| PendingStreamingOutput::new(waits_on, output))
@@ -69,8 +84,12 @@ impl BxlResult {
         &self.streaming
     }
 
-    pub fn artifacts(&self) -> &Vec<ArtifactGroup> {
-        &self.artifacts
+    /// The artifact groups that were ensured, the plain artifacts first.
+    pub fn artifacts(&self) -> impl Iterator<Item = ArtifactGroup> + '_ {
+        let artifacts = self.artifacts.iter().duped();
+        artifacts
+            .map(ArtifactGroup::Artifact)
+            .chain(self.other_artifact_groups.iter().duped())
     }
 
     pub fn pending_streaming_outputs(&self) -> &Vec<PendingStreamingOutput> {

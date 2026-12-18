@@ -59,7 +59,6 @@ use buck2_server_ctx::template::run_server_command;
 use dice::DiceComputations;
 use dice::DiceTransaction;
 use dupe::Dupe;
-use dupe::IterDupedExt;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use itertools::Itertools;
@@ -330,7 +329,7 @@ impl BxlServerCommand {
         bxl_result: Arc<BxlResult>,
         output: &mut (impl Write + Send),
     ) -> Vec<buck2_error::Error> {
-        if bxl_result.artifacts().is_empty() {
+        if bxl_result.artifacts().next().is_none() {
             return vec![];
         }
 
@@ -365,7 +364,7 @@ impl BxlServerCommand {
         bxl_result: Arc<BxlResult>,
         output: &mut (impl Write + Send),
     ) -> Result<(), Vec<buck2_error::Error>> {
-        let artifacts_to_materialize: Vec<_> = bxl_result.artifacts().iter().duped().collect();
+        let artifacts_to_materialize: Vec<_> = bxl_result.artifacts().collect();
 
         let mut futs: FuturesUnordered<_> = ctx
             .compute_many(artifacts_to_materialize.into_iter().map(|artifact| {

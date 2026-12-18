@@ -66,6 +66,7 @@ use crate::artifact::source_artifact::SourceArtifact;
     Pagable,
     starlark::values::StarlarkPagableViaPagable
 )]
+#[pagable(overlap_vec)]
 pub struct Artifact(Arc<ArtifactData>);
 
 #[derive(

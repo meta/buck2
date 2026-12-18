@@ -11,6 +11,7 @@ load(
     "ArtifactTSet",  # @unused Used as a type
 )
 load("@prelude//apple:apple_toolchain_types.bzl", "AppleToolchainInfo")
+load("@prelude//apple/swift:swift_toolchain_types.bzl", "SwiftToolchainInfo")
 
 _AnalysisInput = record(
     argsfile = field(Artifact),
@@ -21,7 +22,9 @@ def get_required_reasons_validator_output(ctx, artifacts: ArtifactTSet) -> Artif
     if not ctx.attrs.validate_rrapi_usage:
         return None
 
-    label_to_input_artifacts = _get_analysis_input_artifacts(ctx, artifacts)
+    swift_toolchain_info = ctx.attrs._apple_toolchain.get(SwiftToolchainInfo)
+    uses_content_based_paths = swift_toolchain_info != None and swift_toolchain_info.uses_content_based_paths
+    label_to_input_artifacts = _get_analysis_input_artifacts(ctx, artifacts, uses_content_based_paths)
     if not label_to_input_artifacts:
         return None
 
@@ -31,43 +34,50 @@ def get_required_reasons_validator_output(ctx, artifacts: ArtifactTSet) -> Artif
         "required_reasons_usage",
         required_reasons_tools.analyzer,
         label_to_input_artifacts,
+        uses_content_based_paths,
     )
     return _validate_analysis_artifacts(
         ctx,
         "required_reasons_usage",
         required_reasons_tools.validator,
         label_to_analysis_artifacts,
+        uses_content_based_paths,
     )
 
-def _get_analysis_input_artifacts(ctx, artifacts: ArtifactTSet) -> dict[Label, list[_AnalysisInput]]:
+def _get_analysis_input_artifacts(ctx, artifacts: ArtifactTSet, uses_content_based_paths: bool) -> dict[Label, list[_AnalysisInput]]:
     underlying_tset = artifacts._tset
     if underlying_tset == None:
         return {}
 
     results = {}
+    entries_per_target = {}
     for infos in underlying_tset.traverse():
         for info in infos:
-            inputs = results.setdefault(info.label, [])
-
             # The identifier names the files of an analysis action, so it is part of
-            # that action's digest. It is derived from the target that owns the
-            # artifacts, not from the position in the traversal, so that other
-            # targets entering or leaving the traversal do not invalidate the action.
-            identifier = "{}_{}".format(sha256(str(info.label))[:16], len(inputs))
+            # that action's digest. It is derived from the unconfigured target that
+            # owns the artifacts, not from the position in the traversal or from
+            # the configuration, so that other targets entering or leaving the
+            # traversal do not invalidate the action and configurations can share it.
+            target = str(info.label.raw_target())
+            index = entries_per_target.get(target, 0)
+            entries_per_target[target] = index + 1
+            identifier = "{}_{}".format(sha256(target)[:16], index)
             argsfile = ctx.actions.write(
                 "artifacts-{}.txt".format(identifier),
                 info.artifacts,
                 with_inputs = True,
-                has_content_based_path = False,
+                has_content_based_path = uses_content_based_paths,
             )
-            inputs.append(_AnalysisInput(argsfile = argsfile, identifier = identifier))
+            results.setdefault(info.label, []).append(_AnalysisInput(argsfile = argsfile, identifier = identifier))
     return results
 
-def _analyze_artifacts(ctx, key: str, analysis_tool: RunInfo, label_to_artifacts: dict[Label, list[_AnalysisInput]]) -> dict[Label, list[Artifact]]:
+def _analyze_artifacts(
+    ctx, key: str, analysis_tool: RunInfo, label_to_artifacts: dict[Label, list[_AnalysisInput]], uses_content_based_paths: bool
+) -> dict[Label, list[Artifact]]:
     label_to_analysis = {}
     for label, inputs in label_to_artifacts.items():
         for input in inputs:
-            output = ctx.actions.declare_output("{}_{}.json".format(key, input.identifier), has_content_based_path = False)
+            output = ctx.actions.declare_output("{}_{}.json".format(key, input.identifier), has_content_based_path = uses_content_based_paths)
             ctx.actions.run(
                 cmd_args([
                     analysis_tool,
@@ -83,15 +93,17 @@ def _analyze_artifacts(ctx, key: str, analysis_tool: RunInfo, label_to_artifacts
 
     return label_to_analysis
 
-def _validate_analysis_artifacts(ctx, key: str, validator_tool: RunInfo, label_to_artifacts: dict[Label, list[Artifact]]) -> Artifact:
+def _validate_analysis_artifacts(
+    ctx, key: str, validator_tool: RunInfo, label_to_artifacts: dict[Label, list[Artifact]], uses_content_based_paths: bool
+) -> Artifact:
     input_json = ctx.actions.write_json(
         "{}_validator_args.json".format(key),
         label_to_artifacts,
         with_inputs = True,
-        has_content_based_path = False,
+        has_content_based_path = uses_content_based_paths,
     )
 
-    output = ctx.actions.declare_output("{}.json".format(key), has_content_based_path = False)
+    output = ctx.actions.declare_output("{}.json".format(key), has_content_based_path = uses_content_based_paths)
     ctx.actions.run(
         cmd_args([
             validator_tool,

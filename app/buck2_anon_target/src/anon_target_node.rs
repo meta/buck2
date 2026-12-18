@@ -59,7 +59,11 @@ use cmp_any::PartialEqAny;
 use compact_str::CompactString;
 use dupe::Dupe;
 use pagable::Pagable;
+use pagable::PagableDeserialize;
+use pagable::PagableDeserializer;
 use pagable::PagableInternArc;
+use pagable::PagableSerialize;
+use pagable::PagableSerializer;
 use pagable::pagable_typetag;
 use starlark::environment::Module;
 use starlark::eval::Evaluator;
@@ -83,7 +87,7 @@ use crate::anon_target_attr_resolve::AnonTargetAttrResolutionContext;
 /// `rule_type` stored alongside this in [`AnonTarget`].
 pub(crate) type AnonAttrValues = SortedAttrValues<AnonTargetAttr>;
 
-#[derive(Eq, PartialEq, Clone, Debug, Allocative, Pagable)]
+#[derive(Eq, PartialEq, Clone, Debug, Allocative)]
 pub(crate) struct AnonTarget {
     /// Not necessarily a "real" target label that actually exists, but could be.
     name: TargetLabel,
@@ -91,7 +95,7 @@ pub(crate) struct AnonTarget {
     rule_type: Arc<StarlarkRuleType>,
     /// The attributes the target was defined with. Iteration order is
     /// deterministic (sorted by id), which the cached hashes below rely on.
-    attrs: AnonAttrValues,
+    attrs: Arc<AnonAttrValues>,
     /// The execution configuration - same as the parent.
     exec_cfg: ConfigurationNoExec,
     /// Variant of the anon target, either bxl or bzl.
@@ -101,6 +105,62 @@ pub(crate) struct AnonTarget {
     strong_hash: ContentIdentity<AnonTarget>,
     /// Cached hash value
     hash: u64,
+}
+
+/// The attributes are stored last, after the content identity, and in a row of their own:
+/// a target read back from storage is looked up by its identity, and takes the attributes
+/// of the interned target instead of reading them.
+impl PagableSerialize for AnonTarget {
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
+        let Self {
+            name,
+            rule_type,
+            attrs,
+            exec_cfg,
+            variant,
+            strong_hash,
+            hash,
+        } = self;
+        name.pagable_serialize(serializer)?;
+        rule_type.pagable_serialize(serializer)?;
+        exec_cfg.pagable_serialize(serializer)?;
+        variant.pagable_serialize(serializer)?;
+        strong_hash.pagable_serialize(serializer)?;
+        hash.pagable_serialize(serializer)?;
+        attrs.pagable_serialize(serializer)
+    }
+}
+
+impl<'de> PagableDeserialize<'de> for AnonTarget {
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> pagable::Result<Self> {
+        let name = TargetLabel::pagable_deserialize(deserializer)?;
+        let rule_type = Arc::pagable_deserialize(deserializer)?;
+        let exec_cfg = ConfigurationNoExec::pagable_deserialize(deserializer)?;
+        let variant = AnonTargetVariant::pagable_deserialize(deserializer)?;
+        let strong_hash = ContentIdentity::pagable_deserialize(deserializer)?;
+        let hash = u64::pagable_deserialize(deserializer)?;
+        // The attributes hold artifacts, which are read with the anon targets that own
+        // them. A target is interned for as long as the daemon lives, so the one being
+        // read is in memory with its attributes, and the copy read here is dropped for it.
+        let interned = ANON_TARGET_INTERNER
+            .get(&strong_hash)
+            .map(|target| target.attrs.dupe());
+        let attrs = match interned {
+            Some(attrs) if deserializer.take_arc_key()?.is_some() => attrs,
+            _ => Arc::pagable_deserialize(deserializer)?,
+        };
+        Ok(AnonTarget {
+            name,
+            rule_type,
+            attrs,
+            exec_cfg,
+            variant,
+            strong_hash,
+            hash,
+        })
+    }
 }
 
 #[derive(Hash, Eq, PartialEq, Clone, Debug, Allocative, StrongHash, Pagable)]
@@ -185,7 +245,7 @@ impl AnonTarget {
         AnonTarget {
             name,
             rule_type,
-            attrs,
+            attrs: Arc::new(attrs),
             exec_cfg,
             variant,
             hash: full_hash,
@@ -550,6 +610,45 @@ mod tests {
             std::ptr::addr_eq(Arc::as_ptr(&read), Arc::as_ptr(&target)),
             "a key read back through `BaseDeferredKey` should be the interned target"
         );
+        Ok(())
+    }
+
+    /// A target read back from storage takes the attributes of the interned target, and
+    /// reads its own when no such target is interned.
+    #[test]
+    fn paged_in_target_reads_its_attributes_only_when_it_is_not_interned() -> pagable::Result<()> {
+        use pagable::PagableDeserialize;
+        use pagable::PagableSerialize;
+        use pagable::storage::handle::PagableStorageHandle;
+        use pagable::storage::in_memory::InMemoryPagableStorage;
+        use pagable::storage::support::SerializerForPaging;
+        use pagable::storage::traits::ArcSerCache;
+
+        fn read_back(target: &AnonTarget) -> pagable::Result<AnonTarget> {
+            let memory = InMemoryPagableStorage::new();
+            let storage = memory.handle();
+            let mut serializer = SerializerForPaging::new(storage.storage_context());
+            target.pagable_serialize(&mut serializer)?;
+            let (bytes, arcs) = serializer.finish();
+            let key = storage
+                .page_out_item(bytes, arcs, &ArcSerCache::new(), storage.storage_context())
+                .map_err(|error| pagable::anyhow!("page out: {error:?}"))?;
+            // So that an arc read from storage is a new allocation.
+            storage.arc_cache().clear();
+            let data = storage.fetch_data_blocking(&key)?;
+            let handle = PagableStorageHandle::new(memory.handle());
+            AnonTarget::pagable_deserialize(&mut handle.root_deserializer(key, &data))
+        }
+
+        let interned = shadow("root//pkg:stored_and_interned").intern();
+        let read = read_back(&interned)?;
+        assert_eq!(read, *interned);
+        assert!(Arc::ptr_eq(&read.attrs, &interned.attrs));
+
+        let not_interned = shadow("root//pkg:stored_and_not_interned");
+        let read = read_back(&not_interned)?;
+        assert_eq!(read, not_interned);
+        assert!(!Arc::ptr_eq(&read.attrs, &not_interned.attrs));
         Ok(())
     }
 

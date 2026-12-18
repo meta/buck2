@@ -50,6 +50,7 @@ buck_genrule(
     name = "bundle_tar",
     out = "bundle.tar",
     cmd = '$(exe :build_bundle) --yarn "$(exe fbsource//xplat/third-party/yarn:yarn)" --node "$(location fbsource//xplat/third-party/node/v22.16.0:node)" --yarn-offline-mirror "$(location :bundle_offline_mirror)" --src "$(location fbsource//nest/apps/trailcam:core_srcs)" --tmp "$TMP" -o "$OUT"',
+    has_content_based_path = True,
 )
 
 rust_linkable_symbol(

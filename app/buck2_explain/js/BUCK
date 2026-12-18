@@ -12,6 +12,7 @@ buck_genrule(
     cmd = '$(exe :build_html_script) --yarn "$(exe fbsource//xplat/third-party/yarn:yarn)" --yarn-offline-mirror "{yarn_offline_mirror}" -o "$OUT" --src "$(location :files)" --tmp "$TMP"'.format(
         yarn_offline_mirror = yarn_offline_mirror_path(yarn_lock = "yarn.lock")
     ),
+    has_content_based_path = True,
 )
 
 buck_filegroup(
@@ -27,6 +28,7 @@ buck_filegroup(
         ],
     )
     + [":schema_ts"],
+    has_content_based_path = True,
 )
 
 buck_genrule(
@@ -37,6 +39,7 @@ buck_genrule(
     out = "src/fbs",
     cmd = "$(exe fbsource//third-party/flatbuffers-23.5.26:flatc) --ts -o ${OUT} ${SRCS}",
     default_outs = ["."],
+    has_content_based_path = True,
 )
 
 python_binary(

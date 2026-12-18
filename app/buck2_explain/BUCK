@@ -43,6 +43,7 @@ buck_genrule(
     },
     cmd = "$(exe fbsource//third-party/flatbuffers-23.5.26:flatc) --rust -o ${OUT} ${SRCS}",
     default_outs = ["."],
+    has_content_based_path = True,
 )
 
 buck_genrule(
@@ -55,4 +56,5 @@ buck_genrule(
     },
     cmd = "$(exe fbsource//third-party/flatbuffers-23.5.26:flatc) --rust -o ${OUT} ${SRCS}",
     default_outs = ["."],
+    has_content_based_path = True,
 )

@@ -141,6 +141,11 @@ policy or a duration if specified, without killing the daemon",
         requires = "adaptive_low_disk_threshold"
     )]
     adaptive_unmaterialize_active: bool,
+
+    /// Do not kill or replace an already-running daemon if it is incompatible
+    /// or unreachable; skip cleaning instead.
+    #[clap(long = "no-replace-daemon", requires = "stale")]
+    no_replace_daemon: bool,
 }
 
 impl CleanCommand {
@@ -177,6 +182,7 @@ impl CleanCommand {
                 adaptive_low_disk_threshold: self.clean_stale_opts.adaptive_low_disk_threshold,
                 adaptive_min_ttl: Some(self.clean_stale_opts.adaptive_min_ttl.into()),
                 adaptive_unmaterialize_active: self.clean_stale_opts.adaptive_unmaterialize_active,
+                no_replace_daemon: self.clean_stale_opts.no_replace_daemon,
             };
             ctx.exec(cmd, matches, events_ctx)
         } else {

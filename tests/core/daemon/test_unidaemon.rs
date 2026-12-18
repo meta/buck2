@@ -3429,3 +3429,100 @@ async fn test_unidaemon_joined_tenant_runs_on_worker_runtime(
     );
     Ok(())
 }
+
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_clean_stale_no_replace_daemon(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let mut tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    tenants[0].set_env("SANDCASTLE_ID", "active-job");
+    let result = async {
+        tenants[0].build(&["//:tenant_value"]).await?;
+        let initial_id = daemon_id(&tenants[0]).await?;
+        let initial_key = namespace_key(&tenants[0]).await?;
+
+        let skipped_flag = tenants[0]
+            .clean(&["--stale", "--no-replace-daemon"])
+            .env("SANDCASTLE_ID", "sweep-job")
+            .await?;
+        assert!(
+            skipped_flag.stderr.contains("Skipping clean-stale:"),
+            "{}",
+            skipped_flag.stderr
+        );
+        assert!(
+            skipped_flag.stderr.contains("User version mismatch"),
+            "{}",
+            skipped_flag.stderr
+        );
+
+        let skipped_env = tenants[0]
+            .clean(&["--stale"])
+            .env("SANDCASTLE_ID", "sweep-job")
+            .env("BUCK2_CLEANALL", "1")
+            .await?;
+        assert!(
+            skipped_env.stderr.contains("Skipping clean-stale:"),
+            "{}",
+            skipped_env.stderr
+        );
+
+        assert_eq!(daemon_id(&tenants[0]).await?, initial_id);
+        assert_eq!(namespace_key(&tenants[0]).await?, initial_key);
+
+        let compatible = tenants[0]
+            .clean(&["--stale=0s", "--no-replace-daemon"])
+            .await?;
+        assert!(
+            compatible.stderr.contains("Found "),
+            "{}",
+            compatible.stderr
+        );
+        assert_eq!(daemon_id(&tenants[0]).await?, initial_id);
+        assert_eq!(namespace_key(&tenants[0]).await?, initial_key);
+        anyhow::Ok(())
+    }
+    .await;
+    let killed = kill_all(&tenants).await;
+    result?;
+    killed
+}
+
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_clean_stale_no_replace_unreachable_slot_owner(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let tenant = unidaemon_checkouts(buck, tmp_path, false)?.swap_remove(0);
+    let (mut live, live_pid) = sleeper()?;
+    let slot = proxy_slot(&tenant);
+    std::fs::create_dir_all(&slot)?;
+    let start_time = process_start_time(live_pid)?;
+    std::fs::write(
+        slot.join("buckd.info"),
+        namespace_record(live_pid, start_time),
+    )?;
+    std::fs::write(slot.join("buckd.pid"), live_pid.to_string())?;
+
+    let skipped = tenant
+        .clean(&["--stale", "--no-replace-daemon"])
+        .env("BUCKD_STARTUP_TIMEOUT", "1")
+        .await?;
+    assert!(
+        skipped.stderr.contains("Skipping clean-stale:"),
+        "{}",
+        skipped.stderr
+    );
+    assert!(
+        skipped.stderr.contains("could not be contacted"),
+        "{}",
+        skipped.stderr
+    );
+    assert!(
+        daemon_is_alive(live_pid),
+        "Unreachable live slot owner should not have been killed"
+    );
+    live.kill().await?;
+    Ok(())
+}

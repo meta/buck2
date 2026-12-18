@@ -15,11 +15,13 @@ use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+use anyhow::Context;
 use buck2_e2e::prelude::*;
 use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use regex::Regex;
+use serde_json::Value;
 
 fn configure_clean_stale(buck: &Buck, settings: &str) -> std::io::Result<()> {
     std::fs::write(
@@ -608,5 +610,105 @@ async fn test_clean_scratch_on_idle(buck: &Buck) -> anyhow::Result<()> {
 
     assert!(!dead.exists());
     assert!(!unreadable.exists());
+    Ok(())
+}
+
+async fn daemon_identity(buck: &Buck) -> anyhow::Result<(String, i64)> {
+    let status = buck.status(&[]).await?;
+    let json: Value = serde_json::from_str(&status.stdout)?;
+    let daemon_id = json["daemon_constraints"]["daemon_id"]
+        .as_str()
+        .context("No `daemon_constraints.daemon_id`")?
+        .to_owned();
+    let pid = json["process_info"]["pid"]
+        .as_i64()
+        .context("No `process_info.pid`")?;
+    Ok((daemon_id, pid))
+}
+
+#[buck_test]
+async fn test_clean_stale_no_replace_daemon(buck: &Buck) -> anyhow::Result<()> {
+    buck.build(&["root//:copy"])
+        .env("SANDCASTLE_ID", "build-job")
+        .await?;
+    let initial = daemon_identity(buck).await?;
+
+    // CLI flag refuses to replace an incompatible live daemon.
+    let skipped_flag = buck
+        .clean(&["--stale", "--no-replace-daemon"])
+        .env("SANDCASTLE_ID", "other-job")
+        .await?;
+    assert!(
+        skipped_flag.stderr.contains("Skipping clean-stale:"),
+        "{}",
+        skipped_flag.stderr
+    );
+    assert!(
+        skipped_flag.stderr.contains("User version mismatch"),
+        "{}",
+        skipped_flag.stderr
+    );
+    assert_eq!(daemon_identity(buck).await?, initial);
+
+    // BUCK2_CLEANALL=1 also refuses to replace an incompatible live daemon.
+    let skipped_env = buck
+        .clean(&["--stale"])
+        .env("SANDCASTLE_ID", "other-job")
+        .env("BUCK2_CLEANALL", "1")
+        .await?;
+    assert!(
+        skipped_env.stderr.contains("Skipping clean-stale:"),
+        "{}",
+        skipped_env.stderr
+    );
+    assert!(
+        skipped_env.stderr.contains("User version mismatch"),
+        "{}",
+        skipped_env.stderr
+    );
+    assert_eq!(daemon_identity(buck).await?, initial);
+
+    // `--no-buckd` is rejected rather than killing the live daemon under `--no-replace-daemon`.
+    buck.clean(&["--stale", "--no-replace-daemon", "--no-buckd"])
+        .env("SANDCASTLE_ID", "other-job")
+        .await
+        .expect_failure()
+        .assert_stderr_matches("--no-buckd");
+    assert_eq!(daemon_identity(buck).await?, initial);
+
+    // Compatible live daemon connects and runs stale cleanup without restarting.
+    let compatible = buck
+        .clean(&["--stale=0s", "--no-replace-daemon"])
+        .env("SANDCASTLE_ID", "build-job")
+        .await?;
+    assert!(
+        compatible.stderr.contains("Found "),
+        "{}",
+        compatible.stderr
+    );
+    assert_eq!(daemon_identity(buck).await?, initial);
+
+    // Cold checkout (no daemon running) still starts a daemon and runs stale cleanup.
+    buck.kill().await?;
+    let cold = buck
+        .clean(&["--stale=0s", "--no-replace-daemon"])
+        .env("SANDCASTLE_ID", "build-job")
+        .await?;
+    assert!(cold.stderr.contains("Found "), "{}", cold.stderr);
+    let restarted = daemon_identity(buck).await?;
+    assert_ne!(restarted.0, initial.0);
+
+    // Default `clean --stale` keeps replacing an incompatible daemon.
+    buck.clean(&["--stale"])
+        .env("SANDCASTLE_ID", "other-job")
+        .await?;
+    let replaced = daemon_identity(buck).await?;
+    assert_ne!(replaced.0, restarted.0);
+
+    // `--no-replace-daemon` requires `--stale`.
+    buck.clean(&["--no-replace-daemon"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("--stale");
     Ok(())
 }

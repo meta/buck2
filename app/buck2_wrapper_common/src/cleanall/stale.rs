@@ -20,6 +20,7 @@ use tokio::fs;
 use tokio::process::Command;
 
 use crate::BUCK2_CLEANALL_ENV_VAR;
+use crate::BUCK2_SKIPPED_LIVE_DAEMON_MARKER;
 use crate::async_background_command;
 use crate::cleanall::discovery::CleanallTarget;
 use crate::cleanall::discovery::discover_cleanall_targets;
@@ -43,7 +44,29 @@ fn max_concurrent_cleans() -> usize {
 #[derive(Debug, Eq, PartialEq)]
 enum CleanStaleOutcome {
     Cleaned,
+    SkippedLiveDaemon {
+        project_root: PathBuf,
+        isolation_dir: String,
+        detail: String,
+    },
     TargetRemoved,
+}
+
+fn skipped_live_daemon_line(stderr: &str) -> Option<&str> {
+    stderr.lines().find_map(|line| {
+        let start = line.find("Skipping clean-stale:")?;
+        let rest = line[start..].trim();
+        rest.contains(BUCK2_SKIPPED_LIVE_DAEMON_MARKER)
+            .then_some(rest)
+    })
+}
+
+fn format_summary(succeeded: usize, failed: usize, skipped: usize) -> String {
+    if skipped > 0 {
+        format!("Cleanall --stale: {succeeded} succeeded, {failed} failed, {skipped} skipped")
+    } else {
+        format!("Cleanall --stale: {succeeded} succeeded, {failed} failed")
+    }
 }
 
 impl CleanallTarget {
@@ -105,6 +128,14 @@ impl CleanallTarget {
             )
         })?;
         if child_output.status.success() {
+            let stderr = String::from_utf8_lossy(&child_output.stderr);
+            if let Some(detail) = skipped_live_daemon_line(&stderr) {
+                return Ok(CleanStaleOutcome::SkippedLiveDaemon {
+                    project_root: self.project_root.clone(),
+                    isolation_dir: self.isolation_dir.clone(),
+                    detail: detail.to_owned(),
+                });
+            }
             return Ok(CleanStaleOutcome::Cleaned);
         }
 
@@ -207,9 +238,7 @@ enum CleanallError {
 }
 
 async fn run_stale_clean_commands(targets: Vec<CleanallTarget>) -> Vec<buck2_error::Error> {
-    let total = targets.len();
-
-    let errors: Vec<buck2_error::Error> = stream::iter(targets)
+    let outcomes: Vec<buck2_error::Result<CleanStaleOutcome>> = stream::iter(targets)
         .map(|target| async move {
             if target.is_valid().await {
                 target.clean_stale().await
@@ -218,13 +247,33 @@ async fn run_stale_clean_commands(targets: Vec<CleanallTarget>) -> Vec<buck2_err
             }
         })
         .buffer_unordered(max_concurrent_cleans())
-        .filter_map(|result| async move { result.err() })
         .collect()
         .await;
 
-    let failed = errors.len();
-    let succeeded = total - failed;
-    eprintln!("Cleanall --stale: {succeeded} succeeded, {failed} failed");
+    let mut succeeded = 0usize;
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+    for outcome in outcomes {
+        match outcome {
+            Ok(CleanStaleOutcome::Cleaned | CleanStaleOutcome::TargetRemoved) => {
+                succeeded += 1;
+            }
+            Ok(CleanStaleOutcome::SkippedLiveDaemon {
+                project_root,
+                isolation_dir,
+                detail,
+            }) => {
+                skipped += 1;
+                eprintln!(
+                    "Skipped `{}` (`{isolation_dir}`): {detail}",
+                    project_root.display()
+                );
+            }
+            Err(error) => errors.push(error),
+        }
+    }
+
+    eprintln!("{}", format_summary(succeeded, errors.len(), skipped));
     errors
 }
 
@@ -389,5 +438,36 @@ mod tests {
             .await
             .expect("a removed project root should be ignored");
         assert_eq!(outcome, CleanStaleOutcome::TargetRemoved);
+    }
+
+    #[test]
+    fn detects_skipped_live_daemon_and_formats_summary() {
+        let skipped = "[2026-12-11T12:31:51.798-08:00] info line\n[2026-12-11T12:31:51.800-08:00] Skipping clean-stale: incompatible live daemon (Version mismatch); not replacing live daemon\n";
+        assert_eq!(
+            skipped_live_daemon_line(skipped),
+            Some(
+                "Skipping clean-stale: incompatible live daemon (Version mismatch); not replacing live daemon"
+            )
+        );
+        assert_eq!(
+            skipped_live_daemon_line(
+                "Skipping clean-stale: incompatible live daemon (Version mismatch); not replacing live daemon\n"
+            ),
+            Some(
+                "Skipping clean-stale: incompatible live daemon (Version mismatch); not replacing live daemon"
+            )
+        );
+        assert_eq!(
+            skipped_live_daemon_line("Found 0 stale artifacts (0 B)\n"),
+            None
+        );
+        assert_eq!(
+            format_summary(3, 0, 0),
+            "Cleanall --stale: 3 succeeded, 0 failed"
+        );
+        assert_eq!(
+            format_summary(2, 1, 1),
+            "Cleanall --stale: 2 succeeded, 1 failed, 1 skipped"
+        );
     }
 }

@@ -114,7 +114,7 @@ public class RokokoKosabiShadowRunner {
   private static final String JAR_URI_PREFIX = "jar:file://";
   private static final String JAR_ENTRY_SEPARATOR = "!/";
   private static final String KOTLIN_METADATA_DESCRIPTOR = "Lkotlin/Metadata;";
-  private static final int MAX_FIELD_LEN = 200;
+  @VisibleForTesting static final int MAX_FIELD_LEN = 200;
   private static final int MAX_DIFF_SAMPLES = 3;
 
   static final RokokoKosabiShadowRunner DEFAULT =
@@ -1465,8 +1465,8 @@ public class RokokoKosabiShadowRunner {
 
   private static String firstMeaningfulLine(List<String> lines) {
     String firstNonBlank = "";
-    for (String raw : lines) {
-      String trimmed = raw.trim();
+    for (int i = 0; i < lines.size(); i++) {
+      String trimmed = lines.get(i).trim();
       if (trimmed.isEmpty()) {
         continue;
       }
@@ -1477,11 +1477,35 @@ public class RokokoKosabiShadowRunner {
         continue;
       }
       if (trimmed.startsWith("error: ")) {
-        return trimmed.substring("error: ".length());
+        String errorText = trimmed.substring("error: ".length());
+        if (errorText.endsWith(":")) {
+          String detail = nextMeaningfulDetailLine(lines, i + 1);
+          if (!detail.isEmpty()) {
+            return errorText + " " + detail;
+          }
+        }
+        return errorText;
       }
       return trimmed;
     }
     return firstNonBlank;
+  }
+
+  private static String nextMeaningfulDetailLine(List<String> lines, int startIndex) {
+    for (int i = startIndex; i < lines.size(); i++) {
+      String trimmed = lines.get(i).trim();
+      if (trimmed.isEmpty() || trimmed.startsWith("warning:") || trimmed.equals("error:")) {
+        continue;
+      }
+      if (trimmed.startsWith("error: ")) {
+        trimmed = trimmed.substring("error: ".length()).trim();
+        if (trimmed.isEmpty()) {
+          continue;
+        }
+      }
+      return trimmed;
+    }
+    return "";
   }
 
   private static long elapsedMs(long startNanos) {

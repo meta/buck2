@@ -2160,6 +2160,114 @@ public class RokokoKosabiShadowRunnerTest {
     }
   }
 
+  @Test
+  public void firstMeaningfulLineFromTextAppendsFirstDetailLineAfterColonHeader() {
+    assertEquals(
+        "frontend errors: src/Foo.kt:12:5: Unresolved reference 'bar'.",
+        RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+            "warning: unused flag\n"
+                + "error: frontend errors:\n"
+                + "\n"
+                + "warning: skipped note\n"
+                + "src/Foo.kt:12:5: Unresolved reference 'bar'.\n"
+                + "src/Foo.kt:19:1: Second error.\n"));
+    assertEquals(
+        "lowering errors: missing symbol Foo",
+        RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+            "error: lowering errors:\r\nmissing symbol Foo\r\n"));
+    assertEquals(
+        "frontend errors:",
+        RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+            "error: frontend errors:\n  \nwarning: only warning\n"));
+    assertEquals(
+        "not supported by the native ABI yet: inline fun",
+        RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+            "error: not supported by the native ABI yet: inline fun\nignored second line\n"));
+    assertEquals(
+        "frontend errors: src/Foo.kt:1:1: unresolved reference",
+        RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+            "error: frontend errors:\nerror: \nsrc/Foo.kt:1:1: unresolved reference\n"));
+    assertEquals(
+        "frontend errors: src/Bar.kt:2:3: nested error prefix",
+        RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+            "error: frontend errors:\nerror: src/Bar.kt:2:3: nested error prefix\n"));
+    String longDetail = "src/Long.kt:1:1: " + "x".repeat(RokokoKosabiShadowRunner.MAX_FIELD_LEN);
+    RokokoKosabiShadowRunner.ShadowResult truncated =
+        new RokokoKosabiShadowRunner.ShadowResult(
+            RokokoKosabiShadowRunner.Status.REFUSED,
+            1L,
+            RokokoKosabiShadowRunner.firstMeaningfulLineFromText(
+                "error: frontend errors:\n" + longDetail + "\n"),
+            "");
+    assertTrue(truncated.getRefusal().startsWith("frontend errors: src/Long.kt:1:1: "));
+    assertTrue(truncated.getRefusal().endsWith("..."));
+    assertEquals(RokokoKosabiShadowRunner.MAX_FIELD_LEN + 3, truncated.getRefusal().length());
+  }
+
+  @Test
+  public void multilineFrontendErrorsPreservedAcrossOneShotStderrStdoutAndWorkerMode()
+      throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path stderrBin =
+        writeExecutableScript(
+            "fake_kosabi_frontend_stderr.sh",
+            "printf '%s\\n%s\\n%s\\n' 'warning: noisy' 'error: frontend errors:'"
+                + " 'src/A.kt:4:9: Unresolved reference \"foo\"' >&2\nexit 1");
+    Path stdoutBin =
+        writeExecutableScript(
+            "fake_kosabi_frontend_stdout.sh",
+            "printf '%s\\n%s\\n' 'error: frontend errors:'"
+                + " 'src/B.kt:7:3: Return type mismatch'\nexit 1");
+    Path headerOnlyBin =
+        writeExecutableScript(
+            "fake_kosabi_frontend_header_only.sh",
+            "printf '%s\\n' 'error: frontend errors:' >&2\nexit 1");
+
+    RokokoKosabiShadowRunner runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+
+    RokokoKosabiShadowRunner.ShadowResult stderrRes =
+        runner.run(simpleShadowRequest(root, stderrBin, "stderr_fe"));
+    assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, stderrRes.getStatus());
+    assertEquals(
+        "frontend errors: src/A.kt:4:9: Unresolved reference 'foo'", stderrRes.getRefusal());
+
+    RokokoKosabiShadowRunner.ShadowResult stdoutRes =
+        runner.run(simpleShadowRequest(root, stdoutBin, "stdout_fe"));
+    assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, stdoutRes.getStatus());
+    assertEquals("frontend errors: src/B.kt:7:3: Return type mismatch", stdoutRes.getRefusal());
+
+    RokokoKosabiShadowRunner.ShadowResult headerOnlyRes =
+        runner.run(simpleShadowRequest(root, headerOnlyBin, "header_only_fe"));
+    assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, headerOnlyRes.getStatus());
+    assertEquals("frontend errors:", headerOnlyRes.getRefusal());
+
+    Path workerScript =
+        writePythonWorkerScript(
+            "fake_kosabi_frontend_worker.py",
+            "import json, sys\n"
+                + "for line in sys.stdin:\n"
+                + "  req = json.loads(line)\n"
+                + "  sys.stdout.write(json.dumps({\n"
+                + "    'id': req['id'],\n"
+                + "    'exit_code': 1,\n"
+                + "    'stderr': 'error: frontend errors:\\n"
+                + "src/W.kt:2:1: Unresolved reference \\'x\\'.\\n"
+                + "src/W.kt:5:1: second\\n"
+                + "',\n"
+                + "  }) + '\\n"
+                + "')\n"
+                + "  sys.stdout.flush()\n");
+    try (RokokoKosabiWorkerPool pool = new RokokoKosabiWorkerPool(1, 50, 60_000L, false)) {
+      RokokoKosabiShadowRunner workerRunner =
+          new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk", pool);
+      RokokoKosabiShadowRunner.ShadowResult workerRes =
+          workerRunner.run(simpleShadowRequest(root, workerScript, "worker_fe"));
+      assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, workerRes.getStatus());
+      assertEquals(
+          "frontend errors: src/W.kt:2:1: Unresolved reference 'x'.", workerRes.getRefusal());
+    }
+  }
+
   private static String quotePy(String s) {
     return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'";
   }

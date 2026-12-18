@@ -471,7 +471,9 @@ class ComposableTargetInference(
    * A constructor has no applier of its own: the backend leaves its scheme's target `_`, as no call
    * it makes takes part in inference. A constructor whose every position declares its applier gets
    * no default, as the backend writes no scheme for it: inference cannot change it. A position the
-   * declaration's code never reads, its extension receiver included, keeps `_`: nothing binds it.
+   * declaration's code never reads, its extension receiver included, keeps `_`: nothing binds it. A
+   * constructor whose code reads none of its positions gets no default either: the backend writes
+   * no scheme whose every position is `_` on a constructor.
    */
   fun defaultAnnotation(function: FirFunction): ComposableTargetAnnotation? =
       when (shapeOf(function)) {
@@ -486,7 +488,9 @@ class ComposableTargetInference(
           val result = if (isOrHasComposableLambda(returnType)) typeScheme(returnType, ui) else null
           val positions = targetParameters(symbol).filter { isOrHasComposableLambda(it.second) }
           val positionTypes = positions.map { it.second }
-          val read = readParameters(function)
+          val read =
+              if (function is FirConstructor) constructorReads(function)
+              else readParameters(function)
           val parameters = positions.map { (parameter, type) ->
             parameterScheme(type, if (read != null && parameter !in read) Open(-1) else ui)
           }
@@ -500,6 +504,8 @@ class ComposableTargetInference(
                 (positionTypes + listOfNotNull(returnType.takeIf { result != null })).all {
                   declaresApplier(it)
                 } -> null
+            constructor && result == null && read != null && positions.none { it.first in read } ->
+                null
             else -> Scheme(target, parameters, result).inferredTargetCompat()
           }
         }
@@ -508,31 +514,72 @@ class ComposableTargetInference(
   /**
    * The parameters [function]'s code reads: its body and its parameters' default values, the
    * extension receiver through `this`, written or implicit. Null when code elsewhere can read them
-   * too: a constructor's, through the class's initializers, and a bodyless member's, through the
-   * bodies that implement it.
+   * too: a bodyless member's, through the bodies that implement it. A constructor's are
+   * [constructorReads].
    */
   private fun readParameters(function: FirFunction): Set<FirBasedSymbol<*>>? {
     if (function is FirConstructor || function.body == null) return null
     val read = HashSet<FirBasedSymbol<*>>()
-    val visitor =
-        object : FirVisitorVoid() {
-          override fun visitElement(element: FirElement) {
-            when (element) {
-              is FirPropertyAccessExpression ->
-                  (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol?.let {
-                    read += it
-                  }
-              is FirThisReceiverExpression ->
-                  element.calleeReference.boundSymbol?.let { read += it }
-              else -> {}
-            }
-            element.acceptChildren(this)
-          }
-        }
+    val visitor = parameterReadsVisitor(read)
     function.body?.accept(visitor)
     function.valueParameters.forEach { it.defaultValue?.accept(visitor) }
     return read
   }
+
+  /**
+   * The parameters [constructor]'s code reads: its delegated constructor call, its body, its
+   * parameters' default values and, for the primary constructor, the class's property initializers
+   * and initializer blocks, which the backend compiles into it. The property that a `val` or `var`
+   * parameter declares only stores the parameter, which binds nothing. Null when the frontend
+   * emptied an initializer block, or a property initializer, of the class before inference ran
+   * (`NonAbiBodySkipping`): the code it removed may read any of them.
+   */
+  private fun constructorReads(constructor: FirConstructor): Set<FirBasedSymbol<*>>? {
+    val read = HashSet<FirBasedSymbol<*>>()
+    val visitor = parameterReadsVisitor(read)
+    constructor.delegatedConstructor?.accept(visitor)
+    constructor.body?.accept(visitor)
+    constructor.valueParameters.forEach { it.defaultValue?.accept(visitor) }
+    if (constructor.isPrimary) {
+      val klass = constructor.symbol.resolvedReturnType.toRegularClassSymbol(session)?.fir
+      for (declaration in klass?.declarations.orEmpty()) {
+        when (declaration) {
+          is FirProperty ->
+              if (declaration.source?.kind != KtFakeSourceElementKind.PropertyFromParameter) {
+                val initializer = declaration.initializer
+                // Source gives a property initializer as an expression: a block is the frontend's.
+                if (initializer is FirBlock) return null
+                initializer?.accept(visitor)
+                declaration.delegate?.accept(visitor)
+              }
+          is FirAnonymousInitializer -> {
+            val body = declaration.body
+            // An initializer block from source has its source; the emptied one has none.
+            if (body != null && body.source == null) return null
+            body?.accept(visitor)
+          }
+          else -> {}
+        }
+      }
+    }
+    return read
+  }
+
+  /** Adds to [read] each parameter, or `this` receiver, that the code it visits reads. */
+  private fun parameterReadsVisitor(read: MutableSet<FirBasedSymbol<*>>): FirVisitorVoid =
+      object : FirVisitorVoid() {
+        override fun visitElement(element: FirElement) {
+          when (element) {
+            is FirPropertyAccessExpression ->
+                (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol?.let {
+                  read += it
+                }
+            is FirThisReceiverExpression -> element.calleeReference.boundSymbol?.let { read += it }
+            else -> {}
+          }
+          element.acceptChildren(this)
+        }
+      }
 
   /** Whether a composable-lambda position of [type] declares its applier, on its type or SAM. */
   private fun declaresApplier(type: ConeKotlinType): Boolean {

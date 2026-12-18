@@ -16,6 +16,7 @@ mod mem;
 mod net;
 mod primitive;
 mod sync;
+mod thread;
 mod time;
 mod tuple;
 mod unsorted;

@@ -24,6 +24,7 @@ use starlark::values::tuple::StarlarkTuple;
 use starlark::values::typing::TypeCompiled;
 use starlark::values::typing::TypeType;
 
+use crate::artifact_metadata::StarlarkArtifactMetadata;
 use crate::attrs::DynamicAttrType;
 
 /// Attribute type for dynamic actions. Created from `dynattrs` module.
@@ -72,6 +73,21 @@ fn struct_dynattrs(globals: &mut GlobalsBuilder) {
             heap,
             StarlarkDynamicAttrType {
                 ty: DynamicAttrType::ArtifactValue,
+            },
+        ))
+    }
+
+    /// Accepts an `Artifact` and passes its `ArtifactMetadata` to the callback.
+    /// Buck builds the input but does not request its contents on disk or
+    /// upload it to a remote cache for this attribute. Use `artifact_value()`
+    /// when the callback needs to read the file. Symlink inputs are unsupported.
+    fn artifact_metadata<'v>(
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkDynamicAttrType<'v>>> {
+        Ok(ValueOf::alloc(
+            heap,
+            StarlarkDynamicAttrType {
+                ty: DynamicAttrType::ArtifactMetadata,
             },
         ))
     }
@@ -171,5 +187,6 @@ fn struct_dynattrs(globals: &mut GlobalsBuilder) {
 }
 
 pub fn register_dynamic_attrs(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<StarlarkArtifactMetadata>();
     globals.namespace("dynattrs", struct_dynattrs);
 }

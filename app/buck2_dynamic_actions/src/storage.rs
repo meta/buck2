@@ -213,7 +213,7 @@ impl<'fv> FrozenDynamicLambdaParamsStorage<'fv> for FrozenDynamicLambdaParamsSto
             .with_internal_error(|| format!("missing lambda `{key}`"))?
             .static_fields();
         Ok(DynamicLambdaInputs {
-            artifacts: fields.artifact_values().to_vec(),
+            artifacts: fields.artifact_inputs().all().map(Dupe::dupe).collect(),
             value_lambdas: fields
                 .dynamic_values()
                 .iter()

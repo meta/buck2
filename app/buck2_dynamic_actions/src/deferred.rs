@@ -84,6 +84,7 @@ use starlark::values::dict::StarlarkDict;
 use starlark::values::list::AllocList;
 use starlark::values::tuple::AllocTuple;
 
+use crate::artifact_metadata::StarlarkArtifactMetadata;
 use crate::attrs::DynamicAttrValue;
 use crate::attrs::DynamicAttrValues;
 use crate::bxl::eval_bxl_for_dynamic_output;
@@ -373,7 +374,7 @@ pub async fn prepare_and_execute_lambda(
     // materialize any of them. However that is how we execute *all* local actions so in
     // the grand scheme of things that's probably not a huge deal.
     let all_artifact_group_values =
-        ensure_artifacts_built(lambda.value().static_fields().artifact_values(), ctx).await?;
+        ensure_artifacts_built(lambda.value().static_fields().artifact_inputs().all(), ctx).await?;
     let ensured_artifacts: BuckMutInsertionMap<_, _> = all_artifact_group_values
         .iter()
         .flat_map(|x| x.iter())
@@ -389,6 +390,8 @@ pub async fn prepare_and_execute_lambda(
             dynamic_inputs_bytes,
         },
         async move {
+            let fields = lambda.value().static_fields();
+            let to_materialize = fields.artifact_inputs().to_materialize();
             waiting_data.start_waiting_category_now(WaitingCategory::MaterializingInputs);
             let ((input_artifacts_materialized, inputs_lease), resolved_dynamic_values) =
                 span_async_simple(
@@ -396,14 +399,10 @@ pub async fn prepare_and_execute_lambda(
                         stage: Some(buck2_data::MaterializedArtifacts {}.into()),
                     },
                     ctx.try_compute2(
-                        async |ctx| materialize_inputs(&ensured_artifacts, ctx).await,
                         async |ctx| {
-                            resolve_dynamic_values(
-                                lambda.value().static_fields().dynamic_values(),
-                                ctx,
-                            )
-                            .await
+                            materialize_inputs(to_materialize, &ensured_artifacts, ctx).await
                         },
+                        async |ctx| resolve_dynamic_values(fields.dynamic_values(), ctx).await,
                     ),
                     buck2_data::DeferredPreparationStageEnd {},
                 )
@@ -442,39 +441,42 @@ pub async fn prepare_and_execute_lambda(
     .await
 }
 
-async fn ensure_artifacts_built(
-    materialized_artifacts: &[Artifact],
+async fn ensure_artifacts_built<'a>(
+    inputs: impl ExactSizeIterator<Item = &'a Artifact>,
     ctx: &mut DiceComputations<'_>,
 ) -> buck2_error::Result<Vec<ArtifactGroupValues>> {
-    if materialized_artifacts.is_empty() {
+    if inputs.len() == 0 {
         return Ok(Vec::new());
     }
 
-    ctx.try_compute_join(materialized_artifacts, async |ctx, artifact| {
+    ctx.try_compute_join(inputs, async |ctx, artifact| {
         ctx.ensure_artifact_group(&ArtifactGroup::Artifact(artifact.dupe()))
             .await
     })
     .await
 }
 
-/// Marker to indicate artifacts we pass to dynamic actions are materialized.
-/// To not forget to materialize after refactoring.
+/// Covers only the inputs exposed as readable `ArtifactValue`s.
 #[derive(Copy, Clone, Dupe)]
 pub struct InputArtifactsMaterialized(());
 
 async fn materialize_inputs(
+    to_materialize: &[Artifact],
     ensured_artifacts: &BuckMutInsertionMap<&Artifact, &ArtifactValue>,
     ctx: &mut DiceComputations<'_>,
 ) -> buck2_error::Result<(InputArtifactsMaterialized, ReadLease)> {
-    if ensured_artifacts.is_empty() {
+    if to_materialize.is_empty() {
         return Ok((InputArtifactsMaterialized(()), ReadLease::empty()));
     }
 
     let artifact_fs = ctx.get_artifact_fs().await?;
 
-    let mut artifacts = Vec::with_capacity(ensured_artifacts.len());
+    let mut artifacts = Vec::with_capacity(to_materialize.len());
 
-    for (artifact, artifact_value) in ensured_artifacts {
+    for artifact in to_materialize {
+        let artifact_value = ensured_artifacts
+            .get(artifact)
+            .internal_error("Missing dynamic input")?;
         let path = artifact.resolve_path(
             artifact_fs,
             if artifact.path_resolution_requires_artifact_value() {
@@ -666,6 +668,15 @@ fn new_attr_value<'v>(
                     path.to_owned(),
                     artifact_fs.fs().dupe(),
                 ))
+                .to_value())
+        }
+        DynamicAttrValue::ArtifactMetadata(artifact) => {
+            let value = ensured_artifacts
+                .get(artifact)
+                .internal_error("Missing dynamic metadata input")?;
+            Ok(env
+                .heap()
+                .alloc(StarlarkArtifactMetadata::new(artifact, value)?)
                 .to_value())
         }
         DynamicAttrValue::DynamicValue(v) => {

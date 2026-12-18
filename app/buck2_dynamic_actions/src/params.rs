@@ -15,6 +15,8 @@ use buck2_build_api::interpreter::rule_defs::artifact::starlark_output_artifact:
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_output_artifact::StarlarkOutputArtifact;
 use buck2_build_api::interpreter::rule_defs::plugins::AnalysisPlugins;
 use buck2_core::execution_types::execution::ExecutionPlatformResolution;
+use buck2_hash::BuckMutInsertionSet;
+use buck2_util::exact_size_iter::IterExactSize;
 use derive_more::Deref;
 use embed::embed;
 use pagable::PagableDeserialize;
@@ -39,12 +41,62 @@ use starlark::values::typing::StarlarkCallable;
 use crate::attrs::DynamicAttrValues;
 use crate::dynamic_actions_callable::FrozenStarlarkDynamicActionsCallable;
 
+/// Both sets are build dependencies, but only the inputs passed as
+/// `ArtifactValue` need a materialization request and a read lease.
+#[embed(derive(Debug, Clone, Allocative))]
+pub struct DynamicArtifactInputs {
+    values: [Artifact],
+    metadata_only: [Artifact],
+}
+
+impl DynamicArtifactInputs {
+    pub fn all(&self) -> impl ExactSizeIterator<Item = &Artifact> {
+        let values = self.values();
+        let metadata = self.metadata_only();
+        values
+            .iter()
+            .chain(metadata)
+            .with_exact_size(values.len() + metadata.len())
+    }
+
+    pub fn to_materialize(&self) -> &[Artifact] {
+        self.values()
+    }
+}
+
+pub type ArtifactInputsBuilder = DynamicArtifactInputsBuilder<Vec<Artifact>, Vec<Artifact>>;
+
+impl ArtifactInputsBuilder {
+    pub fn values_only(values: Vec<Artifact>) -> Self {
+        Self {
+            values,
+            metadata_only: Vec::new(),
+        }
+    }
+
+    pub(crate) fn from_attrs(
+        values: BuckMutInsertionSet<Artifact>,
+        metadata: BuckMutInsertionSet<Artifact>,
+    ) -> Self {
+        // A callback may ask for both views, in either order. Its arguments
+        // still refer to the same built value after deduplication.
+        let metadata_only = metadata
+            .into_iter()
+            .filter(|a| !values.contains(a))
+            .collect();
+        Self {
+            values: values.into_iter().collect(),
+            metadata_only,
+        }
+    }
+}
+
 /// What a dynamic lambda depends on besides starlark values. Lives inside the lambda's
 /// parameters' allocation, before and after freezing.
 #[embed(derive(Debug, Clone, Allocative))]
 pub struct DynamicLambdaStaticFields {
-    /// Input artifacts required to be materialized by the lambda.
-    pub artifact_values: [Artifact],
+    #[embed]
+    pub artifact_inputs: DynamicArtifactInputs,
     /// Dynamic values I depend on.
     pub dynamic_values: [DynamicValue],
     /// Execution platform inherited from the owner to use for actions
@@ -53,7 +105,10 @@ pub struct DynamicLambdaStaticFields {
 
 impl StarlarkSerialize for DynamicLambdaStaticFields {
     fn starlark_serialize(&self, ctx: &mut dyn StarlarkSerializeContext) -> starlark::Result<()> {
-        self.artifact_values().starlark_serialize(ctx)?;
+        self.artifact_inputs().values().starlark_serialize(ctx)?;
+        self.artifact_inputs()
+            .metadata_only()
+            .starlark_serialize(ctx)?;
         self.dynamic_values().starlark_serialize(ctx)?;
         self.execution_platform.pagable_serialize(ctx.pagable())?;
         Ok(())
@@ -64,10 +119,17 @@ impl StarlarkSerialize for DynamicLambdaStaticFields {
 fn deserialize_static_fields<'fv>(
     ctx: &mut dyn StarlarkDeserializeContext<'_, 'fv>,
 ) -> starlark::Result<
-    DynamicLambdaStaticFieldsBuilder<Vec<Artifact>, Vec<DynamicValue>, ExecutionPlatformResolution>,
+    DynamicLambdaStaticFieldsBuilder<
+        ArtifactInputsBuilder,
+        Vec<DynamicValue>,
+        ExecutionPlatformResolution,
+    >,
 > {
     Ok(DynamicLambdaStaticFieldsBuilder {
-        artifact_values: Vec::<Artifact>::starlark_deserialize(ctx)?,
+        artifact_inputs: ArtifactInputsBuilder {
+            values: Vec::<Artifact>::starlark_deserialize(ctx)?,
+            metadata_only: Vec::<Artifact>::starlark_deserialize(ctx)?,
+        },
         dynamic_values: Vec::<DynamicValue>::starlark_deserialize(ctx)?,
         execution_platform: ExecutionPlatformResolution::pagable_deserialize(ctx.pagable())?,
     })

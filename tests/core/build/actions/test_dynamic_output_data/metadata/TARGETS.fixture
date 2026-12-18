@@ -1,0 +1,7 @@
+tree(name = "tree")
+
+manifest(name = "manifest", tree = ":tree", source = "input.txt")
+
+manifest(name = "mixed", tree = ":tree", source = "input.txt", mixed = True)
+
+manifest(name = "symlink", tree = ":tree", source = "input.txt", symlink = True)

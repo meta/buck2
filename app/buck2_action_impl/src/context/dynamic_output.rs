@@ -21,6 +21,7 @@ use buck2_dynamic_actions::dynamic_actions::StarlarkDynamicActions;
 use buck2_dynamic_actions::dynamic_actions::StarlarkDynamicActionsData;
 use buck2_dynamic_actions::dynamic_value::StarlarkDynamicValue;
 use buck2_dynamic_actions::output_binder::DynamicActionsOutputArtifactBinder;
+use buck2_dynamic_actions::params::ArtifactInputsBuilder;
 use buck2_dynamic_actions::params::DynamicLambdaParams;
 use buck2_dynamic_actions::params::DynamicLambdaParamsDataBuilder;
 use buck2_dynamic_actions::params::DynamicLambdaStaticFieldsBuilder;
@@ -177,7 +178,7 @@ pub(crate) static DYNAMIC_OUTPUT_METHODS: MemberTable<AnalysisActions> = {
             attr_values: None,
             outputs,
             static_fields: DynamicLambdaStaticFieldsBuilder {
-                artifact_values,
+                artifact_inputs: ArtifactInputsBuilder::values_only(artifact_values),
                 dynamic_values: MiniBoxSlice::new(),
                 execution_platform,
             },
@@ -281,7 +282,7 @@ pub(crate) static DYNAMIC_OUTPUT_METHODS: MemberTable<AnalysisActions> = {
         attr_values.bind(&key)?;
 
         let outputs = attr_values.outputs()?;
-        let artifact_values = attr_values.artifact_values();
+        let artifact_inputs = attr_values.artifact_inputs();
         let dynamic_values = attr_values.dynamic_values();
 
         // Registration
@@ -292,7 +293,7 @@ pub(crate) static DYNAMIC_OUTPUT_METHODS: MemberTable<AnalysisActions> = {
             attr_values: Some((attr_values, callable)),
             outputs,
             static_fields: DynamicLambdaStaticFieldsBuilder {
-                artifact_values,
+                artifact_inputs,
                 dynamic_values,
                 execution_platform,
             },

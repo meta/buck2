@@ -39,8 +39,10 @@ use starlark::values::list::StarlarkList;
 use starlark::values::tuple::StarlarkTuple;
 use starlark::values::typing::TypeCompiled;
 
+use crate::artifact_metadata::StarlarkArtifactMetadata;
 use crate::dynamic_value::StarlarkDynamicValue;
 use crate::output_binder::DynamicActionsOutputArtifactBinder;
+use crate::params::ArtifactInputsBuilder;
 use crate::resolved_dynamic_value::StarlarkResolvedDynamicValue;
 
 #[derive(
@@ -59,6 +61,8 @@ pub enum DynamicAttrType<'v> {
     /// Take `Artifact`, provide `ArtifactValue`.
     #[display("dynattrs.artifact_value()")]
     ArtifactValue,
+    #[display("dynattrs.artifact_metadata()")]
+    ArtifactMetadata,
     /// Take `DynamicValue`, provide `ResolvedDynamicValue`.
     #[display("dynattrs.dynamic_value()")]
     DynamicValue,
@@ -87,6 +91,7 @@ pub enum DynamicAttrType<'v> {
 pub enum DynamicAttrValue<'v> {
     Output(ValueOf<'v, StarlarkOutputArtifactView<'v>>),
     ArtifactValue(Artifact),
+    ArtifactMetadata(Artifact),
     DynamicValue(DynamicValue),
     Value(Value<'v>),
     List(MiniBoxSlice<DynamicAttrValue<'v>>),
@@ -119,6 +124,7 @@ impl<'v> Freeze<'v> for DynamicAttrValue<'v> {
                 Ok(DynamicAttrValue::Output(Freeze::freeze(o, freezer)?))
             }
             DynamicAttrValue::ArtifactValue(a) => Ok(DynamicAttrValue::ArtifactValue(a)),
+            DynamicAttrValue::ArtifactMetadata(a) => Ok(DynamicAttrValue::ArtifactMetadata(a)),
             DynamicAttrValue::DynamicValue(d) => Ok(DynamicAttrValue::DynamicValue(d)),
             DynamicAttrValue::Value(v) => Ok(DynamicAttrValue::Value(Freeze::freeze(v, freezer)?)),
             DynamicAttrValue::List(l) => Ok(DynamicAttrValue::List(l.freeze(freezer)?)),
@@ -141,6 +147,7 @@ impl<'v> DynamicAttrValue<'v> {
         match self {
             DynamicAttrValue::Output(_)
             | DynamicAttrValue::ArtifactValue(_)
+            | DynamicAttrValue::ArtifactMetadata(_)
             | DynamicAttrValue::DynamicValue(_)
             | DynamicAttrValue::Value(_) => {}
             DynamicAttrValue::List(xs) => {
@@ -175,6 +182,7 @@ impl<'v> DynamicAttrValue<'v> {
                 Ok(())
             }
             DynamicAttrValue::ArtifactValue(_)
+            | DynamicAttrValue::ArtifactMetadata(_)
             | DynamicAttrValue::DynamicValue(_)
             | DynamicAttrValue::Value(_) => Ok(()),
             DynamicAttrValue::List(xs) | DynamicAttrValue::Tuple(xs) => {
@@ -234,14 +242,19 @@ impl<'v> DynamicAttrValues<'v> {
         }
     }
 
-    pub fn artifact_values(&self) -> MiniBoxSlice<Artifact> {
-        let mut artifact_values = BuckMutInsertionSet::default();
-        self.for_each_node(&mut |value| {
-            if let DynamicAttrValue::ArtifactValue(artifact) = value {
-                artifact_values.insert(artifact.dupe());
+    pub fn artifact_inputs(&self) -> ArtifactInputsBuilder {
+        let mut values = BuckMutInsertionSet::default();
+        let mut metadata = BuckMutInsertionSet::default();
+        self.for_each_node(&mut |value| match value {
+            DynamicAttrValue::ArtifactValue(a) => {
+                values.insert(a.dupe());
             }
+            DynamicAttrValue::ArtifactMetadata(a) => {
+                metadata.insert(a.dupe());
+            }
+            _ => {}
         });
-        artifact_values.into_iter().collect()
+        ArtifactInputsBuilder::from_attrs(values, metadata)
     }
 
     pub fn dynamic_values(&self) -> MiniBoxSlice<DynamicValue> {
@@ -268,6 +281,7 @@ impl<'v> DynamicAttrType<'v> {
         match self {
             DynamicAttrType::Output => StarlarkOutputArtifactView::starlark_type_repr(),
             DynamicAttrType::ArtifactValue => StarlarkArtifactValue::starlark_type_repr(),
+            DynamicAttrType::ArtifactMetadata => StarlarkArtifactMetadata::starlark_type_repr(),
             DynamicAttrType::DynamicValue => StarlarkResolvedDynamicValue::starlark_type_repr(),
             DynamicAttrType::Value(ty) => ty.as_ty().dupe(),
             DynamicAttrType::List(item_ty) => Ty::list(item_ty.impl_param_ty()),
@@ -286,7 +300,9 @@ impl<'v> DynamicAttrType<'v> {
     pub fn callable_param_ty(&self) -> Ty {
         match self {
             DynamicAttrType::Output => StarlarkOutputArtifactView::starlark_type_repr(),
-            DynamicAttrType::ArtifactValue => StarlarkArtifactView::starlark_type_repr(),
+            DynamicAttrType::ArtifactValue | DynamicAttrType::ArtifactMetadata => {
+                StarlarkArtifactView::starlark_type_repr()
+            }
             DynamicAttrType::DynamicValue => StarlarkDynamicValue::starlark_type_repr(),
             DynamicAttrType::Value(ty) => ty.as_ty().dupe(),
             DynamicAttrType::List(item_ty) => Ty::list(item_ty.callable_param_ty()),
@@ -311,6 +327,12 @@ impl<'v> DynamicAttrType<'v> {
             DynamicAttrType::ArtifactValue => {
                 let artifact = StarlarkArtifactView::unpack_value_err(value)?;
                 Ok(DynamicAttrValue::ArtifactValue(
+                    artifact.non_promise_artifact()?,
+                ))
+            }
+            DynamicAttrType::ArtifactMetadata => {
+                let artifact = StarlarkArtifactView::unpack_value_err(value)?;
+                Ok(DynamicAttrValue::ArtifactMetadata(
                     artifact.non_promise_artifact()?,
                 ))
             }

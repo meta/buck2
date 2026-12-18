@@ -48,6 +48,70 @@ async fn test_dynamic_output_new(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[buck_test(data_dir = "metadata")]
+async fn test_dynamic_metadata(buck: &Buck) -> anyhow::Result<()> {
+    let result = buck.build(&["//:tree", "--materializations=none"]).await?;
+    let tree = result.build_report()?.output_for_target("//:tree")?;
+    assert!(!tree.exists());
+
+    let mut previous_digest = None;
+    for content in ["alpha\n", "bravo\n"] {
+        std::fs::write(buck.cwd().join("input.txt"), content)?;
+        let result = buck.build(&["//:manifest"]).await?;
+        let manifest = result.build_report()?.output_for_target("//:manifest")?;
+        let data: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
+        assert!(!tree.exists(), "requesting metadata materialized the tree");
+        assert_eq!(data["tree"]["kind"], "directory");
+        assert_eq!(data["tree"]["exec"], serde_json::Value::Null);
+        assert_eq!(data["tool"]["kind"], "file");
+        assert_eq!(data["tool"]["exec"], true);
+        assert_eq!(data["tool"]["size"], 5);
+        assert_eq!(data["source"]["size"], content.len());
+        assert_eq!(data["source"]["exec"], false);
+        for entry in ["tree", "tool", "source"] {
+            let m = &data[entry];
+            assert_eq!(
+                m["digest"],
+                format!("{}:{}", m["hash"].as_str().unwrap(), m["size"])
+            );
+        }
+        // A same-size edit must invalidate the lambda even though its input path is unchanged.
+        let digest = &data["source"]["digest"];
+        assert_ne!(previous_digest.as_ref(), Some(digest));
+        previous_digest = Some(digest.clone());
+    }
+    buck.build(&["//:tree"]).await?;
+    assert_eq!(std::fs::read_to_string(tree.join("bin/tool"))?, "hello");
+    Ok(())
+}
+
+#[buck_test(data_dir = "metadata")]
+async fn test_mixed_dynamic_inputs_after_eviction(buck: &Buck) -> anyhow::Result<()> {
+    let result = buck.build(&["//:tree", "--materializations=none"]).await?;
+    let tree = result.build_report()?.output_for_target("//:tree")?;
+    buck.build(&["//:mixed"]).await?;
+    buck.debug(&["hydration", "evict"]).await?;
+
+    // A metadata-only edit must rerun the callback with both views of the
+    // config still available, without requesting the unrelated tree on disk.
+    std::fs::write(buck.cwd().join("input.txt"), "changed")?;
+    let result = buck.build(&["//:mixed"]).await?;
+    let manifest = result.build_report()?.output_for_target("//:mixed")?;
+    let data: serde_json::Value = serde_json::from_slice(&std::fs::read(manifest)?)?;
+    assert_eq!(data["source"]["size"], 7);
+    assert_eq!(data["config"]["size"], 6);
+    assert!(!tree.exists());
+    Ok(())
+}
+
+#[buck_test(data_dir = "metadata", skip_for_os = ["windows"])]
+async fn test_dynamic_metadata_symlink(buck: &Buck) {
+    buck.build(&["//:symlink"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("Expected a file or directory for .*artifact_metadata.*got symlink");
+}
+
 #[buck_test(data_dir = "empty_dynamic_list")]
 async fn test_empty_dynamic_list(buck: &Buck) -> anyhow::Result<()> {
     buck.build(&["root//:empty_test"]).await?;

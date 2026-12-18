@@ -13,6 +13,7 @@
 
 use std::sync::Once;
 
+mod artifact_metadata;
 pub mod attrs;
 pub mod attrs_starlark;
 pub mod bxl;

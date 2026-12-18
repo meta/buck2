@@ -6,8 +6,10 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-def _basic_f_impl(bxl_ctx: bxl.Context, src: ArtifactValue, out: OutputArtifact):
+def _basic_f_impl(bxl_ctx: bxl.Context, src: ArtifactValue, metadata: ArtifactMetadata, out: OutputArtifact):
     src = src.read_string()
+    if metadata.size != len(src) or metadata.kind != "file":
+        fail("Metadata disagrees with the readable input", metadata)
     if src != "foo":
         fail("Expect input 'foo' but got '{}'".format(src))
     bxl_actions = bxl_ctx.bxl_actions().actions
@@ -17,6 +19,7 @@ def _basic_f_impl(bxl_ctx: bxl.Context, src: ArtifactValue, out: OutputArtifact)
 _basic_f = bxl.dynamic_actions(
     impl = _basic_f_impl,
     attrs = {
+        "metadata": dynattrs.artifact_metadata(),
         "out": dynattrs.output(),
         "src": dynattrs.artifact_value(),
     },
@@ -29,6 +32,7 @@ def _basic(ctx):
 
     bxl_actions.dynamic_output_new(
         _basic_f(
+            metadata = input,
             src = input,
             out = output.as_output(),
         )

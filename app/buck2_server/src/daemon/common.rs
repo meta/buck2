@@ -45,6 +45,7 @@ use buck2_execute::execute::request::ExecutorPreference;
 use buck2_execute::execute::write_action_cache::WriteActionCache;
 use buck2_execute::knobs::ExecutorGlobalKnobs;
 use buck2_execute::materialize::materializer::Materializer;
+use buck2_execute::re::invocation_re_settings::resolve_unspecified_use_case;
 use buck2_execute::re::manager::ManagedRemoteExecutionClient;
 use buck2_execute::re::manager::ReConnectionHandle;
 use buck2_execute::re::output_trees_download_config::OutputTreesDownloadConfig;
@@ -96,6 +97,7 @@ pub struct CommandExecutorFactory {
     fallback_tracker: Arc<FallbackTracker>,
     re_use_case_override: Option<RemoteExecutorUseCase>,
     re_budget_entity_override: Option<Arc<str>>,
+    re_use_case_when_unspecified: RemoteExecutorUseCase,
     /// What every executor handed out attributes its materializer-side CAS traffic to, whatever
     /// use case its RE work runs under: reading happens for the command, on the machine running
     /// it, while the RE request and the uploads that feed it belong to the action's executor
@@ -128,6 +130,7 @@ impl CommandExecutorFactory {
         materialize_failed_outputs: bool,
         re_use_case_override: Option<RemoteExecutorUseCase>,
         re_budget_entity_override: Option<Arc<str>>,
+        re_use_case_when_unspecified: RemoteExecutorUseCase,
         invocation_re_use_case: RemoteExecutorUseCase,
         memory_tracker: Option<MemoryTrackerHandle>,
         incremental_db_state: Arc<IncrementalDbState>,
@@ -160,6 +163,7 @@ impl CommandExecutorFactory {
             fallback_tracker: Arc::new(FallbackTracker::new()),
             re_use_case_override,
             re_budget_entity_override,
+            re_use_case_when_unspecified,
             invocation_re_use_case,
             memory_tracker,
             incremental_db_state,
@@ -173,7 +177,10 @@ impl CommandExecutorFactory {
         &self,
         use_case: RemoteExecutorUseCase,
     ) -> ManagedRemoteExecutionClient {
-        let use_case = self.re_use_case_override.unwrap_or(use_case);
+        let use_case = resolve_unspecified_use_case(
+            self.re_use_case_override.unwrap_or(use_case),
+            self.re_use_case_when_unspecified,
+        );
         self.re_connection
             .get_client()
             .with_use_case(use_case)

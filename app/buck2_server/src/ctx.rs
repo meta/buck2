@@ -1242,8 +1242,9 @@ impl DiceCommandUpdater<'_, '_> {
             .daemon
             .re_client_manager
             .cas_configured();
+        let re_use_case_when_unspecified = RemoteExecutorUseCase::buck2_default();
         let invocation_re_settings = InvocationReSettings {
-            use_case: invocation_re_use_case(root_config)?,
+            use_case: invocation_re_use_case(root_config, re_use_case_when_unspecified)?,
             cas_configured,
             may_probe_cas: cas_configured
                 && self.execution_strategy != ExecutionStrategy::LocalOnly
@@ -1278,6 +1279,7 @@ impl DiceCommandUpdater<'_, '_> {
             self.materialize_failed_outputs,
             override_use_case,
             override_budget_entity,
+            re_use_case_when_unspecified,
             invocation_re_settings.use_case,
             self.cmd_ctx.base_context.daemon.memory_tracker.dupe(),
             self.cmd_ctx.base_context.repo().incremental_db_state.dupe(),

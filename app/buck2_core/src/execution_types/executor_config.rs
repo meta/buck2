@@ -322,6 +322,14 @@ impl RemoteExecutorUseCase {
             LazyLock::new(|| RemoteExecutorUseCase::new("buck2-default".to_owned()));
         *USE_CASE
     }
+
+    /// The "buck2-unspecified" use case: an execution platform's when nothing configured one. Each
+    /// command resolves it before talking to RE; RE never sees it.
+    pub fn buck2_unspecified() -> Self {
+        static USE_CASE: LazyLock<RemoteExecutorUseCase> =
+            LazyLock::new(|| RemoteExecutorUseCase::new("buck2-unspecified".to_owned()));
+        *USE_CASE
+    }
 }
 
 // The derived PartialEq (which uses pointer equality on the interned data) is still correct.

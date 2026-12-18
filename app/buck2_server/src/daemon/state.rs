@@ -980,7 +980,10 @@ impl TenantState {
             persisted_dep_file_cache,
             dep_file_cache,
             paranoid,
-            re_use_case: invocation_re_use_case(root_config)?,
+            re_use_case: invocation_re_use_case(
+                root_config,
+                RemoteExecutorUseCase::buck2_default(),
+            )?,
             blocking_executor,
             buckconfig_metadata: parse_buckconfig_metadata(root_config),
             tags,

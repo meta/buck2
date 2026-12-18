@@ -53,19 +53,33 @@ pub struct InvocationReSettings {
     pub may_probe_cas: bool,
 }
 
-/// The invocation's own RE use case as configured: [`RE_USE_CASE_OVERRIDE_KEY`] if set, else
-/// [`DEFAULT_RE_USE_CASE_KEY`], else buck2's default.
+/// `use_case`, with `buck2-unspecified` replaced by `when_unspecified`.
+pub fn resolve_unspecified_use_case(
+    use_case: RemoteExecutorUseCase,
+    when_unspecified: RemoteExecutorUseCase,
+) -> RemoteExecutorUseCase {
+    if use_case == RemoteExecutorUseCase::buck2_unspecified() {
+        when_unspecified
+    } else {
+        use_case
+    }
+}
+
+/// The invocation's own RE use case: [`RE_USE_CASE_OVERRIDE_KEY`] if set, else
+/// [`DEFAULT_RE_USE_CASE_KEY`], else `when_unspecified`.
 pub fn invocation_re_use_case(
     mut config: impl LegacyBuckConfigView,
+    when_unspecified: RemoteExecutorUseCase,
 ) -> buck2_error::Result<RemoteExecutorUseCase> {
     let override_use_case: Option<RemoteExecutorUseCase> =
         config.parse(RE_USE_CASE_OVERRIDE_KEY)?;
-    Ok(match override_use_case {
+    let use_case = match override_use_case {
         Some(use_case) => use_case,
         None => config
             .parse(DEFAULT_RE_USE_CASE_KEY)?
-            .unwrap_or_else(RemoteExecutorUseCase::buck2_default),
-    })
+            .unwrap_or_else(RemoteExecutorUseCase::buck2_unspecified),
+    };
+    Ok(resolve_unspecified_use_case(use_case, when_unspecified))
 }
 
 pub trait SetInvocationReSettings {
@@ -88,5 +102,66 @@ impl HasInvocationReSettings for UserComputationData {
             .data
             .get::<InvocationReSettings>()
             .expect("InvocationReSettings should be set")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_buck2_unspecified_is_resolved() {
+        let resolved = RemoteExecutorUseCase::new("resolved".to_owned());
+        assert_eq!(
+            resolve_unspecified_use_case(RemoteExecutorUseCase::buck2_unspecified(), resolved),
+            resolved
+        );
+        for written in [
+            RemoteExecutorUseCase::buck2_default(),
+            RemoteExecutorUseCase::new("specialized".to_owned()),
+        ] {
+            assert_eq!(
+                resolve_unspecified_use_case(written, resolved),
+                written,
+                "a written use case is used as written"
+            );
+        }
+    }
+
+    #[test]
+    fn invocation_use_case_is_never_buck2_unspecified() -> buck2_error::Result<()> {
+        let resolved = RemoteExecutorUseCase::new("resolved".to_owned());
+        let specialized = RemoteExecutorUseCase::new("specialized".to_owned());
+        for (buckconfig, expected) in [
+            ("[unrelated]\nkey = value\n", resolved),
+            (
+                "[build]\ndefault_remote_execution_use_case = buck2-unspecified\n",
+                resolved,
+            ),
+            (
+                "[build]\ndefault_remote_execution_use_case = specialized\n",
+                specialized,
+            ),
+            (
+                "[buck2_re_client]\noverride_use_case = buck2-unspecified\n\
+                 [build]\ndefault_remote_execution_use_case = specialized\n",
+                resolved,
+            ),
+            (
+                "[buck2_re_client]\noverride_use_case = specialized\n",
+                specialized,
+            ),
+        ] {
+            let config = buck2_common::legacy_configs::configs::testing::parse(
+                &[("config", buckconfig)],
+                "config",
+            )?;
+            assert_eq!(
+                invocation_re_use_case(&config, resolved)?,
+                expected,
+                "{buckconfig}"
+            );
+        }
+        Ok(())
     }
 }

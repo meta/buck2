@@ -48,6 +48,7 @@ use crate::key_index::AccessCutoff;
 use crate::key_index::DiceKeyIndex;
 use crate::metrics::EvictedValues;
 use crate::metrics::Metrics;
+use crate::storage::DropPermit;
 use crate::storage::EvictionPolicy;
 use crate::storage::PagingSetup;
 use crate::storage::ReallocationScope;
@@ -375,15 +376,18 @@ impl CoreStateHandle {
 
     /// Record the rows of values that still match the serialized page-out snapshot, evicting
     /// those never paged out before. Fire-and-forget; any subsequent state requests are
-    /// guaranteed to see the result because state requests are processed FIFO.
+    /// guaranteed to see the result because state requests are processed FIFO. The values it
+    /// evicts are dropped under `drop_permit`.
     pub(crate) fn commit_page_out(
         &self,
         keys: Vec<(DiceKey, PageOutResult)>,
         eviction_policy: EvictionPolicy,
+        drop_permit: DropPermit,
     ) {
         self.request(StateRequest::CommitPageOut {
             keys,
             eviction_policy,
+            drop_permit,
         })
     }
 
@@ -406,17 +410,19 @@ impl CoreStateHandle {
 
     /// Evict values backed no later than `residency_cutoff`, protecting keys demanded since
     /// `access_cutoff` when present. Returns the resident graph values evicted, including
-    /// multiple retained revisions of a key.
+    /// multiple retained revisions of a key. They are dropped under `drop_permit`.
     pub(crate) fn evict_backed_batch(
         &self,
         keys: Vec<DiceKey>,
         residency_cutoff: u64,
         access_cutoff: Option<AccessCutoff>,
+        drop_permit: DropPermit,
     ) -> impl Future<Output = EvictedValues> + use<> {
         self.call(move |resp| StateRequest::EvictBacked {
             keys,
             residency_cutoff,
             access_cutoff,
+            drop_permit,
             resp,
         })
     }
@@ -438,7 +444,8 @@ impl CoreStateHandle {
     }
 
     /// Mark nodes that page-out could not serialize so they are not offered as
-    /// candidates again. Fire-and-forget (FIFO, as with `commit_page_out`).
+    /// candidates again. Fire-and-forget; any subsequent state requests are guaranteed to see
+    /// the marks because state requests are processed FIFO.
     pub(crate) fn mark_non_pageable(&self, keys: Vec<(DiceKey, DiceValidValue)>) {
         self.request(StateRequest::MarkNonPageable { keys })
     }
@@ -487,6 +494,18 @@ impl Allocative for CoreStateHandle {
 }
 
 impl Dupe for CoreStateHandle {}
+
+#[cfg(test)]
+impl CoreStateHandle {
+    /// Holds the actor until the guard returned is dropped: requests sent meanwhile stay
+    /// queued.
+    pub(crate) fn hold_actor(&self) -> impl Drop + use<> {
+        let (state, release) =
+            self.call_blocking(|resp| StateRequest::MakeAvailableForAllocative { resp });
+        drop(state);
+        release
+    }
+}
 
 /// Start processing state
 pub(crate) fn init_state(paging: Option<PagingSetup>) -> CoreStateHandle {
@@ -668,19 +687,21 @@ pub(super) enum StateRequest {
     KeysToPageOut {
         resp: Responder<Vec<(DiceKey, DiceValidValue)>>,
     },
-    /// Record the rows of unchanged page-out snapshots, dropping the in-memory values of those
+    /// Record the rows of unchanged page-out snapshots, evicting the in-memory values of those
     /// never paged out before.
     CommitPageOut {
         keys: Vec<(DiceKey, PageOutResult)>,
         eviction_policy: EvictionPolicy,
+        drop_permit: DropPermit,
     },
     /// The keys with a backed value now, and the residency cutoff of that moment.
     BackedSnapshot { resp: Responder<BackedSnapshot> },
-    /// Drop the values of `keys` backed no later than `residency_cutoff`, leaving their rows.
+    /// Evict the values of `keys` backed no later than `residency_cutoff`, leaving their rows.
     EvictBacked {
         keys: Vec<DiceKey>,
         residency_cutoff: u64,
         access_cutoff: Option<AccessCutoff>,
+        drop_permit: DropPermit,
         resp: Responder<EvictedValues>,
     },
     /// Move the dep lists of the keys certified over a new one since the last such request,

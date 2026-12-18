@@ -199,8 +199,10 @@ impl StateProcessor {
             StateRequest::CommitPageOut {
                 keys,
                 eviction_policy,
+                drop_permit,
             } => {
-                self.state.commit_page_out(keys, eviction_policy);
+                self.state
+                    .commit_page_out(keys, eviction_policy, drop_permit);
             }
             StateRequest::BackedSnapshot { resp } => {
                 resp.send(self.state.backed_snapshot(), replies);
@@ -209,11 +211,16 @@ impl StateProcessor {
                 keys,
                 residency_cutoff,
                 access_cutoff,
+                drop_permit,
                 resp,
             } => {
                 resp.send(
-                    self.state
-                        .evict_backed(&keys, residency_cutoff, access_cutoff.as_ref()),
+                    self.state.evict_backed(
+                        &keys,
+                        residency_cutoff,
+                        access_cutoff.as_ref(),
+                        drop_permit,
+                    ),
                     replies,
                 );
             }

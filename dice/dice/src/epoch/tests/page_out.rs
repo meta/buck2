@@ -3051,7 +3051,12 @@ async fn lru_rechecks_access_after_snapshot_without_hydration() -> anyhow::Resul
     dice.wait_for_idle().await;
     assert_eq!(
         dice.state_handle
-            .evict_backed_batch(snapshot.keys, snapshot.cutoff, Some(base_access_cutoff),)
+            .evict_backed_batch(
+                snapshot.keys,
+                snapshot.cutoff,
+                Some(base_access_cutoff),
+                drop_permit(&dice).await,
+            )
             .await
             .values,
         1,
@@ -3142,7 +3147,12 @@ async fn lru_projection_use_protects_a_previously_obtained_base() -> anyhow::Res
     assert_eq!(ctx.projection(&base, &TimesTenProjection)?, 10);
     assert_eq!(
         dice.state_handle
-            .evict_backed_batch(snapshot.keys, snapshot.cutoff, Some(base_access_cutoff),)
+            .evict_backed_batch(
+                snapshot.keys,
+                snapshot.cutoff,
+                Some(base_access_cutoff),
+                drop_permit(&dice).await,
+            )
             .await
             .values,
         3
@@ -3830,6 +3840,307 @@ impl ValueSerialize for ArcValueSerialize {
             "this test never pages the value back in",
         ))
     }
+}
+
+/// A permit for a request to `dice`'s state thread that evicts values.
+async fn drop_permit(dice: &Dice) -> crate::storage::DropPermit {
+    dice.pagable_storage
+        .as_ref()
+        .expect("the test set up storage")
+        .drop_permit()
+        .await
+}
+
+/// A value whose drop is observable: it reports the thread that dropped it.
+#[derive(Allocative, Clone, Dupe)]
+struct DroppableValue(Arc<DroppablePayload>);
+
+#[derive(Allocative)]
+struct DroppablePayload {
+    n: u64,
+    #[allocative(skip)]
+    dropped_on: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl Drop for DroppablePayload {
+    fn drop(&mut self) {
+        self.dropped_on
+            .lock()
+            .expect("drops lock")
+            .push(std::thread::current().name().map(str::to_owned));
+    }
+}
+
+#[derive(Allocative, Clone, Dupe, Debug, Display, PartialEq, Eq, Hash, Pagable)]
+#[pagable_typetag(DiceKeyDyn)]
+struct DroppableKey(u32);
+
+/// The names of the threads that dropped `DroppableKey`'s values.
+#[derive(Clone, Dupe, Default)]
+struct DroppedOn(Arc<Mutex<Vec<Option<String>>>>);
+
+#[async_trait]
+impl Key for DroppableKey {
+    type Value = DroppableValue;
+
+    async fn compute(
+        &self,
+        ctx: &mut DiceComputations,
+        _cancellations: &CancellationContext,
+    ) -> Self::Value {
+        let dropped_on = ctx
+            .per_transaction_data()
+            .data
+            .get::<DroppedOn>()
+            .map(|sink| sink.0.dupe())
+            .unwrap_or_default();
+        DroppableValue(Arc::new(DroppablePayload {
+            n: u64::from(self.0),
+            dropped_on,
+        }))
+    }
+
+    fn equality_behavior() -> EqualityBehavior<Self::Value> {
+        EqualityBehavior::Compare(|x, y| x.0.n == y.0.n)
+    }
+
+    fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+        DroppableValueSerialize
+    }
+}
+
+struct DroppableValueSerialize;
+
+impl ValueSerialize for DroppableValueSerialize {
+    type Value = DroppableValue;
+
+    fn pagable_serialize_value(
+        &self,
+        value: &Self::Value,
+        serializer: &mut dyn PagableSerializer,
+    ) -> Option<pagable::Result<()>> {
+        Some(value.0.n.pagable_serialize(serializer))
+    }
+
+    fn pagable_deserialize_value<'de, D: PagableDeserializer<'de> + ?Sized>(
+        &self,
+        deserializer: &mut D,
+    ) -> pagable::Result<Self::Value> {
+        Ok(DroppableValue(Arc::new(DroppablePayload {
+            n: u64::pagable_deserialize(deserializer)?,
+            dropped_on: Arc::default(),
+        })))
+    }
+}
+
+/// Page-out drops every value it evicts before it returns, and not on the state
+/// thread: the caller purges the allocator on the strength of the first, and the
+/// state thread would otherwise spend the page-out freeing memory.
+#[tokio::test]
+async fn evicted_values_are_dropped_off_the_state_thread_before_page_out_returns()
+-> anyhow::Result<()> {
+    let tmp = tempdir()?;
+    let storage = DiceStorage::open(tmp.path(), PagableStorageBackend::Sqlite)?;
+    let (dice, root) = make_dice(storage).await;
+    let dropped_on = DroppedOn::default();
+    let mut data = UserComputationData::new();
+    data.data.set(dropped_on.dupe());
+    let ctx = dice.updater_with_data(root, data).commit().await;
+    for i in 0..2500 {
+        ctx.compute(&DroppableKey(i)).await?;
+    }
+    drop(ctx);
+
+    dice.wait_for_idle().await;
+    dice.page_out().await?;
+
+    let (dropped, on_state_thread) = {
+        let dropped_on = dropped_on.0.lock().expect("drops lock");
+        let on_state_thread = dropped_on
+            .iter()
+            .filter(|thread| thread.as_deref() == Some("buck2-dice"))
+            .count();
+        (dropped_on.len(), on_state_thread)
+    };
+    assert_eq!(
+        dropped, 2500,
+        "every evicted value is dropped by the time page-out returns"
+    );
+    assert_eq!(
+        on_state_thread, 0,
+        "{on_state_thread} values were dropped on the state thread"
+    );
+
+    let ctx = dice.updater(root).commit().await;
+    assert_eq!(ctx.compute(&DroppableKey(7)).await?.0.n, 7);
+    Ok(())
+}
+
+/// An eviction asked for outside a Tokio runtime has no blocking pool to hand its values to,
+/// so the state thread drops them.
+#[test]
+fn an_eviction_outside_a_runtime_drops_its_values_on_the_state_thread() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let dropped_on = DroppedOn::default();
+    let dice = runtime.block_on(async {
+        let (dice, root) = make_dice_with(
+            DiceStorage::new(InMemoryPagableStorage::new().handle()),
+            PageOutPolicy::OncePerValue,
+            EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default),
+        )
+        .await;
+        let mut data = UserComputationData::new();
+        data.data.set(dropped_on.dupe());
+        let ctx = dice.updater_with_data(root, data).commit().await;
+        ctx.compute(&DroppableKey(1)).await?;
+        drop(ctx);
+        dice.wait_for_idle().await;
+        dice.page_out().await?;
+        anyhow::Ok(dice)
+    })?;
+
+    assert_eq!(futures::executor::block_on(dice.evict_backed()), 1);
+    assert_eq!(
+        *dropped_on.0.lock().expect("drops lock"),
+        [Some("buck2-dice".to_owned())]
+    );
+    Ok(())
+}
+
+/// Under the default policies a page-out drops nothing; it is the eviction under memory
+/// pressure, run while a command may be waiting on the state thread, that drops the backed
+/// values, and it too hands them off the state thread and returns once they are gone.
+#[tokio::test]
+async fn backed_values_are_dropped_off_the_state_thread_before_eviction_returns()
+-> anyhow::Result<()> {
+    let tmp = tempdir()?;
+    let storage = DiceStorage::open(tmp.path(), PagableStorageBackend::Sqlite)?;
+    let (dice, root) = make_dice_with(
+        storage,
+        PageOutPolicy::OncePerValue,
+        EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default),
+    )
+    .await;
+    let dropped_on = DroppedOn::default();
+    let mut data = UserComputationData::new();
+    data.data.set(dropped_on.dupe());
+    let ctx = dice.updater_with_data(root, data).commit().await;
+    for i in 0..2500 {
+        ctx.compute(&DroppableKey(i)).await?;
+    }
+    drop(ctx);
+
+    dice.wait_for_idle().await;
+    dice.page_out().await?;
+    assert_eq!(
+        dropped_on.0.lock().expect("drops lock").len(),
+        0,
+        "a page-out under `OnMemoryPressure` keeps every value resident"
+    );
+
+    assert_eq!(dice.evict_backed().await, 2500);
+    let (dropped, on_state_thread) = {
+        let dropped_on = dropped_on.0.lock().expect("drops lock");
+        let on_state_thread = dropped_on
+            .iter()
+            .filter(|thread| thread.as_deref() == Some("buck2-dice"))
+            .count();
+        (dropped_on.len(), on_state_thread)
+    };
+    assert_eq!(
+        dropped, 2500,
+        "every backed value is dropped by the time the eviction returns"
+    );
+    assert_eq!(
+        on_state_thread, 0,
+        "{on_state_thread} values were dropped on the state thread"
+    );
+
+    let ctx = dice.updater(root).commit().await;
+    assert_eq!(ctx.compute(&DroppableKey(7)).await?.0.n, 7);
+    Ok(())
+}
+
+/// A page-out is over only once the state thread has processed everything it was sent, the
+/// marks of the values that could not be serialized included: its caller gives memory back
+/// to the system on the strength of that.
+#[tokio::test]
+async fn page_out_waits_for_the_state_thread_to_catch_up() -> anyhow::Result<()> {
+    let storage = DiceStorage::new(InMemoryPagableStorage::new().handle());
+    let (dice, root) = make_dice(storage.dupe()).await;
+    let ctx = dice.updater(root).commit().await;
+    ctx.compute(&NonPagableKey(9)).await?;
+    drop(ctx);
+    dice.wait_for_idle().await;
+    let keys = dice.state_handle.keys_to_page_out().await;
+    assert_eq!(keys.len(), 1);
+
+    let held = dice.state_handle.hold_actor();
+    let page_out = storage.page_out(
+        keys,
+        &dice.key_index,
+        &dice.state_handle,
+        || false,
+        Vec::new(),
+    );
+    tokio::pin!(page_out);
+    assert!(
+        timeout(Duration::from_millis(200), &mut page_out)
+            .await
+            .is_err(),
+        "the page-out returned with the mark of its one value still queued"
+    );
+    drop(held);
+    page_out.await?;
+    Ok(())
+}
+
+/// An eviction is the state thread's from when it is requested: with the requester gone
+/// before the request is processed, the values still leave the graph, are counted, and are
+/// dropped off the state thread.
+#[tokio::test]
+async fn an_eviction_outlives_its_requester() -> anyhow::Result<()> {
+    let (dice, root) = make_dice_with(
+        DiceStorage::new(InMemoryPagableStorage::new().handle()),
+        PageOutPolicy::OncePerValue,
+        EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default),
+    )
+    .await;
+    let dropped_on = DroppedOn::default();
+    let mut data = UserComputationData::new();
+    data.data.set(dropped_on.dupe());
+    let ctx = dice.updater_with_data(root, data).commit().await;
+    ctx.compute(&DroppableKey(1)).await?;
+    drop(ctx);
+    dice.wait_for_idle().await;
+    dice.page_out().await?;
+
+    let snapshot = dice.state_handle.backed_snapshot().await;
+    assert_eq!(snapshot.keys.len(), 1);
+    let held = dice.state_handle.hold_actor();
+    let requested = dice.state_handle.evict_backed_batch(
+        snapshot.keys,
+        snapshot.cutoff,
+        None,
+        drop_permit(&dice).await,
+    );
+    drop(requested);
+    drop(held);
+    dice.pagable_storage
+        .as_ref()
+        .expect("the test set up storage")
+        .evicted_values_dropped()
+        .await;
+
+    let dropped_on = dropped_on.0.lock().expect("drops lock").clone();
+    assert_eq!(dropped_on.len(), 1, "the value is dropped");
+    assert_ne!(
+        dropped_on[0].as_deref(),
+        Some("buck2-dice"),
+        "the value was dropped on the state thread"
+    );
+    assert_eq!(dice.eviction_metrics().unwrap().values_evicted, 1);
+    Ok(())
 }
 
 /// A cancelled page-out binds the arcs whose rows had committed, since a value
@@ -4533,7 +4844,12 @@ async fn evict_snapshot_batches(
     {
         evicted += dice
             .state_handle
-            .evict_backed_batch(keys.to_vec(), snapshot.cutoff, None)
+            .evict_backed_batch(
+                keys.to_vec(),
+                snapshot.cutoff,
+                None,
+                drop_permit(dice).await,
+            )
             .await
             .values;
     }

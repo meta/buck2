@@ -20,6 +20,7 @@
 use std::any::Any;
 use std::fmt;
 use std::fmt::Display;
+use std::mem;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -57,12 +58,15 @@ use pagable_storage::storage::sqlite::SqliteBackedPagableStorage;
 pub use pagable_storage::storage::sqlite::SqliteOptions;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio::task::JoinSet;
 
 use crate::HashMap;
 use crate::core::graph::BackedSnapshot;
+use crate::core::graph::ValuesToDrop;
 use crate::core::state::CoreStateHandle;
 use crate::dice::PageOutCancel;
 use crate::dice::StorageIoSnapshot;
@@ -370,7 +374,7 @@ pub struct DiceStorage {
     /// `store_data` / `fetch_data` is tallied.
     #[allocative(skip)]
     io_metrics: Arc<StorageIoMetrics>,
-    /// Shared with the core state thread, which measures the page-out side.
+    /// Shared with the core state, which counts the nodes it evicts.
     #[allocative(skip)]
     paging_memory: Arc<PagingMemoryMetrics>,
     /// On-disk root of the store, for measuring its size. `None` when constructed
@@ -400,13 +404,16 @@ pub struct DiceStorage {
     /// leaves no value to write, and once memory is short.
     #[allocative(skip)]
     written_arcs: Arc<parking_lot::Mutex<Option<ArcSerCache>>>,
+    /// Drops the values that page-outs and evictions take out of the graph.
+    #[allocative(skip)]
+    dropper: EvictedValueDropper,
 }
 
 /// Called on a thread that is about to move allocations by copying each and freeing the
 /// original, for what the thread holds meanwhile. An allocator that keeps freed memory in a
 /// cache of the freeing thread makes moving pointless: an original that stays in the cache is
 /// still allocated as far as the rest of the allocator knows. So this is for whatever takes the
-/// thread off that cache.
+/// thread off that cache. A thread that drops evicted values holds it too.
 pub type ReallocationScope = fn() -> Box<dyn Any>;
 
 /// When the steps of a page-out ended, in the order they run. A step that the page-out did
@@ -454,11 +461,13 @@ impl DiceStorage {
         let deferred_read_failures = storage
             .storage_context()
             .get_or_init(DeferredReadFailures::default);
+        let paging_memory = Arc::new(PagingMemoryMetrics::default());
         Self {
             storage: Arc::new(MeteredPagableStorage::new(storage, io_metrics.dupe())),
             page_in_metrics: Arc::new(PageInMetrics::default()),
             io_metrics,
-            paging_memory: Arc::new(PagingMemoryMetrics::default()),
+            dropper: EvictedValueDropper::new(paging_memory.dupe()),
+            paging_memory,
             path: None,
             cached_db_size_bytes: Arc::new(ArcSwap::new(Arc::new(Ok(0)))),
             page_out_policy: PageOutPolicy::default(),
@@ -495,14 +504,26 @@ impl DiceStorage {
         self.compact_retained_memory
     }
 
-    /// Sets what a thread holds while it moves allocations for the engine; see
-    /// [`ReallocationScope`].
+    /// Sets what a thread holds while it moves allocations for the engine or drops the values
+    /// it evicts; see [`ReallocationScope`].
     pub fn set_reallocation_scope(&mut self, scope: ReallocationScope) {
         self.reallocation_scope = Some(scope);
     }
 
     pub(crate) fn reallocation_scope(&self) -> Option<ReallocationScope> {
         self.reallocation_scope
+    }
+
+    /// A permit for a request that has the state thread evict values; see
+    /// [`EvictedValueDropper`].
+    pub(crate) async fn drop_permit(&self) -> DropPermit {
+        self.dropper.permit(self.reallocation_scope).await
+    }
+
+    /// Resolves once the values evicted so far are dropped.
+    #[cfg(test)]
+    pub(crate) async fn evicted_values_dropped(&self) {
+        self.dropper.drained().await
     }
 
     pub(crate) fn tracks_accesses(&self) -> bool {
@@ -774,10 +795,14 @@ impl DiceStorage {
         let kept = drop_in_parallel(finished, keep).await;
         *self.written_arcs.lock() = kept;
         times.arcs_dropped = Some(Instant::now());
-        // Evictions are fire-and-forget. The sweep must run after the core has
-        // processed every one, or the arcs of late evictions stay pinned until
-        // the next sweep. State requests are FIFO, so any round trip is the barrier.
+        // The sweep must run after the core has processed what it was sent and
+        // the values it evicted are dropped, or the arcs those hold stay pinned
+        // until the next sweep. A commit keeps its drop permit until then, so
+        // `drained` waits for the commits. The marks of values that could not
+        // be serialized carry no permit: state requests are FIFO, so any round
+        // trip is the barrier for them.
         let _ = state_handle.pagable_node_counts().await;
+        self.dropper.drained().await;
         let _ = self.release_after_evictions();
         // The append-only store only changes here; refresh the cached size so the
         // command-end path reports it without a filesystem walk.
@@ -826,11 +851,24 @@ impl DiceStorage {
             if stop.is_some_and(ReclaimStop::should_stop) {
                 break;
             }
+            let drop_permit = self.drop_permit().await;
+            // Asked again with the permit in hand: the wait for one lasts until a batch
+            // evicted earlier is dropped, or all of them if a `drained` is waiting too.
+            if stop.is_some_and(ReclaimStop::should_stop) {
+                break;
+            }
             evicted += state_handle
-                .evict_backed_batch(keys.to_vec(), snapshot.cutoff, access_cutoff.dupe())
+                .evict_backed_batch(
+                    keys.to_vec(),
+                    snapshot.cutoff,
+                    access_cutoff.dupe(),
+                    drop_permit,
+                )
                 .await;
         }
         if stop.is_none() || evicted.values != 0 {
+            // The cleanup is of what the dropped values leave behind.
+            self.dropper.drained().await;
             let graph_done = Instant::now();
             let (freed_bytes, arcs) = self.release_after_evictions();
             self.paging_memory
@@ -1333,9 +1371,11 @@ impl AwaitingCommit {
         bind_in_parallel(&self.storage.storage, self.finished.take_covered(frontier)).await;
         commit_in_batches(
             &self.state_handle,
+            &self.storage,
             self.pending.take_covered(frontier),
             self.storage.eviction_policy,
-        );
+        )
+        .await;
         for (root, key) in self.roots.take_covered(frontier) {
             root.committed(key);
         }
@@ -1420,16 +1460,161 @@ async fn drop_in_parallel(
     }
 }
 
-/// Sends committed rows in batches small enough to keep the core thread responsive.
-fn commit_in_batches(
+/// Sends committed rows in batches small enough to keep the core thread responsive, no
+/// faster than the core processes them and `storage` drops what they evict.
+async fn commit_in_batches(
     state_handle: &CoreStateHandle,
+    storage: &DiceStorage,
     mut keys: Vec<(DiceKey, PageOutResult)>,
     eviction_policy: EvictionPolicy,
 ) {
     const COMMIT_BATCH_SIZE: usize = 1000;
     while !keys.is_empty() {
+        let drop_permit = storage.drop_permit().await;
         let rest = keys.split_off(keys.len().min(COMMIT_BATCH_SIZE));
-        state_handle.commit_page_out(std::mem::replace(&mut keys, rest), eviction_policy);
+        state_handle.commit_page_out(
+            std::mem::replace(&mut keys, rest),
+            eviction_policy,
+            drop_permit,
+        );
+    }
+}
+
+/// Drops evicted values on the blocking pool and credits what they release to the paging
+/// memory metrics. Dropped where they are evicted, millions of them would hold the state
+/// thread for the length of a page-out, or of an eviction under memory pressure, while a
+/// command waits on it.
+///
+/// A request that has the state thread evict values carries a [`DropPermit`], which whoever
+/// sends the request waits for. That bounds the values that have left the graph and are yet
+/// to be dropped, across every page-out and eviction of the storage: a command can read one
+/// of those back meanwhile, and it is then resident twice until the drop.
+#[derive(Clone, Dupe)]
+struct EvictedValueDropper {
+    metrics: Arc<PagingMemoryMetrics>,
+    /// One permit for each batch that is to be evicted or is being dropped.
+    batches: Arc<Semaphore>,
+}
+
+/// A place among the batches of evicted values being dropped. The state thread hands the
+/// values a request evicts to its permit, which is out until they are dropped: the requester
+/// may be gone by then.
+pub(crate) struct DropPermit {
+    batch: OwnedSemaphorePermit,
+    metrics: Arc<PagingMemoryMetrics>,
+    /// Whose blocking pool drops the values: the state thread is no runtime's. `None` when
+    /// the requester is in none either; the state thread then drops them itself.
+    runtime: Option<tokio::runtime::Handle>,
+    off_allocator_cache: Option<ReallocationScope>,
+}
+
+/// What the memory that dropping evicted values releases counts as in the paging metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropAccounting {
+    /// Values a page-out evicted: offloaded.
+    PagedOut,
+    /// Backed values an eviction took out, and how many: offloaded, and evicted.
+    Evicted(EvictedValues),
+}
+
+impl EvictedValueDropper {
+    /// Batches that may be out at once, each of a thousand keys or so: the bound on the
+    /// values that have left the graph and are yet to be dropped.
+    const MAX_BATCHES: u32 = 8;
+
+    fn new(metrics: Arc<PagingMemoryMetrics>) -> Self {
+        Self {
+            metrics,
+            batches: Arc::new(Semaphore::new(Self::MAX_BATCHES as usize)),
+        }
+    }
+
+    /// A permit for one more request, once fewer than [`Self::MAX_BATCHES`] are out. Its
+    /// values are dropped on the blocking pool of the runtime this is called in, or by the
+    /// state thread when it is called in none, by a thread that holds `off_allocator_cache`
+    /// meanwhile.
+    async fn permit(&self, off_allocator_cache: Option<ReallocationScope>) -> DropPermit {
+        DropPermit {
+            off_allocator_cache,
+            batch: self
+                .batches
+                .dupe()
+                .acquire_owned()
+                .await
+                .expect("the semaphore is never closed"),
+            metrics: self.metrics.dupe(),
+            runtime: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    /// Resolves once no permit is out: every request sent with one has been processed, and
+    /// every value they evicted is dropped.
+    async fn drained(&self) {
+        drop(self.batches.acquire_many(Self::MAX_BATCHES).await);
+    }
+}
+
+impl DropPermit {
+    /// Drops `values`, off the calling thread if the permit has a runtime. What the evicted
+    /// ones release is credited to the paging memory metrics as `accounting` says; what a
+    /// stale handle releases, of a value the graph had replaced, was not paged out.
+    pub(crate) fn drop_values(self, values: ValuesToDrop, accounting: DropAccounting) {
+        let ValuesToDrop { evicted, stale } = values;
+        if evicted.is_empty() && stale.is_empty() {
+            return;
+        }
+        let DropPermit {
+            batch,
+            metrics,
+            runtime,
+            off_allocator_cache,
+        } = self;
+        let job = DropJob {
+            stale,
+            evicted,
+            accounting,
+            metrics,
+            off_allocator_cache,
+            _batch: batch,
+        };
+        match runtime {
+            // A runtime that is shutting down drops the task unrun, and the job with it, here.
+            Some(runtime) => drop(runtime.spawn_blocking(move || drop(job))),
+            None => drop(job),
+        }
+    }
+}
+
+/// Evicted values on their way to being dropped. Dropping the job drops them and credits
+/// what they release, on whichever thread that happens.
+struct DropJob {
+    stale: Vec<DiceValidValue>,
+    evicted: Vec<DiceValidValue>,
+    accounting: DropAccounting,
+    metrics: Arc<PagingMemoryMetrics>,
+    /// Held while the values are dropped. Part of what a thread frees stays in its allocator
+    /// cache otherwise, and the pool's threads keep theirs for as long as they live.
+    off_allocator_cache: Option<ReallocationScope>,
+    /// Returned once the values are dropped.
+    _batch: OwnedSemaphorePermit,
+}
+
+impl Drop for DropJob {
+    fn drop(&mut self) {
+        let _off_allocator_cache = self.off_allocator_cache.map(|scope| scope());
+        drop(mem::take(&mut self.stale));
+        // jemalloc charges a free to the thread performing it, so the window is opened
+        // on this thread, around nothing but the values: the list they came in is the
+        // state thread's.
+        let mut evicted = mem::take(&mut self.evicted);
+        let window = AllocWindow::open();
+        evicted.clear();
+        let freed = window.net_freed();
+        drop(evicted);
+        self.metrics.record_offloaded(freed);
+        if let DropAccounting::Evicted(counts) = self.accounting {
+            self.metrics.record_evicted_bytes(counts, freed);
+        }
     }
 }
 
@@ -1610,7 +1795,9 @@ mod cleanup_tests;
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::pin::pin;
     use std::sync::Arc;
+    use std::task::Poll;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -1625,9 +1812,13 @@ mod tests {
     use pagable::storage::traits::PagableStorage;
     use pagable::storage::traits::WriteTicket;
 
+    use crate::api::cycles::DetectCycles;
+    use crate::core::graph::BackedSnapshot;
+    use crate::dice::Dice;
     use crate::key::DiceKey;
     use crate::key_index::AccessCutoff;
     use crate::storage::DiceStorage;
+    use crate::storage::EvictedValueDropper;
     use crate::storage::MeteredPagableStorage;
     use crate::storage::PAGE_OUT_KEYS_IN_FLIGHT;
     use crate::storage::PagableStorageBackend;
@@ -1649,6 +1840,31 @@ mod tests {
             PAGE_OUT_KEYS_IN_FLIGHT / 4
         );
         assert!(3 * page_out_batch_size(usize::MAX, 3) <= PAGE_OUT_KEYS_IN_FLIGHT);
+    }
+
+    /// An eviction that has been told to stop does not wait for a drop permit: every permit
+    /// is out here, and stays out.
+    #[tokio::test]
+    async fn a_stopped_eviction_does_not_wait_for_a_drop_permit() {
+        let backing = InMemoryPagableStorage::new();
+        let storage = DiceStorage::new(backing.handle());
+        let dice = Dice::builder().build(DetectCycles::Disabled);
+        let mut permits = Vec::new();
+        for _ in 0..EvictedValueDropper::MAX_BATCHES {
+            permits.push(storage.drop_permit().await);
+        }
+
+        let snapshot = BackedSnapshot {
+            keys: vec![DiceKey { index: 0 }],
+            cutoff: 0,
+        };
+        let stop = ReclaimStop {
+            started: Instant::now(),
+            max_duration: Duration::MAX,
+            cancelled: || true,
+        };
+        let evicted = storage.evict_candidates(&dice.state_handle, snapshot, None, Some(stop));
+        assert_eq!(futures::poll!(pin!(evicted)), Poll::Ready(0));
     }
 
     #[test]

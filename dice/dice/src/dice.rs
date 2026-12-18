@@ -506,9 +506,9 @@ impl Dice {
     /// paged-out values hydrate back on demand). Used by automatic idle page-out
     /// so it can yield promptly when a new command starts.
     ///
-    /// Returns when the steps of the page-out ended, and no count. Evictions are applied
-    /// asynchronously on the state thread and are not all done when this returns, so read
-    /// [`Dice::paged_out_node_total`] once the queue has drained instead.
+    /// Returns when the steps of the page-out ended, and no count:
+    /// [`Dice::paged_out_node_total`] has it. By then the state thread has recorded every
+    /// row the page-out committed, and the values it evicted are dropped.
     ///
     /// `roots` are values that are not the graph's, for this page-out to write with it: each
     /// as a row of its own, sharing with the graph's values the rows of what they hold in

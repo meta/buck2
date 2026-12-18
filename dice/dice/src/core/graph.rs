@@ -318,6 +318,16 @@ pub(crate) struct BackedSnapshot {
     pub(crate) cutoff: u64,
 }
 
+/// The value handles a page-out's commit leaves to drop: those that may be the last to
+/// their values.
+pub(crate) struct ValuesToDrop {
+    /// Evicted from the graph; these handles are the last references, unless a computation
+    /// is holding the value.
+    pub(crate) evicted: Vec<DiceValidValue>,
+    /// Page-out's handles to values the graph replaced with newer ones before the commit.
+    pub(crate) stale: Vec<DiceValidValue>,
+}
+
 /// The core state with its values: what the actor thread operates on.
 #[derive(Allocative)]
 pub(crate) struct VersionedGraph {
@@ -717,15 +727,18 @@ impl VersionedGraph {
     }
 
     /// Records the row of each value that is still the exact allocation page-out serialized: a
-    /// value never paged out is evicted, a recomputed one stays resident, backed by its row. A
-    /// value that a write replaced in the meantime is left alone. Returns how many values were
-    /// evicted.
+    /// value never paged out is evicted if `eviction_policy` evicts at the first write, and
+    /// otherwise, like a recomputed one, stays resident, backed by its row. A value that a
+    /// write replaced in the meantime is left alone. Returns the handles that may be the last
+    /// to their values: the graph's to a value it evicted, and page-out's to a value the graph
+    /// no longer shares.
     pub(crate) fn commit_page_out(
         &mut self,
         keys: Vec<(DiceKey, PageOutResult)>,
         eviction_policy: EvictionPolicy,
-    ) -> u64 {
-        let mut evicted = 0u64;
+    ) -> ValuesToDrop {
+        let mut evicted = Vec::new();
+        let mut stale = Vec::new();
         for (
             key,
             PageOutResult {
@@ -735,22 +748,32 @@ impl VersionedGraph {
             },
         ) in keys
         {
+            let mut shared_with_graph = false;
             self.with_values(key, |kv| {
                 for value in kv.values_mut() {
                     if value
                         .as_hydrated()
                         .is_some_and(|current| current.ptr_eq(&serialized_value))
                     {
-                        if value.row_committed(data_key, serialized_bytes, eviction_policy)
-                            == RowCommitted::Evicted
+                        shared_with_graph = true;
+                        if let RowCommitted::Evicted(value) =
+                            value.row_committed(data_key, serialized_bytes, eviction_policy)
                         {
-                            evicted += 1;
+                            evicted.push(value);
                         }
                     }
                 }
             });
+            // Page-out's handle to a value the graph no longer shares may be the last, and is
+            // handed on. Its handle to one the graph shared is dropped here, at no cost: the
+            // graph keeps another, or `evicted` now holds the graph's. Handed on, it could
+            // outlive a later eviction of the value, whose memory would then be released
+            // unseen.
+            if !shared_with_graph {
+                stale.push(serialized_value);
+            }
         }
-        evicted
+        ValuesToDrop { evicted, stale }
     }
 
     /// What is backed now, for an eviction sweep that must leave alone values backed after it
@@ -773,25 +796,33 @@ impl VersionedGraph {
     /// leaving their rows. Returns how many values were evicted.
     #[cfg(test)]
     pub(crate) fn evict_backed(&mut self, keys: &[DiceKey], cutoff: u64) -> u64 {
-        self.evict_backed_if_unused(keys, cutoff, None).values
+        self.evict_backed_if_unused(keys, cutoff, None).0.values
     }
 
+    /// Evicts the values of `keys` backed no later than `residency_cutoff`, leaving their rows
+    /// and the keys demanded since `access_cutoff`. Returns how many it evicted, and the values
+    /// for the caller to drop: the last references to them, unless a computation is holding
+    /// one.
     pub(crate) fn evict_backed_if_unused(
         &mut self,
         keys: &[DiceKey],
         residency_cutoff: u64,
         access_cutoff: Option<&AccessCutoff>,
-    ) -> EvictedValues {
+    ) -> (EvictedValues, Vec<DiceValidValue>) {
         let mut evicted = EvictedValues::default();
+        let mut handles = Vec::new();
         for &key in keys {
             if access_cutoff.is_some_and(|cutoff| cutoff.accessed_since(key)) {
                 continue;
             }
-            let values = self.with_values(key, |kv| {
-                kv.values_mut()
-                    .map(|value| u64::from(value.evict_backed(residency_cutoff)))
-                    .sum::<u64>()
+            let before = handles.len();
+            self.with_values(key, |kv| {
+                handles.extend(
+                    kv.values_mut()
+                        .filter_map(|value| value.evict_backed(residency_cutoff)),
+                );
             });
+            let values = (handles.len() - before) as u64;
             if values == 0 {
                 continue;
             }
@@ -800,7 +831,7 @@ impl VersionedGraph {
                 evicted.first_time += values;
             }
         }
-        evicted
+        (evicted, handles)
     }
 
     /// Marks each value page-out could not serialize, if it is still the exact allocation

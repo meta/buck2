@@ -43,9 +43,10 @@ pub(crate) enum PagableValue {
 }
 
 /// What [`PagableValue::row_committed`] did with a value.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum RowCommitted {
-    Evicted,
+    /// Evicted; the graph's handle to the value.
+    Evicted(DiceValidValue),
     Backed,
     Unchanged,
 }
@@ -170,10 +171,10 @@ impl PagableValue {
         let backed =
             |value| PagableValue::Backed(BackedValue::new(value, data_key, serialized_bytes));
         match std::mem::replace(self, PagableValue::PagedOut(data_key)) {
-            PagableValue::NeverPagedOut(_)
+            PagableValue::NeverPagedOut(value)
                 if policy == EvictionPolicy::OnIdle(EvictionStrategy::Default) =>
             {
-                RowCommitted::Evicted
+                RowCommitted::Evicted(value)
             }
             PagableValue::NeverPagedOut(value) | PagableValue::Recomputed(value) => {
                 *self = backed(value);
@@ -186,17 +187,17 @@ impl PagableValue {
         }
     }
 
-    /// Drops a value backed no later than `cutoff` (see [`residency_cutoff`]), leaving its row.
-    /// Returns whether there was one.
-    pub(crate) fn evict_backed(&mut self, cutoff: u64) -> bool {
-        let PagableValue::Backed(backed) = self else {
-            return false;
-        };
-        if backed.residency_generation > cutoff {
-            return false;
+    /// Takes out a value backed no later than `cutoff` (see [`residency_cutoff`]), leaving its
+    /// row. The handle returned is the last reference to the value, unless a computation is
+    /// holding it.
+    pub(crate) fn evict_backed(&mut self, cutoff: u64) -> Option<DiceValidValue> {
+        match self {
+            PagableValue::Backed(backed) if backed.residency_generation <= cutoff => {
+                let value = backed.value.dupe();
+                *self = PagableValue::PagedOut(backed.data_key);
+                Some(value)
+            }
+            _ => None,
         }
-        let data_key = backed.data_key;
-        *self = PagableValue::PagedOut(data_key);
-        true
     }
 }

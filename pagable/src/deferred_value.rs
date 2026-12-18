@@ -34,12 +34,11 @@ use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
 
 use crate::PagableDeserializer;
-use crate::PagableDeserializerRecipe;
 use crate::PagableSerialize;
 use crate::PagableSerializer;
 use crate::arc_erase::ArcErase;
-use crate::arc_erase::ArcEraseDyn;
 use crate::arc_erase::deserialize_arc;
+use crate::arc_erase::deserialize_erased;
 use crate::read_failures::DeferredReadError;
 use crate::read_failures::DeferredReadFailures;
 use crate::read_failures::ReadRefused;
@@ -387,13 +386,11 @@ impl<A: ArcErase, M> DeferredValue<A, M> {
                 storage: &PagableStorageHandle,
                 key: DataKey,
             ) -> crate::Result<A> {
-                fn decode<A: ArcErase>(
-                    deserializer: &mut dyn PagableDeserializer<'_>,
-                    _recipe: Arc<dyn PagableDeserializerRecipe>,
-                ) -> crate::Result<Box<dyn ArcEraseDyn>> {
-                    Ok(Box::new(A::deserialize_inner(deserializer)?))
-                }
-                let value = storage.deserialize_arc_by_key(key, TypeId::of::<A>(), decode::<A>)?;
+                let value = storage.deserialize_arc_by_key(
+                    key,
+                    TypeId::of::<A>(),
+                    deserialize_erased::<A>,
+                )?;
                 value
                     .as_arc_any()
                     .downcast_ref::<A>()

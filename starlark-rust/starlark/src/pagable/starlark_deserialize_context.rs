@@ -1993,13 +1993,15 @@ fn deserialize_claim(
         // SAFETY: metadata parsing computed this position from the target
         // heap's offset table, so it is valid in this recipe's bytes.
         unsafe { de.seek(target.abs_pos) };
-        StarlarkDeserializerImpl::recover_in_scope(
-            &mut *de,
-            target_heap,
-            scope,
-            storage,
-            |nested_ctx| (target.vtable.starlark_deserialize)(target.raw_ptr, nested_ctx),
-        )
+        pagable::page_in_by_type::timed(target.vtable.type_name, || {
+            StarlarkDeserializerImpl::recover_in_scope(
+                &mut *de,
+                target_heap,
+                scope,
+                storage,
+                |nested_ctx| (target.vtable.starlark_deserialize)(target.raw_ptr, nested_ctx),
+            )
+        })
     };
     if let Err(e) = result {
         slot_claim.abort(&e);

@@ -32,6 +32,7 @@ use crate::PagableDeserializer;
 use crate::PagableDeserializerRecipe;
 use crate::PagableSerialize;
 use crate::PagableSerializer;
+use crate::page_in_by_type;
 use crate::storage::data::DataKey;
 use crate::storage::overlap::Helpers;
 use crate::storage::overlap::OverlapListLoads;
@@ -96,11 +97,11 @@ pub trait ArcEraseDyn: std::any::Any + Send + Sync + 'static {
 static_assertions::assert_obj_safe!(ArcEraseDyn);
 
 /// The deserialization of an `A`, with the type erased.
-fn deserialize_erased<A: ArcErase>(
+pub(crate) fn deserialize_erased<A: ArcErase>(
     d: &mut dyn PagableDeserializer<'_>,
     _recipe: Arc<dyn PagableDeserializerRecipe>,
 ) -> crate::Result<Box<dyn ArcEraseDyn>> {
-    let arc = A::deserialize_inner(d)?;
+    let arc = page_in_by_type::timed(std::any::type_name::<A>(), || A::deserialize_inner(d))?;
     Ok(Box::new(arc))
 }
 

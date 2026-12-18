@@ -131,7 +131,6 @@ buck_kotlin_library(
         "fbcode//buck2/tests/targets/rules/kotlin/kosabi_default_method_forwarders:runtime_enabled_class",
         "fbcode//buck2/tests/targets/rules/kotlin/kosabi_default_method_forwarders:runtime_enabled_edge",
         "fbcode//buck2/tests/targets/rules/kotlin/kosabi_default_method_forwarders:runtime_enabled_gap",
-        "fbcode//buck2/tests/targets/rules/kotlin/kosabi_default_method_forwarders:runtime_kotlin_legacy_gap",
         "fbcode//buck2/tests/targets/rules/kotlin/kosabi_default_method_forwarders:runtime_legacy_class",
         "fbcode//buck2/tests/targets/rules/kotlin/kosabi_default_method_forwarders:runtime_legacy_edge",
         "fbcode//buck2/tests/targets/rules/kotlin/kosabi_default_method_forwarders:runtime_no_compatibility_class",

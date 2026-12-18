@@ -648,7 +648,8 @@ impl DiceStorage {
         let written_arcs = self.written_arcs.lock().take();
         let finished = Arc::new(written_arcs.unwrap_or_else(ArcSerCache::new));
         let rows_before = self.io_metrics.data_keys_out.load(Ordering::Relaxed);
-        let num_workers = env_concurrency("BUCK2_DICE_PAGE_OUT_WORKERS");
+        let num_workers = env_concurrency("BUCK2_DICE_PAGE_OUT_WORKERS")
+            .unwrap_or_else(|| available_parallelism().min(MAX_PAGE_OUT_WORKERS));
         let batch_size = page_out_batch_size(keys.len() + roots.len(), num_workers);
         let pending = Arc::new(PendingEvictions::default());
         let pending_roots = Arc::new(PendingRoots::default());
@@ -1107,7 +1108,8 @@ impl DiceStorage {
         if keys.is_empty() {
             return Ok(());
         }
-        let num_workers = env_concurrency("BUCK2_DICE_PAGE_IN_WORKERS");
+        let num_workers =
+            env_concurrency("BUCK2_DICE_PAGE_IN_WORKERS").unwrap_or_else(available_parallelism);
         let worker_size = keys.len().div_ceil(num_workers);
 
         let handles: Vec<_> = keys
@@ -1761,16 +1763,23 @@ impl PagableStorage for MeteredPagableStorage {
     }
 }
 
-fn env_concurrency(var: &str) -> usize {
+/// The page-out workers a daemon runs unless `BUCK2_DICE_PAGE_OUT_WORKERS` says otherwise.
+/// They all hand their rows to the store's few shards, each behind a lock, so past a few
+/// dozen of them a page-out gets little faster for the CPU it adds.
+const MAX_PAGE_OUT_WORKERS: usize = 32;
+
+/// The worker count `var` asks for, if it asks for one.
+fn env_concurrency(var: &str) -> Option<usize> {
     std::env::var(var)
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-        })
+}
+
+fn available_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
 }
 
 /// Sum the sizes of all files under `path`, recursing into subdirectories. Any

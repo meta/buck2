@@ -2738,6 +2738,60 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
     return directory;
   }
 
+  private void compileFinalSubclassOfBaseWithoutBridge(Map<String, String> sources)
+      throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/Missing.java",
+            "package com.facebook.baz; public interface Missing { Object get(); }",
+            "com/facebook/qux/MBase.java",
+            "package com.facebook.qux; public class MBase { }",
+            "com/facebook/qux/MSub.java",
+            "package com.facebook.qux; public class MSub extends MBase { }",
+            "com/facebook/qux/Narrow.java",
+            "package com.facebook.qux; public interface Narrow { Object foo(); }"));
+    testCompiler.addClasspath(ImmutableList.of(writeBaseWithoutBridge(false)));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/baz:baz");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(sources);
+  }
+
+  @Test
+  public void testASuperclassLostBridgeOfAFinalClassIsReportedNextToItsExemptBridge()
+      throws IOException {
+    // `Foo`'s own bridge `foo()MBase` calls `Foo.foo()MSub` and is exempt; the bridge `get()Object`
+    // that the class file of `Base` lacks is reported against `Base`.
+    compileFinalSubclassOfBaseWithoutBridge(
+        ImmutableMap.of(
+            "Named.java",
+            "package com.facebook.foo; public interface Named { com.facebook.qux.MBase foo(); }",
+            "Foo.java",
+            "package com.facebook.foo; public final class Foo extends com.facebook.bar.Base"
+                + " implements Named { @Override public com.facebook.qux.MSub foo() { return null;"
+                + " } }"));
+    assertNoBridgeFindings();
+    assertSuperclassFinding("com.facebook.bar.Base: com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testASuperclassLostBridgeOfAFinalClassWithAMissingSupertypeIsReportedAsItsOwn()
+      throws IOException {
+    // With `Narrow` off the reduced classpath, the bridge `get()Object` that the class file of
+    // `Base` lacks is part of `Foo`'s own finding.
+    compileFinalSubclassOfBaseWithoutBridge(
+        ImmutableMap.of(
+            "Foo.java",
+            "package com.facebook.foo; public final class Foo extends com.facebook.bar.Base"
+                + " implements com.facebook.qux.Narrow { @Override public String foo() { return"
+                + " \"\"; } }"));
+    String finding = assertBridgeFinding("com.facebook.qux.Narrow");
+    assertTrue(
+        finding,
+        finding.contains("Bridge methods: foo()java.lang.Object, get()java.lang.Object\n"));
+  }
+
   @Test
   public void testAccessBridgesWithMissingSignatureTypeAreReported() throws IOException {
     taskListenerFactory.setInheritedMemberTypesOnly(true);
@@ -2956,6 +3010,352 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
         "  public static final class Sub extends Names {}");
     String note = assertBridgeFinding("com.facebook.bar.Source");
     assertTrue(note, note.contains("bridge methods of com.facebook.foo.Foo.Sub,"));
+  }
+
+  /**
+   * Supertypes, in libraries off the reduced classpath, of the classes in the tests of bridges no
+   * consumer calls. The two package-private classes are in the package of the compiled class.
+   */
+  private static final ImmutableMap<String, String> NARROWED_SUPERTYPES =
+      ImmutableMap.<String, String>builder()
+          .put("com/facebook/bar/Base.java", "package com.facebook.bar; public class Base {}")
+          .put(
+              "com/facebook/bar/Sub.java",
+              "package com.facebook.bar; public class Sub extends Base {}")
+          .put(
+              "com/facebook/bar/Iface.java",
+              "package com.facebook.bar; public interface Iface { Base foo(); }")
+          .put(
+              "com/facebook/bar/AbstractBase.java",
+              "package com.facebook.bar; public abstract class AbstractBase { public abstract Base"
+                  + " make(); }")
+          .put(
+              "com/facebook/bar/Box.java",
+              "package com.facebook.bar; public interface Box<T> { T get(); }")
+          .put(
+              "com/facebook/bar/Cmp.java",
+              "package com.facebook.bar; public interface Cmp<T> { int cmp(T other); }")
+          .put(
+              "com/facebook/bar/A.java",
+              "package com.facebook.bar; public interface A { Object name(); }")
+          .put(
+              "com/facebook/bar/B.java",
+              "package com.facebook.bar; public interface B { CharSequence name(); }")
+          .put(
+              "com/facebook/bar/WithDefault.java",
+              "package com.facebook.bar; public interface WithDefault { default Base value() {"
+                  + " return null; } }")
+          .put(
+              "com/facebook/bar/Conv.java",
+              "package com.facebook.bar; public interface Conv<T> { Object convert(T t); }")
+          .put(
+              "com/facebook/bar/Labeled.java",
+              "package com.facebook.bar; public interface Labeled { Base label(); }")
+          .put(
+              "com/facebook/bar/TreeModel.java",
+              "package com.facebook.bar; public interface TreeModel { int getTypeTag(); }")
+          .put(
+              "com/facebook/bar/TreeBase.java",
+              "package com.facebook.bar; public abstract class TreeBase implements TreeModel {"
+                  + " public final int getTypeTag() { return 0; } }")
+          .put(
+              "com/facebook/bar/BarTree.java",
+              "package com.facebook.bar; public interface BarTree extends TreeModel { String"
+                  + " getName(); }")
+          .put(
+              "com/facebook/bar/FooTree.java",
+              "package com.facebook.bar; public interface FooTree extends TreeModel { BarTree"
+                  + " getBar(); }")
+          .put(
+              "com/facebook/bar/PublicBase.java",
+              "package com.facebook.bar; public class PublicBase { public Sub foo() { return null;"
+                  + " } }")
+          .put(
+              "com/facebook/avail/PublicBaseOnPath.java",
+              "package com.facebook.avail; public class PublicBaseOnPath { public"
+                  + " com.facebook.bar.Sub foo() { return null; } }")
+          .put(
+              "com/facebook/avail/PubGen.java",
+              "package com.facebook.avail; public class PubGen<T> { public T get() { return null; }"
+                  + " }")
+          .put(
+              "com/facebook/foo/PackageBase.java",
+              "package com.facebook.foo; abstract class PackageBase implements"
+                  + " com.facebook.bar.Iface { public com.facebook.bar.Sub foo() { return null; }"
+                  + " }")
+          .put(
+              "com/facebook/foo/PackageBase2.java",
+              "package com.facebook.foo; abstract class PackageBase2 { public com.facebook.bar.Sub"
+                  + " foo() { return null; } }")
+          .build();
+
+  private void compileNarrowingCase(String... lines) throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(NARROWED_SUPERTYPES);
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(Joiner.on('\n').join(lines));
+  }
+
+  /**
+   * Compiles {@code Foo.java} beside a source interface {@code Named} whose method names {@code
+   * com.facebook.bar.Base}, off the reduced classpath, with every supertype of {@code Foo} on it.
+   */
+  private void compileNamedCase(String namedMethod, String... fooLines) throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(NARROWED_SUPERTYPES);
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/avail:avail");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "Named.java",
+            "package com.facebook.foo; public interface Named { " + namedMethod + " }",
+            "Foo.java",
+            Joiner.on('\n').join(fooLines)));
+  }
+
+  /** Asserts that the only bridge finding is the own finding of {@code type}, and returns it. */
+  private String assertOwnBridgeFinding(String type) {
+    List<String> findings = bridgeFindings();
+    assertEquals(testCompiler.getDiagnosticMessages().toString(), 1, findings.size());
+    String finding = findings.get(0);
+    assertTrue(finding, finding.contains("bridge methods of " + type + ","));
+    return finding;
+  }
+
+  @Test
+  public void testAFinalClassThatOnlyNarrowsTheReturnOfAnInterfaceMethodIsNotReported()
+      throws IOException {
+    // Its only bridge, `foo()Base`, calls `Foo.foo()Sub`. No class extends `Foo`, and its
+    // consumers call `foo()Sub` or `Iface.foo()Base`, never the bridge.
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.Sub;",
+        "public final class Foo implements com.facebook.bar.Iface {",
+        "  @Override public Sub foo() { return null; }",
+        "}");
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAFinalClassThatOnlyNarrowsTheReturnOfAnAbstractMethodIsNotReported()
+      throws IOException {
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.Sub;",
+        "public final class Foo extends com.facebook.bar.AbstractBase {",
+        "  @Override public Sub make() { return null; }",
+        "}");
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAFinalClassThatOnlyNarrowsATypeVariableReturnIsNotReported() throws IOException {
+    // The bridge `get()Object` has the parameters of `Foo.get()String`.
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "public final class Foo implements com.facebook.bar.Box<String> {",
+        "  @Override public String get() { return null; }",
+        "}");
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAFinalClassThatNarrowsTheReturnsOfTwoSupertypesIsNotReported()
+      throws IOException {
+    // Two bridges, `name()Object` and `name()CharSequence`, both call `Foo.name()String`.
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "public final class Foo implements com.facebook.bar.A, com.facebook.bar.B {",
+        "  @Override public String name() { return null; }",
+        "}");
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAFinalClassThatNarrowsTheReturnOfADefaultMethodIsNotReported()
+      throws IOException {
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.Sub;",
+        "public final class Foo implements com.facebook.bar.WithDefault {",
+        "  @Override public Sub value() { return null; }",
+        "}");
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAFinalTreeModelIsNotReported() throws IOException {
+    // The shape of a generated GraphQL tree model: a getter returns the concrete tree model of a
+    // field whose interface declares the field's interface type.
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "public final class Foo extends com.facebook.bar.TreeBase",
+        "    implements com.facebook.bar.FooTree {",
+        "  @Override public final Bar getBar() { return null; }",
+        "}",
+        "final class Bar extends com.facebook.bar.TreeBase implements com.facebook.bar.BarTree {",
+        "  @Override public final String getName() { return null; }",
+        "}");
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAFinalClassWhoseBridgeCallsAMethodOfAPublicSuperclassIsNotReported()
+      throws IOException {
+    // The bridge `foo()Base` calls `foo()Sub`, which the public `PublicBaseOnPath` declares; the
+    // bridged `Named.foo()` names `Base`, off the reduced classpath.
+    compileNamedCase(
+        "com.facebook.bar.Base foo();",
+        "package com.facebook.foo;",
+        "public final class Foo extends com.facebook.avail.PublicBaseOnPath implements Named {}");
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAFinalClassThatNarrowsTheReturnOfAGenericSuperclassMethodIsNotReported()
+      throws IOException {
+    // The bridge `get()Base` calls `PubGen.get()Object`, so it returns a narrower type than the
+    // method it calls.
+    compileNamedCase(
+        "com.facebook.bar.Base get();",
+        "package com.facebook.foo;",
+        "public final class Foo extends com.facebook.avail.PubGen<com.facebook.bar.Sub>",
+        "    implements Named {}");
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAFinalClassWithAMissingSupertypeAndABridgeToAnInheritedMethodIsReported()
+      throws IOException {
+    // With `Iface` and `PublicBase` off the reduced classpath, the bridge to the inherited
+    // `foo()Sub` could be one a superclass's class file lacks.
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "public final class Foo extends com.facebook.bar.PublicBase",
+        "    implements com.facebook.bar.Iface {}");
+    String finding = assertOwnBridgeFinding("com.facebook.foo.Foo");
+    assertTrue(finding, finding.contains("Bridge methods: foo()com.facebook.bar.Base\n"));
+  }
+
+  @Test
+  public void testAClassThatOnlyNarrowsReturnsButIsNotFinalIsReported() throws IOException {
+    // A subclass compiled against a source-only ABI without `foo()Base` writes its own copy.
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.Sub;",
+        "public class Foo implements com.facebook.bar.Iface {",
+        "  @Override public Sub foo() { return null; }",
+        "}");
+    String finding = assertBridgeFinding("com.facebook.bar.Iface");
+    assertTrue(finding, finding.contains("Bridge methods: foo()com.facebook.bar.Base\n"));
+  }
+
+  @Test
+  public void testARecordThatOnlyNarrowsAReturnIsReported() throws IOException {
+    // javac reads a record pattern's component through the first method with the component's
+    // name and no parameters, the bridge `label()Base` included.
+    assertTrue(
+        "the record test needs a test JVM with records (16 or later): " + Runtime.version(),
+        Runtime.version().feature() >= 16);
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "public record Foo(com.facebook.bar.Sub label) implements com.facebook.bar.Labeled {}");
+    assertOwnBridgeFinding("com.facebook.foo.Foo");
+  }
+
+  @Test
+  public void testAnInterfaceThatOnlyNarrowsAReturnIsReported() throws IOException {
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.Sub;",
+        "public interface Foo extends com.facebook.bar.Iface {",
+        "  @Override default Sub foo() { return null; }",
+        "}");
+    assertOwnBridgeFinding("com.facebook.foo.Foo");
+  }
+
+  @Test
+  public void testAFinalClassWithAnAccessBridgeIsReported() throws IOException {
+    // The public `Foo` gets the access bridge `foo()Sub` for the public method it inherits from the
+    // package-private `PackageBase`, and its consumers call it.
+    compileNarrowingCase(
+        "package com.facebook.foo;", "public final class Foo extends PackageBase {}");
+    String finding = assertOwnBridgeFinding("com.facebook.foo.Foo");
+    assertTrue(finding, finding.contains("Bridge methods: foo()com.facebook.bar.Sub\n"));
+  }
+
+  @Test
+  public void testAFinalClassWithAnAccessBridgeNextToANarrowingBridgeIsReported()
+      throws IOException {
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "public final class Foo extends PackageBase2 implements com.facebook.bar.Iface {}");
+    String finding = assertOwnBridgeFinding("com.facebook.foo.Foo");
+    assertTrue(
+        finding,
+        finding.contains(
+            "Bridge methods: foo()com.facebook.bar.Base, foo()com.facebook.bar.Sub\n"));
+  }
+
+  @Test
+  public void testAFinalClassWhoseBridgeCallsAMethodOfAPackagePrivateClassIsReported()
+      throws IOException {
+    // The package-private `Foo` gets no access bridge, so its only bridge, `foo()Base`, narrows a
+    // return; but the method it calls is declared in the package-private `PackageBase2`.
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "final class Foo extends PackageBase2 implements com.facebook.bar.Iface {}");
+    String finding = assertOwnBridgeFinding("com.facebook.foo.Foo");
+    assertTrue(finding, finding.contains("Bridge methods: foo()com.facebook.bar.Base\n"));
+  }
+
+  @Test
+  public void testAFinalClassWithABridgeThatChangesParametersIsReported() throws IOException {
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "public final class Foo implements com.facebook.bar.Cmp<Foo> {",
+        "  @Override public int cmp(Foo other) { return 0; }",
+        "}");
+    String finding = assertBridgeFinding("com.facebook.bar.Cmp");
+    assertTrue(finding, finding.contains("Bridge methods: cmp(java.lang.Object)int\n"));
+  }
+
+  @Test
+  public void testAFinalClassWithABridgeThatChangesAParameterAndNarrowsTheReturnIsReported()
+      throws IOException {
+    // The bridge `convert(Object)Object` calls `Foo.convert(String)String`.
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "public final class Foo implements com.facebook.bar.Conv<String> {",
+        "  @Override public String convert(String s) { return s; }",
+        "}");
+    String finding = assertBridgeFinding("com.facebook.bar.Conv");
+    assertTrue(
+        finding, finding.contains("Bridge methods: convert(java.lang.Object)java.lang.Object\n"));
+  }
+
+  @Test
+  public void testAFinalClassWithANarrowingAndAParameterChangingBridgeIsReported()
+      throws IOException {
+    compileNarrowingCase(
+        "package com.facebook.foo;",
+        "import com.facebook.bar.Sub;",
+        "public final class Foo implements com.facebook.bar.Iface, com.facebook.bar.Cmp<Foo> {",
+        "  @Override public Sub foo() { return null; }",
+        "  @Override public int cmp(Foo other) { return 0; }",
+        "}");
+    String finding = assertOwnBridgeFinding("com.facebook.foo.Foo");
+    assertTrue(
+        finding,
+        finding.contains("Bridge methods: cmp(java.lang.Object)int, foo()com.facebook.bar.Base\n"));
   }
 
   @Test

@@ -32,6 +32,7 @@ use buck2_server_ctx::partial_result_dispatcher::PartialResultDispatcher;
 use dice::Dice;
 use dice::PagableStatus;
 use dupe::Dupe;
+use pagable::page_in_by_type::Built;
 use starlark::pagable::starlark_deserialization_state_retained_bytes;
 use starlark::pagable::starlark_serialization_state_retained_bytes;
 
@@ -172,6 +173,7 @@ impl HydrationServerCommand {
                         self.dep_files.input_directories_in_memory(),
                         starlark_serialization_state_bytes,
                         starlark_deserialization_state_bytes,
+                        &pagable::page_in_by_type::totals(),
                     )),
                     ..Default::default()
                 })
@@ -180,6 +182,10 @@ impl HydrationServerCommand {
     }
 }
 
+/// How many of the types that page-in built `status` lists: those with the most time of their
+/// own.
+const BUILT_TYPES_SHOWN: usize = 40;
+
 fn format_status_summary(
     status: &PagableStatus,
     page_out_in_progress: bool,
@@ -187,6 +193,7 @@ fn format_status_summary(
     dep_file_input_directories: u64,
     starlark_serialization_state_bytes: Option<usize>,
     starlark_deserialization_state_bytes: Option<usize>,
+    built_by_page_in: &[(&'static str, Built)],
 ) -> String {
     // `total_nodes` counts vacant/in-progress nodes too; the rest is "other".
     // saturating_sub guards an underflow the struct invariant already rules out.
@@ -231,6 +238,23 @@ fn format_status_summary(
             summary.push_str(&format!(
                 "{:>12}  {:>12}  {:>12}  {}\n",
                 t.resident, t.paged_out, t.backed, t.key_type
+            ));
+        }
+    }
+    // Empty without `hydration.time_page_in_by_type`.
+    if !built_by_page_in.is_empty() {
+        summary.push('\n');
+        summary.push_str(&format!(
+            "{:>12}  {:>12}  {:>12}  {}\n",
+            "built", "total ms", "own ms", "type built by page-in"
+        ));
+        for (type_name, built) in built_by_page_in.iter().take(BUILT_TYPES_SHOWN) {
+            summary.push_str(&format!(
+                "{:>12}  {:>12.1}  {:>12.1}  {}\n",
+                built.count,
+                built.total.as_secs_f64() * 1e3,
+                built.own.as_secs_f64() * 1e3,
+                type_name
             ));
         }
     }

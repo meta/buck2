@@ -341,6 +341,31 @@ async fn test_incremental_build_after_page_out_True(buck: &Buck) -> anyhow::Resu
     incremental_build_after_page_out(buck, true).await
 }
 
+/// With `hydration.time_page_in_by_type`, `status` lists the types that page-in built.
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    allow_soft_errors = true
+)]
+async fn test_status_lists_what_page_in_built_by_type(buck: &Buck) -> anyhow::Result<()> {
+    // A count, two times in milliseconds, and the name of a type.
+    static BUILT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^ +\d+ +\d+\.\d +\d+\.\d  \S").unwrap());
+
+    hydration_settings(buck, &[("time_page_in_by_type", Bool(true))])?;
+    write_src(buck, "content-0\n")?;
+    build(buck).await?;
+    let out = buck.debug(&["hydration", "status"]).await?.stdout;
+    assert!(!BUILT.is_match(&out), "nothing was paged in yet:\n{out}");
+
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert!(paged_in_count(&build(buck).await?)? > 0);
+    let out = buck.debug(&["hydration", "status"]).await?.stdout;
+    assert!(out.contains("type built by page-in"), "{out}");
+    assert!(BUILT.is_match(&out), "no type is listed:\n{out}");
+    Ok(())
+}
+
 /// The actions the last command ran, each as its category and identifier, sorted.
 async fn actions_run(buck: &Buck) -> anyhow::Result<Vec<String>> {
     let actions = filter_events(

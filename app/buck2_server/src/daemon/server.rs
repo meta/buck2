@@ -416,6 +416,10 @@ impl TenantStateInitPreferences {
                 .hydration
                 .overlap_list_loads(),
         })?;
+        let buck_settings = self.daemon_startup_config.daemon_buck_settings();
+        if buck_settings.hydration.time_page_in_by_type() {
+            pagable::page_in_by_type::enable();
+        }
         let data = configure_dice_data_for_buck(DiceRootConfiguration {
             io,
             digest_config,

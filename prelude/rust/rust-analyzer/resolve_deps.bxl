@@ -470,11 +470,21 @@ def expand_targets(ctx: bxl.Context, targets: list[TargetLabel], exclude_workspa
 
     workspace_analysis = ctx.analysis(ctx.target_universe(possible_workspaces.keys()).target_set())
 
+    # A project has the toolchain of the requested targets, so a workspace on another toolchain, such
+    # as one around a package pinned to another toolchain, is left out.
+    requested_sysroots = set()
+    for analysis in ctx.analysis(expanded_targets.values()).values():
+        info = analysis.providers().get(RustAnalyzerInfo)
+        if info:
+            requested_sysroots.add(info.sysroot)
+
     active_workspaces = {}
     for workspace_label, analysis in workspace_analysis.items():
         workspace = workspace_label.raw_target()
         candidate_deps = possible_workspaces[workspace]
         workspace_info = analysis.providers().get(RustAnalyzerInfo)
+        if workspace_info and workspace_info.sysroot not in requested_sysroots:
+            continue
         if workspace_info:
             workspace_deps = {t.raw_target(): () for t in workspace_info.transitive_target_set}
         else:

@@ -19,6 +19,7 @@ use std::ops::Deref;
 use std::path::PathBuf;
 
 use allocative::Allocative;
+use buck2_fs::paths::PathError;
 use buck2_fs::paths::file_name::FileName;
 use buck2_fs::paths::fmt::quoted_display;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
@@ -145,7 +146,7 @@ impl CellRelativePath {
     /// assert!(CellRelativePath::from_path("normalize/./bar").is_err());
     /// assert!(CellRelativePath::from_path("normalize/../bar").is_err());
     /// ```
-    pub fn from_path<P: ?Sized + AsRef<str>>(p: &P) -> buck2_error::Result<&CellRelativePath> {
+    pub fn from_path<P: ?Sized + AsRef<str>>(p: &P) -> Result<&CellRelativePath, PathError> {
         Ok(CellRelativePath::ref_cast(ForwardRelativePath::new(
             p.as_ref(),
         )?))
@@ -183,7 +184,7 @@ impl CellRelativePath {
     ///     path.join(other)
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn join<P: AsRef<ForwardRelativePath>>(&self, path: P) -> CellRelativePathBuf {
         CellRelativePathBuf(self.0.join(path.as_ref()))
@@ -199,7 +200,7 @@ impl CellRelativePath {
     ///     CellRelativePath::from_path("foo/bar")?.parent()
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn parent(&self) -> Option<&CellRelativePath> {
         self.0.parent().map(CellRelativePath::ref_cast)
@@ -220,7 +221,7 @@ impl CellRelativePath {
     ///     CellRelativePath::from_path("usr/bin")?.file_name()
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn file_name(&self) -> Option<&FileName> {
         self.0.file_name()
@@ -236,14 +237,14 @@ impl CellRelativePath {
     /// use buck2_core::cells::paths::CellRelativePath;
     /// use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
     ///
-    /// let path = CellRelativePath::from_path("test/haha/foo.txt")?;
+    /// let path = CellRelativePath::from_path("test/haha/foo.txt").unwrap();
     ///
     /// assert_eq!(
-    ///     path.strip_prefix(CellRelativePath::from_path("test")?)?,
-    ///     ForwardRelativePath::new("haha/foo.txt")?
+    ///     path.strip_prefix(CellRelativePath::from_path("test").unwrap())?,
+    ///     ForwardRelativePath::new("haha/foo.txt").unwrap()
     /// );
     /// assert_eq!(
-    ///     path.strip_prefix(CellRelativePath::from_path("asdf")?)
+    ///     path.strip_prefix(CellRelativePath::from_path("asdf").unwrap())
     ///         .is_err(),
     ///     true
     /// );
@@ -274,7 +275,7 @@ impl CellRelativePath {
     ///
     /// assert!(path.starts_with(CellRelativePath::from_path("some")?));
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn starts_with<P: AsRef<CellRelativePath>>(&self, base: P) -> bool {
         self.0.starts_with(&base.as_ref().0)
@@ -293,7 +294,7 @@ impl CellRelativePath {
     ///
     /// assert!(path.ends_with(ForwardRelativePath::new("foo").unwrap()));
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn ends_with<P: AsRef<ForwardRelativePath>>(&self, child: P) -> bool {
         self.0.ends_with(child.as_ref())
@@ -316,7 +317,7 @@ impl CellRelativePath {
     ///
     /// assert_eq!(Some("foo"), path.file_stem());
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn file_stem(&self) -> Option<&str> {
         self.0.file_stem()
@@ -332,7 +333,7 @@ impl CellRelativePath {
     ///     CellRelativePath::from_path("hi/foo.rs")?.extension()
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn extension(&self) -> Option<&str> {
         self.0.extension()
@@ -352,7 +353,7 @@ impl CellRelativePath {
     /// assert_eq!(it.next(), Some(FileName::unchecked_new("baz")));
     /// assert_eq!(it.next(), None);
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn iter(&self) -> ForwardRelativePathIter<'_> {
         self.0.iter()
@@ -382,7 +383,7 @@ impl<'a> From<&'a ForwardRelativePath> for &'a CellRelativePath {
     ///     CellRelativePath::from_path("foo")?
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     fn from(p: &'a ForwardRelativePath) -> &'a CellRelativePath {
         CellRelativePath::ref_cast(p)
@@ -404,7 +405,7 @@ impl CellRelativePathBuf {
     }
 
     /// Pushes a `RelativePath` to the existing buffer, normalizing it
-    pub fn push_normalized<P: AsRef<RelativePath>>(&mut self, path: P) -> buck2_error::Result<()> {
+    pub fn push_normalized<P: AsRef<RelativePath>>(&mut self, path: P) -> Result<(), PathError> {
         self.0.push_normalized(path)
     }
 
@@ -426,7 +427,7 @@ impl From<CellRelativePathBuf> for ForwardRelativePathBuf {
 }
 
 impl<'a> TryFrom<&'a str> for &'a CellRelativePath {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -442,13 +443,13 @@ impl<'a> TryFrom<&'a str> for &'a CellRelativePath {
     /// assert!(<&CellRelativePath>::try_from("normalize/./bar").is_err());
     /// assert!(<&CellRelativePath>::try_from("normalize/../bar").is_err());
     /// ```
-    fn try_from(s: &'a str) -> buck2_error::Result<&'a CellRelativePath> {
+    fn try_from(s: &'a str) -> Result<&'a CellRelativePath, PathError> {
         Ok(CellRelativePath::ref_cast(ForwardRelativePath::new(s)?))
     }
 }
 
 impl<'a> TryFrom<&'a RelativePath> for &'a CellRelativePath {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -465,7 +466,7 @@ impl<'a> TryFrom<&'a RelativePath> for &'a CellRelativePath {
     ///     <&CellRelativePath>::try_from(RelativePath::unchecked_new("normalize/../bar")).is_err()
     /// );
     /// ```
-    fn try_from(s: &'a RelativePath) -> buck2_error::Result<&'a CellRelativePath> {
+    fn try_from(s: &'a RelativePath) -> Result<&'a CellRelativePath, PathError> {
         Ok(CellRelativePath::ref_cast(ForwardRelativePath::new(
             s.as_str(),
         )?))
@@ -473,7 +474,7 @@ impl<'a> TryFrom<&'a RelativePath> for &'a CellRelativePath {
 }
 
 impl TryFrom<String> for CellRelativePathBuf {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -488,7 +489,7 @@ impl TryFrom<String> for CellRelativePathBuf {
     /// assert!(CellRelativePathBuf::try_from("normalize/./bar".to_owned()).is_err());
     /// assert!(CellRelativePathBuf::try_from("normalize/../bar".to_owned()).is_err());
     /// ```
-    fn try_from(s: String) -> buck2_error::Result<CellRelativePathBuf> {
+    fn try_from(s: String) -> Result<CellRelativePathBuf, PathError> {
         Ok(CellRelativePathBuf::from(ForwardRelativePathBuf::try_from(
             s,
         )?))
@@ -496,7 +497,7 @@ impl TryFrom<String> for CellRelativePathBuf {
 }
 
 impl TryFrom<RelativePathBuf> for CellRelativePathBuf {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion (TODO make ForwardRelativePath a no allocation
     /// conversion)
@@ -512,7 +513,7 @@ impl TryFrom<RelativePathBuf> for CellRelativePathBuf {
     /// assert!(CellRelativePathBuf::try_from(RelativePathBuf::from("normalize/./bar")).is_err());
     /// assert!(CellRelativePathBuf::try_from(RelativePathBuf::from("normalize/../bar")).is_err());
     /// ```
-    fn try_from(p: RelativePathBuf) -> buck2_error::Result<CellRelativePathBuf> {
+    fn try_from(p: RelativePathBuf) -> Result<CellRelativePathBuf, PathError> {
         Ok(CellRelativePathBuf::from(ForwardRelativePathBuf::try_from(
             p,
         )?))
@@ -520,7 +521,7 @@ impl TryFrom<RelativePathBuf> for CellRelativePathBuf {
 }
 
 impl TryFrom<PathBuf> for CellRelativePathBuf {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -536,7 +537,7 @@ impl TryFrom<PathBuf> for CellRelativePathBuf {
     /// assert!(CellRelativePathBuf::try_from(PathBuf::from("normalize/./bar")).is_err());
     /// assert!(CellRelativePathBuf::try_from(PathBuf::from("normalize/../bar")).is_err());
     /// ```
-    fn try_from(p: PathBuf) -> buck2_error::Result<CellRelativePathBuf> {
+    fn try_from(p: PathBuf) -> Result<CellRelativePathBuf, PathError> {
         Ok(CellRelativePathBuf(ForwardRelativePathBuf::try_from(p)?))
     }
 }

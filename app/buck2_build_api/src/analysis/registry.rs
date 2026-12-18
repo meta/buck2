@@ -27,6 +27,7 @@ use buck2_core::execution_types::execution_group::ExecutionGroup;
 use buck2_core::fs::buck_out_path::BuckOutPathKind;
 use buck2_error::BuckErrorOptionContext;
 use buck2_error::internal_error;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutInsertionMap;
@@ -172,10 +173,12 @@ impl<'v> AnalysisRegistry<'v> {
             return Err(DeclaredArtifactError::DeclaredEmptyFileName.into());
         }
 
-        let path = ForwardRelativePath::new(filename)?.to_owned();
+        let path = ForwardRelativePath::new(filename)
+            .categorize_input()?
+            .to_owned();
         let prefix = match prefix {
             None => None,
-            Some(x) => Some(ForwardRelativePath::new(x)?.to_owned()),
+            Some(x) => Some(ForwardRelativePath::new(x).categorize_input()?.to_owned()),
         };
         self.actions.declare_artifact(
             prefix,

@@ -35,6 +35,7 @@ use buck2_execute::dep_file_state::StoredDepFileIdentity;
 use buck2_execute::dep_file_state::StoredDepFileState;
 use buck2_execute::dep_file_state::StoredOutput;
 use buck2_execute::digest_config::DigestConfig;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
@@ -66,6 +67,7 @@ fn output_row_to_stored_output(
     // Validate the path read from the database rather than trusting it: a corrupt row surfaces as an
     // error (skipped by the hydration caller) instead of constructing an invalid path.
     let path = ForwardRelativePathBuf::new(row.output_path)
+        .categorize_internal()
         .buck_error_context("Invalid `output_path` in dep-file db")?;
     Ok(StoredOutput {
         path,

@@ -70,6 +70,7 @@ use buck2_events::dispatch::async_record_root_spans;
 use buck2_events::dispatch::get_dispatcher;
 use buck2_events::dispatch::span_async;
 use buck2_execute::digest_config::HasDigestConfig;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_hash::BuckFixedSortedMap;
 use buck2_hash::BuckMutInsertionMap;
@@ -390,7 +391,9 @@ impl AnonTargetKey {
             } => Ok(TargetLabel::new(
                 PackageLabel::new(
                     cell,
-                    CellRelativePath::new(<&ForwardRelativePath>::try_from(package)?),
+                    CellRelativePath::new(
+                        <&ForwardRelativePath>::try_from(package).categorize_input()?,
+                    ),
                 )?,
                 target_name.as_ref(),
             )),

@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 
 use crate::cells::CellAliasResolver;
@@ -48,7 +49,7 @@ pub fn maybe_parse_cell_path(
 
     let cell_alias = trim_prefix_ascii(cell_alias, AsciiChar::new('@'));
     let cell = cell_alias_resolver.resolve(cell_alias)?;
-    let cell_relative = ForwardRelativePath::new(cell_relative)?;
+    let cell_relative = ForwardRelativePath::new(cell_relative).categorize_input()?;
     let cell_relative = CellRelativePath::new(cell_relative);
 
     Ok(Some(CellPath::new(cell, cell_relative)))

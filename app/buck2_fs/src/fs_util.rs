@@ -42,6 +42,7 @@ pub use crate::error::IoErrorSource;
 use crate::error::IoResultExt;
 use crate::io_counters::IoCounterGuard;
 use crate::io_counters::IoCounterKey;
+use crate::paths::PathResultExt;
 use crate::paths::abs_norm_path::AbsNormPath;
 use crate::paths::abs_norm_path::AbsNormPathBuf;
 use crate::paths::abs_path::AbsPath;
@@ -799,7 +800,7 @@ fn reflink_or_copy_all_impl(from: &AbsNormPath, to: &AbsNormPath) -> buck2_error
             let entry = entry
                 .map_err(|e| IoError::new_with_path("read_dir", from, e).categorize_internal())?;
             let file_name = entry.file_name();
-            let name = ForwardRelativePath::new(&file_name)?;
+            let name = ForwardRelativePath::new(&file_name).categorize_input()?;
             reflink_or_copy_all_impl(&entry.path(), &to.join(name))?;
         }
         Ok(())
@@ -2542,11 +2543,14 @@ mod tests {
         let src = root.join(ForwardRelativePath::new("src").unwrap());
         let dest = root.join(ForwardRelativePath::new("dest").unwrap());
 
-        fs_util::create_dir_all(src.join(ForwardRelativePath::new("sub/subsub")?))?;
-        fs_util::write(src.join(ForwardRelativePath::new("top")?), b"top")?;
-        fs_util::write(src.join(ForwardRelativePath::new("sub/mid")?), b"mid")?;
+        fs_util::create_dir_all(src.join(ForwardRelativePath::new("sub/subsub").unwrap()))?;
+        fs_util::write(src.join(ForwardRelativePath::new("top").unwrap()), b"top")?;
         fs_util::write(
-            src.join(ForwardRelativePath::new("sub/subsub/leaf")?),
+            src.join(ForwardRelativePath::new("sub/mid").unwrap()),
+            b"mid",
+        )?;
+        fs_util::write(
+            src.join(ForwardRelativePath::new("sub/subsub/leaf").unwrap()),
             b"leaf",
         )?;
 

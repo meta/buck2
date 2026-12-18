@@ -15,6 +15,7 @@ use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_directory::directory::entry::DirectoryEntry;
 use buck2_error::BuckErrorOptionContext;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::RelativePathBuf;
 use dupe::Dupe;
 
@@ -28,7 +29,7 @@ use crate::directory::INTERNER;
 use crate::directory::extract_artifact_value;
 use crate::directory::insert_artifact;
 use crate::directory::insert_entry;
-use crate::directory::new_symlink;
+use crate::directory::new_relative_symlink;
 use crate::directory::override_executable_bit;
 use crate::directory::relativize_directory;
 
@@ -66,13 +67,25 @@ impl<'a> ArtifactValueBuilder<'a> {
         insert_artifact(&mut self.builder, path, value)
     }
 
+    /// The symlink that, placed at `dest`, points to `src`.
+    fn symlink_to(
+        &self,
+        src: &ProjectRelativePath,
+        dest: &ProjectRelativePath,
+    ) -> buck2_error::Result<ActionDirectoryMember> {
+        let target = self.project_fs.relative_path(src, dest);
+        Ok(new_relative_symlink(
+            RelativePathBuf::from_system_path(target).categorize_internal()?,
+        ))
+    }
+
     /// Creates a symlink to `src` at `dest`, saying nothing about what is at `src`.
     pub fn add_symlink(
         &mut self,
         src: &ProjectRelativePath,
         dest: &ProjectRelativePath,
     ) -> buck2_error::Result<()> {
-        let symlink = new_symlink(self.project_fs.relative_path(src, dest))?;
+        let symlink = self.symlink_to(src, dest)?;
         self.builder.insert(dest, DirectoryEntry::Leaf(symlink))?;
         Ok(())
     }
@@ -86,7 +99,7 @@ impl<'a> ArtifactValueBuilder<'a> {
         src: ProjectRelativePathBuf,
         dest: &ProjectRelativePath,
     ) -> buck2_error::Result<()> {
-        let symlink = new_symlink(self.project_fs.relative_path(&src, dest))?;
+        let symlink = self.symlink_to(&src, dest)?;
         insert_artifact(&mut self.builder, src, src_value)?;
         let entry = DirectoryEntry::Leaf(symlink);
         self.builder.insert(dest, entry)?;
@@ -124,7 +137,7 @@ impl<'a> ArtifactValueBuilder<'a> {
                     dest,
                 );
                 // RelativePathBuf::from_system_path converts platform-specific path separators.
-                let reldest = RelativePathBuf::from_system_path(&reldest)?;
+                let reldest = RelativePathBuf::from_system_path(&reldest).categorize_internal()?;
                 let s = s.relativized(reldest);
                 DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(Arc::new(s)))
             }

@@ -23,6 +23,7 @@ use buck2_core::target::name::TargetNameRef;
 use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_error::buck2_error;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::file_name::FileName;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
@@ -166,7 +167,9 @@ fn get_cell_path<'v>(
     };
 
     let cell_name = CellName::unchecked_new(cell_name.as_str())?;
-    let mut raw_path_to_output = ForwardRelativePath::new(cell_name.as_str())?.to_buf();
+    let mut raw_path_to_output = ForwardRelativePath::new(cell_name.as_str())
+        .categorize_input()?
+        .to_buf();
 
     cell_resolver.get(cell_name)?;
 
@@ -336,7 +339,9 @@ impl BuckOutPathParser {
     // Validates and parses the buck-out path, returning the `BuckOutPathType`. Assumes
     // that the inputted path is not a symlink.
     pub(crate) fn parse(&self, output_path: &str) -> buck2_error::Result<BuckOutPathType> {
-        let path_as_forward_rel_path = ForwardRelativePathBuf::new(output_path.to_owned())?;
+        let path_as_forward_rel_path = ForwardRelativePathBuf::new(output_path.to_owned())
+            .categorize_input()
+            .with_buck_error_context(|| format!("Not a buck-out path: `{output_path}`"))?;
         let mut iter = path_as_forward_rel_path.iter().peekable();
 
         validate_buck_out_and_isolation_prefix(&mut iter, output_path)?;
@@ -401,7 +406,8 @@ impl BuckOutPathParser {
                             }
                         }
                         let path_after_target_name =
-                            ForwardRelativePathBuf::new(iter.clone().join("/"))?;
+                            ForwardRelativePathBuf::new(iter.clone().join("/"))
+                                .categorize_internal()?;
                         let common_attrs = BuckOutPathTypeCommon {
                             config_hash: buck_out_path_data.config_hash,
                             content_hash: buck_out_path_data.content_hash,

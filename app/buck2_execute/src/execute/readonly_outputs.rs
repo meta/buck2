@@ -23,6 +23,7 @@ use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
@@ -77,7 +78,7 @@ fn make_writable(path: &AbsNormPath) -> buck2_error::Result<()> {
                 buck2_fs::error::IoError::new_with_path("read_dir", path, e).categorize_internal()
             })?;
             let name = entry.file_name();
-            make_writable(&path.join(ForwardRelativePath::new(&name)?))?;
+            make_writable(&path.join(ForwardRelativePath::new(&name).categorize_input()?))?;
         }
     } else if file_type.is_file() {
         if shared(&metadata) {

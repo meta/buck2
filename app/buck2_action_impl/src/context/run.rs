@@ -37,6 +37,7 @@ use buck2_core::execution_types::executor_config::ReGangWorker;
 use buck2_core::execution_types::executor_config::RemoteExecutorDependency;
 use buck2_error::BuckErrorContext;
 use buck2_error::conversion::from_any_with_tag;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_hash::BuckMutInsertionSet;
@@ -555,7 +556,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
 
         let metadata_param = match (metadata_env_var.into_option(), metadata_path.into_option()) {
             (Some(env_var), Some(path)) => {
-                let path: ForwardRelativePathBuf = path.to_owned().try_into()?;
+                let path: ForwardRelativePathBuf = path.to_owned().try_into().categorize_input()?;
                 this.state()?.claim_output_path(eval, &path)?;
                 buck2_error::Ok(Some(Box::new(MetadataParameter {
                     env_var: env_var.to_owned(),

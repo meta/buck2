@@ -36,5 +36,7 @@ pub mod relative_path;
 
 pub use into_filename_buf_iterator::IntoFileNameBufIterator;
 
+pub use self::relative_path::PathError;
+pub use self::relative_path::PathResultExt;
 pub use self::relative_path::RelativePath;
 pub use self::relative_path::RelativePathBuf;

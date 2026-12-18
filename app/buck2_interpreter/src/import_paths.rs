@@ -22,6 +22,7 @@ use buck2_core::cells::cell_path::CellPath;
 use buck2_core::cells::name::CellName;
 use buck2_core::cells::paths::CellRelativePathBuf;
 use buck2_core::pattern::parse_package::maybe_parse_cell_path;
+use buck2_fs::paths::PathResultExt;
 use dice::DiceComputations;
 use dice::EqualityBehavior;
 use dice::Key;
@@ -54,7 +55,8 @@ impl ImplicitImportPaths {
                 let path = match maybe_parse_cell_path(&i, cell_alias_resolver)? {
                     Some(cell_path) => cell_path,
                     None => {
-                        let path = CellRelativePathBuf::try_from(i.to_string())?;
+                        let path =
+                            CellRelativePathBuf::try_from(i.to_string()).categorize_input()?;
                         CellPath::new(cell_alias_resolver.resolve_self(), &path)
                     }
                 };

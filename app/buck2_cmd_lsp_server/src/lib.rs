@@ -37,6 +37,7 @@ use buck2_error::internal_error;
 use buck2_events::dispatch::span_async;
 use buck2_events::dispatch::with_dispatcher;
 use buck2_events::dispatch::with_dispatcher_async;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_path::AbsPath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_hash::BuckMutMap;
@@ -397,9 +398,10 @@ impl<'a> BuckLspContext<'a> {
 
         let path_str = path.to_str().internal_error("Path is not UTF-8")?;
 
-        let cell_path = cell_resolver.get_cell_path(&ProjectRelativePath::new(
-            path_str.strip_prefix('/').unwrap_or(path_str),
-        )?);
+        let cell_path = cell_resolver.get_cell_path(
+            &ProjectRelativePath::new(path_str.strip_prefix('/').unwrap_or(path_str))
+                .categorize_input()?,
+        );
 
         match path.extension() {
             Some(e) if e == "bxl" => Ok(OwnedStarlarkModulePath::BxlFile(BxlFilePath::new(
@@ -542,7 +544,8 @@ impl<'a> BuckLspContext<'a> {
                             // In the case of external cells, we need to actually materialize
                             // this thing on disk, so treat it like a source artifact
                             let buildfile: &PackageRelativePath =
-                                PackageRelativePath::new(listing.buildfile())?;
+                                PackageRelativePath::new(listing.buildfile())
+                                    .categorize_internal()?;
                             let source_path =
                                 SourcePath::new(package.dupe(), PackedStr::new(buildfile));
                             let relative_path = artifact_fs.resolve_source(source_path.as_ref())?;

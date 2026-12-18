@@ -15,6 +15,7 @@ use std::hash::Hasher;
 use std::sync::Arc;
 
 use allocative::Allocative;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use derive_more::Display;
@@ -187,7 +188,7 @@ impl BuckOutScratchPath {
             ForwardRelativePath::new(x).ok()
         }
 
-        let path = ForwardRelativePath::new(category.as_str())?;
+        let path = ForwardRelativePath::new(category.as_str()).categorize_internal()?;
         let path = match identifier {
             Some(v) => {
                 if let Some(v) = is_sensible(v) {
@@ -197,7 +198,7 @@ impl BuckOutScratchPath {
                     let mut hasher = DefaultHasher::new();
                     v.hash(&mut hasher);
                     let output_hash = format!("{}{:016x}", MAKE_SENSIBLE_PREFIX, hasher.finish());
-                    path.join(ForwardRelativePath::new(&output_hash)?)
+                    path.join(ForwardRelativePath::new(&output_hash).categorize_internal()?)
                 }
             }
             _ => path.to_buf(),

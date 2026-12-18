@@ -22,6 +22,7 @@ use buck2_events::dispatch::EventDispatcher;
 use buck2_events::dispatch::get_dispatcher_opt;
 use buck2_events::dispatch::with_dispatcher_opt_async;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_hash::BuckMutMap;
 use buck2_hash::IntentionallyStdHashMap;
@@ -475,7 +476,9 @@ impl DebugServer for ServerState {
             // rewrite the sources to be absolute (like vscode sent us)
             if let Some(source) = &mut frame.source {
                 if let Some(path) = &mut source.path {
-                    let abs_path = self.project_root.resolve(ProjectRelativePath::new(path)?);
+                    let abs_path = self
+                        .project_root
+                        .resolve(ProjectRelativePath::new(path).categorize_internal()?);
                     *path = abs_path.to_string();
                 }
             }

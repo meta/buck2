@@ -95,6 +95,7 @@ use buck2_execute::materialize::materializer::ReadLease;
 use buck2_file_watcher::dep_files::CREATE_DEP_FILE_CACHE;
 use buck2_file_watcher::dep_files::DepFileCache;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::file_name::FileName;
 use buck2_fs::paths::file_name::FileNameBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
@@ -876,8 +877,8 @@ impl LoadedEntry {
             .map(|i| {
                 buck2_error::Ok(DeclaredDepFileIdentity {
                     label: Arc::from(i.label.as_str()),
-                    path: ForwardRelativePathBuf::new(i.path)?,
-                    projected: ForwardRelativePathBuf::new(i.projected)?,
+                    path: ForwardRelativePathBuf::new(i.path).categorize_internal()?,
+                    projected: ForwardRelativePathBuf::new(i.projected).categorize_internal()?,
                     is_content_based: i.is_content_based,
                 })
             })
@@ -2831,6 +2832,7 @@ impl ConcreteDepFiles {
             }
 
             let path = ForwardRelativePathNormalizer::normalize_path(line)
+                .categorize_input()
                 .buck_error_context("Invalid line encountered in dep file")?;
 
             if let Err(e) = Self::add_path_to_selector(path, &mut selector, fs, builder) {

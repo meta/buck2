@@ -15,6 +15,7 @@ use buck2_core::cells::cell_root_path::CellRootPathBuf;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_error::BuckErrorContext;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_path::AbsPath;
 use buck2_fs::paths::abs_path::AbsPathBuf;
 use pagable::Pagable;
@@ -60,6 +61,7 @@ impl ConfigOverrideExt for ConfigOverride {
             .map(|p| {
                 ProjectRelativePath::new(p)
                     .map(CellRootPath::new)
+                    .categorize_internal()
                     .internal_error("Client should have sent a valid path")
             })
             .transpose()
@@ -156,7 +158,10 @@ async fn resolve_config_file_arg(
     file_ops: &mut dyn ConfigParserFileOps,
 ) -> buck2_error::Result<ResolvedConfigFile> {
     if let Some(cell_path) = cell {
-        let proj_path = cell_path.as_project_relative_path().join_normalized(arg)?;
+        let proj_path = cell_path
+            .as_project_relative_path()
+            .join_normalized(arg)
+            .categorize_input()?;
         return Ok(ResolvedConfigFile::Project(proj_path));
     }
 

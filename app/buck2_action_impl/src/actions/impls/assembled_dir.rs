@@ -34,6 +34,7 @@ use buck2_error::internal_error;
 use buck2_execute::artifact_utils::ArtifactValueBuilder;
 use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::execute::command_executor::ActionExecutionTimingData;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutInsertionSet;
@@ -156,6 +157,7 @@ impl UnregisteredAssembledDirAction {
                     (
                         as_artifact.get_artifact_group()?,
                         ForwardRelativePathBuf::try_from(k.to_owned())
+                            .categorize_input()
                             .buck_error_context("dict key must be a forward relative path")?
                             .into_box(),
                         copy,
@@ -214,6 +216,7 @@ impl UnregisteredAssembledDirAction {
             args.push((
                 as_artifact.get_artifact_group()?,
                 ForwardRelativePathBuf::try_from(k.to_owned())
+                    .categorize_input()
                     .buck_error_context("dict key must be a forward relative path")?
                     .into_box(),
                 mode,

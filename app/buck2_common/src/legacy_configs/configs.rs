@@ -17,6 +17,7 @@ use allocative::Allocative;
 use buck2_cli_proto::ConfigOverride;
 use buck2_core::cells::cell_root_path::CellRootPath;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
+use buck2_fs::paths::PathResultExt;
 use buck2_hash::BuckFixedSortedMap;
 use buck2_hash::BuckMutMap;
 use dupe::Dupe;
@@ -347,7 +348,7 @@ pub mod testing {
         config_args: &[ConfigOverride],
     ) -> buck2_error::Result<LegacyBuckConfig> {
         let mut file_ops = TestConfigParserFileOps::new(data)?;
-        let path = ProjectRelativePath::new(cell_path)?;
+        let path = ProjectRelativePath::new(cell_path).categorize_internal()?;
         futures::executor::block_on(async {
             // As long as people don't pass config files, making up values here is ok
             let processed_config_args = resolve_config_args(config_args, &mut file_ops).await?;
@@ -372,7 +373,9 @@ pub mod testing {
             let mut holder_data = BuckMutMap::default();
             for (file, content) in data {
                 holder_data.insert(
-                    ProjectRelativePath::new(*file)?.to_owned(),
+                    ProjectRelativePath::new(*file)
+                        .categorize_internal()?
+                        .to_owned(),
                     (*content).to_owned(),
                 );
             }
@@ -913,7 +916,7 @@ pub(crate) mod tests {
         let res = futures::executor::block_on(LegacyBuckConfig::finish_parse(
             Vec::new(),
             &[ConfigPath::Project(
-                ProjectRelativePath::new("config")?.to_owned(),
+                ProjectRelativePath::new("config").unwrap().to_owned(),
             )],
             CellRootPath::new(ProjectRelativePath::empty()),
             &mut ops,

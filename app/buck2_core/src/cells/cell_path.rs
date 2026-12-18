@@ -146,7 +146,7 @@ impl CellPath {
     ///     path.join(other)
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     #[inline]
     pub fn join<P: AsRef<ForwardRelativePath>>(self, path: P) -> CellPath {

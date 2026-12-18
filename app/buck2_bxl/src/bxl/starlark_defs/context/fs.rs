@@ -24,6 +24,7 @@ use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_core::package::PackageLabel;
 use buck2_core::package::package_relative_path::PackageRelativePath;
 use buck2_core::package::source_path::SourcePath;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_node::nodes::unconfigured::TargetNode;
 use buck2_util::arc_str::PackedStr;
@@ -294,7 +295,8 @@ impl<'v> StarlarkValue<'v> for BxlFilesystem<'v> {
                     };
 
                     let package_relative_path =
-                        PackageRelativePath::new(forward_relative_path.as_path())?;
+                        PackageRelativePath::new(forward_relative_path.as_path())
+                            .categorize_internal()?;
                     Ok(SourcePath::new(
                         package_label,
                         PackedStr::new(package_relative_path),

@@ -38,6 +38,7 @@ use buck2_core::package::source_path::SourcePathRef;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
 use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
 use buck2_error::BuckErrorContext;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_path::AbsPath;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_hash::BuckMutMap;
@@ -689,7 +690,7 @@ impl<'v> StarlarkValue<'v> for StarlarkConfiguredTargetNode {
                     .buck_error_context("Given path does not belong to the project root")?,
             )
         } else {
-            Cow::Borrowed(ProjectRelativePath::new(path).buck_error_context(
+            Cow::Borrowed(ProjectRelativePath::new(path).categorize_input().buck_error_context(
                 "Given path should either be absolute or a forward pointing project relative path",
             )?)
         };

@@ -30,6 +30,7 @@ use buck2_core::pattern::pattern_type::PatternType;
 use buck2_core::pattern::pattern_type::ProvidersPatternExtra;
 use buck2_core::pattern::pattern_type::TargetPatternExtra;
 use buck2_core::provider::label::ProvidersLabel;
+use buck2_fs::paths::PathResultExt;
 use buck2_node::attrs::arena::AttrToken;
 use buck2_node::attrs::arena::CoercedAttrArenaBuilder;
 use buck2_node::attrs::coerced_path::CoercedDirectory;
@@ -330,7 +331,7 @@ impl<'v> AttrCoercionContext<'v> for BuildAttrCoercionContext {
     }
 
     fn coerce_path(&self, value: &str, allow_directory: bool) -> buck2_error::Result<CoercedPath> {
-        let path = <&PackageRelativePath>::try_from(value)?;
+        let path = <&PackageRelativePath>::try_from(value).categorize_input()?;
         let (package, listing) = self.require_enclosing_package(value)?;
 
         if let Some(path) = listing.get_file(path) {

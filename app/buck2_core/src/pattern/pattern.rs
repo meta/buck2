@@ -16,6 +16,7 @@ use std::sync::LazyLock;
 use allocative::Allocative;
 use buck2_error::BuckErrorContext;
 use buck2_error::buck2_error;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::relative_path::Component;
 use buck2_fs::paths::relative_path::RelativePath;
@@ -1141,7 +1142,9 @@ where
         let cell = cell_alias_resolver.resolve(cell_alias)?;
         CellPath::new(
             cell,
-            CellRelativePath::new(<&ForwardRelativePath>::try_from(pattern.package_path())?),
+            CellRelativePath::new(
+                <&ForwardRelativePath>::try_from(pattern.package_path()).categorize_input()?,
+            ),
         )
     } else {
         let package_path = pattern.package_path();

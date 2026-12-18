@@ -21,6 +21,7 @@ use buck2_error::ErrorTag;
 use buck2_fs::IoResultExt;
 use buck2_fs::fs_util;
 use buck2_fs::fs_util::IoError;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::RelativePath;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_path::AbsPath;
@@ -71,7 +72,8 @@ impl ConfigPath {
                 .parent()
                 .internal_error("file has no parent")?
                 .join_normalized(rel)
-                .map(ConfigPath::Project)?),
+                .map(ConfigPath::Project)
+                .categorize_input()?),
             ConfigPath::Global(path) => Ok(ConfigPath::Global(
                 path.parent()
                     .internal_error("file has no parent")?

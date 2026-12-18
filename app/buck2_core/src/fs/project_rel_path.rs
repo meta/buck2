@@ -49,15 +49,15 @@
 //! let project_rel = fs.relativize(some_path)?;
 //!
 //! assert_eq!(
-//!     Cow::Borrowed(ProjectRelativePath::new("buck/BUCK")?),
+//!     Cow::Borrowed(ProjectRelativePath::new("buck/BUCK").unwrap()),
 //!     project_rel
 //! );
 //! assert_eq!(some_path.to_buf(), fs.resolve(project_rel.as_ref()));
 //!
 //! let rel_path = RelativePath::unchecked_new("../src");
-//! let project_rel_2 = project_rel.join_normalized(rel_path)?;
+//! let project_rel_2 = project_rel.join_normalized(rel_path).unwrap();
 //! assert_eq!(
-//!     ProjectRelativePathBuf::try_from("buck/src".to_owned())?,
+//!     ProjectRelativePathBuf::try_from("buck/src".to_owned()).unwrap(),
 //!     project_rel_2
 //! );
 //!
@@ -76,6 +76,7 @@ use std::path::PathBuf;
 
 use allocative::Allocative;
 use buck2_fs::paths::IntoFileNameBufIterator;
+use buck2_fs::paths::PathError;
 use buck2_fs::paths::file_name::FileName;
 use buck2_fs::paths::file_name::FileNameBuf;
 use buck2_fs::paths::fmt::quoted_display;
@@ -216,7 +217,7 @@ impl ProjectRelativePath {
     /// assert!(ProjectRelativePath::new(Path::new("normalize/./bar")).is_err());
     /// assert!(ProjectRelativePath::new(Path::new("normalize/../bar")).is_err());
     /// ```
-    pub fn new<P: ?Sized + AsRef<Path>>(p: &P) -> buck2_error::Result<&ProjectRelativePath> {
+    pub fn new<P: ?Sized + AsRef<Path>>(p: &P) -> Result<&ProjectRelativePath, PathError> {
         Ok(ProjectRelativePath::ref_cast(ForwardRelativePath::new(p)?))
     }
 
@@ -249,7 +250,7 @@ impl ProjectRelativePath {
     ///     path.join(other)
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn join<P: AsRef<ForwardRelativePath>>(&self, path: P) -> ProjectRelativePathBuf {
         ProjectRelativePathBuf(self.0.join(path.as_ref()))
@@ -265,7 +266,7 @@ impl ProjectRelativePath {
     ///     ProjectRelativePath::new("foo/bar")?.parent()
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn parent(&self) -> Option<&ProjectRelativePath> {
         self.0.parent().map(ProjectRelativePath::ref_cast)
@@ -286,7 +287,7 @@ impl ProjectRelativePath {
     ///     ProjectRelativePath::new("usr/bin")?.file_name()
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn file_name(&self) -> Option<&FileName> {
         self.0.file_name()
@@ -302,14 +303,14 @@ impl ProjectRelativePath {
     /// use buck2_core::fs::project_rel_path::ProjectRelativePath;
     /// use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
     ///
-    /// let path = ProjectRelativePath::new("test/haha/foo.txt")?;
+    /// let path = ProjectRelativePath::new("test/haha/foo.txt").unwrap();
     ///
     /// assert_eq!(
-    ///     path.strip_prefix(ProjectRelativePath::new("test")?)?,
-    ///     ForwardRelativePath::new("haha/foo.txt")?
+    ///     path.strip_prefix(ProjectRelativePath::new("test").unwrap())?,
+    ///     ForwardRelativePath::new("haha/foo.txt").unwrap()
     /// );
     /// assert_eq!(
-    ///     path.strip_prefix(ProjectRelativePath::new("asdf")?)
+    ///     path.strip_prefix(ProjectRelativePath::new("asdf").unwrap())
     ///         .is_err(),
     ///     true
     /// );
@@ -355,7 +356,7 @@ impl ProjectRelativePath {
     ///
     /// assert!(path.starts_with(ProjectRelativePath::new("some")?));
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn starts_with<P: AsRef<ProjectRelativePath>>(&self, base: P) -> bool {
         self.0.starts_with(&base.as_ref().0)
@@ -374,7 +375,7 @@ impl ProjectRelativePath {
     ///
     /// assert!(path.ends_with(ForwardRelativePath::new("foo").unwrap()));
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn ends_with<P: AsRef<ForwardRelativePath>>(&self, child: P) -> bool {
         self.0.ends_with(child.as_ref())
@@ -397,7 +398,7 @@ impl ProjectRelativePath {
     ///
     /// assert_eq!(Some("foo"), path.file_stem());
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn file_stem(&self) -> Option<&str> {
         self.0.file_stem()
@@ -413,7 +414,7 @@ impl ProjectRelativePath {
     ///     ProjectRelativePath::new("hi/foo.rs")?.extension()
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn extension(&self) -> Option<&str> {
         self.0.extension()
@@ -440,12 +441,12 @@ impl ProjectRelativePath {
     ///     true
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn join_normalized<P: AsRef<RelativePath>>(
         &self,
         path: P,
-    ) -> buck2_error::Result<ProjectRelativePathBuf> {
+    ) -> Result<ProjectRelativePathBuf, PathError> {
         let inner = self.0.join_normalized(path)?;
         // TODO need verify?
         Ok(ProjectRelativePathBuf(inner))
@@ -465,7 +466,7 @@ impl ProjectRelativePath {
     /// assert_eq!(it.next(), Some(FileName::unchecked_new("baz")));
     /// assert_eq!(it.next(), None);
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn iter(&self) -> ForwardRelativePathIter<'_> {
         self.0.iter()
@@ -491,7 +492,7 @@ impl<'a> From<&'a ForwardRelativePath> for &'a ProjectRelativePath {
     ///     ProjectRelativePath::new("foo")?
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     fn from(p: &'a ForwardRelativePath) -> &'a ProjectRelativePath {
         ProjectRelativePath::ref_cast(p)
@@ -518,7 +519,7 @@ impl ProjectRelativePathBuf {
     }
 
     /// Pushes a `RelativePath` to the existing buffer, normalizing it
-    pub fn push_normalized<P: AsRef<RelativePath>>(&mut self, path: P) -> buck2_error::Result<()> {
+    pub fn push_normalized<P: AsRef<RelativePath>>(&mut self, path: P) -> Result<(), PathError> {
         self.0.push_normalized(path)
     }
 
@@ -546,7 +547,7 @@ impl From<ProjectRelativePathBuf> for RelativePathBuf {
 }
 
 impl<'a> TryFrom<&'a str> for &'a ProjectRelativePath {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -562,13 +563,13 @@ impl<'a> TryFrom<&'a str> for &'a ProjectRelativePath {
     /// assert!(<&ProjectRelativePath>::try_from("normalize/./bar").is_err());
     /// assert!(<&ProjectRelativePath>::try_from("normalize/../bar").is_err());
     /// ```
-    fn try_from(s: &'a str) -> buck2_error::Result<&'a ProjectRelativePath> {
+    fn try_from(s: &'a str) -> Result<&'a ProjectRelativePath, PathError> {
         Ok(ProjectRelativePath::ref_cast(ForwardRelativePath::new(s)?))
     }
 }
 
 impl<'a> TryFrom<&'a RelativePath> for &'a ProjectRelativePath {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -587,7 +588,7 @@ impl<'a> TryFrom<&'a RelativePath> for &'a ProjectRelativePath {
     ///     <&ProjectRelativePath>::try_from(RelativePath::unchecked_new("normalize/../bar")).is_err()
     /// );
     /// ```
-    fn try_from(s: &'a RelativePath) -> buck2_error::Result<&'a ProjectRelativePath> {
+    fn try_from(s: &'a RelativePath) -> Result<&'a ProjectRelativePath, PathError> {
         Ok(ProjectRelativePath::ref_cast(ForwardRelativePath::new(
             s.as_str(),
         )?))
@@ -595,7 +596,7 @@ impl<'a> TryFrom<&'a RelativePath> for &'a ProjectRelativePath {
 }
 
 impl TryFrom<String> for ProjectRelativePathBuf {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -610,7 +611,7 @@ impl TryFrom<String> for ProjectRelativePathBuf {
     /// assert!(ProjectRelativePathBuf::try_from("normalize/./bar".to_owned()).is_err());
     /// assert!(ProjectRelativePathBuf::try_from("normalize/../bar".to_owned()).is_err());
     /// ```
-    fn try_from(s: String) -> buck2_error::Result<ProjectRelativePathBuf> {
+    fn try_from(s: String) -> Result<ProjectRelativePathBuf, PathError> {
         Ok(ProjectRelativePathBuf::from(
             ForwardRelativePathBuf::try_from(s)?,
         ))
@@ -618,7 +619,7 @@ impl TryFrom<String> for ProjectRelativePathBuf {
 }
 
 impl TryFrom<RelativePathBuf> for ProjectRelativePathBuf {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion (TODO make ForwardRelativePath a no allocation
     /// conversion)
@@ -634,7 +635,7 @@ impl TryFrom<RelativePathBuf> for ProjectRelativePathBuf {
     /// assert!(ProjectRelativePathBuf::try_from(RelativePathBuf::from("normalize/./bar")).is_err());
     /// assert!(ProjectRelativePathBuf::try_from(RelativePathBuf::from("normalize/../bar")).is_err());
     /// ```
-    fn try_from(p: RelativePathBuf) -> buck2_error::Result<ProjectRelativePathBuf> {
+    fn try_from(p: RelativePathBuf) -> Result<ProjectRelativePathBuf, PathError> {
         Ok(ProjectRelativePathBuf::from(
             ForwardRelativePathBuf::try_from(p)?,
         ))
@@ -642,7 +643,7 @@ impl TryFrom<RelativePathBuf> for ProjectRelativePathBuf {
 }
 
 impl TryFrom<PathBuf> for ProjectRelativePathBuf {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -658,7 +659,7 @@ impl TryFrom<PathBuf> for ProjectRelativePathBuf {
     /// assert!(ProjectRelativePathBuf::try_from(PathBuf::from("normalize/./bar")).is_err());
     /// assert!(ProjectRelativePathBuf::try_from(PathBuf::from("normalize/../bar")).is_err());
     /// ```
-    fn try_from(p: PathBuf) -> buck2_error::Result<ProjectRelativePathBuf> {
+    fn try_from(p: PathBuf) -> Result<ProjectRelativePathBuf, PathError> {
         Ok(ProjectRelativePathBuf(ForwardRelativePathBuf::try_from(p)?))
     }
 }

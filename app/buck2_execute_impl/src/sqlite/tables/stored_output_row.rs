@@ -28,6 +28,7 @@ use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::dep_file_state::StoredOutputValue;
 use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::directory::ActionDirectoryMember;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 
 use crate::materializers::artifact_type::ArtifactType;
@@ -174,6 +175,7 @@ impl StoredOutputColumns {
                     .symlink_remaining_path
                     .map(ForwardRelativePathBuf::new)
                     .transpose()
+                    .categorize_internal()
                     .buck_error_context("Invalid symlink `remaining_path`")?
                     .unwrap_or_default();
                 ActionDirectoryMember::ExternalSymlink(Arc::new(ExternalSymlink::new(

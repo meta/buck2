@@ -60,6 +60,7 @@ use buck2_execute::re::manager::ManagedRemoteExecutionClient;
 use buck2_execute::re::output_trees_download_config::OutputTreesDownloadConfig;
 use buck2_execute::re::remote_action_result::RemoteActionResult;
 use buck2_execute::re::ttl::re_expiration_from_ttl;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::RelativePathBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_hash::BuckMutInsertionMap;
@@ -520,9 +521,11 @@ impl CasDownloader<'_> {
         }
 
         for x in output_spec.output_symlinks() {
-            let entry = DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(Arc::new(
-                Symlink::new(RelativePathBuf::from_system_path(Path::new(&x.target))?),
-            )));
+            let entry =
+                DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(Arc::new(Symlink::new(
+                    RelativePathBuf::from_system_path(Path::new(&x.target))
+                        .categorize_internal()?,
+                ))));
             input_dir.insert(re_forward_path(x.name.as_str())?, entry)?;
         }
         *phases.local_bookkeeping.get_or_insert_default() += Instant::now() - start;
@@ -636,6 +639,7 @@ fn output_payloads(
 fn re_forward_path(re_path: &str) -> buck2_error::Result<&ForwardRelativePath> {
     // RE sends us paths with trailing slash.
     ForwardRelativePath::new_trim_trailing_slashes(re_path)
+        .categorize_internal()
         .buck_error_context("Path received from RE is not normalized.")
 }
 

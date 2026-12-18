@@ -23,6 +23,7 @@ use buck2_fs::IoResultExt;
 use buck2_fs::async_fs_util::spawn_blocking;
 use buck2_fs::error::tag_eden_io_error;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::RelativePathBuf;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_path::AbsPath;
@@ -339,6 +340,7 @@ impl ExactPathMetadata {
                         .parent()
                         .expect("We pushed a component to this so it cannot be empty")
                         .join_system_normalized(&dest)
+                        .categorize_input()
                         .with_buck_error_context(|| {
                             format!("Invalid symlink at `{}`: `{}`", curr.path, dest.display())
                         })?;

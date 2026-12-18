@@ -16,6 +16,7 @@ use buck2_error::BuckErrorContext;
 use buck2_error::internal_error;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_path::AbsPathBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_interpreter_for_build::interpreter::globals::register_analysis_natives;
@@ -54,6 +55,7 @@ pub(crate) fn write_docs_to_subdir(
         {
             path.push(
                 ForwardRelativePath::new(&doc_path)
+                    .categorize_internal()
                     .internal_error("Doc paths should be forward relative")?
                     .as_path(),
             );
@@ -62,6 +64,7 @@ pub(crate) fn write_docs_to_subdir(
             doc_path.push_str(".md");
             path.push(
                 ForwardRelativePath::new(&doc_path)
+                    .categorize_internal()
                     .internal_error("Doc paths should be forward relative")?
                     .as_path(),
             );

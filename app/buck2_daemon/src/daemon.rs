@@ -248,9 +248,9 @@ fn verify_buck_out_dir(paths: &InvocationPaths) -> buck2_error::Result<()> {
 #    http://www.brynosaurus.com/cachedir/
 "#;
 
-    if let Some(mut file) =
-        fs_util::create_file_if_not_exists(path.join(ForwardRelativePath::new("CACHEDIR.TAG")?))?
-    {
+    if let Some(mut file) = fs_util::create_file_if_not_exists(
+        path.join(ForwardRelativePath::unchecked_new("CACHEDIR.TAG")),
+    )? {
         file.write_all(CACHEDIR_TAG_CONTENTS.as_bytes())?;
     }
 

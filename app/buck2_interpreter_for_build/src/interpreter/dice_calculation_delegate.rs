@@ -28,6 +28,7 @@ use buck2_error::BuckErrorContext;
 use buck2_error::internal_error;
 use buck2_events::dispatch::span;
 use buck2_events::dispatch::span_async_simple;
+use buck2_fs::paths::PathResultExt;
 use buck2_interpreter::allow_relative_paths::HasAllowRelativePaths;
 use buck2_interpreter::dice::starlark_provider::StarlarkEvalKind;
 use buck2_interpreter::factory::StarlarkEvaluatorProvider;
@@ -591,7 +592,7 @@ impl<'c, 'd: 'c> DiceCalculationDelegate<'c, 'd> {
     ) -> buck2_error::Result<SuperPackage> {
         for package_file_name in PackageFilePath::package_file_names() {
             if package_listing
-                .get_file(PackageRelativePath::new(package_file_name)?)
+                .get_file(PackageRelativePath::new(package_file_name).categorize_internal()?)
                 .is_some()
             {
                 return self.eval_package_file(package).await;

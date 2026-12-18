@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::de::Error;
 
+use crate::paths::PathResultExt;
 use crate::paths::abs_path::AbsPath;
 use crate::paths::abs_path::AbsPathBuf;
 use crate::paths::forward_rel_path::ForwardRelativePath;
@@ -136,14 +137,14 @@ impl AbsNormPath {
     ///     let abs_path = AbsNormPath::new("/my")?;
     ///     assert_eq!(
     ///         AbsNormPathBuf::from("/my/foo/bar".into())?,
-    ///         abs_path.join(ForwardRelativePath::new("foo/bar")?)
+    ///         abs_path.join(ForwardRelativePath::new("foo/bar").unwrap())
     ///     );
     /// } else {
     ///     let abs_path = AbsNormPath::new("C:\\my")?;
     ///     assert_eq!(
     ///         "C:\\my\\foo\\bar",
     ///         abs_path
-    ///             .join(ForwardRelativePath::new("foo/bar")?)
+    ///             .join(ForwardRelativePath::new("foo/bar").unwrap())
     ///             .to_string()
     ///     );
     /// }
@@ -214,7 +215,7 @@ impl AbsNormPath {
     ///
     ///     assert_eq!(
     ///         path.strip_prefix(AbsNormPath::new("/test")?)?,
-    ///         Cow::Borrowed(ForwardRelativePath::new("foo/bar.txt")?)
+    ///         Cow::Borrowed(ForwardRelativePath::new("foo/bar.txt").unwrap())
     ///     );
     ///     assert!(path.strip_prefix(AbsNormPath::new("/asdf")?).is_err());
     /// } else {
@@ -224,30 +225,30 @@ impl AbsNormPath {
     ///     // can compare it to Cow::Borrowed.
     ///     assert_eq!(
     ///         path.strip_prefix(AbsNormPath::new("c:/test")?)?,
-    ///         Cow::Borrowed(ForwardRelativePath::new("foo/bar.txt")?)
+    ///         Cow::Borrowed(ForwardRelativePath::new("foo/bar.txt").unwrap())
     ///     );
     ///     assert_eq!(
     ///         path.strip_prefix(AbsNormPath::new(r"c:\test")?)?,
-    ///         Cow::Borrowed(ForwardRelativePath::new("foo/bar.txt")?)
+    ///         Cow::Borrowed(ForwardRelativePath::new("foo/bar.txt").unwrap())
     ///     );
     ///     assert_eq!(
     ///         path.strip_prefix(AbsNormPath::new(r"\\?\c:\test")?)?,
-    ///         Cow::Borrowed(ForwardRelativePath::new("foo/bar.txt")?)
+    ///         Cow::Borrowed(ForwardRelativePath::new("foo/bar.txt").unwrap())
     ///     );
     ///     assert!(path.strip_prefix(AbsNormPath::new("c:/asdf")?).is_err());
     ///
     ///     let shared_path = AbsNormPath::new(r"\\server\share\foo\bar.txt")?;
     ///     assert_eq!(
     ///         shared_path.strip_prefix(AbsNormPath::new(r"\\server\share\")?)?,
-    ///         Cow::Borrowed(ForwardRelativePath::new("foo/bar.txt")?)
+    ///         Cow::Borrowed(ForwardRelativePath::new("foo/bar.txt").unwrap())
     ///     );
     ///     assert_eq!(
     ///         shared_path.strip_prefix(AbsNormPath::new(r"\\server\share\foo")?)?,
-    ///         Cow::Borrowed(ForwardRelativePath::new("bar.txt")?)
+    ///         Cow::Borrowed(ForwardRelativePath::new("bar.txt").unwrap())
     ///     );
     ///     assert_eq!(
     ///         shared_path.strip_prefix(AbsNormPath::new(r"\\?\UNC\server\share\foo")?)?,
-    ///         Cow::Borrowed(ForwardRelativePath::new("bar.txt")?)
+    ///         Cow::Borrowed(ForwardRelativePath::new("bar.txt").unwrap())
     ///     );
     ///     assert!(
     ///         shared_path
@@ -268,7 +269,9 @@ impl AbsNormPath {
         base: P,
     ) -> buck2_error::Result<Cow<'_, ForwardRelativePath>> {
         let stripped_path = self.strip_prefix_impl(base.as_ref())?;
-        ForwardRelativePathNormalizer::normalize_path(stripped_path)
+        // The rest of a normalized path is normalized, so only a non-UTF-8 path fails here, and
+        // buck2 builds none.
+        ForwardRelativePathNormalizer::normalize_path(stripped_path).categorize_input()
     }
 
     #[cfg(not(windows))]

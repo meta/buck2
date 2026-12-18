@@ -18,6 +18,7 @@ use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact_like::S
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_promise_artifact::StarlarkPromiseArtifact;
 use buck2_build_api::interpreter::rule_defs::context::ANALYSIS_ACTIONS_MEMBERS;
 use buck2_build_api::interpreter::rule_defs::context::AnalysisActions;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_interpreter::downstream_crate_starlark_defs::REGISTER_BUCK2_ANON_TARGETS_GLOBALS;
@@ -371,7 +372,7 @@ static ANON_TARGET_METHODS: MemberTable<AnalysisActions> = {
         let mut this = this.state()?;
         let promise = artifact.artifact.dupe();
 
-        let short_path = ForwardRelativePathBuf::new(short_path.to_owned())?;
+        let short_path = ForwardRelativePathBuf::new(short_path.to_owned()).categorize_input()?;
         (*this).record_short_path_assertion(short_path.clone(), promise.id.clone());
 
         Ok(ValueOf::alloc(

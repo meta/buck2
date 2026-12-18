@@ -44,8 +44,10 @@ use buck2_directory::directory::immutable_directory::ImmutableDirectory;
 use buck2_directory::directory::shared_directory::SharedDirectory;
 use buck2_directory::directory::shared_directory::SharedDirectoryInternable;
 use buck2_directory::directory::walk::unordered_entry_walk;
+use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_error::internal_error;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::RelativePathBuf;
 use buck2_fs::paths::file_name::FileName;
 use buck2_fs::paths::file_name::FileNameBuf;
@@ -276,6 +278,7 @@ impl DirectoryDigester<ActionDirectoryMember, TrackedFileDigest> for ReDirectory
     }
 }
 
+/// A symlink with the target that a symlink on disk has.
 pub fn new_symlink<T: AsRef<Path>>(target: T) -> buck2_error::Result<ActionDirectoryMember> {
     let target = target.as_ref();
     if target.is_absolute() {
@@ -283,10 +286,15 @@ pub fn new_symlink<T: AsRef<Path>>(target: T) -> buck2_error::Result<ActionDirec
             ExternalSymlink::new(target.to_path_buf(), ForwardRelativePathBuf::default())?,
         )))
     } else {
-        Ok(ActionDirectoryMember::Symlink(Arc::new(Symlink::new(
-            RelativePathBuf::from_system_path(target)?,
-        ))))
+        Ok(new_relative_symlink(
+            RelativePathBuf::from_system_path(target).categorize_input()?,
+        ))
     }
+}
+
+/// A symlink to `target`, relative to the directory the symlink is in.
+pub fn new_relative_symlink(target: RelativePathBuf) -> ActionDirectoryMember {
+    ActionDirectoryMember::Symlink(Arc::new(Symlink::new(target)))
 }
 
 pub fn directory_to_re_tree<T>(directory: &T) -> RE::Tree
@@ -561,7 +569,11 @@ pub fn relativize_directory(
             let orig_dest = orig_path
                 .parent()
                 .internal_error("Symlink has no dir parent")?
-                .join_normalized(link.target())?;
+                .join_normalized(link.target())
+                .categorize_input()
+                .with_buck_error_context(|| {
+                    format!("Invalid symlink at `{}`: `{}`", orig_path, link.target())
+                })?;
 
             let new_dest = new_path
                 .parent()

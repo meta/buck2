@@ -14,6 +14,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use allocative::Allocative;
+use buck2_fs::paths::PathError;
 use buck2_fs::paths::file_name::FileName;
 use buck2_fs::paths::fmt::quoted_display;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
@@ -193,7 +194,7 @@ impl PackageRelativePath {
     /// assert!(PackageRelativePath::new(Path::new("normalize/../bar")).is_err());
     /// ```
     #[inline]
-    pub fn new<P: ?Sized + AsRef<Path>>(p: &P) -> buck2_error::Result<&PackageRelativePath> {
+    pub fn new<P: ?Sized + AsRef<Path>>(p: &P) -> Result<&PackageRelativePath, PathError> {
         Ok(PackageRelativePath::ref_cast(ForwardRelativePath::new(
             p.as_ref(),
         )?))
@@ -230,7 +231,7 @@ impl PackageRelativePath {
     ///     path.join(other)
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     #[inline]
     pub fn join<P: AsRef<ForwardRelativePath>>(&self, path: P) -> PackageRelativePathBuf {
@@ -247,7 +248,7 @@ impl PackageRelativePath {
     ///     PackageRelativePath::new("foo/bar")?.parent()
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     #[inline]
     pub fn parent(&self) -> Option<&PackageRelativePath> {
@@ -269,7 +270,7 @@ impl PackageRelativePath {
     ///     PackageRelativePath::new("usr/bin")?.file_name()
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     #[inline]
     pub fn file_name(&self) -> Option<&FileName> {
@@ -284,14 +285,14 @@ impl PackageRelativePath {
     /// use buck2_core::package::package_relative_path::PackageRelativePath;
     /// use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
     ///
-    /// let path = PackageRelativePath::new("test/haha/foo.txt")?;
+    /// let path = PackageRelativePath::new("test/haha/foo.txt").unwrap();
     ///
     /// assert_eq!(
-    ///     path.strip_prefix(PackageRelativePath::new("test")?)?,
-    ///     ForwardRelativePath::new("haha/foo.txt")?
+    ///     path.strip_prefix(PackageRelativePath::new("test").unwrap())?,
+    ///     ForwardRelativePath::new("haha/foo.txt").unwrap()
     /// );
     /// assert_eq!(
-    ///     path.strip_prefix(PackageRelativePath::new("asdf")?)
+    ///     path.strip_prefix(PackageRelativePath::new("asdf").unwrap())
     ///         .is_err(),
     ///     true
     /// );
@@ -318,7 +319,7 @@ impl PackageRelativePath {
     ///
     /// assert!(path.starts_with(PackageRelativePath::new("some")?));
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     #[inline]
     pub fn starts_with<P: AsRef<PackageRelativePath>>(&self, base: P) -> bool {
@@ -338,7 +339,7 @@ impl PackageRelativePath {
     ///
     /// assert!(path.ends_with(ForwardRelativePath::new("foo").unwrap()));
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     #[inline]
     pub fn ends_with<P: AsRef<ForwardRelativePath>>(&self, child: P) -> bool {
@@ -362,7 +363,7 @@ impl PackageRelativePath {
     ///
     /// assert_eq!(Some("foo"), path.file_stem());
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     #[inline]
     pub fn file_stem(&self) -> Option<&str> {
@@ -379,7 +380,7 @@ impl PackageRelativePath {
     ///     PackageRelativePath::new("hi/foo.rs")?.extension()
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     #[inline]
     pub fn extension(&self) -> Option<&str> {
@@ -400,7 +401,7 @@ impl PackageRelativePath {
     /// assert_eq!(it.next(), Some(FileName::unchecked_new("baz")));
     /// assert_eq!(it.next(), None);
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     #[inline]
     pub fn iter(&self) -> ForwardRelativePathIter<'_> {
@@ -433,7 +434,7 @@ impl<'a> From<&'a ForwardRelativePath> for &'a PackageRelativePath {
     ///     PackageRelativePath::new("foo")?
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     #[inline]
     fn from(p: &'a ForwardRelativePath) -> &'a PackageRelativePath {
@@ -488,7 +489,7 @@ impl From<PackageRelativePathBuf> for ForwardRelativePathBuf {
 }
 
 impl<'a> TryFrom<&'a str> for &'a PackageRelativePath {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -505,13 +506,13 @@ impl<'a> TryFrom<&'a str> for &'a PackageRelativePath {
     /// assert!(<&PackageRelativePath>::try_from("normalize/../bar").is_err());
     /// ```
     #[inline]
-    fn try_from(s: &'a str) -> buck2_error::Result<&'a PackageRelativePath> {
+    fn try_from(s: &'a str) -> Result<&'a PackageRelativePath, PathError> {
         Ok(PackageRelativePath::ref_cast(ForwardRelativePath::new(s)?))
     }
 }
 
 impl<'a> TryFrom<&'a RelativePath> for &'a PackageRelativePath {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -531,7 +532,7 @@ impl<'a> TryFrom<&'a RelativePath> for &'a PackageRelativePath {
     /// );
     /// ```
     #[inline]
-    fn try_from(s: &'a RelativePath) -> buck2_error::Result<&'a PackageRelativePath> {
+    fn try_from(s: &'a RelativePath) -> Result<&'a PackageRelativePath, PathError> {
         Ok(PackageRelativePath::ref_cast(ForwardRelativePath::new(
             s.as_str(),
         )?))
@@ -539,7 +540,7 @@ impl<'a> TryFrom<&'a RelativePath> for &'a PackageRelativePath {
 }
 
 impl TryFrom<String> for PackageRelativePathBuf {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -556,7 +557,7 @@ impl TryFrom<String> for PackageRelativePathBuf {
     /// assert!(PackageRelativePathBuf::try_from("normalize/../bar".to_owned()).is_err());
     /// ```
     #[inline]
-    fn try_from(s: String) -> buck2_error::Result<PackageRelativePathBuf> {
+    fn try_from(s: String) -> Result<PackageRelativePathBuf, PathError> {
         Ok(PackageRelativePathBuf::from(
             ForwardRelativePathBuf::try_from(s)?,
         ))
@@ -564,7 +565,7 @@ impl TryFrom<String> for PackageRelativePathBuf {
 }
 
 impl TryFrom<RelativePathBuf> for PackageRelativePathBuf {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion (TODO make ForwardRelativePath a no allocation
     /// conversion)
@@ -582,7 +583,7 @@ impl TryFrom<RelativePathBuf> for PackageRelativePathBuf {
     /// assert!(PackageRelativePathBuf::try_from(RelativePathBuf::from("normalize/../bar")).is_err());
     /// ```
     #[inline]
-    fn try_from(p: RelativePathBuf) -> buck2_error::Result<PackageRelativePathBuf> {
+    fn try_from(p: RelativePathBuf) -> Result<PackageRelativePathBuf, PathError> {
         Ok(PackageRelativePathBuf::from(
             ForwardRelativePathBuf::try_from(p)?,
         ))
@@ -590,7 +591,7 @@ impl TryFrom<RelativePathBuf> for PackageRelativePathBuf {
 }
 
 impl TryFrom<PathBuf> for PackageRelativePathBuf {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -608,7 +609,7 @@ impl TryFrom<PathBuf> for PackageRelativePathBuf {
     /// assert!(PackageRelativePathBuf::try_from(PathBuf::from("normalize/../bar")).is_err());
     /// ```
     #[inline]
-    fn try_from(p: PathBuf) -> buck2_error::Result<PackageRelativePathBuf> {
+    fn try_from(p: PathBuf) -> Result<PackageRelativePathBuf, PathError> {
         Ok(PackageRelativePathBuf::from(
             ForwardRelativePathBuf::try_from(p)?,
         ))

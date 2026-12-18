@@ -549,6 +549,7 @@ impl InvocationPaths {
     fn project_daemon_dir(&self) -> buck2_error::Result<DaemonDir> {
         #[cfg(windows)]
         let root_relative: Cow<ForwardRelativePath> = {
+            use buck2_fs::paths::PathResultExt;
             use buck2_fs::paths::forward_rel_path::ForwardRelativePathNormalizer;
 
             // Get drive letter, network share name, etc.
@@ -556,8 +557,13 @@ impl InvocationPaths {
             let prefix = self.roots.project_root.root().windows_prefix()?;
             let stripped_path = ForwardRelativePathNormalizer::normalize_path(
                 self.roots.project_root.root().strip_windows_prefix()?,
-            )?;
-            Cow::Owned(ForwardRelativePathNormalizer::normalize_path(&prefix)?.join(stripped_path))
+            )
+            .categorize_input()?;
+            Cow::Owned(
+                ForwardRelativePathNormalizer::normalize_path(&prefix)
+                    .categorize_input()?
+                    .join(stripped_path),
+            )
         };
         #[cfg(not(windows))]
         let root_relative: Cow<ForwardRelativePath> = self

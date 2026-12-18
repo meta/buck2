@@ -32,6 +32,7 @@ use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
 use buck2_core::target::label::label::TargetLabel;
 use buck2_error::conversion::clap::buck_error_clap_parser;
 use buck2_error::conversion::from_any_with_tag;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_hash::BuckFixedInsertionMap;
 use buck2_hash::BuckMutInsertionMap;
@@ -869,7 +870,8 @@ impl CliArgType {
                                 .get_io_provider()
                                 .project_root()
                                 .dupe();
-                            let project_rel_path = ProjectRelativePath::new(path)?;
+                            let project_rel_path =
+                                ProjectRelativePath::new(path).categorize_input()?;
                             project_root.resolve(project_rel_path)
                         };
 

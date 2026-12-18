@@ -38,15 +38,13 @@ async fn test_exit_code_malformed_target_pattern(buck: &Buck) {
         .assert_exit_code(ExitCode::UserError);
 }
 
-// FIXME: A target label where a buck-out path belongs is a mistake on the command line, not an
-// infra error.
 #[buck_test]
 async fn test_exit_code_audit_output_of_target_label(buck: &Buck) {
     buck.audit_output(&["root//:build_success"])
         .await
         .expect_failure()
-        .assert_stderr_matches("Relative path contains an empty path component")
-        .assert_exit_code(ExitCode::InfraError);
+        .assert_stderr_matches("Not a buck-out path")
+        .assert_exit_code(ExitCode::UserError);
 }
 
 // Deliberately cause a daemon connection failure.

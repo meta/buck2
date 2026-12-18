@@ -32,6 +32,7 @@ use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_error::internal_error;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::abs_path::AbsPath;
@@ -265,7 +266,10 @@ impl<'a> ImmediateConfigContext<'a> {
 
         let cell = data.cwd_cell_alias_resolver.resolve(cell_alias)?;
         let cell = data.cell_resolver.get(cell)?;
-        let path = cell.path().join_normalized(cell_relative_path)?;
+        let path = cell
+            .path()
+            .join_normalized(cell_relative_path)
+            .categorize_input()?;
         Ok(data.project_filesystem.resolve(&path))
     }
 

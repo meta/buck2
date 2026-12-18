@@ -42,6 +42,7 @@ use buck2_events::dispatch::get_dispatcher;
 use buck2_events::schedule_type::SandcastleScheduleType;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
@@ -1288,9 +1289,9 @@ impl RemoteExecutionClientImpl {
             // Only the internal client writes logs: to a directory named after its session,
             // under the one it is configured with.
             let logs_dir = match &re_config.logs_dir_path {
-                Some(dir) if cfg!(fbcode_build) => {
-                    Some(dir.join(ForwardRelativePath::new(client.get_session_id())?))
-                }
+                Some(dir) if cfg!(fbcode_build) => Some(dir.join(
+                    ForwardRelativePath::new(client.get_session_id()).categorize_internal()?,
+                )),
                 _ => None,
             };
 

@@ -550,11 +550,8 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // By default these are generic (excluded from category keys)
         //
         // A malformed path is the user's mistake only when it came from them, which the `Input`
-        // tag of the error says. Without it the path is one buck2 assembled. First of this group,
-        // so that such an error exits as an infra error whichever other of these tags it carries.
-        ErrorTag::RelativePath => rank!(unspecified)
-            .generic(false)
-            .exit_code(ExitCode::InfraError),
+        // tag of the error says. Without it the path is one buck2 assembled.
+        ErrorTag::RelativePath => rank!(unspecified).generic(false),
         ErrorTag::ClientGrpc => rank!(unspecified),
         ErrorTag::ClientGrpcStream => rank!(unspecified),
         ErrorTag::CompatibilityError => rank!(unspecified),
@@ -826,10 +823,6 @@ mod tests {
             Tier::Input
         );
         assert_eq!(report(&[ErrorTag::RelativePath]).category(), Tier::Tier0);
-        assert!(matches!(
-            ErrorTag::RelativePath.exit_code(),
-            ExitCode::InfraError
-        ));
         assert_eq!(
             best_tag([ErrorTag::IoNotFound, ErrorTag::RelativePath]),
             Some(ErrorTag::RelativePath)

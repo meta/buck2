@@ -19,6 +19,7 @@ use buck2_core::target::name::TargetNameRef;
 use buck2_data::CommandExecutionDetails;
 use buck2_data::action_key;
 use buck2_error::BuckErrorOptionContext;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_interpreter::types::target_label::StarlarkTargetLabel;
 use derivative::Derivative;
@@ -158,7 +159,7 @@ impl StarlarkActionError {
                     .internal_error("Invalid recorded action target package")?;
                 let package = PackageLabel::new(
                     CellName::unchecked_new(cell)?,
-                    CellRelativePath::new(ForwardRelativePath::new(package)?),
+                    CellRelativePath::new(ForwardRelativePath::new(package).categorize_internal()?),
                 )?;
                 Ok(StarlarkTargetLabel::new(TargetLabel::new(
                     package,

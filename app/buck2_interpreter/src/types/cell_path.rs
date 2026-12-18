@@ -13,6 +13,7 @@ use std::hash::Hash;
 use allocative::Allocative;
 use buck2_core::cells::cell_path::CellPath;
 use buck2_core::cells::paths::CellRelativePath;
+use buck2_fs::paths::PathResultExt;
 use derive_more::Display;
 use pagable::Pagable;
 use serde::Serialize;
@@ -79,7 +80,8 @@ impl<'v> StarlarkValue<'v> for StarlarkCellPath {
             .0
             .path()
             .as_forward_relative_path()
-            .join_normalized(arg)?;
+            .join_normalized(arg)
+            .categorize_input()?;
         let p = CellPath::new(this.0.cell(), CellRelativePath::new(&p));
         Ok(ValueOf::alloc(heap, StarlarkCellPath(p)))
     }

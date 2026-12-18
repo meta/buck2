@@ -125,7 +125,7 @@ impl ProjectRoot {
     ///
     ///     assert_eq!(
     ///         AbsNormPathBuf::from("/usr/local/fbsource/buck/BUCK".into())?,
-    ///         fs.resolve(ProjectRelativePath::new("buck/BUCK")?)
+    ///         fs.resolve(ProjectRelativePath::new("buck/BUCK").unwrap())
     ///     );
     /// } else {
     ///     let root = AbsNormPathBuf::from("c:/open/fbsource/".into())?;
@@ -133,7 +133,7 @@ impl ProjectRoot {
     ///
     ///     assert_eq!(
     ///         AbsNormPathBuf::from("c:/open/fbsource/buck/BUCK".into())?,
-    ///         fs.resolve(ProjectRelativePath::new("buck/BUCK")?)
+    ///         fs.resolve(ProjectRelativePath::new("buck/BUCK").unwrap())
     ///     );
     /// }
     ///
@@ -162,7 +162,7 @@ impl ProjectRoot {
     ///
     /// assert_eq!(
     ///     PathBuf::from("buck/BUCK"),
-    ///     fs.as_relative_path(ProjectRelativePath::new("buck/BUCK")?)
+    ///     fs.as_relative_path(ProjectRelativePath::new("buck/BUCK").unwrap())
     /// );
     ///
     /// # buck2_error::Ok(())
@@ -191,7 +191,7 @@ impl ProjectRoot {
     ///     let fs = ProjectRoot::new_unchecked(root);
     ///
     ///     assert_eq!(
-    ///         Cow::Borrowed(ProjectRelativePath::new("src/buck.java")?),
+    ///         Cow::Borrowed(ProjectRelativePath::new("src/buck.java").unwrap()),
     ///         fs.relativize(AbsNormPath::new("/usr/local/fbsource/src/buck.java")?)?
     ///     );
     ///     assert!(fs.relativize(AbsNormPath::new("/other/path")?).is_err());
@@ -200,15 +200,15 @@ impl ProjectRoot {
     ///     let fs = ProjectRoot::new_unchecked(root);
     ///
     ///     assert_eq!(
-    ///         Cow::Borrowed(ProjectRelativePath::new("src/buck.java")?),
+    ///         Cow::Borrowed(ProjectRelativePath::new("src/buck.java").unwrap()),
     ///         fs.relativize(AbsNormPath::new("c:/open/fbsource/src/buck.java")?)?
     ///     );
     ///     assert_eq!(
-    ///         Cow::Borrowed(ProjectRelativePath::new("src/buck.java")?),
+    ///         Cow::Borrowed(ProjectRelativePath::new("src/buck.java").unwrap()),
     ///         fs.relativize(AbsNormPath::new(r"C:\open\fbsource\src\buck.java")?)?
     ///     );
     ///     assert_eq!(
-    ///         Cow::Borrowed(ProjectRelativePath::new("src/buck.java")?),
+    ///         Cow::Borrowed(ProjectRelativePath::new("src/buck.java").unwrap()),
     ///         fs.relativize(AbsNormPath::new(r"\\?\C:\open\fbsource\src\buck.java")?)?
     ///     );
     ///     assert!(fs.relativize(AbsNormPath::new("c:/other/path")?).is_err());
@@ -287,7 +287,10 @@ impl ProjectRoot {
         // TODO(nga): this does not treat `..` correctly.
         //   See the test below for an example.
         ProjectRelativePath::empty()
-            .join_normalized(RelativePathBuf::from_system_path(project_relative)?)
+            .join_normalized(
+                RelativePathBuf::from_system_path(project_relative).categorize_input()?,
+            )
+            .categorize_input()
     }
 
     /// Relativize an absolute path which may be not normalized or not canonicalize.
@@ -529,7 +532,8 @@ impl ProjectRoot {
             let file = file?;
             let filetype = file.file_type()?;
             let src_file = file.path();
-            let dest_file = dest_dir.join(ForwardRelativePath::new(&file.file_name())?);
+            let dest_file =
+                dest_dir.join(ForwardRelativePath::new(&file.file_name()).categorize_input()?);
             if filetype.is_dir() {
                 Self::copy_dir(&src_file, &dest_file)?;
             } else if filetype.is_symlink() {
@@ -543,6 +547,7 @@ impl ProjectRoot {
 }
 
 use allocative::Allocative;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_path::AbsPath;
 use buck2_fs::paths::abs_path::AbsPathBuf;
 

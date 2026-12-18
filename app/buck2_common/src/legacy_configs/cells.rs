@@ -25,6 +25,7 @@ use buck2_core::cells::name::CellName;
 use buck2_core::fs::project::ProjectRoot;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_error::BuckErrorContext;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_path::AbsPath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_hash::BuckMutSet;
@@ -605,7 +606,9 @@ fn parse_cell_path(path: &str) -> buck2_error::Result<CellRootPathBuf> {
         .unwrap_or(path);
     let path = if path == "." { "" } else { path };
     Ok(CellRootPathBuf::new(
-        ProjectRelativePath::new(path)?.to_owned(),
+        ProjectRelativePath::new(path)
+            .categorize_input()?
+            .to_owned(),
     ))
 }
 
@@ -626,7 +629,8 @@ async fn get_external_buckconfig_paths(
                 ExternalConfigSource::UserFile(file) => {
                     let home_dir = dirs::home_dir();
                     if let Some(home_dir_path) = home_dir {
-                        let buckconfig_path = ForwardRelativePath::new(file)?;
+                        let buckconfig_path =
+                            ForwardRelativePath::new(file).categorize_internal()?;
                         buckconfig_paths.push(ConfigPath::Global(
                             AbsPath::new(&home_dir_path)?.join(buckconfig_path.as_str()),
                         ));
@@ -635,7 +639,8 @@ async fn get_external_buckconfig_paths(
                 ExternalConfigSource::UserFolder(folder) => {
                     let home_dir = dirs::home_dir();
                     if let Some(home_dir_path) = home_dir {
-                        let buckconfig_path = ForwardRelativePath::new(folder)?;
+                        let buckconfig_path =
+                            ForwardRelativePath::new(folder).categorize_internal()?;
                         let buckconfig_folder_abs_path =
                             AbsPath::new(&home_dir_path)?.join(buckconfig_path.as_str());
                         push_all_files_from_a_directory(
@@ -681,13 +686,14 @@ async fn get_project_buckconfig_paths(
     for buckconfig in DEFAULT_PROJECT_CONFIG_SOURCES {
         match buckconfig {
             ProjectConfigSource::CellRelativeFile(file) => {
-                let buckconfig_path = ForwardRelativePath::new(file)?;
+                let buckconfig_path = ForwardRelativePath::new(file).categorize_internal()?;
                 buckconfig_paths.push(ConfigPath::Project(
                     path.as_project_relative_path().join(buckconfig_path),
                 ));
             }
             ProjectConfigSource::CellRelativeFolder(folder) => {
-                let buckconfig_folder_path = ForwardRelativePath::new(folder)?;
+                let buckconfig_folder_path =
+                    ForwardRelativePath::new(folder).categorize_internal()?;
                 let buckconfig_folder_path =
                     path.as_project_relative_path().join(buckconfig_folder_path);
                 push_all_files_from_a_directory(

@@ -19,6 +19,7 @@ use buck2_core::cells::cell_path::CellPath;
 use buck2_core::cells::instance::CellInstance;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::pattern::parse_package::maybe_parse_cell_path;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_path::AbsPath;
 use derive_more::Display;
 use dice::DiceComputations;
@@ -73,7 +74,7 @@ impl<'a> FileExpr<'a> {
                         let rel = if path.is_absolute() {
                             Cow::Owned(fs.relativize_any(AbsPath::new(path)?)?)
                         } else {
-                            Cow::Borrowed(<&ProjectRelativePath>::try_from(val)?)
+                            Cow::Borrowed(<&ProjectRelativePath>::try_from(val).categorize_input()?)
                         };
                         Ok(dice.get_cell_resolver().await?.get_cell_path(&rel))
                     }

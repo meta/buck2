@@ -33,6 +33,8 @@ use strong_hash::StrongHash;
 
 use crate::paths::file_name::FileName;
 use crate::paths::path_util::path_remove_prefix;
+use crate::paths::relative_path::PathError;
+use crate::paths::relative_path::PathErrorKind;
 use crate::paths::relative_path::RelativePath;
 use crate::paths::relative_path::RelativePathBuf;
 use crate::paths::relative_path::verify_relative_path;
@@ -222,7 +224,7 @@ impl ForwardRelativePath {
     //   Conversion of `Path` to `ForwardRelativePath` should be done via
     //   `ForwardRelativePathBuf` which should normalize slashes.
     #[inline]
-    pub fn new<S: ?Sized + AsRef<Path>>(s: &S) -> buck2_error::Result<&ForwardRelativePath> {
+    pub fn new<S: ?Sized + AsRef<Path>>(s: &S) -> Result<&ForwardRelativePath, PathError> {
         <&ForwardRelativePath>::try_from(s.as_ref())
     }
 
@@ -239,11 +241,11 @@ impl ForwardRelativePath {
     /// ```
     pub fn new_trim_trailing_slashes<S: ?Sized + AsRef<Path>>(
         path: &S,
-    ) -> buck2_error::Result<&ForwardRelativePath> {
+    ) -> Result<&ForwardRelativePath, PathError> {
         let path = path.as_ref();
         let path = path
             .to_str()
-            .ok_or_else(|| ForwardRelativePathError::PathNotUtf8(path.display().to_string()))?;
+            .ok_or_else(|| PathError::new(PathErrorKind::NotUtf8, path.display().to_string()))?;
         let path = path.trim_end_matches('/');
         ForwardRelativePath::new(path)
     }
@@ -278,7 +280,7 @@ impl ForwardRelativePath {
     ///     path.join(other)
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     #[inline]
     pub fn join<P: AsRef<ForwardRelativePath>>(&self, path: P) -> ForwardRelativePathBuf {
@@ -321,7 +323,7 @@ impl ForwardRelativePath {
     /// );
     /// assert_eq!(None, ForwardRelativePath::new("")?.parent());
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn parent(&self) -> Option<&ForwardRelativePath> {
         let s = &self.0;
@@ -361,7 +363,7 @@ impl ForwardRelativePath {
     /// );
     /// assert_eq!(None, ForwardRelativePath::new("")?.file_name());
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn file_name(&self) -> Option<&FileName> {
         let s = &self.0;
@@ -423,26 +425,26 @@ impl ForwardRelativePath {
     /// ```
     /// use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
     ///
-    /// let path = ForwardRelativePath::new("test/haha/foo.txt")?;
+    /// let path = ForwardRelativePath::new("test/haha/foo.txt").unwrap();
     ///
     /// assert_eq!(
-    ///     path.strip_prefix(ForwardRelativePath::new("test/haha/foo.txt")?)?,
-    ///     ForwardRelativePath::new("")?
+    ///     path.strip_prefix(ForwardRelativePath::new("test/haha/foo.txt").unwrap())?,
+    ///     ForwardRelativePath::new("").unwrap()
     /// );
     /// assert_eq!(
-    ///     path.strip_prefix(ForwardRelativePath::new("test/haha")?)?,
-    ///     ForwardRelativePath::new("foo.txt")?
+    ///     path.strip_prefix(ForwardRelativePath::new("test/haha").unwrap())?,
+    ///     ForwardRelativePath::new("foo.txt").unwrap()
     /// );
     /// assert_eq!(
-    ///     path.strip_prefix(ForwardRelativePath::new("test")?)?,
-    ///     ForwardRelativePath::new("haha/foo.txt")?
+    ///     path.strip_prefix(ForwardRelativePath::new("test").unwrap())?,
+    ///     ForwardRelativePath::new("haha/foo.txt").unwrap()
     /// );
     /// assert_eq!(
-    ///     path.strip_prefix(ForwardRelativePath::new("")?)?,
-    ///     ForwardRelativePath::new("test/haha/foo.txt")?
+    ///     path.strip_prefix(ForwardRelativePath::new("").unwrap())?,
+    ///     ForwardRelativePath::new("test/haha/foo.txt").unwrap()
     /// );
     /// assert_eq!(
-    ///     path.strip_prefix(ForwardRelativePath::new("asdf")?)
+    ///     path.strip_prefix(ForwardRelativePath::new("asdf").unwrap())
     ///         .is_err(),
     ///     true
     /// );
@@ -529,7 +531,7 @@ impl ForwardRelativePath {
     /// assert!(!path.starts_with(ForwardRelativePath::new("som")?));
     /// assert!(path.starts_with(ForwardRelativePath::new("")?));
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn starts_with<P: AsRef<ForwardRelativePath>>(&self, base: P) -> bool {
         let path = self.as_str();
@@ -552,7 +554,7 @@ impl ForwardRelativePath {
     /// assert!(!path.ends_with(ForwardRelativePath::new("oo")?));
     /// assert!(path.ends_with(ForwardRelativePath::new("")?));
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn ends_with<P: AsRef<ForwardRelativePath>>(&self, child: P) -> bool {
         let child = child.as_ref();
@@ -583,7 +585,7 @@ impl ForwardRelativePath {
     ///     ForwardRelativePath::new("hi/foo.bar.rs")?.file_stem()
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn file_stem(&self) -> Option<&str> {
         let file = self.file_name();
@@ -616,7 +618,7 @@ impl ForwardRelativePath {
     /// assert_eq!(None, ForwardRelativePath::new("foo/.git")?.extension());
     /// assert_eq!(None, ForwardRelativePath::new("")?.extension());
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn extension(&self) -> Option<&str> {
         let s = &self.0;
@@ -658,12 +660,12 @@ impl ForwardRelativePath {
     ///     true
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn join_normalized<P: AsRef<RelativePath>>(
         &self,
         path: P,
-    ) -> buck2_error::Result<ForwardRelativePathBuf> {
+    ) -> Result<ForwardRelativePathBuf, PathError> {
         let self_rel_path: &RelativePath = self.as_ref();
         let inner = self_rel_path.join_normalized(path.as_ref());
         ForwardRelativePathBuf::try_from(inner)
@@ -672,10 +674,7 @@ impl ForwardRelativePath {
     /// Append a relative system path, obtained from e.g. `read_link`.
     ///
     /// The path will be converted to an internal path (i.e. forward slashes) before joining.
-    pub fn join_system_normalized(
-        &self,
-        path: &Path,
-    ) -> buck2_error::Result<ForwardRelativePathBuf> {
+    pub fn join_system_normalized(&self, path: &Path) -> Result<ForwardRelativePathBuf, PathError> {
         let path = RelativePathBuf::from_system_path(path)?;
         self.join_normalized(path)
     }
@@ -695,7 +694,7 @@ impl ForwardRelativePath {
     /// assert_eq!(it.next(), None);
     /// assert_eq!(it.next(), None);
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     #[inline]
     pub fn iter(&self) -> ForwardRelativePathIter<'_> {
@@ -726,7 +725,7 @@ impl ForwardRelativePath {
     ///     Some(ForwardRelativePath::new("")?),
     /// );
     /// assert_eq!(p.strip_prefix_components(4), None,);
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
     pub fn strip_prefix_components(&self, components: usize) -> Option<&Self> {
         let mut rem = self;
@@ -754,7 +753,7 @@ impl ForwardRelativePath {
 
 impl ForwardRelativePathBuf {
     #[inline]
-    pub fn new(s: String) -> buck2_error::Result<ForwardRelativePathBuf> {
+    pub fn new(s: String) -> Result<ForwardRelativePathBuf, PathError> {
         ForwardRelativePath::new(&s)?;
         Ok(ForwardRelativePathBuf(s))
     }
@@ -914,9 +913,9 @@ impl ForwardRelativePathBuf {
     ///         .is_err()
     /// );
     ///
-    /// # buck2_error::Ok(())
+    /// # Ok::<(), buck2_fs::paths::PathError>(())
     /// ```
-    pub fn push_normalized<P: AsRef<RelativePath>>(&mut self, path: P) -> buck2_error::Result<()> {
+    pub fn push_normalized<P: AsRef<RelativePath>>(&mut self, path: P) -> Result<(), PathError> {
         *self = self.join_normalized(path)?;
         Ok(())
     }
@@ -957,20 +956,9 @@ impl<P: AsRef<ForwardRelativePath>> Extend<P> for ForwardRelativePathBuf {
     }
 }
 
-/// Errors from ForwardRelativePath creation
-///
-/// TODO: `PathNotRelative` and `PathNotUtf8` duplicate `PathError`, which describes the same
-/// failures, so the same bad path is reported differently depending on which constructor the
-/// caller reached for. Fold them in - but note these are tagged input today and `PathError`
-/// defaults to internal, so the call sites need attributing at the same time or ~158/day move
-/// from USER to INFRA.
 #[derive(buck2_error::Error, Debug)]
 #[buck2(input)]
 enum ForwardRelativePathError {
-    #[error("expected a relative path but got an absolute path instead: `{0}`")]
-    PathNotRelative(String),
-    #[error("Path is not UTF-8: `{0}`")]
-    PathNotUtf8(String),
     #[error("`{0}` does not start with `{1}`")]
     StripPrefix(String, String),
     #[error("`{0}` does not end with `{1}`")]
@@ -988,7 +976,7 @@ impl<'a> IntoIterator for &'a ForwardRelativePath {
 }
 
 impl<'a> TryFrom<&'a str> for &'a ForwardRelativePath {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -1007,7 +995,7 @@ impl<'a> TryFrom<&'a str> for &'a ForwardRelativePath {
     /// # buck2_error::Ok(())
     /// ```
     #[inline]
-    fn try_from(s: &'a str) -> buck2_error::Result<&'a ForwardRelativePath> {
+    fn try_from(s: &'a str) -> Result<&'a ForwardRelativePath, PathError> {
         ForwardRelativePath::new(s)
     }
 }
@@ -1020,7 +1008,7 @@ impl<'a> From<&'a FileName> for &'a ForwardRelativePath {
 }
 
 impl<'a> TryFrom<&'a Path> for &'a ForwardRelativePath {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -1039,18 +1027,18 @@ impl<'a> TryFrom<&'a Path> for &'a ForwardRelativePath {
     ///
     /// # buck2_error::Ok(())
     /// ```
-    fn try_from(s: &'a Path) -> buck2_error::Result<&'a ForwardRelativePath> {
+    fn try_from(s: &'a Path) -> Result<&'a ForwardRelativePath, PathError> {
         let s = s
             .as_os_str()
             .to_str()
-            .ok_or_else(|| ForwardRelativePathError::PathNotUtf8(s.display().to_string()))?;
+            .ok_or_else(|| PathError::new(PathErrorKind::NotUtf8, s.display().to_string()))?;
         verify_relative_path(s, true)?;
         Ok(ForwardRelativePath::unchecked_new(s))
     }
 }
 
 impl<'a> TryFrom<&'a RelativePath> for &'a ForwardRelativePath {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -1073,7 +1061,7 @@ impl<'a> TryFrom<&'a RelativePath> for &'a ForwardRelativePath {
     /// # buck2_error::Ok(())
     /// ```
     #[inline]
-    fn try_from(p: &'a RelativePath) -> buck2_error::Result<&'a ForwardRelativePath> {
+    fn try_from(p: &'a RelativePath) -> Result<&'a ForwardRelativePath, PathError> {
         ForwardRelativePath::new(p.as_str())
     }
 }
@@ -1085,7 +1073,7 @@ impl From<ForwardRelativePathBuf> for RelativePathBuf {
 }
 
 impl TryFrom<String> for ForwardRelativePathBuf {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -1104,13 +1092,13 @@ impl TryFrom<String> for ForwardRelativePathBuf {
     /// # buck2_error::Ok(())
     /// ```
     #[inline]
-    fn try_from(s: String) -> buck2_error::Result<ForwardRelativePathBuf> {
+    fn try_from(s: String) -> Result<ForwardRelativePathBuf, PathError> {
         ForwardRelativePathBuf::new(s)
     }
 }
 
 impl TryFrom<PathBuf> for ForwardRelativePathBuf {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -1130,17 +1118,17 @@ impl TryFrom<PathBuf> for ForwardRelativePathBuf {
     ///
     /// # buck2_error::Ok(())
     /// ```
-    fn try_from(p: PathBuf) -> buck2_error::Result<ForwardRelativePathBuf> {
+    fn try_from(p: PathBuf) -> Result<ForwardRelativePathBuf, PathError> {
         // `RelativePathBuf::from_system_path` would allocate a copy. Avoid it by going through
         // `OsString::into_string` and letting the string verifier reject any backslashes.
         ForwardRelativePathBuf::try_from(p.into_os_string().into_string().map_err(|os| {
-            ForwardRelativePathError::PathNotUtf8(os.to_string_lossy().into_owned())
+            PathError::new(PathErrorKind::NotUtf8, os.to_string_lossy().into_owned())
         })?)
     }
 }
 
 impl TryFrom<RelativePathBuf> for ForwardRelativePathBuf {
-    type Error = buck2_error::Error;
+    type Error = PathError;
 
     /// no allocation conversion
     ///
@@ -1159,7 +1147,7 @@ impl TryFrom<RelativePathBuf> for ForwardRelativePathBuf {
     /// # buck2_error::Ok(())
     /// ```
     #[inline]
-    fn try_from(p: RelativePathBuf) -> buck2_error::Result<ForwardRelativePathBuf> {
+    fn try_from(p: RelativePathBuf) -> Result<ForwardRelativePathBuf, PathError> {
         ForwardRelativePathBuf::try_from(p.into_string())
     }
 }
@@ -1209,16 +1197,17 @@ pub struct ForwardRelativePathNormalizer {}
 impl ForwardRelativePathNormalizer {
     pub fn normalize_path<P: AsRef<Path> + ?Sized>(
         rel_path: &P,
-    ) -> buck2_error::Result<Cow<'_, ForwardRelativePath>> {
+    ) -> Result<Cow<'_, ForwardRelativePath>, PathError> {
         let rel_path = rel_path.as_ref();
         if !rel_path.is_relative() {
-            return Err(
-                ForwardRelativePathError::PathNotRelative(rel_path.display().to_string()).into(),
-            );
+            return Err(PathError::new(
+                PathErrorKind::NotRelative,
+                rel_path.display().to_string(),
+            ));
         }
-        let path_str = rel_path
-            .to_str()
-            .ok_or_else(|| ForwardRelativePathError::PathNotUtf8(rel_path.display().to_string()))?;
+        let path_str = rel_path.to_str().ok_or_else(|| {
+            PathError::new(PathErrorKind::NotUtf8, rel_path.display().to_string())
+        })?;
         let bytes = path_str.as_bytes();
         if cfg!(windows) && memchr::memchr(b'\\', bytes).is_some() {
             let normalized_path = path_str.replace('\\', "/");

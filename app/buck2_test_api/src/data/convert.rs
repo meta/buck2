@@ -15,6 +15,7 @@ use buck2_core::cells::name::CellName;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use host_sharing::HostSharingRequirements;
 use host_sharing::WeightClass;
@@ -303,7 +304,8 @@ impl TryFrom<buck2_test_proto::ConfiguredTarget> for ConfiguredTarget {
             configuration,
             package_project_relative_path: ForwardRelativePathBuf::try_from(
                 package_project_relative_path,
-            )?,
+            )
+            .categorize_internal()?,
             test_config_unification_rollout,
             package_oncall,
         })
@@ -552,7 +554,7 @@ impl TryFrom<buck2_test_proto::OutputName> for OutputName {
     type Error = buck2_error::Error;
 
     fn try_from(o: buck2_test_proto::OutputName) -> Result<Self, Self::Error> {
-        let name = ForwardRelativePathBuf::try_from(o.name)?;
+        let name = ForwardRelativePathBuf::try_from(o.name).categorize_internal()?;
         Ok(Self { name })
     }
 }
@@ -592,7 +594,9 @@ impl TryFrom<buck2_test_proto::DeclaredOutput> for DeclaredOutput {
     type Error = buck2_error::Error;
 
     fn try_from(o: buck2_test_proto::DeclaredOutput) -> Result<Self, Self::Error> {
-        let name = ForwardRelativePathBuf::try_from(o.name)?.into();
+        let name = ForwardRelativePathBuf::try_from(o.name)
+            .categorize_internal()?
+            .into();
         let remote_storage_config = RemoteStorageConfig {
             supports_remote: o.supports_remote,
             ttl_config: o

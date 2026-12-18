@@ -24,7 +24,7 @@ pub async fn upload_re_logs(
     logs_dir: &AbsNormPath,
     bucket_path: &str,
 ) -> buck2_error::Result<()> {
-    let logs_path = logs_dir.join(ForwardRelativePath::new("REClientFolly.log")?);
+    let logs_path = logs_dir.join(ForwardRelativePath::unchecked_new("REClientFolly.log"));
     let file = async_fs_util::open(&logs_path)
         .await
         .categorize_internal()?;

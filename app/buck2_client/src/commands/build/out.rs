@@ -27,6 +27,7 @@ use buck2_error::buck2_error;
 use buck2_fs::async_fs_util;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::abs_path::AbsPath;
 use buck2_fs::paths::abs_path::AbsPathBuf;
@@ -129,7 +130,7 @@ pub(super) async fn copy_to_out(
 
         let output_path = root_path
             .root()
-            .join(ForwardRelativePath::new(&single_default_output.path)?);
+            .join(ForwardRelativePath::new(&single_default_output.path).categorize_internal()?);
         let output_meta = tokio::fs::metadata(&output_path)
             .await
             .buck_error_context("Error inspecting file metadata")?;

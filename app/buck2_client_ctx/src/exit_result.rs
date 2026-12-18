@@ -26,6 +26,7 @@ use buck2_error::classify::best_error;
 use buck2_error::conversion::from_any_with_tag;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::abs_path::AbsPathBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
@@ -276,10 +277,11 @@ impl ExitResult {
         finalizing_error_messages: Vec<String>,
     ) -> buck2_error::Result<()> {
         let (path, copy_path) = if let Some(buck_log_dir) = buck_log_dir {
-            let dir = buck_log_dir.join(ForwardRelativePath::new(&trace_id.to_string())?);
+            let dir = buck_log_dir
+                .join(ForwardRelativePath::new(&trace_id.to_string()).categorize_internal()?);
             fs_util::create_dir_all(&dir)?;
             // this path is used by the buck wrapper, don't change without updating the wrapper.
-            let path = dir.join(ForwardRelativePath::new("command_report.json")?);
+            let path = dir.join(ForwardRelativePath::unchecked_new("command_report.json"));
             (path.into_abs_path_buf(), command_report_path)
         } else if let Some(command_report_path) = command_report_path {
             // If buck_log_dir is not set, we are running outside a repo, write to command_report_path if present.

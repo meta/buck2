@@ -22,6 +22,7 @@ use buck2_execute::dep_file_state::StoredOutputValue;
 use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::incremental_state::IncrementalRecord;
 use buck2_execute::incremental_state::RecordedOutput;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutMap;
 use dupe::Dupe;
@@ -160,6 +161,7 @@ impl IncrementalStateSqliteTable {
             })?;
         for (run_action_key, short_path, columns) in output_rows {
             let short_path = ForwardRelativePathBuf::new(short_path)
+                .categorize_internal()
                 .buck_error_context("Invalid `short_path` in the incremental state db")?;
             let output = recorded_output(columns.decode(digest_config)?);
             outputs_by_action

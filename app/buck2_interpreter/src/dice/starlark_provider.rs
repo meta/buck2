@@ -15,6 +15,7 @@ use buck2_core::configuration::transition::id::TransitionId;
 pub use buck2_core::deferred::dyn_eval_kind_key::DynEvalKindKey;
 use buck2_core::package::PackageLabel;
 use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_util::arc_str::ThinArcStr;
 use dupe::Dupe;
@@ -57,7 +58,7 @@ impl StarlarkEvalKind {
             path = p.to_owned();
         }
 
-        ForwardRelativePathBuf::new(path)
+        ForwardRelativePathBuf::new(path).categorize_internal()
     }
 }
 

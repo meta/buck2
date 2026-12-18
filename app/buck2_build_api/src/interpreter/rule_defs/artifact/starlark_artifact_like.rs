@@ -15,6 +15,7 @@ use std::hash::Hasher;
 use buck2_artifact::artifact::artifact_path::ArtifactPath;
 use buck2_artifact::artifact::artifact_type::Artifact;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
+use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::file_name::FileName;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use dupe::Dupe;
@@ -209,7 +210,7 @@ impl<'v> StarlarkType<'v> for StarlarkArtifactView<'v> {
         #[starlark(require = named, default = false)] hide_prefix: bool,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkArtifactView<'v>>> {
-        let path = ForwardRelativePath::new(path)?;
+        let path = ForwardRelativePath::new(path).categorize_input()?;
         Ok(this
             .as_input_artifact_like()
             .project(path, hide_prefix)?

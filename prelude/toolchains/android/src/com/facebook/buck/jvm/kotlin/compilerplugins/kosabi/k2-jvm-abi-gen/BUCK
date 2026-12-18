@@ -137,6 +137,8 @@ buck_kotlin_library(
         "fbcode//buck2/tests/targets/rules/kotlin/kosabi_default_method_forwarders:runtime_no_compatibility_class",
         "fbcode//buck2/tests/targets/rules/kotlin/kosabi_default_method_forwarders:runtime_no_compatibility_edge",
         "fbcode//buck2/tests/targets/rules/kotlin/kosabi_default_method_forwarders:runtime_no_compatibility_gap",
+        "fbcode//buck2/tests/targets/rules/kotlin/kosabi_standard_aliases:default_pipeline_class",
+        "fbcode//buck2/tests/targets/rules/kotlin/kosabi_standard_aliases:default_pipeline_source_only",
         "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:mixed_oracle_kotlin_2_4_21_0",
         "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:mixed_oracle_kotlin_2_4_21_1",
         "fbcode//rokoko/crates/rokoko-kosabi/plugin_oracle:mixed_oracle_kotlin_2_4_21_2",

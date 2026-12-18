@@ -8,7 +8,6 @@ source_listing()
 
 worker(
     name = "javacd_grpc_worker_tool",
-    concurrency = 16,
     exe = "prelude//toolchains/android/src/com/facebook/buck/jvm/java/stepsbuilder/javacd/main:javacd_tool",
     jvm_args = read_list(
         "javacd",

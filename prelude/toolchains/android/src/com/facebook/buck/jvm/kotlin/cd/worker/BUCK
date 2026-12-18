@@ -9,7 +9,6 @@ source_listing()
 worker(
     name = "kotlincd_grpc_worker_tool",
     class_loader_bootstrapper = "prelude//toolchains/android/src/com/facebook/buck/cli/bootstrapper:bootstrapper",
-    concurrency = 16,
     exe = "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/workertool:kotlincd_tool",
     jvm_args = read_list(
         "kotlincd",

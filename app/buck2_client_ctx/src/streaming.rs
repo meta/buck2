@@ -17,11 +17,14 @@ use buck2_common::argv::Argv;
 use buck2_common::argv::SanitizedArgv;
 use buck2_common::invocation_paths::DEFAULT_ISOLATION_DIR;
 use buck2_common::invocation_paths::InvocationPaths;
+use buck2_error::ErrorTag;
 use buck2_error::ExitCode;
+use buck2_error::buck2_error;
 use buck2_event_log::write::EventLogFiles;
 use buck2_event_observer::span_tracker::EventTimestamp;
 use buck2_settings::BuckconfigSource;
 use buck2_settings::BuildMetrics;
+use buck2_wrapper_common::BUCK2_SKIPPED_LIVE_DAEMON_MARKER;
 use dupe::Dupe;
 
 use crate::client_ctx::AgentAdvice;
@@ -36,12 +39,14 @@ use crate::common::ui::get_console_with_root;
 use crate::daemon::client::BuckdClientConnector;
 use crate::daemon::client::connect::BuckdConnectDaemonOptions;
 use crate::daemon::client::connect::BuckdConnectOptions;
+use crate::daemon::client::connect::BuckdConnectOutcome;
 use crate::daemon::client::connect::DaemonConstraintsRequest;
+use crate::daemon::client::connect::DaemonReplacementPolicy;
 use crate::daemon::client::connect::DaemonStartupMode;
 use crate::daemon::client::connect::DesiredTraceIoState;
 use crate::daemon::client::connect::client_declined_to_connect;
-use crate::daemon::client::connect::connect_buckd;
 use crate::daemon::client::connect::remove_in_process_daemon_info;
+use crate::daemon::client::connect::try_connect_buckd;
 use crate::events_ctx::EventsCtx;
 use crate::exit_result::ExitResult;
 use crate::path_arg::PathArg;
@@ -205,6 +210,10 @@ pub trait StreamingCommand: Sized + Send + Sync {
         DaemonStartupMode::Standard
     }
 
+    fn daemon_replacement_policy(&self) -> DaemonReplacementPolicy {
+        DaemonReplacementPolicy::Allow
+    }
+
     fn console_opts(&self) -> &CommonConsoleOptions;
 
     fn event_log_opts(&self) -> &CommonEventLogOptions;
@@ -251,6 +260,17 @@ impl<T: StreamingCommand> BuckSubcommand for T {
         mut ctx: ClientCommandContext<'_>,
         events_ctx: &mut EventsCtx,
     ) -> ExitResult {
+        if ctx.start_in_process_daemon.is_some()
+            && matches!(
+                self.daemon_replacement_policy(),
+                DaemonReplacementPolicy::Refuse
+            )
+        {
+            return ExitResult::bail(format!(
+                "`--no-buckd` cannot be used when `{}` refuses to replace a live daemon",
+                T::COMMAND_NAME
+            ));
+        }
         let in_process_daemon_dir = match &ctx.start_in_process_daemon {
             None => None,
             Some(_) => Some(ctx.paths()?.daemon_dir()?),
@@ -267,6 +287,7 @@ impl<T: StreamingCommand> BuckSubcommand for T {
                 BuckdConnectOptions::Options(BuckdConnectDaemonOptions {
                     constraints: req,
                     daemon_startup_mode: T::daemon_startup_mode(),
+                    replacement_policy: self.daemon_replacement_policy(),
                     new_isolation_dir_advice: if ctx.paths()?.isolation.as_str()
                         == DEFAULT_ISOLATION_DIR
                     {
@@ -282,7 +303,7 @@ impl<T: StreamingCommand> BuckSubcommand for T {
                 })
             };
             let buckd = match ctx.start_in_process_daemon.take() {
-                None => connect_buckd(connect_options, events_ctx, ctx.paths()?).await,
+                None => try_connect_buckd(connect_options, events_ctx, ctx.paths()?).await,
                 Some(start_in_process_daemon) => {
                     // Start in-process daemon, wait until it is ready to accept connections.
                     start_in_process_daemon()?;
@@ -291,12 +312,31 @@ impl<T: StreamingCommand> BuckSubcommand for T {
                     // Connect should not fail.
                     connect_options = BuckdConnectOptions::ExistingOnly;
 
-                    connect_buckd(connect_options, events_ctx, ctx.paths()?).await
+                    try_connect_buckd(connect_options, events_ctx, ctx.paths()?).await
                 }
             };
 
             let mut buckd = match buckd {
-                Ok(buckd) => buckd,
+                Ok(BuckdConnectOutcome::Connected(buckd)) => buckd,
+                Ok(BuckdConnectOutcome::SkippedLiveDaemon(reason)) => {
+                    if matches!(events_ctx.restart_state, RestartState::Restarted(_)) {
+                        return ExitResult::err_with_exit_code(
+                            buck2_error!(
+                                ErrorTag::DaemonConnect,
+                                "Cannot restart {}: {reason}; {BUCK2_SKIPPED_LIVE_DAEMON_MARKER}",
+                                T::COMMAND_NAME
+                            ),
+                            ExitCode::ConnectError,
+                        );
+                    }
+                    events_ctx
+                        .eprintln(&format!(
+                            "Skipping {}: {reason}; {BUCK2_SKIPPED_LIVE_DAEMON_MARKER}",
+                            T::COMMAND_NAME
+                        ))
+                        .await?;
+                    return ExitResult::success();
+                }
                 Err(e) if client_declined_to_connect(&e) => return ExitResult::err(e),
                 Err(e) => {
                     return ExitResult::err_with_exit_code(e, ExitCode::ConnectError);

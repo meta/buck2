@@ -164,7 +164,7 @@ def _build_js_files(ctx: AnalysisContext, transform_profile: str, precomputed_js
             hidden_artifacts.extend(command_hidden_artifacts)
         run_worker_commands(
             ctx = ctx,
-            worker_tool = ctx.attrs.worker,
+            worker_tool = ctx.attrs.transform_worker or ctx.attrs.worker,
             command_args_file = command_args_file,
             command_args_file_range = (start_index, end_index),
             hidden_artifacts = hidden_artifacts,

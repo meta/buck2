@@ -12,6 +12,7 @@ mod exit_status;
 pub(crate) mod io;
 mod string;
 
+pub use self::io::io_error_kind_tag;
 use crate::conversion::from_any_with_tag;
 
 impl From<std::array::TryFromSliceError> for crate::Error {

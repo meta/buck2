@@ -67,7 +67,7 @@ fn raw_os_error_tag(code: i32) -> Option<ErrorTag> {
     }
 }
 
-fn io_error_kind_tag(e: &io::Error) -> ErrorTag {
+pub fn io_error_kind_tag(e: &io::Error) -> ErrorTag {
     let kind_tag = io_error_kind_to_error_tag(e.kind());
     if kind_tag != ErrorTag::IoSystem {
         return kind_tag;

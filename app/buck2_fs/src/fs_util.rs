@@ -48,6 +48,8 @@ use crate::paths::abs_norm_path::AbsNormPathBuf;
 use crate::paths::abs_path::AbsPath;
 use crate::paths::abs_path::AbsPathBuf;
 use crate::paths::forward_rel_path::ForwardRelativePath;
+#[cfg(windows)]
+use crate::symlink::permission_check;
 
 fn is_retryable(err: &io::Error) -> bool {
     cfg!(target_os = "macos")
@@ -123,22 +125,7 @@ fn symlink_impl(original: &Path, link: &AbsPath) -> Result<(), IoError> {
     use std::borrow::Cow;
     use std::io::ErrorKind;
 
-    use buck2_error::ErrorTag;
     use common_path::common_path;
-
-    fn permission_check(result: io::Result<()>) -> Result<(), IoError> {
-        match result {
-            // Standard issue on Windows machines, so hint at the resolution, as it is not obvious.
-            // Unfortunately this doesn't have an `ErrorKind`, so have to do it with substring matching.
-            Err(e) if e.to_string().contains("privilege is not held") => Err(IoError::new(e)
-                .context(
-                    "Perhaps you need to turn on 'Developer Mode' in Windows to enable symlinks.",
-                )
-                .tag(ErrorTag::Environment)),
-            Err(e) => Err(IoError::new(e)),
-            Ok(_) => Ok(()),
-        }
-    }
 
     let link = link.as_path();
 

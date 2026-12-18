@@ -87,6 +87,11 @@ def _parse_args():
         "--classpath-file", required=True, help="file with the -classpath value"
     )
     p.add_argument(
+        "--kosabi-applicability-classpath-file",
+        default=None,
+        help="file with the reduced source-only ABI classpath for Kosabi applicability",
+    )
+    p.add_argument(
         "--srcs", nargs="*", default=[], help=".kt files and source archives"
     )
     p.add_argument(
@@ -120,6 +125,11 @@ def _parse_args():
     )
     p.add_argument(
         "--plugins", action="store_true", help="target uses compiler plugins"
+    )
+    p.add_argument(
+        "--kosabi-applicability-unchecked",
+        action="store_true",
+        help="Kosabi applicability was skipped for this source_only target (e.g. processor target)",
     )
     p.add_argument(
         "--kotlin-plugin",
@@ -288,6 +298,10 @@ def _classify_exit(returncode, stderr, diagnostics, werror):
 def _run(args, t0):  # noqa: C901
     with open(args.classpath_file) as f:
         classpath = f.read().strip()
+    kosabi_cp = None
+    if args.kosabi_applicability_classpath_file is not None:
+        with open(args.kosabi_applicability_classpath_file) as f:
+            kosabi_cp = f.read().strip()
     with TemporaryDirectory(prefix="typechecker_") as tmp:
         sources = _collect_sources(args.srcs, args.generated, tmp)
         if not sources:
@@ -330,6 +344,8 @@ def _run(args, t0):  # noqa: C901
             )
             return 2
         arg_paths = [classpath] if classpath else []
+        if kosabi_cp:
+            arg_paths.append(kosabi_cp)
         if args.jdk_base:
             arg_paths.append(args.jdk_base)
         arg_paths += args.kotlin_plugin + args.friend_path
@@ -348,6 +364,12 @@ def _run(args, t0):  # noqa: C901
                 f.write("-Xwarning-level=" + level + "\n")
             for plugin in args.kotlin_plugin:
                 f.write("-Xplugin=" + plugin + "\n")
+            if kosabi_cp is not None:
+                f.write(
+                    "-P\n"
+                    "plugin:com.facebook.kotlin.compilerplugins.kosabiapplicability:"
+                    "source-only-abi-classpath=" + kosabi_cp + "\n"
+                )
             if args.friend_path:
                 f.write("-Xfriend-paths=" + ",".join(args.friend_path) + "\n")
             if args.nowarn:
@@ -402,7 +424,7 @@ def _run(args, t0):  # noqa: C901
         report = {
             "exit_code": exit_code,
             "cli_exit_code": cli_exit_code,
-            "plugins_unchecked": args.plugins,
+            "plugins_unchecked": args.plugins or args.kosabi_applicability_unchecked,
             "werror": args.werror,
             "nowarn": args.nowarn,
             "language_version": args.language_version,
@@ -412,6 +434,8 @@ def _run(args, t0):  # noqa: C901
             "diagnostics": diagnostics,
             "command_mode": _COMMAND_MODE,
         }
+        if args.kosabi_applicability_unchecked:
+            report["kosabi_applicability_unchecked"] = True
         if tool_error:
             report["tool_error"] = tool_error
         _write_report(

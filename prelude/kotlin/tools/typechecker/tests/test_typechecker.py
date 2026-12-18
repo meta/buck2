@@ -917,3 +917,93 @@ class TypecheckerReportTest(unittest.TestCase):
             row["client_metadata"]["kotlin_plugins"],
             "compose-compiler-plugin.jar,kotlinx-serialization-compiler-plugin.jar",
         )
+
+    def test_kosabi_applicability_classpath_file_non_empty(self):
+        kosabi_cp = self.dir / "kosabi_cp"
+        kosabi_cp.write_text("abi1.jar:abi2.jar\n")
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["argfile"] = pathlib.Path(cmd[-1][1:]).read_text().splitlines()
+            return subprocess.CompletedProcess(cmd, 0, '{"diagnostics":[]}', "")
+
+        with mock.patch.object(typechecker.subprocess, "run", fake_run):
+            report = self._run(
+                "",
+                extra=[
+                    "--kotlin-plugin",
+                    "applicability.jar",
+                    "--kosabi-applicability-classpath-file",
+                    str(kosabi_cp),
+                ],
+            )
+        self.assertEqual(report["exit_code"], 0)
+        lines = captured["argfile"]
+        self.assertIn("-Xplugin=applicability.jar", lines)
+        idx = lines.index("-P")
+        self.assertEqual(
+            lines[idx + 1],
+            "plugin:com.facebook.kotlin.compilerplugins.kosabiapplicability:"
+            "source-only-abi-classpath=abi1.jar:abi2.jar",
+        )
+
+    def test_kosabi_applicability_classpath_file_empty_still_passes_option(self):
+        kosabi_cp = self.dir / "kosabi_cp_empty"
+        kosabi_cp.write_text("  \n")
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["argfile"] = pathlib.Path(cmd[-1][1:]).read_text().splitlines()
+            return subprocess.CompletedProcess(cmd, 0, '{"diagnostics":[]}', "")
+
+        with mock.patch.object(typechecker.subprocess, "run", fake_run):
+            report = self._run(
+                "",
+                extra=[
+                    "--kotlin-plugin",
+                    "applicability.jar",
+                    "--kosabi-applicability-classpath-file",
+                    str(kosabi_cp),
+                ],
+            )
+        self.assertEqual(report["exit_code"], 0)
+        lines = captured["argfile"]
+        idx = lines.index("-P")
+        self.assertEqual(
+            lines[idx + 1],
+            "plugin:com.facebook.kotlin.compilerplugins.kosabiapplicability:"
+            "source-only-abi-classpath=",
+        )
+
+    def test_kosabi_applicability_classpath_file_omitted_writes_no_plugin_option(self):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["argfile"] = pathlib.Path(cmd[-1][1:]).read_text()
+            return subprocess.CompletedProcess(cmd, 0, '{"diagnostics":[]}', "")
+
+        with mock.patch.object(typechecker.subprocess, "run", fake_run):
+            report = self._run("")
+        self.assertEqual(report["exit_code"], 0)
+        self.assertNotIn("kosabiapplicability", captured["argfile"])
+
+    def test_kosabi_applicability_classpath_file_whitespace_is_crash_report(self):
+        kosabi_cp = self.dir / "kosabi_cp_space"
+        kosabi_cp.write_text("abi1.jar:bad path.jar")
+        report = self._run(
+            "",
+            extra=["--kosabi-applicability-classpath-file", str(kosabi_cp)],
+        )
+        self.assertEqual(self.last_rc, 2)
+        self.assertEqual(report["exit_code"], 2)
+        self.assertIn("argfile argument contains whitespace", report["tool_error"])
+
+    def test_kosabi_applicability_unchecked_recorded_in_report(self):
+        def fake_run(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, '{"diagnostics":[]}', "")
+
+        with mock.patch.object(typechecker.subprocess, "run", fake_run):
+            report = self._run("", extra=["--kosabi-applicability-unchecked"])
+        self.assertEqual(report["exit_code"], 0)
+        self.assertTrue(report["plugins_unchecked"])
+        self.assertTrue(report["kosabi_applicability_unchecked"])

@@ -102,7 +102,7 @@ def go_binary_impl(ctx: AnalysisContext) -> list[Provider]:
     if resources:
         resource_db = create_resource_db(
             ctx = ctx,
-            name = ctx.label.name + ".resources.json",
+            name = bin.basename + ".resources.json",
             binary = bin,
             resources = resources,
         )

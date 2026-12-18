@@ -77,6 +77,20 @@ assert (
 )
 
 py_assertion(
+    name = "check_resource_db_next_to_binary",
+    script = """
+import json
+import sys
+from pathlib import Path
+exe = Path(sys.argv[1])
+db = exe.with_name(exe.name + ".resources.json")
+manifest = json.loads(db.read_text())
+assert (db.parent / manifest["renamed/input.txt"]).read_text() == "hello\\n", manifest
+""",
+    script_args = ["$(exe_target :bin_dict_resources)"],
+)
+
+py_assertion(
     name = "check_exe_extension",
     script = """
 import sys

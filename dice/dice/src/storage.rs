@@ -26,6 +26,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -1479,10 +1480,11 @@ async fn commit_in_batches(
     }
 }
 
-/// Drops evicted values on the blocking pool and credits what they release to the paging
+/// Drops evicted values on threads of its own and credits what they release to the paging
 /// memory metrics. Dropped where they are evicted, millions of them would hold the state
 /// thread for the length of a page-out, or of an eviction under memory pressure, while a
-/// command waits on it.
+/// command waits on it. The threads do nothing else, so memory that is evicted because the
+/// daemon is short of it is released without waiting for other work.
 ///
 /// A request that has the state thread evict values carries a [`DropPermit`], which whoever
 /// sends the request waits for. That bounds the values that have left the graph and are yet
@@ -1493,6 +1495,9 @@ struct EvictedValueDropper {
     metrics: Arc<PagingMemoryMetrics>,
     /// One permit for each batch that is to be evicted or is being dropped.
     batches: Arc<Semaphore>,
+    /// To the threads that drop the values: one for each permit, so a batch never waits for
+    /// a thread. They exit once the dropper and its permits are gone.
+    jobs: Arc<mpsc::Sender<DropJob>>,
 }
 
 /// A place among the batches of evicted values being dropped. The state thread hands the
@@ -1501,9 +1506,7 @@ struct EvictedValueDropper {
 pub(crate) struct DropPermit {
     batch: OwnedSemaphorePermit,
     metrics: Arc<PagingMemoryMetrics>,
-    /// Whose blocking pool drops the values: the state thread is no runtime's. `None` when
-    /// the requester is in none either; the state thread then drops them itself.
-    runtime: Option<tokio::runtime::Handle>,
+    jobs: Arc<mpsc::Sender<DropJob>>,
     off_allocator_cache: Option<ReallocationScope>,
 }
 
@@ -1521,17 +1524,36 @@ impl EvictedValueDropper {
     /// values that have left the graph and are yet to be dropped.
     const MAX_BATCHES: u32 = 8;
 
+    const THREAD_NAME: &str = "dice-drop-evicted";
+
     fn new(metrics: Arc<PagingMemoryMetrics>) -> Self {
+        let (jobs, queue) = mpsc::channel::<DropJob>();
+        let queue = Arc::new(parking_lot::Mutex::new(queue));
+        for _ in 0..Self::MAX_BATCHES {
+            let queue = queue.dupe();
+            std::thread::Builder::new()
+                .name(Self::THREAD_NAME.to_owned())
+                .spawn(move || {
+                    loop {
+                        // The lock is held while waiting for a job and not while dropping it.
+                        let job = queue.lock().recv();
+                        match job {
+                            Ok(job) => drop(job),
+                            Err(mpsc::RecvError) => return,
+                        }
+                    }
+                })
+                .expect("failed to spawn thread");
+        }
         Self {
             metrics,
             batches: Arc::new(Semaphore::new(Self::MAX_BATCHES as usize)),
+            jobs: Arc::new(jobs),
         }
     }
 
-    /// A permit for one more request, once fewer than [`Self::MAX_BATCHES`] are out. Its
-    /// values are dropped on the blocking pool of the runtime this is called in, or by the
-    /// state thread when it is called in none, by a thread that holds `off_allocator_cache`
-    /// meanwhile.
+    /// A permit for one more request, once fewer than [`Self::MAX_BATCHES`] are out. The
+    /// thread that drops its values holds `off_allocator_cache` meanwhile.
     async fn permit(&self, off_allocator_cache: Option<ReallocationScope>) -> DropPermit {
         DropPermit {
             off_allocator_cache,
@@ -1542,7 +1564,7 @@ impl EvictedValueDropper {
                 .await
                 .expect("the semaphore is never closed"),
             metrics: self.metrics.dupe(),
-            runtime: tokio::runtime::Handle::try_current().ok(),
+            jobs: self.jobs.dupe(),
         }
     }
 
@@ -1554,7 +1576,7 @@ impl EvictedValueDropper {
 }
 
 impl DropPermit {
-    /// Drops `values`, off the calling thread if the permit has a runtime. What the evicted
+    /// Drops `values`, off the calling thread. What the evicted
     /// ones release is credited to the paging memory metrics as `accounting` says; what a
     /// stale handle releases, of a value the graph had replaced, was not paged out.
     pub(crate) fn drop_values(self, values: ValuesToDrop, accounting: DropAccounting) {
@@ -1565,7 +1587,7 @@ impl DropPermit {
         let DropPermit {
             batch,
             metrics,
-            runtime,
+            jobs,
             off_allocator_cache,
         } = self;
         let job = DropJob {
@@ -1576,11 +1598,9 @@ impl DropPermit {
             off_allocator_cache,
             _batch: batch,
         };
-        match runtime {
-            // A runtime that is shutting down drops the task unrun, and the job with it, here.
-            Some(runtime) => drop(runtime.spawn_blocking(move || drop(job))),
-            None => drop(job),
-        }
+        // The threads outlive every permit, so the job is always taken; were it not, it is
+        // returned and dropped here.
+        drop(jobs.send(job));
     }
 }
 
@@ -1592,7 +1612,7 @@ struct DropJob {
     accounting: DropAccounting,
     metrics: Arc<PagingMemoryMetrics>,
     /// Held while the values are dropped. Part of what a thread frees stays in its allocator
-    /// cache otherwise, and the pool's threads keep theirs for as long as they live.
+    /// cache otherwise, and the threads keep theirs for as long as they live.
     off_allocator_cache: Option<ReallocationScope>,
     /// Returned once the values are dropped.
     _batch: OwnedSemaphorePermit,

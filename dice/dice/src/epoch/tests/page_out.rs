@@ -3842,6 +3842,9 @@ impl ValueSerialize for ArcValueSerialize {
     }
 }
 
+/// The name of the threads that drop evicted values.
+const DROP_THREAD_NAME: &str = "dice-drop-evicted";
+
 /// A permit for a request to `dice`'s state thread that evicts values.
 async fn drop_permit(dice: &Dice) -> crate::storage::DropPermit {
     dice.pagable_storage
@@ -3976,10 +3979,10 @@ async fn evicted_values_are_dropped_off_the_state_thread_before_page_out_returns
     Ok(())
 }
 
-/// An eviction asked for outside a Tokio runtime has no blocking pool to hand its values to,
-/// so the state thread drops them.
+/// An eviction asked for outside a Tokio runtime hands its values off the state thread like
+/// any other.
 #[test]
-fn an_eviction_outside_a_runtime_drops_its_values_on_the_state_thread() -> anyhow::Result<()> {
+fn an_eviction_outside_a_runtime_drops_its_values_off_the_state_thread() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let dropped_on = DroppedOn::default();
     let dice = runtime.block_on(async {
@@ -4002,7 +4005,7 @@ fn an_eviction_outside_a_runtime_drops_its_values_on_the_state_thread() -> anyho
     assert_eq!(futures::executor::block_on(dice.evict_backed()), 1);
     assert_eq!(
         *dropped_on.0.lock().expect("drops lock"),
-        [Some("buck2-dice".to_owned())]
+        [Some(DROP_THREAD_NAME.to_owned())]
     );
     Ok(())
 }
@@ -4134,11 +4137,7 @@ async fn an_eviction_outlives_its_requester() -> anyhow::Result<()> {
 
     let dropped_on = dropped_on.0.lock().expect("drops lock").clone();
     assert_eq!(dropped_on.len(), 1, "the value is dropped");
-    assert_ne!(
-        dropped_on[0].as_deref(),
-        Some("buck2-dice"),
-        "the value was dropped on the state thread"
-    );
+    assert_eq!(dropped_on[0].as_deref(), Some(DROP_THREAD_NAME));
     assert_eq!(dice.eviction_metrics().unwrap().values_evicted, 1);
     Ok(())
 }

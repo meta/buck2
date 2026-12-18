@@ -499,7 +499,7 @@ def compile_lean_library(ctx: AnalysisContext, link_whole: bool) -> struct:
         )
     )
 
-    native_deps = lean_deps + toolchain.runtime
+    native_deps = lean_deps + ctx.attrs.native_deps + toolchain.runtime
     link_infos = {}
     for output_style in LibOutputStyle:
         link_infos[output_style] = LinkInfos(
@@ -618,6 +618,11 @@ lean_library_attrs = {
         providers = [LeanToolchainInfo],
         default = "toolchains//:lean",
         doc = "The Lean toolchain. Bootstrap builds of the core library set it to an earlier stage.",
+    ),
+    "native_deps": attrs.list(
+        attrs.dep(providers = [MergedLinkInfo]),
+        default = [],
+        doc = "Native libraries implementing Lean externs. These are linked into consumers, not searched for Lean modules.",
     ),
     "resources": attrs.list(
         attrs.source(),

@@ -26,14 +26,8 @@ use buck2_hash::BuckDashMap;
 use dashmap::mapref::entry::Entry;
 use derive_more::Display;
 use dupe::Dupe;
-use pagable::Pagable;
 use pagable::PagableDeserialize;
 use pagable::PagableSerialize;
-use pagable::arc_erase::ArcErase;
-use pagable::arc_erase::ArcEraseType;
-use pagable::arc_erase::ArcSerializeOutcome;
-use pagable::arc_erase::StdArcEraseType;
-use pagable::arc_erase::deserialize_arc;
 use parking_lot::RwLock;
 use strong_hash::StrongHash;
 use triomphe::Arc;
@@ -59,7 +53,7 @@ pub fn file_digest_interner_stats() -> DigestInternerStats {
 /// node serialized the way RE expects it (an `ActionDirectory` fingerprint; uploads ask about
 /// those the same way as about files). With it, when the CAS last said it would drop the blob.
 /// There is one of these per distinct digest in the process.
-#[derive(Allocative, Debug, Pagable)]
+#[derive(Allocative, Debug)]
 struct TrackedFileDigestInner {
     data: FileDigest,
     /// Seconds since the unix epoch at which the CAS last told us this blob expires; the epoch
@@ -67,8 +61,7 @@ struct TrackedFileDigestInner {
     /// [`DigestInterner`].
     expires: AtomicI64,
     /// The stash entry holding this blob, as [`StashRecord`] packs it; zero when there is none.
-    /// No pin: it leaves with the entry, or sooner, and is the stash's to collect then. Signed
-    /// only because that is what pages know how to carry.
+    /// No pin: it leaves with the entry, or sooner, and is the stash's to collect then.
     stash: AtomicI64,
 }
 
@@ -244,62 +237,16 @@ impl fmt::Debug for TrackedFileDigest {
 
 impl buck2_core::directory_digest::DirectoryDigest for TrackedFileDigest {}
 
-/// Paging preserves identity the same way the interner does: the payload is the digest and its
-/// expiration, and page-in constructs through the interner, so a paged-in digest shares the
-/// live entry rather than becoming an untracked duplicate of it. A row holding the digest counts
-/// as a holder of the entry for the rest of the daemon's life: rows are never removed, and one is
-/// read back as often as its value is paged in, so the entry is still there, and still being
-/// refreshed, each time.
-impl ArcErase for TrackedFileDigest {
-    type Weak = ();
-
-    fn dupe_strong(&self) -> Self {
-        self.dupe()
-    }
-
-    fn downgrade(&self) -> Option<Self::Weak> {
-        None
-    }
-
-    fn strong_count(&self) -> Option<usize> {
-        // The table's own reference is not one of the handles. The table only removes
-        // an entry whose handles are all gone, so the count is never below two.
-        Some(Arc::count(&self.inner) - 1)
-    }
-
-    fn erase_type() -> impl ArcEraseType {
-        StdArcEraseType::<Self>::new()
-    }
-
-    fn identity(&self) -> usize {
-        Arc::as_ptr(&self.inner) as usize
-    }
-
-    fn serialize_inner(
-        &self,
-        ser: &mut dyn pagable::PagableSerializer,
-    ) -> pagable::Result<ArcSerializeOutcome> {
-        // Dispatched explicitly: `triomphe::Arc<T>` has its own `PagableSerialize`, which would
-        // write a nested arc reference here instead of the payload.
-        TrackedFileDigestInner::pagable_serialize(&self.inner, ser)?;
-        FILE_DIGEST_INTERNER.page_out(self.data());
-        Ok(ArcSerializeOutcome::Serialized)
-    }
-
-    fn deserialize_inner<'de, D: pagable::PagableDeserializer<'de> + ?Sized>(
-        deser: &mut D,
-    ) -> pagable::Result<Self> {
-        let inner = TrackedFileDigestInner::pagable_deserialize(deser)?;
-        Ok(Self::from_parts(inner.data, inner.expires.into_inner()))
-    }
-}
-
+/// Written into the row of whatever holds it, as the digest alone: the table keeps the entry
+/// for the row ([`DigestInterner::page_out`]) and the digest finds it again
+/// ([`DigestInterner::page_in`]).
 impl PagableSerialize for TrackedFileDigest {
     fn pagable_serialize(
         &self,
         serializer: &mut dyn pagable::PagableSerializer,
     ) -> pagable::Result<()> {
-        serializer.serialize_arc(self)
+        FILE_DIGEST_INTERNER.page_out(self.data());
+        self.data().pagable_serialize(serializer)
     }
 }
 
@@ -307,7 +254,7 @@ impl<'de> PagableDeserialize<'de> for TrackedFileDigest {
     fn pagable_deserialize<D: pagable::PagableDeserializer<'de> + ?Sized>(
         deserializer: &mut D,
     ) -> pagable::Result<Self> {
-        deserialize_arc::<Self, _>(deserializer)
+        Ok(FILE_DIGEST_INTERNER.page_in(FileDigest::pagable_deserialize(deserializer)?))
     }
 }
 
@@ -796,6 +743,14 @@ impl DigestInterner {
             *entry.value_mut() = Paged::Yes;
             self.paged.add(1);
         }
+    }
+
+    /// The handle for a digest read back from a row.
+    ///
+    /// A row stores only the digest: [`page_out`](Self::page_out) kept the entry, which still
+    /// has the blob's expiration and stash record.
+    fn page_in(&self, data: FileDigest) -> TrackedFileDigest {
+        self.intern(data, 0)
     }
 
     /// Moves to a new allocation every entry that a row on disk holds, that nothing but the

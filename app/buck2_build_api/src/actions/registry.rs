@@ -41,10 +41,7 @@ use buck2_hash::BuckMutSet;
 use dupe::Dupe;
 use pagable::DeferredValue;
 use pagable::Pagable;
-use pagable::PagableDeserialize;
-use pagable::PagableDeserializer;
 use starlark::codemap::FileSpan;
-use starlark::pagable::DeferredFieldReadsEnabled;
 use starlark::values::Heap;
 use starlark::values::Trace;
 
@@ -410,20 +407,8 @@ enum RecordedActionLookup {
 }
 
 /// The index remains resident without restoring the action payload behind every entry.
-#[derive(Debug, Clone, Allocative, pagable::PagableSerialize)]
+#[derive(Debug, Clone, Allocative, Pagable)]
 struct DeferredRegisteredAction(DeferredValue<Arc<RegisteredAction>>);
-
-impl<'de> PagableDeserialize<'de> for DeferredRegisteredAction {
-    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
-        deserializer: &mut D,
-    ) -> pagable::Result<Self> {
-        let enabled = deserializer
-            .storage_context()
-            .get::<DeferredFieldReadsEnabled>()
-            .is_some();
-        Ok(Self(DeferredValue::deserialize_arc(deserializer, enabled)?))
-    }
-}
 
 impl DeferredRegisteredAction {
     fn read(&self) -> buck2_error::Result<&Arc<RegisteredAction>> {

@@ -20,10 +20,7 @@ use buck2_interpreter::starlark_profiler::data::StarlarkProfileDataAndStats;
 use buck2_node::rule_type::RuleType;
 use buck2_util::time_span::TimeSpan;
 use pagable::DeferredValue;
-use pagable::PagableDeserialize;
-use pagable::PagableDeserializer;
 use smallvec::SmallVec;
-use starlark::pagable::DeferredFieldReadsEnabled;
 use starlark::values::FrozenValueTyped;
 use starlark::values::OwnedFrozen;
 use starlark::values::ValueTyped;
@@ -101,23 +98,10 @@ pub struct AnalysisResult {
     pub validations: Option<TransitiveValidations>,
 }
 
-#[derive(Debug, Clone, Allocative, pagable::PagableSerialize)]
+#[derive(Debug, Clone, Allocative, pagable::Pagable)]
 struct DeferredAnalysisValues(DeferredValue<Arc<RecordedAnalysisValues>>);
 
 impl Dupe for DeferredAnalysisValues {}
-
-impl<'de> PagableDeserialize<'de> for DeferredAnalysisValues {
-    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
-        deserializer: &mut D,
-    ) -> pagable::Result<Self> {
-        let enabled = deserializer
-            .storage()
-            .storage_context()
-            .get::<DeferredFieldReadsEnabled>()
-            .is_some();
-        Ok(Self(DeferredValue::deserialize_arc(deserializer, enabled)?))
-    }
-}
 
 impl AnalysisResult {
     /// Create a new AnalysisResult

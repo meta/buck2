@@ -16,6 +16,10 @@ use std::sync::atomic::Ordering;
 
 use buck2_error::ErrorTag;
 use buck2_error::conversion::from_any_with_tag;
+use pagable::DeferredFieldReadsEnabled;
+use pagable::PagableDeserialize;
+use pagable::PagableDeserializer;
+use pagable::PagableSerialize;
 use pagable::PagableSerializer;
 use pagable::arc_erase::ArcEraseDyn;
 use pagable::storage::data::DataKey;

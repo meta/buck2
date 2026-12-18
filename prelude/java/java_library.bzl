@@ -549,7 +549,9 @@ def _create_jar_artifact(
 
     abi = (
         None
-        if (not srcs and not additional_compiled_srcs) or abi_generation_mode == AbiGenerationMode("none") or java_toolchain.is_bootstrap_toolchain
+        if (not srcs and not additional_compiled_srcs and not resources)
+        or abi_generation_mode == AbiGenerationMode("none")
+        or java_toolchain.is_bootstrap_toolchain
         else create_abi(ctx.actions, java_toolchain.class_abi_generator, jar_out, getattr(ctx.attrs, "keep_synthetics_in_class_abi", False) or False)
     )
 

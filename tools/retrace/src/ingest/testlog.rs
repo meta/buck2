@@ -2191,6 +2191,971 @@ pub fn command_profile_log(dir: &Path) -> PathBuf {
     path
 }
 
+/// Which `buck2 test` command [`test_command_log`] writes the log of.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TestCommand {
+    /// The command also built: two actions come before its tests, one that ran here and
+    /// one that the action cache served.
+    pub actions: bool,
+    /// The log also holds tests that are torn: a test process that starts and never ends
+    /// though a result is told of its test case, an end of one that never started, one
+    /// whose end gives a negative duration, one that was cancelled, and a test listing
+    /// that ends as a test process does.
+    pub torn: bool,
+}
+
+/// The first test target of [`test_command_log`], as the log names it for its tests.
+pub const TEST_ALPHA: &str = "cell//demo:alpha_test";
+/// The second test target of [`test_command_log`].
+pub const TEST_BETA: &str = "cell//demo:beta_test";
+
+/// The log of a `buck2 test` command of 100 s that tests two targets.
+///
+/// `alpha_test` is listed, from 10 s to 20 s, and then run by three processes. The first
+/// runs the one test case `Alpha.fails` from 30 s to 46 s, after 4 s of waiting for a slot,
+/// and fails: exit code 1. The second runs a bundle of three test cases from 31 s to 61 s,
+/// after 9 s of waiting: `Alpha.passes` passes, `Alpha.skipped` is skipped and nothing is
+/// said of `Alpha.silent`, and a result that is of the whole process, `main`, comes after
+/// them. The third runs `Alpha.fails` again, from 70 s to 80 s, and it passes. `beta_test`
+/// has one process, on a remote worker, from 32 s to 45 s: `Beta.only` passes, and a result
+/// is told of `Beta.gone`, which no process ran. The processes' own commands run for 10 s,
+/// 20 s, 8 s and 8 s, at most three of them at once, and the test cases for 25 s by the test
+/// framework's own report.
+///
+/// Buck's critical path has three entries of tests: the listing and the bundle, each by its
+/// span, and the process of `beta_test`, which names no span.
+pub fn test_command_log(dir: &Path, case: TestCommand) -> PathBuf {
+    test_command_log_without(dir, case, Without::default())
+}
+
+/// What [`test_command_log_without`] leaves out of the log of [`test_command_log`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Without {
+    /// The critical path that buck2 reports.
+    pub reported_path: bool,
+    /// The report of the command of each listing and of each process.
+    pub reports: bool,
+}
+
+/// The log of [`test_command_log`], less what `without` says.
+pub fn test_command_log_without(dir: &Path, case: TestCommand, without: Without) -> PathBuf {
+    use buck2_data::critical_path_entry2::Entry;
+    use buck2_data::executor_stage_start::Stage;
+    use buck2_data::instant_event::Data as Instant;
+    use buck2_data::local_stage::Stage as L;
+    use buck2_data::re_stage::Stage as R;
+    use buck2_data::span_end_event::Data as End;
+    use buck2_data::span_start_event::Data as Start;
+
+    const S: i64 = 1_000_000;
+    let label = |name: &str| buck2_data::ConfiguredTargetLabel {
+        label: Some(buck2_data::TargetLabel {
+            package: "cell//demo".to_owned(),
+            name: name.to_owned(),
+        }),
+        // not the configuration of the actions
+        configuration: Some(buck2_data::Configuration {
+            full_name: "cfg:tests".to_owned(),
+        }),
+        ..Default::default()
+    };
+    let suite = |target: &str, names: &[&str]| buck2_data::TestSuite {
+        suite_name: format!("cell//demo:{target}"),
+        test_names: names.iter().map(|name| (*name).to_owned()).collect(),
+        target_label: Some(label(target)),
+    };
+    let stage = |stage| Start::ExecutorStage(buck2_data::ExecutorStageStart { stage: Some(stage) });
+    let local = |stage| Stage::Local(buck2_data::LocalStage { stage: Some(stage) });
+    let execute = |argv: &[&str]| {
+        local(L::Execute(buck2_data::LocalExecute {
+            command: Some(buck2_data::LocalCommand {
+                argv: argv.iter().map(|arg| (*arg).to_owned()).collect(),
+                ..Default::default()
+            }),
+        }))
+    };
+    // the report of a test's command, with what a test process printed
+    let report = |argv: &[&str], exec_us: i64, exit: i32| {
+        let mut report = local_success(argv, exec_us);
+        if let Some(details) = &mut report.details {
+            details.signed_exit_code = Some(exit);
+            details.cmd_stdout = "printed by the test".to_owned();
+            details.cmd_stderr = "warned by the test".to_owned();
+            if let Some(metadata) = &mut details.metadata {
+                metadata.execution_stats = Some(buck2_data::CommandExecutionStats {
+                    cpu_instructions_user: Some(7_000),
+                    cpu_instructions_kernel: Some(500),
+                    memory_peak: Some(3 << 20),
+                    ..Default::default()
+                });
+            }
+        }
+        if exit != 0 {
+            report.status = Some(buck2_data::command_execution::Status::Failure(
+                Default::default(),
+            ));
+        }
+        report
+    };
+    let said = |name: String, status: buck2_data::TestStatus, took: Option<i64>| {
+        instant(Instant::TestResult(buck2_data::TestResult {
+            name,
+            status: status as i32,
+            duration: took.map(dur),
+            details: "what the test case printed".to_owned(),
+            ..Default::default()
+        }))
+    };
+    let of = |target: &str, case: &str| format!("{target} - {case}");
+    let run_end = |report| {
+        End::TestRun(Box::new(buck2_data::TestRunEnd {
+            command_report: (!without.reports).then_some(report),
+            ..Default::default()
+        }))
+    };
+    let staged = || End::ExecutorStage(Default::default());
+
+    let mut frames = vec![header(&["buck2", "test", TEST_ALPHA, TEST_BETA])];
+    let mut put =
+        |at: i64, span: u64, parent: u64, data| frames.push(event(at, span, parent, data));
+    put(
+        100,
+        1,
+        0,
+        span_start(Start::Command(buck2_data::CommandStart {
+            data: Some(buck2_data::command_start::Data::Test(Default::default())),
+            ..Default::default()
+        })),
+    );
+    if case.actions {
+        put(S, 10, 1, span_start(action_start(1, "cxx_compile")));
+        put(2 * S, 11, 1, span_start(action_start(2, "cxx_link")));
+        let cached = buck2_data::ActionExecutionEnd {
+            output_size: 4096,
+            ..action_end(2, None, 3, Vec::new())
+        };
+        put(2 * S + S / 2, 11, 1, span_end(S / 2, ended(cached)));
+        let ran = action_end(1, None, 1, vec![local_success(&["clang"], 3 * S)]);
+        put(5 * S, 10, 1, span_end(4 * S, ended(ran)));
+    }
+    put(
+        6 * S,
+        0,
+        0,
+        instant(Instant::TestDiscovery(buck2_data::TestDiscovery {
+            data: Some(buck2_data::test_discovery::Data::Session(
+                buck2_data::TestSessionInfo {
+                    info: "https://example.com/tests/7".to_owned(),
+                    test_session_id: Some("7".to_owned()),
+                },
+            )),
+        })),
+    );
+
+    // the listing of alpha_test
+    put(
+        10 * S,
+        20,
+        0,
+        span_start(Start::TestDiscovery(buck2_data::TestDiscoveryStart {
+            suite_name: TEST_ALPHA.to_owned(),
+            target_label: Some(label("alpha_test")),
+        })),
+    );
+    put(
+        12 * S,
+        21,
+        20,
+        span_start(stage(execute(&["alpha_test", "--list"]))),
+    );
+    put(19 * S, 21, 20, span_end(7 * S, staged()));
+    put(
+        20 * S,
+        20,
+        0,
+        span_end(
+            10 * S,
+            End::TestDiscovery(Box::new(buck2_data::TestDiscoveryEnd {
+                suite_name: TEST_ALPHA.to_owned(),
+                command_report: (!without.reports)
+                    .then(|| report(&["alpha_test", "--list"], 7 * S, 0)),
+                target_label: Some(label("alpha_test")),
+                ..Default::default()
+            })),
+        ),
+    );
+    let found = [
+        "Alpha.fails",
+        "Alpha.passes",
+        "Alpha.skipped",
+        "Alpha.silent",
+    ];
+    put(
+        20 * S + 100,
+        0,
+        0,
+        instant(Instant::TestDiscovery(buck2_data::TestDiscovery {
+            data: Some(buck2_data::test_discovery::Data::Tests(suite(
+                "alpha_test",
+                &found,
+            ))),
+        })),
+    );
+    let listed = buck2_data::TestStatus::ListingSuccess;
+    put(
+        20 * S + 200,
+        0,
+        0,
+        said(TEST_ALPHA.to_owned(), listed, Some(7 * S)),
+    );
+
+    // the three processes that start first, and the stages of each
+    let run_start = |target: &str, names: &[&str]| {
+        span_start(Start::TestRun(buck2_data::TestRunStart {
+            suite: Some(suite(target, names)),
+        }))
+    };
+    put(30 * S, 30, 0, run_start("alpha_test", &["Alpha.fails"]));
+    put(
+        30 * S,
+        31,
+        30,
+        span_start(stage(local(L::Queued(Default::default())))),
+    );
+    put(
+        31 * S,
+        40,
+        0,
+        run_start(
+            "alpha_test",
+            &["Alpha.passes", "Alpha.skipped", "Alpha.silent"],
+        ),
+    );
+    put(
+        31 * S,
+        41,
+        40,
+        span_start(stage(local(L::Queued(Default::default())))),
+    );
+    put(32 * S, 50, 0, run_start("beta_test", &["Beta.only"]));
+    put(
+        32 * S,
+        51,
+        50,
+        span_start(stage(Stage::Re(buck2_data::ReStage {
+            stage: Some(R::Queue(Default::default())),
+        }))),
+    );
+    put(34 * S, 31, 30, span_end(4 * S, staged()));
+    put(
+        34 * S,
+        32,
+        30,
+        span_start(stage(local(L::MaterializeInputs(Default::default())))),
+    );
+    put(35 * S, 32, 30, span_end(S, staged()));
+    put(
+        35 * S,
+        33,
+        30,
+        span_start(stage(execute(&["alpha_test", "Alpha.fails"]))),
+    );
+    put(36 * S, 51, 50, span_end(4 * S, staged()));
+    put(
+        36 * S,
+        52,
+        50,
+        span_start(stage(Stage::Re(buck2_data::ReStage {
+            stage: Some(R::Execute(Default::default())),
+        }))),
+    );
+    put(40 * S, 41, 40, span_end(9 * S, staged()));
+    put(
+        40 * S,
+        42,
+        40,
+        span_start(stage(execute(&["alpha_test", "the bundle"]))),
+    );
+    put(44 * S, 52, 50, span_end(8 * S, staged()));
+    put(45 * S, 33, 30, span_end(10 * S, staged()));
+    let remote = buck2_data::CommandExecution {
+        details: Some(buck2_data::CommandExecutionDetails {
+            signed_exit_code: Some(0),
+            command_kind: Some(buck2_data::CommandExecutionKind {
+                command: Some(buck2_data::command_execution_kind::Command::RemoteCommand(
+                    buck2_data::RemoteCommand {
+                        action_digest: "beta:1".to_owned(),
+                        cache_hit_type: buck2_data::RemoteCommandOrigin::Executed as i32,
+                        ..Default::default()
+                    },
+                )),
+            }),
+            metadata: Some(buck2_data::CommandExecutionMetadata {
+                wall_time: Some(dur(8 * S)),
+                execution_time: Some(dur(8 * S)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        status: Some(buck2_data::command_execution::Status::Success(
+            Default::default(),
+        )),
+        ..Default::default()
+    };
+    put(45 * S, 50, 0, span_end(13 * S, run_end(remote)));
+    let passed = buck2_data::TestStatus::Pass;
+    put(
+        45 * S + 300,
+        0,
+        0,
+        said(of(TEST_BETA, "Beta.only"), passed, Some(6 * S)),
+    );
+    let omitted = buck2_data::TestStatus::Omitted;
+    put(
+        45 * S + 400,
+        0,
+        0,
+        said(of(TEST_BETA, "Beta.gone"), omitted, None),
+    );
+    put(
+        46 * S,
+        30,
+        0,
+        span_end(
+            16 * S,
+            run_end(report(&["alpha_test", "Alpha.fails"], 10 * S, 1)),
+        ),
+    );
+    let failed = buck2_data::TestStatus::Fail;
+    put(
+        46 * S + 500,
+        0,
+        0,
+        said(of(TEST_ALPHA, "Alpha.fails"), failed, Some(9 * S)),
+    );
+    put(60 * S, 42, 40, span_end(20 * S, staged()));
+    put(
+        61 * S,
+        40,
+        0,
+        span_end(
+            30 * S,
+            run_end(report(&["alpha_test", "the bundle"], 20 * S, 0)),
+        ),
+    );
+    put(
+        61 * S + 200,
+        0,
+        0,
+        said(of(TEST_ALPHA, "Alpha.passes"), passed, Some(3 * S)),
+    );
+    let skipped = buck2_data::TestStatus::Skip;
+    put(
+        61 * S + 300,
+        0,
+        0,
+        said(of(TEST_ALPHA, "Alpha.skipped"), skipped, None),
+    );
+    put(
+        61 * S + 400,
+        0,
+        0,
+        said(of(TEST_ALPHA, "main"), passed, Some(20 * S)),
+    );
+
+    // the test case that failed is run again, by a later process
+    put(70 * S, 60, 0, run_start("alpha_test", &["Alpha.fails"]));
+    put(
+        71 * S,
+        61,
+        60,
+        span_start(stage(execute(&["alpha_test", "Alpha.fails"]))),
+    );
+    put(79 * S, 61, 60, span_end(8 * S, staged()));
+    put(
+        80 * S,
+        60,
+        0,
+        span_end(
+            10 * S,
+            run_end(report(&["alpha_test", "Alpha.fails"], 8 * S, 0)),
+        ),
+    );
+    put(
+        80 * S + 400,
+        0,
+        0,
+        said(of(TEST_ALPHA, "Alpha.fails"), passed, Some(7 * S)),
+    );
+
+    if case.torn {
+        put(
+            81 * S,
+            70,
+            0,
+            run_start("alpha_test", &["Alpha.never_ends"]),
+        );
+        put(
+            81 * S + 500,
+            0,
+            0,
+            said(of(TEST_ALPHA, "Alpha.never_ends"), passed, Some(S)),
+        );
+        let no_report = || run_end(Default::default());
+        put(82 * S, 71, 0, span_end(S, no_report()));
+        put(83 * S, 72, 0, run_start("alpha_test", &["Alpha.backwards"]));
+        put(84 * S, 72, 0, span_end(-5, no_report()));
+        put(85 * S, 73, 0, run_start("alpha_test", &["Alpha.cancelled"]));
+        // a stage of the cancelled process ends after the process was cancelled
+        put(
+            85 * S + 1,
+            75,
+            73,
+            span_start(stage(execute(&["alpha_test"]))),
+        );
+        put(
+            86 * S,
+            73,
+            0,
+            span_end(S, End::SpanCancelled(Default::default())),
+        );
+        put(86 * S + 1, 75, 73, span_end(S, staged()));
+        put(
+            87 * S,
+            74,
+            0,
+            span_start(Start::TestDiscovery(buck2_data::TestDiscoveryStart {
+                suite_name: TEST_ALPHA.to_owned(),
+                target_label: Some(label("alpha_test")),
+            })),
+        );
+        put(88 * S, 74, 0, span_end(S, no_report()));
+    }
+
+    put(
+        90 * S,
+        0,
+        0,
+        instant(Instant::EndOfTestResults(buck2_data::EndOfTestResults {
+            exit_code: 32,
+        })),
+    );
+    let on_the_path =
+        |entry, spans: Vec<u64>, from: i64, took: i64| buck2_data::CriticalPathEntry2 {
+            entry: Some(entry),
+            span_ids: spans,
+            duration: Some(dur(took)),
+            start_offset_ns: Some((from * 1_000) as u64),
+            ..Default::default()
+        };
+    let execution = |target: &str| {
+        Entry::TestExecution(buck2_data::critical_path_entry2::TestExecution {
+            suite: target.to_owned(),
+            ..Default::default()
+        })
+    };
+    if !without.reported_path {
+        put(
+            91 * S,
+            0,
+            0,
+            instant(Instant::BuildGraphInfo(
+                buck2_data::BuildGraphExecutionInfo {
+                    backend_name: Some("longest-path-graph".to_owned()),
+                    critical_path2: vec![
+                        on_the_path(
+                            Entry::TestListing(buck2_data::critical_path_entry2::TestListing {
+                                suite: TEST_ALPHA.to_owned(),
+                                ..Default::default()
+                            }),
+                            vec![20],
+                            10 * S,
+                            10 * S,
+                        ),
+                        on_the_path(execution(TEST_ALPHA), vec![40], 31 * S, 30 * S),
+                        on_the_path(execution(TEST_BETA), Vec::new(), 32 * S, 13 * S),
+                    ],
+                    ..Default::default()
+                },
+            )),
+        );
+    }
+    put(
+        100 * S,
+        1,
+        0,
+        span_end(
+            100 * S - 100,
+            End::Command(buck2_data::CommandEnd {
+                build_result: Some(buck2_data::BuildResult {
+                    build_completed: true,
+                }),
+                data: Some(buck2_data::command_end::Data::Test(
+                    buck2_data::TestCommandEnd {
+                        unresolved_target_patterns: [TEST_ALPHA, TEST_BETA]
+                            .into_iter()
+                            .map(|pattern| buck2_data::TargetPattern {
+                                value: pattern.to_owned(),
+                            })
+                            .collect(),
+                    },
+                )),
+                ..Default::default()
+            }),
+        ),
+    );
+    frames.push(command_result(
+        buck2_cli_proto::command_result::Result::TestResponse(buck2_cli_proto::TestResponse {
+            executor_exit_code: 32,
+            ..Default::default()
+        }),
+    ));
+    let path = dir.join(format!(
+        "test_command{}{}{}{}_events.pb",
+        if case.actions { "_built" } else { "" },
+        if case.torn { "_torn" } else { "" },
+        if without.reported_path {
+            "_no_path"
+        } else {
+            ""
+        },
+        if without.reports { "_no_reports" } else { "" },
+    ));
+    std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
+    path
+}
+
+/// The digests of the commands of [`memory_pressure_log`] that buck2 held back before they
+/// started, froze, stopped to start again, and stopped for good.
+pub const HELD: &str = "held:1";
+pub const FROZEN: &str = "frozen:1";
+pub const STOPPED: &str = "stopped:1";
+pub const KILLED: &str = "killed:1";
+
+/// The log of a `buck2 test` command of 100 s that ran short of memory, with what buck2's
+/// memory-pressure scheduler recorded: its decisions about commands, and readings of memory.
+/// The log takes each of them in 70 ms after the time that the scheduler gives it.
+///
+/// Two actions, both run here:
+/// - `t1` lasts from 1 s to 21 s. It prepares its inputs until 3 s, is let go to start at
+///   11 s and runs until 20 s: it was held back for 8 s.
+/// - `t2` lasts from 2 s to 32 s and runs from 4 s to 30 s. It is frozen at 10 s and runs
+///   on at 22 s: of the 26 s of its run it was held for 12 s.
+///
+/// Five test processes of `alpha_test`, of one test case each, which passes:
+/// - `Alpha.stopped`, from 40 s to 90 s, runs from 42 s to 50 s. It is stopped at 49.8 s,
+///   while buck2 and what it ran have 48 GiB in use, and started again at 70 s. It then runs
+///   until 88 s. The run of 8 s is discarded, and the process is held for 20.2 s.
+/// - `Alpha.killed`, from 41 s to 60 s, runs from 43 s to 55 s and is stopped at 55 s. The
+///   log does not say that it started again.
+/// - `Alpha.alone`, from 44 s to 52 s: the scheduler decides nothing about it.
+/// - `Alpha.twin`, twice, with one command: from 61 s to 75 s and from 63 s to 77 s. A
+///   decision at 64 s names their command, and so fits both.
+///
+/// Two more decisions are about no row: one, at 20 s, names a command that the log does not
+/// have, and one names the command of `t1` at 95 s, long after it ended. One event, at
+/// 80 s, is of a kind that this reader does not know, and one, at 12 s, is of another
+/// command, though it names the command of `t1`. Three readings, at 5 s, 50.5 s and
+/// 95.5 s, have 10 GiB, 40 GiB and 20 GiB in use.
+pub fn memory_pressure_log(dir: &Path) -> PathBuf {
+    use buck2_data::ResourceControlEventKind as Kind;
+    use buck2_data::executor_stage_start::Stage;
+    use buck2_data::instant_event::Data as Instant;
+    use buck2_data::local_stage::Stage as L;
+    use buck2_data::span_end_event::Data as End;
+    use buck2_data::span_start_event::Data as Start;
+
+    const S: i64 = 1_000_000;
+    const GIB: u64 = 1 << 30;
+    let stage = |stage| {
+        span_start(Start::ExecutorStage(buck2_data::ExecutorStageStart {
+            stage: Some(Stage::Local(buck2_data::LocalStage { stage: Some(stage) })),
+        }))
+    };
+    let execute = || stage(L::Execute(Default::default()));
+    let staged = |took: i64| span_end(took, End::ExecutorStage(Default::default()));
+    // the report of a command that ran here, with the digest that the scheduler names
+    let report = |digest: &str, exec_us: i64| {
+        use buck2_data::command_execution_kind::Command;
+        let mut report = local_success(&["run", digest], exec_us);
+        let kind = report
+            .details
+            .as_mut()
+            .and_then(|d| d.command_kind.as_mut());
+        if let Some(Command::LocalCommand(local)) = kind.and_then(|kind| kind.command.as_mut()) {
+            local.action_digest = digest.to_owned();
+        }
+        report
+    };
+    // an event of the scheduler: what it decided at `at` about the command `digest`, or a
+    // reading where it names no command, with the memory that everything had in use
+    let said = |run: &str, kind: i32, digest: Option<&str>, at: i64, all: u64| {
+        let about = buck2_data::ResourceControlEvent {
+            uuid: run.to_owned(),
+            kind,
+            time_event_generated: Some(ts(at)),
+            time_collected: Some(ts(at - 900)),
+            allprocs_memory_current: all * GIB,
+            // a quarter of it is file cache
+            allprocs_page_cache: all * GIB / 4,
+            allprocs_memory_pressure: 72,
+            actions_running_count: 5,
+            actions_suspended_count: 2,
+            action_kind: digest.map(|_| "TEST".to_owned()),
+            action_digest: digest.map(str::to_owned),
+            action_cgroup_memory_current: digest.map(|_| 3 * GIB),
+            action_cgroup_memory_peak: digest.map(|_| 4 * GIB),
+            metadata: [("hostname".to_owned(), "a-build-machine".to_owned())].into(),
+            tags: vec!["suspension:enabled".to_owned()],
+            ..Default::default()
+        };
+        let about = instant(Instant::ResourceControlEvent(Box::new(about)));
+        (at + 70_000, event(at + 70_000, 0, 0, about))
+    };
+    let decided = |kind: Kind, digest: &str, at: i64, all: u64| {
+        said(RUN_ID, kind as i32, Some(digest), at, all)
+    };
+    let label = buck2_data::ConfiguredTargetLabel {
+        label: Some(buck2_data::TargetLabel {
+            package: "cell//demo".to_owned(),
+            name: "alpha_test".to_owned(),
+        }),
+        configuration: Some(buck2_data::Configuration {
+            full_name: "cfg:tests".to_owned(),
+        }),
+        ..Default::default()
+    };
+
+    // each record with the time that the log took it in
+    let mut records: Vec<(i64, Vec<u8>)> = Vec::new();
+    let mut put = |at: i64, span: u64, parent: u64, data| {
+        records.push((at, event(at, span, parent, data)));
+    };
+    put(
+        100,
+        1,
+        0,
+        span_start(Start::Command(buck2_data::CommandStart {
+            data: Some(buck2_data::command_start::Data::Test(Default::default())),
+            ..Default::default()
+        })),
+    );
+
+    put(S, 10, 1, span_start(action_start(1, "cxx_compile")));
+    put(S, 12, 10, stage(L::MaterializeInputs(Default::default())));
+    put(3 * S, 12, 10, staged(2 * S));
+    put(11 * S, 13, 10, execute());
+    put(20 * S, 13, 10, staged(9 * S));
+    let ran = action_end(1, None, 1, vec![report(HELD, 9 * S)]);
+    put(21 * S, 10, 1, span_end(20 * S, ended(ran)));
+
+    put(2 * S, 11, 1, span_start(action_start(2, "cxx_link")));
+    put(4 * S, 14, 11, execute());
+    put(30 * S, 14, 11, staged(26 * S));
+    let ran = action_end(2, None, 1, vec![report(FROZEN, 26 * S)]);
+    put(32 * S, 11, 1, span_end(30 * S, ended(ran)));
+
+    // a test process of one test case, from `from` to `to`, with the runs of its command
+    let mut process =
+        |span: u64, case: &str, digest: &str, from: i64, to: i64, runs: &[(i64, i64)]| {
+            let suite = buck2_data::TestSuite {
+                suite_name: TEST_ALPHA.to_owned(),
+                test_names: vec![case.to_owned()],
+                target_label: Some(label.clone()),
+            };
+            let start = Start::TestRun(buck2_data::TestRunStart { suite: Some(suite) });
+            put(from, span, 0, span_start(start));
+            let mut last = 0;
+            for (run, (start, end)) in runs.iter().enumerate() {
+                put(*start, span + 1 + run as u64, span, execute());
+                put(*end, span + 1 + run as u64, span, staged(end - start));
+                last = end - start;
+            }
+            let end = End::TestRun(Box::new(buck2_data::TestRunEnd {
+                command_report: Some(report(digest, last)),
+                ..Default::default()
+            }));
+            put(to, span, 0, span_end(to - from, end));
+            let result = buck2_data::TestResult {
+                name: format!("{TEST_ALPHA} - {case}"),
+                status: buck2_data::TestStatus::Pass as i32,
+                duration: Some(dur(last)),
+                ..Default::default()
+            };
+            put(to + 100, 0, 0, instant(Instant::TestResult(result)));
+        };
+    let twice = [(42 * S, 50 * S), (70 * S, 88 * S)];
+    process(30, "Alpha.stopped", STOPPED, 40 * S, 90 * S, &twice);
+    process(
+        40,
+        "Alpha.killed",
+        KILLED,
+        41 * S,
+        60 * S,
+        &[(43 * S, 55 * S)],
+    );
+    process(
+        50,
+        "Alpha.alone",
+        "alone:1",
+        44 * S,
+        52 * S,
+        &[(44 * S, 52 * S)],
+    );
+    process(
+        60,
+        "Alpha.twin",
+        "twin:1",
+        61 * S,
+        75 * S,
+        &[(62 * S, 74 * S)],
+    );
+    process(
+        62,
+        "Alpha.twin",
+        "twin:1",
+        63 * S,
+        77 * S,
+        &[(64 * S + S / 2, 76 * S)],
+    );
+    put(
+        96 * S,
+        0,
+        0,
+        instant(Instant::EndOfTestResults(buck2_data::EndOfTestResults {
+            exit_code: 0,
+        })),
+    );
+    put(
+        100 * S,
+        1,
+        0,
+        span_end(
+            100 * S - 100,
+            End::Command(buck2_data::CommandEnd {
+                build_result: Some(buck2_data::BuildResult {
+                    build_completed: true,
+                }),
+                data: Some(buck2_data::command_end::Data::Test(Default::default())),
+                ..Default::default()
+            }),
+        ),
+    );
+
+    records.extend([
+        said(RUN_ID, Kind::Scheduled as i32, None, 5 * S, 10),
+        decided(Kind::SuspendFreeze, FROZEN, 10 * S, 30),
+        decided(Kind::WakeDelayedStart, HELD, 11 * S, 30),
+        said(
+            "another-command",
+            Kind::WakeDelayedStart as i32,
+            Some(HELD),
+            12 * S,
+            99,
+        ),
+        decided(Kind::WakeDelayedStart, "nothing:1", 20 * S, 30),
+        decided(Kind::WakeUnfreeze, FROZEN, 22 * S, 30),
+        decided(Kind::SuspendKill, STOPPED, 50 * S - S / 5, 48),
+        said(RUN_ID, Kind::Scheduled as i32, None, 50 * S + S / 2, 40),
+        decided(Kind::SuspendKill, KILLED, 55 * S, 30),
+        decided(Kind::WakeDelayedStart, "twin:1", 64 * S, 30),
+        decided(Kind::WakeRetry, STOPPED, 70 * S, 30),
+        said(RUN_ID, 77, Some(HELD), 80 * S, 30),
+        decided(Kind::WakeDelayedStart, HELD, 95 * S, 30),
+        said(RUN_ID, Kind::Scheduled as i32, None, 95 * S + S / 2, 20),
+    ]);
+    // as a log holds them: in the order of the times at which it took them in
+    records.sort_by_key(|(at, _)| *at);
+
+    let mut frames = vec![header(&["buck2", "test", TEST_ALPHA])];
+    frames.extend(records.into_iter().map(|(_, record)| record));
+    frames.push(command_result(
+        buck2_cli_proto::command_result::Result::TestResponse(Default::default()),
+    ));
+    let path = dir.join("memory_pressure_events.pb");
+    std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
+    path
+}
+
+/// Which command [`command_steps_log`] writes the log of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandSteps {
+    /// A `buck2 cquery` of 240 s that ran no action and no test. It waited 238.85 s for the
+    /// command [`OTHER_COMMAND`] to let go of the daemon, and then built the universe of
+    /// its query for 0.4 s. It took the daemon's gate in 1.2 ms, with no other command to
+    /// wait for there, and its sync of the file watcher lasted 0.7 ms.
+    Waited,
+    /// A `buck2 install` of 45 s. It waited 10 s for the command `build`, synced the file
+    /// watcher for 2 s, ran two actions (`t1` from 13 s to 17 s, `t2` from 17 s to 22 s),
+    /// made the links to its outputs, connected to the installer on port 4242, and sent
+    /// `app.apk` to it for 16 s and `app.txt` for half a millisecond.
+    Installed,
+    /// A log of 20 s with the steps that the other two have none of, which no one command
+    /// has together: a sync of the file watcher, the local resources of
+    /// `cell//demo:alpha_test` set up for 5 s, a BXL script that then ensured its
+    /// artifacts, the local resources released, and a second sync of the file watcher that
+    /// was cancelled.
+    SetUp,
+}
+
+/// The command that the command of [`command_steps_log`] waited for.
+pub const OTHER_COMMAND: &str = "99999999-8888-7777-6666-555555555555";
+
+/// The log of a command with steps of its own: waits for another command, a sync of the
+/// file watcher, the steps of an install. See [`CommandSteps`] for what each holds.
+pub fn command_steps_log(dir: &Path, case: CommandSteps) -> PathBuf {
+    use buck2_cli_proto::command_result::Result as R;
+    use buck2_data::command_start::Data as Command;
+    use buck2_data::executor_stage_start::Stage;
+    use buck2_data::local_stage::Stage as L;
+    use buck2_data::span_end_event::Data as End;
+    use buck2_data::span_start_event::Data as Start;
+
+    const S: i64 = 1_000_000;
+    // each record with the time that the log took it in
+    let mut records: Vec<(i64, Vec<u8>)> = Vec::new();
+    // a span under the span `parent`, from `from` to `to`: the command's own span is 1
+    let mut span = |parent: u64, id: u64, from: i64, to: i64, start: Start, end: End| {
+        records.push((from, event(from, id, parent, span_start(start))));
+        records.push((to, event(to, id, parent, span_end(to - from, end))));
+    };
+    let wait = |name: Option<&str>| {
+        Start::ExclusiveCommandWait(buck2_data::ExclusiveCommandWaitStart {
+            command_name: name.map(str::to_owned),
+        })
+    };
+    let waited = || End::ExclusiveCommandWait(Default::default());
+    let watch = || Start::FileWatcher(Default::default());
+    let watched = || End::FileWatcher(Default::default());
+    let (name, kind, took, response) = match case {
+        CommandSteps::Waited => {
+            span(1, 2, 17_841, 19_059, wait(None), waited());
+            span(1, 3, 30_988, 31_713, watch(), watched());
+            let blocked = buck2_data::DiceBlockConcurrentCommandStart {
+                current_active_trace_id: OTHER_COMMAND.to_owned(),
+                cmd_args: "build cell//demo:app".to_owned(),
+            };
+            let blocked = Start::DiceBlockConcurrentCommand(blocked);
+            let unblocked = End::DiceBlockConcurrentCommand(Default::default());
+            span(1, 4, 87_168, 238_938_132, blocked, unblocked);
+            let universe = Start::CqueryUniverseBuild(Default::default());
+            let built = End::CqueryUniverseBuild(Default::default());
+            span(1, 5, 239 * S, 239 * S + 400_000, universe, built);
+            (
+                "cquery",
+                Command::Cquery(Default::default()),
+                240 * S,
+                R::CqueryResponse(Default::default()),
+            )
+        }
+        CommandSteps::Installed => {
+            span(1, 2, S / 5, 10 * S + S / 5, wait(Some("build")), waited());
+            span(1, 3, 10 * S + S / 2, 12 * S + S / 2, watch(), watched());
+            for (n, category, from, to) in [
+                (1, "cxx_compile", 13 * S, 17 * S),
+                (2, "cxx_link", 17 * S, 22 * S),
+            ] {
+                let id = 20 + u64::from(n);
+                // Its command ran from a quarter of a second after the action started. The
+                // log has the end of that before the end of the action.
+                let stage = Stage::Local(buck2_data::LocalStage {
+                    stage: Some(L::Execute(Default::default())),
+                });
+                let stage =
+                    Start::ExecutorStage(buck2_data::ExecutorStageStart { stage: Some(stage) });
+                let staged = End::ExecutorStage(Default::default());
+                span(id, id + 10, from + S / 4, to, stage, staged);
+                let ran = action_end(n, None, 1, vec![local_success(&["run"], to - from)]);
+                span(1, id, from, to, action_start(n, category), ended(ran));
+            }
+            let link = Start::CreateOutputSymlinks(Default::default());
+            let linked = End::CreateOutputSymlinks(Default::default());
+            span(1, 4, 22 * S, 22 * S + S / 2, link, linked);
+            let connect =
+                Start::ConnectToInstaller(buck2_data::ConnectToInstallerStart { tcp_port: 4242 });
+            let connected = End::ConnectToInstaller(Default::default());
+            span(1, 5, 23 * S, 24 * S, connect, connected);
+            let send = |artifact: &str| {
+                Start::InstallEventInfo(buck2_data::InstallEventInfoStart {
+                    artifact_name: artifact.to_owned(),
+                    file_path: format!("out/cell/demo/{artifact}"),
+                })
+            };
+            let sent = || End::InstallEventInfo(Default::default());
+            span(1, 6, 24 * S, 40 * S, send("app.apk"), sent());
+            span(1, 7, 40 * S, 40 * S + 500, send("app.txt"), sent());
+            (
+                "install",
+                Command::Install(Default::default()),
+                45 * S,
+                R::InstallResponse(Default::default()),
+            )
+        }
+        CommandSteps::SetUp => {
+            span(1, 2, S / 2, S + S / 2, watch(), watched());
+            let target = buck2_data::ConfiguredTargetLabel {
+                label: Some(buck2_data::TargetLabel {
+                    package: "cell//demo".to_owned(),
+                    name: "alpha_test".to_owned(),
+                }),
+                ..Default::default()
+            };
+            let set_up = Start::LocalResources(buck2_data::SetupLocalResourcesStart {
+                target_label: Some(target),
+            });
+            span(
+                1,
+                3,
+                2 * S,
+                7 * S,
+                set_up,
+                End::LocalResources(Default::default()),
+            );
+            let script = Start::BxlExecution(buck2_data::BxlExecutionStart {
+                name: "demo.bxl:main".to_owned(),
+            });
+            span(
+                1,
+                4,
+                8 * S,
+                9 * S,
+                script,
+                End::BxlExecution(Default::default()),
+            );
+            let ensure = Start::BxlEnsureArtifacts(Default::default());
+            let ensured = End::BxlEnsureArtifacts(Default::default());
+            span(1, 5, 9 * S, 10 * S, ensure, ensured);
+            let release = Start::ReleaseLocalResources(Default::default());
+            let released = End::ReleaseLocalResources(Default::default());
+            span(1, 6, 12 * S, 13 * S, release, released);
+            let cancelled = End::SpanCancelled(Default::default());
+            span(1, 7, 14 * S, 15 * S, watch(), cancelled);
+            (
+                "test",
+                Command::Test(Default::default()),
+                20 * S,
+                R::TestResponse(Default::default()),
+            )
+        }
+    };
+    let command = Start::Command(buck2_data::CommandStart {
+        data: Some(kind),
+        ..Default::default()
+    });
+    records.push((100, event(100, 1, 0, span_start(command))));
+    let end = span_end(took - 100, End::Command(Default::default()));
+    records.push((took, event(took, 1, 0, end)));
+    // as a log holds them: in the order of the times at which it took them in
+    records.sort_by_key(|(at, _)| *at);
+
+    let mut frames = vec![header(&["buck2", name, "cell//demo:app"])];
+    frames.extend(records.into_iter().map(|(_, record)| record));
+    frames.push(command_result(response));
+    let path = dir.join(format!("command_steps_{case:?}.pb"));
+    std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
+    path
+}
+
 /// A log of every kind that the functions of this file write, each in a directory of its
 /// own under `dir`, with the name of the function that wrote it: for a test that is to
 /// hold for whatever a conversion is of.
@@ -2272,6 +3237,36 @@ pub(crate) fn every_kind_of_log(dir: &Path) -> Vec<(&'static str, PathBuf)> {
             torn_log_with_start_stamp(&room(), 1),
         ),
         ("command_profile_log", command_profile_log(&room())),
+        (
+            "test_command_log_without",
+            test_command_log_without(
+                &room(),
+                TestCommand::default(),
+                Without {
+                    reported_path: true,
+                    reports: true,
+                },
+            ),
+        ),
+        (
+            "test_command_log",
+            test_command_log(
+                &room(),
+                TestCommand {
+                    actions: true,
+                    torn: true,
+                },
+            ),
+        ),
+        (
+            "test_command_log",
+            test_command_log(&room(), TestCommand::default()),
+        ),
+        ("memory_pressure_log", memory_pressure_log(&room())),
+        (
+            "command_steps_log",
+            command_steps_log(&room(), CommandSteps::Installed),
+        ),
     ];
     logs.extend(
         [

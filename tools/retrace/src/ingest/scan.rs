@@ -41,7 +41,9 @@ use fxhash::FxHashSet;
 
 use super::compact::InstantKind;
 use super::compact::instant_kind;
+use super::guard;
 use super::normalized;
+use super::testrun;
 use crate::types::CaptureCounts;
 use crate::types::CaptureScope;
 use crate::types::CaptureState;
@@ -443,6 +445,12 @@ pub struct Scan {
     /// Each on its own, so that the table of them never has to be copied to grow, and so
     /// that one can be freed while the others are still in use.
     pub actions: Vec<Box<ActionRec>>,
+    /// The test listings and test processes of a `buck2 test` command. They are no actions:
+    /// no count of actions, no cache figure and no dependency is read from them.
+    pub tests: testrun::Tests,
+    /// What the log says of buck2's memory-pressure scheduler: its decisions about the
+    /// commands of the build, which [`guard::resolve`] gives to their rows.
+    pub guard: guard::Guard,
     /// The distinct values of the two strings every action repeats;
     /// [`ActionRec::cfg`] and [`ActionRec::category`] index into these.
     /// A real capture has tens of each against millions of actions.
@@ -1038,6 +1046,8 @@ async fn scan_input_with_details_cancellable(
         typed_argv: invocation.command_line_args.clone(),
         checkout: Checkout::default(),
         actions: Vec::new(),
+        tests: Default::default(),
+        guard: Default::default(),
         cfg_names: Vec::new(),
         category_names: Vec::new(),
         stages: FxHashMap::default(),
@@ -1087,6 +1097,7 @@ async fn scan_input_with_details_cancellable(
     let mut act_start: FxHashMap<u64, LiveActionStart> = FxHashMap::default();
     let mut stage_start: FxHashMap<u64, (i64, StageStartKind)> = FxHashMap::default();
     let mut phase_start: FxHashMap<u64, PhaseStart> = FxHashMap::default();
+    let mut tests = testrun::Collector::default();
     let mut command_observations: FxHashMap<u64, Vec<crate::execution::DetailRef>> =
         FxHashMap::default();
     let mut records: u64 = 0;
@@ -1343,6 +1354,10 @@ async fn scan_input_with_details_cancellable(
                     | InstantKind::Snapshot
                     | InstantKind::BuildGraphInfo
                     | InstantKind::InstallFinished
+                    | InstantKind::TestResult
+                    | InstantKind::TestSession
+                    | InstantKind::EndOfTestResults
+                    | InstantKind::ResourceControl
                     | InstantKind::Ignored => {}
                 }
             }
@@ -1352,6 +1367,11 @@ async fn scan_input_with_details_cancellable(
                 None => {
                     if matches!(&event.data, Some(buck2_data::buck_event::Data::SpanEnd(_))) {
                         stage_start.remove(&event.span_id);
+                    }
+                    if let Some(buck2_data::buck_event::Data::Instant(i)) = &event.data
+                        && let Some(buck2_data::instant_event::Data::TestResult(result)) = &i.data
+                    {
+                        tests.untimed_result(result);
                     }
                     continue;
                 }
@@ -1372,8 +1392,11 @@ async fn scan_input_with_details_cancellable(
                             }
                         }
                         Some(buck2_data::span_start_event::Data::ExecutorStage(st)) => {
-                            let owner = enclosing_action(&parent, &act_start, sid);
-                            let writer = owner.and(details.as_deref_mut());
+                            let owner = enclosing_action(&parent, &act_start, &tests, sid);
+                            // what a test's command ran is in the test's own row
+                            let writer = owner
+                                .filter(|owner| act_start.contains_key(owner))
+                                .and(details.as_deref_mut());
                             let (kind, reference) =
                                 StageStartKind::executor_observed(st, sid, ts, writer)?;
                             if let (Some(owner), Some(reference)) = (owner, reference) {
@@ -1400,6 +1423,12 @@ async fn scan_input_with_details_cancellable(
                         }
                         Some(buck2_data::span_start_event::Data::ReSubmit(..)) => {
                             stage_start.insert(sid, (ts, StageStartKind::ReSubmit));
+                        }
+                        Some(buck2_data::span_start_event::Data::TestRun(start)) => {
+                            tests.start_run(sid, ts, start);
+                        }
+                        Some(buck2_data::span_start_event::Data::TestDiscovery(start)) => {
+                            tests.start_listing(sid, ts, start);
                         }
                         Some(buck2_data::span_start_event::Data::Load(l)) if phases => {
                             phase_start.insert(sid, PhaseStart::new(ts, "Load", l.module_id));
@@ -1527,6 +1556,7 @@ async fn scan_input_with_details_cancellable(
                                     &mut out.stages,
                                     &parent,
                                     &act_start,
+                                    &tests,
                                     sid,
                                     StageRec {
                                         name: "ReUpload",
@@ -1547,6 +1577,7 @@ async fn scan_input_with_details_cancellable(
                                     &mut out.stages,
                                     &parent,
                                     &act_start,
+                                    &tests,
                                     sid,
                                     StageRec {
                                         name: "ReSubmit",
@@ -1568,6 +1599,7 @@ async fn scan_input_with_details_cancellable(
                                     &mut out.stages,
                                     &parent,
                                     &act_start,
+                                    &tests,
                                     sid,
                                     StageRec {
                                         name,
@@ -1601,6 +1633,7 @@ async fn scan_input_with_details_cancellable(
                                     &mut out.stages,
                                     &parent,
                                     &act_start,
+                                    &tests,
                                     sid,
                                     StageRec {
                                         name,
@@ -1613,15 +1646,44 @@ async fn scan_input_with_details_cancellable(
                                 );
                             }
                         }
+                        Some(buck2_data::span_end_event::Data::TestRun(end)) => {
+                            tests.end(
+                                sid,
+                                testrun::What::Run,
+                                ts,
+                                recorded_dur,
+                                end.command_report,
+                                &mut out.stages,
+                            );
+                        }
+                        Some(buck2_data::span_end_event::Data::TestDiscovery(end)) => {
+                            tests.end(
+                                sid,
+                                testrun::What::Listing,
+                                ts,
+                                recorded_dur,
+                                end.command_report,
+                                &mut out.stages,
+                            );
+                        }
                         Some(buck2_data::span_end_event::Data::SpanCancelled(..)) => {
                             if let Some((start_ts, kind)) = stage
                                 && let Some(rec) = cancelled_stage(start_ts, ts, recorded_dur, kind)
                             {
-                                attribute_stage(&mut out.stages, &parent, &act_start, sid, rec);
+                                attribute_stage(
+                                    &mut out.stages,
+                                    &parent,
+                                    &act_start,
+                                    &tests,
+                                    sid,
+                                    rec,
+                                );
                             }
                             if act_start.remove(&sid).is_some() {
                                 command_observations.remove(&sid);
                                 out.actions_cancelled += 1;
+                            } else {
+                                tests.cancelled(sid);
                             }
                             // Preserve the existing optional phase projection;
                             // executor-stage cancellation is independent of it.
@@ -1690,6 +1752,40 @@ async fn scan_input_with_details_cancellable(
                                 cpu_us: s.buck2_user_cpu_us.saturating_add(s.buck2_system_cpu_us),
                             });
                         }
+                        InstantKind::TestResult => {
+                            let Some(buck2_data::instant_event::Data::TestResult(result)) = i.data
+                            else {
+                                unreachable!("instant classifier preserves the payload kind");
+                            };
+                            tests.result(ts, result);
+                        }
+                        InstantKind::TestSession => {
+                            let Some(buck2_data::instant_event::Data::TestDiscovery(
+                                buck2_data::TestDiscovery {
+                                    data: Some(buck2_data::test_discovery::Data::Session(session)),
+                                },
+                            )) = i.data
+                            else {
+                                unreachable!("instant classifier preserves the payload kind");
+                            };
+                            tests.session(session);
+                        }
+                        InstantKind::EndOfTestResults => {
+                            let Some(buck2_data::instant_event::Data::EndOfTestResults(end)) =
+                                i.data
+                            else {
+                                unreachable!("instant classifier preserves the payload kind");
+                            };
+                            tests.end_of_results(end.exit_code);
+                        }
+                        InstantKind::ResourceControl => {
+                            let Some(buck2_data::instant_event::Data::ResourceControlEvent(said)) =
+                                i.data
+                            else {
+                                unreachable!("instant classifier preserves the payload kind");
+                            };
+                            out.guard.event(&out.trace_id, ts, *said);
+                        }
                         // Capture kinds were handled before timestamp validation;
                         // installation evidence and the reported critical path belong to
                         // the command profile.
@@ -1716,6 +1812,7 @@ async fn scan_input_with_details_cancellable(
         out.incomplete = Some(Incomplete::NoResult);
     }
     out.command_profile = command_profile.finish(out.incomplete.is_some())?;
+    out.tests = tests.finish();
     out.cfg_names = interners.cfg.names;
     out.category_names = interners.category.names;
 
@@ -1977,7 +2074,7 @@ fn command_end_outcome(end: &buck2_data::CommandEnd) -> Option<bool> {
     .then_some(true)
 }
 
-fn observed_duration(start: i64, end: i64, recorded: Option<i64>) -> Option<i64> {
+pub(super) fn observed_duration(start: i64, end: i64, recorded: Option<i64>) -> Option<i64> {
     let elapsed = end.checked_sub(start).filter(|v| *v >= 0)?;
     recorded
         .or(Some(elapsed))
@@ -2499,16 +2596,17 @@ fn cancelled_stage(
 }
 
 /// Walk the parent chain (bounded, like the converter) to the nearest
-/// enclosing ActionExecution and file the stage under it; a stage
-/// with no live action ancestor is dropped.
+/// enclosing ActionExecution, or test's span, and file the stage under it; a
+/// stage with no live action or test ancestor is dropped.
 fn attribute_stage<T>(
     stages: &mut FxHashMap<u64, Vec<StageRec>>,
     parent: &DenseParentIndex,
     act_start: &FxHashMap<u64, T>,
+    tests: &testrun::Collector,
     sid: u64,
     rec: StageRec,
 ) {
-    if let Some(action) = enclosing_action(parent, act_start, sid) {
+    if let Some(action) = enclosing_action(parent, act_start, tests, sid) {
         stages.entry(action).or_default().push(rec);
     }
 }
@@ -2516,6 +2614,7 @@ fn attribute_stage<T>(
 fn enclosing_action<T>(
     parent: &DenseParentIndex,
     act_start: &FxHashMap<u64, T>,
+    tests: &testrun::Collector,
     sid: u64,
 ) -> Option<u64> {
     let mut cur = sid;
@@ -2524,7 +2623,7 @@ fn enclosing_action<T>(
         if p == 0 {
             return None;
         }
-        if act_start.contains_key(&p) {
+        if act_start.contains_key(&p) || tests.is_open(p) {
             return Some(p);
         }
         cur = p;
@@ -4582,6 +4681,7 @@ mod tests {
                 &mut stages,
                 parent,
                 &actions,
+                &testrun::Collector::default(),
                 sid,
                 StageRec {
                     name: "Re.WorkerDownload",
@@ -4919,5 +5019,317 @@ mod tests {
 
         // and an old log whose CommandEnd carries no data at all
         assert!(command_end_patterns(&buck2_data::CommandEnd::default()).is_empty());
+    }
+    /// The span of each of a scan's tests with what it is, the stages under it with how long
+    /// each took, and its test cases with how each ended.
+    type TestRows = Vec<(
+        u64,
+        testrun::What,
+        Vec<(&'static str, i64)>,
+        Vec<(String, Option<String>)>,
+    )>;
+
+    fn test_rows(scan: &Scan) -> TestRows {
+        scan.tests
+            .rows
+            .iter()
+            .map(|row| {
+                let stages = row.stages.iter().map(|s| (s.name, s.dur)).collect();
+                let cases = row
+                    .cases
+                    .iter()
+                    .map(|case| {
+                        let status = case.result.map(|r| testrun::status_name(r.status));
+                        (case.name.clone(), status.map(|status| status.into_owned()))
+                    })
+                    .collect();
+                (row.rec.sid, row.what, stages, cases)
+            })
+            .collect()
+    }
+
+    /// The rows of [`testlog::test_command_log`], in the order that their spans end.
+    fn rows_of_the_test_command() -> TestRows {
+        use testrun::What;
+        const S: i64 = 1_000_000;
+        let said = |name: &str, status: Option<&str>| (name.to_owned(), status.map(str::to_owned));
+        vec![
+            (20, What::Listing, vec![("Local.Execute", 7 * S)], vec![]),
+            (
+                50,
+                What::Run,
+                vec![("Re.Queue", 4 * S), ("Re.Execute", 8 * S)],
+                vec![said("Beta.only", Some("pass"))],
+            ),
+            (
+                30,
+                What::Run,
+                vec![
+                    ("Local.Queued", 4 * S),
+                    ("Local.MaterializeInputs", S),
+                    ("Local.Execute", 10 * S),
+                ],
+                vec![said("Alpha.fails", Some("fail"))],
+            ),
+            (
+                40,
+                What::Run,
+                vec![("Local.Queued", 9 * S), ("Local.Execute", 20 * S)],
+                vec![
+                    said("Alpha.passes", Some("pass")),
+                    said("Alpha.skipped", Some("skip")),
+                    said("Alpha.silent", None),
+                ],
+            ),
+            (
+                60,
+                What::Run,
+                vec![("Local.Execute", 8 * S)],
+                vec![said("Alpha.fails", Some("pass"))],
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_tests_of_a_test_command_are_scanned_apart_from_its_actions() {
+        let (dir, _scratch) = crate::scratch_dir();
+        let case = testlog::TestCommand {
+            actions: true,
+            torn: true,
+        };
+        let log = crate::ingest::infer(&testlog::test_command_log(&dir, case)).unwrap();
+        let runtime = testlog::runtime();
+        for phases in [false, true] {
+            for interface in 0..9 {
+                let scan = runtime
+                    .block_on(fixture_interface_scan(&log, phases, interface))
+                    .unwrap();
+                // the actions are what they are in a log with no test
+                assert_eq!(scan.actions.len(), 2, "interface {interface}");
+                assert_eq!((scan.action_ends_seen, scan.actions_cancelled), (2, 0));
+                assert_eq!(scan.integrity.orphan_action_ends, 0);
+                assert!(
+                    scan.stages.is_empty(),
+                    "the stages under a test's span go with the test"
+                );
+                assert_eq!(
+                    test_rows(&scan),
+                    rows_of_the_test_command(),
+                    "interface {interface}"
+                );
+                let tests = &scan.tests;
+                // Dropped: a process with no end, an end with no start, a negative duration,
+                // a cancelled process, and a listing that ends as a process does.
+                assert_eq!(tests.torn, 5);
+                // `Beta.gone`, which no process ran, and the test case of the process with no end
+                assert_eq!(tests.unattributed, 2);
+                // what was said of the listing, and of the whole of the bundle's process
+                assert_eq!(tests.whole, 2);
+                assert_eq!(
+                    tests.session.as_deref(),
+                    Some("https://example.com/tests/7")
+                );
+                assert_eq!(tests.session_id.as_deref(), Some("7"));
+                assert_eq!(tests.exit_code, Some(32));
+            }
+        }
+    }
+
+    #[test]
+    fn a_result_that_the_log_gives_no_time_is_counted_and_given_to_no_process() {
+        use buck2_data::buck_event::Data;
+        use buck2_data::instant_event::Data as Instant;
+        let (dir, _scratch) = crate::scratch_dir();
+        let path = testlog::test_command_log(&dir, testlog::TestCommand::default());
+        testlog::rewrite_events(&path, |event| {
+            if let Some(Data::Instant(instant)) = &event.data
+                && let Some(Instant::TestResult(result)) = &instant.data
+                && result.name.ends_with("Beta.only")
+            {
+                event.timestamp = None;
+            }
+        });
+        let log = crate::ingest::infer(&path).unwrap();
+        let runtime = testlog::runtime();
+        for workers in [0, 4] {
+            let scan = runtime
+                .block_on(scan_with_workers(&log, false, workers))
+                .unwrap();
+            let rows = test_rows(&scan);
+            let beta = rows.iter().find(|row| row.0 == 50).unwrap();
+            assert_eq!(beta.3, [("Beta.only".to_owned(), None)]);
+            // `Beta.gone`, which no process ran, and what was said of `Beta.only`
+            assert_eq!(scan.tests.unattributed, 2, "{workers} workers");
+            let by_status: Vec<(&str, u64)> = scan
+                .tests
+                .unattributed_statuses
+                .iter()
+                .map(|(status, n)| (&**status, *n))
+                .collect();
+            assert_eq!(by_status, [("omitted", 1), ("pass", 1)]);
+        }
+    }
+
+    /// What buck2's memory-pressure scheduler recorded is read however the log is read, and
+    /// each decision is given to the row of the command that it names: see
+    /// [`testlog::memory_pressure_log`] for what the log has.
+    #[test]
+    fn the_decisions_of_the_scheduler_are_read_and_given_to_the_rows_of_their_commands() {
+        use crate::ingest::guard;
+        use crate::ingest::guard::Decision;
+        use crate::ingest::guard::Held;
+        const S: i64 = 1_000_000;
+        const GIB: u64 = 1 << 30;
+        let (dir, _scratch) = crate::scratch_dir();
+        let path = testlog::memory_pressure_log(&dir);
+        let log = crate::ingest::infer(&path).unwrap();
+        let runtime = testlog::runtime();
+        for workers in [0, 4] {
+            let scan = runtime
+                .block_on(scan_with_workers(&log, false, workers))
+                .unwrap();
+            let said = &scan.guard;
+            assert!(said.recorded());
+            assert_eq!(
+                (said.readings, said.other_command, said.unknown),
+                (3, 1, 1),
+                "{workers} workers"
+            );
+            // the most that the events of this command say: another command's 99 GiB is
+            // not read
+            assert_eq!(said.peak_memory, Some(48 * GIB));
+            // The first action starts a second into the log. A decision has the time that
+            // the scheduler gives it: the log took each in 70 ms later.
+            let t0 = scan.actions.iter().map(|a| a.ts).min().unwrap() - S;
+            let decided: Vec<(Decision, i64, &str)> = said
+                .decisions
+                .iter()
+                .map(|event| (event.decision, event.ts - t0, event.digest.as_str()))
+                .collect();
+            assert_eq!(
+                decided,
+                [
+                    (Decision::Freeze, 10 * S, testlog::FROZEN),
+                    (Decision::DelayedStart, 11 * S, testlog::HELD),
+                    (Decision::DelayedStart, 20 * S, "nothing:1"),
+                    (Decision::Unfreeze, 22 * S, testlog::FROZEN),
+                    (Decision::Kill, 50 * S - S / 5, testlog::STOPPED),
+                    (Decision::Kill, 55 * S, testlog::KILLED),
+                    (Decision::DelayedStart, 64 * S, "twin:1"),
+                    (Decision::Retry, 70 * S, testlog::STOPPED),
+                    (Decision::DelayedStart, 95 * S, testlog::HELD),
+                ]
+            );
+            let stopped = &said.decisions[4];
+            assert_eq!(
+                (stopped.memory, stopped.memory_peak, stopped.all_memory),
+                (Some(3 * GIB), Some(4 * GIB), 48 * GIB)
+            );
+            assert_eq!(
+                (stopped.pressure, stopped.running, stopped.suspended),
+                (72, 5, 2)
+            );
+
+            let held = guard::resolve(said, &scan.actions, &scan.stages, &scan.tests.rows);
+            // A decision about a command that the log does not have, one about a command
+            // that had ended long before, and one that two rows fit: each is given to no
+            // row.
+            assert_eq!(held.unmatched, 3);
+            let hold = |held: Held, start: i64, end: i64| guard::Hold {
+                held,
+                start: t0 + start,
+                end: t0 + end,
+            };
+            let of_action = |digest: &str| {
+                let place = scan
+                    .actions
+                    .iter()
+                    .position(|a| a.digest.as_deref() == Some(digest))
+                    .unwrap();
+                &held.actions[&place]
+            };
+            let of_test = |digest: &str| {
+                let place = scan
+                    .tests
+                    .rows
+                    .iter()
+                    .position(|test| test.rec.digest.as_deref() == Some(digest))
+                    .unwrap();
+                held.tests.get(&place)
+            };
+            assert_eq!(held.actions.len(), 2);
+            assert_eq!(
+                of_action(testlog::HELD).holds,
+                [hold(Held::DelayedStart, 3 * S, 11 * S)]
+            );
+            // the decision at 95 s names this command too, and is not in its row
+            assert_eq!(of_action(testlog::HELD).decisions.len(), 1);
+            assert_eq!(
+                of_action(testlog::FROZEN).holds,
+                [hold(Held::Frozen, 10 * S, 22 * S)]
+            );
+            assert_eq!(of_action(testlog::FROZEN).held_in_run_us, 12 * S);
+
+            assert_eq!(held.tests.len(), 2);
+            let stopped = of_test(testlog::STOPPED).unwrap();
+            assert_eq!(stopped.holds, [hold(Held::Stopped, 50 * S - S / 5, 70 * S)]);
+            assert_eq!(stopped.discarded, [(t0 + 42 * S, t0 + 50 * S)]);
+            assert_eq!(
+                (stopped.held_us, stopped.discarded_us, stopped.unpaired()),
+                (20 * S + S / 5, 8 * S, 0)
+            );
+            // stopped, and not started again: no hold, and the run is not discarded
+            let killed = of_test(testlog::KILLED).unwrap();
+            assert_eq!((killed.holds.len(), killed.unpaired()), (0, 1));
+            assert_eq!(killed.discarded, []);
+            assert_eq!(killed.decisions[0].run, Some((t0 + 43 * S, t0 + 55 * S)));
+            // the scheduler decided nothing about one, and one decision fits the two others
+            assert!(of_test("alone:1").is_none() && of_test("twin:1").is_none());
+            assert_eq!(held.rows().count(), 4);
+        }
+    }
+
+    #[test]
+    fn a_test_whose_start_or_end_has_no_timestamp_is_dropped() {
+        use buck2_data::buck_event::Data;
+        let runtime = testlog::runtime();
+        let whole = rows_of_the_test_command();
+        // Without the start of the process that runs `Alpha.fails` again: its end is then
+        // the end of nothing, and its result finds no process that has none yet. Without
+        // the end of the bundle: it never ends, so what was said of its two test cases
+        // goes with it.
+        for (span, start, kept, unattributed) in [
+            (60, true, &whole[..4], 2),
+            (
+                40,
+                false,
+                &[
+                    whole[0].clone(),
+                    whole[1].clone(),
+                    whole[2].clone(),
+                    whole[4].clone(),
+                ][..],
+                3,
+            ),
+        ] {
+            let (dir, _scratch) = crate::scratch_dir();
+            let path = testlog::test_command_log(&dir, testlog::TestCommand::default());
+            testlog::rewrite_events(&path, |event| {
+                let is_start = matches!(&event.data, Some(Data::SpanStart(_)));
+                let is_end = matches!(&event.data, Some(Data::SpanEnd(_)));
+                if event.span_id == span && (if start { is_start } else { is_end }) {
+                    event.timestamp = None;
+                }
+            });
+            let log = crate::ingest::infer(&path).unwrap();
+            for workers in [0, 4] {
+                let scan = runtime
+                    .block_on(scan_with_workers(&log, false, workers))
+                    .unwrap();
+                assert_eq!(test_rows(&scan), kept, "span {span}, {workers} workers");
+                assert_eq!(scan.tests.torn, 1);
+                assert_eq!(scan.tests.unattributed, unattributed);
+            }
+        }
     }
 }

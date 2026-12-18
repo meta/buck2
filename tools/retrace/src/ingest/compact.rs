@@ -21,7 +21,9 @@
 //! Unknown SpanStarts must remain SpanStarts for ancestry; recognized SpanEnd
 //! kinds must never become the scanner's generic phase-ending fallback. All
 //! action payloads and consumed instant payloads are deliberately unmodified
-//! here. ActionKey identity must not be field-trimmed.
+//! here, but for what a test printed: the scanner reads how a test process and
+//! a test case ended, never their output. ActionKey identity must not be
+//! field-trimmed.
 
 use buck2_event_log::stream_value::StreamValue;
 
@@ -43,6 +45,14 @@ pub(super) enum InstantKind {
     ConcurrentCommands,
     InstallFinished,
     VersionControlRevision,
+    /// What the test framework said of one test case, or of a whole test process.
+    TestResult,
+    /// What the test session is called. The other `TestDiscovery` instant, the test cases
+    /// found in a target, is not read: each test process names the cases it runs.
+    TestSession,
+    EndOfTestResults,
+    /// What Buck2's memory-pressure scheduler read or decided: see [`super::guard`].
+    ResourceControl,
     Ignored,
 }
 
@@ -62,6 +72,12 @@ pub(super) fn instant_kind(data: Option<&buck2_data::instant_event::Data>) -> In
         Some(Data::ConcurrentCommands(_)) => InstantKind::ConcurrentCommands,
         Some(Data::InstallFinished(_)) => InstantKind::InstallFinished,
         Some(Data::VersionControlRevision(_)) => InstantKind::VersionControlRevision,
+        Some(Data::TestResult(_)) => InstantKind::TestResult,
+        Some(Data::TestDiscovery(buck2_data::TestDiscovery {
+            data: Some(buck2_data::test_discovery::Data::Session(_)),
+        })) => InstantKind::TestSession,
+        Some(Data::EndOfTestResults(_)) => InstantKind::EndOfTestResults,
+        Some(Data::ResourceControlEvent(_)) => InstantKind::ResourceControl,
         _ => InstantKind::Ignored,
     }
 }
@@ -87,7 +103,9 @@ pub fn clean(mut value: StreamValue, _phases: bool) -> StreamValue {
                 Some(Event::SpanStart(start)) => match &mut start.data {
                     Some(Start::ActionExecution(_))
                     | Some(Start::ExecutorStage(_))
-                    | Some(Start::MatchDepFiles(_)) => {}
+                    | Some(Start::MatchDepFiles(_))
+                    | Some(Start::TestRun(_))
+                    | Some(Start::TestDiscovery(_)) => {}
                     // Only the start discriminator is used for these two
                     // stages. Their END payloads are retained separately.
                     Some(Start::ReUpload(payload)) => *payload = Default::default(),
@@ -97,6 +115,21 @@ pub fn clean(mut value: StreamValue, _phases: bool) -> StreamValue {
                 },
                 Some(Event::SpanEnd(end)) => {
                     end.stats = None;
+                    // Of the end of a test's span only the report of its command is read,
+                    // and of that report not what the command printed. The test cases are
+                    // those its start named.
+                    match &mut end.data {
+                        Some(End::TestRun(test)) => {
+                            test.suite = None;
+                            test.command_host_sharing_requirements = None;
+                            free_output(test.command_report.as_mut());
+                        }
+                        Some(End::TestDiscovery(test)) => {
+                            test.command_host_sharing_requirements = None;
+                            free_output(test.command_report.as_mut());
+                        }
+                        _ => {}
+                    }
                     // These are distinct scanner branches even when their
                     // payload happens to be empty. For example, converting
                     // ExecutorStage into None could wrongly close a phase
@@ -113,6 +146,8 @@ pub fn clean(mut value: StreamValue, _phases: bool) -> StreamValue {
                                     | End::ExecutorStage(_)
                                     | End::MatchDepFiles(_)
                                     | End::SpanCancelled(_)
+                                    | End::TestRun(_)
+                                    | End::TestDiscovery(_)
                             )
                         )
                     {
@@ -124,6 +159,26 @@ pub fn clean(mut value: StreamValue, _phases: bool) -> StreamValue {
                 Some(Event::Instant(instant)) => {
                     if instant_kind(instant.data.as_ref()) == InstantKind::Ignored {
                         instant.data = None;
+                    }
+                    match &mut instant.data {
+                        // Of a test's result its name, how it ended and how long it took
+                        // are read.
+                        Some(buck2_data::instant_event::Data::TestResult(result)) => {
+                            result.details = String::new();
+                            result.msg = None;
+                            result.target_label = None;
+                        }
+                        // Every event of the scheduler repeats what is known of the machine
+                        // and the daemon, which is not read: but for the tag that says that
+                        // the scheduler is switched off.
+                        Some(buck2_data::instant_event::Data::ResourceControlEvent(event)) => {
+                            event.metadata = Default::default();
+                            event
+                                .tags
+                                .retain(|tag| tag == crate::ingest::guard::SWITCHED_OFF);
+                            event.tags.shrink_to_fit();
+                        }
+                        _ => {}
                     }
                 }
                 _ => event.data = None,
@@ -138,6 +193,15 @@ pub fn clean(mut value: StreamValue, _phases: bool) -> StreamValue {
         }
     }
     value
+}
+
+/// Frees what the command of `report` printed. Assigning a new string, not clearing the old
+/// one, is what gives the allocation up.
+fn free_output(report: Option<&mut buck2_data::CommandExecution>) {
+    if let Some(details) = report.and_then(|report| report.details.as_mut()) {
+        details.cmd_stdout = String::new();
+        details.cmd_stderr = String::new();
+    }
 }
 
 pub(super) fn clean_for_run(
@@ -251,6 +315,11 @@ mod tests {
             Start::FileWatcher(Default::default()),
             Start::ConnectToInstaller(Default::default()),
             Start::InstallEventInfo(Default::default()),
+            Start::LocalResources(Default::default()),
+            Start::ReleaseLocalResources(Default::default()),
+            Start::BxlExecution(Default::default()),
+            Start::BxlEnsureArtifacts(Default::default()),
+            Start::CqueryUniverseBuild(Default::default()),
             Start::Load(Default::default()),
             Start::LoadPackage(Default::default()),
             Start::Analysis(Default::default()),
@@ -421,6 +490,36 @@ mod tests {
                 Instant::InstallFinished(Default::default()),
             ),
             (
+                InstantKind::TestResult,
+                Instant::TestResult(Default::default()),
+            ),
+            (
+                InstantKind::TestSession,
+                Instant::TestDiscovery(buck2_data::TestDiscovery {
+                    data: Some(buck2_data::test_discovery::Data::Session(Default::default())),
+                }),
+            ),
+            (
+                InstantKind::EndOfTestResults,
+                Instant::EndOfTestResults(Default::default()),
+            ),
+            (
+                InstantKind::ResourceControl,
+                Instant::ResourceControlEvent(Default::default()),
+            ),
+            // the test cases found in a target are not read, and neither is a test
+            // discovery that says nothing
+            (
+                InstantKind::Ignored,
+                Instant::TestDiscovery(buck2_data::TestDiscovery {
+                    data: Some(buck2_data::test_discovery::Data::Tests(Default::default())),
+                }),
+            ),
+            (
+                InstantKind::Ignored,
+                Instant::TestDiscovery(Default::default()),
+            ),
+            (
                 InstantKind::Ignored,
                 Instant::UntrackedFile(Default::default()),
             ),
@@ -475,6 +574,15 @@ mod tests {
             Instant::TransitiveSetProjectionDef(Default::default()),
             Instant::ActionGraphStart(buck2_data::ActionGraphStart { schema: 999 }),
             Instant::ActionGraphFooter(Default::default()),
+            Instant::TestDiscovery(buck2_data::TestDiscovery {
+                data: Some(buck2_data::test_discovery::Data::Session(
+                    buck2_data::TestSessionInfo {
+                        info: "https://example.com/tests/7".to_owned(),
+                        test_session_id: Some("7".to_owned()),
+                    },
+                )),
+            }),
+            Instant::EndOfTestResults(buck2_data::EndOfTestResults { exit_code: 32 }),
         ] {
             let value = instant(data);
             assert_kept(cloned(&value), false);
@@ -491,6 +599,179 @@ mod tests {
             unreachable!()
         };
         assert!(instant.data.is_none());
+    }
+
+    #[test]
+    fn the_records_of_a_test_keep_how_it_ran_and_lose_what_it_printed() {
+        use buck2_data::buck_event::Data as Event;
+        use buck2_data::instant_event::Data as Instant;
+        use buck2_data::span_end_event::Data as End;
+        use buck2_data::span_start_event::Data as Start;
+
+        let suite = || buck2_data::TestSuite {
+            suite_name: "cell//demo:alpha_test".to_owned(),
+            test_names: vec!["Alpha.one".repeat(100), "Alpha.two".to_owned()],
+            ..Default::default()
+        };
+        // the starts name the test and its test cases: they are kept whole
+        for start in [
+            Start::TestRun(buck2_data::TestRunStart {
+                suite: Some(suite()),
+            }),
+            Start::TestDiscovery(buck2_data::TestDiscoveryStart {
+                suite_name: "cell//demo:alpha_test".to_owned(),
+                ..Default::default()
+            }),
+        ] {
+            let value = started(start);
+            assert_kept(cloned(&value), false);
+            assert_kept(value, true);
+        }
+
+        // of an end the report of the command is kept, less what the command printed
+        let report = || buck2_data::CommandExecution {
+            details: Some(buck2_data::CommandExecutionDetails {
+                signed_exit_code: Some(1),
+                cmd_stdout: "printed".repeat(1000),
+                cmd_stderr: "warned".repeat(1000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for end in [
+            End::TestRun(Box::new(buck2_data::TestRunEnd {
+                suite: Some(suite()),
+                command_report: Some(report()),
+                ..Default::default()
+            })),
+            End::TestDiscovery(Box::new(buck2_data::TestDiscoveryEnd {
+                suite_name: "cell//demo:alpha_test".to_owned(),
+                command_report: Some(report()),
+                ..Default::default()
+            })),
+        ] {
+            let value = ended(end);
+            let before = allocative::size_of_unique(&value);
+            let cleaned = clean(value, false);
+            assert!(allocative::size_of_unique(&cleaned) + 13_000 <= before);
+            let StreamValue::Event(event) = cleaned else {
+                unreachable!()
+            };
+            let Some(Event::SpanEnd(end)) = event.data else {
+                panic!("end marker removed")
+            };
+            let report = match end.data {
+                Some(End::TestRun(test)) => {
+                    assert!(test.suite.is_none(), "the start names the test cases");
+                    test.command_report
+                }
+                Some(End::TestDiscovery(test)) => {
+                    assert_eq!(test.suite_name, "cell//demo:alpha_test");
+                    test.command_report
+                }
+                _ => panic!("the end of a test became the end of something else"),
+            };
+            let details = report.unwrap().details.unwrap();
+            assert_eq!(details.signed_exit_code, Some(1));
+            assert_eq!(
+                (details.cmd_stdout.capacity(), details.cmd_stderr.capacity()),
+                (0, 0)
+            );
+        }
+
+        // of a result its name, how the test case ended and how long it took are kept
+        let result = instant(Instant::TestResult(buck2_data::TestResult {
+            name: "cell//demo:alpha_test - Alpha.one".to_owned(),
+            status: buck2_data::TestStatus::Fail as i32,
+            duration: Some(prost_types::Duration {
+                seconds: 9,
+                nanos: 0,
+            }),
+            details: "what the test case printed".repeat(1000),
+            msg: Some(buck2_data::test_result::OptionalMsg {
+                msg: "why it failed".to_owned(),
+            }),
+            ..Default::default()
+        }));
+        let StreamValue::Event(event) = clean(result, true) else {
+            unreachable!()
+        };
+        let Some(Event::Instant(buck2_data::InstantEvent {
+            data: Some(Instant::TestResult(result)),
+        })) = event.data
+        else {
+            panic!("the result was removed")
+        };
+        assert_eq!(result.name, "cell//demo:alpha_test - Alpha.one");
+        assert_eq!(result.status, buck2_data::TestStatus::Fail as i32);
+        assert_eq!(result.duration.map(|took| took.seconds), Some(9));
+        assert_eq!(result.details.capacity(), 0);
+        assert!(result.msg.is_none());
+    }
+
+    #[test]
+    fn an_event_of_the_scheduler_keeps_what_it_decided_and_loses_what_every_event_repeats() {
+        use buck2_data::buck_event::Data as Event;
+        use buck2_data::instant_event::Data as Instant;
+
+        let said = buck2_data::ResourceControlEvent {
+            uuid: "this-command".to_owned(),
+            kind: buck2_data::ResourceControlEventKind::SuspendKill as i32,
+            time_event_generated: Some(prost_types::Timestamp {
+                seconds: 7,
+                nanos: 0,
+            }),
+            allprocs_memory_current: 100,
+            allprocs_memory_pressure: 72,
+            actions_running_count: 5,
+            actions_suspended_count: 2,
+            action_kind: Some("TEST".to_owned()),
+            action_digest: Some("abc:1".to_owned()),
+            action_cgroup_memory_current: Some(30),
+            action_cgroup_memory_peak: Some(40),
+            metadata: (0..50)
+                .map(|n| (format!("key-{n}"), "of the machine".repeat(20)))
+                .collect(),
+            tags: vec!["suspension:enabled".repeat(20); 8],
+            ..Default::default()
+        };
+        let kept = buck2_data::ResourceControlEvent {
+            metadata: Default::default(),
+            tags: Vec::new(),
+            ..said.clone()
+        };
+        for phases in [false, true] {
+            let value = instant(Instant::ResourceControlEvent(Box::new(said.clone())));
+            let StreamValue::Event(event) = clean(value, phases) else {
+                unreachable!()
+            };
+            let Some(Event::Instant(buck2_data::InstantEvent {
+                data: Some(Instant::ResourceControlEvent(cleaned)),
+            })) = event.data
+            else {
+                panic!("the event was removed")
+            };
+            assert_eq!(*cleaned, kept);
+            assert_eq!(cleaned.metadata.capacity(), 0);
+            assert_eq!(cleaned.tags.capacity(), 0);
+        }
+
+        // the one tag that is read is kept: it says that the scheduler is switched off
+        let mut off = said.clone();
+        off.tags = ["variant:a", "suspension:disabled", "suspension:enabled"]
+            .map(str::to_owned)
+            .to_vec();
+        let value = instant(Instant::ResourceControlEvent(Box::new(off)));
+        let StreamValue::Event(event) = clean(value, false) else {
+            unreachable!()
+        };
+        let Some(Event::Instant(buck2_data::InstantEvent {
+            data: Some(Instant::ResourceControlEvent(cleaned)),
+        })) = event.data
+        else {
+            panic!("the event was removed")
+        };
+        assert_eq!(cleaned.tags, ["suspension:disabled"]);
     }
 
     #[test]

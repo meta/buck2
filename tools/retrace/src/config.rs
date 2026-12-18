@@ -137,6 +137,7 @@ pub const CLASS_COLORS: [[u8; 3]; CLASS_N] = [
     [0xa8, 0x8a, 0x6f],
     [0xb8, 0xb2, 0xaa],
     [0x8a, 0xd0, 0xe6],
+    [0x8f, 0x6b, 0xd1],
 ];
 
 // ------------------------------------------------------------- settings
@@ -215,6 +216,7 @@ const COLOR_VISION_DEFICIENCY_CLASS: &[(&str, [u8; 3])] = &[
     ("script", hue::ORANGE),
     ("other", hue::LIGHT_GREY),
     ("cache", hue::SKY_BLUE),
+    ("test", hue::DARK_GREY),
 ];
 
 /// The `color-vision-deficiency` scheme's colour for each stage, by its [`STAGE_ORDER`] key.
@@ -237,9 +239,14 @@ const COLOR_VISION_DEFICIENCY_STAGE: &[(&str, [u8; 3])] = &[
     ("prepare_us", hue::ORANGE),
     ("local_finalize_outputs_us", hue::ORANGE),
     ("result_wait_us", hue::VERMILLION),
+    // the legacy result stage is in no trace that has a discarded run
+    ("discarded_run_us", hue::VERMILLION),
     ("download_us", hue::BLUE),
     ("cache_hit_us", hue::BLUE),
     ("rtt_us", hue::BROWN),
+    // The trace of an older retrace has the round trips and no memory hold. A hold is
+    // drawn on the bar of its action too, so its colour is the colour of no class.
+    ("memory_hold_us", hue::BROWN),
     ("daemon_us", hue::GREY),
 ];
 
@@ -1643,6 +1650,8 @@ mod tests {
             cas_artifact_us = "112233"
             local_finalize_outputs_us = "112233"
             local_cache_check_us = "112233"
+            memory_hold_us = "112233"
+            discarded_run_us = "112233"
             [colors.ui]
             focus = "#ffffff"
             "##,
@@ -1661,6 +1670,8 @@ mod tests {
             "cas_artifact_us",
             "local_finalize_outputs_us",
             "local_cache_check_us",
+            "memory_hold_us",
+            "discarded_run_us",
         ] {
             let stage = STAGE_ORDER.iter().position(|name| *name == key).unwrap();
             assert_eq!(s.palette.stage[stage], Some([0x11, 0x22, 0x33]));

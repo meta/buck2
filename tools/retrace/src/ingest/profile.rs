@@ -350,6 +350,10 @@ impl Collector {
                     | InstantKind::ActionGraphFooter
                     | InstantKind::ConcurrentCommands
                     | InstantKind::VersionControlRevision
+                    | InstantKind::TestResult
+                    | InstantKind::TestSession
+                    | InstantKind::EndOfTestResults
+                    | InstantKind::ResourceControl
                     | InstantKind::Ignored => false,
                 },
                 _ => false,
@@ -570,6 +574,10 @@ impl Collector {
                 | InstantKind::ActionGraphFooter
                 | InstantKind::ConcurrentCommands
                 | InstantKind::VersionControlRevision
+                | InstantKind::TestResult
+                | InstantKind::TestSession
+                | InstantKind::EndOfTestResults
+                | InstantKind::ResourceControl
                 | InstantKind::Ignored => {}
             },
             _ => {}
@@ -812,6 +820,12 @@ macro_rules! kinds {
             D::ConnectToInstaller(_) => ("ConnectToInstaller", false),
             D::InstallEventInfo(_) => ("InstallEventInfo", false),
             D::CreateOutputSymlinks(_) => ("CreateOutputSymlinks", false),
+            // the log calls the span `LocalResources`: its start is a `SetupLocalResourcesStart`
+            D::LocalResources(_) => ("SetupLocalResources", false),
+            D::ReleaseLocalResources(_) => ("ReleaseLocalResources", false),
+            D::BxlExecution(_) => ("BxlExecution", false),
+            D::BxlEnsureArtifacts(_) => ("BxlEnsureArtifacts", false),
+            D::CqueryUniverseBuild(_) => ("CqueryUniverseBuild", false),
             D::Load(_) => ("Load", true),
             D::LoadPackage(_) => ("LoadPackage", true),
             D::Analysis(_) => ("Analysis", true),
@@ -899,6 +913,8 @@ fn start_label(data: &buck2_data::span_start_event::Data) -> Option<String> {
         Data::ConnectToInstaller(p) => Some(format!("localhost:{}", p.tcp_port)),
         Data::ExclusiveCommandWait(p) => p.command_name.clone(),
         Data::DiceBlockConcurrentCommand(p) => Some(p.current_active_trace_id.clone()),
+        Data::LocalResources(p) => p.target_label.as_ref().map(configured_label),
+        Data::BxlExecution(p) => Some(p.name.clone()),
         _ => None,
     }
 }
@@ -1100,6 +1116,86 @@ mod tests {
             duration_us: duration,
             ..Default::default()
         }
+    }
+
+    /// What a test needs set up before it runs, what a BXL script does and the universe of
+    /// a query are steps of the command, kept on the list of what it did with what the log
+    /// says of each.
+    #[test]
+    fn the_steps_of_tests_of_bxl_and_of_queries_are_kept_with_what_the_log_says_of_them() {
+        let target = buck2_data::ConfiguredTargetLabel {
+            label: Some(buck2_data::TargetLabel {
+                package: "cell//demo".to_owned(),
+                name: "alpha_test".to_owned(),
+            }),
+            ..Default::default()
+        };
+        let set_up = buck2_data::SetupLocalResourcesStart {
+            target_label: Some(target),
+        };
+        let script = buck2_data::BxlExecutionStart {
+            name: "demo.bxl:main".to_owned(),
+        };
+        let mut c = Collector::new(Some(0), "run".to_owned());
+        for e in [
+            start(1, 10, Start::Command(Default::default())),
+            start(2, 20, Start::LocalResources(set_up)),
+            end(2, 50, Some(30), End::LocalResources(Default::default())),
+            start(3, 60, Start::ReleaseLocalResources(Default::default())),
+            end(
+                3,
+                70,
+                Some(10),
+                End::ReleaseLocalResources(Default::default()),
+            ),
+            start(4, 80, Start::BxlExecution(script)),
+            start(5, 90, Start::BxlEnsureArtifacts(Default::default())),
+            end(5, 95, Some(5), End::BxlEnsureArtifacts(Default::default())),
+            end(4, 99, Some(19), End::BxlExecution(Default::default())),
+            start(6, 100, Start::CqueryUniverseBuild(Default::default())),
+            end(
+                6,
+                140,
+                Some(40),
+                End::CqueryUniverseBuild(Default::default()),
+            ),
+            end(1, 200, Some(190), End::Command(Default::default())),
+        ] {
+            c.event(&e);
+        }
+        let p = c.finish(false).unwrap();
+        let kept: Vec<(&str, Option<&str>, i64, i64)> = p
+            .lifecycle
+            .iter()
+            .map(|i| {
+                (
+                    i.kind.as_str(),
+                    i.label.as_deref(),
+                    i.start_offset_us,
+                    i.duration_us,
+                )
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("Command", None, 10, 190),
+                ("SetupLocalResources", Some("cell//demo:alpha_test"), 20, 30),
+                ("ReleaseLocalResources", None, 60, 10),
+                ("BxlExecution", Some("demo.bxl:main"), 80, 19),
+                ("BxlEnsureArtifacts", None, 90, 5),
+                ("CqueryUniverseBuild", None, 100, 40),
+            ]
+        );
+        assert_eq!(
+            (
+                p.rejected_records,
+                p.dropped_lifecycle,
+                p.lifecycle_open_at_eof
+            ),
+            (0, 0, 0)
+        );
+        assert!(p.phases.is_empty());
     }
 
     #[test]

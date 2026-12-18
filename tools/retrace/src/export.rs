@@ -522,6 +522,18 @@ pub fn export(
             })),
         }),
     );
+    // a key that only a command that ran tests has
+    if let Some(tests) = sel_run.and_then(|r| r.tests.as_ref()) {
+        out["trace"]["tests"] = tests.clone();
+    }
+    // and one that only a log with events of buck2's memory-pressure scheduler has
+    if let Some(guard) = sel_run.and_then(|r| r.guard.as_ref()) {
+        out["trace"]["guard"] = guard.clone();
+    }
+    // and one that only a command with rows for its own steps has
+    if let Some(steps) = sel_run.and_then(|r| r.steps.as_ref()) {
+        out["trace"]["steps"] = steps.clone();
+    }
 
     if let Some(e) = &f.x.source_error {
         for &topic in TOPICS.iter().filter(|&&topic| requested(topic)) {
@@ -1655,6 +1667,21 @@ fn command_rows(f: &Facts) -> Vec<analyses::OverviewRow> {
             for phase in &profile.phases {
                 add("Recorded phase", phase_line(phase));
             }
+        }
+        if let Some(tests) = analyses::tests_overview(run.tests.as_ref(), run.ts) {
+            for row in analyses::tests_rows(tests) {
+                add(row.key, row.value);
+            }
+        }
+        if let Some(held) = analyses::guard_overview(run.guard.as_ref()) {
+            add("Memory holds", held.row);
+        }
+        let dropped = run
+            .command_profile
+            .as_ref()
+            .map_or(0, |profile| profile.dropped_lifecycle);
+        if let Some(steps) = analyses::steps_overview(run.steps.as_ref(), dropped) {
+            add("Command steps", steps);
         }
     }
     add("Action analyses", "not applicable: no completed actions recorded; use --json=command-profile for retained command evidence".into());

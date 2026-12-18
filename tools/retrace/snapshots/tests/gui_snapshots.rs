@@ -2652,6 +2652,74 @@ fn a_bars_name_is_in_the_ink_for_what_is_under_it_past_the_end_of_its_bar() {
     );
 }
 
+/// A name that runs on past the end of its bar is cut where the next bar of its row that has
+/// a name of its own starts, so that no two names lie over each other. It still runs on over
+/// a bar that is too narrow to have a name.
+#[test]
+fn a_bars_name_is_cut_where_the_next_name_of_its_row_starts() {
+    const LONG: &str =
+        "a_library_with_a_name_that_runs_on_past_its_bar_and_on_past_the_bars_after_it";
+    const NEXT: &str = "the_next_bar_with_a_name_that_runs_on_past_its_end_as_well";
+    if !pictures_are_compared() {
+        return;
+    }
+    let mut app = ready_over("chain");
+    let tr = Arc::get_mut(&mut app.tr).expect("fixture trace is uniquely owned");
+    assert!(tr.acts[..9].iter().all(|act| act.lane == 0));
+    // The first bar of the row is wide enough to have its name on it, and the name is much
+    // longer than the bar. A bar too narrow for a name follows it, then one as wide as the
+    // first, and then six narrow ones. They are of a class whose colour the usual dark ink
+    // is read on, so each name is of one ink from end to end.
+    let other = retrace::types::CLASS_NAMES
+        .iter()
+        .position(|class| *class == "other")
+        .unwrap() as u8;
+    let (wide, narrow) = (250, 28);
+    for (nth, act) in tr.acts[..9].iter_mut().enumerate() {
+        act.color = other;
+        (act.ts, act.dur) = match nth {
+            0 => (0, wide),
+            1 => (wide, narrow),
+            2 => (wide + narrow, wide),
+            nth => (2 * wide + narrow * (nth as i64 - 2), narrow),
+        };
+    }
+    let (first, third) = (tr.acts[0].name as usize, tr.acts[2].name as usize);
+    tr.names[first] = LONG.to_owned();
+    tr.names[third] = NEXT.to_owned();
+    let mut h = harness(app);
+    h.run();
+
+    let at = |ts: i64| {
+        let app = h.state();
+        app.canvas_x0 + ((ts as f64 - app.t_left) / app.upp) as f32
+    };
+    let mut painted = Vec::new();
+    for clipped in &h.output().shapes {
+        painted_by(&clipped.shape, clipped.clip_rect, &mut painted);
+    }
+    // where the words of the name `name` are painted, from their left end to their right
+    let words_of = |name: &str| {
+        let parts = painted.iter().filter_map(|piece| match piece {
+            Painted::Words(rect, text) if text.galley.job.text == name => Some(rect.x_range()),
+            _ => None,
+        });
+        parts.reduce(|all, part| egui::Rangef::new(all.min.min(part.min), all.max.max(part.max)))
+    };
+    let long = words_of(LONG).expect("the first bar has its name");
+    let next = words_of(NEXT).expect("the third bar has its name");
+    let (narrow_bar, named_bar) = (at(wide), at(wide + narrow));
+    // the name runs on over the narrow bar, and ends where the bar with the next name starts
+    assert!(
+        long.max > narrow_bar + 1.0 && (long.max - named_bar).abs() <= 1.0,
+        "the long name is at {long:?}; the narrow bar starts at {narrow_bar} and the next \
+         bar with a name at {named_bar}"
+    );
+    assert!(next.min >= long.max, "{next:?} and {long:?}");
+    // the last name of the row is cut nowhere: it runs on over the narrow bars after it
+    assert!(next.max > at(2 * wide + narrow) + 1.0, "{next:?}");
+}
+
 /// The piece for the upload of inputs is painted darker where the upload waited for a slot,
 /// and the name on the piece lies across both parts. Under the second scheme no one ink is
 /// read on both, and each part of the name is in the ink for what is under it.
@@ -11541,4 +11609,840 @@ fn a_window_keeps_eight_notes_of_three_hundred_characters() {
         notes[7]["note"].as_str(),
         Some(format!("{}\u{2026}", "x".repeat(300)).as_str())
     );
+}
+
+// ---- the tests of a `buck2 test` command ----
+
+/// A window over the `buck2 test` command whose log `test_command_log` writes for `case`,
+/// converted as an open of that log converts it, with what keeps the conversion on disk.
+fn ready_over_a_test_command(
+    case: retrace::ingest::testlog::TestCommand,
+) -> (gui::Ready, tempfile::TempDir) {
+    let scratch = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::test_command_log(scratch.path(), case);
+    ready_over_the_log(log, scratch)
+}
+
+/// A window over the command whose log is `log`, a file in `scratch`.
+fn ready_over_the_log(
+    log: std::path::PathBuf,
+    scratch: tempfile::TempDir,
+) -> (gui::Ready, tempfile::TempDir) {
+    let source = retrace::ingest::Source::Path(log);
+    let request = retrace::loading::Request {
+        input: retrace::loading::Input::Log {
+            source: &source,
+            from: scratch.path(),
+            cache: scratch.path(),
+            phases: false,
+            cache_limit: None,
+            fetch: retrace::ingest::Fetch::LocalOnly,
+        },
+        graph: retrace::loading::GraphFrom::Nowhere,
+        extras: false,
+        run: None,
+        repair_cycles: false,
+        limits: &parse::LoadOpts::default(),
+        cancel: None,
+        found: None,
+    };
+    let loaded = retrace::loading::load(&request, &mut |_| {}).expect("the test command loads");
+    let mut tr = loaded.trace;
+    tr.parse_ms = 7;
+    tr.index_ms = 3;
+    let mut app = gui::Ready::new(tr, loaded.run.clone());
+    app.an = Some(Box::new(
+        gui::compute_analysis(&app.tr, None, None, loaded.run.as_deref()).expect("analysis"),
+    ));
+    app.native_popups = false;
+    (app, scratch)
+}
+
+/// The test of the command on screen whose name is `name`.
+fn test_named(app: &gui::Ready, name: &str) -> usize {
+    app.tr
+        .acts
+        .iter()
+        .position(|act| app.tr.names[act.name as usize] == name)
+        .unwrap_or_else(|| panic!("the command has no test named {name}"))
+}
+
+/// The tests of a `buck2 test` command are on the timeline after its build, in the lanes
+/// that the build leaves free, and they are no part of what the window says of the actions.
+#[test]
+fn a_test_command_shows_its_tests_in_the_lanes_that_its_build_leaves_free() {
+    let built = retrace::ingest::testlog::TestCommand {
+        actions: true,
+        torn: false,
+    };
+    let (app, _scratch) = ready_over_a_test_command(built);
+    let bands: Vec<_> = app
+        .tr
+        .bands
+        .iter()
+        .map(|band| (band.gutter.as_str(), band.base, band.nrows))
+        .collect();
+    // The two actions overlap, and three test processes ran at once, after the build: two
+    // of them in the lanes of the actions and one in a lane of its own. There is no band of
+    // tests.
+    assert_eq!(bands, [("buck2", 0, 3)]);
+    let lane_of = |name: &str| app.tr.acts[test_named(&app, name)].lane;
+    assert_eq!(
+        (lane_of("t1 (cxx_compile)"), lane_of("t2 (cxx_link)")),
+        (0, 1)
+    );
+    assert_eq!(
+        [
+            "alpha_test (test listing)",
+            "alpha_test (test: Alpha.fails)",
+            "alpha_test (test: 3 cases)",
+            "beta_test (test: Beta.only)",
+            "alpha_test (test: Alpha.fails) ~2",
+        ]
+        .map(lane_of),
+        [0, 0, 1, 2, 0]
+    );
+    // the time axis reaches the end of the last test, 80 s into a command whose first
+    // action started 1 s in
+    assert_eq!(app.tr.span, 79_000_000);
+    // the bar's figures are the actions': two of them, one served by the cache
+    assert!(
+        app.summary.starts_with("2 actions | span 4.00s | "),
+        "{}",
+        app.summary
+    );
+    assert!(app.summary.contains(" | 1 cache hits, "), "{}", app.summary);
+    assert!(
+        app.failed_list.is_empty(),
+        "a test that failed is not a failed action"
+    );
+
+    // all of the command, in a window that is not much taller than its five lanes
+    let mut h = harness_sized(app, egui::vec2(1200.0, 300.0));
+    let width = h.state().canvas_w;
+    h.state_mut().fit(width);
+    h.run();
+    // the classes of what is on the timeline, the tests' among them
+    for class in ["object", "cache", "test"] {
+        h.get_by_label(class);
+    }
+    snapshot(&mut h, "test_command_timeline");
+}
+
+/// The buttons of the menu `menu` of the window, each with whether it is offered.
+fn menu_items(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    menu: &str,
+) -> Vec<(String, bool)> {
+    let before: Vec<String> = look(h, driver).into_iter().map(|part| part.text).collect();
+    done(h, driver, press(menu));
+    let items = look(h, driver)
+        .into_iter()
+        .filter(|part| part.role == "button" && !before.contains(&part.text))
+        .map(|part| {
+            let offered = !part.is.iter().any(|is| is == "disabled");
+            (part.text, offered)
+        })
+        .collect();
+    done(h, driver, key("escape"));
+    items
+}
+
+/// A window over the test command of `test_command_log`, less what `without` says.
+fn ready_over_a_test_command_without(
+    without: retrace::ingest::testlog::Without,
+) -> (gui::Ready, tempfile::TempDir) {
+    use retrace::ingest::testlog;
+    let scratch = tempfile::tempdir().unwrap();
+    let tests_only = testlog::TestCommand::default();
+    let log = testlog::test_command_log_without(scratch.path(), tests_only, without);
+    ready_over_the_log(log, scratch)
+}
+
+/// A command that ran tests and no action has no critical path through actions. Where
+/// buck2 reported a path, the window that shows it says that no action ran, and not that the
+/// graph could not be used. Where it reported none, the toolbar's button says what the
+/// menu's item says.
+#[test]
+fn a_command_with_tests_and_no_action_is_told_that_it_ran_none_where_it_asks_for_a_path() {
+    let tests_only = retrace::ingest::testlog::TestCommand::default();
+    let (app, _scratch) = ready_over_a_test_command(tests_only);
+    let (mut h, driver) = driven(app);
+    done(&mut h, &driver, press("Critical path"));
+    settle(&mut h);
+    h.get_by_label_contains(
+        "This command ran no action, so there is no path through its actions. buck2 computed \
+         this path during the build: its steps are of the command's tests",
+    );
+    for of_actions in [
+        "could not join",
+        "Choose an action step",
+        "What-if replays",
+        "actions open in the timeline",
+    ] {
+        assert!(
+            h.query_by_label_contains(of_actions).is_none(),
+            "{of_actions}"
+        );
+    }
+    // the listing and the bundle are named by their spans, and open from their steps
+    h.get_by_label_contains("3 steps \u{b7} path weight");
+    h.get_by_label_contains(" \u{b7} 2 steps open in the timeline");
+
+    // with no path of buck2's: not offered, in the menu and on the toolbar, in one wording
+    let without = retrace::ingest::testlog::Without {
+        reported_path: true,
+        ..Default::default()
+    };
+    let (app, _scratch) = ready_over_a_test_command_without(without);
+    let (mut h, driver) = driven(app);
+    let offered = |name: &str| (name.to_owned(), true);
+    assert_eq!(
+        menu_items(&mut h, &driver, "Analysis"),
+        [
+            offered("Build Overview"),
+            offered("Build Timeline"),
+            ("Critical Path".to_owned(), false),
+            ("Simulation".to_owned(), false),
+        ]
+    );
+    let on_the_toolbar = look(&mut h, &driver)
+        .into_iter()
+        .find(|part| part.role == "button" && part.text == "Critical path")
+        .expect("the toolbar has the button");
+    assert!(
+        on_the_toolbar.is.iter().any(|is| is == "disabled"),
+        "{:?}",
+        on_the_toolbar.is
+    );
+    let not_applicable = "Not applicable: no completed actions are attributed to this command.";
+    assert!(h.query_by_label(not_applicable).is_none());
+    done(&mut h, &driver, hover(words("Critical path")));
+    h.get_by_label(not_applicable);
+}
+
+/// The Command tab of a test whose process the log has no report of says so. It shows no
+/// empty command line, and has none to copy or to save. A test with a report has all three.
+/// A test that ran on another machine has a report with no command line, and is told that.
+#[test]
+fn the_command_tab_of_a_test_with_no_report_says_that_the_log_has_none() {
+    let no_report =
+        "The log has no report of this test's command, so its command line is not known.";
+    let ran_elsewhere = "This test's command ran on another machine: the log has its digest, \
+                         not its command line.";
+    let buttons = ["Copy command", "Save\u{2026}"];
+    let without = retrace::ingest::testlog::Without {
+        reports: true,
+        ..Default::default()
+    };
+    let (app, _scratch) = ready_over_a_test_command_without(without);
+    let (mut h, driver) = driven(app);
+    done(&mut h, &driver, select("alpha_test (test: 3 cases)"));
+    settle(&mut h);
+    h.get_by_label(no_report);
+    // nothing of a command line: no word of an empty one, no box of one to search in
+    for of_a_command in [
+        "Recorded command argument list is empty.",
+        "Shell-quoted arguments only",
+        "Find:",
+    ] {
+        assert!(
+            h.query_by_label_contains(of_a_command).is_none(),
+            "{of_a_command}"
+        );
+    }
+    for button in buttons {
+        assert!(
+            h.get_by_label(button).accesskit_node().is_disabled(),
+            "{button}"
+        );
+    }
+
+    // a test with a report of its command has the command, to copy and to save
+    let tests_only = retrace::ingest::testlog::TestCommand::default();
+    let (app, _scratch) = ready_over_a_test_command(tests_only);
+    let (mut h, driver) = driven(app);
+    done(&mut h, &driver, select("alpha_test (test: 3 cases)"));
+    settle(&mut h);
+    assert!(h.query_by_label(no_report).is_none());
+    assert!(h.query_by_label(ran_elsewhere).is_none());
+    h.get_by_label_contains("Shell-quoted arguments only");
+    h.get_by_label("Find:");
+    for button in buttons {
+        assert!(
+            !h.get_by_label(button).accesskit_node().is_disabled(),
+            "{button}"
+        );
+    }
+
+    // A test that ran on another machine has a report: it has the digest of the command,
+    // which the button beside reads the command by, and no command line.
+    h.state_mut().detail = None;
+    h.state_mut().clear_selection();
+    h.run();
+    done(&mut h, &driver, select("Beta.only"));
+    settle(&mut h);
+    h.get_by_label(ran_elsewhere);
+    h.get_by_label("Fetch command metadata (no inputs)");
+    for of_another in [
+        no_report,
+        "Command arguments were not recorded",
+        "Recorded command argument list is empty.",
+        "Shell-quoted arguments only",
+        "Find:",
+    ] {
+        assert!(
+            h.query_by_label_contains(of_another).is_none(),
+            "{of_another}"
+        );
+    }
+    for button in buttons {
+        assert!(
+            h.get_by_label(button).accesskit_node().is_disabled(),
+            "{button}"
+        );
+    }
+}
+
+/// A command that ran tests and no action is offered what works for it: the overview, the
+/// critical path that buck2 reports, the command's own timeline. What is worked out from
+/// actions is not offered, as it is not for any command that ran no action. A command that
+/// ran actions too is offered all of it.
+#[test]
+fn a_command_that_ran_tests_and_no_action_is_offered_what_works_for_it() {
+    let tests_only = retrace::ingest::testlog::TestCommand::default();
+    let (app, _scratch) = ready_over_a_test_command(tests_only);
+    let (mut h, driver) = driven(app);
+    let offered = |name: &str| (name.to_owned(), true);
+    assert_eq!(
+        menu_items(&mut h, &driver, "Analysis"),
+        [
+            offered("Build Overview"),
+            offered("Critical Path"),
+            offered("Build Timeline"),
+            ("Simulation".to_owned(), false),
+        ]
+    );
+    // the overview says nothing of how actions ran
+    done(&mut h, &driver, press("Analysis"));
+    done(&mut h, &driver, press("Build Overview"));
+    settle(&mut h);
+    h.get_by_label("Tests");
+    h.get_by_label("Total time");
+    for of_actions in ["Action wall sum", "Action model CP"] {
+        assert!(h.query_by_label(of_actions).is_none(), "{of_actions}");
+    }
+
+    // the same command with two actions
+    let built = retrace::ingest::testlog::TestCommand {
+        actions: true,
+        torn: false,
+    };
+    let (app, _scratch) = ready_over_a_test_command(built);
+    let (mut h, driver) = driven(app);
+    let items = menu_items(&mut h, &driver, "Analysis");
+    let names: Vec<&str> = items.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names[..3],
+        ["Build Overview", "Critical Path", "Build Timeline"]
+    );
+    for of_actions in [
+        "Build breakdown by type",
+        "Ranked findings",
+        "Longest actions",
+        "Top memory (peak memory)",
+        "Failed actions (0)",
+    ] {
+        assert!(names.contains(&of_actions), "{of_actions}: {names:?}");
+    }
+    assert!(!names.contains(&"Simulation"), "{names:?}");
+    done(&mut h, &driver, press("Analysis"));
+    done(&mut h, &driver, press("Build Overview"));
+    settle(&mut h);
+    for of_actions in ["Action wall sum", "Action model CP"] {
+        h.get_by_label(of_actions);
+    }
+
+    // a command that ran no action and no test has what it had: the two that do not apply
+    let mut h = command_only_harness(false);
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Analysis")
+        .into_iter()
+        .min_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
+        .unwrap()
+        .click();
+    h.run();
+    h.get_by_label("Command profile is shown in the main window");
+    for item in ["Critical Path", "Simulation"] {
+        assert!(
+            h.get_by_label(item).accesskit_node().is_disabled(),
+            "{item}"
+        );
+    }
+    for item in ["Build Overview", "Build Timeline"] {
+        assert!(h.query_by_label(item).is_none(), "{item}");
+    }
+}
+
+/// What the detail of a test says of its command is true of a test: its row has no other
+/// source to name, a trace does not keep what it printed, and the test session has that.
+#[test]
+fn the_detail_of_a_test_says_where_what_it_printed_is() {
+    let tests_only = retrace::ingest::testlog::TestCommand::default();
+    let (app, _scratch) = ready_over_a_test_command(tests_only);
+    let (mut h, driver) = driven(app);
+    done(&mut h, &driver, select("Alpha.fails) ~2"));
+    settle(&mut h);
+    h.get_by_label("Test target");
+    assert!(h.query_by_label("Source: legacy trace record").is_none());
+    for tab in ["stdout", "stderr"] {
+        click(&mut h, tab);
+        settle(&mut h);
+        h.get_by_label(
+            "retrace does not keep what a test printed. The test session has it: \
+             https://example.com/tests/7",
+        );
+        assert!(h.query_by_label("Source: legacy trace record").is_none());
+        assert!(
+            h.query_by_label_contains("No output is attributed to this selection")
+                .is_none()
+        );
+        assert!(h.query_by_label("Inspect current cached result").is_none());
+    }
+
+    // a program is told that tests are among what it can select
+    assert_eq!(
+        not_done(&mut h, &driver, select("clang")),
+        "no action or test has \u{201c}clang\u{201d} in its name"
+    );
+    let why = not_done(&mut h, &driver, select("alpha_test"));
+    assert!(
+        why.starts_with("4 actions and tests have \u{201c}alpha_test\u{201d} in their names"),
+        "{why}"
+    );
+    let reply = done(&mut h, &driver, select("alpha_test (test: Alpha.fails)"));
+    assert!(reply.went_through(), "{reply:?}");
+
+    // a log that names no test session: the detail says only that the output is not kept
+    let (mut app, _scratch) = ready_over_a_test_command(tests_only);
+    let tr = Arc::get_mut(&mut app.tr).expect("the trace is uniquely owned");
+    let tests = tr.runs[0]
+        .tests
+        .as_mut()
+        .and_then(|tests| tests.as_object_mut());
+    tests.expect("the command ran tests").remove("session");
+    let (mut h, driver) = driven(app);
+    done(&mut h, &driver, select("test listing"));
+    settle(&mut h);
+    click(&mut h, "stdout");
+    settle(&mut h);
+    h.get_by_label("retrace does not keep what a test printed.");
+
+    // a command with no timeline has neither an action nor a test to select or to show
+    let (mut h, driver) = driven(command_only_ready(false));
+    assert_eq!(
+        not_done(&mut h, &driver, select("clang")),
+        "this command ran no actions and no tests: there is none to select"
+    );
+    assert_eq!(
+        not_done(&mut h, &driver, show(0.0, 1.0)),
+        "this command ran no actions and no tests: it has no timeline"
+    );
+}
+
+/// A window over the command whose log `testlog::command_steps_log` writes for `case`.
+fn ready_over_command_steps(
+    case: retrace::ingest::testlog::CommandSteps,
+) -> (gui::Ready, tempfile::TempDir) {
+    let scratch = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::command_steps_log(scratch.path(), case);
+    ready_over_the_log(log, scratch)
+}
+
+/// What a command itself did is on the timeline, in the lanes that its actions leave
+/// free: a sync of the file watcher, then the two actions, then the steps of an install.
+#[test]
+fn a_command_shows_its_own_steps_in_the_lanes_that_its_build_leaves_free() {
+    let (app, _scratch) =
+        ready_over_command_steps(retrace::ingest::testlog::CommandSteps::Installed);
+    let bands: Vec<_> = app
+        .tr
+        .bands
+        .iter()
+        .map(|band| (band.gutter.as_str(), band.base, band.nrows))
+        .collect();
+    // No two steps of this command overlap, and neither do its two actions, which come
+    // between the sync and the install: all of it is in one lane, and there is no band of
+    // steps.
+    assert_eq!(bands, [("buck2", 0, 1)]);
+    // the time axis is from the start of the first step, 0.2 s in, to the end of the last,
+    // 40 s in
+    assert_eq!(app.tr.span, 39_800_000);
+    // the bar's figures are the actions'
+    assert!(
+        app.summary.starts_with("2 actions | span 9.00s | "),
+        "{}",
+        app.summary
+    );
+
+    // all of the command, in a window that is not much taller than its one lane
+    let mut h = harness_sized(app, egui::vec2(1200.0, 300.0));
+    let width = h.state().canvas_w;
+    h.state_mut().fit(width);
+    h.run();
+    snapshot(&mut h, "command_steps_timeline");
+}
+
+/// A step of the command itself is found by name, selected by name, pointed at and pressed
+/// as an action is. Its detail says what the log says of it, and has none of what only a
+/// command that buck2 ran has.
+#[test]
+fn a_step_of_a_command_is_pointed_at_selected_and_opened_as_an_action_is() {
+    use retrace::types::F_NOT_RECIPE;
+    use retrace::types::F_STEP;
+
+    let (mut app, _scratch) =
+        ready_over_command_steps(retrace::ingest::testlog::CommandSteps::Installed);
+    // the find box finds steps by their names
+    app.filter = "INSTALL:".to_owned();
+    app.apply_filter();
+    let found: Vec<&str> = app
+        .match_list
+        .iter()
+        .map(|&act| app.tr.names[app.tr.acts[act].name as usize].as_str())
+        .collect();
+    assert_eq!(
+        found,
+        ["install: connect to the installer", "install: send app.apk"]
+    );
+    app.filter.clear();
+    app.apply_filter();
+
+    let (mut h, driver) = driven(app);
+    let coverage = "Solid: the log says what the command was doing.";
+    // the pointer over the bar of the file that was sent says which step it is, and
+    // nothing of the stretches of a bar, which a step does not have
+    let sent = test_named(h.state(), "install: send app.apk");
+    assert_eq!(h.state().tr.acts[sent].flags, F_NOT_RECIPE | F_STEP);
+    let at = middle_of_bar(h.state(), sent);
+    done(&mut h, &driver, hover(place(at[0], at[1])));
+    h.get_by_label("install: send app.apk");
+    assert!(h.query_by_label_contains(coverage).is_none());
+    // over an action it does
+    let action = test_named(h.state(), "t2 (cxx_link)");
+    let over = middle_of_bar(h.state(), action);
+    done(&mut h, &driver, hover(place(over[0], over[1])));
+    h.get_by_label_contains(coverage);
+
+    // a press on the step's bar selects it and opens its detail
+    done(&mut h, &driver, press_on(place(at[0], at[1])));
+    assert_eq!(h.state().selected, Some(sent));
+    settle(&mut h);
+    for (key, value) in [
+        ("Category", "step of the command \u{2014} InstallEventInfo"),
+        ("Wall time", "16.00s"),
+        ("Sent", "app.apk"),
+        ("File", "out/cell/demo/app.apk"),
+    ] {
+        h.get_by_label(key);
+        h.get_by_label(value);
+    }
+    h.get_by_label("Copy record JSON");
+    // a step is no command that ran: no stages, no chronology, no output, no graph
+    for of_a_command in [
+        "Stage totals",
+        "Chronological activity",
+        "Stages",
+        "Execution",
+        "Copy analysis prompt\u{2026}",
+        "Ancestors \u{25b8}",
+        "Descendants \u{25b8}",
+    ] {
+        assert!(h.query_by_label(of_a_command).is_none(), "{of_a_command}");
+    }
+    // the detail of an action has all of them
+    done(&mut h, &driver, select("t2 (cxx_link)"));
+    settle(&mut h);
+    for of_a_command in [
+        "Stage totals",
+        "Chronological activity",
+        "Ancestors \u{25b8}",
+    ] {
+        h.get_by_label(of_a_command);
+    }
+
+    // a program selects a step by its name, and is told that steps are among what it can
+    // select
+    let connected = test_named(h.state(), "install: connect to the installer");
+    let reply = done(&mut h, &driver, select("connect to the installer"));
+    assert!(reply.went_through(), "{reply:?}");
+    assert_eq!(h.state().selected, Some(connected));
+    assert_eq!(
+        not_done(&mut h, &driver, select("clang")),
+        "no action or step has \u{201c}clang\u{201d} in its name"
+    );
+    let why = not_done(&mut h, &driver, select("install"));
+    assert!(
+        why.starts_with("2 actions and steps have \u{201c}install\u{201d} in their names"),
+        "{why}"
+    );
+
+    // A query that waited for another command and ran no action and no test has no
+    // timeline, whatever steps of its own it has: the window shows its command profile, as
+    // it does for any command that ran neither.
+    let (app, _scratch) = ready_over_command_steps(retrace::ingest::testlog::CommandSteps::Waited);
+    assert_eq!(
+        (app.command_view.actions, app.command_view.tests),
+        (None, None)
+    );
+    let (first, last) = app.command_view.steps.expect("the command has steps");
+    // from the start of the wait to the end of the build of the query's universe
+    assert_eq!(last - first, 239_400_000 - 87_168);
+    assert!(!app.command_view.has_timeline());
+    let (mut h, driver) = driven(app);
+    // a program is told what it is told of any command with no timeline
+    assert_eq!(
+        not_done(&mut h, &driver, select("waited")),
+        "this command ran no actions and no tests: there is none to select"
+    );
+    assert_eq!(
+        not_done(&mut h, &driver, show(0.0, 1.0)),
+        "this command ran no actions and no tests: it has no timeline"
+    );
+    // the menu says where the profile is, and offers no window that needs a timeline
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Analysis")
+        .into_iter()
+        .min_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
+        .expect("the menu bar has the menu")
+        .click();
+    h.run();
+    h.get_by_label("Command profile is shown in the main window");
+    for item in ["Build Overview", "Build Timeline"] {
+        assert!(h.query_by_label(item).is_none(), "{item}");
+    }
+}
+
+/// Where buck2's memory-pressure scheduler held a command back is on the command's bar, as
+/// a stretch of its own kind, and the run that it discarded is a paler tint of the bar's
+/// colour, hatched.
+#[test]
+fn a_bar_shows_where_buck2_held_its_command_back() {
+    let scratch = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::memory_pressure_log(scratch.path());
+    let (app, _scratch) = ready_over_the_log(log, scratch);
+    // all of the command: two actions, and five test processes after them
+    let mut h = harness_sized(app, egui::vec2(1200.0, 300.0));
+    let width = h.state().canvas_w;
+    h.state_mut().fit(width);
+    h.run();
+    snapshot(&mut h, "memory_holds_timeline");
+}
+
+/// Under the second scheme the bar of a test is a dark grey, on which a hatch alone hardly
+/// shows. A hold and a discarded run are stretches of their own colours there too.
+#[test]
+fn a_hold_and_a_discarded_run_are_read_under_the_second_scheme_too() {
+    if !pictures_are_compared() {
+        return;
+    }
+    under_the_second_scheme();
+    let scratch = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::memory_pressure_log(scratch.path());
+    let (app, _scratch) = ready_over_the_log(log, scratch);
+    let mut h = harness_sized(app, egui::vec2(1200.0, 300.0));
+    let width = h.state().canvas_w;
+    h.state_mut().fit(width);
+    h.run();
+    snapshot(&mut h, "memory_holds_timeline_second_scheme");
+}
+
+/// The pointer over a bar says in plain words what the stretches of a bar mean: a hold is
+/// one of them, and is placed on the timeline's own clock.
+#[test]
+fn the_pointer_over_a_bar_says_what_its_stretches_mean() {
+    let scratch = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::memory_pressure_log(scratch.path());
+    let (app, _scratch) = ready_over_the_log(log, scratch);
+    let (mut h, driver) = driven(app);
+    let stopped = test_named(h.state(), "alpha_test (test: Alpha.stopped)");
+    let at = middle_of_bar(h.state(), stopped);
+    done(&mut h, &driver, hover(place(at[0], at[1])));
+    h.get_by_label_contains("alpha_test (test: Alpha.stopped)");
+    for said in [
+        "Solid: the log says what the command was doing.",
+        "Hatched, in a colour of its own: buck2 held the command back because memory was short.",
+        "Hatched, in a paler tint of the bar's colour: a run that buck2 stopped and discarded.",
+        "Hatched, in the bar's colour: work that was cancelled.",
+        "Blank: the log does not say what the command was doing.",
+    ] {
+        h.get_by_label_contains(said);
+    }
+    for jargon in ["positioned", "not placed on this clock"] {
+        assert!(h.query_by_label_contains(jargon).is_none(), "{jargon}");
+    }
+}
+
+/// The detail of a process that buck2's memory-pressure scheduler stopped and started again
+/// says each decision, in a row that is in view as the detail opens. Its stages name the
+/// hold and the run that was discarded, and its chronology has the hold in its place, on a
+/// row of its own, and the discarded run hatched.
+#[test]
+fn the_detail_of_a_command_that_buck2_held_back_says_what_was_decided_and_when() {
+    let scratch = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::memory_pressure_log(scratch.path());
+    let (mut app, _scratch) = ready_over_the_log(log, scratch);
+    let stopped = test_named(&app, "alpha_test (test: Alpha.stopped)");
+    app.select(stopped);
+    let d = app.detail.as_ref().expect("the detail of what is selected");
+    let held: Vec<(&str, i64, i64)> = d
+        .activity_rows
+        .iter()
+        .filter(|row| row.lane == retrace::activity::Lane::Held)
+        .flat_map(|row| &row.spans)
+        .map(|&span| &d.activity.spans[span])
+        .map(|span| (span.name.as_str(), span.start_us, span.end_us))
+        .collect();
+    assert_eq!(held, [("Guard.Stopped", 9_800_000, 30_000_000)]);
+    // the run that was discarded is marked as such, and the run that counted is not
+    let runs: Vec<(&str, bool)> = d
+        .activity
+        .spans
+        .iter()
+        .filter(|span| span.lane == retrace::activity::Lane::Local)
+        .map(|span| (span.label.as_str(), span.discarded))
+        .collect();
+    assert_eq!(runs, [("discarded run", true), ("local execution", false)]);
+    let mut h = harness(app);
+    settle(&mut h);
+    let decided = [
+        "stopped at +9.8s, 7.8s into its run (which ended at +10.0s): this process had 3.0 \
+         GiB, buck2 and everything it ran had 48.0 GiB, memory pressure 72%; 5 commands were \
+         running and 2 held",
+        "started again 20.2s later (at +30.0s)",
+    ];
+    h.get_by_label("Memory hold");
+    for said in decided {
+        h.get_by_label_contains(said);
+    }
+    // The row is in the window, not below what the window shows: a label that is out of
+    // view is found by its words all the same.
+    h.get_by_label("Memory hold").scroll_to_me();
+    h.run();
+    let window = h
+        .ctx
+        .memory(|memory| memory.area_rect(egui::Id::new(("popup", "detail"))))
+        .expect("the detail's window");
+    for said in ["Memory hold", decided[0], decided[1]] {
+        let at = h.get_by_label_contains(said).rect();
+        assert!(
+            window.contains_rect(at),
+            "{said}: {at:?} is not in {window:?}"
+        );
+    }
+    snapshot(&mut h, "memory_holds_detail");
+
+    click_disclosure(&mut h, "Stages");
+    h.get_by_label_contains("held back by buck2 (memory pressure) 20.00s");
+    h.get_by_label_contains("a run that buck2 stopped and discarded 8.00s");
+    click_disclosure(&mut h, "Stages");
+    click_disclosure(&mut h, "Chronological activity");
+    h.get_by_label("Recorded client-clock activity");
+    // each observation is named on the chart and in the list under it, with its whole name
+    for observed in ["held for memory (stopped)", "discarded run"] {
+        let named = h.query_all_by_label(observed).count();
+        assert!(named >= 1, "{observed}");
+    }
+    h.get_by_label("Discarded");
+    h.get_by_label_contains("hatching means canceled or discarded, not idle");
+    h.get_by_label("Recorded client-clock activity")
+        .scroll_to_me();
+    h.run();
+    snapshot(&mut h, "memory_holds_chronology");
+}
+
+/// A command that built nothing and ran tests has a timeline, with its tests on it. A test
+/// is found by name, selected by name, pointed at and pressed as an action is, and its
+/// detail says what only a test has.
+#[test]
+fn a_test_command_that_built_nothing_has_a_timeline_of_its_tests() {
+    use retrace::types::F_NOT_RECIPE;
+    use retrace::types::F_TEST;
+
+    let tests_only = retrace::ingest::testlog::TestCommand::default();
+    let (mut app, _scratch) = ready_over_a_test_command(tests_only);
+    assert_eq!(app.command_view.actions, None);
+    // from the start of the listing, 10 s in, to the end of the last process, 80 s in
+    let (first, last) = app.command_view.tests.expect("the command ran tests");
+    assert_eq!(last - first, 70_000_000);
+    assert!(app.command_view.has_timeline());
+    assert_eq!(app.tr.span, 70_000_000);
+    assert!(app.summary.starts_with("0 actions | "), "{}", app.summary);
+
+    // the find box finds tests by their names
+    app.filter = "ALPHA_TEST (test: alpha".to_owned();
+    app.apply_filter();
+    let found: Vec<&str> = app
+        .match_list
+        .iter()
+        .map(|&act| app.tr.names[app.tr.acts[act].name as usize].as_str())
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "alpha_test (test: Alpha.fails)",
+            "alpha_test (test: Alpha.fails) ~2"
+        ]
+    );
+    app.filter.clear();
+    app.apply_filter();
+
+    let (mut h, driver) = driven(app);
+    // the timeline is drawn, not the command's profile in its place
+    assert!(
+        h.query_by_label("Command profile is shown in the main window")
+            .is_none()
+    );
+
+    // the pointer over the bar of the bundle says which test it is
+    let bundle = test_named(h.state(), "alpha_test (test: 3 cases)");
+    assert_eq!(h.state().tr.acts[bundle].flags, F_NOT_RECIPE | F_TEST);
+    let at = middle_of_bar(h.state(), bundle);
+    done(&mut h, &driver, hover(place(at[0], at[1])));
+    h.get_by_label_contains("alpha_test (test: 3 cases)");
+    // and a press on it selects it and opens its detail
+    done(&mut h, &driver, press_on(place(at[0], at[1])));
+    assert_eq!(h.state().selected, Some(bundle));
+    settle(&mut h);
+    for row in ["Test target", "Test cases", "Test time", "CPU instructions"] {
+        h.get_by_label(row);
+    }
+    h.get_by_label("cell//demo:alpha_test");
+    h.get_by_label_contains("3 test cases: 1 passed, 1 skipped, 1 with no result");
+
+    // a program selects a test by its name
+    let listing = test_named(h.state(), "alpha_test (test listing)");
+    let reply = done(&mut h, &driver, select("test listing"));
+    assert!(reply.went_through(), "{reply:?}");
+    assert_eq!(h.state().selected, Some(listing));
+    settle(&mut h);
+    h.get_by_label("Test target");
+    assert!(
+        h.query_by_label("Test cases").is_none(),
+        "a listing ran no test case"
+    );
+    h.state_mut().detail = None;
+    h.state_mut().clear_selection();
+    h.run();
+
+    // A step of the critical path that Buck reported opens the test whose span it names.
+    // The step of `beta_test` names no span: it opens nothing, though a process of that
+    // target is on the timeline.
+    done(&mut h, &driver, press("Critical path"));
+    assert!(h.state().panels.reported_cp);
+    click(&mut h, "test listing");
+    settle(&mut h);
+    assert_eq!(h.state().selected, Some(listing));
+    click(&mut h, "cell//demo:beta_test");
+    settle(&mut h);
+    assert_eq!(h.state().selected, Some(listing));
 }

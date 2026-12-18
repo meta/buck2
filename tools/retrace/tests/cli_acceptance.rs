@@ -1972,6 +1972,398 @@ fn build_printed(o: &Output, places: &[String]) -> (Option<i32>, String, String)
     (o.status.code(), plain(out), plain(stderr(o)))
 }
 
+/// The `buck2 test` command of the fixtures that built two actions before it ran its tests.
+const BUILT_AND_TESTED: retrace::ingest::testlog::TestCommand =
+    retrace::ingest::testlog::TestCommand {
+        actions: true,
+        torn: false,
+    };
+
+/// A query that waited for another command and ran no action has the report of a command, and
+/// its trace says how many rows the command's own steps have. An install has them beside its
+/// actions, and what is said of its actions is what is said with no step.
+#[test]
+fn the_steps_of_a_command_are_counted_in_the_json_and_are_no_actions() {
+    use retrace::ingest::testlog;
+    use serde_json::json;
+    let d = tempfile::tempdir().unwrap();
+    let out_flag = format!("--out={}", d.path().join("converted").display());
+    let printed = |log: &str, mode: &[&str]| {
+        let mut args = vec![log, out_flag.as_str()];
+        args.extend_from_slice(mode);
+        run_apart(d.path(), &args).exited(0)
+    };
+    let row_of = |stats: &str, key: &str| {
+        stats
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix("  "))
+            .map(|said| said.trim_start().to_owned())
+    };
+
+    let waited = d.path().join("waited");
+    std::fs::create_dir(&waited).unwrap();
+    let log = testlog::command_steps_log(&waited, testlog::CommandSteps::Waited)
+        .display()
+        .to_string();
+    let json = printed(&log, &["--json=overview", "--compact"]).json();
+    let trace = &json["trace"];
+    // the wait and the build of the query's universe
+    assert_eq!(trace["steps"], json!({"rows": 2, "left_out": 0}));
+    assert_eq!(
+        (&trace["actions"], &trace["span_us"], &trace["failed"]),
+        (&json!(0), &json!(0), &json!(0))
+    );
+    let stats = stdout(&printed(&log, &["--stats"]));
+    assert_eq!(
+        row_of(&stats, "Command"),
+        Some("cquery".to_owned()),
+        "{stats}"
+    );
+    assert_eq!(
+        row_of(&stats, "Command span"),
+        Some("240.00s".to_owned()),
+        "{stats}"
+    );
+    assert!(
+        stats.contains("\nAction analyses    not applicable: "),
+        "{stats}"
+    );
+    // every step has its row: the report has nothing to say of rows that are left out
+    assert_eq!(row_of(&stats, "Command steps"), None, "{stats}");
+    let summary = stdout(&printed(&log, &["--summary"]));
+    assert!(
+        summary.contains(": 0 actions (0 cache hits, 0 failed) | span 0.0s | 0 lanes | run "),
+        "{summary}"
+    );
+
+    let installed = d.path().join("installed");
+    std::fs::create_dir(&installed).unwrap();
+    let log = testlog::command_steps_log(&installed, testlog::CommandSteps::Installed)
+        .display()
+        .to_string();
+    let json = printed(&log, &["--json=overview", "--compact"]).json();
+    let trace = &json["trace"];
+    assert_eq!(trace["steps"], json!({"rows": 5, "left_out": 0}));
+    // the two actions, from the start of the first to the end of the second
+    assert_eq!(
+        (&trace["actions"], &trace["span_us"]),
+        (&json!(2), &json!(9_000_000))
+    );
+    let stats = stdout(&printed(&log, &["--stats"]));
+    assert_eq!(
+        row_of(&stats, "Actions run"),
+        Some("2 actions (one buck2 daemon)".to_owned()),
+        "{stats}"
+    );
+    assert_eq!(row_of(&stats, "Command steps"), None, "{stats}");
+    let summary = stdout(&printed(&log, &["--summary"]));
+    assert!(
+        summary.contains(": 2 actions (0 cache hits, 0 failed) | span 9.0s | 1 lanes | run "),
+        "{summary}"
+    );
+}
+
+/// What buck2's memory-pressure scheduler did to the commands of a build is in the report,
+/// the summary and the JSON: see `testlog::memory_pressure_log` for what the log has. A log
+/// with no event of the scheduler has none of it.
+#[test]
+fn what_the_memory_pressure_scheduler_did_is_in_the_stats_the_summary_and_the_json() {
+    use retrace::ingest::testlog;
+    use serde_json::json;
+    const S: i64 = 1_000_000;
+    const GIB: u64 = 1 << 30;
+    let d = tempfile::tempdir().unwrap();
+    let log = testlog::memory_pressure_log(d.path()).display().to_string();
+    let out_flag = format!("--out={}", d.path().join("converted").display());
+    let printed = |log: &str, mode: &[&str]| {
+        let mut args = vec![log, out_flag.as_str()];
+        args.extend_from_slice(mode);
+        run_apart(d.path(), &args).exited(0)
+    };
+    let row_of = |stats: &str, key: &str| {
+        stats
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix("  "))
+            .map(|said| said.trim_start().to_owned())
+    };
+    let did = "buck2 held back 1 command before it started, stopped 1 that was running, to \
+               start it again, and froze 1 for 12.0s (memory pressure)";
+    let held = format!(
+        "{did}. They were held for 40.2s in all; 8.0s of running was discarded. 2 more \
+         decisions are about commands that this log has no row for: another command of the \
+         same daemon, or one with no recorded end. 1 more decision names a command that \
+         several rows ran at that time, and was given to none. 1 decision has no \
+         counterpart in the log, and made no hold. 1 event was of another command, and was \
+         not read. 1 event was of a kind that is not known here. The most memory charged to \
+         buck2 and what it ran was 48.0 GiB, of which 12.0 GiB was file cache that the \
+         kernel can drop (the highest of 13 readings)."
+    );
+
+    let stats = stdout(&printed(&log, &["--stats"]));
+    assert_eq!(
+        row_of(&stats, "Memory holds"),
+        Some(held.clone()),
+        "{stats}"
+    );
+    // after what the report says of the tests
+    let keys: Vec<&str> = stats
+        .lines()
+        .filter_map(|line| line.split_once("  ").map(|(key, _)| key))
+        .collect();
+    let at = keys.iter().position(|key| *key == "Tests").unwrap();
+    assert_eq!(keys[at + 1], "Memory holds", "{stats}");
+
+    let summary = stdout(&printed(&log, &["--summary"]));
+    let lines: Vec<&str> = summary
+        .lines()
+        .map(|line| line.split_once(".retrace: ").map_or(line, |(_, said)| said))
+        .collect();
+    assert!(
+        lines.contains(&format!("{did} | held 40.2s | 8.0s of running discarded").as_str()),
+        "{summary}"
+    );
+
+    let json = printed(&log, &["--json=overview", "--compact"]).json();
+    assert_eq!(
+        json["trace"]["guard"],
+        json!({
+            "version": 1, "readings": 3, "decisions": 9, "unmatched": 3, "ambiguous": 1,
+            "unpaired": 1, "other_command": 1, "unknown": 1, "delayed_start": 1, "stopped": 1,
+            "frozen": 1, "actions": 2, "tests": 1, "held_us": 40 * S + S / 5,
+            "frozen_us": 12 * S, "discarded_us": 8 * S, "peak_memory": 48 * GIB,
+            "peak_memory_cache": 12 * GIB, "peak_memory_of": 13,
+        })
+    );
+    let rows = json["overview"]["data"].as_array().unwrap();
+    let said = rows.iter().find(|row| row["key"] == "Memory holds");
+    assert_eq!(said.map(|row| &row["value"]), Some(&json!(held)));
+
+    // the detail of the action that was held back before it started
+    let detail = printed(
+        &log,
+        &[
+            "--json=action-detail",
+            "--action=t1 (cxx_compile)",
+            "--compact",
+        ],
+    )
+    .json();
+    let data = &detail["action_detail"]["data"];
+    let rows = data["rows"].as_array().unwrap();
+    let said = rows.iter().find(|row| row["key"] == "Memory hold");
+    assert_eq!(
+        said.map(|row| &row["value"]),
+        Some(&json!("held for 8.0s before it started (until +10.0s)"))
+    );
+    let lines = data["stage_lines"].as_array().unwrap();
+    let hold = lines.iter().find(|line| line["stage"] == "memory_hold_us");
+    assert_eq!(
+        hold.map(|line| &line["provenance"]),
+        Some(&json!(
+            "from the recorded decisions of buck2's memory-pressure scheduler"
+        ))
+    );
+    let spans = data["activity"]["spans"].as_array().unwrap();
+    let held_span = json!({
+        "name": "Guard.DelayedStart", "label": "held for memory (before start)",
+        "lane": "Held by buck2", "start_offset_us": 2 * S, "end_offset_us": 10 * S,
+        "cancelled": false,
+    });
+    assert!(spans.contains(&held_span), "{spans:?}");
+    // the hold is time that is accounted for: all that is left is the last second
+    assert_eq!(data["activity"]["uncovered_us"], S);
+
+    // A log with no event of the scheduler does not say that nothing was held: there is no
+    // row, no line and no key.
+    let silent = d.path().join("silent");
+    std::fs::create_dir(&silent).unwrap();
+    let log = testlog::test_command_log(&silent, BUILT_AND_TESTED)
+        .display()
+        .to_string();
+    let stats = stdout(&printed(&log, &["--stats"]));
+    assert_eq!(row_of(&stats, "Memory holds"), None, "{stats}");
+    assert!(row_of(&stats, "Tests").is_some(), "{stats}");
+    let summary = stdout(&printed(&log, &["--summary"]));
+    assert!(!summary.contains("buck2 held"), "{summary}");
+    let json = printed(&log, &["--json=overview", "--compact"]).json();
+    assert!(json["trace"]["guard"].is_null());
+    assert!(json["trace"]["tests"].is_object());
+}
+
+/// What a `buck2 test` command's tests were is in the report, the summary and the JSON, and
+/// what those say of its actions is what they say with no test.
+#[test]
+fn the_tests_of_a_test_command_are_in_the_stats_the_summary_and_the_json() {
+    use retrace::ingest::testlog;
+    use serde_json::json;
+    let d = tempfile::tempdir().unwrap();
+    let log = testlog::test_command_log(d.path(), BUILT_AND_TESTED)
+        .display()
+        .to_string();
+    let out_flag = format!("--out={}", d.path().join("converted").display());
+    let printed = |mode: &[&str]| {
+        let mut args = vec![log.as_str(), out_flag.as_str()];
+        args.extend_from_slice(mode);
+        run_apart(d.path(), &args).exited(0)
+    };
+    let ran = "4 test processes ran 6 test cases (3 passed, 1 failed, 1 skipped, 1 with no \
+               result); 1 test listing";
+    let tests = format!(
+        "{ran}. Processes ran from +35.0s to +79.0s, up to 3 at once. They took 46.0s \
+         together; the test cases themselves took 25.0s as the test framework reports them. \
+         1 more test result (omitted) matched no test process. 2 results (1 passed, 1 \
+         listing succeeded) are of a whole process or listing, not of a test case, and are \
+         not counted here."
+    );
+    let total = "100.00s  (first-to-last action: 4.00s; first test listing to last test process: \
+                 70.0s; remaining time is outside both)";
+
+    let stats = stdout(&printed(&["--stats"]));
+    let row = |key: &str| {
+        stats
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix("  "))
+            .map(str::trim_start)
+            .unwrap_or_else(|| panic!("--stats has no row {key}: {stats}"))
+    };
+    assert_eq!(row("Tests"), tests);
+    assert_eq!(row("Test session"), "https://example.com/tests/7");
+    assert_eq!(row("Total time"), total);
+    assert_eq!(row("Actions run"), "2 actions (one buck2 daemon)");
+    assert!(
+        row("Result").ends_with("; 1 failed test case(s)"),
+        "{stats}"
+    );
+
+    let summary = stdout(&printed(&["--summary"]));
+    let lines: Vec<&str> = summary
+        .lines()
+        .map(|line| line.split_once(".retrace: ").map_or(line, |(_, said)| said))
+        .collect();
+    assert_eq!(
+        lines[0],
+        format!(
+            "2 actions (1 cache hits, 0 failed) | span 4.0s | 2 lanes | run {}",
+            testlog::RUN_ID
+        )
+    );
+    assert_eq!(
+        lines.get(1).copied(),
+        Some(format!("{ran} | first test listing to last test process 70.0s").as_str())
+    );
+
+    let json = printed(&["--json=overview", "--compact"]).json();
+    let trace = &json["trace"];
+    assert_eq!(
+        (&trace["actions"], &trace["cache_hits"], &trace["failed"]),
+        (&json!(2), &json!(1), &json!(0))
+    );
+    assert_eq!(trace["span_us"], 4_000_000);
+    let t0 = trace["t0_abs_us"].as_i64().unwrap();
+    assert_eq!(
+        trace["tests"],
+        json!({
+            "processes": 4, "listings": 1, "cases": 6,
+            "statuses": {"fail": 1, "pass": 3, "skip": 1},
+            "case_us": 25_000_000, "unattributed": 1, "whole": 2,
+            "whole_statuses": {"listing_success": 1, "pass": 1},
+            "unattributed_statuses": {"omitted": 1},
+            "start_us": t0 + 10_000_000, "end_us": t0 + 80_000_000,
+            "process_start_us": t0 + 30_000_000, "process_end_us": t0 + 80_000_000,
+            "ran_start_us": t0 + 35_000_000, "ran_end_us": t0 + 79_000_000,
+            "at_once": 3, "process_us": 46_000_000,
+            "session": "https://example.com/tests/7", "session_id": "7", "exit": 32,
+        })
+    );
+    let rows = json["overview"]["data"].as_array().unwrap();
+    let value = |key: &str| {
+        rows.iter()
+            .find(|row| row["key"] == key)
+            .and_then(|row| row["value"].as_str())
+    };
+    assert_eq!(value("Tests"), Some(tests.as_str()));
+    assert_eq!(value("Total time"), Some(total));
+
+    // A command that ran tests and built nothing has no action to report on: its report
+    // is of the command, and says what its tests were.
+    let tests_only = d.path().join("tests-only");
+    std::fs::create_dir(&tests_only).unwrap();
+    let log = testlog::test_command_log(&tests_only, testlog::TestCommand::default())
+        .display()
+        .to_string();
+    let stats = stdout(&run_apart(&tests_only, &[&log, &out_flag, "--stats"]).exited(0));
+    assert!(
+        stats.contains(&format!(
+            "\nTests              {ran}. Processes ran from +35.0s "
+        )),
+        "{stats}"
+    );
+    assert!(
+        stats.contains("\nAction analyses    not applicable: "),
+        "{stats}"
+    );
+    // The report of a command has rows of its own, and none of the rows that the overview
+    // of a command with actions has for its time and its result: `docs/contract.md` says so.
+    let has = |key: &str| {
+        stats
+            .lines()
+            .any(|line| line.starts_with(&format!("{key}  ")))
+    };
+    for key in [
+        "Command ID",
+        "Invocation",
+        "Outcome",
+        "Command span",
+        "Tests",
+        "Test session",
+    ] {
+        assert!(has(key), "{key}: {stats}");
+    }
+    for key in ["Total time", "Result", "Actions run", "Action wall sum"] {
+        assert!(!has(key), "{key}: {stats}");
+    }
+    let json = run_apart(&tests_only, &[&log, &out_flag, "--json=overview"]).json();
+    assert_eq!(json["trace"]["actions"], 0);
+    assert_eq!(json["trace"]["tests"]["processes"], 4);
+    let keys: Vec<&str> = json["overview"]["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["key"].as_str())
+        .collect();
+    assert!(
+        keys.contains(&"Tests") && keys.contains(&"Command span"),
+        "{keys:?}"
+    );
+    assert!(
+        !keys.contains(&"Total time") && !keys.contains(&"Result"),
+        "{keys:?}"
+    );
+
+    // a command that ran no test says nothing of tests
+    let plain = d.path().join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    let log = testlog::demo_log(&plain, Some(1), true, true)
+        .display()
+        .to_string();
+    let stats = stdout(&run_apart(&plain, &[&log, &out_flag, "--stats"]).exited(0));
+    assert!(
+        !stats.contains("\nTests ") && !stats.contains("test case"),
+        "{stats}"
+    );
+    assert!(
+        stats.contains("; remaining time is outside that action window)"),
+        "{stats}"
+    );
+    let summary = stdout(&run_apart(&plain, &[&log, &out_flag, "--summary"]).exited(0));
+    assert!(
+        !summary.contains("test process") && !summary.contains("test listing"),
+        "{summary}"
+    );
+    let json = run_apart(&plain, &[&log, &out_flag, "--json=overview"]).json();
+    assert!(json["trace"].get("tests").is_none());
+}
+
 #[test]
 fn no_cache_prints_what_the_converted_files_print_and_writes_nothing() {
     use retrace::ingest::testlog;
@@ -1982,7 +2374,8 @@ fn no_cache_prints_what_the_converted_files_print_and_writes_nothing() {
         room
     };
     // a plain build, one of cache hits, one whose log is torn, one with no graph recorded,
-    // and a command that ran no action, with its phases and without
+    // a command that ran no action, with its phases and without, and a command that ran
+    // tests, after it built and with nothing to build
     let logs = [
         testlog::demo_log(&room("plain"), Some(1), true, true),
         testlog::cache_hit_log(&room("cache-hits")),
@@ -1990,6 +2383,8 @@ fn no_cache_prints_what_the_converted_files_print_and_writes_nothing() {
         testlog::demo_log(&room("no-graph"), None, false, true),
         testlog::command_only_log(&room("command"), testlog::CommandOnlyResult::Success, true),
         testlog::command_only_log(&room("failed"), testlog::CommandOnlyResult::Error, false),
+        testlog::test_command_log(&room("tests"), BUILT_AND_TESTED),
+        testlog::test_command_log(&room("tests-only"), testlog::TestCommand::default()),
     ];
     for log in &logs {
         let room = log.parent().unwrap();
@@ -2111,12 +2506,17 @@ fn a_log_prints_the_same_the_first_time_it_is_opened_and_every_time_after() {
         std::fs::create_dir_all(&room).unwrap();
         room
     };
-    // A plain build, one of more actions than a thread makes rows of at a time, and one
-    // whose log is torn: its conversion is not kept, so it is converted each time.
+    // A plain build, one of more actions than a thread makes rows of at a time, one
+    // whose log is torn: its conversion is not kept, so it is converted each time. And a
+    // command that built and then ran tests.
     let logs = [
         (testlog::demo_log(&room("plain"), Some(1), true, true), true),
         (testlog::many_actions_log(&room("many")), true),
         (testlog::torn_log_with_start_stamp(&room("torn"), 1), false),
+        (
+            testlog::test_command_log(&room("tests"), BUILT_AND_TESTED),
+            true,
+        ),
     ];
     for (log, kept) in &logs {
         let room = log.parent().unwrap();

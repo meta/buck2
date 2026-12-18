@@ -847,6 +847,42 @@ mod tests {
                 "command_profile_log",
                 vec![testlog::command_profile_log(&room())],
             ),
+            (
+                "test_command_log_without",
+                vec![testlog::test_command_log_without(
+                    &room(),
+                    testlog::TestCommand::default(),
+                    testlog::Without {
+                        reported_path: true,
+                        reports: true,
+                    },
+                )],
+            ),
+            (
+                "test_command_log",
+                vec![
+                    testlog::test_command_log(&room(), testlog::TestCommand::default()),
+                    testlog::test_command_log(
+                        &room(),
+                        testlog::TestCommand {
+                            actions: true,
+                            torn: true,
+                        },
+                    ),
+                ],
+            ),
+            (
+                "memory_pressure_log",
+                vec![testlog::memory_pressure_log(&room())],
+            ),
+            (
+                "command_steps_log",
+                vec![
+                    testlog::command_steps_log(&room(), testlog::CommandSteps::Waited),
+                    testlog::command_steps_log(&room(), testlog::CommandSteps::Installed),
+                    testlog::command_steps_log(&room(), testlog::CommandSteps::SetUp),
+                ],
+            ),
         ]
     }
 

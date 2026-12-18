@@ -392,7 +392,7 @@ pub fn menu(ui: &mut egui::Ui, app: Option<&mut Ready>) {
         }
         if ui
             .add_enabled(
-                app.command_view.actions.is_some(),
+                app.command_view.has_timeline(),
                 egui::Button::new(panels::GLOSSARY.title),
             )
             .clicked()

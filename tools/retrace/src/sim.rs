@@ -445,7 +445,7 @@ pub fn standard_whatifs_cancellable(
         if let Some(value) = stage.and_then(|s| s.queue_us) {
             queue_values.push(value);
         }
-        let scenario_fields: [&[u16]; 5] = [
+        let scenario_fields: [&[u32]; 5] = [
             &[Stages::MATERIALIZE],
             &[Stages::INPUT_UPLOAD],
             &[Stages::UPLOAD, Stages::RESULT_WAIT, Stages::DOWNLOAD],

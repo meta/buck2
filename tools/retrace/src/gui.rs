@@ -63,6 +63,7 @@ use crate::types::CLASS_NAMES;
 use crate::types::F_CACHE_HIT;
 use crate::types::F_FAILED;
 use crate::types::F_NOT_RECIPE;
+use crate::types::F_TEST;
 use crate::types::Trace;
 
 /// Dropping a request cancels its work without joining on the UI thread.
@@ -878,10 +879,12 @@ pub struct Ready {
     pub minimap: Option<egui::TextureHandle>,
     pub conc: Vec<u32>,
     pub conc_max: u32,
+    /// The stretch of the timeline that [`Self::conc`] is spread over.
+    pub conc_window: (i64, i64),
     /// act index -> its stage array (None = record has no stages)
     pub stage_cache: HashMap<usize, Option<[i64; crate::detail::STAGE_N]>>,
     /// Compact positioned coverage; stage counters never acquire timestamps.
-    pub activity_cache: HashMap<usize, Vec<(i64, i64, bool)>>,
+    pub activity_cache: HashMap<usize, Vec<(i64, i64, crate::activity::Stretch)>>,
     pub activity_state: Vec<u8>,
     pub activity_cache_intervals: usize,
     /// per act, the recorded `stages.cache_query_us`: `None` when the
@@ -1060,7 +1063,10 @@ impl Ready {
         let nhits = tr
             .acts
             .iter()
-            .filter(|a| a.flags & F_CACHE_HIT != 0 && tr.action_in_run(a, run_id.as_deref()))
+            .filter(|a| {
+                a.flags & (F_CACHE_HIT | F_TEST) == F_CACHE_HIT
+                    && tr.action_in_run(a, run_id.as_deref())
+            })
             .count() as i64;
         let restored: f64 = tr
             .acts
@@ -1094,7 +1100,9 @@ impl Ready {
             .acts
             .iter()
             .enumerate()
-            .filter(|(_, a)| a.flags & F_FAILED != 0 && tr.action_in_run(a, run_id.as_deref()))
+            .filter(|(_, a)| {
+                a.flags & (F_FAILED | F_TEST) == F_FAILED && tr.action_in_run(a, run_id.as_deref())
+            })
             .map(|(i, _)| i)
             .collect();
         Ready {
@@ -1129,6 +1137,7 @@ impl Ready {
             minimap: None,
             conc: Vec::new(),
             conc_max: 1,
+            conc_window: (0, 0),
             stage_cache: HashMap::new(),
             activity_cache: HashMap::new(),
             activity_state: vec![0; n_acts],
@@ -1346,7 +1355,7 @@ impl Ready {
         let mut flags = vec![false; self.tr.acts.len()];
         let mut list = Vec::new();
         for (i, a) in self.tr.acts.iter().enumerate() {
-            if a.flags & F_NOT_RECIPE != 0 || !self.tr.action_in_run(a, self.run_id.as_deref()) {
+            if a.is_bookkeeping() || !self.tr.action_in_run(a, self.run_id.as_deref()) {
                 continue;
             }
             let name = &self.tr.names[a.name as usize];
@@ -1957,7 +1966,7 @@ impl App {
         guess: bool,
     ) -> State {
         match loaded.and_then(|tr| Ready::from_loaded(tr, run_sel.as_deref())) {
-            Ok(ready) if guess && ready.command_view.actions.is_none() => {
+            Ok(ready) if guess && !ready.command_view.has_timeline() => {
                 // a guessed command comes from one log, so its trace holds that one command
                 let command_id = match ready.tr.runs.as_slice() {
                     [run] if !run.run.is_empty() => Some(run.run.clone()),
@@ -2412,7 +2421,7 @@ fn show_find(app: &mut Ready, ctx: &egui::Context) {
 pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     open::poll(app);
     open::error_window(app, &root.ctx().clone());
-    if app.command_view.actions.is_some() {
+    if app.command_view.has_timeline() {
         show_find(app, &root.ctx().clone());
     }
     {
@@ -2565,13 +2574,14 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
             });
     }
 
-    if app.command_view.actions.is_some() && app.minimap.is_none() {
+    if app.command_view.has_timeline() && app.minimap.is_none() {
         canvas::build_minimap(app, ctx);
     }
-    if app.command_view.actions.is_some() && app.conc.is_empty() {
+    if app.command_view.has_timeline() && app.conc.is_empty() {
         let (c, m) = canvas::build_concurrency(&app.tr);
         app.conc = c;
         app.conc_max = m;
+        app.conc_window = canvas::actions_window(&app.tr);
     }
 
     menu_bar(app, root, ctx);
@@ -2590,7 +2600,7 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
             chooser.take_up(ctx, &applied);
         }
     }
-    if app.command_view.actions.is_none() {
+    if !app.command_view.has_timeline() {
         panels::show_panels(app, ctx);
         command_ui::show_inline(app, root);
         return;
@@ -2636,6 +2646,21 @@ fn show_toast(app: &mut Ready, ctx: &egui::Context) {
     }
 }
 
+/// Whether the command is offered a critical path: it ran actions, or it has a timeline and
+/// its log has the path that buck2 reports.
+fn offers_critical_path(app: &Ready) -> bool {
+    app.command_view.actions.is_some()
+        || (app.command_view.has_timeline() && reported_path::available(app))
+}
+
+/// The critical path's button for a command that is offered none: disabled, saying why.
+fn no_critical_path_button(ui: &mut egui::Ui, label: &str) {
+    ui.add_enabled(false, egui::Button::new(label))
+        .on_disabled_hover_text(
+            "Not applicable: no completed actions are attributed to this command.",
+        );
+}
+
 /// A button that opens the critical path: the walker over the recorded dependency graph when the
 /// command has one, otherwise the path buck2 reported in its log. Disabled, saying why, when the
 /// command has neither. Returns whether it was clicked.
@@ -2675,30 +2700,41 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.menu_button("Open", |ui| open::menu(app, ui));
             ui.menu_button("Analysis", |ui| {
-                if app.command_view.actions.is_none() {
+                let timeline = app.command_view.has_timeline();
+                let actions = app.command_view.actions.is_some();
+                // the path that buck2 reports has the steps of a command's tests too
+                let path = offers_critical_path(app);
+                if timeline {
+                    if ui.button("Build Overview").clicked() {
+                        panels::OVERVIEW.open(app, ctx);
+                        app.ensure_analysis();
+                        ui.close();
+                    }
+                } else {
                     ui.label("Command profile is shown in the main window");
-                    ui.add_enabled(false, egui::Button::new("Critical Path"))
-                        .on_disabled_hover_text(
-                            "Not applicable: no completed actions are attributed to this command.",
-                        );
+                }
+                if path && critical_path_button(app, ui, ctx, "Critical Path") {
+                    ui.close();
+                }
+                if timeline && ui.button("Build Timeline").clicked() {
+                    app.panels.command = true;
+                    popup_raise(ctx, "Build timeline");
+                    ui.close();
+                }
+                if !actions {
+                    // What is worked out from the actions of a command is not offered for one
+                    // that ran none, whether or not it ran tests.
+                    if timeline {
+                        ui.separator();
+                    }
+                    if !path {
+                        no_critical_path_button(ui, "Critical Path");
+                    }
                     ui.add_enabled(false, egui::Button::new("Simulation"))
                         .on_disabled_hover_text(
                             "Simulation requires a recorded action dependency graph.",
                         );
                     return;
-                }
-                if ui.button("Build Overview").clicked() {
-                    panels::OVERVIEW.open(app, ctx);
-                    app.ensure_analysis();
-                    ui.close();
-                }
-                if critical_path_button(app, ui, ctx, "Critical Path") {
-                    ui.close();
-                }
-                if ui.button("Build Timeline").clicked() {
-                    app.panels.command = true;
-                    popup_raise(ctx, "Build timeline");
-                    ui.close();
                 }
                 ui.separator();
                 for panel in panels::ANALYSES {
@@ -2805,7 +2841,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 } else {
                     "Ctrl+F"
                 };
-                let timeline = app.command_view.actions.is_some();
+                let timeline = app.command_view.has_timeline();
                 // A key beside an item is in the ink of the item's name: the fainter ink that
                 // a menu gives it by default is hard to read.
                 let ink = ui.visuals().widgets.inactive.text_color();
@@ -2868,7 +2904,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 ui.separator();
                 prefs_ui::menu_item(ui);
             });
-            if app.command_view.actions.is_none() {
+            if !app.command_view.has_timeline() {
                 ui.menu_button("Help", |ui| help_menu::menu(ui, Some(app)));
                 ui.label("Command profile · no attributed completed actions");
                 if let Some(warning) = &app.graph_warning {
@@ -2880,7 +2916,11 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 help_menu::bar_end(ui);
                 return;
             }
-            critical_path_button(app, ui, ctx, "Critical path");
+            if offers_critical_path(app) {
+                critical_path_button(app, ui, ctx, "Critical path");
+            } else {
+                no_critical_path_button(ui, "Critical path");
+            }
             if ui
                 .button("Build timeline")
                 .on_hover_text("Startup, analysis, actions and installation on one recorded clock")
@@ -3538,6 +3578,7 @@ mod tests {
     fn a_guessed_command_that_ran_no_actions_gives_way_to_the_command_list() {
         let opts = parse::LoadOpts::default();
         let load = |name: &str| loaded_fixture(&crate::testdata(name));
+        let load_at = |path: &std::path::Path| loaded_fixture(path.to_str().unwrap());
         let mut app = App::initial(None, None, &opts, None, false);
 
         app.state = app.finish_load(load("command-only-trace.json"), None, None, true);
@@ -3568,6 +3609,30 @@ mod tests {
         assert!(
             matches!(&app.state, State::Ready(r) if r.command_view.actions.is_some()),
             "a guessed command with actions should open as before"
+        );
+
+        // What the command itself did makes no timeline: a command that waited for another
+        // and ran no action and no test gives way too.
+        let (path, _scratch) = crate::scratch_path("steps-alone.json");
+        let waited = "[\n{\"ph\":\"X\",\"cat\":\"command\",\
+                      \"name\":\"waited for another command\",\"ts\":0,\"dur\":5000000},\n";
+        std::fs::write(&path, waited).unwrap();
+        app.state = app.finish_load(load_at(&path), None, None, true);
+        assert!(
+            matches!(
+                &app.state,
+                State::Empty(Some(open::Notice::NothingToShow { .. }))
+            ),
+            "`--last` should not open on a command with steps of its own alone"
+        );
+        app.state = app.finish_load(load_at(&path), None, None, false);
+        let State::Ready(ready) = &app.state else {
+            panic!("the same command chosen on purpose should open")
+        };
+        assert!(ready.command_view.steps.is_some());
+        assert!(
+            !ready.command_view.has_timeline(),
+            "a command with steps of its own alone should open on its command profile"
         );
     }
 
@@ -4118,6 +4183,32 @@ mod tests {
         .unwrap();
         let tr = parse::parse(path.to_str().unwrap()).unwrap();
         Ready::new(tr, None)
+    }
+
+    #[test]
+    fn a_test_is_not_counted_among_the_actions_that_failed_or_that_a_cache_served() {
+        let row = |cat: &str, name: &str, ts: i64, args: &str| {
+            format!(
+                "{{\"ph\":\"X\",\"cat\":\"{cat}\",\"name\":\"{name}\",\"ts\":{ts},\
+                 \"dur\":10,\"args\":{{{args}}}}},\n"
+            )
+        };
+        // an action that a cache served, a test listing that one served, and a test process
+        // that failed
+        let rows = [
+            row("recipe", "a", 0, "\"cache\":{\"bytes\":5}"),
+            row("test", "t (test listing)", 20, "\"cache\":{\"bytes\":0}"),
+            row("test", "t (test: x)", 40, "\"failed\":true"),
+        ];
+        let (path, _scratch) = crate::scratch_path("tests-and-an-action.json");
+        std::fs::write(&path, format!("[\n{}", rows.concat())).unwrap();
+        let app = Ready::new(parse::parse(path.to_str().unwrap()).unwrap(), None);
+        assert!(app.summary.starts_with("1 actions | "), "{}", app.summary);
+        assert!(app.summary.contains(" | 1 cache hits, "), "{}", app.summary);
+        assert!(app.failed_list.is_empty());
+        // the three are on the timeline
+        assert_eq!(app.tr.acts.len(), 3);
+        assert!(app.command_view.has_timeline());
     }
 
     #[test]

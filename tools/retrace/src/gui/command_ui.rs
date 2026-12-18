@@ -23,6 +23,8 @@ use crate::command_profile::ObservedInterval;
 use crate::config;
 use crate::humanize;
 use crate::types::F_NOT_RECIPE;
+use crate::types::F_STEP;
+use crate::types::F_TEST;
 use crate::types::RunInfo;
 use crate::types::Trace;
 
@@ -43,6 +45,10 @@ pub struct State {
     /// Absolute clock bounds, computed once rather than scanning millions of
     /// actions on every UI frame. Includes only the explicitly selected run.
     pub actions: Option<(i64, i64)>,
+    /// The same bounds of the selected run's tests: its test listings and test processes.
+    pub tests: Option<(i64, i64)>,
+    /// The same bounds of the command's own steps that the timeline draws.
+    pub steps: Option<(i64, i64)>,
     pub unattributed_actions: usize,
 }
 
@@ -53,6 +59,8 @@ impl State {
         }
         let run = run.or_else(|| profile_run(&tr.runs, None).map(|r| r.run.as_str()));
         let mut actions: Option<(i64, i64)> = None;
+        let mut tests: Option<(i64, i64)> = None;
+        let mut steps: Option<(i64, i64)> = None;
         let mut unattributed_actions = 0;
         for a in &tr.acts {
             if a.flags & F_NOT_RECIPE == 0
@@ -61,21 +69,37 @@ impl State {
             {
                 unattributed_actions += 1;
             }
-            if a.flags & F_NOT_RECIPE != 0 || !tr.action_in_run(a, run) {
+            if a.is_bookkeeping() || !tr.action_in_run(a, run) {
                 continue;
             }
             let start = tr.t0_abs.saturating_add(a.ts);
             let end = start.saturating_add(a.dur);
-            actions = Some(match actions {
+            let bounds = if a.flags & F_TEST != 0 {
+                &mut tests
+            } else if a.flags & F_STEP != 0 {
+                &mut steps
+            } else {
+                &mut actions
+            };
+            *bounds = Some(match *bounds {
                 Some((lo, hi)) => (lo.min(start), hi.max(end)),
                 None => (start, end),
             });
         }
         Self {
             actions,
+            tests,
+            steps,
             unattributed_actions,
             ..Self::default()
         }
+    }
+
+    /// Whether the command has a timeline: it ran an action, or a test. A command that ran
+    /// neither is shown as its command profile alone, which draws what the command itself
+    /// did: its own steps are bars beside actions and tests only.
+    pub fn has_timeline(&self) -> bool {
+        self.actions.is_some() || self.tests.is_some()
     }
 }
 
@@ -114,6 +138,11 @@ fn label(kind: &str) -> String {
         "ConnectToInstaller" => "Connect to installer".to_owned(),
         "InstallEventInfo" => "Installer file-ready RPCs".to_owned(),
         "CreateOutputSymlinks" => "Output symlinks".to_owned(),
+        "SetupLocalResources" => "Local resources set-up".to_owned(),
+        "ReleaseLocalResources" => "Local resources release".to_owned(),
+        "BxlExecution" => "BXL script".to_owned(),
+        "BxlEnsureArtifacts" => "BXL ensure artifacts".to_owned(),
+        "CqueryUniverseBuild" => "Query universe build".to_owned(),
         "AnalysisStage" => "Analysis stages".to_owned(),
         "AnalysisResolveQueries" => "Analysis queries".to_owned(),
         "ComputeCriticalPath" => "Compute critical path".to_owned(),
@@ -1330,6 +1359,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_spans_of_tests_of_bxl_and_of_queries_have_words_for_names() {
+        for (kind, words) in [
+            ("SetupLocalResources", "Local resources set-up"),
+            ("ReleaseLocalResources", "Local resources release"),
+            ("BxlExecution", "BXL script"),
+            ("BxlEnsureArtifacts", "BXL ensure artifacts"),
+            ("CqueryUniverseBuild", "Query universe build"),
+            // as they were
+            ("FileWatcher", "File watcher"),
+            ("DiceBlockConcurrentCommand", "Concurrent-command wait"),
+        ] {
+            assert_eq!(label(kind), words);
+        }
+        // a kind with no words of its own keeps its name
+        assert_eq!(label("Some_Kind"), "Some Kind");
+    }
 
     #[test]
     fn geometry_uses_clock_not_summed_path_cost() {

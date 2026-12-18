@@ -258,35 +258,9 @@ pub(super) fn project_end(sid: u64, dur: i64, end: Box<buck2_data::ActionExecuti
     let mut digest = None;
     let n_commands = end.commands.len();
     for (index, command) in end.commands.into_iter().enumerate() {
-        let md = command.details.as_ref().and_then(|d| d.metadata.as_ref());
-        cmds.push(CmdRec {
-            status: status_name(&command),
-            wall_time_us: md.and_then(|m| m.wall_time.as_ref()).map(dur_us),
-            start_us: md.and_then(|m| m.start_time.as_ref()).map(ts_us),
-            client_start_us: md
-                .and_then(|m| m.client_attempt.as_ref())
-                .and_then(|a| a.start_time.as_ref())
-                .map(ts_us),
-            elastic: command
-                .details
-                .as_ref()
-                .and_then(super::scan::re_worker)
-                .is_some_and(|w| w.elastic_capacity),
-        });
+        cmds.push(project_cmd(&command));
         if digest.is_none() {
-            use buck2_data::command_execution_kind::Command;
-            let kind = command
-                .details
-                .as_ref()
-                .and_then(|d| d.command_kind.as_ref());
-            let value = kind.and_then(|kind| match &kind.command {
-                Some(Command::LocalCommand(c)) => Some(&c.action_digest),
-                Some(Command::RemoteCommand(c)) => Some(&c.action_digest),
-                Some(Command::WorkerCommand(c)) => Some(&c.action_digest),
-                Some(Command::OmittedLocalCommand(c)) => Some(&c.action_digest),
-                _ => None,
-            });
-            digest = value.filter(|value| !value.is_empty()).cloned();
+            digest = action_digest(&command);
         }
         if index + 1 == n_commands {
             last = project_last(&command);
@@ -326,7 +300,43 @@ pub(super) fn project_end(sid: u64, dur: i64, end: Box<buck2_data::ActionExecuti
     }
 }
 
-fn project_last(command: &buck2_data::CommandExecution) -> LastCmd {
+/// One command report as the table of an action's attempts has it.
+pub(super) fn project_cmd(command: &buck2_data::CommandExecution) -> CmdRec {
+    let md = command.details.as_ref().and_then(|d| d.metadata.as_ref());
+    CmdRec {
+        status: status_name(command),
+        wall_time_us: md.and_then(|m| m.wall_time.as_ref()).map(dur_us),
+        start_us: md.and_then(|m| m.start_time.as_ref()).map(ts_us),
+        client_start_us: md
+            .and_then(|m| m.client_attempt.as_ref())
+            .and_then(|a| a.start_time.as_ref())
+            .map(ts_us),
+        elastic: command
+            .details
+            .as_ref()
+            .and_then(super::scan::re_worker)
+            .is_some_and(|w| w.elastic_capacity),
+    }
+}
+
+/// The digest of the action that a command report is of, where it names one.
+pub(super) fn action_digest(command: &buck2_data::CommandExecution) -> Option<String> {
+    use buck2_data::command_execution_kind::Command;
+    let kind = command
+        .details
+        .as_ref()
+        .and_then(|d| d.command_kind.as_ref());
+    let value = kind.and_then(|kind| match &kind.command {
+        Some(Command::LocalCommand(c)) => Some(&c.action_digest),
+        Some(Command::RemoteCommand(c)) => Some(&c.action_digest),
+        Some(Command::WorkerCommand(c)) => Some(&c.action_digest),
+        Some(Command::OmittedLocalCommand(c)) => Some(&c.action_digest),
+        _ => None,
+    });
+    value.filter(|value| !value.is_empty()).cloned()
+}
+
+pub(super) fn project_last(command: &buck2_data::CommandExecution) -> LastCmd {
     let mut last = LastCmd::default();
     if let Some(details) = &command.details {
         let md = details.metadata.as_ref();

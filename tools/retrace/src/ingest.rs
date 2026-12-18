@@ -33,12 +33,14 @@ mod cache;
 mod compact;
 mod decode_pool;
 pub mod emit;
+pub(crate) mod guard;
 mod normalized;
 mod profile;
 pub mod scan;
 mod stamp;
 pub mod store;
 pub mod testlog;
+mod testrun;
 pub(crate) mod unwritten;
 
 use std::path::Path;

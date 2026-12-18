@@ -21,6 +21,7 @@ use std::time::Duration;
 use super::Gone;
 use super::Worker;
 use super::driver;
+use crate::detail::Ran;
 use crate::drive::Outside;
 use crate::execution;
 use crate::execution::Command;
@@ -97,6 +98,32 @@ struct Fetched {
 // subprocess. Keep the next popup from starting an overlapping remote job.
 static FETCH_BUSY: AtomicBool = AtomicBool::new(false);
 
+/// What the Command tab says of a test whose process the log has no report of.
+const NO_TEST_REPORT: &str =
+    "The log has no report of this test's command, so its command line is not known.";
+
+/// What the Command tab says of a test whose command ran on another machine: the report of
+/// such a command has the digest of the command, and no command line.
+const TEST_RAN_ELSEWHERE: &str =
+    "This test's command ran on another machine: the log has its digest, not its command line.";
+
+/// What the Command tab says of any other test whose report has the digest of its command
+/// and no command line: one whose result a cache gave, for one.
+const TEST_DIGEST_ONLY: &str =
+    "The log has the digest of this test's command, not its command line.";
+
+/// What the Command tab says of a test that has no command line to show. The command line
+/// of a test is in the report of its process, and nowhere else. `ran` is where the report
+/// says that the command ran, and `digest` whether it has the digest of the command: a
+/// test with no report has neither.
+fn no_command_line_of_a_test(ran: Ran, digest: bool) -> &'static str {
+    match (digest, ran) {
+        (true, Ran::Remote) => TEST_RAN_ELSEWHERE,
+        (true, _) => TEST_DIGEST_ONLY,
+        (false, _) => NO_TEST_REPORT,
+    }
+}
+
 struct FetchPermit;
 
 impl Drop for FetchPermit {
@@ -115,6 +142,10 @@ pub struct ExecutionUi {
     legacy: Option<Command>,
     legacy_digest: Option<String>,
     legacy_use_case: Option<String>,
+    /// For a test: that a trace does not keep what a test printed, and where that is.
+    test_output: Option<String>,
+    /// Where the record says that its command ran.
+    ran: Ran,
     selection: Selection,
     tab: Tab,
     search: [String; 3],
@@ -154,6 +185,20 @@ impl ExecutionUi {
                 .or_else(|| rec.pointer("/args/use_case"))
                 .and_then(|v| v.as_str())
                 .map(str::to_owned),
+            test_output: rec.pointer("/args/test").map(|_| {
+                let run = rec.pointer("/args/run").and_then(|v| v.as_str());
+                let session = tr
+                    .run_named(run)
+                    .and_then(|run| run.tests.as_ref()?.get("session")?.as_str());
+                match session {
+                    Some(session) => format!(
+                        "retrace does not keep what a test printed. The test session has it: \
+                         {session}"
+                    ),
+                    None => "retrace does not keep what a test printed.".to_owned(),
+                }
+            }),
+            ran: Ran::of(&rec["args"]),
             selection,
             tab: Tab::Command,
             search: Default::default(),
@@ -183,6 +228,21 @@ impl ExecutionUi {
             Selection::Legacy => self.legacy.as_ref(),
             Selection::NoReport => None,
         }
+    }
+
+    /// For a test that has no command line to show: what the Command tab says in its place.
+    /// The row of a test is made of the report of its process, so what the row says is what
+    /// the report says.
+    fn test_with_no_command_line(&self) -> Option<&'static str> {
+        self.test_output.as_ref()?;
+        if self
+            .command()
+            .is_some_and(|command| !command.argv.is_empty())
+        {
+            return None;
+        }
+        let digest = self.legacy_digest.is_some();
+        Some(no_command_line_of_a_test(self.ran, digest))
     }
 
     fn output(&self) -> Option<&Output> {
@@ -394,12 +454,18 @@ impl ExecutionUi {
             ui.label(error);
         }
         self.ensure_preview();
-        let has_command = self.command().is_some();
-        if self.tab != Tab::Command || has_command {
+        // a test with no command line has none to show, to copy or to save
+        let no_command_line = self.test_with_no_command_line();
+        let has_command = self.command().is_some() && no_command_line.is_none();
+        let no_line_to_show = no_command_line.is_some() && self.tab == Tab::Command;
+        // the row of a test is made of the report of its process: there is no other source
+        if self.test_output.is_none() && (self.tab != Tab::Command || has_command) {
             ui.weak(self.source());
         }
         if self.tab == Tab::Command {
-            if !has_command {
+            if let Some(why) = no_command_line {
+                ui.label(why);
+            } else if !has_command {
                 ui.label("Command arguments were not recorded, or cannot be associated unambiguously with this report.");
             } else if self
                 .command()
@@ -407,13 +473,16 @@ impl ExecutionUi {
             {
                 ui.label("Recorded command argument list is empty.");
             }
-            ui.weak(
-                "Shell-quoted arguments only; environment and working directory are not applied.",
-            );
+            if no_command_line.is_none() {
+                ui.weak(
+                    "Shell-quoted arguments only; environment and working directory are not applied.",
+                );
+            }
         } else {
-            let message = match self.output() {
-                Some(output) => output_message(self.tab, output.state),
-                None => "No output is attributed to this selection. Select a recorded command report when available.".to_owned(),
+            let message = match (self.output(), &self.test_output) {
+                (Some(output), _) => output_message(self.tab, output.state),
+                (None, Some(kept_elsewhere)) => kept_elsewhere.clone(),
+                (None, None) => "No output is attributed to this selection. Select a recorded command report when available.".to_owned(),
             };
             ui.label(message);
             if let Some(note) = self.output().and_then(|output| output.note.as_deref()) {
@@ -429,7 +498,7 @@ impl ExecutionUi {
             }
         }
         if let Some((key, result)) = &self.preview {
-            if *key == self.key() {
+            if *key == self.key() && !no_line_to_show {
                 match result {
                     Err(error) => {
                         ui.label(format!("Preview unavailable: {error}"));
@@ -441,8 +510,9 @@ impl ExecutionUi {
                 }
             }
         }
-        let can_copy = self.tab == Tab::Command && has_command
-            || self.preview.as_ref().is_some_and(|(_, p)| p.is_ok());
+        let can_copy = !no_line_to_show
+            && (self.tab == Tab::Command && has_command
+                || self.preview.as_ref().is_some_and(|(_, p)| p.is_ok()));
         let truncated = self
             .preview
             .as_ref()
@@ -628,7 +698,8 @@ impl ExecutionUi {
                     | OutputState::ProducerNotice
             ) || output.state == OutputState::Recorded && output.content.is_none()
         });
-        if self.tab == Tab::Command || unavailable {
+        // what a test printed is not in the store that the request reads
+        if self.tab == Tab::Command || (unavailable && self.test_output.is_none()) {
             let request = self.fetch_request();
             let label = if self.tab == Tab::Command {
                 "Fetch command metadata (no inputs)"
@@ -983,6 +1054,30 @@ fn command_context(ui: &mut egui::Ui, command: &Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_with_no_command_line_is_told_what_its_report_says_of_its_command() {
+        // no report of the test's process: neither a digest nor where the command ran
+        assert_eq!(
+            no_command_line_of_a_test(Ran::Unknown, false),
+            NO_TEST_REPORT
+        );
+        // the report of a command that ran on another machine has its digest
+        assert_eq!(
+            no_command_line_of_a_test(Ran::Remote, true),
+            TEST_RAN_ELSEWHERE
+        );
+        // a digest with no command line says nothing of another machine by itself
+        for ran in [Ran::CacheHit, Ran::Local, Ran::Unknown] {
+            let says = no_command_line_of_a_test(ran, true);
+            assert_eq!(says, TEST_DIGEST_ONLY, "{ran:?}");
+        }
+        // with no digest, the log has nothing of the command, wherever it ran
+        for ran in [Ran::Remote, Ran::CacheHit, Ran::Local] {
+            let says = no_command_line_of_a_test(ran, false);
+            assert_eq!(says, NO_TEST_REPORT, "{ran:?}");
+        }
+    }
 
     #[test]
     fn command_preview_matches_copy_quoting_and_preserves_empty_arguments() {

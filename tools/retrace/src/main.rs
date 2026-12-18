@@ -623,6 +623,30 @@ fn main() {
             None => String::new(),
         }
     );
+    let run = tr.run_named(run_id);
+    let tests = run.and_then(|run| analyses::tests_overview(run.tests.as_ref(), run.ts));
+    if let Some(tests) = tests {
+        println!(
+            "{}: {}{}",
+            tr.path,
+            tests.ran,
+            match tests.window {
+                Some((window, us)) => format!(" | {window} {:.1}s", us as f64 / 1e6),
+                None => String::new(),
+            }
+        );
+    }
+    let held = run.and_then(|run| analyses::guard_overview(run.guard.as_ref()));
+    if let Some(held) = &held
+        && let Some(did) = &held.did
+    {
+        println!(
+            "{}: {did} | held {:.1}s | {:.1}s of running discarded",
+            tr.path,
+            held.held_us as f64 / 1e6,
+            held.discarded_us as f64 / 1e6
+        );
+    }
     for w in &tr.health.warnings {
         println!("warning: {w}");
     }

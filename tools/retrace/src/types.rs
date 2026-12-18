@@ -39,10 +39,21 @@ use crate::conversion::Conversion;
 /// `Act::flags` bits.
 pub const F_FAILED: u8 = 1;
 pub const F_CACHE_HIT: u8 = 2;
-/// `cat` is `"cache"` or `"phase"`: context, NOT an action. The timeline
-/// still shows these rows, so they are kept as acts and flagged instead;
-/// graph/dag/analyses skip them.
+/// `cat` is `"cache"`, `"phase"`, `"test"` or `"command"`: context, NOT an action. The
+/// timeline still shows these rows, so they are kept as acts and flagged
+/// instead; graph/dag/analyses skip them.
 pub const F_NOT_RECIPE: u8 = 4;
+/// `cat` is `"test"`: a test listing or a test process of a `buck2 test` command. Such a
+/// row is no action, so it has [`F_NOT_RECIPE`] too, but it is work of the command that
+/// the timeline shows in a band of its own, and that a person can find and open.
+pub const F_TEST: u8 = 8;
+/// `cat` is `"command"`: a step of the command itself, such as a wait for another command
+/// or the sending of a file to a device. Such a row is no action, so it has
+/// [`F_NOT_RECIPE`] too, but it is work of the command that the timeline shows in a band of
+/// its own, and that a person can find and open.
+pub const F_STEP: u8 = 16;
+/// The rows that are work of the command and no action: its tests, and its own steps.
+pub const F_OWN_WORK: u8 = F_TEST | F_STEP;
 
 pub const NO_STR: u32 = u32::MAX;
 
@@ -61,8 +72,8 @@ pub fn micros_value(v: &serde_json::Value) -> Option<i64> {
     }
 }
 
-/// A labelled group of rows: the buck2 daemon's packed concurrency lanes,
-/// or the trailing cache/phase rows. Content occupies `base..base+nrows`
+/// A labelled group of rows: the tests of the command, the buck2 daemon's packed
+/// concurrency lanes, or the trailing cache/phase rows. Content occupies `base..base+nrows`
 /// with no row reserved for the label, so a row index is a lane number.
 #[derive(Debug, bincode::Encode, bincode::Decode)]
 pub struct Band {
@@ -96,6 +107,14 @@ pub struct Act {
     pub run: u32,
     /// `args.cache.bytes`
     pub cache_bytes: Option<f64>,
+}
+
+impl Act {
+    /// Whether the row is bookkeeping, a cache or a phase row: it is drawn in the last
+    /// band, and it is not work of the command that a person finds or opens.
+    pub fn is_bookkeeping(&self) -> bool {
+        self.flags & (F_NOT_RECIPE | F_OWN_WORK) == F_NOT_RECIPE
+    }
 }
 
 #[derive(Debug, bincode::Encode, bincode::Decode)]
@@ -148,6 +167,18 @@ pub struct RunInfo {
     pub dep_capture: Option<CaptureState>,
     pub failed: Option<i64>,
     pub cache_hits: Option<i64>,
+    /// What the `run_end` record says of the tests of a `buck2 test` command: how many test
+    /// listings, test processes and test cases there were, how the cases ended and when
+    /// they ran. `None` for a command that ran no test.
+    pub tests: Option<serde_json::Value>,
+    /// What the `run_end` record says of buck2's memory-pressure scheduler: how many
+    /// commands it held back or stopped, for how long, and the most memory in use. `None`
+    /// for a log with no event of the scheduler, which says nothing of whether it held any.
+    pub guard: Option<serde_json::Value>,
+    /// What the `run_end` record says of the rows of the command's own steps: how many
+    /// there are, and how many more steps have no row. `None` for a command with no such
+    /// row.
+    pub steps: Option<serde_json::Value>,
     /// watcher-reported changed files (first 50) — the recorded root
     /// cause of an incremental rebuild — plus the untruncated count.
     pub file_changes: Option<Vec<String>>,
@@ -1130,7 +1161,7 @@ pub struct Trace {
     pub whys: Vec<String>,
     /// distinct `args.run` values
     pub run_ids: Vec<String>,
-    /// row bands; the daemon band plus, when present, cache/phase rows
+    /// row bands; the daemon band and, when present, the cache/phase rows after it
     pub bands: Vec<Band>,
 }
 
@@ -1416,7 +1447,7 @@ impl Seek for TraceReader<'_> {
     }
 }
 
-pub const CLASS_NAMES: [&str; 7] = [
+pub const CLASS_NAMES: [&str; 8] = [
     "object",
     "library",
     "binary",
@@ -1424,7 +1455,13 @@ pub const CLASS_NAMES: [&str; 7] = [
     "script",
     "other",
     "cache",
+    "test",
 ];
+
+/// The class of a test's row, as `Act::color` has it: its place in [`CLASS_NAMES`].
+pub const CLASS_TEST: u8 = 7;
+/// The class of a row that is of no other class.
+pub const CLASS_OTHER: u8 = 5;
 
 pub fn fmt_us(us: f64) -> String {
     if us >= 1e6 {

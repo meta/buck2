@@ -100,7 +100,7 @@ use crate::types::Trace;
 use crate::types::TraceSource;
 
 /// The format of the file. A file of another format is refused.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 3;
 const HEADER_BYTES: u64 = 1024;
 const BUFFER_BYTES: usize = 1 << 20;
 /// The action rows of one chunk of a table that is written from memory: as many as the
@@ -913,7 +913,7 @@ mod tests {
     use crate::ingest::testlog;
 
     /// The version of the converter that the files of these tests say made them.
-    const VERSION: u32 = 19;
+    const VERSION: u32 = 22;
 
     /// Loads the build whose rows are in `trace_file`, with the graph of `graph_file` if
     /// that is a graph, as the readers of those files load it. Writes the conversion file
@@ -1246,14 +1246,14 @@ mod tests {
         assert_eq!(
             header.trim_end(),
             concat!(
-                r#"{"retrace_conversion":1,"of":{"conversion_version":19,"run":"small","cap"#,
-                r#"ture":"stamp","phases":false},"bytes":2124,"store":{"at":1024,"len":0},""#,
+                r#"{"retrace_conversion":3,"of":{"conversion_version":22,"run":"small","cap"#,
+                r#"ture":"stamp","phases":false},"bytes":2128,"store":{"at":1024,"len":0},""#,
                 r#"rows":{"at":1024,"len":537,"hash":"b6b402e211a2a3ccc6f230e55460f2714baa7"#,
-                r#"7f7149f6c3249a93a310ac87aec"},"table":{"at":1561,"len":137,"hash":"298bb1e"#,
-                r#"52e756cd36e26e1d2860a9983aaedf07dd9287342187bb47343cc44f4"},"trace":{"at"#,
-                r#"":1698,"len":114,"hash":"a39aed8456353b77453ec4a1e939b141e8f8384319503ce"#,
-                r#"530b5f3b00f3cd676"},"graph":{"at":1812,"len":156,"hash":"3b447315b8c987d"#,
-                r#"a08156a56ce7b204f882488b119328b1cfbe8d32b75a5f5eb"},"note":{"at":1968,"l"#,
+                r#"7f7149f6c3249a93a310ac87aec"},"table":{"at":1561,"len":139,"hash":"81c32dc"#,
+                r#"c77253ef1412b4f3c2f38628e02b12b0ae1ad388e0bae9c11f0ee7010"},"trace":{"at"#,
+                r#"":1700,"len":116,"hash":"e781cdc0c52c4221d30cc030fd87c3875fdf40bfaeea951"#,
+                r#"0d3c9dc98b6f2eeb3"},"graph":{"at":1816,"len":156,"hash":"3b447315b8c987d"#,
+                r#"a08156a56ce7b204f882488b119328b1cfbe8d32b75a5f5eb"},"note":{"at":1972,"l"#,
                 r#"en":156,"hash":"b6fc9aa530f16764af373995f192835a39b1b17e56424b9f3726d569"#,
                 r#"896f0a8e"}}"#,
             )
@@ -1304,9 +1304,9 @@ mod tests {
             part(&kept.header.table),
             concat!(
                 "02010001000000000000000100000000000000000000fb00021e000000000000000000000000",
-                "00000000000000000000000100000100010101010e0000000000000000000000000000000000",
-                "0000010100020600000000000000000000020503030b6378785f636f6d70696c65046c696e6b",
-                "0943616e63656c6c6564010863656c6c2f2f3a61020000",
+                "000000000000000000000000000100000100010101010e000000000000000000000000000000",
+                "00000000010100020600000000000000000000020503030b6378785f636f6d70696c65046c69",
+                "6e6b0943616e63656c6c6564010863656c6c2f2f3a61020000",
             )
         );
         // Two actions of 13 fields each, their names, one lane, one band, the three tables
@@ -1316,7 +1316,8 @@ mod tests {
             concat!(
                 "0200280000000060c10000000000280a00020201fb2101a401fcfffffffffcffffffff000100",
                 "00000000001c400209636f6d70696c652061066c696e6b206101000228010001056275636b32",
-                "0101640101770105736d616c6c32fbd0073200010100010000000028000a0000000000000000",
+                "0101640101770105736d616c6c32fbd007320001010001000000000028000a00000000000000",
+                "0000",
             )
         );
         // The header line and its length before it, the two names, what each is, the
@@ -1372,16 +1373,16 @@ mod tests {
         );
         assert_eq!(
             said("of-another-converter", &bytes, VERSION + 1),
-            "FILE: this conversion was made by version 19 of the converter, and this retrace \
-             converts as version 20: the log has to be converted again"
+            "FILE: this conversion was made by version 22 of the converter, and this retrace \
+             converts as version 23: the log has to be converted again"
         );
         let mut later = bytes.clone();
-        let format = b"{\"retrace_conversion\":1,";
+        let format = b"{\"retrace_conversion\":3,";
         assert!(later.starts_with(format));
-        later[format.len() - 2] = b'2';
+        later[format.len() - 2] = b'4';
         assert_eq!(
             said("of-another-format", &later, VERSION),
-            "FILE: this conversion is kept in format 2, and this retrace reads format 1: \
+            "FILE: this conversion is kept in format 4, and this retrace reads format 3: \
              another version of retrace wrote it"
         );
         let not_one = "FILE: this is not a conversion that retrace keeps: it does not begin with \

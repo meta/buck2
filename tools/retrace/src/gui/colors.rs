@@ -102,6 +102,13 @@ pub fn envelope(color: Color32) -> Color32 {
     color.gamma_multiply(0.5)
 }
 
+/// A run of a command that buck2 stopped and discarded: `color`, the bar's own, as it shows
+/// through `ground`, the pale ground of a bar. The stretch is plainly part of the bar, and
+/// plainly not one in which the command was at work.
+pub fn discarded_run(color: Color32, ground: Color32) -> Color32 {
+    ground.lerp_to_gamma(color, 0.4)
+}
+
 /// Along the top of the bar of an action whose result came from a cache.
 pub fn cache_hit_sheen() -> Color32 {
     Color32::from_white_alpha(160)

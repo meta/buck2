@@ -26,6 +26,7 @@ use super::load_full;
 use super::looks;
 use super::widgets;
 use super::widgets::fail_color;
+use crate::activity::Stretch;
 use crate::config;
 use crate::detail;
 use crate::humanize;
@@ -33,6 +34,8 @@ use crate::parse::cull;
 use crate::types::F_CACHE_HIT;
 use crate::types::F_FAILED;
 use crate::types::F_NOT_RECIPE;
+use crate::types::F_OWN_WORK;
+use crate::types::F_STEP;
 use crate::types::Trace;
 use crate::types::fmt_us;
 
@@ -59,6 +62,19 @@ pub fn stage_tail() -> egui::Color32 {
     config::ui_color(config::UI_STAGE_TAIL)
 }
 
+/// The fill of a stretch of a bar for which buck2 held the command back: the colour of the
+/// memory hold among the stages, so that a bar and its stage bar agree.
+fn held_fill() -> egui::Color32 {
+    config::stage_color(detail::STAGE_MEMORY_HOLD_IDX).unwrap_or_else(stage_tail)
+}
+
+/// What the stretches of a bar mean, for the pointer over a bar.
+const BAR_STRETCHES: &str = "Solid: the log says what the command was doing. Hatched, in a \
+     colour of its own: buck2 held the command back because memory was short. Hatched, in a \
+     paler tint of the bar's colour: a run that buck2 stopped and discarded. Hatched, in the \
+     bar's colour: work that was cancelled. Blank: the log does not say what the command was \
+     doing. The detail has how long each took.";
+
 /// Wall belonging to actions that carry no stage counters. Darker than
 /// [`stage_tail`] and always hatched, because it is the one span on a
 /// bar that reports an absence rather than a measurement.
@@ -75,6 +91,10 @@ struct BarLabel {
     text: String,
     /// The row of the timeline that the bar is on.
     row: usize,
+    /// Where the name is cut: at the start of the next bar of the row that has a name of
+    /// its own, and nowhere where the row has none. A name runs on past the end of its own
+    /// bar, and would otherwise lie over the next name.
+    until: f32,
 }
 
 /// Where the usual ink of a bar's name is hard to read: the stretches of each row of the
@@ -138,7 +158,7 @@ fn label_runs(extent: egui::Rangef, own: &[egui::Rangef]) -> Vec<(egui::Rangef, 
 /// budget is a soft cap: visible bars may exceed it, but must not reread each
 /// other's records on every frame. Off-screen entries are evicted first.
 fn make_activity_room(
-    cache: &mut HashMap<usize, Vec<(i64, i64, bool)>>,
+    cache: &mut HashMap<usize, Vec<(i64, i64, Stretch)>>,
     total: &mut usize,
     state: &mut [u8],
     incoming: usize,
@@ -219,20 +239,67 @@ pub fn stages_from_record(v: &serde_json::Value) -> Option<[i64; detail::STAGE_N
     Some(st)
 }
 
+/// What the strip of the actions in flight says of them: `in_flight` is how many were in
+/// each of its buckets, `peak` the most at one time in view, and `overall` the fullest
+/// bucket of the whole command as the strip is scaled to it. A command that ran no action
+/// has neither figure.
+fn in_flight_said(in_flight: &[u32], peak: u32, overall: u32) -> String {
+    if in_flight.iter().all(|&n| n == 0) {
+        return "no action ran".to_owned();
+    }
+    format!(
+        "exact peak {} here, {} max bucket occupancy overall",
+        humanize::count(peak as u64),
+        humanize::count(overall as u64)
+    )
+}
+
+/// What the bar of the row called `name` is labelled. An action's name ends with a path,
+/// and the bar has the last part of it. A test's name ends with its test case, which can
+/// have a `/` of its own, and a step of the command can name a file: the bar has the whole
+/// name.
+fn bar_label(name: &str, flags: u8) -> &str {
+    if flags & F_OWN_WORK != 0 {
+        name
+    } else {
+        name.rsplit('/').next().unwrap_or("")
+    }
+}
+
+/// The stretch of the timeline that the actions take: from the start of the first to the
+/// end of the last. The tests of a command are on the timeline before and after its
+/// actions, and are no part of how many actions were in flight.
+pub fn actions_window(tr: &Trace) -> (i64, i64) {
+    let actions = tr.acts.iter().filter(|a| a.flags & F_NOT_RECIPE == 0);
+    let from = actions.clone().map(|a| a.ts).min();
+    let to = actions.map(|a| a.ts.saturating_add(a.dur)).max();
+    from.zip(to).unwrap_or((0, tr.span))
+}
+
+/// Which of the `n` buckets of [`build_concurrency`] the time `t` is in, where the buckets
+/// are spread over `window`.
+fn concurrency_bucket(t: f64, window: (i64, i64), n: usize) -> Option<usize> {
+    let span = (window.1 - window.0).max(1) as f64;
+    let b = (((t - window.0 as f64) / span) * n as f64) as isize;
+    (0..n as isize).contains(&b).then_some(b as usize)
+}
+
 /// Concurrency profile: how many actions are in flight over time, at a
-/// fixed bucket resolution across the whole trace (viewport-sampled when
+/// fixed bucket resolution across [`actions_window`] (viewport-sampled when
 /// drawn). Difference-array build: O(acts), not O(acts x buckets).
 const CONC_BUCKETS: usize = 8192;
 
 pub fn build_concurrency(tr: &Trace) -> (Vec<u32>, u32) {
-    let span = tr.span.max(1) as f64;
+    let (from, to) = actions_window(tr);
+    let span = (to - from).max(1) as f64;
     let mut diff = vec![0i32; CONC_BUCKETS + 1];
     for a in &tr.acts {
         if a.flags & F_NOT_RECIPE != 0 {
             continue; // bookkeeping rows are not real work
         }
-        let b0 = ((a.ts as f64 / span) * CONC_BUCKETS as f64) as usize;
-        let b1 = ((a.ts.saturating_add(a.dur) as f64 / span) * CONC_BUCKETS as f64).ceil() as usize;
+        let (start, end) = (a.ts - from, a.ts.saturating_add(a.dur) - from);
+        let b0 = ((start as f64 / span) * CONC_BUCKETS as f64) as usize;
+        let b1 = ((end as f64 / span) * CONC_BUCKETS as f64).ceil() as usize;
         // clamp b0 into the last bucket BEFORE deriving b1: a bar
         // sitting exactly at the span end must not push b1 to
         // CONC_BUCKETS + 1, one past the difference array
@@ -292,8 +359,9 @@ pub fn lane_time_map(tr: &Trace, w: usize, h: usize) -> Vec<u8> {
     let mut diff = vec![0i32; (w + 1) * h * nc];
     for a in &tr.acts {
         // bookkeeping rows are excluded from the span, so a trailing one
-        // can sit at or past it — and the overview shows real work
-        if a.flags & F_NOT_RECIPE != 0 {
+        // can sit at or past it — and the overview shows real work, which
+        // the tests of a command and its own steps are
+        if a.is_bookkeeping() {
             continue;
         }
         let c0 = (((a.ts as f64 / span) * w as f64) as usize).min(w - 1);
@@ -865,7 +933,9 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 .find(|s| *s >= raw)
                 .unwrap_or(mag * 10.0);
             let first_tick = (app.t_left / step).floor() * step;
-            let n_ticks = ((app.upp * f64::from(width) / step).ceil() as usize).saturating_add(2).min(4096);
+            let n_ticks = ((app.upp * f64::from(width) / step).ceil() as usize)
+                .saturating_add(2)
+                .min(4096);
             for tick in 0..n_ticks {
                 let t = first_tick + tick as f64 * step;
                 let x = plot_left + ((t - app.t_left) / app.upp) as f32;
@@ -893,18 +963,18 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     egui::pos2(rect.right(), top + conc_h),
                 );
                 painter.rect_filled(strip, 0.0, colors::INSET);
-                let span = app.tr.span.max(1) as f64;
                 let n = app.conc.len();
                 let step_px = 2.0f32;
                 let cols = (width / step_px).ceil() as usize;
                 let mut peak = 0u32;
                 for c in 0..cols {
                     let t = app.t_left + app.upp * (c as f32 * step_px) as f64;
-                    let b = ((t / span) * n as f64) as isize;
-                    if b < 0 || b >= n as isize {
-                        continue;
-                    }
-                    let v = app.conc[b as usize];
+                    let v = match concurrency_bucket(t, app.conc_window, n) {
+                        Some(b) => app.conc[b],
+                        // none is in flight before the first action or after the last
+                        None if (0.0..app.tr.span as f64).contains(&t) => 0,
+                        None => continue,
+                    };
                     peak = peak.max(v);
                     let h = (v as f32 / app.conc_max as f32) * (conc_h - 4.0);
                     let x = plot_left + c as f32 * step_px;
@@ -928,9 +998,8 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     egui::pos2(plot_left + 4.0, strip.top() + 1.0),
                     egui::Align2::LEFT_TOP,
                     format!(
-                        "in flight — exact peak {} here, {} max bucket occupancy overall   ·   lanes {}–{} of {}",
-                        humanize::count(peak as u64),
-                        humanize::count(app.conc_max as u64),
+                        "in flight — {}   ·   lanes {}–{} of {}",
+                        in_flight_said(&app.conc, peak, app.conc_max),
                         l0,
                         l1.saturating_sub(1),
                         humanize::count(n_lanes as u64),
@@ -967,6 +1036,8 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
             let light_class: [bool; config::CLASS_N] =
                 std::array::from_fn(|class| !config::is_light(config::class_color(class)));
             let light_failed = !config::is_light(fail_color());
+            let held = held_fill();
+            let held_wants_light = !config::is_light(held);
             // idx, x0, x1, y, base color (the exec segment's own color), row, and whether
             // that colour wants the light ink
             let mut wide: Vec<(usize, f32, f32, f32, egui::Color32, usize, bool)> = Vec::new();
@@ -994,7 +1065,11 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                         egui::pos2(plot_left + x0, y),
                         egui::pos2(plot_left + x1.max(x0 + 0.8), y + row_h - 1.5),
                     );
-                    let seg_ok = !dimmed && a.dur as f64 / app.upp >= f64::from(SEG_MIN_PX);
+                    // a step of the command itself has no stages to draw in it: all of its
+                    // bar is what the log recorded, in its own colour from end to end
+                    let seg_ok = !dimmed
+                        && a.flags & F_STEP == 0
+                        && a.dur as f64 / app.upp >= f64::from(SEG_MIN_PX);
                     plot_painter.rect_filled(r, 1.0, if seg_ok { stage_tail() } else { c });
                     if a.flags & F_CACHE_HIT != 0 && !dimmed && !seg_ok && x1 - x0 > 3.0 {
                         plot_painter.rect_filled(
@@ -1071,14 +1146,15 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                         want_light.painted(row, r.x_range());
                     }
                     if x1 - x0 > 48.0 && label_font_size.is_some() {
+                        // the bars of a row are painted from left to right
+                        if let Some(before) = labels.last_mut().filter(|before| before.row == row) {
+                            before.until = r.left();
+                        }
                         labels.push(BarLabel {
                             pos: egui::pos2(r.left() + 3.0, r.center().y),
-                            text: names[a.name as usize]
-                                .rsplit('/')
-                                .next()
-                                .unwrap_or("")
-                                .to_owned(),
+                            text: bar_label(&names[a.name as usize], a.flags).to_owned(),
                             row,
+                            until: f32::INFINITY,
                         });
                     }
                 },
@@ -1091,15 +1167,17 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 let mut need_repaint = false;
                 let on_screen: HashSet<_> = wide.iter().map(|&(idx, ..)| idx).collect();
                 for &(idx, _x0, _x1, y, base, row, light) in &wide {
-                    if app.activity_state[idx] == 0 && budget > 0 && since.elapsed() < std::time::Duration::from_millis(2) {
+                    if app.activity_state[idx] == 0
+                        && budget > 0
+                        && since.elapsed() < std::time::Duration::from_millis(2)
+                    {
                         budget -= 1;
                         let a = app.tr.acts[idx];
-                        let spans = load_full(&app.tr, a.off, a.len).map(|record| {
-                            let activity = crate::activity::Activity::from_record(&record);
-                            activity.covered.iter().map(|i| (i.start_us, i.end_us, false))
-                                .chain(activity.spans.iter().filter(|s| s.cancelled).map(|s| (s.start_us, s.end_us, true)))
-                                .collect::<Vec<_>>()
-                        }).unwrap_or_default();
+                        let spans = load_full(&app.tr, a.off, a.len)
+                            .map(|record| {
+                                crate::activity::Activity::from_record(&record).stretches()
+                            })
+                            .unwrap_or_default();
                         app.activity_state[idx] = if spans.is_empty() { 1 } else { 2 };
                         if !spans.is_empty() {
                             const MAX_CACHED_INTERVALS: usize = 65_536;
@@ -1118,16 +1196,43 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                         need_repaint = true;
                         continue;
                     }
-                    let Some(spans) = app.activity_cache.get(&idx) else { continue };
+                    let Some(spans) = app.activity_cache.get(&idx) else {
+                        continue;
+                    };
                     let action_start = app.tr.acts[idx].ts as f64;
-                    for &(start, end, canceled) in spans {
-                        let Some((x0, x1)) = interval_pixels(action_start + start as f64, action_start + end as f64, app.t_left, app.upp, width) else { continue };
-                        let rect = egui::Rect::from_min_max(egui::pos2(plot_left + x0, y + 1.0), egui::pos2(plot_left + x1, y + row_h - 2.5));
-                        if canceled { widgets::hatch(&plot_painter, rect); }
-                        else {
-                            plot_painter.rect_filled(rect, 0.0, base);
-                            if light {
-                                want_light.painted(row, rect.x_range());
+                    for &(start, end, stretch) in spans {
+                        let Some((x0, x1)) = interval_pixels(
+                            action_start + start as f64,
+                            action_start + end as f64,
+                            app.t_left,
+                            app.upp,
+                            width,
+                        ) else {
+                            continue;
+                        };
+                        let rect = egui::Rect::from_min_max(
+                            egui::pos2(plot_left + x0, y + 1.0),
+                            egui::pos2(plot_left + x1, y + row_h - 2.5),
+                        );
+                        match stretch {
+                            Stretch::Worked => {
+                                plot_painter.rect_filled(rect, 0.0, base);
+                                if light {
+                                    want_light.painted(row, rect.x_range());
+                                }
+                            }
+                            Stretch::Lost => widgets::hatch(&plot_painter, rect),
+                            Stretch::Discarded => {
+                                let tint = colors::discarded_run(base, stage_tail());
+                                plot_painter.rect_filled(rect, 0.0, tint);
+                                widgets::hatch(&plot_painter, rect);
+                            }
+                            Stretch::Held => {
+                                plot_painter.rect_filled(rect, 0.0, held);
+                                widgets::hatch(&plot_painter, rect);
+                                if held_wants_light {
+                                    want_light.painted(row, rect.x_range());
+                                }
                             }
                         }
                     }
@@ -1137,21 +1242,33 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 }
             }
             for label in labels {
-                let font = egui::FontId::proportional(label_font_size.expect("labels require readable row height"));
+                let font = egui::FontId::proportional(
+                    label_font_size.expect("labels require readable row height"),
+                );
                 // The words lie over stretches of a bar's colour on which the usual ink is hard
                 // to read, and over the paler stretches between them. Each run of the words is
                 // drawn in the ink that suits what is under it.
-                let galley = plot_painter.layout_no_wrap(label.text, font, egui::Color32::PLACEHOLDER);
+                let galley =
+                    plot_painter.layout_no_wrap(label.text, font, egui::Color32::PLACEHOLDER);
                 let at = egui::Align2::LEFT_CENTER.anchor_size(label.pos, galley.size());
-                let runs = want_light.runs(label.row, at.x_range());
-                if runs.iter().all(|(_, light)| !light) {
+                let words = egui::Rangef::new(at.left(), at.right().min(label.until));
+                let runs = want_light.runs(label.row, words);
+                if words.max == at.right() && runs.iter().all(|(_, light)| !light) {
                     plot_painter.galley(at.min, galley, colors::BAR_NAME);
                     continue;
                 }
                 for (run, light) in runs {
                     plot_painter
                         .with_clip_rect(egui::Rect::from_x_y_ranges(run, at.y_range()))
-                        .galley(at.min, galley.clone(), if light { colors::BAR_NAME_LIGHT } else { colors::BAR_NAME });
+                        .galley(
+                            at.min,
+                            galley.clone(),
+                            if light {
+                                colors::BAR_NAME_LIGHT
+                            } else {
+                                colors::BAR_NAME
+                            },
+                        );
                 }
             }
             app.painted = painted;
@@ -1309,7 +1426,10 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                         let l = &app.tr.lanes[li];
                         let slice = &app.tr.acts[l.start as usize..l.end as usize];
                         let hi = slice.partition_point(|a| a.ts as f64 <= t_at);
-                        let hit = slice[..hi].last().filter(|a| a.ts.saturating_add(a.dur) as f64 >= t_at).map(|a| (hi - 1, a));
+                        let hit = slice[..hi]
+                            .last()
+                            .filter(|a| a.ts.saturating_add(a.dur) as f64 >= t_at)
+                            .map(|a| (hi - 1, a));
                         if let Some((k, a)) = hit {
                             egui::Tooltip::always_open(
                                 ctx.clone(),
@@ -1332,7 +1452,10 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                                     ))
                                     .size(11.0),
                                 );
-                                ui.weak("Fill shows positioned activity coverage; blank portions have no positioned observation. Stage totals are available in details, not placed on this clock.");
+                                // a step of the command itself has neither activity nor stages
+                                if a.flags & F_STEP == 0 {
+                                    ui.weak(BAR_STRETCHES);
+                                }
                             });
                             let hit_idx = l.start as usize + k;
                             if resp.clicked() {
@@ -1552,7 +1675,9 @@ mod tests {
 
     #[test]
     fn activity_cache_evicts_only_off_screen_entries() {
-        let mut cache: HashMap<_, _> = (0..10).map(|i| (i, vec![(0, 1, false); 10])).collect();
+        let mut cache: HashMap<_, _> = (0..10)
+            .map(|i| (i, vec![(0, 1, Stretch::Worked); 10]))
+            .collect();
         let mut total = 100;
         let mut state = vec![2; 10];
         let on_screen = (0..5).collect();
@@ -1568,7 +1693,9 @@ mod tests {
 
     #[test]
     fn visible_activity_working_set_can_exceed_the_soft_cap() {
-        let mut cache: HashMap<_, _> = (0..10).map(|i| (i, vec![(0, 1, false); 10])).collect();
+        let mut cache: HashMap<_, _> = (0..10)
+            .map(|i| (i, vec![(0, 1, Stretch::Worked); 10]))
+            .collect();
         let mut total = 100;
         let mut state = vec![2; 10];
         let on_screen = (0..10).collect();
@@ -2132,6 +2259,75 @@ mod tests {
         assert_eq!(cell(500_000.0, high.lane), 0xff);
     }
 
+    #[test]
+    fn the_strip_shows_the_tests_of_a_command_and_no_bookkeeping_row() {
+        // an action, a cache row that lasts ten times as long, and a test that starts while
+        // the action runs, so that it is in a lane of its own
+        let ev = "{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a.cpp\",\"ts\":0,\"dur\":1000000},\n\
+                  {\"ph\":\"X\",\"cat\":\"cache\",\"name\":\"a\",\"ts\":0,\"dur\":10000000},\n\
+                  {\"ph\":\"X\",\"cat\":\"test\",\"name\":\"t (test: x)\",\"ts\":500000,\
+                  \"dur\":8000000},\n";
+        let tr = app_from(ev, "tests");
+        let n = tr.lanes.len();
+        assert_eq!(n, 3);
+        let named = |name: &str| {
+            let at = tr.names.iter().position(|n| n == name).unwrap();
+            tr.acts.iter().find(|a| a.name as usize == at).unwrap()
+        };
+        let (action, cached, test) = (named("a.cpp"), named("a"), named("t (test: x)"));
+
+        let (w, h) = (64usize, 128usize);
+        let map = super::lane_time_map(&tr, w, h);
+        let cell = |t_us: f64, lane: u32| {
+            let c = (((t_us / tr.span as f64) * w as f64) as usize).min(w - 1);
+            let row = ((super::lane_frac(lane as usize, n) * h as f64) as usize).min(h - 1);
+            map[c * h + row]
+        };
+        assert_eq!(test.color, crate::types::CLASS_TEST);
+        assert_eq!(cell(5_000_000.0, test.lane), test.color);
+        assert_eq!(cell(250_000.0, action.lane), action.color);
+        // the test had not started, and the cache row is never drawn
+        assert_eq!(cell(250_000.0, test.lane), 0xff);
+        assert_eq!(cell(5_000_000.0, cached.lane), 0xff);
+    }
+
+    #[test]
+    fn the_strip_shows_the_steps_of_a_command() {
+        // A wait of eight seconds, an action that starts before it is over, so that the
+        // two are in lanes of their own, and a cache row that outlasts both.
+        let ev = "{\"ph\":\"X\",\"cat\":\"command\",\"name\":\"waited for another command\",\
+                  \"ts\":0,\"dur\":8000000},\n\
+                  {\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a.cpp\",\"ts\":6000000,\
+                  \"dur\":4000000},\n\
+                  {\"ph\":\"X\",\"cat\":\"cache\",\"name\":\"a\",\"ts\":0,\"dur\":20000000},\n";
+        let tr = app_from(ev, "steps");
+        let n = tr.lanes.len();
+        assert_eq!((n, tr.span), (3, 10_000_000));
+        let named = |name: &str| {
+            let at = tr.names.iter().position(|n| n == name).unwrap();
+            tr.acts.iter().find(|a| a.name as usize == at).unwrap()
+        };
+        let (wait, action, cached) = (
+            named("waited for another command"),
+            named("a.cpp"),
+            named("a"),
+        );
+
+        let (w, h) = (64usize, 128usize);
+        let map = super::lane_time_map(&tr, w, h);
+        let cell = |t_us: f64, lane: u32| {
+            let c = (((t_us / tr.span as f64) * w as f64) as usize).min(w - 1);
+            let row = ((super::lane_frac(lane as usize, n) * h as f64) as usize).min(h - 1);
+            map[c * h + row]
+        };
+        assert_eq!(wait.color, crate::types::CLASS_OTHER);
+        assert_eq!(cell(4_000_000.0, wait.lane), wait.color);
+        assert_eq!(cell(9_000_000.0, action.lane), action.color);
+        // the wait was over, and the cache row is never drawn
+        assert_eq!(cell(9_000_000.0, wait.lane), 0xff);
+        assert_eq!(cell(4_000_000.0, cached.lane), 0xff);
+    }
+
     /// Lanes are packed, so a column is filled from the top down to
     /// whatever was in flight — which is what lets the strip say how busy
     /// the build was without a separate curve drawn over it. The axis is
@@ -2232,6 +2428,86 @@ mod tests {
         let (out, max) = build_concurrency(&tr);
         assert_eq!(out.len(), 8192);
         assert!(max >= 1, "both bars counted somewhere in range");
+    }
+
+    #[test]
+    fn the_strip_of_the_actions_in_flight_says_so_where_no_action_ran() {
+        assert_eq!(
+            in_flight_said(&[0, 7_264, 12], 5_471, 7_264),
+            "exact peak 5,471 here, 7,264 max bucket occupancy overall"
+        );
+        // the strip of no action is scaled to one, and is not said to have held one
+        assert_eq!(in_flight_said(&[0, 0, 0], 0, 1), "no action ran");
+        assert_eq!(in_flight_said(&[], 0, 1), "no action ran");
+    }
+
+    #[test]
+    fn a_bar_has_the_end_of_an_actions_name_and_the_whole_of_a_tests() {
+        assert_eq!(bar_label("lib/a/b.cpp", 0), "b.cpp");
+        assert_eq!(bar_label("t1 (cxx_compile x/y.cpp)", F_CACHE_HIT), "y.cpp)");
+        assert_eq!(bar_label("no-path", 0), "no-path");
+        // a test case that is one of many of a kind is named with a `/` of its own
+        let test = "view_test (test: Sweep/Rates.holds/15)";
+        assert_eq!(bar_label(test, F_NOT_RECIPE | crate::types::F_TEST), test);
+        // and so is a file that a step of the command sent
+        let step = "install: send apps/demo/app.apk";
+        assert_eq!(bar_label(step, F_NOT_RECIPE | crate::types::F_STEP), step);
+    }
+
+    /// The tests of a command lengthen its timeline, and are no part of how many actions
+    /// were in flight: the strip's buckets are as fine, and hold as many actions, as with
+    /// no test.
+    #[test]
+    fn the_in_flight_strip_of_the_actions_is_the_same_with_tests_around_them() {
+        // 2,000 actions of 1 ms each, one starting every half millisecond: two at any time
+        let actions = |from: i64| -> String {
+            (0..2000)
+                .map(|i| {
+                    let ts = from + i * 500;
+                    format!(
+                        r#"{{"ph":"X","cat":"recipe","name":"a{i}.cpp","ts":{ts},"dur":1000}},"#
+                    ) + "\n"
+                })
+                .collect()
+        };
+        let alone = app_from(&actions(0), "in-flight-alone");
+        assert_eq!(alone.span, 1_000_500);
+        assert_eq!(actions_window(&alone), (0, alone.span));
+        // the same actions 10 s into a command whose one test lasts from its start to 300 s
+        let test = r#"{"ph":"X","cat":"test","name":"t (test: x)","ts":0,"dur":300000000},"#;
+        let among = app_from(
+            &format!("{}{test}\n", actions(10_000_000)),
+            "in-flight-among",
+        );
+        assert_eq!(among.span, 300_000_000);
+        assert_eq!(actions_window(&among), (10_000_000, 11_000_500));
+        let (buckets, most) = build_concurrency(&alone);
+        assert_eq!(
+            most, 3,
+            "two actions, and a third where one ends as another starts"
+        );
+        assert_eq!(build_concurrency(&among), (buckets, most));
+
+        // the strip is read through the same window: the bucket of a time on the timeline
+        let n = CONC_BUCKETS;
+        assert_eq!(concurrency_bucket(0.0, (0, 1_000_500), n), Some(0));
+        assert_eq!(
+            concurrency_bucket(500_250.0, (0, 1_000_500), n),
+            Some(n / 2)
+        );
+        let window = actions_window(&among);
+        assert_eq!(concurrency_bucket(10_000_000.0, window, n), Some(0));
+        assert_eq!(concurrency_bucket(10_500_250.0, window, n), Some(n / 2));
+        assert_eq!(concurrency_bucket(11_000_499.0, window, n), Some(n - 1));
+        // before the first action and after the last, no action is in flight
+        assert_eq!(concurrency_bucket(5_000_000.0, window, n), None);
+        assert_eq!(concurrency_bucket(11_000_500.0, window, n), None);
+        assert_eq!(concurrency_bucket(200_000_000.0, window, n), None);
+
+        // a command with no action has its whole timeline for a window, and nothing in it
+        let tests_only = app_from(&format!("{test}\n"), "in-flight-tests-only");
+        assert_eq!(actions_window(&tests_only), (0, 300_000_000));
+        assert_eq!(build_concurrency(&tests_only), (vec![0; n], 1));
     }
 
     /// A trace whose every action is instantaneous has a span of zero, and

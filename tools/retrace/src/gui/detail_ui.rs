@@ -421,6 +421,7 @@ fn activity_rows(a: &activity::Activity) -> Vec<ActivityRow> {
         activity::Lane::Client,
         activity::Lane::Remote,
         activity::Lane::Local,
+        activity::Lane::Held,
     ] {
         let mut spans: Vec<_> = a
             .spans
@@ -1069,7 +1070,9 @@ fn det_buttons(ui: &mut egui::Ui, cx: &DetCtx<'_>, d: &Detail, out: &mut DetOut)
         {
             out.back = true;
         }
-        if ui.button("Copy analysis prompt…").clicked() {
+        // a step of the command itself is in no graph, and has nothing to analyse
+        let step = d.rec.pointer("/args/step").is_some();
+        if !step && ui.button("Copy analysis prompt…").clicked() {
             out.prompt_open_req = true;
         }
         if let Some((deps, dependents)) = d.direct {
@@ -1104,10 +1107,10 @@ fn det_buttons(ui: &mut egui::Ui, cx: &DetCtx<'_>, d: &Detail, out: &mut DetOut)
                 out.inputs_req = Some(d.idx);
             }
         }
-        if ui.button("Ancestors \u{25b8}").clicked() {
+        if !step && ui.button("Ancestors \u{25b8}").clicked() {
             out.anc_req = Some((d.idx, true));
         }
-        if ui.button("Descendants \u{25b8}").clicked() {
+        if !step && ui.button("Descendants \u{25b8}").clicked() {
             out.anc_req = Some((d.idx, false));
         }
         if ui.button("Copy record JSON").clicked() {
@@ -1216,6 +1219,7 @@ fn activity_color(name: &str) -> egui::Color32 {
         "Re.WorkerUpload" => "upload_us",
         "Re.Download" => "download_us",
         "Re.Execute" | "Local.Execute" | "Local.WorkerExecute" => "execute_us",
+        "Guard.DelayedStart" | "Guard.Stopped" | "Guard.Frozen" => "memory_hold_us",
         n if n.starts_with("Re.Queue") || n.ends_with("Queued") => "queue_us",
         _ => "daemon_us",
     };
@@ -1253,7 +1257,13 @@ fn det_activity(ui: &mut egui::Ui, d: &Detail, out: &mut DetOut) {
     if !d.activity_rows.is_empty()
         && let Some(dur) = a.duration_us.filter(|&v| v > 0)
     {
-        ui.weak("Time since this action started. Rows can overlap; hatching means canceled, not idle. Hover for exact boundaries.");
+        // a discarded run is named only where the record has one
+        let hatching = if a.discarded.is_empty() {
+            "canceled"
+        } else {
+            "canceled or discarded"
+        };
+        ui.weak(format!("Time since this action started. Rows can overlap; hatching means {hatching}, not idle. Hover for exact boundaries."));
         let label_w = 130.0_f32.min(ui.available_width() * 0.35);
         let row_h = 22.0;
         egui::ScrollArea::vertical().id_salt(("activity-axis", d.idx))
@@ -1283,6 +1293,7 @@ fn det_activity(ui: &mut egui::Ui, d: &Detail, out: &mut DetOut) {
                             activity::Lane::Client => "Client operations",
                             activity::Lane::Remote => "Remote states",
                             activity::Lane::Local => "Local operations",
+                            activity::Lane::Held => "Held by buck2",
                         }, egui::FontId::proportional(11.0), foreground);
                     let track = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(rect.right(), bottom));
                     p.rect_stroke(track, 0.0, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Inside);
@@ -1294,7 +1305,7 @@ fn det_activity(ui: &mut egui::Ui, d: &Detail, out: &mut DetOut) {
                         if s.start_us == s.end_us {
                             p.vline(r.left(), r.y_range(), egui::Stroke::new(1.0, color));
                         }
-                        if s.cancelled && r.width() >= 2.0 { super::widgets::hatch(&p, r); }
+                        if (s.cancelled || s.discarded) && r.width() >= 2.0 { super::widgets::hatch(&p, r); }
                         if r.width() > 100.0 {
                             let label = format!("{}{}", s.label, if s.cancelled { " · canceled" } else { "" });
                             let galley = p.layout_no_wrap(label, egui::FontId::proportional(10.5), config::black_or_white_on(color));
@@ -1305,7 +1316,7 @@ fn det_activity(ui: &mut egui::Ui, d: &Detail, out: &mut DetOut) {
                         if resp.hover_pos().is_some_and(|pos| r.expand(1.0).contains(pos)) {
                             hover = Some(format!("{} ({})\n+{} µs .. +{} µs · {}\n{}\nClient-clock observation; a state ending does not establish worker success or its underlying cause.",
                                 s.label, s.name, s.start_us, s.end_us, humanize::dur((s.end_us - s.start_us) as f64),
-                                if s.cancelled { "Recorded cancellation" } else { "Recorded state end" }));
+                                if s.cancelled { "Recorded cancellation" } else if s.discarded { "Stopped by buck2 and discarded" } else { "Recorded state end" }));
                         }
                     }
                 }
@@ -1362,7 +1373,7 @@ fn det_activity_table(
                     let row = &rows[index - 1];
                     let (label, end) = if let Some(i) = row.span {
                         let s = &activity.spans[i];
-                        (s.label.as_str(), if s.cancelled { "Canceled" } else { "Ended" })
+                        (s.label.as_str(), if s.cancelled { "Canceled" } else if s.discarded { "Discarded" } else { "Ended" })
                     } else {
                         ("No recorded state", "Cause not recorded")
                     };
@@ -1409,6 +1420,14 @@ fn det_layout(ui: &mut egui::Ui, cx: &DetCtx<'_>, d: &mut Detail, out: &mut DetO
         .chain(DET_TIMING.iter())
         .copied()
         .collect();
+    if d.rec.pointer("/args/step").is_some() {
+        // A step of the command itself is no command that buck2 ran: it has no chronology,
+        // no stages and no output, only what the log says of it.
+        det_rows_grid(ui, tr, d, "header", &RowFilter::NotIn(&[]));
+        det_buttons(ui, cx, d, out);
+        det_raw_record(ui, d, "b");
+        return;
+    }
     det_rows_grid(ui, tr, d, "header", &RowFilter::In(&header));
     ui.separator();
     egui::CollapsingHeader::new("Chronological activity")

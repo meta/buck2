@@ -286,6 +286,9 @@ fn merge_run_info(r: &mut RunInfo, v: &serde_json::Value, ts: i64, end: bool) {
         if let Some(c) = a.get("cache") {
             r.cache_hits = c.get("hits").and_then(|x| x.as_i64());
         }
+        r.tests = a.get("tests").filter(|tests| tests.is_object()).cloned();
+        r.guard = a.get("guard").filter(|guard| guard.is_object()).cloned();
+        r.steps = a.get("steps").filter(|steps| steps.is_object()).cloned();
     }
 }
 
@@ -423,7 +426,9 @@ impl ChunkOut {
             ),
             None => (None, false, false),
         };
-        let not_recipe = matches!(r.cat, Some("cache") | Some("phase"));
+        let test = r.cat == Some("test");
+        let step = r.cat == Some("command");
+        let not_recipe = test || step || matches!(r.cat, Some("cache") | Some("phase"));
         let (dir, why, run, cbytes) = match &r.args {
             Some(a) => (
                 self.dirs.opt(a.dir.as_deref()),
@@ -433,9 +438,17 @@ impl ChunkOut {
             ),
             None => (NO_STR, NO_STR, NO_STR, None),
         };
-        let color = classify(name, kind);
-        // cache/phase bookkeeping rows must not inflate span
-        if !not_recipe {
+        let color = if test {
+            CLASS_TEST
+        } else if step {
+            // whatever it is called: the name of a file that it sent says nothing of it
+            CLASS_OTHER
+        } else {
+            classify(name, kind)
+        };
+        // cache/phase bookkeeping rows must not inflate span; a test or a step of the
+        // command is work of the command
+        if test || step || !not_recipe {
             self.min_ts = self.min_ts.min(ts);
             self.max_end = self.max_end.max(ts + dur);
         }
@@ -447,7 +460,9 @@ impl ChunkOut {
             color,
             flags: (if failed { F_FAILED } else { 0 })
                 | (if hit { F_CACHE_HIT } else { 0 })
-                | (if not_recipe { F_NOT_RECIPE } else { 0 }),
+                | (if not_recipe { F_NOT_RECIPE } else { 0 })
+                | (if test { F_TEST } else { 0 })
+                | (if step { F_STEP } else { 0 }),
             name: (self.names.len() - 1) as u32,
             off,
             len: len as u32,
@@ -1917,6 +1932,155 @@ mod tests {
         let (path, scratch) = crate::scratch_path(tag);
         std::fs::write(&path, contents).unwrap();
         (path.to_str().unwrap().to_owned(), scratch)
+    }
+
+    #[test]
+    fn the_row_of_a_test_is_drawn_and_is_not_counted_as_an_action() {
+        let row = |cat: &str, name: &str, ts: i64, dur: i64, args: &str| {
+            format!(
+                "{{\"ph\":\"X\",\"cat\":\"{cat}\",\"name\":\"{name}\",\"ts\":{ts},\
+                 \"dur\":{dur},\"args\":{{{args}}}}}"
+            )
+        };
+        // An action from 1,000 to 1,100 and a cache row before it. A test listing that the
+        // action cache served starts first of all, and a test process that failed ends last.
+        let text = [
+            "[".to_owned(),
+            row("recipe", "compile a", 1_000, 100, "\"kind\":\"local\"") + ",",
+            row("cache", "a", 900, 10, "") + ",",
+            row(
+                "test",
+                "a_test (test: 2 cases)",
+                2_000,
+                500,
+                "\"kind\":\"local\",\"failed\":true,\"exit\":1",
+            ) + ",",
+            row(
+                "test",
+                "a_test (test listing)",
+                500,
+                200,
+                "\"kind\":\"action_cache\",\"cache\":{\"kind\":\"action_cache\"}",
+            ),
+            "]\n".to_owned(),
+        ]
+        .join("\n");
+        let (path, _scratch) = tmp_file("tests-trace.json", &text);
+        let tr = parse(&path).expect("should parse a trace with rows of tests");
+        assert_eq!(tr.acts.len(), 4);
+        let of = |name: &str| {
+            let at = tr.names.iter().position(|n| n == name).unwrap();
+            tr.acts.iter().find(|act| act.name as usize == at).unwrap()
+        };
+        let (process, listing) = (of("a_test (test: 2 cases)"), of("a_test (test listing)"));
+        assert_eq!(process.flags, F_NOT_RECIPE | F_TEST | F_FAILED);
+        assert_eq!(listing.flags, F_NOT_RECIPE | F_TEST | F_CACHE_HIT);
+        // a test has the class of the tests, whatever ran it and whatever it is called
+        assert_eq!((process.color, listing.color), (CLASS_TEST, CLASS_TEST));
+        assert_eq!(tr.class_count[CLASS_TEST as usize], 2);
+        assert_eq!(of("compile a").flags, 0);
+        assert_eq!(of("a").flags, F_NOT_RECIPE);
+
+        // the tests are on the timeline: it starts with the listing and ends with the process
+        assert_eq!((tr.t0_abs, tr.span), (500, 2_000));
+        assert_eq!(
+            (listing.ts, process.ts, of("compile a").ts),
+            (0, 1_500, 500)
+        );
+        let bands: Vec<_> = tr
+            .bands
+            .iter()
+            .map(|band| (band.gutter.as_str(), band.base, band.nrows))
+            .collect();
+        // the tests are in the lane of the action, before it and after it
+        assert_eq!(bands, [("buck2", 0, 1), ("cache", 1, 1)]);
+        assert_eq!(
+            (listing.lane, process.lane, of("compile a").lane),
+            (0, 0, 0)
+        );
+
+        // and they are not actions: not in the counts, the failures or the cache hits
+        assert_eq!((tr.n_failed, tr.n_hits), (0, 0));
+        let actions = tr.selected_summary(None);
+        assert_eq!(
+            (actions.actions, actions.failed, actions.cache_hits),
+            (1, 0, 0)
+        );
+        assert_eq!((actions.lanes, actions.span_us), (1, 100));
+    }
+
+    #[test]
+    fn the_row_of_a_step_of_the_command_is_drawn_and_is_not_counted_as_an_action() {
+        let row = |cat: &str, name: &str, ts: i64, dur: i64| {
+            format!(
+                "{{\"ph\":\"X\",\"cat\":\"{cat}\",\"name\":\"{name}\",\"ts\":{ts},\
+                 \"dur\":{dur},\"args\":{{}}}}"
+            )
+        };
+        // A wait from 100 to 900, an action from 1,000 to 1,100 with a cache row before it, a
+        // test from 1,200 to 1,300, and a file sent to a device from 2,000 to 2,500.
+        let text = [
+            "[".to_owned(),
+            row("recipe", "compile a", 1_000, 100) + ",",
+            row("cache", "a", 900, 10) + ",",
+            row("test", "a_test (test)", 1_200, 100) + ",",
+            row("command", "waited for another command", 100, 800) + ",",
+            row("command", "install: send lib/liba.so", 2_000, 500),
+            "]\n".to_owned(),
+        ]
+        .join("\n");
+        let (path, _scratch) = tmp_file("steps-trace.json", &text);
+        let tr = parse(&path).expect("should parse a trace with rows of the command's steps");
+        let of = |name: &str| {
+            let at = tr.names.iter().position(|n| n == name).unwrap();
+            tr.acts.iter().find(|act| act.name as usize == at).unwrap()
+        };
+        let (wait, sent) = (
+            of("waited for another command"),
+            of("install: send lib/liba.so"),
+        );
+        assert_eq!(
+            (wait.flags, sent.flags),
+            (F_NOT_RECIPE | F_STEP, F_NOT_RECIPE | F_STEP)
+        );
+        // of the class of nothing else, whatever the name of the file that was sent
+        assert_eq!((wait.color, sent.color), (CLASS_OTHER, CLASS_OTHER));
+        assert!(!wait.is_bookkeeping() && !of("a_test (test)").is_bookkeeping());
+        assert!(of("a").is_bookkeeping() && !of("compile a").is_bookkeeping());
+
+        // the steps are on the timeline: it starts with the wait and ends with the send
+        assert_eq!((tr.t0_abs, tr.span), (100, 2_400));
+        assert_eq!((wait.ts, of("compile a").ts, sent.ts), (0, 900, 1_900));
+        let bands: Vec<_> = tr
+            .bands
+            .iter()
+            .map(|band| (band.gutter.as_str(), band.base, band.nrows))
+            .collect();
+        // the wait, the action, the test and the send are one after the other in one lane
+        assert_eq!(bands, [("buck2", 0, 1), ("cache", 1, 1)]);
+        assert_eq!((wait.lane, sent.lane, of("compile a").lane), (0, 0, 0));
+
+        // and they are not actions
+        let actions = tr.selected_summary(None);
+        assert_eq!(
+            (actions.actions, actions.lanes, actions.span_us),
+            (1, 1, 100)
+        );
+
+        // a command that only waited has a timeline of its wait
+        let text = format!(
+            "[\n{}\n]\n",
+            row("command", "waited for another command", 100, 800)
+        );
+        let (path, _scratch) = tmp_file("wait-trace.json", &text);
+        let tr = parse(&path).expect("should parse a trace with one step and no action");
+        assert_eq!((tr.acts.len(), tr.t0_abs, tr.span), (1, 100, 800));
+        let bands: Vec<_> = tr
+            .bands
+            .iter()
+            .map(|band| (band.gutter.as_str(), band.base, band.nrows))
+            .collect();
+        assert_eq!(bands, [("buck2", 0, 1)]);
     }
 
     #[test]

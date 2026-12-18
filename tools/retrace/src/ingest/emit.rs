@@ -19,6 +19,8 @@
 //! alphabetical — all shapes the readers are order- and
 //! whitespace-insensitive to.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::sync::Mutex;
 use std::sync::PoisonError;
@@ -31,11 +33,18 @@ use serde_json::Value;
 use serde_json::json;
 
 use crate::graph::UnwrittenRows;
+use crate::ingest::guard;
+use crate::ingest::guard::RowGuard;
 use crate::ingest::scan::ActionRec;
 use crate::ingest::scan::Scan;
 use crate::ingest::scan::StageDetails;
 use crate::ingest::scan::StageRec;
 use crate::ingest::scan::TsetDef;
+use crate::ingest::testrun::Case;
+use crate::ingest::testrun::TestRec;
+use crate::ingest::testrun::Tests;
+use crate::ingest::testrun::What;
+use crate::ingest::testrun::status_name;
 use crate::ingest::unwritten::InMemory;
 use crate::ingest::unwritten::Want;
 use crate::types::CaptureState;
@@ -178,7 +187,18 @@ fn emit_counters(
     }
 }
 
-/// One trace event to be emitted: an action or a phase row, with its
+/// What the row of a slot is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotKind {
+    Action,
+    Phase,
+    /// A test listing or a test process.
+    Test,
+    /// A step of the command itself.
+    Step,
+}
+
+/// One trace event to be emitted: an action, a phase, a test or a step row, with its
 /// lane assigned by the packer.  The event OBJECT is not built until
 /// the moment it is written — 767k live `serde_json::Map`s cost 6 GiB
 /// on a real capture, and reordering a parallel vector of them is how
@@ -187,8 +207,9 @@ fn emit_counters(
 struct EvSlot {
     ts: i64,
     dur: i64,
-    recipe: bool,
-    /// index into `scan.actions` (recipe) or the kept-phase list
+    kind: SlotKind,
+    /// index into `scan.actions`, into `scan.phases`, into the tests' rows or into the
+    /// steps
     idx: usize,
     lane: usize,
 }
@@ -1643,7 +1664,10 @@ fn action_event(
     args.insert("span_id".to_owned(), json!(a.sid));
     if a.failed {
         args.insert("failed".to_owned(), json!(true));
-        args.insert("error_kind".to_owned(), json!(a.error_kind));
+        // a test process is failed, with no kind of error, where only a test case of it failed
+        if !a.error_kind.is_empty() {
+            args.insert("error_kind".to_owned(), json!(a.error_kind));
+        }
     }
     if let Some(reference) = a.execution {
         args.insert(
@@ -2135,6 +2159,542 @@ fn action_event(
     obj
 }
 
+/// The most test cases of one test process that its row names. Of a process with more, the
+/// row names those that did not pass before those that did: a failure is not the one left
+/// out.
+const MAX_TEST_RESULTS: usize = 5_000;
+
+/// How many of `cases` ended in each way, by the name of the status, and what their own
+/// durations add up to: nothing where no result has a duration.
+fn case_figures<'a>(
+    cases: impl Iterator<Item = &'a Case>,
+) -> (BTreeMap<Cow<'static, str>, usize>, Option<i64>) {
+    let mut statuses = BTreeMap::new();
+    let mut case_us = None;
+    for result in cases.filter_map(|case| case.result) {
+        *statuses.entry(status_name(result.status)).or_default() += 1;
+        if let Some(dur) = result.dur_us {
+            case_us = Some(case_us.unwrap_or(0i64).saturating_add(dur));
+        }
+    }
+    (statuses, case_us)
+}
+
+/// One test listing or test process -> one `cat:"test"` X record. It is the record of an
+/// action in all that an action has, because [`action_event`] makes it, so that `args` means
+/// what an action's means. `args.test` holds what only a test has.
+fn test_event(
+    t: &TestRec,
+    ctx: &EventCtx<'_>,
+    name: &str,
+    serial: usize,
+    lane: usize,
+) -> serde_json::Map<String, Value> {
+    let category = [match t.what {
+        What::Listing => "test_listing",
+        What::Run => "test_run",
+    }
+    .to_owned()];
+    let own = EventCtx {
+        cfgs: std::slice::from_ref(&t.cfg),
+        categories: &category,
+        ..*ctx
+    };
+    let mut obj = action_event(&t.rec, &t.stages, &own, name, serial, lane);
+    obj.insert("cat".to_owned(), json!("test"));
+
+    let mut test = serde_json::Map::new();
+    test.insert("suite".to_owned(), json!(t.suite));
+    match t.what {
+        What::Listing => {
+            test.insert("what".to_owned(), json!("listing"));
+        }
+        What::Run => {
+            test.insert("what".to_owned(), json!("run"));
+            test.insert("cases".to_owned(), json!(t.cases.len()));
+            let mut cases: Vec<&Case> = t.cases.iter().collect();
+            if cases.len() > MAX_TEST_RESULTS {
+                // Where cases are left out, those that failed come first, then the others
+                // that did not pass, then those that passed, in the log's order within each:
+                // a case is left out only where none of a later group is kept.
+                cases.sort_by_key(|case| match (case.failed(), case.passed()) {
+                    (true, _) => 0,
+                    (false, false) => 1,
+                    (false, true) => 2,
+                });
+            }
+            let results: Vec<Value> = cases
+                .into_iter()
+                .take(MAX_TEST_RESULTS)
+                .map(|case| {
+                    json!([
+                        case.name,
+                        case.result.map(|result| status_name(result.status)),
+                        case.result.and_then(|result| result.dur_us),
+                    ])
+                })
+                .collect();
+            test.insert("results".to_owned(), Value::Array(results));
+            if t.cases.len() > MAX_TEST_RESULTS {
+                test.insert(
+                    "results_omitted".to_owned(),
+                    json!(t.cases.len() - MAX_TEST_RESULTS),
+                );
+            }
+            let (statuses, case_us) = case_figures(t.cases.iter());
+            test.insert("statuses".to_owned(), json!(statuses));
+            if let Some(case_us) = case_us {
+                test.insert("case_us".to_owned(), json!(case_us));
+            }
+        }
+    }
+    for (key, instructions) in [
+        ("instructions_user", t.instructions_user),
+        ("instructions_kernel", t.instructions_kernel),
+    ] {
+        if let Some(instructions) = instructions {
+            test.insert(key.to_owned(), json!(instructions));
+        }
+    }
+    if let Some(Value::Object(args)) = obj.get_mut("args") {
+        args.insert("test".to_owned(), Value::Object(test));
+    }
+    obj
+}
+
+/// Whether a stage is the test's own command running, here or on a remote worker.
+fn test_ran(stage: &StageRec) -> bool {
+    matches!(
+        stage.name,
+        "Local.Execute" | "Local.WorkerExecute" | "Re.Execute"
+    )
+}
+
+/// The most of `intervals` that hold at one time. One that ends as another starts does not
+/// hold with it.
+fn most_at_once(intervals: &[(i64, i64)]) -> usize {
+    let mut edges: Vec<(i64, i32)> = intervals
+        .iter()
+        .flat_map(|&(start, end)| [(start, 1), (end, -1)])
+        .collect();
+    // an end sorts before a start at the same time
+    edges.sort_unstable();
+    let mut most = 0;
+    let mut now = 0;
+    for (_, step) in edges {
+        now += step;
+        most = most.max(now);
+    }
+    most as usize
+}
+
+/// What `run_end` says of the tests of a command: nothing for a command with none.
+///
+/// A test process ran for as long as its own command executed, as the executor's stages
+/// under its span record it: `ran_start_us`, `ran_end_us`, `at_once` and `process_us` are
+/// of those times. A process's span is longer: it starts with the wait for a slot and for
+/// the inputs. A command that was stopped and started again executed twice, and counts
+/// both times.
+fn tests_summary(tests: &Tests) -> Option<Value> {
+    if tests.rows.is_empty() && tests.unattributed == 0 && tests.whole == 0 && tests.torn == 0 {
+        return None;
+    }
+    let runs = || tests.rows.iter().filter(|t| t.what == What::Run);
+    let bounds = |rows: &mut dyn Iterator<Item = &TestRec>| {
+        rows.map(|t| (t.rec.ts, t.rec.ts.saturating_add(t.rec.dur)))
+            .reduce(|(start, end), (ts, to)| (start.min(ts), end.max(to)))
+    };
+    let mut out = serde_json::Map::new();
+    let mut put = |key: &str, value: Value| {
+        out.insert(key.to_owned(), value);
+    };
+    put("processes", json!(runs().count()));
+    put("listings", json!(tests.rows.len() - runs().count()));
+    put("cases", json!(runs().map(|t| t.cases.len()).sum::<usize>()));
+    let (statuses, case_us) = case_figures(runs().flat_map(|t| &t.cases));
+    put("statuses", json!(statuses));
+    if let Some(case_us) = case_us {
+        put("case_us", json!(case_us));
+    }
+    put("unattributed", json!(tests.unattributed));
+    if !tests.unattributed_statuses.is_empty() {
+        put("unattributed_statuses", json!(tests.unattributed_statuses));
+    }
+    put("whole", json!(tests.whole));
+    if !tests.whole_statuses.is_empty() {
+        put("whole_statuses", json!(tests.whole_statuses));
+    }
+    if tests.torn != 0 {
+        put("torn", json!(tests.torn));
+    }
+    // a process whose result a cache served did not run
+    let served = |t: &&TestRec| CACHE_KINDS.contains(&t.rec.execution_kind) || t.rec.last.reused;
+    let cached = runs().filter(served).count();
+    if cached != 0 {
+        put("cached", json!(cached));
+    }
+    if let Some((start, end)) = bounds(&mut tests.rows.iter()) {
+        put("start_us", json!(start));
+        put("end_us", json!(end));
+    }
+    if let Some((start, end)) = bounds(&mut runs()) {
+        put("process_start_us", json!(start));
+        put("process_end_us", json!(end));
+    }
+    let ran: Vec<(i64, i64)> = runs()
+        .flat_map(|t| {
+            t.stages
+                .iter()
+                .filter(|stage| test_ran(stage))
+                .filter_map(|stage| clipped_stage(stage, t.rec.ts, t.rec.dur))
+        })
+        .filter(|(start, end)| end > start)
+        .collect();
+    let ran_bounds = ran
+        .iter()
+        .copied()
+        .reduce(|(start, end), (from, to)| (start.min(from), end.max(to)));
+    if let Some((start, end)) = ran_bounds {
+        put("ran_start_us", json!(start));
+        put("ran_end_us", json!(end));
+        put("at_once", json!(most_at_once(&ran)));
+        let process_us = runs()
+            .filter_map(|t| stage_union_us(&t.stages, t.rec.ts, t.rec.dur, test_ran))
+            .fold(0i64, i64::saturating_add);
+        put("process_us", json!(process_us));
+    }
+    if let Some(session) = &tests.session {
+        put("session", json!(session));
+    }
+    if let Some(id) = &tests.session_id {
+        put("session_id", json!(id));
+    }
+    if let Some(code) = tests.exit_code {
+        put("exit", json!(code));
+    }
+    Some(Value::Object(out))
+}
+
+/// Says in the row of a command what buck2's memory-pressure scheduler did to it: `held`.
+/// The row starts at `ts`, lasts `dur` and has `stages`.
+///
+/// `args.guard` has the holds, the runs that were discarded and the decisions, each by its
+/// offset from the row's start. `args.stages` gains `memory_hold_us` and `discarded_run_us`,
+/// and its residual `daemon_us` is then what neither a stage nor a hold covers. No stretch
+/// is counted by two of the stages: what a discarded run or a remote stage covers of a hold
+/// is the run's or the remote stage's, and the time for which a command was frozen inside
+/// the run that counted is taken out of `execute_us`.
+fn say_held(
+    row: &mut serde_json::Map<String, Value>,
+    held: &RowGuard,
+    all: &guard::Guard,
+    ts: i64,
+    dur: i64,
+    stages: &[StageRec],
+) {
+    let Some(Value::Object(args)) = row.get_mut("args") else {
+        return;
+    };
+    let offset = |at: i64| at.saturating_sub(ts);
+    let decisions: Vec<Value> = held
+        .decisions
+        .iter()
+        .map(|decided| {
+            let event = &all.decisions[decided.event as usize];
+            let mut said = serde_json::Map::new();
+            said.insert("kind".to_owned(), json!(event.decision.name()));
+            said.insert("offset_us".to_owned(), json!(offset(event.ts)));
+            if !decided.in_a_hold {
+                said.insert("unpaired".to_owned(), json!(true));
+            }
+            if let Some((start, end)) = decided.run {
+                said.insert("run_offset_us".to_owned(), json!(offset(start)));
+                said.insert("ran_us".to_owned(), json!(end - start));
+            }
+            for (key, value) in [
+                ("memory", event.memory),
+                ("memory_peak", event.memory_peak),
+                ("all_memory", Some(event.all_memory)),
+                ("pressure", Some(event.pressure)),
+                ("running", Some(event.running)),
+                ("suspended", Some(event.suspended)),
+            ] {
+                if let Some(value) = value {
+                    said.insert(key.to_owned(), json!(value));
+                }
+            }
+            Value::Object(said)
+        })
+        .collect();
+    let holds: Vec<Value> = held
+        .holds
+        .iter()
+        .map(|hold| json!([hold.held.name(), offset(hold.start), hold.end - hold.start]))
+        .collect();
+    let discarded: Vec<Value> = held
+        .discarded
+        .iter()
+        .map(|(start, end)| json!([offset(*start), end - start]))
+        .collect();
+    let mut guard = serde_json::Map::new();
+    guard.insert("version".to_owned(), json!(1));
+    guard.insert("holds".to_owned(), Value::Array(holds));
+    if !discarded.is_empty() {
+        guard.insert("discarded".to_owned(), Value::Array(discarded));
+    }
+    guard.insert("events".to_owned(), Value::Array(decisions));
+    guard.insert("held_us".to_owned(), json!(held.held_us));
+    guard.insert("discarded_us".to_owned(), json!(held.discarded_us));
+    if held.unpaired() != 0 {
+        guard.insert("unpaired".to_owned(), json!(held.unpaired()));
+    }
+    args.insert("guard".to_owned(), Value::Object(guard));
+
+    if held.holds.is_empty() {
+        return;
+    }
+    // what a stage or a hold covers: the residual, and the gaps it is made of, are the rest
+    let mut covered: Vec<(i64, i64)> = stages
+        .iter()
+        .filter_map(|s| clipped_stage(s, ts, dur))
+        .chain(held.holds.iter().filter_map(|hold| {
+            let end = ts.checked_add(dur)?;
+            Some((hold.start.clamp(ts, end), hold.end.clamp(ts, end)))
+        }))
+        .filter(|(start, end)| end > start)
+        .collect();
+    covered.sort_unstable();
+    let covered = merge_intervals(&covered);
+    let gaps = [
+        covered.first().map_or(0, |first| first.0 - ts),
+        covered
+            .windows(2)
+            .fold(0i64, |sum, pair| sum.saturating_add(pair[1].0 - pair[0].1)),
+        covered
+            .last()
+            .map_or(0, |last| ts.saturating_add(dur) - last.1),
+    ];
+    if let Some(Value::Object(re)) = args.get_mut("re")
+        && re.contains_key("gap_pre_us")
+    {
+        let keys = ["gap_pre_us", "gap_inter_us", "gap_post_us"];
+        if gaps == [0; 3] {
+            // as for a row that never had a gap: the keys, and what is said of a gap alone
+            for key in keys
+                .into_iter()
+                .chain(["prepare_command_us", "finish_action_us"])
+            {
+                re.remove(key);
+            }
+        } else {
+            for (key, gap) in keys.into_iter().zip(gaps) {
+                re.insert(key.to_owned(), json!(gap));
+            }
+        }
+        if re.is_empty() {
+            args.remove("re");
+        }
+    }
+    let st = args
+        .entry("stages")
+        .or_insert_with(|| Value::Object(Default::default()));
+    let Value::Object(st) = st else {
+        return;
+    };
+    // what a discarded run or a remote stage covers of a hold is that stage's
+    let hold_us = held.held_us - held.held_elsewhere_us;
+    if hold_us > 0 {
+        st.insert("memory_hold_us".to_owned(), json!(hold_us));
+    }
+    if !held.discarded.is_empty() {
+        st.insert("discarded_run_us".to_owned(), json!(held.discarded_us));
+    }
+    if held.held_in_run_us > 0
+        && let Some(ran) = st.get("execute_us").and_then(Value::as_i64)
+    {
+        st.insert(
+            "execute_us".to_owned(),
+            json!((ran - held.held_in_run_us).max(0)),
+        );
+    }
+    let covered = covered
+        .iter()
+        .fold(0i64, |sum, (s, e)| sum.saturating_add(e.saturating_sub(*s)));
+    let residual = dur.saturating_sub(covered);
+    if residual > 1000 {
+        st.insert("daemon_us".to_owned(), json!(residual));
+    } else {
+        st.remove("daemon_us");
+    }
+}
+
+/// What `run_end` says of buck2's memory-pressure scheduler: nothing for a log that has no
+/// event of it, which says nothing of whether a command was held.
+fn guard_summary(all: &guard::Guard, held: &guard::Resolved) -> Option<Value> {
+    if !all.recorded() {
+        return None;
+    }
+    let rows = |of: guard::Held| held.rows().filter(|row| row.was(of)).count();
+    let with_a_hold = |rows: &FxHashMap<usize, RowGuard>| {
+        rows.values().filter(|row| !row.holds.is_empty()).count()
+    };
+    let sum = |of: fn(&RowGuard) -> i64| held.rows().map(of).fold(0i64, i64::saturating_add);
+    let mut out = serde_json::Map::new();
+    let mut put = |key: &str, value: Value| {
+        out.insert(key.to_owned(), value);
+    };
+    put("version", json!(1));
+    put("readings", json!(all.readings));
+    put("decisions", json!(all.decisions.len()));
+    put("unmatched", json!(held.unmatched));
+    put(
+        "unpaired",
+        json!(held.rows().map(RowGuard::unpaired).sum::<u64>()),
+    );
+    for (key, count) in [
+        ("ambiguous", held.ambiguous),
+        ("other_command", all.other_command),
+        ("unknown", all.unknown),
+    ] {
+        if count != 0 {
+            put(key, json!(count));
+        }
+    }
+    put("delayed_start", json!(rows(guard::Held::DelayedStart)));
+    put("stopped", json!(rows(guard::Held::Stopped)));
+    put("frozen", json!(rows(guard::Held::Frozen)));
+    put("actions", json!(with_a_hold(&held.actions)));
+    put("tests", json!(with_a_hold(&held.tests)));
+    put("held_us", json!(sum(|row| row.held_us)));
+    put("frozen_us", json!(sum(RowGuard::frozen_us)));
+    put("discarded_us", json!(sum(|row| row.discarded_us)));
+    if let Some(peak) = all.peak_memory {
+        put("peak_memory", json!(peak));
+        put("peak_memory_cache", json!(all.peak_cache));
+        put("peak_memory_of", json!(all.events));
+    }
+    if all.switched_off {
+        put("suspension", json!("disabled"));
+    }
+    Some(Value::Object(out))
+}
+
+/// The most steps of a command that its trace has rows for.
+const MAX_STEP_ROWS: usize = 2_000;
+
+/// The spans of a command that the timeline draws as steps of the command itself, by the
+/// kind that the command profile keeps each as, each with what its row is called. The
+/// spans that only enclose others are not among them, and neither are the phases.
+const STEP_KINDS: [(&str, &str); 10] = [
+    ("DiceBlockConcurrentCommand", "waited for another command"),
+    (
+        "ExclusiveCommandWait",
+        "waited for another command (exclusive)",
+    ),
+    ("FileWatcher", "file watcher sync"),
+    ("ConnectToInstaller", "install: connect to the installer"),
+    ("InstallEventInfo", "install: send"),
+    ("CreateOutputSymlinks", "create output links"),
+    ("SetupLocalResources", "set up local resources for tests"),
+    ("ReleaseLocalResources", "release local resources"),
+    ("BxlEnsureArtifacts", "BXL: ensure artifacts"),
+    ("CqueryUniverseBuild", "build the query universe"),
+];
+
+/// A step of the command itself that has a row: a span that the command profile kept.
+struct Step {
+    ts: i64,
+    dur: i64,
+    /// What its row is called.
+    name: String,
+    /// What only a step has: the kind of its span, and what the log says of it.
+    facts: serde_json::Map<String, Value>,
+}
+
+/// The steps of the command that have a row, in the order of their starts, and how many
+/// more have none. A step is a span of one of [`STEP_KINDS`] that lasted a millisecond or
+/// more. A trace has rows for [`MAX_STEP_ROWS`] at most: of more, the longest have them, so
+/// that the timeline is right about where the command's time went.
+///
+/// Every command takes the daemon's gate, which is an `ExclusiveCommandWait` span. It is a
+/// wait for another command, and a step, only where the log names that command.
+fn command_steps(profile: &crate::command_profile::CommandProfile) -> (Vec<Step>, usize) {
+    use std::cmp::Reverse;
+    let waited_for_none = |span: &crate::command_profile::ObservedInterval| {
+        span.kind == "ExclusiveCommandWait" && span.label.as_deref().is_none_or(str::is_empty)
+    };
+    let mut drawn: Vec<_> = profile
+        .lifecycle
+        .iter()
+        .filter(|span| span.duration_us >= 1_000 && !waited_for_none(span))
+        .filter_map(|span| {
+            let (_, called) = STEP_KINDS.iter().find(|(kind, _)| *kind == span.kind)?;
+            Some((span, *called, profile.absolute_us(span.start_offset_us)?))
+        })
+        .collect();
+    let left_out = drawn.len().saturating_sub(MAX_STEP_ROWS);
+    if left_out != 0 {
+        drawn.sort_by_key(|(span, _, ts)| (Reverse(span.duration_us), *ts));
+        drawn.truncate(MAX_STEP_ROWS);
+    }
+    drawn.sort_by_key(|(span, _, ts)| (*ts, span.duration_us));
+
+    let mut steps = Vec::with_capacity(drawn.len());
+    // steps of one name are told apart as actions of one name are
+    let mut named: FxHashMap<String, u32> = FxHashMap::default();
+    for (span, called, ts) in drawn {
+        let mut name = called.to_owned();
+        let mut facts = serde_json::Map::new();
+        let mut put = |key: &str, value: &str| {
+            facts.insert(key.to_owned(), json!(value));
+        };
+        put("what", &span.kind);
+        let said = span.label.as_deref().filter(|said| !said.is_empty());
+        match (span.kind.as_str(), said) {
+            ("DiceBlockConcurrentCommand", Some(id)) => put("other_command", id),
+            ("ExclusiveCommandWait", Some(command)) => put("command_name", command),
+            ("ConnectToInstaller", Some(at)) => put("installer", at),
+            ("SetupLocalResources", Some(target)) => put("target", target),
+            // the profile keeps the name of what was sent and its path as one text
+            ("InstallEventInfo", Some(sent)) => {
+                let (artifact, path) = sent.split_once(' ').unwrap_or((sent, ""));
+                if !artifact.is_empty() {
+                    name = format!("{called} {artifact}");
+                    put("artifact", artifact);
+                }
+                if !path.is_empty() {
+                    put("path", path);
+                }
+            }
+            _ => {}
+        }
+        if span.cancelled {
+            facts.insert("cancelled".to_owned(), json!(true));
+        }
+        let n = named.entry(name.clone()).or_insert(0);
+        *n += 1;
+        steps.push(Step {
+            ts,
+            dur: span.duration_us,
+            name: display_name(&name, *n),
+            facts,
+        });
+    }
+    (steps, left_out)
+}
+
+/// The row of a step of the command itself, on the lane `lane` of the file.
+fn step_event(step: &Step, ctx: &EventCtx<'_>, lane: usize) -> Value {
+    json!({
+        "ph": "X", "cat": "command", "name": step.name,
+        "ts": step.ts, "dur": step.dur, "pid": PID, "tid": lane,
+        "args": {
+            "src": "command_step", "host": "buck2", "v": 1, "run": ctx.run, "slot": lane,
+            "step": step.facts,
+        },
+    })
+}
+
 /// The action's row name: the converter suffixes ` ~N` to the Nth
 /// action sharing a short name, leaving the first unsuffixed.
 fn display_name(short: &str, ordinal: u32) -> String {
@@ -2148,12 +2708,14 @@ fn display_name(short: &str, ordinal: u32) -> String {
 /// The same immutable projection is used by serial and parallel workers.
 /// Lane assignment, duplicate ordinals and display serials are never recomputed
 /// from completion order.
-/// Points each entry of Buck's reported critical path at the trace's action records for its
-/// spans, by their position among the records the trace writes in `order` (every slot is an
-/// action record). Lets a viewer open those actions when there is no dependency graph.
+/// Points each entry of Buck's reported critical path at the trace's records of the actions
+/// and the tests of its spans, by their position among the records the trace writes in
+/// `order`. Lets a viewer open them when there is no dependency graph. An entry is linked by
+/// the spans it names and by nothing else: one that names none points at nothing.
 fn link_reported_path(
     profile: &mut crate::command_profile::CommandProfile,
     actions: &[Box<ActionRec>],
+    tests: &[TestRec],
     slots: &[EvSlot],
     order: &[usize],
 ) {
@@ -2163,8 +2725,15 @@ fn link_reported_path(
     let position: FxHashMap<u64, u32> = order
         .iter()
         .enumerate()
-        .filter(|(_, k)| slots[**k].recipe)
-        .map(|(pos, k)| (actions[slots[*k].idx].sid, pos as u32))
+        .filter_map(|(pos, k)| {
+            let slot = &slots[*k];
+            let sid = match slot.kind {
+                SlotKind::Action => actions[slot.idx].sid,
+                SlotKind::Test => tests[slot.idx].rec.sid,
+                SlotKind::Phase | SlotKind::Step => return None,
+            };
+            Some((sid, pos as u32))
+        })
         .collect();
     for entry in &mut path.entries {
         entry.acts = entry
@@ -2176,26 +2745,53 @@ fn link_reported_path(
 }
 
 /// The row of the slot `e`. The row of an action is made once: making it gives up all of
-/// the action that the graph is not worked out from.
+/// the action that the graph is not worked out from. `test_names` are the names of the
+/// tests' rows, `held` is what buck2's memory-pressure scheduler did to each row, and
+/// `steps` are the steps of the command itself.
 fn slot_event(
     e: &EvSlot,
     records: &Records,
     scan: &Scan,
     ctx: &EventCtx<'_>,
     ordinals: &[u32],
+    test_names: &[String],
+    held: &guard::Resolved,
+    steps: &[Step],
 ) -> anyhow::Result<Value> {
-    if e.recipe {
+    if e.kind == SlotKind::Step {
+        Ok(step_event(&steps[e.idx], ctx, e.lane))
+    } else if e.kind == SlotKind::Action {
         let ordinal = ordinals[e.idx];
         records.row(e.idx, scan, ordinal, |a, stages| {
-            Value::Object(action_event(
+            let mut row = action_event(
                 a,
                 stages,
                 ctx,
                 &display_name(a.short(), ordinal),
                 e.idx + 1,
                 e.lane,
-            ))
+            );
+            if let Some(held) = held.actions.get(&e.idx) {
+                say_held(&mut row, held, &scan.guard, a.ts, a.dur, stages);
+            }
+            Value::Object(row)
         })
+    } else if e.kind == SlotKind::Test {
+        // the tests are numbered after the actions
+        let serial = records.cells.len() + e.idx + 1;
+        let test = &scan.tests.rows[e.idx];
+        let mut row = test_event(test, ctx, &test_names[e.idx], serial, e.lane);
+        if let Some(held) = held.tests.get(&e.idx) {
+            say_held(
+                &mut row,
+                held,
+                &scan.guard,
+                test.rec.ts,
+                test.rec.dur,
+                &test.stages,
+            );
+        }
+        Ok(Value::Object(row))
     } else {
         let p = &scan.phases[e.idx];
         let mut obj = json!({
@@ -2845,7 +3441,7 @@ fn emit_with_options(
         slots.push(EvSlot {
             ts: a.ts,
             dur: a.dur,
-            recipe: true,
+            kind: SlotKind::Action,
             idx: i,
             lane: 0,
         });
@@ -2854,20 +3450,83 @@ fn emit_with_options(
         slots.push(EvSlot {
             ts: scan.phases[i].ts,
             dur: scan.phases[i].dur,
-            recipe: false,
+            kind: SlotKind::Phase,
             idx: i,
             lane: 0,
         });
     }
-    if slots.is_empty() && !scan.command_profile.has_evidence() {
+    if slots.is_empty() && scan.tests.rows.is_empty() && !scan.command_profile.has_evidence() {
         anyhow::bail!(
             "{trace_label}: no completed actions or command-profile evidence were recorded"
         );
     }
     // Packing and file emission use the same stable timestamp order.
-    let (lanes, order) = pack_lanes(&mut slots);
+    let (lanes, mut order) = pack_lanes(&mut slots);
     let n_events = slots.len();
-    link_reported_path(&mut scan.command_profile, &scan.actions, &slots, &order);
+    // The tests have lanes of their own after the others', and their rows follow the
+    // others': no lane and no place of an action's row depends on the tests of its command.
+    let mut test_slots: Vec<EvSlot> = scan
+        .tests
+        .rows
+        .iter()
+        .enumerate()
+        .map(|(idx, test)| EvSlot {
+            ts: test.rec.ts,
+            dur: test.rec.dur,
+            kind: SlotKind::Test,
+            idx,
+            lane: 0,
+        })
+        .collect();
+    let (test_lanes, test_order) = pack_lanes(&mut test_slots);
+    order.extend(test_order.into_iter().map(|k| slots.len() + k));
+    for slot in &mut test_slots {
+        slot.lane += lanes;
+    }
+    slots.append(&mut test_slots);
+    // So have the steps of the command itself, after the tests', and their rows follow the
+    // tests'.
+    let (steps, steps_left_out) = command_steps(&scan.command_profile);
+    let mut step_slots: Vec<EvSlot> = steps
+        .iter()
+        .enumerate()
+        .map(|(idx, step)| EvSlot {
+            ts: step.ts,
+            dur: step.dur,
+            kind: SlotKind::Step,
+            idx,
+            lane: 0,
+        })
+        .collect();
+    let (_, step_order) = pack_lanes(&mut step_slots);
+    order.extend(step_order.into_iter().map(|k| slots.len() + k));
+    for slot in &mut step_slots {
+        slot.lane += lanes + test_lanes;
+    }
+    slots.append(&mut step_slots);
+    // Tests of one name are told apart as actions of one name are.
+    let mut named: FxHashMap<&str, u32> = FxHashMap::default();
+    let test_names: Vec<String> = scan
+        .tests
+        .rows
+        .iter()
+        .map(|test| {
+            let n = named.entry(test.rec.short()).or_insert(0);
+            *n += 1;
+            display_name(test.rec.short(), *n)
+        })
+        .collect();
+    let tests = tests_summary(&scan.tests);
+    // what the scheduler did to each row, worked out while the scan still has every row
+    let held = guard::resolve(&scan.guard, &scan.actions, &scan.stages, &scan.tests.rows);
+    let guard_summary = guard_summary(&scan.guard, &held);
+    link_reported_path(
+        &mut scan.command_profile,
+        &scan.actions,
+        &scan.tests.rows,
+        &slots,
+        &order,
+    );
 
     // Aggregates for run_end, computed from the projection so the
     // record body and the tallies cannot disagree.
@@ -2992,18 +3651,25 @@ fn emit_with_options(
         Outcome::Failed => Some(1),
         Outcome::Unknown => None,
     };
-    let span_min = slots.iter().map(|e| e.ts).min().unwrap_or(0);
-    let span_max = slots
+    // the span of the actions and the phases, as the first status line says it
+    let of_actions = |e: &&EvSlot| matches!(e.kind, SlotKind::Action | SlotKind::Phase);
+    let not_tests = || slots.iter().filter(of_actions);
+    let span_min = not_tests().map(|e| e.ts).min().unwrap_or(0);
+    let span_max = not_tests()
+        .map(|e| e.ts.saturating_add(e.dur))
+        .max()
+        .unwrap_or(0);
+    let last_end = slots
         .iter()
         .map(|e| e.ts.saturating_add(e.dur))
         .max()
         .unwrap_or(0);
-    let t_end = scan.cmd_end.map(|(ts, _)| ts).unwrap_or(if span_max != 0 {
-        span_max
+    let t_end = scan.cmd_end.map(|(ts, _)| ts).unwrap_or(if last_end != 0 {
+        last_end
     } else {
         scan.start_time_us
     });
-    let run_end = json!({
+    let mut run_end = json!({
         "ph": "M", "cat": "run", "name": "run_end", "ts": t_end, "pid": PID,
         "args": {
             "v": 1, "run": run, "exit": exit, "outcome": outcome.as_str(),
@@ -3016,6 +3682,15 @@ fn emit_with_options(
             },
         },
     });
+    if let Some(tests) = &tests {
+        run_end["args"]["tests"] = tests.clone();
+    }
+    if let Some(guard) = guard_summary {
+        run_end["args"]["guard"] = guard;
+    }
+    if !steps.is_empty() {
+        run_end["args"]["steps"] = json!({"rows": steps.len(), "left_out": steps_left_out});
+    }
 
     let counters: Vec<Value> = scan
         .snapshots
@@ -3073,7 +3748,16 @@ fn emit_with_options(
             // each row with the place in `text` of its line, where it goes to a file
             let made = range.map(|position| {
                 let slot = &slots[order[position]];
-                let row = slot_event(slot, &records, &scan, &ectx, &dup_ordinal)?;
+                let row = slot_event(
+                    slot,
+                    &records,
+                    &scan,
+                    &ectx,
+                    &dup_ordinal,
+                    &test_names,
+                    &held,
+                    &steps,
+                )?;
                 let at = text.len();
                 if to_a_file {
                     serde_json::to_writer(&mut text, &row)?;
@@ -3109,6 +3793,19 @@ fn emit_with_options(
         scan.snapshots.len(),
         run,
     )];
+    if let Some(tests) = &tests {
+        let counted = |key: &str, one: &str, many: &str| {
+            let n = tests[key].as_u64().unwrap_or(0);
+            format!("{n} {}", if n == 1 { one } else { many })
+        };
+        status_lines.push(format!(
+            "{}: {} ({}), {}",
+            trace_label,
+            counted("processes", "test process", "test processes"),
+            counted("cases", "test case", "test cases"),
+            counted("listings", "test listing", "test listings"),
+        ));
+    }
 
     let activity_scope = scan.capture_scope == crate::types::CaptureScope::CurrentActionAncestors;
     let has_structural_graph = activity_scope
@@ -4455,7 +5152,11 @@ mod lane_order_tests {
             .map(|(i, &(ts, dur))| EvSlot {
                 ts,
                 dur,
-                recipe: i % 3 != 0,
+                kind: if i % 3 != 0 {
+                    SlotKind::Action
+                } else {
+                    SlotKind::Phase
+                },
                 idx: i * 5 + 7,
                 lane: usize::MAX,
             })
@@ -4489,7 +5190,7 @@ mod lane_order_tests {
         assert_eq!(count, release.len());
         for (i, slot) in actual.iter().enumerate() {
             assert_eq!((slot.ts, slot.dur), specs[i]);
-            assert_eq!(slot.recipe, i % 3 != 0);
+            assert_eq!(slot.kind == SlotKind::Action, i % 3 != 0);
             assert_eq!(slot.idx, i * 5 + 7);
         }
     }
@@ -4537,5 +5238,2436 @@ mod lane_order_tests {
                 .collect();
             assert_reference(&specs);
         }
+    }
+}
+
+#[cfg(test)]
+mod test_row_tests {
+    use super::*;
+    use crate::analyses;
+    use crate::detail;
+    use crate::ingest::testlog;
+    use crate::ingest::testlog::TEST_ALPHA;
+    use crate::ingest::testlog::TEST_BETA;
+    use crate::ingest::testlog::TestCommand;
+    use crate::types::Trace;
+
+    /// The microsecond that the logs of `testlog` start at.
+    const T0: i64 = 1_700_000_000_000_000;
+    const S: i64 = 1_000_000;
+    const BUILT: TestCommand = TestCommand {
+        actions: true,
+        torn: false,
+    };
+
+    /// What a log is emitted as.
+    struct Emitted {
+        /// The rows of its trace.
+        rows: Vec<Value>,
+        /// The trace as it is read from the file of those rows.
+        read: Trace,
+        /// The first thing the emission says, less the name of the file it wrote.
+        said: String,
+        /// Keeps the file of the rows, which a later read of the trace opens again.
+        _scratch: tempfile::TempDir,
+    }
+
+    fn emitted_of(log: &std::path::Path) -> Emitted {
+        let (dir, scratch) = crate::scratch_dir();
+        let log = crate::ingest::infer(log).unwrap();
+        let scan = testlog::runtime()
+            .block_on(crate::ingest::scan::scan(&log))
+            .unwrap();
+        let (trace, _graph, said) = testlog::emitted_files(scan, &dir, "tests", false);
+        let (_file, said) = said[0].split_once(": ").unwrap();
+        Emitted {
+            rows: serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap(),
+            read: crate::parse::parse(trace.to_str().unwrap()).unwrap(),
+            said: said.to_owned(),
+            _scratch: scratch,
+        }
+    }
+
+    /// [`emitted_of`] the log of the test command `case`.
+    fn emitted_tests(case: TestCommand) -> Emitted {
+        let (dir, _scratch) = crate::scratch_dir();
+        emitted_of(&testlog::test_command_log(&dir, case))
+    }
+
+    /// [`emitted_tests`] of `case`, with `change` made to each event of its log.
+    fn emitted_changed(
+        case: TestCommand,
+        change: impl FnMut(&mut buck2_data::BuckEvent),
+    ) -> Emitted {
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::test_command_log(&dir, case);
+        testlog::rewrite_events(&log, change);
+        emitted_of(&log)
+    }
+
+    /// The report of its command that the test of the span `span` ends with, where `event`
+    /// is the end of that span.
+    fn report_at(
+        event: &mut buck2_data::BuckEvent,
+        span: u64,
+    ) -> Option<&mut Option<buck2_data::CommandExecution>> {
+        use buck2_data::buck_event::Data;
+        use buck2_data::span_end_event::Data as End;
+        let Some(Data::SpanEnd(end)) = &mut event.data else {
+            return None;
+        };
+        match &mut end.data {
+            Some(End::TestRun(run)) if event.span_id == span => Some(&mut run.command_report),
+            Some(End::TestDiscovery(listing)) if event.span_id == span => {
+                Some(&mut listing.command_report)
+            }
+            _ => None,
+        }
+    }
+
+    /// What `event` says of the test case `case`, where it is a result of that test case.
+    fn result_of<'a>(
+        event: &'a mut buck2_data::BuckEvent,
+        case: &str,
+    ) -> Option<&'a mut buck2_data::TestResult> {
+        use buck2_data::buck_event::Data;
+        use buck2_data::instant_event::Data as Instant;
+        match &mut event.data {
+            Some(Data::Instant(buck2_data::InstantEvent {
+                data: Some(Instant::TestResult(result)),
+            })) if result.name.ends_with(case) => Some(result),
+            _ => None,
+        }
+    }
+
+    /// The rows of the detail of `row`, by their keys.
+    fn detail_of(row: &Value) -> Vec<(&'static str, String)> {
+        let ctx = detail::PopupCtx {
+            t0: T0,
+            ..Default::default()
+        };
+        detail::popup_rows(row, &ctx)
+            .into_iter()
+            .map(|row| (row.key, row.value))
+            .collect()
+    }
+
+    fn tests_of(rows: &[Value]) -> Vec<&Value> {
+        rows.iter().filter(|row| row["cat"] == "test").collect()
+    }
+
+    fn run_end(rows: &[Value]) -> &Value {
+        rows.iter()
+            .find(|row| row["name"] == "run_end")
+            .expect("a trace ends with run_end")
+    }
+
+    #[test]
+    fn the_row_of_a_test_is_an_actions_row_with_what_only_a_test_has() {
+        let rows = emitted_tests(BUILT).rows;
+        let tests = tests_of(&rows);
+        let names: Vec<&str> = tests
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect();
+        // in the order they start; the second process of one test case has the mark of a
+        // second action of one name
+        assert_eq!(
+            names,
+            [
+                "alpha_test (test listing)",
+                "alpha_test (test: Alpha.fails)",
+                "alpha_test (test: 3 cases)",
+                "beta_test (test: Beta.only)",
+                "alpha_test (test: Alpha.fails) ~2",
+            ]
+        );
+
+        // the process that ran one test case, which failed
+        let one = tests[1];
+        assert_eq!((&one["ph"], &one["cat"]), (&json!("X"), &json!("test")));
+        assert_eq!(
+            (&one["ts"], &one["dur"]),
+            (&json!(T0 + 30 * S), &json!(16 * S))
+        );
+        let args = &one["args"];
+        for (key, expected) in [
+            ("target", json!("cell//demo:alpha_test (test: Alpha.fails)")),
+            ("src", json!("test_run")),
+            ("argv", json!(["alpha_test", "Alpha.fails"])),
+            // the test target's own configuration, which no action of the command has
+            ("cfg", json!("cfg:tests")),
+            ("kind", json!("local")),
+            ("exit", json!(1)),
+            ("sig", json!(0)),
+            ("failed", json!(true)),
+            ("span_id", json!(30)),
+            ("maxrss", json!(3 << 20)),
+            ("exec_us", json!(10 * S)),
+            ("winner", json!({"status": "Failure", "dur_us": 10 * S})),
+            // numbered after the two actions, by the order their spans ended
+            ("serial", json!("5")),
+        ] {
+            assert_eq!(args[key], expected, "{key}");
+        }
+        // the stages under its span, as an action's
+        assert_eq!(
+            args["activity"]["spans"],
+            json!([
+                ["Local.Queued", 0, 4 * S, false],
+                ["Local.MaterializeInputs", 4 * S, S, false],
+                ["Local.Execute", 5 * S, 10 * S, false],
+            ])
+        );
+        assert_eq!(
+            args["stages"],
+            json!({
+                "execute_us": 10 * S, "materialize_us": S, "materialize_source": "client_span",
+                "daemon_us": S,
+            })
+        );
+        assert_eq!(
+            args["test"],
+            json!({
+                "what": "run", "suite": TEST_ALPHA, "cases": 1,
+                "results": [["Alpha.fails", "fail", 9 * S]],
+                "statuses": {"fail": 1}, "case_us": 9 * S,
+                "instructions_user": 7_000, "instructions_kernel": 500,
+            })
+        );
+
+        // the bundle: each of its test cases by name, with or without a result
+        let bundle = &tests[2]["args"]["test"];
+        assert_eq!(bundle["cases"], 3);
+        assert_eq!(
+            bundle["results"],
+            json!([
+                ["Alpha.passes", "pass", 3 * S],
+                ["Alpha.skipped", "skip", null],
+                ["Alpha.silent", null, null],
+            ])
+        );
+        assert_eq!(bundle["statuses"], json!({"pass": 1, "skip": 1}));
+        assert_eq!(bundle["case_us"], 3 * S);
+        assert!(tests[2]["args"].get("failed").is_none());
+
+        // the process that a remote worker ran
+        let remote = &tests[3]["args"];
+        assert_eq!(remote["kind"], "remote");
+        assert_eq!(remote["re"]["kind"], "remote");
+        assert_eq!(remote["digest"], "beta:1");
+        assert_eq!(remote["test"]["suite"], TEST_BETA);
+        assert_eq!(
+            remote["activity"]["spans"],
+            json!([
+                ["Re.Queue", 0, 4 * S, false],
+                ["Re.Execute", 4 * S, 8 * S, false]
+            ])
+        );
+
+        // the listing
+        let listing = &tests[0]["args"];
+        assert_eq!(listing["src"], "test_listing");
+        assert_eq!(listing["argv"], json!(["alpha_test", "--list"]));
+        assert_eq!(
+            listing["test"],
+            json!({
+                "what": "listing", "suite": TEST_ALPHA,
+                "instructions_user": 7_000, "instructions_kernel": 500,
+            })
+        );
+
+        // the tests have lanes of their own, after the two that the actions have
+        let lanes: Vec<_> = tests
+            .iter()
+            .map(|row| row["tid"].as_u64().unwrap())
+            .collect();
+        assert_eq!(lanes, [2, 2, 3, 4, 2]);
+        // nothing that a test printed is in a row
+        let text = serde_json::to_string(&rows).unwrap();
+        assert!(!text.contains("printed by the test") && !text.contains("warned by the test"));
+        assert!(!text.contains("what the test case printed"));
+    }
+
+    /// The rows of the test command whose bundle, its third test, was started to run `cases`.
+    fn rows_of_a_bundle_of(cases: Vec<Case>) -> Vec<Value> {
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::test_command_log(&dir, TestCommand::default());
+        let log = crate::ingest::infer(&log).unwrap();
+        let mut scan = testlog::runtime()
+            .block_on(crate::ingest::scan::scan(&log))
+            .unwrap();
+        let bundle = scan
+            .tests
+            .rows
+            .iter_mut()
+            .find(|row| row.cases.len() == 3)
+            .unwrap();
+        bundle.cases = cases;
+        let (trace, _) = testlog::emitted(scan, &dir, false);
+        serde_json::from_slice(&trace).unwrap()
+    }
+
+    /// A test case that failed is named though more test cases than a row holds did not pass
+    /// before it: those that failed come before the others that did not pass.
+    #[test]
+    fn a_failed_case_is_named_though_more_cases_than_a_row_holds_did_not_pass_before_it() {
+        use buck2_data::TestStatus;
+        // every test case is skipped, or has no result, but the last two: one fails, and
+        // then one passes
+        let n = MAX_TEST_RESULTS + 3;
+        let case = |at: usize| {
+            let status = match at {
+                at if at == n - 2 => Some(TestStatus::Fail),
+                at if at == n - 1 => Some(TestStatus::Pass),
+                at if at % 2 == 0 => Some(TestStatus::Skip),
+                _ => None,
+            };
+            Case {
+                name: format!("Case.{at}"),
+                result: status.map(|status| crate::ingest::testrun::CaseResult {
+                    status: status as i32,
+                    dur_us: Some(2),
+                }),
+            }
+        };
+        let rows = rows_of_a_bundle_of((0..n).map(case).collect());
+        let test = &tests_of(&rows)[2]["args"]["test"];
+        assert_eq!(test["results_omitted"], 3);
+        let results = test["results"].as_array().unwrap();
+        assert_eq!(results.len(), MAX_TEST_RESULTS);
+        // the one that failed, and then the others that did not pass, in the log's order
+        let failed = format!("Case.{}", n - 2);
+        assert_eq!(results[0], json!([failed, "fail", 2]));
+        assert_eq!(results[1], json!(["Case.0", "skip", 2]));
+        assert_eq!(results[2], json!(["Case.1", null, null]));
+        assert_eq!(
+            results[MAX_TEST_RESULTS - 1][0],
+            format!("Case.{}", MAX_TEST_RESULTS - 2)
+        );
+        // the one that passed is left out, with two that did not pass
+        assert!(results.iter().all(|result| result[1] != "pass"));
+        // the counts are of all the test cases
+        let skipped = (0..n - 2).filter(|at| at % 2 == 0).count();
+        assert_eq!(
+            test["statuses"],
+            json!({"fail": 1, "pass": 1, "skip": skipped})
+        );
+        // so the detail names the one that failed
+        let cases = detail_of(tests_of(&rows)[2]);
+        let cases: Vec<&str> = value_of(&cases, "Test cases").unwrap().lines().collect();
+        assert!(cases[1].starts_with("failed "), "{}", cases[1]);
+        assert!(cases[1].ends_with(&failed), "{}", cases[1]);
+    }
+
+    #[test]
+    fn a_test_process_that_names_more_cases_than_a_row_holds_says_how_many_are_left_out() {
+        use buck2_data::TestStatus;
+        // every test case passed but three near the end: one failed, one has no result and
+        // one was skipped
+        let last = MAX_TEST_RESULTS + 6;
+        let case = |n: usize| Case {
+            name: format!("Case.{n}"),
+            result: (n != last - 1).then_some(crate::ingest::testrun::CaseResult {
+                status: match n {
+                    n if n == last - 2 => TestStatus::Fail,
+                    n if n == last => TestStatus::Skip,
+                    _ => TestStatus::Pass,
+                } as i32,
+                dur_us: Some(2),
+            }),
+        };
+        let rows = rows_of_a_bundle_of((0..MAX_TEST_RESULTS + 7).map(case).collect());
+        let test = &tests_of(&rows)[2]["args"]["test"];
+        assert_eq!(test["cases"], MAX_TEST_RESULTS + 7);
+        assert_eq!(test["results"].as_array().unwrap().len(), MAX_TEST_RESULTS);
+        assert_eq!(test["results_omitted"], 7);
+        // the counts and the time are of all the test cases
+        assert_eq!(
+            test["statuses"],
+            json!({"pass": MAX_TEST_RESULTS + 4, "fail": 1, "skip": 1})
+        );
+        assert_eq!(test["case_us"], 2 * (MAX_TEST_RESULTS + 6));
+        // The row names the test cases that did not pass first, in the log's order, and
+        // then those that passed: the seven it leaves out all passed.
+        let named: Vec<&str> = test["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| result[0].as_str().unwrap())
+            .collect();
+        let first = [last - 2, last - 1, last, 0, 1].map(|n| format!("Case.{n}"));
+        assert_eq!(named[..5], first);
+        assert_eq!(named[MAX_TEST_RESULTS - 1], format!("Case.{}", last - 10));
+        assert_eq!(
+            json!(test["results"].as_array().unwrap()[..3]),
+            json!([
+                [first[0], "fail", 2],
+                [first[1], null, null],
+                [first[2], "skip", 2]
+            ])
+        );
+        // so the detail, which says those that failed first, names the one that failed
+        let cases = detail_of(tests_of(&rows)[2]);
+        let cases: Vec<&str> = value_of(&cases, "Test cases").unwrap().lines().collect();
+        assert!(cases[1].starts_with("failed "), "{}", cases[1]);
+        assert!(cases[1].ends_with(&first[0]), "{}", cases[1]);
+
+        // a process whose test cases a row can all name has them in the log's order
+        let rows = emitted_tests(TestCommand::default()).rows;
+        let named: Vec<&str> = tests_of(&rows)[2]["args"]["test"]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|result| result[0].as_str().unwrap())
+            .collect();
+        assert_eq!(named, ["Alpha.passes", "Alpha.skipped", "Alpha.silent"]);
+    }
+
+    #[test]
+    fn a_process_that_exits_with_0_has_failed_where_a_test_case_of_it_did() {
+        use crate::types::F_FAILED;
+        // the process that ran `Alpha.fails`, with a command that ended well
+        let emitted = emitted_changed(TestCommand::default(), |event| {
+            if let Some(Some(report)) = report_at(event, 30) {
+                report.status = Some(buck2_data::command_execution::Status::Success(
+                    Default::default(),
+                ));
+                if let Some(details) = &mut report.details {
+                    details.signed_exit_code = Some(0);
+                }
+            }
+        });
+        let failed = tests_of(&emitted.rows)[1];
+        assert_eq!(failed["name"], "alpha_test (test: Alpha.fails)");
+        let args = &failed["args"];
+        assert_eq!((&args["exit"], &args["failed"]), (&json!(0), &json!(true)));
+        assert_eq!(args["test"]["statuses"], json!({"fail": 1}));
+        // no command failed, so the row names no kind of error
+        assert!(args.get("error_kind").is_none(), "{args}");
+        // the detail says what failed, as a failure
+        let result = |row: &Value| {
+            let ctx = detail::PopupCtx {
+                t0: T0,
+                ..Default::default()
+            };
+            let rows = detail::popup_rows(row, &ctx);
+            let result = rows.into_iter().find(|row| row.key == "Result");
+            result.map(|row| (row.value, row.failed))
+        };
+        assert_eq!(
+            result(failed),
+            Some((
+                "FAILED: 1 test case failed (the process itself exited with 0)".to_owned(),
+                true
+            ))
+        );
+        // its bar is a failed one, and no other test's is
+        let read = &emitted.read;
+        let flags: Vec<bool> = read
+            .acts
+            .iter()
+            .map(|act| act.flags & F_FAILED != 0)
+            .collect();
+        assert_eq!(flags, [false, true, false, false, false]);
+        // a test is not an action, failed or not
+        assert_eq!(read.selected_summary(None).failed, 0);
+
+        // as it is where its command failed too: the row names that, and so does the detail
+        let rows = emitted_tests(TestCommand::default()).rows;
+        let args = &tests_of(&rows)[1]["args"];
+        assert_eq!((&args["exit"], &args["failed"]), (&json!(1), &json!(true)));
+        assert_eq!(args["error_kind"], "command_execution_error");
+        assert_eq!(
+            result(tests_of(&rows)[1]),
+            Some(("FAILED exit 1".to_owned(), true))
+        );
+        // and a process whose test cases passed, or were skipped, has not failed
+        assert!(tests_of(&rows)[2]["args"].get("failed").is_none());
+        assert_eq!(result(tests_of(&rows)[2]), None);
+    }
+
+    #[test]
+    fn the_detail_of_a_test_says_what_the_log_does_not_have_of_it() {
+        // The listing and the bundle end with no report of their commands, and the test
+        // framework says that `Alpha.passes` took no time.
+        let emitted = emitted_changed(BUILT, |event| {
+            for span in [20, 40] {
+                if let Some(report) = report_at(event, span) {
+                    *report = None;
+                }
+            }
+            if let Some(result) = result_of(event, "Alpha.passes") {
+                result.duration = Some(Default::default());
+            }
+        });
+        let tests = tests_of(&emitted.rows);
+        for test in [tests[0], tests[2]] {
+            assert_eq!(test["args"]["kind"], "kind_0");
+            assert_eq!(test["args"]["argv"], json!([]));
+            let said = detail_of(test);
+            assert_eq!(value_of(&said, "Executor"), Some("(not recorded)"));
+            assert_eq!(value_of(&said, "Action"), Some("(not recorded)"));
+        }
+        let bundle = detail_of(tests[2]);
+        let cases: Vec<&str> = value_of(&bundle, "Test cases").unwrap().lines().collect();
+        let passed: Vec<&str> = cases[1].split_whitespace().collect();
+        assert_eq!(passed, ["passed", "0ms", "Alpha.passes"]);
+        // with no report, how long the command ran is not known
+        assert_eq!(
+            value_of(&bundle, "Test time"),
+            Some(
+                "the test cases took 0ms as the test framework reports them; the process took \
+                 30.00s from its start to its end"
+            )
+        );
+
+        // an action of which the log has as little says so in its own words
+        let mut action = emitted
+            .rows
+            .iter()
+            .find(|row| row["cat"] == "recipe")
+            .unwrap()
+            .clone();
+        action["args"]["kind"] = json!("kind_0");
+        action["args"]["argv"] = json!([]);
+        let action = detail_of(&action);
+        assert_eq!(value_of(&action, "Executor"), Some("kind_0"));
+        assert_eq!(
+            value_of(&action, "Action"),
+            Some("(recorded command argument list is empty)")
+        );
+    }
+
+    #[test]
+    fn a_test_that_a_cache_served_did_not_run() {
+        // the process of `beta_test`, with a result that the action cache served
+        let emitted = emitted_changed(TestCommand::default(), |event| {
+            use buck2_data::command_execution_kind::Command;
+            if let Some(Some(report)) = report_at(event, 50)
+                && let Some(details) = &mut report.details
+                && let Some(kind) = &mut details.command_kind
+                && let Some(Command::RemoteCommand(remote)) = &mut kind.command
+            {
+                remote.cache_hit = true;
+                remote.cache_hit_type = buck2_data::RemoteCommandOrigin::ActionCache as i32;
+            }
+        });
+        let served = tests_of(&emitted.rows)[3];
+        assert_eq!(served["name"], "beta_test (test: Beta.only)");
+        assert_eq!(served["args"]["kind"], "action_cache");
+        assert!(served["args"]["cache"].is_object());
+        let tests = &run_end(&emitted.rows)["args"]["tests"];
+        assert_eq!(
+            (&tests["processes"], &tests["cached"]),
+            (&json!(4), &json!(1))
+        );
+
+        let rows = overview(&emitted.read);
+        let said = value_of(&rows, "Tests").unwrap();
+        assert!(
+            said.starts_with(
+                "4 test processes ran 6 test cases (3 passed, 1 failed, 1 skipped, 1 with no \
+                 result); 1 test listing. 1 of the processes was served by a cache and did not \
+                 run. Processes ran from "
+            ),
+            "{said}"
+        );
+        let served = detail_of(served);
+        assert_eq!(
+            value_of(&served, "Category"),
+            Some("test process, served by a cache")
+        );
+        assert_eq!(
+            value_of(&served, "Test time"),
+            Some(
+                "the test cases took 6.00s as the test framework reports them; a cache served \
+                 the result, and no process ran"
+            )
+        );
+
+        // a command none of whose tests a cache served says nothing of one
+        let rows = emitted_tests(TestCommand::default()).rows;
+        assert!(run_end(&rows)["args"]["tests"].get("cached").is_none());
+    }
+
+    #[test]
+    fn run_end_says_of_the_tests_what_the_overview_needs() {
+        let Emitted { rows, read, .. } = emitted_tests(BUILT);
+        let tests = json!({
+            "processes": 4, "listings": 1, "cases": 6,
+            "statuses": {"fail": 1, "pass": 3, "skip": 1},
+            "case_us": 25 * S,
+            // `Beta.gone`, which no process ran
+            "unattributed": 1, "unattributed_statuses": {"omitted": 1},
+            // what was said of the listing, and of the whole of the bundle's process
+            "whole": 2, "whole_statuses": {"listing_success": 1, "pass": 1},
+            "start_us": T0 + 10 * S, "end_us": T0 + 80 * S,
+            "process_start_us": T0 + 30 * S, "process_end_us": T0 + 80 * S,
+            // the processes' commands ran from 35 to 45, 40 to 60, 36 to 44 and 71 to 79
+            "ran_start_us": T0 + 35 * S, "ran_end_us": T0 + 79 * S,
+            "at_once": 3, "process_us": 46 * S,
+            "session": "https://example.com/tests/7", "session_id": "7",
+            "exit": 32,
+        });
+        assert_eq!(run_end(&rows)["args"]["tests"], tests);
+        assert_eq!(read.runs[0].tests.as_ref(), Some(&tests));
+
+        let torn = TestCommand {
+            actions: false,
+            torn: true,
+        };
+        let rows = emitted_tests(torn).rows;
+        let tests = &run_end(&rows)["args"]["tests"];
+        assert_eq!(
+            (&tests["torn"], &tests["unattributed"]),
+            (&json!(5), &json!(2))
+        );
+        // `Beta.gone`, and the test case of the process that never ends
+        assert_eq!(
+            tests["unattributed_statuses"],
+            json!({"omitted": 1, "pass": 1})
+        );
+        assert_eq!(tests_of(&rows).len(), 5, "a torn test has no row");
+
+        // A log with no result of a whole listing or process does not say how such results
+        // ended: here the two are of a test case that no process ran.
+        let emitted = emitted_changed(BUILT, |event| {
+            use buck2_data::buck_event::Data;
+            use buck2_data::instant_event::Data as Instant;
+            if let Some(Data::Instant(buck2_data::InstantEvent {
+                data: Some(Instant::TestResult(result)),
+            })) = &mut event.data
+                && (!result.name.contains(" - ") || result.name.ends_with(" - main"))
+            {
+                result.name = format!("{TEST_ALPHA} - No.such");
+            }
+        });
+        let tests = &run_end(&emitted.rows)["args"]["tests"];
+        assert_eq!(
+            (&tests["whole"], &tests["unattributed"]),
+            (&json!(0), &json!(3))
+        );
+        assert!(tests.get("whole_statuses").is_none(), "{tests}");
+
+        // a command that ran no test says nothing of tests
+        let (dir, _scratch) = crate::scratch_dir();
+        let Emitted { rows, read, .. } = emitted_of(&testlog::demo_log(&dir, Some(1), true, true));
+        assert!(run_end(&rows)["args"].get("tests").is_none());
+        assert!(read.runs[0].tests.is_none());
+    }
+
+    /// The log of the test command [`BUILT`] less every record of a test: all that is told
+    /// of the spans from 20 on, and the three kinds of instant.
+    fn built_without_its_tests(dir: &std::path::Path) -> std::path::PathBuf {
+        let without = testlog::test_command_log(dir, BUILT);
+        testlog::rewrite(&without, |records| {
+            use buck2_cli_proto::command_progress::Progress;
+            use buck2_data::buck_event::Data;
+            use buck2_data::instant_event::Data as Instant;
+            records.retain(|record| {
+                let Some(Progress::Event(event)) = &record.progress else {
+                    return true;
+                };
+                let of_a_test = match &event.data {
+                    Some(Data::Instant(instant)) => matches!(
+                        instant.data,
+                        Some(
+                            Instant::TestResult(_)
+                                | Instant::TestDiscovery(_)
+                                | Instant::EndOfTestResults(_)
+                        )
+                    ),
+                    _ => event.span_id >= 20,
+                };
+                !of_a_test
+            });
+        });
+        without
+    }
+
+    #[test]
+    fn the_rows_and_the_figures_of_the_actions_are_what_they_are_without_the_tests() {
+        let (dir, _scratch) = crate::scratch_dir();
+        let with = testlog::test_command_log(&dir, BUILT);
+        let (dir, _scratch) = crate::scratch_dir();
+        let without = built_without_its_tests(&dir);
+        let (with, without) = (emitted_of(&with), emitted_of(&without));
+        assert_eq!(tests_of(&with.rows).len(), 5);
+        assert!(tests_of(&without.rows).is_empty());
+
+        let actions = |rows: &[Value]| -> Vec<Value> {
+            rows.iter()
+                .filter(|row| row["cat"] == "recipe")
+                .cloned()
+                .collect()
+        };
+        assert_eq!(actions(&with.rows).len(), 2);
+        assert_eq!(actions(&with.rows), actions(&without.rows));
+        let mut end = run_end(&with.rows)["args"].clone();
+        assert!(end.as_object_mut().unwrap().remove("tests").is_some());
+        assert_eq!(end, run_end(&without.rows)["args"]);
+        assert_eq!(end["cache"]["hits"], 1);
+        // how many actions and lanes, and the time from the first action to the last
+        assert_eq!(with.said, without.said);
+        assert!(
+            with.said
+                .starts_with("2 actions (1 cache hits), span 4.00s, 2 lanes, "),
+            "{}",
+            with.said
+        );
+        assert_eq!(
+            with.read.selected_summary(None),
+            without.read.selected_summary(None)
+        );
+        assert_eq!((with.read.n_hits, with.read.n_failed), (1, 0));
+    }
+
+    #[test]
+    fn what_a_test_ran_is_in_its_row_and_not_in_the_record_of_what_the_actions_ran() {
+        // how long the record of what each action ran is in the conversion of `log`
+        let recorded = |log: &std::path::Path| {
+            let (out, _scratch) = crate::scratch_dir();
+            let source = crate::ingest::Source::Path(log.to_owned());
+            let converted = crate::ingest::run(&source, &out, &out, false).unwrap();
+            converted.file().store_bytes().len() as u64
+        };
+        let (dir, _scratch) = crate::scratch_dir();
+        let with = recorded(&testlog::test_command_log(&dir, BUILT));
+        let (dir, _scratch) = crate::scratch_dir();
+        let without = recorded(&built_without_its_tests(&dir));
+        assert_eq!(with, without);
+        // a command that ran tests and no action records its header and nothing else
+        let (dir, _scratch) = crate::scratch_dir();
+        let tests_only = recorded(&testlog::test_command_log(&dir, TestCommand::default()));
+        assert_eq!(tests_only, crate::execution::HEADER_BYTES);
+    }
+
+    #[test]
+    fn a_step_of_bucks_critical_path_opens_the_test_whose_span_it_names_and_no_other() {
+        let Emitted { rows, read, .. } = emitted_tests(BUILT);
+        let profile = read.runs[0].command_profile.as_ref().unwrap();
+        let entries = &profile.critical_path.as_ref().unwrap().entries;
+        let linked: Vec<(&str, &[u64], &[u32])> = entries
+            .iter()
+            .map(|entry| (entry.kind.as_str(), &entry.span_ids[..], &entry.acts[..]))
+            .collect();
+        // The two actions' rows come first, then the tests' in the order they start. The
+        // third step names no span: it opens nothing, though the trace has a test of its
+        // target at its time.
+        assert_eq!(
+            linked,
+            [
+                ("TestListing", &[20][..], &[2][..]),
+                ("TestExecution", &[40][..], &[4][..]),
+                ("TestExecution", &[][..], &[][..]),
+            ]
+        );
+        let drawn: Vec<&Value> = rows.iter().filter(|row| row["ph"] == "X").collect();
+        assert_eq!(drawn[2]["name"], "alpha_test (test listing)");
+        assert_eq!(drawn[2]["args"]["span_id"], 20);
+        assert_eq!(drawn[4]["name"], "alpha_test (test: 3 cases)");
+        assert_eq!(drawn[4]["args"]["span_id"], 40);
+        // the place is the row's in the trace as it is read, too
+        let at = |place: u32| {
+            let act = read.acts.iter().find(|act| act.seq == place).unwrap();
+            read.names[act.name as usize].as_str()
+        };
+        assert_eq!(at(2), "alpha_test (test listing)");
+        assert_eq!(at(4), "alpha_test (test: 3 cases)");
+    }
+
+    /// The rows of the overview of the trace `read`, by their keys.
+    fn overview(read: &Trace) -> Vec<(&'static str, String)> {
+        let x = analyses::load_extras(read);
+        let f = analyses::Facts::for_run(read, &x, None).unwrap();
+        let o = analyses::overview_facts(&f);
+        analyses::overview_rows(&f, &o, None, &analyses::fmt_when_utc)
+            .into_iter()
+            .map(|row| (row.key, row.value))
+            .collect()
+    }
+
+    fn value_of<'a>(rows: &'a [(&'static str, String)], key: &str) -> Option<&'a str> {
+        rows.iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn the_overview_says_what_the_tests_were_and_counts_their_time() {
+        let Emitted { read, _scratch, .. } = emitted_tests(BUILT);
+        let rows = overview(&read);
+        assert_eq!(
+            value_of(&rows, "Tests"),
+            Some(
+                "4 test processes ran 6 test cases (3 passed, 1 failed, 1 skipped, 1 with no \
+                 result); 1 test listing. Processes ran from +35.0s to +79.0s, up to 3 at once. \
+                 They took 46.0s together; the test cases themselves took 25.0s as the test \
+                 framework reports them. 1 more test result (omitted) matched no test process. \
+                 2 results (1 passed, 1 listing succeeded) are of a whole process or listing, \
+                 not of a test case, and are not counted here."
+            )
+        );
+        assert_eq!(
+            value_of(&rows, "Test session"),
+            Some("https://example.com/tests/7")
+        );
+        assert_eq!(
+            value_of(&rows, "Total time"),
+            Some(
+                "100.00s  (first-to-last action: 4.00s; first test listing to last test process: \
+                 70.0s; remaining time is outside both)"
+            )
+        );
+        let result = value_of(&rows, "Result").unwrap();
+        assert!(result.ends_with("; 1 failed test case(s)"), "{result}");
+        assert_eq!(
+            value_of(&rows, "Actions run"),
+            Some("2 actions (one buck2 daemon)")
+        );
+        let keys: Vec<&str> = rows.iter().map(|(key, _)| *key).collect();
+        let at = keys.iter().position(|key| *key == "Actions run").unwrap();
+        assert_eq!(
+            keys[at..at + 5],
+            [
+                "Actions run",
+                "Tests",
+                "Test session",
+                "Total time",
+                "Action wall sum"
+            ]
+        );
+        assert!(keys.contains(&"Action model CP"));
+
+        // a command that built nothing, and whose log cuts tests short
+        let torn = TestCommand {
+            actions: false,
+            torn: true,
+        };
+        let Emitted { read, _scratch, .. } = emitted_tests(torn);
+        let rows = overview(&read);
+        assert_eq!(
+            value_of(&rows, "Total time"),
+            Some(
+                "100.00s  (no action ran; first test listing to last test process: 70.0s; \
+                 remaining time is outside that)"
+            )
+        );
+        let tests = value_of(&rows, "Tests").unwrap();
+        assert!(
+            tests.ends_with(
+                " 2 more test results (1 passed, 1 omitted) matched no test process. 2 results \
+                 (1 passed, 1 listing succeeded) are of a whole process or listing, not of a \
+                 test case, and are not counted here. 5 tests with no recorded end (cancelled, \
+                 or cut short by the log) are left out."
+            ),
+            "{tests}"
+        );
+        // nothing is said of how the actions ran, of a command that ran none
+        let keys: Vec<&str> = rows.iter().map(|(key, _)| *key).collect();
+        let at = keys.iter().position(|key| *key == "Actions run").unwrap();
+        assert_eq!(
+            value_of(&rows, "Actions run"),
+            Some("0 actions (one buck2 daemon)")
+        );
+        assert_eq!(
+            keys[at..at + 4],
+            ["Actions run", "Tests", "Test session", "Total time"]
+        );
+        for of_actions in ["Action wall sum", "Action model CP"] {
+            assert!(!keys.contains(&of_actions), "{of_actions}");
+        }
+
+        // a command that ran no test has the rows it had
+        let (dir, _scratch) = crate::scratch_dir();
+        let plain = emitted_of(&testlog::demo_log(&dir, Some(1), true, true));
+        let rows = overview(&plain.read);
+        assert_eq!(value_of(&rows, "Tests"), None);
+        assert_eq!(value_of(&rows, "Test session"), None);
+        let total = value_of(&rows, "Total time").unwrap();
+        assert!(
+            total.ends_with("; remaining time is outside that action window)")
+                && total.contains("  (first-to-last action: "),
+            "{total}"
+        );
+        assert!(!value_of(&rows, "Result").unwrap().contains("test case"));
+    }
+
+    #[test]
+    fn the_detail_of_a_test_says_what_an_actions_says_and_what_only_a_test_has() {
+        let rows = emitted_tests(BUILT).rows;
+        let tests = tests_of(&rows);
+
+        // the bundle
+        let bundle = detail_of(tests[2]);
+        assert_eq!(
+            value_of(&bundle, "Target"),
+            Some("alpha_test (test: 3 cases)")
+        );
+        assert_eq!(value_of(&bundle, "Action"), Some("alpha_test 'the bundle'"));
+        assert_eq!(value_of(&bundle, "Category"), Some("test process"));
+        assert_eq!(
+            value_of(&bundle, "Started"),
+            Some("+31.00s from selected run origin")
+        );
+        assert_eq!(value_of(&bundle, "Wall time"), Some("30.00s"));
+        assert_eq!(value_of(&bundle, "Executor"), Some("local"));
+        assert_eq!(value_of(&bundle, "Resources"), Some("peak memory 3 MiB"));
+        assert!(value_of(&bundle, "Stages").unwrap().contains("20.00s"));
+        assert_eq!(value_of(&bundle, "Test target"), Some(TEST_ALPHA));
+        let cases: Vec<Vec<&str>> = value_of(&bundle, "Test cases")
+            .unwrap()
+            .lines()
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        assert_eq!(
+            cases,
+            [
+                "3 test cases: 1 passed, 1 skipped, 1 with no result"
+                    .split(' ')
+                    .collect::<Vec<_>>(),
+                vec!["passed", "3.00s", "Alpha.passes"],
+                vec!["skipped", "\u{2014}", "Alpha.skipped"],
+                vec!["no", "result", "\u{2014}", "Alpha.silent"],
+            ]
+        );
+        assert_eq!(
+            value_of(&bundle, "Test time"),
+            Some(
+                "the test cases took 3.00s as the test framework reports them; the process ran \
+                 for 20.00s"
+            )
+        );
+        assert_eq!(
+            value_of(&bundle, "CPU instructions"),
+            Some("7,000 in user space; 500 in the kernel")
+        );
+        // the rows above say what `args.test` holds, so it is no field that is left over
+        assert!(detail::covered_arg_keys().contains(&"test"));
+        // what only a test has comes before what every command has
+        let keys: Vec<&str> = bundle.iter().map(|(key, _)| *key).collect();
+        let at = keys.iter().position(|key| *key == "Action").unwrap();
+        assert_eq!(
+            keys[at..at + 5],
+            [
+                "Action",
+                "Test target",
+                "Test cases",
+                "Test time",
+                "CPU instructions"
+            ]
+        );
+
+        // the process whose one test case failed
+        let failed = detail_of(tests[1]);
+        assert_eq!(value_of(&failed, "Result"), Some("FAILED exit 1"));
+        let cases = value_of(&failed, "Test cases").unwrap();
+        assert!(
+            cases.starts_with("1 test case: 1 failed\nfailed "),
+            "{cases}"
+        );
+
+        // a listing ran no test case
+        let listing = detail_of(tests[0]);
+        assert_eq!(value_of(&listing, "Category"), Some("test listing"));
+        assert_eq!(value_of(&listing, "Test target"), Some(TEST_ALPHA));
+        assert_eq!(value_of(&listing, "Test cases"), None);
+        assert_eq!(value_of(&listing, "Test time"), None);
+
+        // the test cases that failed come first, and a long list is cut short
+        let mut many = tests[2].clone();
+        let results: Vec<Value> = (0..130)
+            .map(|n| {
+                let status = if n == 120 { "fail" } else { "pass" };
+                json!([format!("Case.{n}"), status, S])
+            })
+            .collect();
+        many["args"]["test"]["results"] = json!(results);
+        many["args"]["test"]["cases"] = json!(130);
+        many["args"]["test"]["statuses"] = json!({"pass": 129, "fail": 1});
+        let many = detail_of(&many);
+        let lines: Vec<&str> = value_of(&many, "Test cases").unwrap().lines().collect();
+        assert_eq!(lines.len(), 102);
+        assert_eq!(lines[0], "130 test cases: 129 passed, 1 failed");
+        assert!(
+            lines[1].starts_with("failed ") && lines[1].ends_with(" Case.120"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[2].ends_with(" Case.0"), "{}", lines[2]);
+        assert_eq!(lines[101], "\u{2026} and 30 more");
+
+        // the variables of the environment are the test's, not an action's
+        let mut with_rule = tests[2].clone();
+        with_rule["args"]["env_rule"] = json!("test_allowlist");
+        assert_eq!(
+            value_of(&detail_of(&with_rule), "Environment"),
+            Some("only the allow-listed variables buck2 had, plus the variables the test sets")
+        );
+        let mut action = rows
+            .iter()
+            .find(|row| row["cat"] == "recipe")
+            .unwrap()
+            .clone();
+        action["args"]["env_rule"] = json!("test_allowlist");
+        assert_eq!(
+            value_of(&detail_of(&action), "Environment"),
+            Some("only the allow-listed variables buck2 had, plus the variables the action sets")
+        );
+
+        // an action has none of a test's rows
+        let action = rows.iter().find(|row| row["cat"] == "recipe").unwrap();
+        let action = detail_of(action);
+        for key in ["Test target", "Test cases", "Test time", "CPU instructions"] {
+            assert_eq!(value_of(&action, key), None, "{key}");
+        }
+        assert!(
+            value_of(&action, "Category")
+                .unwrap()
+                .contains(" \u{2014} ")
+        );
+    }
+
+    /// The rows of the steps of the command itself among `rows`, in the order of the file:
+    /// the name of each, its start in the log, its length and what only a step has.
+    fn steps_of(rows: &[Value]) -> Vec<(&str, i64, i64, &Value)> {
+        let steps = rows.iter().filter(|row| row["cat"] == "command");
+        steps
+            .map(|row| {
+                let name = row["name"].as_str().unwrap();
+                let (ts, dur) = (row["ts"].as_i64().unwrap(), row["dur"].as_i64().unwrap());
+                (name, ts - T0, dur, &row["args"]["step"])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_steps_of_a_command_have_rows_after_the_rows_of_its_actions() {
+        use buck2_cli_proto::command_progress::Progress;
+        use testlog::CommandSteps;
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::command_steps_log(&dir, CommandSteps::Installed);
+        let Emitted {
+            rows, read, said, ..
+        } = emitted_of(&log);
+        let what = |kind: &str| json!({"what": kind});
+        let waited = json!({"what": "ExclusiveCommandWait", "command_name": "build"});
+        let connected = json!({"what": "ConnectToInstaller", "installer": "localhost:4242"});
+        let sent = json!({
+            "what": "InstallEventInfo", "artifact": "app.apk",
+            "path": "out/cell/demo/app.apk",
+        });
+        let (watched, linked) = (what("FileWatcher"), what("CreateOutputSymlinks"));
+        // In the order of their starts. The file that was sent in half a millisecond has no
+        // row.
+        let exclusive = "waited for another command (exclusive)";
+        assert_eq!(
+            steps_of(&rows),
+            [
+                (exclusive, S / 5, 10 * S, &waited),
+                ("file watcher sync", 10 * S + S / 2, 2 * S, &watched),
+                ("create output links", 22 * S, S / 2, &linked),
+                ("install: connect to the installer", 23 * S, S, &connected),
+                ("install: send app.apk", 24 * S, 16 * S, &sent),
+            ]
+        );
+        // a whole row: on the lane after the one lane of the two actions
+        let row = row_named(&rows, "install: send app.apk");
+        assert_eq!(
+            *row,
+            json!({
+                "ph": "X", "cat": "command", "name": "install: send app.apk",
+                "ts": T0 + 24 * S, "dur": 16 * S, "pid": 1, "tid": 1,
+                "args": {
+                    "src": "command_step", "host": "buck2", "v": 1, "run": testlog::RUN_ID,
+                    "slot": 1, "step": sent,
+                },
+            })
+        );
+        // every step's row is after the rows of the actions
+        let cats: Vec<&str> = rows.iter().filter_map(|row| row["cat"].as_str()).collect();
+        let last_action = cats.iter().rposition(|cat| *cat == "recipe").unwrap();
+        let first_step = cats.iter().position(|cat| *cat == "command").unwrap();
+        assert!(last_action < first_step, "{cats:?}");
+        let footer = json!({"rows": 5, "left_out": 0});
+        assert_eq!(run_end(&rows)["args"]["steps"], footer);
+        assert_eq!(read.runs[0].steps.as_ref(), Some(&footer));
+        // the steps are no actions, and the span of the actions is not theirs
+        assert!(
+            said.starts_with("2 actions (0 cache hits), span 9.00s, 1 lanes"),
+            "{said}"
+        );
+
+        // Without the steps the rows of the actions are the same, byte for byte, and the
+        // trace says nothing of steps.
+        testlog::rewrite(&log, |records| {
+            records.retain(|record| {
+                !matches!(
+                    &record.progress,
+                    Some(Progress::Event(event)) if (2..=7).contains(&event.span_id)
+                )
+            });
+        });
+        let alone = emitted_of(&log);
+        let actions = |rows: &[Value]| -> Vec<String> {
+            let actions = rows.iter().filter(|row| row["cat"] == "recipe");
+            actions.map(|row| row.to_string()).collect()
+        };
+        assert_eq!(actions(&rows), actions(&alone.rows));
+        assert_eq!(actions(&rows).len(), 2);
+        assert_eq!(steps_of(&alone.rows), []);
+        assert_eq!(run_end(&alone.rows)["args"]["steps"], Value::Null);
+        assert_eq!(alone.read.runs[0].steps, None);
+
+        // The steps of a test's local resources and of a BXL script. The script itself has
+        // no row: it only encloses what it does. A second step of one name is numbered, and
+        // one that was cancelled says so.
+        let (dir, _scratch) = crate::scratch_dir();
+        let rows = emitted_of(&testlog::command_steps_log(&dir, CommandSteps::SetUp)).rows;
+        let set_up = json!({"what": "SetupLocalResources", "target": "cell//demo:alpha_test"});
+        let cancelled = json!({"what": "FileWatcher", "cancelled": true});
+        let (ensured, released) = (what("BxlEnsureArtifacts"), what("ReleaseLocalResources"));
+        assert_eq!(
+            steps_of(&rows),
+            [
+                ("file watcher sync", S / 2, S, &watched),
+                ("set up local resources for tests", 2 * S, 5 * S, &set_up),
+                ("BXL: ensure artifacts", 9 * S, S, &ensured),
+                ("release local resources", 12 * S, S, &released),
+                ("file watcher sync ~2", 14 * S, S, &cancelled),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_command_that_only_waited_has_rows_for_its_wait() {
+        use testlog::CommandSteps;
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::command_steps_log(&dir, CommandSteps::Waited);
+        // the overview reads the trace's file again: it is kept for as long as the test runs
+        let emitted = emitted_of(&log);
+        let (rows, read, said) = (&emitted.rows, &emitted.read, &emitted.said);
+        let waited = json!({
+            "what": "DiceBlockConcurrentCommand", "other_command": testlog::OTHER_COMMAND,
+        });
+        let built = json!({"what": "CqueryUniverseBuild"});
+        // The gate of the daemon, which the command took in 1.2 ms with no other command to
+        // wait for, has no row, and neither has the sync of 0.7 ms.
+        assert_eq!(
+            steps_of(rows),
+            [
+                ("waited for another command", 87_168, 238_850_964, &waited),
+                ("build the query universe", 239 * S, 2 * S / 5, &built),
+            ]
+        );
+        assert_eq!(
+            run_end(rows)["args"]["steps"],
+            json!({"rows": 2, "left_out": 0})
+        );
+        assert!(
+            said.starts_with("0 actions (0 cache hits), span 0.00s, 0 lanes"),
+            "{said}"
+        );
+
+        // the trace as it is read: two bars, from the start of the wait to the end of the
+        // universe's build, one after the other in the first lane
+        assert_eq!(read.acts.len(), 2);
+        assert_eq!(read.t0_abs, T0 + 87_168);
+        assert_eq!(read.span, 239 * S + 2 * S / 5 - 87_168);
+        let bands: Vec<_> = read
+            .bands
+            .iter()
+            .map(|band| (band.gutter.as_str(), band.base, band.nrows))
+            .collect();
+        assert_eq!(bands, [("buck2", 0, 1)]);
+        assert!(read.acts.iter().all(|act| act.lane == 0));
+        // the overview counts no action, and says so of the command's time
+        let rows = overview(read);
+        assert_eq!(
+            value_of(&rows, "Actions run"),
+            Some("0 actions (one buck2 daemon)")
+        );
+        assert_eq!(
+            value_of(&rows, "Total time"),
+            Some("240.00s  (no action ran)")
+        );
+        // every step has its row, so the overview has no row about them
+        assert_eq!(value_of(&rows, "Command steps"), None);
+    }
+
+    /// Adds syncs of the file watcher to the log at `log`: each of `syncs` is when one
+    /// starts, in microseconds from the start of the log, and how long it takes. The log has
+    /// their records before its last `before_the_last` records, in the order of their times.
+    fn add_syncs(
+        log: &std::path::Path,
+        before_the_last: usize,
+        syncs: impl Iterator<Item = (i64, i64)>,
+    ) {
+        use buck2_data::span_end_event::Data as End;
+        use buck2_data::span_start_event::Data as Start;
+        use prost::Message as _;
+        let mut more: Vec<(i64, Vec<u8>)> = Vec::new();
+        for (n, (from, took)) in syncs.enumerate() {
+            let id = 1_000 + n as u64;
+            let start = testlog::span_start(Start::FileWatcher(Default::default()));
+            let end = testlog::span_end(took, End::FileWatcher(Default::default()));
+            more.push((from, testlog::event(from, id, 1, start)));
+            more.push((from + took, testlog::event(from + took, id, 1, end)));
+        }
+        more.sort_by_key(|(at, _)| *at);
+        testlog::rewrite(log, |records| {
+            let decoded = more.iter().map(|(_, record)| {
+                buck2_cli_proto::CommandProgress::decode_length_delimited(record.as_slice())
+                    .expect("should decode a record that was just encoded")
+            });
+            let at = records.len() - before_the_last;
+            records.splice(at..at, decoded);
+        });
+    }
+
+    /// The rows of the steps are after the rows of the tests, as those are after the rows of
+    /// the actions, and on lanes of the file after theirs: no row of an action or of a test
+    /// is other than it is with no step.
+    #[test]
+    fn the_rows_of_steps_are_after_the_rows_of_tests_and_on_lanes_after_theirs() {
+        use crate::types::F_STEP;
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::test_command_log(&dir, BUILT);
+        let before = emitted_of(&log);
+        // A sync of the file watcher of half a second, before the first action starts. The
+        // log has it after the start of the command, which is its first record.
+        let mut records = 0;
+        testlog::rewrite(&log, |all| records = all.len());
+        add_syncs(&log, records - 1, std::iter::once((300_000, 500_000)));
+        let Emitted { rows, read, .. } = emitted_of(&log);
+
+        let rows_of = |rows: &[Value], cat: &str| -> Vec<String> {
+            let of_cat = rows.iter().filter(|row| row["cat"] == cat);
+            of_cat.map(|row| row.to_string()).collect()
+        };
+        // the rows of the actions and of the tests are the same, byte for byte
+        for cat in ["recipe", "test"] {
+            assert_eq!(rows_of(&rows, cat), rows_of(&before.rows, cat), "{cat}");
+        }
+        let cats: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| row["cat"].as_str())
+            .filter(|cat| matches!(*cat, "recipe" | "test" | "command"))
+            .collect();
+        assert_eq!(
+            cats,
+            [
+                "recipe", "recipe", "test", "test", "test", "test", "test", "command"
+            ]
+        );
+        // two lanes of actions, three of tests, and the step's after them
+        let lanes = |cat: &str| -> Vec<u64> {
+            let of_cat = rows.iter().filter(|row| row["cat"] == cat);
+            let mut lanes: Vec<u64> = of_cat.map(|row| row["tid"].as_u64().unwrap()).collect();
+            lanes.sort_unstable();
+            lanes.dedup();
+            lanes
+        };
+        assert_eq!(
+            (lanes("recipe"), lanes("test"), lanes("command")),
+            (vec![0, 1], vec![2, 3, 4], vec![5])
+        );
+        let step = row_named(&rows, "file watcher sync");
+        assert_eq!(
+            (&step["tid"], &step["args"]["slot"]),
+            (&json!(5), &json!(5))
+        );
+
+        // As the trace is read: the time axis starts with the step, which is in the first
+        // lane, before the action that is there. The two actions and the tests are in the
+        // lanes that they have with no step.
+        let bands: Vec<_> = read
+            .bands
+            .iter()
+            .map(|band| (band.gutter.as_str(), band.base, band.nrows))
+            .collect();
+        assert_eq!(bands, [("buck2", 0, 3)]);
+        let lanes_of = |read: &Trace, steps: bool| -> Vec<(String, u32)> {
+            let rows = read
+                .acts
+                .iter()
+                .filter(|act| (act.flags & F_STEP != 0) == steps);
+            let mut lanes: Vec<(String, u32)> = rows
+                .map(|act| (read.names[act.name as usize].clone(), act.lane))
+                .collect();
+            lanes.sort();
+            lanes
+        };
+        assert_eq!(lanes_of(&read, false), lanes_of(&before.read, false));
+        assert_eq!(lanes_of(&read, true), [("file watcher sync".to_owned(), 0)]);
+        assert_eq!((read.t0_abs, read.span), (T0 + 300_000, 79_700_000));
+    }
+
+    /// The rows of the steps are made from what the command profile kept of the command.
+    /// Where it did not keep all of it, the overview says so, and how many spans are
+    /// missing: a step that is not on the timeline may be among them.
+    #[test]
+    fn steps_that_the_command_profile_did_not_keep_are_said_in_the_overview() {
+        use testlog::CommandSteps;
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::command_steps_log(&dir, CommandSteps::Waited);
+        // 4,200 syncs of the file watcher of two milliseconds each while the command waits,
+        // from a second in. The log has them before the end of the wait, which is the fifth
+        // of its records from the last.
+        add_syncs(&log, 5, (0..4_200).map(|n| (S + n * 200, 2_000)));
+        let emitted = emitted_of(&log);
+        // The profile keeps the first 4,096 spans to end: the two that were over before the
+        // syncs, and 4,094 of the syncs. The wait itself ends after them all.
+        let profile = emitted.read.runs[0].command_profile.as_ref().unwrap();
+        assert_eq!(
+            (profile.lifecycle.len(), profile.dropped_lifecycle),
+            (4_096, 109)
+        );
+        let steps = steps_of(&emitted.rows);
+        assert_eq!(steps.len(), 2_000);
+        assert!(
+            steps
+                .iter()
+                .all(|step| step.0.starts_with("file watcher sync"))
+        );
+        assert_eq!(
+            run_end(&emitted.rows)["args"]["steps"],
+            json!({"rows": 2_000, "left_out": 2_094})
+        );
+        let said = "The timeline has the 2,000 longest steps of the command, and 2,094 more \
+                    are left out: a trace has rows for 2,000 steps at most. The command \
+                    profile, which the steps are read from, did not keep 109 spans of what the \
+                    command did: a step among them is not on the timeline.";
+        let rows = overview(&emitted.read);
+        assert_eq!(value_of(&rows, "Command steps"), Some(said));
+
+        let x = analyses::load_extras(&emitted.read);
+        let f = analyses::Facts::for_run(&emitted.read, &x, None).unwrap();
+        let stats = crate::export::stats_text(&emitted.read, &f, None, None);
+        let line = stats
+            .lines()
+            .find_map(|line| line.strip_prefix("Command steps"));
+        assert_eq!(line.map(str::trim_start), Some(said), "{stats}");
+    }
+
+    /// A command with more steps than a trace has rows for says so where its figures are:
+    /// in `run_end`, in the overview, and in the report of a command that ran no action.
+    #[test]
+    fn steps_that_have_no_row_are_said_in_the_overview_and_in_the_report() {
+        use testlog::CommandSteps;
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::command_steps_log(&dir, CommandSteps::Waited);
+        // 2,005 more syncs of the file watcher in the last half second of the command, of two
+        // milliseconds each but for the first seven, which are shorter: with the wait and
+        // the build of the universe, 2,007 steps. The log has them before the end of the
+        // command and its result.
+        let syncs = (0..2_005).map(|n| (239_500_000 + n * 200, if n < 7 { 1_500 } else { 2_000 }));
+        add_syncs(&log, 2, syncs);
+        let emitted = emitted_of(&log);
+        let steps = steps_of(&emitted.rows);
+        assert_eq!(steps.len(), 2_000);
+        // the longest: the wait, the universe, and all of the syncs but the seven short ones
+        assert_eq!(steps[1].0, "build the query universe");
+        assert_eq!(
+            (steps[2].0, steps[2].1, steps[2].2),
+            ("file watcher sync", 239_500_000 + 7 * 200, 2_000)
+        );
+        assert_eq!(steps[1_999].0, "file watcher sync ~1998");
+        let footer = json!({"rows": 2_000, "left_out": 7});
+        assert_eq!(run_end(&emitted.rows)["args"]["steps"], footer);
+        let said = "The timeline has the 2,000 longest steps of the command, and 7 more are \
+                    left out: a trace has rows for 2,000 steps at most.";
+        let rows = overview(&emitted.read);
+        assert_eq!(value_of(&rows, "Command steps"), Some(said));
+        let keys: Vec<&str> = rows.iter().map(|(key, _)| *key).collect();
+        let at = keys.iter().position(|key| *key == "Actions run").unwrap();
+        assert_eq!(keys[at + 1], "Command steps");
+
+        let x = analyses::load_extras(&emitted.read);
+        let f = analyses::Facts::for_run(&emitted.read, &x, None).unwrap();
+        let stats = crate::export::stats_text(&emitted.read, &f, None, None);
+        let line = stats
+            .lines()
+            .find_map(|line| line.strip_prefix("Command steps"));
+        assert_eq!(line.map(str::trim_start), Some(said), "{stats}");
+    }
+
+    #[test]
+    fn a_trace_has_rows_for_the_two_thousand_longest_steps_and_counts_the_rest() {
+        use crate::command_profile::CommandProfile;
+        use crate::command_profile::ObservedInterval;
+        let span = |kind: &str, start: i64, took: i64| ObservedInterval {
+            kind: kind.to_owned(),
+            start_offset_us: start,
+            duration_us: took,
+            ..Default::default()
+        };
+        let mut profile = CommandProfile {
+            origin_us: T0,
+            ..Default::default()
+        };
+        // 2,005 syncs of the file watcher, each a microsecond longer than the one before,
+        // and among them what is no step: a span that only encloses others, a phase, a sync
+        // of under a millisecond and a span whose start no clock can hold
+        for n in 0..2_005 {
+            profile
+                .lifecycle
+                .push(span("FileWatcher", n * 10_000, 2_000 + n));
+            if n % 500 == 0 {
+                profile
+                    .lifecycle
+                    .push(span("DiceCriticalSection", n * 10_000, 5_000));
+                profile.lifecycle.push(span("Analysis", n * 10_000, 5_000));
+                profile
+                    .lifecycle
+                    .push(span("FileWatcher", n * 10_000 + 3_000, 999));
+                profile
+                    .lifecycle
+                    .push(span("FileWatcher", i64::MAX - 1, 2_000));
+            }
+        }
+        let (steps, left_out) = command_steps(&profile);
+        assert_eq!((steps.len(), left_out), (MAX_STEP_ROWS, 5));
+        assert_eq!(MAX_STEP_ROWS, 2_000);
+        // The longest of them have rows, in the order of their starts: the five shortest,
+        // which are the first five, have none.
+        let first = &steps[0];
+        assert_eq!(
+            (first.name.as_str(), first.ts, first.dur),
+            ("file watcher sync", T0 + 50_000, 2_005)
+        );
+        let last = &steps[1_999];
+        assert_eq!(
+            (last.name.as_str(), last.ts, last.dur),
+            ("file watcher sync ~2000", T0 + 20_040_000, 4_004)
+        );
+        assert!(steps.windows(2).all(|pair| pair[0].ts < pair[1].ts));
+        // of steps that are as long as each other, the first have rows
+        profile.lifecycle = (0..2_003)
+            .map(|n| span("FileWatcher", n * 10_000, 2_000))
+            .collect();
+        let (steps, left_out) = command_steps(&profile);
+        assert_eq!((steps.len(), left_out), (MAX_STEP_ROWS, 3));
+        assert_eq!((steps[0].ts, steps[1_999].ts), (T0, T0 + 19_990_000));
+        // a span of exactly a millisecond is a step
+        profile.lifecycle = vec![
+            span("FileWatcher", 0, 1_000),
+            span("FileWatcher", 5_000, 999),
+        ];
+        let (steps, left_out) = command_steps(&profile);
+        assert_eq!((steps.len(), left_out), (1, 0));
+
+        // what the log says of a step is in its row only where the log says it
+        let mut said = |kind: &str, label: Option<&str>| {
+            profile.lifecycle = vec![ObservedInterval {
+                label: label.map(str::to_owned),
+                ..span(kind, 0, 2_000)
+            }];
+            let (mut steps, _) = command_steps(&profile);
+            let step = steps.remove(0);
+            (step.name, Value::Object(step.facts))
+        };
+        assert_eq!(
+            said("InstallEventInfo", Some("app.apk")),
+            (
+                "install: send app.apk".to_owned(),
+                json!({"what": "InstallEventInfo", "artifact": "app.apk"})
+            )
+        );
+        for label in [None, Some("")] {
+            assert_eq!(
+                said("InstallEventInfo", label),
+                (
+                    "install: send".to_owned(),
+                    json!({"what": "InstallEventInfo"})
+                )
+            );
+            assert_eq!(
+                said("DiceBlockConcurrentCommand", label),
+                (
+                    "waited for another command".to_owned(),
+                    json!({"what": "DiceBlockConcurrentCommand"})
+                )
+            );
+        }
+        // a file with no name of its own is sent under the step's own name
+        assert_eq!(
+            said("InstallEventInfo", Some(" out/app")),
+            (
+                "install: send".to_owned(),
+                json!({"what": "InstallEventInfo", "path": "out/app"})
+            )
+        );
+        // Every command takes the daemon's gate: it is a wait for another command, and a
+        // step, only where the log names that command.
+        assert_eq!(
+            said("ExclusiveCommandWait", Some("build")),
+            (
+                "waited for another command (exclusive)".to_owned(),
+                json!({"what": "ExclusiveCommandWait", "command_name": "build"})
+            )
+        );
+        // a kind with nothing more to say keeps to its name, whatever its label
+        assert_eq!(
+            said("CreateOutputSymlinks", Some("a label")),
+            (
+                "create output links".to_owned(),
+                json!({"what": "CreateOutputSymlinks"})
+            )
+        );
+        // with no command named, the gate is no step, and is not counted as one left out
+        for label in [None, Some("")] {
+            profile.lifecycle = vec![
+                ObservedInterval {
+                    label: label.map(str::to_owned),
+                    ..span("ExclusiveCommandWait", 0, 2_000)
+                },
+                span("FileWatcher", 5_000, 2_000),
+            ];
+            let (steps, left_out) = command_steps(&profile);
+            let names: Vec<&str> = steps.iter().map(|step| step.name.as_str()).collect();
+            assert_eq!(
+                (names, left_out),
+                (vec!["file watcher sync"], 0),
+                "{label:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_detail_of_a_step_says_what_the_log_says_of_it() {
+        use testlog::CommandSteps;
+        let (dir, _scratch) = crate::scratch_dir();
+        let rows_of = |case: CommandSteps| emitted_of(&testlog::command_steps_log(&dir, case)).rows;
+        let detail = |rows: &[Value], name: &str| {
+            let row = rows.iter().find(|row| row["name"] == name);
+            detail_of(row.unwrap_or_else(|| panic!("no row is called {name}")))
+        };
+        let header = |name: &str, kind: &str, started: &str, took: &str| {
+            vec![
+                ("Target", name.to_owned()),
+                ("Category", format!("step of the command \u{2014} {kind}")),
+                ("Started", format!("+{started} from selected run origin")),
+                ("Wall time", took.to_owned()),
+            ]
+        };
+        // with what the log says of each, and nothing that only a command that ran has
+        let with = |mut rows: Vec<(&'static str, String)>, more: &[(&'static str, &str)]| {
+            rows.extend(more.iter().map(|(key, value)| (*key, (*value).to_owned())));
+            rows
+        };
+
+        let rows = rows_of(CommandSteps::Installed);
+        let exclusive = "waited for another command (exclusive)";
+        assert_eq!(
+            detail(&rows, exclusive),
+            with(
+                header(exclusive, "ExclusiveCommandWait", "200.0ms", "10.00s"),
+                &[("Other command", "build")]
+            )
+        );
+        let connect = "install: connect to the installer";
+        assert_eq!(
+            detail(&rows, connect),
+            with(
+                header(connect, "ConnectToInstaller", "23.00s", "1.00s"),
+                &[("Installer", "localhost:4242")]
+            )
+        );
+        assert_eq!(
+            detail(&rows, "install: send app.apk"),
+            with(
+                header(
+                    "install: send app.apk",
+                    "InstallEventInfo",
+                    "24.00s",
+                    "16.00s"
+                ),
+                &[("Sent", "app.apk"), ("File", "out/cell/demo/app.apk")]
+            )
+        );
+        for (name, kind, started, took) in [
+            ("file watcher sync", "FileWatcher", "10.50s", "2.00s"),
+            (
+                "create output links",
+                "CreateOutputSymlinks",
+                "22.00s",
+                "500.0ms",
+            ),
+        ] {
+            assert_eq!(
+                detail(&rows, name),
+                header(name, kind, started, took),
+                "{name}"
+            );
+        }
+
+        let rows = rows_of(CommandSteps::SetUp);
+        let set_up = "set up local resources for tests";
+        assert_eq!(
+            detail(&rows, set_up),
+            with(
+                header(set_up, "SetupLocalResources", "2.00s", "5.00s"),
+                &[("Test target", "cell//demo:alpha_test")]
+            )
+        );
+        assert_eq!(
+            detail(&rows, "file watcher sync ~2"),
+            with(
+                header("file watcher sync ~2", "FileWatcher", "14.00s", "1.00s"),
+                &[("Ended", "cancelled before it finished")]
+            )
+        );
+        for (name, kind, started, took) in [
+            (
+                "BXL: ensure artifacts",
+                "BxlEnsureArtifacts",
+                "9.00s",
+                "1.00s",
+            ),
+            (
+                "release local resources",
+                "ReleaseLocalResources",
+                "12.00s",
+                "1.00s",
+            ),
+        ] {
+            assert_eq!(
+                detail(&rows, name),
+                header(name, kind, started, took),
+                "{name}"
+            );
+        }
+        // the rows say what `args.step` holds, so it is no field that is left over
+        assert!(detail::covered_arg_keys().contains(&"step"));
+
+        // the command that a command waited for is said by its ID
+        let rows = rows_of(CommandSteps::Waited);
+        let waited = detail_of(row_named(&rows, "waited for another command"));
+        assert_eq!(
+            value_of(&waited, "Other command ID"),
+            Some(testlog::OTHER_COMMAND)
+        );
+        assert_eq!(
+            value_of(&waited, "Category"),
+            Some("step of the command \u{2014} DiceBlockConcurrentCommand")
+        );
+        assert_eq!(waited.len(), 5);
+        let built = detail_of(row_named(&rows, "build the query universe"));
+        assert_eq!(
+            value_of(&built, "Category"),
+            Some("step of the command \u{2014} CqueryUniverseBuild")
+        );
+        assert_eq!(
+            (value_of(&built, "Wall time"), built.len()),
+            (Some("400.0ms"), 4)
+        );
+    }
+
+    /// What the log of [`testlog::memory_pressure_log`] is emitted as, with `change` made
+    /// to each event of the log first.
+    fn emitted_under_pressure(change: impl FnMut(&mut buck2_data::BuckEvent)) -> Emitted {
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::memory_pressure_log(&dir);
+        testlog::rewrite_events(&log, change);
+        emitted_of(&log)
+    }
+
+    /// The row of `rows` that has `part` in its name.
+    fn row_named<'a>(rows: &'a [Value], part: &str) -> &'a Value {
+        let named = |row: &&Value| row["name"].as_str().is_some_and(|name| name.contains(part));
+        rows.iter()
+            .find(named)
+            .unwrap_or_else(|| panic!("no row has {part} in its name"))
+    }
+
+    /// The time that the stages of `row` count, together. Where each stretch of the row is
+    /// counted by one stage, it is the row's duration.
+    fn staged_us(row: &Value) -> i64 {
+        let stages = row["args"]["stages"].as_object().unwrap();
+        let counted = stages.iter().filter(|(key, _)| key.ends_with("_us"));
+        counted.map(|(_, us)| us.as_i64().unwrap()).sum()
+    }
+
+    /// What the scheduler read as it decided, in the events of the synthetic log.
+    fn read_by_the_scheduler(all_memory_gib: u64) -> Value {
+        const GIB: u64 = 1 << 30;
+        json!({
+            "memory": 3 * GIB, "memory_peak": 4 * GIB, "all_memory": all_memory_gib * GIB,
+            "pressure": 72, "running": 5, "suspended": 2,
+        })
+    }
+
+    /// `event`, with `more` keys beside those that say what the scheduler read.
+    fn decided(all_memory_gib: u64, more: Value) -> Value {
+        let mut event = read_by_the_scheduler(all_memory_gib);
+        let event_keys = event.as_object_mut().unwrap();
+        event_keys.extend(more.as_object().unwrap().clone());
+        event
+    }
+
+    #[test]
+    fn a_row_says_what_the_scheduler_did_to_its_command_and_its_stages_add_up() {
+        let rows = emitted_under_pressure(|_| {}).rows;
+
+        // An action that was held back before it started: from the end of its inputs, two
+        // seconds into the row, to the start that the scheduler let it make.
+        let held = row_named(&rows, "t1 (");
+        assert_eq!(
+            held["args"]["guard"],
+            json!({
+                "version": 1,
+                "holds": [["delayed_start", 2 * S, 8 * S]],
+                "events": [
+                    decided(30, json!({"kind": "wake_delayed_start", "offset_us": 10 * S})),
+                ],
+                "held_us": 8 * S,
+                "discarded_us": 0,
+            })
+        );
+        let stages = &held["args"]["stages"];
+        assert_eq!(stages["memory_hold_us"], 8 * S);
+        assert_eq!(stages["discarded_run_us"], Value::Null);
+        assert_eq!(stages["execute_us"], 9 * S);
+        // what is left over is the last second, and not the eight that the hold explains
+        assert_eq!(stages["daemon_us"], S);
+        assert_eq!(
+            (staged_us(held), held["dur"].as_i64()),
+            (20 * S, Some(20 * S))
+        );
+        let gaps =
+            ["gap_pre_us", "gap_inter_us", "gap_post_us"].map(|gap| &held["args"]["re"][gap]);
+        assert_eq!(gaps, [&json!(0), &json!(0), &json!(S)]);
+
+        // An action that was frozen inside its run: the twelve seconds are the hold's, and
+        // are taken out of the run's twenty-six.
+        let frozen = row_named(&rows, "t2 (");
+        assert_eq!(
+            frozen["args"]["guard"],
+            json!({
+                "version": 1,
+                "holds": [["frozen", 8 * S, 12 * S]],
+                "events": [
+                    decided(30, json!({"kind": "suspend_freeze", "offset_us": 8 * S})),
+                    decided(30, json!({"kind": "wake_unfreeze", "offset_us": 20 * S})),
+                ],
+                "held_us": 12 * S,
+                "discarded_us": 0,
+            })
+        );
+        let stages = &frozen["args"]["stages"];
+        assert_eq!(stages["memory_hold_us"], 12 * S);
+        assert_eq!(stages["execute_us"], 14 * S);
+        assert_eq!(stages["daemon_us"], 4 * S);
+        assert_eq!(staged_us(frozen), 30 * S);
+
+        // A test process that was stopped a fifth of a second before its run ended, and
+        // started again: the run is discarded, and its last fifth of a second is counted
+        // as the run's and not as the hold's.
+        let stopped = row_named(&rows, "Alpha.stopped");
+        assert_eq!(
+            stopped["args"]["guard"],
+            json!({
+                "version": 1,
+                "holds": [["stopped", 10 * S - S / 5, 20 * S + S / 5]],
+                "discarded": [[2 * S, 8 * S]],
+                "events": [
+                    decided(48, json!({
+                        "kind": "suspend_kill", "offset_us": 10 * S - S / 5,
+                        "run_offset_us": 2 * S, "ran_us": 8 * S,
+                    })),
+                    decided(30, json!({"kind": "wake_retry", "offset_us": 30 * S})),
+                ],
+                "held_us": 20 * S + S / 5,
+                "discarded_us": 8 * S,
+            })
+        );
+        let stages = &stopped["args"]["stages"];
+        assert_eq!(stages["memory_hold_us"], 20 * S);
+        assert_eq!(stages["discarded_run_us"], 8 * S);
+        // the run that counted
+        assert_eq!(stages["execute_us"], 18 * S);
+        assert_eq!(stages["daemon_us"], 4 * S);
+        assert_eq!(staged_us(stopped), 50 * S);
+        let gaps =
+            ["gap_pre_us", "gap_inter_us", "gap_post_us"].map(|gap| &stopped["args"]["re"][gap]);
+        assert_eq!(gaps, [&json!(2 * S), &json!(0), &json!(2 * S)]);
+
+        // A test process that was stopped and not started again: the decision is said, no
+        // hold is made of it, and the stages are what they are without it.
+        let killed = row_named(&rows, "Alpha.killed");
+        assert_eq!(
+            killed["args"]["guard"],
+            json!({
+                "version": 1,
+                "holds": [],
+                "events": [decided(30, json!({
+                    "kind": "suspend_kill", "offset_us": 14 * S, "unpaired": true,
+                    "run_offset_us": 2 * S, "ran_us": 12 * S,
+                }))],
+                "held_us": 0,
+                "discarded_us": 0,
+                "unpaired": 1,
+            })
+        );
+        let stages = &killed["args"]["stages"];
+        assert_eq!(stages["memory_hold_us"], Value::Null);
+        assert_eq!(stages["discarded_run_us"], Value::Null);
+        assert_eq!(stages["execute_us"], 12 * S);
+        assert_eq!(stages["daemon_us"], 7 * S);
+
+        // The scheduler decided nothing about one process, and its one decision about the
+        // command of two others fits both: none of the three says anything of it.
+        for untouched in ["Alpha.alone", "Alpha.twin)", "Alpha.twin) ~2"] {
+            let row = row_named(&rows, untouched);
+            assert_eq!(row["args"]["guard"], Value::Null, "{untouched}");
+            assert_eq!(row["args"]["stages"]["memory_hold_us"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn run_end_says_what_the_scheduler_did_and_says_nothing_for_a_log_with_no_event_of_it() {
+        use buck2_data::buck_event::Data;
+        use buck2_data::instant_event::Data as Instant;
+        const GIB: u64 = 1 << 30;
+        let Emitted {
+            rows, read, said, ..
+        } = emitted_under_pressure(|_| {});
+        let summed = json!({
+            "version": 1,
+            "readings": 3,
+            "decisions": 9,
+            "unmatched": 3,
+            // the decision that names the command of the two processes of `Alpha.twin`
+            "ambiguous": 1,
+            "unpaired": 1,
+            "other_command": 1,
+            "unknown": 1,
+            "delayed_start": 1,
+            "stopped": 1,
+            "frozen": 1,
+            "actions": 2,
+            "tests": 1,
+            "held_us": 40 * S + S / 5,
+            "frozen_us": 12 * S,
+            "discarded_us": 8 * S,
+            // the highest of the readings of its thirteen events, a quarter of it file cache
+            "peak_memory": 48 * GIB,
+            "peak_memory_cache": 12 * GIB,
+            "peak_memory_of": 13,
+        });
+        assert_eq!(run_end(&rows)["args"]["guard"], summed);
+        assert_eq!(read.runs[0].guard.as_ref(), Some(&summed));
+        assert!(said.starts_with("2 actions"), "{said}");
+
+        // The scheduler recorded readings and decided nothing: the footer has what it read,
+        // and the overview has no row for a command that nothing was decided about.
+        let a_decision = |event: &buck2_data::BuckEvent| {
+            matches!(
+                &event.data,
+                Some(Data::Instant(buck2_data::InstantEvent {
+                    data: Some(Instant::ResourceControlEvent(said)),
+                })) if said.kind != buck2_data::ResourceControlEventKind::Scheduled as i32
+            )
+        };
+        let no_decision = |event: &mut buck2_data::BuckEvent| {
+            if a_decision(event)
+                && let Some(Data::Instant(instant)) = &mut event.data
+            {
+                instant.data = None;
+            }
+        };
+        let Emitted {
+            rows,
+            read,
+            _scratch,
+            ..
+        } = emitted_under_pressure(no_decision);
+        let readings = json!({
+            "version": 1,
+            "readings": 3,
+            "decisions": 0,
+            "unmatched": 0,
+            "unpaired": 0,
+            "delayed_start": 0,
+            "stopped": 0,
+            "frozen": 0,
+            "actions": 0,
+            "tests": 0,
+            "held_us": 0,
+            "frozen_us": 0,
+            "discarded_us": 0,
+            "peak_memory": 40 * GIB,
+            "peak_memory_cache": 10 * GIB,
+            "peak_memory_of": 3,
+        });
+        assert_eq!(run_end(&rows)["args"]["guard"], readings);
+        assert_eq!(read.runs[0].guard.as_ref(), Some(&readings));
+        // the report is read, and has no such row
+        let said = overview(&read);
+        assert!(value_of(&said, "Tests").is_some());
+        assert_eq!(value_of(&said, "Memory holds"), None);
+        let of_commands = || rows.iter().filter(|row| row["ph"] == "X");
+        assert!(of_commands().count() >= 7);
+        assert!(of_commands().all(|row| row["args"]["guard"].is_null()));
+
+        // A log with no event of the scheduler says nothing of whether a command was held:
+        // nothing is said of it, and it is not said that nothing was held.
+        let no_event = |event: &mut buck2_data::BuckEvent| {
+            if let Some(Data::Instant(instant)) = &mut event.data
+                && matches!(&instant.data, Some(Instant::ResourceControlEvent(_)))
+            {
+                instant.data = None;
+            }
+        };
+        let Emitted {
+            rows,
+            read,
+            _scratch,
+            ..
+        } = emitted_under_pressure(no_event);
+        assert_eq!(run_end(&rows)["args"]["guard"], Value::Null);
+        assert_eq!(read.runs[0].guard, None);
+        assert!(rows.iter().all(|row| row["args"]["guard"].is_null()));
+        let stopped = row_named(&rows, "Alpha.stopped");
+        // the stretch between the two runs is then time that nothing explains
+        assert_eq!(stopped["args"]["stages"]["daemon_us"], 24 * S);
+        assert_eq!(stopped["args"]["re"]["gap_inter_us"], 20 * S);
+        let said = overview(&read);
+        assert!(value_of(&said, "Tests").is_some());
+        assert_eq!(value_of(&said, "Memory holds"), None);
+    }
+
+    #[test]
+    fn the_overview_says_what_the_scheduler_did_after_what_it_says_of_the_tests() {
+        let Emitted { read, _scratch, .. } = emitted_under_pressure(|_| {});
+        let rows = overview(&read);
+        assert_eq!(
+            value_of(&rows, "Memory holds"),
+            Some(
+                "buck2 held back 1 command before it started, stopped 1 that was running, to \
+                 start it again, and froze 1 for 12.0s (memory pressure). They were held for \
+                 40.2s in all; 8.0s of running was discarded. 2 more decisions are about \
+                 commands that this log has no row for: another command of the same daemon, \
+                 or one with no recorded end. 1 more decision names a command that several \
+                 rows ran at that time, and was given to none. 1 decision has no counterpart \
+                 in the log, and made no hold. 1 event was of another command, and was not \
+                 read. 1 event was of a kind that is not known here. The most memory charged \
+                 to buck2 and what it ran was 48.0 GiB, of which 12.0 GiB was file cache that \
+                 the kernel can drop (the highest of 13 readings)."
+            )
+        );
+        let keys: Vec<&str> = rows.iter().map(|(key, _)| *key).collect();
+        let at = keys.iter().position(|key| *key == "Actions run").unwrap();
+        assert_eq!(keys[at..at + 3], ["Actions run", "Tests", "Memory holds"]);
+    }
+
+    /// A command that ran tests and no action has the report of a command, which says what
+    /// the scheduler did to its tests.
+    #[test]
+    fn the_report_of_a_command_with_no_action_says_what_the_scheduler_did_to_its_tests() {
+        use buck2_cli_proto::command_progress::Progress;
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::memory_pressure_log(&dir);
+        // without the two actions, and the stages under them
+        testlog::rewrite(&log, |records| {
+            records.retain(|record| {
+                !matches!(
+                    &record.progress,
+                    Some(Progress::Event(event)) if (10..=14).contains(&event.span_id)
+                )
+            });
+        });
+        let Emitted { read, _scratch, .. } = emitted_of(&log);
+        let x = analyses::load_extras(&read);
+        let f = analyses::Facts::for_run(&read, &x, None).unwrap();
+        let stats = crate::export::stats_text(&read, &f, None, None);
+        let keys: Vec<&str> = stats
+            .lines()
+            .filter_map(|line| line.split_once("  ").map(|(key, _)| key))
+            .collect();
+        let at = keys.iter().position(|key| *key == "Memory holds");
+        let at = at.unwrap_or_else(|| panic!("no row says what was held: {stats}"));
+        assert_eq!(keys[at - 1], "Tests", "{stats}");
+        assert_eq!(keys[at + 1], "Action analyses", "{stats}");
+        let said = stats
+            .lines()
+            .find_map(|line| line.strip_prefix("Memory holds"));
+        // the decisions about the two actions are now about no row
+        assert_eq!(
+            said.map(str::trim_start),
+            Some(
+                "buck2 stopped 1 test process that was running, to start it again (memory \
+                 pressure). It was held for 20.2s in all; 8.0s of running was discarded. 5 \
+                 more decisions are about commands that this log has no row for: another \
+                 command of the same daemon, or one with no recorded end. 1 more decision \
+                 names a command that several rows ran at that time, and was given to none. \
+                 1 decision has no counterpart in the log, and made no hold. 1 event was of \
+                 another command, and was not read. 1 event was of a kind that is not known \
+                 here. The most memory charged to buck2 and what it ran was 48.0 GiB, of \
+                 which 12.0 GiB was file cache that the kernel can drop (the highest of 13 \
+                 readings)."
+            )
+        );
+    }
+
+    /// The log of the command under memory pressure, cut after `cut_at` from its start,
+    /// and without its two actions where `actions` is false.
+    fn emitted_cut_short(cut_at: i64, actions: bool) -> Emitted {
+        use buck2_cli_proto::command_progress::Progress;
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::memory_pressure_log(&dir);
+        testlog::rewrite(&log, |records| {
+            records.retain(|record| match &record.progress {
+                Some(Progress::Event(event)) => {
+                    let at = event.timestamp.as_ref().map(crate::ingest::scan::ts_us);
+                    at.is_some_and(|at| at - T0 <= cut_at)
+                        && (actions || !(10..=14).contains(&event.span_id))
+                }
+                _ => false,
+            });
+        });
+        emitted_of(&log)
+    }
+
+    /// A log that is cut short has decisions about commands that it does not see end, which
+    /// have no row. It does not say that buck2 held no command back: it had.
+    #[test]
+    fn a_log_that_is_cut_short_does_not_say_that_no_command_was_held() {
+        // Cut at 50 s, with no action: no test has ended. The scheduler had decided five
+        // times by then, the last time to stop a test process.
+        let cut = emitted_cut_short(50 * S, false);
+        let (rows, read) = (&cut.rows, &cut.read);
+        let guard = &run_end(rows)["args"]["guard"];
+        assert_eq!(
+            [&guard["decisions"], &guard["unmatched"], &guard["stopped"]],
+            [&json!(5), &json!(5), &json!(0)]
+        );
+        assert_eq!(guard.get("ambiguous"), None);
+        assert_eq!(
+            value_of(&overview(read), "Memory holds"),
+            Some(
+                "buck2's scheduler decided 5 times to hold back, stop or start a command \
+                 again; none is about a command that this log sees end. 1 event was of \
+                 another command, and was not read. The most memory charged to buck2 and \
+                 what it ran was 48.0 GiB, of which 12.0 GiB was file cache that the kernel \
+                 can drop (the highest of 6 readings)."
+            )
+        );
+
+        // Cut at 50 s with its actions: two of them were held, and the decisions about what
+        // has not ended are said as what they are.
+        let cut = emitted_cut_short(50 * S, true);
+        assert_eq!(
+            value_of(&overview(&cut.read), "Memory holds"),
+            Some(
+                "buck2 held back 1 action before it started and froze 1 for 12.0s (memory \
+                 pressure). They were held for 20.0s in all. 2 more decisions are about \
+                 commands that this log has no row for: another command of the same daemon, \
+                 or one with no recorded end. 1 event was of another command, and was not \
+                 read. The most memory charged to buck2 and what it ran was 48.0 GiB, of \
+                 which 12.0 GiB was file cache that the kernel can drop (the highest of 6 \
+                 readings)."
+            )
+        );
+    }
+
+    /// A daemon whose scheduler is switched off tags each event that it records. The footer
+    /// says so, and so does the row of the overview where there is one.
+    #[test]
+    fn a_scheduler_that_is_switched_off_is_said_to_be() {
+        use buck2_data::buck_event::Data;
+        use buck2_data::instant_event::Data as Instant;
+        let scheduled = buck2_data::ResourceControlEventKind::Scheduled as i32;
+        // each event says that the scheduler is switched off; `decisions` keeps its decisions
+        let switched_off = |decisions: bool| {
+            move |event: &mut buck2_data::BuckEvent| {
+                let Some(Data::Instant(instant)) = &mut event.data else {
+                    return;
+                };
+                match &mut instant.data {
+                    Some(Instant::ResourceControlEvent(said))
+                        if decisions || said.kind == scheduled =>
+                    {
+                        said.tags = vec!["suspension:disabled".to_owned()];
+                    }
+                    Some(Instant::ResourceControlEvent(_)) => instant.data = None,
+                    _ => {}
+                }
+            }
+        };
+        // readings alone, as such a daemon records: no row, and the footer says why
+        let off = emitted_under_pressure(switched_off(false));
+        let guard = &run_end(&off.rows)["args"]["guard"];
+        assert_eq!(guard["suspension"], "disabled");
+        assert_eq!(guard["decisions"], 0);
+        let said = overview(&off.read);
+        assert!(value_of(&said, "Actions run").is_some());
+        assert_eq!(value_of(&said, "Memory holds"), None);
+        // where there is a row, it starts by saying so
+        let off = emitted_under_pressure(switched_off(true));
+        assert_eq!(
+            run_end(&off.rows)["args"]["guard"]["suspension"],
+            "disabled"
+        );
+        let said = overview(&off.read);
+        let said = value_of(&said, "Memory holds").expect("the scheduler decided something");
+        assert!(
+            said.starts_with(
+                "buck2's memory-pressure scheduler was switched off for this command. buck2 \
+                 held back 1 command"
+            ),
+            "{said}"
+        );
+        // a log whose events do not say so has no such key
+        let rows = emitted_under_pressure(|_| {}).rows;
+        assert_eq!(run_end(&rows)["args"]["guard"].get("suspension"), None);
+    }
+
+    /// The scheduler's events give their own time, and the log takes them in a moment
+    /// later. Where an event has no time of its own, a start again falls a moment inside
+    /// the run that it starts. That moment is not taken out of the run: only a command
+    /// that is frozen is held inside its run.
+    #[test]
+    fn only_a_freeze_takes_time_out_of_the_run_that_counted() {
+        use buck2_data::buck_event::Data;
+        use buck2_data::instant_event::Data as Instant;
+        let rows = emitted_under_pressure(|event| {
+            if let Some(Data::Instant(instant)) = &mut event.data
+                && let Some(Instant::ResourceControlEvent(said)) = &mut instant.data
+            {
+                said.time_event_generated = None;
+            }
+        })
+        .rows;
+        // let go to start 70 ms into its run of nine seconds
+        let held = row_named(&rows, "t1 (");
+        assert_eq!(
+            held["args"]["guard"]["holds"],
+            json!([["delayed_start", 2 * S, 8 * S + 70_000]])
+        );
+        assert_eq!(held["args"]["stages"]["execute_us"], 9 * S);
+        // started again 70 ms into its run of eighteen seconds
+        let stopped = row_named(&rows, "Alpha.stopped");
+        assert_eq!(stopped["args"]["stages"]["execute_us"], 18 * S);
+        assert_eq!(stopped["args"]["stages"]["discarded_run_us"], 8 * S);
+        // a freeze is inside the run, and its twelve seconds are still taken out
+        let frozen = row_named(&rows, "t2 (");
+        assert_eq!(frozen["args"]["stages"]["execute_us"], 14 * S);
+        assert_eq!(frozen["args"]["stages"]["memory_hold_us"], 12 * S);
+    }
+
+    /// buck2 can race an action's attempt on another machine against its attempt on this
+    /// one. What the remote attempt covers of a hold of the local one is the remote
+    /// stage's time: the stages of the row do not count it twice.
+    #[test]
+    fn a_hold_while_the_remote_attempt_of_an_action_runs_is_not_counted_twice() {
+        use buck2_cli_proto::command_progress::Progress;
+        use buck2_data::executor_stage_start::Stage;
+        use buck2_data::span_end_event::Data as End;
+        use buck2_data::span_start_event::Data as Start;
+        let at = |record: &buck2_cli_proto::CommandProgress| match &record.progress {
+            Some(Progress::Event(event)) => {
+                event.timestamp.as_ref().map(crate::ingest::scan::ts_us)
+            }
+            _ => None,
+        };
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::memory_pressure_log(&dir);
+        testlog::rewrite(&log, |records| {
+            // A remote attempt of `t1` executes from 5 s to 19 s. Its local attempt is held
+            // back from 3 s to 11 s, and then runs until 20 s.
+            let remote = Start::ExecutorStage(buck2_data::ExecutorStageStart {
+                stage: Some(Stage::Re(buck2_data::ReStage {
+                    stage: Some(buck2_data::re_stage::Stage::Execute(Default::default())),
+                })),
+            });
+            let ended = End::ExecutorStage(Default::default());
+            for (off, data) in [
+                (5 * S, testlog::span_start(remote)),
+                (19 * S, testlog::span_end(14 * S, ended)),
+            ] {
+                let record = buck2_cli_proto::CommandProgress {
+                    progress: Some(Progress::Event(Box::new(buck2_data::BuckEvent {
+                        timestamp: Some(testlog::ts(off)),
+                        trace_id: testlog::RUN_ID.to_owned(),
+                        span_id: 115,
+                        parent_id: 10,
+                        data: Some(data),
+                    }))),
+                };
+                let place = records
+                    .iter()
+                    .position(|other| at(other).is_none_or(|other| other > T0 + off))
+                    .unwrap_or(records.len());
+                records.insert(place, record);
+            }
+        });
+        let rows = emitted_of(&log).rows;
+        let raced = row_named(&rows, "t1 (");
+        // the hold is what it was, and the stage counts the two seconds before the remote run
+        assert_eq!(
+            raced["args"]["guard"]["holds"],
+            json!([["delayed_start", 2 * S, 8 * S]])
+        );
+        assert_eq!(raced["args"]["guard"]["held_us"], 8 * S);
+        assert_eq!(raced["args"]["stages"]["memory_hold_us"], 2 * S);
+        // on the timeline the bar is held for those two seconds, and at work from then on
+        use crate::activity::Stretch;
+        let stretches = crate::activity::Activity::from_record(raced).stretches();
+        assert_eq!(
+            stretches,
+            [
+                (0, 2 * S, Stretch::Worked),
+                (4 * S, 19 * S, Stretch::Worked),
+                (2 * S, 4 * S, Stretch::Held),
+            ]
+        );
+    }
+
+    /// The gaps of a row are of what no stage and no hold covers. Where the holds close
+    /// every gap, the row has no key for them, as a row with no gap has none.
+    #[test]
+    fn a_row_whose_holds_close_every_gap_has_no_key_for_the_gaps() {
+        use crate::ingest::guard;
+        let stage = |name: &'static str, ts: i64, dur: i64| StageRec {
+            name,
+            ts,
+            dur,
+            cancelled: false,
+            details: None,
+            cache_timings_invalid: false,
+        };
+        // inputs for two seconds, then held until the run, which ends with the row
+        let stages = [
+            stage("Local.MaterializeInputs", 0, 2 * S),
+            stage("Local.Execute", 10 * S, 10 * S),
+        ];
+        let all = guard::Guard {
+            decisions: vec![guard::Event {
+                ts: 10 * S,
+                decision: guard::Decision::DelayedStart,
+                digest: String::new(),
+                memory: None,
+                memory_peak: None,
+                all_memory: 0,
+                pressure: 0,
+                running: 0,
+                suspended: 0,
+            }],
+            ..Default::default()
+        };
+        let held = guard::holds(&all.decisions, &[0], 0, 20 * S, &stages);
+        let said = |re: Value, dur: i64| {
+            let mut row = serde_json::Map::new();
+            row.insert(
+                "args".to_owned(),
+                json!({"stages": {"execute_us": 10 * S, "daemon_us": 8 * S}, "re": re}),
+            );
+            say_held(&mut row, &held, &all, 0, dur, &stages);
+            Value::Object(row)
+        };
+        let gaps = json!({
+            "gap_pre_us": 0, "gap_inter_us": 8 * S, "gap_post_us": 0,
+            "prepare_command_us": 7, "finish_action_us": 9,
+        });
+        // nothing else is said of the row's remote side: the key goes with the gaps
+        let row = said(gaps.clone(), 20 * S);
+        assert_eq!(row["args"].get("re"), None, "{row}");
+        assert_eq!(row["args"]["stages"].get("daemon_us"), None);
+        // what else is said of it stays
+        let mut more = gaps.clone();
+        more["kind"] = json!("local");
+        let row = said(more, 20 * S);
+        assert_eq!(row["args"]["re"], json!({"kind": "local"}));
+        // a row with a second left over at its end keeps the three keys
+        let row = said(gaps, 21 * S);
+        assert_eq!(
+            row["args"]["re"],
+            json!({
+                "gap_pre_us": 0, "gap_inter_us": 0, "gap_post_us": S,
+                "prepare_command_us": 7, "finish_action_us": 9,
+            })
+        );
+        assert_eq!(row["args"]["stages"]["memory_hold_us"], 8 * S);
+
+        // A hold that a remote stage of the row covers whole is that stage's time: the row
+        // says what was decided, and has no stage of the hold.
+        let raced = [
+            stage("Local.MaterializeInputs", 0, 2 * S),
+            stage("Re.Execute", 2 * S, 17 * S),
+            stage("Local.Execute", 10 * S, 10 * S),
+        ];
+        let held = guard::holds(&all.decisions, &[0], 0, 20 * S, &raced);
+        let mut row = serde_json::Map::new();
+        row.insert("args".to_owned(), json!({"stages": {"execute_us": 10 * S}}));
+        say_held(&mut row, &held, &all, 0, 20 * S, &raced);
+        assert_eq!(
+            row["args"]["guard"]["holds"],
+            json!([["delayed_start", 2 * S, 8 * S]])
+        );
+        assert_eq!(row["args"]["stages"], json!({"execute_us": 10 * S}));
+    }
+
+    #[test]
+    fn the_detail_of_a_row_says_each_decision_of_the_scheduler_in_plain_words() {
+        let rows = emitted_under_pressure(|_| {}).rows;
+        let read = "had 3.0 GiB, buck2 and everything it ran had 30.0 GiB, memory pressure \
+                    72%; 5 commands were running and 2 held";
+
+        let held = detail_of(row_named(&rows, "t1 ("));
+        assert_eq!(
+            value_of(&held, "Memory hold"),
+            Some("held for 8.0s before it started (until +10.0s)")
+        );
+        // the row comes after what the action is, and the stages name the hold
+        let keys: Vec<&str> = held.iter().map(|(key, _)| *key).collect();
+        let at = keys.iter().position(|key| *key == "Action").unwrap();
+        assert_eq!(keys[at + 1], "Memory hold");
+        let stages = value_of(&held, "Stages").unwrap();
+        assert!(
+            stages.contains("held back by buck2 (memory pressure) 8.00s"),
+            "{stages}"
+        );
+        assert!(!stages.contains("discarded"), "{stages}");
+
+        let frozen = detail_of(row_named(&rows, "t2 ("));
+        assert_eq!(
+            value_of(&frozen, "Memory hold"),
+            Some(&*format!(
+                "frozen at +8.0s: this command {read}\nran on 12.0s later (at +20.0s)"
+            ))
+        );
+
+        let stopped = detail_of(row_named(&rows, "Alpha.stopped"));
+        assert_eq!(
+            value_of(&stopped, "Memory hold"),
+            Some(
+                "stopped at +9.8s, 7.8s into its run (which ended at +10.0s): this process \
+                 had 3.0 GiB, buck2 and everything it ran had 48.0 GiB, memory pressure 72%; \
+                 5 commands were running and 2 held\nstarted again 20.2s later (at +30.0s)"
+            )
+        );
+        // after what only a test has
+        let keys: Vec<&str> = stopped.iter().map(|(key, _)| *key).collect();
+        let at = keys.iter().position(|key| *key == "Test time").unwrap();
+        assert_eq!(keys[at + 1], "Memory hold");
+        let stages = value_of(&stopped, "Stages").unwrap();
+        assert!(
+            stages.contains("held back by buck2 (memory pressure) 20.00s"),
+            "{stages}"
+        );
+        assert!(
+            stages.contains("a run that buck2 stopped and discarded 8.00s"),
+            "{stages}"
+        );
+        // where each of the two comes from
+        assert!(
+            stages.contains(
+                "memory hold: from the recorded decisions of buck2's memory-pressure scheduler"
+            ),
+            "{stages}"
+        );
+
+        let killed = detail_of(row_named(&rows, "Alpha.killed"));
+        assert_eq!(
+            value_of(&killed, "Memory hold"),
+            Some(&*format!(
+                "stopped at +14.0s, 12.0s into its run (which ended at +14.0s): this process \
+                 {read}; no start again is recorded"
+            ))
+        );
+        assert_eq!(
+            value_of(&detail_of(row_named(&rows, "Alpha.alone")), "Memory hold"),
+            None
+        );
+        // the row says what `args.guard` holds, so it is no field that is left over
+        assert!(detail::covered_arg_keys().contains(&"guard"));
+
+        // of two holds, a start again is said with the length of the hold that it ends
+        let mut twice = row_named(&rows, "t1 (").clone();
+        twice["args"]["guard"]["holds"] =
+            json!([["delayed_start", 2 * S, 8 * S], ["stopped", 12 * S, 3 * S]]);
+        twice["args"]["guard"]["events"] = json!([
+            {"kind": "wake_delayed_start", "offset_us": 10 * S},
+            {"kind": "suspend_kill", "offset_us": 12 * S, "run_offset_us": 10 * S, "ran_us": 6 * S},
+            {"kind": "wake_retry", "offset_us": 15 * S},
+        ]);
+        // the run went on for four seconds after it was stopped: a command takes time to end
+        assert_eq!(
+            value_of(&detail_of(&twice), "Memory hold"),
+            Some(
+                "held for 8.0s before it started (until +10.0s)\n\
+                 stopped at +12.0s, 2.0s into its run (which ended at +16.0s)\n\
+                 started again 3.0s later (at +15.0s)"
+            )
+        );
+        // of two holds that end at one time, a start is said with the length of the first
+        let mut twins = twice.clone();
+        twins["args"]["guard"]["holds"] = json!([
+            ["delayed_start", 2 * S, 8 * S],
+            ["delayed_start", 5 * S, 5 * S]
+        ]);
+        assert_eq!(
+            value_of(&detail_of(&twins), "Memory hold").and_then(|said| said.lines().next()),
+            Some("held for 8.0s before it started (until +10.0s)")
+        );
+        // a command that was stopped before it ran, and still started a run for a moment
+        twice["args"]["guard"]["events"][1] = json!({
+            "kind": "suspend_kill", "offset_us": 12 * S,
+            "run_offset_us": 12 * S + S / 2, "ran_us": S / 10,
+            // a reading of nothing is not said
+            "memory": 0, "all_memory": 0,
+        });
+        assert_eq!(
+            value_of(&detail_of(&twice), "Memory hold").and_then(|said| said.lines().nth(1)),
+            Some(
+                "stopped at +12.0s, before it ran (a run that it still started at +12.5s \
+                 ended at +12.6s)"
+            )
+        );
+        // what a later version says is not read as if it were this one
+        twice["args"]["guard"]["version"] = json!(2);
+        assert_eq!(value_of(&detail_of(&twice), "Memory hold"), None);
+
+        // A row with more decisions than a row of the detail says one by one: a hundred
+        // are said, and how many more there are.
+        let mut many = row_named(&rows, "t1 (").clone();
+        many["args"]["guard"]["holds"] = json!([]);
+        many["args"]["guard"]["events"] = (0..250)
+            .map(|n| json!({"kind": "suspend_kill", "offset_us": n * S, "unpaired": true}))
+            .collect();
+        let said = detail_of(&many);
+        let lines: Vec<&str> = value_of(&said, "Memory hold").unwrap().lines().collect();
+        assert_eq!(lines.len(), 101);
+        assert_eq!(lines[99], "stopped at +99.0s; no start again is recorded");
+        assert_eq!(lines[100], "\u{2026} and 150 more");
+
+        // what a row says of a decision with no counterpart, and of a row that lacks what
+        // a decision is said with
+        let mut odd = row_named(&rows, "Alpha.stopped").clone();
+        odd["args"]["guard"]["events"] = json!([
+            {"kind": "wake_retry", "offset_us": S, "unpaired": true},
+            {"kind": "wake_unfreeze", "offset_us": 2 * S, "unpaired": true},
+            {"kind": "suspend_freeze", "offset_us": 3 * S, "unpaired": true, "pressure": 9},
+            {"kind": "wake_delayed_start", "offset_us": 4 * S, "unpaired": true},
+            {"kind": "suspend_kill", "offset_us": 5 * S, "running": 1, "suspended": 0},
+            {"kind": "suspend_kill", "offset_us": 6 * S, "unpaired": true},
+            {"kind": "of_a_later_buck2", "offset_us": 7 * S},
+            {"kind": "wake_retry"},
+        ]);
+        assert_eq!(
+            value_of(&detail_of(&odd), "Memory hold"),
+            Some(
+                "started again at +1.0s; no stop is recorded before it\n\
+                 ran on at +2.0s; no freeze is recorded before it\n\
+                 frozen at +3.0s: memory pressure 9%; no end of the freeze is recorded\n\
+                 let go to start at +4.0s, while it was stopped or frozen: not counted as a \
+                 hold\n\
+                 stopped at +5.0s: 1 command was running and 0 held\n\
+                 stopped at +6.0s; no start again is recorded"
+            )
+        );
     }
 }

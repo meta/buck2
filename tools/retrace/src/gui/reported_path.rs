@@ -121,12 +121,17 @@ pub fn available(app: &Ready) -> bool {
     reported(app).is_some_and(|path| !path.entries.is_empty())
 }
 
+/// Why a command that ran no action has no path through the recorded dependency graph.
+const NO_ACTION: &str = "This command ran no action, so there is no path through its actions.";
+
 /// Why the window shows the path that buck2 reported and not a path through the recorded
 /// dependency graph. `None` once there is such a path: the window then gives way to the one
 /// that shows it.
 fn stands_in_because(app: &Ready) -> Option<String> {
     let why = match &app.gstate {
         GState::Ready { dag: Some(_), .. } => return None,
+        // whatever is recorded of the graph, it has no path through actions that did not run
+        _ if app.command_view.actions.is_none() => NO_ACTION.to_owned(),
         GState::Loading(_) | GState::Building(_) => {
             "Retrace is still reading this build's dependency graph, and this window gives way \
              to Critical Path once it is read."
@@ -160,6 +165,18 @@ fn stands_in_because(app: &Ready) -> Option<String> {
         }
     };
     Some(why)
+}
+
+/// What the window says of how many steps of the path open in the timeline: `linked` of
+/// them name a row of the trace. A command that ran no action has no step of an action,
+/// only steps of its tests, and says nothing where none opens.
+fn opens_said(no_action: bool, linked: usize) -> String {
+    let linked = humanize::count(linked as u64);
+    match (no_action, linked.as_str()) {
+        (true, "0") => String::new(),
+        (true, _) => format!(" · {linked} steps open in the timeline"),
+        (false, _) => format!(" · {linked} actions open in the timeline"),
+    }
 }
 
 /// The trace action an entry names: its recorded position, confirmed against the span id in the
@@ -364,6 +381,7 @@ pub fn show(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
         app.reported_path.rows = Some(build_rows(app));
     }
     let backend = reported(app).and_then(|p| p.backend.clone());
+    let no_action = app.command_view.actions.is_none();
     let offer_rerun = super::rerun_ui::offered(app);
     let mut rerun = false;
     let mut open = true;
@@ -393,21 +411,29 @@ pub fn show(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                 return;
             };
             ui.heading("The critical path buck2 reported");
-            ui.label(format!(
-                "{why} buck2 computed this path during the build. Choose an action step to open \
-                 it in the timeline. What-if replays, the cascade and rankings need the recorded \
-                 graph."
-            ));
+            // a command that ran no action has no step of an action, and nothing to replay
+            ui.label(if no_action {
+                format!(
+                    "{why} buck2 computed this path during the build: its steps are of the \
+                     command's tests and of what else the command did."
+                )
+            } else {
+                format!(
+                    "{why} buck2 computed this path during the build. Choose an action step to \
+                     open it in the timeline. What-if replays, the cascade and rankings need \
+                     the recorded graph."
+                )
+            });
             if offer_rerun && super::rerun_ui::offer_button(ui) {
                 rerun = true;
             }
             let weight: i64 = rows.iter().filter_map(|r| r.entry.duration_us).sum();
             let linked = rows.iter().filter(|r| r.act.is_some()).count();
             ui.weak(format!(
-                "{} steps · path weight {} · {} actions open in the timeline{}",
+                "{} steps · path weight {}{}{}",
                 humanize::count(rows.len() as u64),
                 dur(weight),
-                humanize::count(linked as u64),
+                opens_said(no_action, linked),
                 backend
                     .as_deref()
                     .map(|b| format!(" · computed by buck2's {b} backend"))
@@ -586,6 +612,18 @@ mod tests {
 
     fn recorded_one() -> Option<CaptureState> {
         Some(CaptureState::Started(CaptureStatus::default()))
+    }
+
+    #[test]
+    fn a_command_that_ran_no_action_is_not_said_to_open_actions() {
+        assert_eq!(opens_said(false, 0), " · 0 actions open in the timeline");
+        assert_eq!(
+            opens_said(false, 1_234),
+            " · 1,234 actions open in the timeline"
+        );
+        // its steps are of tests, and where none names a test nothing is said
+        assert_eq!(opens_said(true, 2), " · 2 steps open in the timeline");
+        assert_eq!(opens_said(true, 0), "");
     }
 
     /// A build is said to be recorded without its graph only where its trace says so. A trace

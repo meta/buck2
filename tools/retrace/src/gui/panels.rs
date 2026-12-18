@@ -196,7 +196,11 @@ static BREAKDOWN: Panel = Panel::new(
 );
 static RULE_SITES: Panel = Panel::new("Busiest categories", |p| &mut p.rule_sites, [1000.0, 640.0]);
 static PEERS: Panel = Panel::new("Exec-peer percentiles", |p| &mut p.peers, [900.0, 640.0]);
-static TOP_MEM: Panel = Panel::new("Top memory (peak RSS)", |p| &mut p.top_mem, [1200.0, 640.0]);
+static TOP_MEM: Panel = Panel::new(
+    "Top memory (peak memory)",
+    |p| &mut p.top_mem,
+    [1200.0, 640.0],
+);
 static WHATIF: Panel = Panel::new(
     "What-if: CP-replay scenarios",
     |p| &mut p.whatif,

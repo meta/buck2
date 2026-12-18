@@ -14,11 +14,16 @@
 //! the parsed `Act` is lean on purpose, the popup is where the full
 //! row comes back.
 
+use fxhash::FxHashMap;
 use serde_json::Value;
 
+use crate::analyses::about_secs;
 use crate::analyses::fmt_bytes_f;
 use crate::analyses::fmt_dur;
 use crate::analyses::fmt_dur_f;
+use crate::analyses::fmt_n;
+use crate::analyses::test_counts_text;
+use crate::analyses::test_status_words;
 
 /// Bound a full-record preview consistently in the GUI and headless inspector.
 pub(crate) const MAX_DETAIL_RECORD_BYTES: usize = 16 * 1024 * 1024;
@@ -44,6 +49,8 @@ pub enum StageProv {
     DurationSum,
     /// An older conversion used one key for different measurement sources.
     Legacy,
+    /// What buck2's memory-pressure scheduler recorded that it decided.
+    Scheduler,
 }
 
 impl StageProv {
@@ -56,6 +63,7 @@ impl StageProv {
             Self::RemoteState => "client-observed remote state (not worker service time)",
             Self::DurationSum => "sum of recorded durations (may overlap)",
             Self::Legacy => "legacy counter; measurement source is not disambiguated",
+            Self::Scheduler => "from the recorded decisions of buck2's memory-pressure scheduler",
         }
     }
 }
@@ -374,6 +382,46 @@ pub const STAGES: &[Stage] = &[
             "An in-memory hit identifies entry provenance, not negligible latency. Persisted-store sub-timers are optional and do not partition the entire check. Remote dep-file checks are not added to this band.",
         ),
         color: Some([0xf1, 0xce, 0x63]),
+    },
+    Stage {
+        key: "memory_hold_us",
+        plain: "Held back by Buck2",
+        says: "Buck2 kept the step from running because memory was short: the step waited \
+               to start, was frozen while it ran, or waited to start again after Buck2 \
+               stopped it.",
+        mind: Some(
+            "The step was not running in this time. How long it lasts depends on what \
+             else Buck2 was running.",
+        ),
+        label: "held back by buck2 (memory pressure)",
+        chip: "memory hold",
+        help: "buck2's memory-pressure scheduler kept the command from running: it \
+               delayed the command's start, froze the command while it ran, or killed it \
+               and started it again later",
+        prov: StageProv::Scheduler,
+        caveat: Some(
+            "A delayed start is counted from the end of the stage before it: the scheduler \
+             records when it let the command go, not when it took hold of it. Time for which \
+             a running command was frozen is counted here, and not in execution. A command \
+             that is stopped takes a moment to end: that part of the hold is counted as the \
+             discarded run, so this total can be shorter than the hold.",
+        ),
+        // the window's pale fill for a caution
+        color: Some([0xf5, 0xe1, 0x9c]),
+    },
+    Stage {
+        key: "discarded_run_us",
+        plain: "Discarded run",
+        says: "A run of the step that Buck2 stopped and discarded because memory was \
+               short. The step ran again later.",
+        mind: Some("The work of this run was lost. The run that counted is under execution."),
+        label: "a run that buck2 stopped and discarded",
+        chip: "discarded run",
+        help: "a run of the command that buck2's memory-pressure scheduler killed, to run \
+               the command again later",
+        prov: StageProv::Client,
+        caveat: Some("The run that counted is the execution stage."),
+        color: Some([0xee, 0x9a, 0x86]),
     },
 ];
 
@@ -748,6 +796,7 @@ pub const STAGE_HASH_IDX: usize = index_of("hashing_us");
 pub const STAGE_CAS_ARTIFACT_IDX: usize = index_of("cas_artifact_us");
 pub const STAGE_FINALIZE_IDX: usize = index_of("local_finalize_outputs_us");
 pub const STAGE_LOCAL_CACHE_IDX: usize = index_of("local_cache_check_us");
+pub const STAGE_MEMORY_HOLD_IDX: usize = index_of("memory_hold_us");
 
 /// Stage-counter accounting, reconciled per action before aggregation.
 /// Residual in one action and excess counters in another must both
@@ -2463,21 +2512,74 @@ pub fn command_argv(rec: &Value) -> Option<Vec<String>> {
 }
 
 /// How buck2 built a local command's environment (`args.env_rule`), before
-/// setting the variables the action declares.
-fn environment_rule_text(rule: &str) -> String {
+/// setting the variables that `what` declares: "the action", or "the test".
+fn environment_rule_text(rule: &str, what: &str) -> String {
     match rule {
-        "inherit_except_exclusions" => {
+        "inherit_except_exclusions" => format!(
             "buck2's own environment, minus a fixed list of variables known to break commands \
-             (such as LD_PRELOAD and PYTHONPATH), plus the variables the action sets"
-                .to_owned()
-        }
+             (such as LD_PRELOAD and PYTHONPATH), plus the variables {what} sets"
+        ),
         "test_allowlist" => {
-            "only the allow-listed variables buck2 had, plus the variables the action sets"
-                .to_owned()
+            format!("only the allow-listed variables buck2 had, plus the variables {what} sets")
         }
-        "cleared" => "only the variables the action sets".to_owned(),
+        "cleared" => format!("only the variables {what} sets"),
         other => format!("recorded as `{other}`"),
     }
+}
+
+/// A duration that the test framework reports, which it does in whole milliseconds: one of
+/// nothing is "0ms".
+fn fmt_case_dur(us: i64) -> String {
+    if us == 0 {
+        "0ms".to_owned()
+    } else {
+        fmt_dur(us)
+    }
+}
+
+/// How many test cases failed of the test process whose row has the arguments `a`, where
+/// the row says that the process failed. A process fails with a test case of it, whatever
+/// its own command exited with. `None` for a row of anything else.
+fn failed_cases(a: &Value) -> Option<i64> {
+    let statuses = a.pointer("/test/statuses")?;
+    let failed: i64 = ["fail", "fatal", "timeout"]
+        .iter()
+        .filter_map(|status| statuses.get(status)?.as_i64())
+        .sum();
+    (failed > 0 && a.get("failed").and_then(Value::as_bool) == Some(true)).then_some(failed)
+}
+
+/// The rows of the detail of a step of the command itself, from its record's `args.step`:
+/// what it is called, when it started, how long it took, and what the log says of it. A
+/// step is no command that buck2 ran, so it has no stages, no executor and no digest.
+fn step_rows(name: &str, started: String, dur: i64, step: &Value) -> Vec<Row> {
+    let said = |key: &str| step.get(key).and_then(Value::as_str);
+    let what = said("what").unwrap_or("(unrecorded)");
+    let mut rows = vec![
+        Row::plain("Target", name.to_owned()),
+        Row::plain("Category", format!("step of the command \u{2014} {what}")),
+        Row::plain("Started", started),
+        Row::plain("Wall time", fmt_dur(dur)),
+    ];
+    for (fact, key) in [
+        ("other_command", "Other command ID"),
+        ("command_name", "Other command"),
+        ("installer", "Installer"),
+        ("artifact", "Sent"),
+        ("path", "File"),
+        ("target", "Test target"),
+    ] {
+        if let Some(value) = said(fact) {
+            rows.push(Row::plain(key, value.to_owned()));
+        }
+    }
+    if step.get("cancelled").and_then(Value::as_bool) == Some(true) {
+        rows.push(Row::plain(
+            "Ended",
+            "cancelled before it finished".to_owned(),
+        ));
+    }
+    rows
 }
 
 /// The popup's row list, top to bottom.
@@ -2487,11 +2589,24 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
     let name = rec.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let ts = rec.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
     let dur = rec.get("dur").and_then(|v| v.as_i64()).unwrap_or(0);
+    if let Some(step) = a.get("step") {
+        let started = format!(
+            "+{} from selected run origin",
+            fmt_dur(ts.saturating_sub(ctx.t0))
+        );
+        return step_rows(name, started, dur, step);
+    }
     let exit = int_of(a, "exit");
     let sig = int_of(a, "sig");
     let failed = exit != 0 || sig != 0;
     let src = str_of(a, "src").to_owned();
+    // What only the row of a test has. The log has the command of a test in the report of
+    // its process, and nowhere else: a test with no report, or with the report of a remote
+    // command, has none.
+    let test = a.get("test");
+    let served_by_a_cache = a.get("cache").is_some_and(Value::is_object);
     let action_txt = match command_argv(rec) {
+        Some(argv) if argv.is_empty() && test.is_some() => "(not recorded)".to_owned(),
         Some(argv) if argv.is_empty() => "(recorded command argument list is empty)".to_owned(),
         Some(argv) => crate::analyses::shlex_join(&argv),
         None => "(command arguments not recorded in this trace row)".to_owned(),
@@ -2507,15 +2622,30 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
         ));
     }
     if let Some(rule) = a.get("env_rule").and_then(|v| v.as_str()) {
-        rows.push(Row::plain("Environment", environment_rule_text(rule)));
+        let what = if test.is_some() {
+            "the test"
+        } else {
+            "the action"
+        };
+        rows.push(Row::plain("Environment", environment_rule_text(rule, what)));
     }
+    // a test whose result a cache served did not run
+    let served = if served_by_a_cache {
+        ", served by a cache"
+    } else {
+        ""
+    };
     rows.push(Row::plain(
         "Category",
-        format!(
-            "{} \u{2014} {}",
-            if src.is_empty() { "(unrecorded)" } else { &src },
-            crate::analyses::classify_type(&src, name)
-        ),
+        match a.pointer("/test/what").and_then(Value::as_str) {
+            Some("listing") => format!("test listing{served}"),
+            Some(_) => format!("test process{served}"),
+            None => format!(
+                "{} \u{2014} {}",
+                if src.is_empty() { "(unrecorded)" } else { &src },
+                crate::analyses::classify_type(&src, name)
+            ),
+        },
     ));
     rows.push(Row::plain(
         "Started",
@@ -2526,7 +2656,13 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
     ));
     rows.push(Row::plain("Wall time", fmt_dur(dur)));
     if let Some(k) = a.get("kind").and_then(|v| v.as_str()) {
-        rows.push(Row::plain("Executor", k.to_owned()));
+        // `kind_0` is the converter's name for no kind: a test whose process has no report
+        let executor = if test.is_some() && k == "kind_0" {
+            "(not recorded)"
+        } else {
+            k
+        };
+        rows.push(Row::plain("Executor", executor.to_owned()));
     }
     if failed {
         rows.push(Row {
@@ -2536,6 +2672,16 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
             } else {
                 format!("signal {sig}")
             },
+            failed: true,
+        });
+    } else if let Some(cases) = failed_cases(a) {
+        rows.push(Row {
+            key: "Result",
+            value: format!(
+                "FAILED: {} test case{} failed (the process itself exited with 0)",
+                fmt_n(cases as f64),
+                if cases == 1 { "" } else { "s" }
+            ),
             failed: true,
         });
     }
@@ -2579,6 +2725,12 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
             insert_after(&mut rows, "Action", Row::plain("Why run", why.to_owned()));
         }
     }
+    let mut after = "Action";
+    for row in test_rows(a, dur).into_iter().chain(memory_hold_row(a)) {
+        let key = row.key;
+        insert_after(&mut rows, after, row);
+        after = key;
+    }
     // inserted immediately before Digest, in call order
     if let Some(ca) = a.get("cache") {
         let mut v = "HIT — reused cached outputs".to_owned();
@@ -2617,7 +2769,7 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
             Row::plain(
                 "Resources",
                 format!(
-                    "{}peak RSS {} MiB",
+                    "{}peak memory {} MiB",
                     if a.get("cache").is_some() {
                         "historical reused result: "
                     } else {
@@ -2779,6 +2931,229 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
     rows
 }
 
+/// The most decisions about one command that its `Memory hold` row says one by one. The
+/// record has them all.
+const MEMORY_HOLD_LINES: usize = 100;
+
+/// What buck2's memory-pressure scheduler did to the command of a record, from its
+/// `args.guard`: one line for each decision, in order. Times are from the record's start.
+fn memory_hold_row(a: &Value) -> Option<Row> {
+    let guard = a.get("guard")?;
+    // a later version may mean other things by the same keys
+    if guard.get("version").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let events = guard.get("events")?.as_array()?;
+    let us = |of: &Value, key: &str| of.get(key).and_then(Value::as_i64);
+    // a test's command is a process; an action's is called a command
+    let it = if a.get("test").is_some() {
+        "this process"
+    } else {
+        "this command"
+    };
+    // what the scheduler read as it stopped the command
+    let read = |event: &Value| {
+        let bytes = |key: &str| event.get(key)?.as_f64().filter(|bytes| *bytes > 0.0);
+        let mut parts = Vec::new();
+        if let Some(own) = bytes("memory") {
+            parts.push(format!("{it} had {}", fmt_bytes_f(own)));
+        }
+        if let Some(all) = bytes("all_memory") {
+            parts.push(format!(
+                "buck2 and everything it ran had {}",
+                fmt_bytes_f(all)
+            ));
+        }
+        if let Some(pressure) = us(event, "pressure") {
+            parts.push(format!("memory pressure {pressure}%"));
+        }
+        let mut said = Vec::from_iter((!parts.is_empty()).then(|| parts.join(", ")));
+        if let Some((running, held)) = us(event, "running").zip(us(event, "suspended")) {
+            let were = if running == 1 {
+                "command was"
+            } else {
+                "commands were"
+            };
+            said.push(format!(
+                "{} {were} running and {} held",
+                fmt_n(running as f64),
+                fmt_n(held as f64)
+            ));
+        }
+        match said.join("; ") {
+            said if said.is_empty() => said,
+            said => format!(": {said}"),
+        }
+    };
+    // how long each hold lasted, by when it ends: of two that end at one time, the first
+    let holds = guard.get("holds").and_then(Value::as_array);
+    let mut lasted: FxHashMap<i64, i64> = FxHashMap::default();
+    for hold in holds.into_iter().flatten() {
+        let ended = hold
+            .get(1)
+            .and_then(Value::as_i64)
+            .zip(hold.get(2).and_then(Value::as_i64));
+        if let Some((start, length)) = ended
+            && let Some(end) = start.checked_add(length)
+        {
+            lasted.entry(end).or_insert(length);
+        }
+    }
+    let mut lines = Vec::new();
+    for event in events.iter().take(MEMORY_HOLD_LINES) {
+        let (Some(kind), Some(at)) = (
+            event.get("kind").and_then(Value::as_str),
+            us(event, "offset_us"),
+        ) else {
+            continue;
+        };
+        let paired = event.get("unpaired").and_then(Value::as_bool) != Some(true);
+        let when = format!("+{}", about_secs(at));
+        let held = about_secs(lasted.get(&at).copied().unwrap_or(0));
+        lines.push(match (kind, paired) {
+            ("wake_delayed_start", true) => {
+                format!("held for {held} before it started (until {when})")
+            }
+            ("suspend_kill" | "suspend_freeze", _) => {
+                // A command takes time to stop: its run goes on past the kill. So the row
+                // says how long the run had lasted at the kill, and when it ended.
+                let run = us(event, "run_offset_us").zip(us(event, "ran_us"));
+                let stopped = match (kind, run) {
+                    ("suspend_kill", Some((start, ran))) if start <= at => format!(
+                        "stopped at {when}, {} into its run (which ended at +{})",
+                        about_secs(at - start),
+                        about_secs(start.saturating_add(ran))
+                    ),
+                    ("suspend_kill", Some((start, ran))) => format!(
+                        "stopped at {when}, before it ran (a run that it still started at \
+                         +{} ended at +{})",
+                        about_secs(start),
+                        about_secs(start.saturating_add(ran))
+                    ),
+                    ("suspend_kill", None) => format!("stopped at {when}"),
+                    _ => format!("frozen at {when}"),
+                };
+                let unpaired = match (kind, paired) {
+                    (_, true) => "",
+                    ("suspend_kill", false) => "; no start again is recorded",
+                    _ => "; no end of the freeze is recorded",
+                };
+                format!("{stopped}{}{unpaired}", read(event))
+            }
+            ("wake_retry", true) => format!("started again {held} later (at {when})"),
+            ("wake_unfreeze", true) => format!("ran on {held} later (at {when})"),
+            ("wake_retry", false) => {
+                format!("started again at {when}; no stop is recorded before it")
+            }
+            ("wake_unfreeze", false) => {
+                format!("ran on at {when}; no freeze is recorded before it")
+            }
+            ("wake_delayed_start", false) => {
+                format!("let go to start at {when}, while it was stopped or frozen: not counted as a hold")
+            }
+            _ => continue,
+        });
+    }
+    if events.len() > MEMORY_HOLD_LINES {
+        lines.push(format!(
+            "\u{2026} and {} more",
+            fmt_n((events.len() - MEMORY_HOLD_LINES) as f64)
+        ));
+    }
+    (!lines.is_empty()).then(|| Row::plain("Memory hold", lines.join("\n")))
+}
+
+/// The most test cases of a test process that its rows name one by one. The record has
+/// them all.
+const TEST_CASE_LINES: usize = 100;
+
+/// The rows that only the record of a test has, from its `args.test`: which target the test
+/// is of, the test cases that the process ran with how each ended and how long it took by
+/// the test framework's own report, what those durations add up to beside the process's
+/// time, and how many instructions the process ran. `dur` is how long the test's bar is.
+fn test_rows(a: &Value, dur: i64) -> Vec<Row> {
+    let Some(test) = a.get("test") else {
+        return Vec::new();
+    };
+    let mut rows = vec![Row::plain("Test target", str_of(test, "suite").to_owned())];
+    if let Some(results) = test.get("results").and_then(Value::as_array) {
+        let cases = int_of(test, "cases");
+        let counts = test_counts_text(test.get("statuses").unwrap_or(&Value::Null), cases);
+        let mut lines = vec![format!(
+            "{} test case{}{}",
+            fmt_n(cases as f64),
+            if cases == 1 { "" } else { "s" },
+            if counts.is_empty() {
+                String::new()
+            } else {
+                format!(": {counts}")
+            }
+        )];
+        // each case as [name, status, its own duration]: those that failed first
+        let failed = |case: &&Value| {
+            matches!(
+                case.get(1).and_then(Value::as_str),
+                Some("fail" | "fatal" | "timeout")
+            )
+        };
+        let in_order = results
+            .iter()
+            .filter(failed)
+            .chain(results.iter().filter(|case| !failed(case)));
+        for case in in_order.take(TEST_CASE_LINES) {
+            lines.push(format!(
+                "{:<10} {:>9}  {}",
+                case.get(1)
+                    .and_then(Value::as_str)
+                    .map_or_else(|| "no result".to_owned(), test_status_words),
+                case.get(2)
+                    .and_then(Value::as_i64)
+                    .map_or_else(|| "\u{2014}".to_owned(), fmt_case_dur),
+                case.get(0).and_then(Value::as_str).unwrap_or("?"),
+            ));
+        }
+        let unnamed = usize::try_from(cases)
+            .unwrap_or(0)
+            .saturating_sub(results.len().min(TEST_CASE_LINES));
+        if unnamed != 0 {
+            lines.push(format!("\u{2026} and {} more", fmt_n(unnamed as f64),));
+        }
+        rows.push(Row::plain("Test cases", lines.join("\n")));
+    }
+    if let Some(case_us) = test.get("case_us").and_then(Value::as_i64) {
+        let served_by_a_cache = a.get("cache").is_some_and(Value::is_object);
+        let process = match a.get("exec_us").and_then(Value::as_i64) {
+            _ if served_by_a_cache => "a cache served the result, and no process ran".to_owned(),
+            Some(exec_us) => format!("the process ran for {}", fmt_dur(exec_us)),
+            None => format!(
+                "the process took {} from its start to its end",
+                fmt_dur(dur)
+            ),
+        };
+        rows.push(Row::plain(
+            "Test time",
+            format!(
+                "the test cases took {} as the test framework reports them; {process}",
+                fmt_case_dur(case_us)
+            ),
+        ));
+    }
+    let instructions: Vec<String> = [
+        ("instructions_user", "in user space"),
+        ("instructions_kernel", "in the kernel"),
+    ]
+    .into_iter()
+    .filter_map(|(key, place)| {
+        let n = test.get(key)?.as_u64()?;
+        Some(format!("{} {place}", fmt_n(n as f64)))
+    })
+    .collect();
+    if !instructions.is_empty() {
+        rows.push(Row::plain("CPU instructions", instructions.join("; ")));
+    }
+    rows
+}
+
 /// This is Buck's client cache-upload outcome, not remote-worker caching
 /// policy, a cache-lookup result, or evidence that the next build must miss.
 /// Keep unknown producer values visible; false legacy booleans are not reasons.
@@ -2896,6 +3271,9 @@ pub fn covered_arg_keys() -> &'static [&'static str] {
         "slot",
         "activity",
         "span_id",
+        "test",
+        "guard",
+        "step",
     ]
 }
 
@@ -2948,8 +3326,16 @@ pub fn analysis_prompt(rec: &Value, question: &str, ctx: &PromptCtx) -> String {
     let ts = rec.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
     let dur = rec.get("dur").and_then(|v| v.as_i64()).unwrap_or(0);
     let src = str_of(a, "src");
+    // A test is none of the command's actions: it is called what it is, and it has no
+    // rank among them.
+    let test = a.pointer("/test/what").and_then(Value::as_str);
     let mut parts: Vec<String> = vec![
-        "You are analyzing one action from a buck2 build trace.".to_owned(),
+        match test {
+            Some("listing") => "You are analyzing one test listing of a buck2 test command.",
+            Some(_) => "You are analyzing one test process of a buck2 test command.",
+            None => "You are analyzing one action from a buck2 build trace.",
+        }
+        .to_owned(),
         format!("Question: {question}"),
         String::new(),
         "Action data:".to_owned(),
@@ -2964,12 +3350,15 @@ pub fn analysis_prompt(rec: &Value, question: &str, ctx: &PromptCtx) -> String {
             if src.is_empty() { "(unrecorded)" } else { src }
         ),
         format!("  executor:    {}", str_of(a, "kind")),
-        format!(
-            "  wall time:   {} (rank {} of {} actions by duration)",
-            fmt_dur(dur),
-            ctx.rank,
-            ctx.n_events
-        ),
+        match test {
+            Some(_) => format!("  wall time:   {}", fmt_dur(dur)),
+            None => format!(
+                "  wall time:   {} (rank {} of {} actions by duration)",
+                fmt_dur(dur),
+                ctx.rank,
+                ctx.n_events
+            ),
+        },
         format!(
             "  started:     +{} from selected run origin",
             fmt_dur(ts.saturating_sub(ctx.t0))
@@ -3084,6 +3473,48 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_test_process_that_exited_with_0_says_how_many_of_its_test_cases_failed() {
+        use serde_json::json;
+        let row = |failed: bool, statuses: Value| {
+            let mut args = json!({
+                "exit": 0, "sig": 0,
+                "test": {"what": "run", "suite": "cell//demo:t", "cases": 4, "statuses": statuses},
+            });
+            if failed {
+                args["failed"] = json!(true);
+            }
+            json!({"name": "t (test: 4 cases)", "ts": 0, "dur": 10, "args": args})
+        };
+        let result = |row: &Value| {
+            let rows = popup_rows(row, &PopupCtx::default());
+            let result = rows.into_iter().find(|row| row.key == "Result");
+            result.map(|row| (row.value, row.failed))
+        };
+        let said = |cases: &str| {
+            let said = format!("FAILED: {cases} failed (the process itself exited with 0)");
+            Some((said, true))
+        };
+        // each way of failing counts, and no other way of ending
+        let ended = json!({"fail": 1, "fatal": 1, "timeout": 1, "skip": 5, "pass": 2});
+        assert_eq!(result(&row(true, ended)), said("3 test cases"));
+        assert_eq!(
+            failed_cases(&row(true, json!({"fatal": 2}))["args"]),
+            Some(2)
+        );
+        assert_eq!(
+            result(&row(true, json!({"timeout": 1}))),
+            said("1 test case")
+        );
+        // a process that is failed with no failed test case: its command failed, and the
+        // row says nothing of test cases
+        assert_eq!(result(&row(true, json!({"pass": 4}))), None);
+        // one that has not failed, and a row that is of no test
+        assert_eq!(result(&row(false, json!({"fail": 1}))), None);
+        let action = json!({"name": "a", "ts": 0, "dur": 1, "args": {"failed": true}});
+        assert_eq!(failed_cases(&action["args"]), None);
+    }
 
     #[test]
     fn popup_names_measured_preparation_attempts_and_local_environment() {
@@ -5524,6 +5955,8 @@ mod tests {
             "CAS artifact",
             "finalize outputs",
             "local cache",
+            "memory hold",
+            "discarded run",
         ];
         for (i, w) in chip_words.iter().enumerate() {
             assert!(
@@ -5618,6 +6051,28 @@ mod tests {
         assert!(!p.contains("download-action"));
         assert!(p.contains("does not establish this execution's output"));
         assert!(!p.contains("makelevel"), "make-era fields must be gone");
+
+        // a test is not called an action, and is not ranked among the actions
+        for (what, called) in [("run", "test process"), ("listing", "test listing")] {
+            let mut test = rec.clone();
+            test["args"]["test"] = json!({"what": what, "suite": "cell//demo:y_test"});
+            let p = analysis_prompt(
+                &test,
+                PROMPT_PRESETS[0],
+                &PromptCtx {
+                    rank: 3,
+                    n_events: 10,
+                    ..Default::default()
+                },
+            );
+            let first = format!("You are analyzing one {called} of a buck2 test command.\n");
+            assert!(p.starts_with(&first), "{p}");
+            assert!(p.contains("\n  wall time:   500us\n"), "{p}");
+            assert!(
+                !p.contains("rank") && !p.contains("actions by duration"),
+                "{p}"
+            );
+        }
     }
 
     #[test]

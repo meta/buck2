@@ -466,9 +466,11 @@ not done: slider “Step” takes 1 to 9: 40 is outside that
 `retrace ctl select NAME`
 
 Selects an action by its name, or by a part of its name that no other action
-has, and brings its bar into view. The window opens the action's details, as
-it does for a click on the bar. `shift+escape` closes them again, and the
-action stays selected.
+has, and brings its bar into view. A test of a `buck2 test` command, and a step
+of the command itself, is selected by its name as an action is. The window
+opens the action's details, as it does
+for a click on the bar. `shift+escape` closes them again, and the action stays
+selected.
 
 ```
 $ retrace ctl select "symlink tree"
@@ -480,8 +482,12 @@ one whatever its case. If actions of different names have the text, none is
 selected: `3 actions have “link” in their names, among them`, then up to five
 of the names. If several actions have the very same name, the one that took
 longest is selected, and the answer ends `: the longest of the 4 actions of
-that name`. If none has it: `no action has “link” in its name`. In a window
-with no build: `no command is open: open one first`.
+that name`. If none has it: `no action has “link” in its name`. For a command
+that ran tests, these answers say `actions and tests` and `action or test`: `no
+action or test has “link” in its name`. For one with steps of its own on the
+timeline they say `actions and steps` and `action or step`, and with both
+`actions, tests and steps` and `action, test or step`. In a window with no
+build: `no command is open: open one first`.
 
 ### show
 

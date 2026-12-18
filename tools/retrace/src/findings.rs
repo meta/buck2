@@ -503,6 +503,8 @@ fn cp_wait_share(
             ("upload", st.upload_us),
             ("result wait", st.result_wait_us),
             ("download", st.download_us),
+            ("memory hold", st.memory_hold_us),
+            ("discarded run", st.discarded_run_us),
             ("submit window", d.si.submit[i]),
         ] {
             if us > 0 {
@@ -1216,6 +1218,39 @@ mod tests {
         assert_eq!(d.replay.borrow().as_ref().unwrap().weights, si.base);
         assert!(d.replay_set(1, 0, &|| false).is_some());
         assert_eq!(d.replay.borrow().as_ref().unwrap().weights, si.base);
+    }
+
+    #[test]
+    fn cp_non_execution_details_name_the_hold_and_the_run_that_the_scheduler_threw_away() {
+        let trace = format!(
+            "[\n{},\n",
+            serde_json::json!({
+                "ph":"X", "cat":"recipe", "name":"held", "ts":0, "dur":20_000_000,
+                "args":{"stages":{
+                    "execute_us":6_000_000, "memory_hold_us":9_000_000,
+                    "discarded_run_us":4_000_000, "daemon_us":1_000_000,
+                }},
+            })
+        );
+        let graph = "{\"graph\":{\"enc\":2}}\n{\"t\":\"held\",\"d\":[]}\n";
+        let (tr, g, _scratch) = write_pair(&trace, graph, "held");
+        let x = load_extras(&tr);
+        assert!(x.source_error.is_none());
+        let f = Facts::for_run(&tr, &x, None).unwrap();
+        let (b, _) = crate::dag::build_full(&tr, &g, None).unwrap();
+        let si = sim::sim_input(&b, &x);
+        let d = DagCtx::new(&b, &si);
+        let report = findings(&f, Some(&d));
+        let row = report
+            .rows
+            .iter()
+            .find(|r| r.class == "cp_wait_share")
+            .unwrap();
+        // without the hold and the run that was discarded, the step is its run and the
+        // second that nothing explains
+        assert_eq!(row.opportunity_us, Some(13_000_000));
+        assert!(row.detail.contains("memory hold 9.00s"), "{}", row.detail);
+        assert!(row.detail.contains("discarded run 4.00s"), "{}", row.detail);
     }
 
     #[test]

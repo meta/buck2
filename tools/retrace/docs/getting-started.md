@@ -30,10 +30,14 @@ buck2 records when the command is run with `--log-action-graph`.
 
 The big panel is the timeline. Time runs from left to right, and each bar is
 one action. A bar's colour is the action's class, which the chips on the menu
-bar name.
+bar name. A `buck2 test` command also has a bar for each test listing and each
+test process, after its build, in the lanes that the build leaves free. What
+the command itself did has bars there too: a wait for another command, a sync
+of the file watcher, the sending of a file to a device.
 
 - Click a bar for the action's details: its target, how long it took and the
-  stages its time went to.
+  stages its time went to. A test's details also name its test cases, with how
+  each ended and how long it took.
 - **Critical path** opens the longest chain of actions that each had to wait
   for the one before. Start there to see what made a command slow. While the
   dependency graph of a large build is still being read, it shows the path

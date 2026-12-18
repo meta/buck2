@@ -271,7 +271,7 @@ pub struct Stages {
     pub hashing_in_finalize_outputs: bool,
     /// Presence after field validation and removal of historical execution.
     /// Zero duration is measured only when the corresponding bit is present.
-    pub measured_mask: u16,
+    pub measured_mask: u32,
     pub execute_us: i64,
     /// Worker output upload; older pre-split captures may aggregate uploads.
     pub upload_us: i64,
@@ -284,35 +284,41 @@ pub struct Stages {
     /// legacy pre-split captures only (wall-based derivation)
     pub rtt_us: i64,
     pub daemon_us: i64,
+    /// Held back by buck2's memory-pressure scheduler: not running, and not a residual.
+    pub memory_hold_us: i64,
+    /// A run that the scheduler stopped and discarded, before the run that counted.
+    pub discarded_run_us: i64,
 }
 
 impl Stages {
     // Bits follow the normalized source counters used by load_extras below.
-    pub const CACHE_QUERY: u16 = 1 << 0;
-    pub const CACHE_HIT: u16 = 1 << 1;
-    pub const PREPARE: u16 = 1 << 2;
-    pub const QUEUE: u16 = 1 << 3;
-    pub const MATERIALIZE: u16 = 1 << 4;
-    pub const HASHING: u16 = 1 << 5;
-    pub const CAS_ARTIFACT: u16 = 1 << 6;
-    pub const FINALIZE_OUTPUTS: u16 = 1 << 7;
-    pub const LOCAL_CACHE: u16 = 1 << 8;
-    pub const EXECUTE: u16 = 1 << 9;
-    pub const UPLOAD: u16 = 1 << 10;
-    pub const INPUT_UPLOAD: u16 = 1 << 11;
-    pub const RESULT_WAIT: u16 = 1 << 12;
-    pub const DOWNLOAD: u16 = 1 << 13;
-    pub const RTT: u16 = 1 << 14;
-    pub const DAEMON: u16 = 1 << 15;
+    pub const CACHE_QUERY: u32 = 1 << 0;
+    pub const CACHE_HIT: u32 = 1 << 1;
+    pub const PREPARE: u32 = 1 << 2;
+    pub const QUEUE: u32 = 1 << 3;
+    pub const MATERIALIZE: u32 = 1 << 4;
+    pub const HASHING: u32 = 1 << 5;
+    pub const CAS_ARTIFACT: u32 = 1 << 6;
+    pub const FINALIZE_OUTPUTS: u32 = 1 << 7;
+    pub const LOCAL_CACHE: u32 = 1 << 8;
+    pub const EXECUTE: u32 = 1 << 9;
+    pub const UPLOAD: u32 = 1 << 10;
+    pub const INPUT_UPLOAD: u32 = 1 << 11;
+    pub const RESULT_WAIT: u32 = 1 << 12;
+    pub const DOWNLOAD: u32 = 1 << 13;
+    pub const RTT: u32 = 1 << 14;
+    pub const DAEMON: u32 = 1 << 15;
+    pub const MEMORY_HOLD: u32 = 1 << 16;
+    pub const DISCARDED_RUN: u32 = 1 << 17;
     #[cfg(test)]
-    pub const OUTPUT_RESULT: u16 = Self::UPLOAD | Self::RESULT_WAIT | Self::DOWNLOAD;
-    pub const DERIVED: u16 = Self::RTT | Self::DAEMON;
-    pub const HARD_NON_EXECUTION: u16 = !(Self::EXECUTE | Self::DERIVED);
+    pub const OUTPUT_RESULT: u32 = Self::UPLOAD | Self::RESULT_WAIT | Self::DOWNLOAD;
+    pub const DERIVED: u32 = Self::RTT | Self::DAEMON;
+    pub const HARD_NON_EXECUTION: u32 = !(Self::EXECUTE | Self::DERIVED);
 
     /// Whether any requested counter is measured, including explicit zero.
     /// Hand-constructed stages without a mask can establish only positive
     /// counters (or `queue_us: Some(0)`), never a zero inferred from Default.
-    pub fn has_any(&self, requested: u16) -> bool {
+    pub fn has_any(&self, requested: u32) -> bool {
         if self.measured_mask != 0 {
             return self.measured_mask & requested != 0;
         }
@@ -333,6 +339,8 @@ impl Stages {
             self.download_us > 0,
             self.rtt_us > 0,
             self.daemon_us > 0,
+            self.memory_hold_us > 0,
+            self.discarded_run_us > 0,
         ]
         .into_iter()
         .enumerate()
@@ -357,6 +365,8 @@ impl Stages {
             + self.input_upload_us
             + self.result_wait_us
             + self.download_us
+            + self.memory_hold_us
+            + self.discarded_run_us
     }
 }
 
@@ -641,6 +651,8 @@ struct JStages {
     download_us: Option<i64>,
     rtt_us: Option<i64>,
     daemon_us: Option<i64>,
+    memory_hold_us: Option<i64>,
+    discarded_run_us: Option<i64>,
 }
 
 /// Execution attributable to this capture, rather than the original
@@ -885,6 +897,8 @@ impl JArgs<'_> {
                 &mut s.download_us,
                 &mut s.rtt_us,
                 &mut s.daemon_us,
+                &mut s.memory_hold_us,
+                &mut s.discarded_run_us,
             ] {
                 counter(value, true);
             }
@@ -1010,11 +1024,13 @@ fn args_of_row(r: &JRow<'_>, name: &str, named: &mut Interned) -> (EvArgs, Optio
                 st.download_us,
                 st.rtt_us,
                 st.daemon_us,
+                st.memory_hold_us,
+                st.discarded_run_us,
             ]
             .iter()
             .enumerate()
-            .fold(0u16, |mask, (i, value)| {
-                mask | (u16::from(value.is_some()) << i)
+            .fold(0u32, |mask, (i, value)| {
+                mask | (u32::from(value.is_some()) << i)
             });
             if measured_mask == 0
                 && a.re
@@ -1046,6 +1062,8 @@ fn args_of_row(r: &JRow<'_>, name: &str, named: &mut Interned) -> (EvArgs, Optio
                 download_us: st.download_us.unwrap_or(0),
                 rtt_us: st.rtt_us.unwrap_or(0),
                 daemon_us: st.daemon_us.unwrap_or(0),
+                memory_hold_us: st.memory_hold_us.unwrap_or(0),
+                discarded_run_us: st.discarded_run_us.unwrap_or(0),
             })
         });
         if let Some(re) = &a.re {
@@ -1929,6 +1947,486 @@ pub struct OverviewRow {
     pub link: Option<&'static str>,
 }
 
+/// How a test case ended, in plain words, by the name of its status in a trace's rows.
+pub fn test_status_words(status: &str) -> String {
+    match status {
+        "pass" => "passed",
+        "fail" => "failed",
+        "skip" => "skipped",
+        "timeout" => "timed out",
+        "infra_failure" => "infra failure",
+        "listing_success" => "listing succeeded",
+        "listing_failed" => "listing failed",
+        "not_set" => "not set",
+        other => return other.replace('_', " "),
+    }
+    .to_owned()
+}
+
+/// The statuses that say a test case itself failed.
+const FAILED_TEST_STATUSES: [&str; 3] = ["fail", "fatal", "timeout"];
+
+/// How many test cases ended in each way, in words: "329 passed, 1 failed". `statuses` has
+/// the count of each status under its name, as a trace's rows carry them, and `cases` is how
+/// many test cases were to run: those that have no result are said last.
+pub fn test_counts_text(statuses: &serde_json::Value, cases: i64) -> String {
+    const FIRST: [&str; 6] = ["pass", "fail", "fatal", "timeout", "skip", "omitted"];
+    let counts: Vec<(&str, i64)> = statuses
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(status, n)| Some((status.as_str(), n.as_i64()?)))
+        .collect();
+    let said =
+        |(status, n): &(&str, i64)| format!("{} {}", fmt_n(*n as f64), test_status_words(status));
+    let mut parts: Vec<String> = FIRST
+        .iter()
+        .filter_map(|first| counts.iter().find(|(status, _)| status == first))
+        .map(said)
+        .collect();
+    parts.extend(
+        counts
+            .iter()
+            .filter(|(status, _)| !FIRST.contains(status))
+            .map(said),
+    );
+    let with_a_result: i64 = counts.iter().map(|(_, n)| n).sum();
+    if cases > with_a_result {
+        parts.push(format!(
+            "{} with no result",
+            fmt_n((cases - with_a_result) as f64)
+        ));
+    }
+    parts.join(", ")
+}
+
+/// A count with what is counted, in the singular for one: "1 test case", "330 test cases".
+fn counted(n: i64, one: &str, many: &str) -> String {
+    format!("{} {}", fmt_n(n as f64), if n == 1 { one } else { many })
+}
+
+/// A time for a sentence about tests: seconds to one decimal, and whole seconds from a
+/// thousand up ("70.6s", "10,627s").
+pub(crate) fn about_secs(us: i64) -> String {
+    let secs = us as f64 / 1e6;
+    if secs >= 1000.0 {
+        format!("{}s", crate::humanize::count(secs.round() as u64))
+    } else {
+        format!("{}s", crate::humanize::num1(secs))
+    }
+}
+
+/// What the overview says of the tests of a `buck2 test` command.
+pub struct TestsOverview {
+    /// How many test processes ran how many test cases, with how the cases ended, and how
+    /// many test listings there were: what the `Tests` row starts with.
+    pub ran: String,
+    /// The `Tests` row.
+    pub row: String,
+    /// What the test session is called, which is usually a link to it.
+    pub session: Option<String>,
+    /// How many test cases failed.
+    pub failed: i64,
+    /// What the time from the first start of a test to the last end of one is called, and
+    /// how long it is.
+    pub window: Option<(&'static str, i64)>,
+}
+
+/// What `tests` says for the overview: it is what the footer of a run says of the tests of
+/// its command, and is nothing for a command that ran none. Times are told from `origin`,
+/// the start of the command.
+///
+/// Test processes ran, at once and together, for as long as their own commands executed. A
+/// process's bar on the timeline is longer: it starts with the wait for a slot.
+pub fn tests_overview(tests: Option<&serde_json::Value>, origin: i64) -> Option<TestsOverview> {
+    let tests = tests?;
+    let n = |key: &str| tests.get(key).and_then(serde_json::Value::as_i64);
+    let processes = n("processes").unwrap_or(0);
+    let listings = n("listings").unwrap_or(0);
+    let cases = n("cases").unwrap_or(0);
+    let statuses = tests.get("statuses").unwrap_or(&serde_json::Value::Null);
+
+    let mut ran = if processes == 0 {
+        "No test process ran".to_owned()
+    } else {
+        let counts = test_counts_text(statuses, cases);
+        format!(
+            "{} ran {}{}",
+            counted(processes, "test process", "test processes"),
+            counted(cases, "test case", "test cases"),
+            if counts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({counts})")
+            }
+        )
+    };
+    ran.push_str(&match listings {
+        0 => "; no test listing".to_owned(),
+        n => format!("; {}", counted(n, "test listing", "test listings")),
+    });
+    let mut row = format!("{ran}.");
+    if let Some(cached) = n("cached").filter(|cached| *cached > 0) {
+        row.push_str(&format!(
+            " {} of the processes {} served by a cache and did not run.",
+            fmt_n(cached as f64),
+            if cached == 1 { "was" } else { "were" }
+        ));
+    }
+    let one = processes == 1;
+    // For as long as their commands executed, or else from the first start to the last end.
+    // Where a cache served every process, none ran.
+    let all_cached = n("cached") == Some(processes);
+    let from_to = n("ran_start_us")
+        .zip(n("ran_end_us"))
+        .or_else(|| n("process_start_us").zip(n("process_end_us")))
+        .filter(|_| !all_cached);
+    if let Some((start, end)) = from_to {
+        row.push_str(&format!(
+            " {} ran from +{} to +{}",
+            if one { "It" } else { "Processes" },
+            about_secs(start.saturating_sub(origin).max(0)),
+            about_secs(end.saturating_sub(origin).max(0)),
+        ));
+        if let Some(most) = n("at_once").filter(|_| !one) {
+            row.push_str(&format!(", up to {} at once", fmt_n(most as f64)));
+        }
+        row.push('.');
+    }
+    let took = n("process_us").map(|us| {
+        if one {
+            format!("It took {}", about_secs(us))
+        } else {
+            format!("They took {} together", about_secs(us))
+        }
+    });
+    let cases_took = n("case_us").map(|us| {
+        format!(
+            "the test cases themselves took {} as the test framework reports them",
+            about_secs(us)
+        )
+    });
+    match (took, cases_took) {
+        (Some(took), Some(cases_took)) => row.push_str(&format!(" {took}; {cases_took}.")),
+        (Some(took), None) => row.push_str(&format!(" {took}.")),
+        (None, Some(cases_took)) => row.push_str(&format!(" T{}.", &cases_took[1..])),
+        (None, None) => {}
+    }
+    // how `results` results say that they ended, from the counts under `key`: for one result,
+    // the one word
+    let said = |key: &str, results: i64| {
+        let said = tests
+            .get(key)
+            .and_then(|statuses| Some((statuses, statuses.as_object()?.keys().next()?)));
+        match said {
+            Some((_, status)) if results == 1 => format!(" ({})", test_status_words(status)),
+            Some((statuses, _)) => format!(" ({})", test_counts_text(statuses, 0)),
+            None => String::new(),
+        }
+    };
+    if let Some(lost) = n("unattributed").filter(|lost| *lost > 0) {
+        row.push_str(&format!(
+            " {}{} matched no test process.",
+            counted(lost, "more test result", "more test results"),
+            said("unattributed_statuses", lost)
+        ));
+    }
+    if let Some(whole) = n("whole").filter(|whole| *whole > 0) {
+        let is = if whole == 1 { "is" } else { "are" };
+        row.push_str(&format!(
+            " {}{} {is} of a whole process or listing, not of a test case, and {is} not \
+             counted here.",
+            counted(whole, "result", "results"),
+            said("whole_statuses", whole)
+        ));
+    }
+    if let Some(torn) = n("torn").filter(|torn| *torn > 0) {
+        row.push_str(&format!(
+            " {} left out.",
+            counted(
+                torn,
+                "test with no recorded end (cancelled, or cut short by the log) is",
+                "tests with no recorded end (cancelled, or cut short by the log) are"
+            )
+        ));
+    }
+    Some(TestsOverview {
+        ran,
+        row,
+        session: tests
+            .get("session")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        failed: FAILED_TEST_STATUSES
+            .iter()
+            .filter_map(|status| statuses.get(status)?.as_i64())
+            .sum(),
+        window: n("start_us").zip(n("end_us")).map(|(start, end)| {
+            // which of the two the first test to start is, and the last to end
+            let listing_first = n("process_start_us").is_none_or(|first| start < first);
+            let listing_last = n("process_end_us").is_none_or(|last| last < end);
+            let called = match (listing_first, listing_last) {
+                (true, false) => "first test listing to last test process",
+                (false, false) if one => "the test process",
+                (false, false) => "first to last test process",
+                (true, true) if listings == 1 => "the test listing",
+                (true, true) => "first to last test listing",
+                (false, true) => "first test process to last test listing",
+            };
+            (called, end.saturating_sub(start))
+        }),
+    })
+}
+
+/// The rows that [`tests_overview`] gives an overview: `Tests`, and `Test session` where the
+/// log names one.
+pub fn tests_rows(tests: TestsOverview) -> Vec<OverviewRow> {
+    let row = |key, value| OverviewRow {
+        key,
+        value,
+        link: None,
+    };
+    std::iter::once(row("Tests", tests.row))
+        .chain(tests.session.map(|session| row("Test session", session)))
+        .collect()
+}
+
+/// What the overview says of buck2's memory-pressure scheduler.
+pub struct GuardOverview {
+    /// What the scheduler did, as a sentence with no full stop: how many commands it held
+    /// back, stopped or froze. `None` where it held none.
+    pub did: Option<String>,
+    /// The `Memory holds` row.
+    pub row: String,
+    /// How long commands were held in all, and how much running was discarded.
+    pub held_us: i64,
+    pub discarded_us: i64,
+}
+
+/// What `guard` says for the overview: it is what the footer of a run says of the
+/// scheduler. It is nothing for a log in which the scheduler decided nothing, whether the
+/// log has readings of memory or no event at all: an ordinary command has no such row.
+pub fn guard_overview(guard: Option<&serde_json::Value>) -> Option<GuardOverview> {
+    let guard = guard?;
+    let n = |key: &str| {
+        guard
+            .get(key)
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+    };
+    let decisions = n("decisions");
+    if decisions == 0 {
+        return None;
+    }
+    let (delayed, stopped, frozen) = (n("delayed_start"), n("stopped"), n("frozen"));
+    let (held_us, discarded_us) = (n("held_us"), n("discarded_us"));
+    // what was held: tests, actions, or some of each
+    let (one, many) = match (n("tests") > 0, n("actions") > 0) {
+        (true, false) => ("test process", "test processes"),
+        (false, true) => ("action", "actions"),
+        _ => ("command", "commands"),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    // what the count is of is said once, by the first of the parts
+    let which = |parts: &[String], count: i64| {
+        if parts.is_empty() {
+            counted(count, one, many)
+        } else {
+            fmt_n(count as f64)
+        }
+    };
+    if delayed > 0 {
+        let which = which(&parts, delayed);
+        let they = if delayed == 1 { "it" } else { "they" };
+        parts.push(format!("held back {which} before {they} started"));
+    }
+    if stopped > 0 {
+        let which = which(&parts, stopped);
+        let (were, them) = if stopped == 1 {
+            ("was", "it")
+        } else {
+            ("were", "them")
+        };
+        parts.push(format!(
+            "stopped {which} that {were} running, to start {them} again"
+        ));
+    }
+    if frozen > 0 {
+        let which = which(&parts, frozen);
+        parts.push(format!("froze {which} for {}", about_secs(n("frozen_us"))));
+    }
+    let did = match parts.as_slice() {
+        [] => None,
+        [one] => Some(format!("buck2 {one} (memory pressure)")),
+        // the part about what was stopped has a comma of its own
+        [first, second] if first.contains(',') => {
+            Some(format!("buck2 {first}, and {second} (memory pressure)"))
+        }
+        [first, second] => Some(format!("buck2 {first} and {second} (memory pressure)")),
+        [first, rest @ ..] => Some(format!(
+            "buck2 {first}, {}, and {} (memory pressure)",
+            rest[..rest.len() - 1].join(", "),
+            rest[rest.len() - 1]
+        )),
+    };
+    // Of the decisions that were given to no row: those that name a command that several
+    // rows ran at that time, and those that are about a command with no row at all.
+    let ambiguous = n("ambiguous");
+    let no_row = n("unmatched") - ambiguous;
+    let mut row = match &did {
+        Some(did) => {
+            let they = if n("tests") + n("actions") == 1 {
+                "It was"
+            } else {
+                "They were"
+            };
+            let mut row = format!("{did}. {they} held for {} in all", about_secs(held_us));
+            if discarded_us > 0 {
+                row.push_str(&format!(
+                    "; {} of running was discarded",
+                    about_secs(discarded_us)
+                ));
+            }
+            row + "."
+        }
+        // The scheduler decided something, and none of it made a hold of a row. Where no
+        // decision is about a row at all, the commands it held are ones that this log does
+        // not see end: a log that is cut short has them.
+        None => format!(
+            "buck2's scheduler decided {} to hold back, stop or start a command again{}",
+            counted(decisions, "time", "times"),
+            if no_row == decisions {
+                "; none is about a command that this log sees end."
+            } else {
+                "."
+            }
+        ),
+    };
+    // buck2 sends each decision to every command that is running, so a decision about
+    // another command's action is in this log too, and fits no row
+    let more = if did.is_some() { "more " } else { "" };
+    let about_no_row = (
+        format!(
+            "{more}decision is about a command that this log has no row for: another command \
+             of the same daemon, or one with no recorded end"
+        ),
+        format!(
+            "{more}decisions are about commands that this log has no row for: another \
+             command of the same daemon, or one with no recorded end"
+        ),
+    );
+    let of_several = (
+        format!(
+            "{more}decision names a command that several rows ran at that time, and was \
+             given to none"
+        ),
+        format!(
+            "{more}decisions name a command that several rows ran at that time, and were \
+             given to none"
+        ),
+    );
+    // where every decision is about no row, that is said already
+    let no_row_to_say = if did.is_none() && no_row == decisions {
+        0
+    } else {
+        no_row
+    };
+    for (count, one, many) in [
+        (
+            no_row_to_say,
+            about_no_row.0.as_str(),
+            about_no_row.1.as_str(),
+        ),
+        (ambiguous, of_several.0.as_str(), of_several.1.as_str()),
+        (
+            n("unpaired"),
+            "decision has no counterpart in the log, and made no hold",
+            "decisions have no counterpart in the log, and made no hold",
+        ),
+        (
+            n("other_command"),
+            "event was of another command, and was not read",
+            "events were of another command, and were not read",
+        ),
+        (
+            n("unknown"),
+            "event was of a kind that is not known here",
+            "events were of a kind that is not known here",
+        ),
+    ] {
+        if count > 0 {
+            row.push_str(&format!(" {}.", counted(count, one, many)));
+        }
+    }
+    let bytes = |key: &str| guard.get(key).and_then(serde_json::Value::as_f64);
+    if let Some(peak) = bytes("peak_memory") {
+        // The figure is all that is charged to buck2's control group, and part of it is
+        // file cache that the kernel gives up as soon as memory is short.
+        row.push_str(&format!(
+            " The most memory charged to buck2 and what it ran was {}",
+            fmt_bytes_f(peak)
+        ));
+        if let Some(cache) = bytes("peak_memory_cache") {
+            row.push_str(&format!(
+                ", of which {} was file cache that the kernel can drop",
+                fmt_bytes_f(cache)
+            ));
+        }
+        match n("peak_memory_of") {
+            0 => {}
+            of => row.push_str(&format!(
+                " (the highest of {})",
+                counted(of, "reading", "readings")
+            )),
+        }
+        row.push('.');
+    }
+    if guard.get("suspension").and_then(serde_json::Value::as_str) == Some("disabled") {
+        row.insert_str(
+            0,
+            "buck2's memory-pressure scheduler was switched off for this command. ",
+        );
+    }
+    Some(GuardOverview {
+        did,
+        row,
+        held_us,
+        discarded_us,
+    })
+}
+
+/// What the overview says of the rows of a command's own steps, where a step may have no
+/// row: `steps` is what the footer of the run says of the rows, and `dropped` is how many
+/// spans the command profile, which the rows are made from, did not keep. Nothing where
+/// every step has its row.
+pub fn steps_overview(steps: Option<&serde_json::Value>, dropped: u64) -> Option<String> {
+    let n = |key: &str| {
+        steps
+            .and_then(|steps| steps.get(key))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+    };
+    let (rows, left_out) = (n("rows"), n("left_out"));
+    let mut said = Vec::new();
+    if left_out > 0 {
+        said.push(format!(
+            "The timeline has the {} longest steps of the command, and {} more are left \
+             out: a trace has rows for {} steps at most.",
+            fmt_n(rows as f64),
+            fmt_n(left_out as f64),
+            fmt_n(rows as f64)
+        ));
+    }
+    if dropped > 0 {
+        said.push(format!(
+            "The command profile, which the steps are read from, did not keep {} of what \
+             the command did: a step among them is not on the timeline.",
+            counted(dropped as i64, "span", "spans")
+        ));
+    }
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
 /// `re.sub(r"\.tmp\.\w+\.\w+$", "", p)` — buck2 atomic-save temp names.
 fn strip_tmp_suffix(p: &str) -> String {
     let w = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
@@ -2028,6 +2526,10 @@ pub fn overview_rows(
         }
     };
     let totals = run_totals(meta, f.run.as_deref());
+    let tests = tests_overview(
+        end.and_then(|e| e.args.get("tests")),
+        start.map_or(f.tr.t0_abs, |m| m.ts),
+    );
 
     let mut result;
     let wall;
@@ -2042,11 +2544,28 @@ pub fn overview_rows(
                 Outcome::Unknown => "unknown — no reliable command outcome was recorded".to_owned(),
             };
             wall = match start {
-                Some(st0) if e.ts >= st0.ts => format!(
-                    "{}  (first-to-last action: {}; remaining time is outside that action window)",
-                    fmt_dur(e.ts - st0.ts),
-                    fmt_dur(o.span),
-                ),
+                Some(st0) if e.ts >= st0.ts => match tests.as_ref().and_then(|t| t.window) {
+                    Some((window, us)) if o.nwork == 0 => format!(
+                        "{}  (no action ran; {window}: {}; remaining time is outside that)",
+                        fmt_dur(e.ts - st0.ts),
+                        about_secs(us),
+                    ),
+                    Some((window, us)) => format!(
+                        "{}  (first-to-last action: {}; {window}: {}; remaining time is outside \
+                         both)",
+                        fmt_dur(e.ts - st0.ts),
+                        fmt_dur(o.span),
+                        about_secs(us),
+                    ),
+                    // a command with no action and no test has no window of either to say
+                    None if o.nwork == 0 => format!("{}  (no action ran)", fmt_dur(e.ts - st0.ts)),
+                    None => format!(
+                        "{}  (first-to-last action: {}; remaining time is outside that action \
+                         window)",
+                        fmt_dur(e.ts - st0.ts),
+                        fmt_dur(o.span),
+                    ),
+                },
                 Some(_) => "unavailable: run_end precedes run_start".to_owned(),
                 None => fmt_dur(o.span),
             };
@@ -2059,6 +2578,9 @@ pub fn overview_rows(
     }
     if o.nfail != 0 {
         result.push_str(&format!("; {} failed action(s)", o.nfail));
+    }
+    if let Some(failed) = tests.as_ref().map(|t| t.failed).filter(|n| *n != 0) {
+        result.push_str(&format!("; {failed} failed test case(s)"));
     }
     let par = if o.span != 0 {
         o.busy as f64 / o.span as f64
@@ -2133,6 +2655,38 @@ pub fn overview_rows(
             link: Some("breakdown"),
         },
     ];
+    // a command that ran no action has no time of actions to sum, and no path through them
+    let no_action = o.nwork == 0;
+    if no_action {
+        rows.retain(|row| row.key != "Action wall sum");
+    }
+    let held = guard_overview(end.and_then(|e| e.args.get("guard"))).map(|held| OverviewRow {
+        key: "Memory holds",
+        value: held.row,
+        link: None,
+    });
+    let run = f.tr.run_named(f.run.as_deref());
+    let dropped = run
+        .and_then(|run| run.command_profile.as_ref())
+        .map_or(0, |profile| profile.dropped_lifecycle);
+    let steps = end.and_then(|e| e.args.get("steps"));
+    let steps = steps_overview(steps, dropped).map(|value| OverviewRow {
+        key: "Command steps",
+        value,
+        link: None,
+    });
+    let after = rows
+        .iter()
+        .position(|r| r.key == "Actions run")
+        .map_or(rows.len(), |i| i + 1);
+    rows.splice(
+        after..after,
+        tests
+            .into_iter()
+            .flat_map(tests_rows)
+            .chain(held)
+            .chain(steps),
+    );
     // What the build was called on the command line. The titlebar shows
     // this (elided); here it is in full, because a 50-target build has no
     // short name and the user still needs to know which targets they are
@@ -2254,25 +2808,27 @@ pub fn overview_rows(
             link: None,
         });
     }
-    rows.push(match cp {
-        Some(c) => OverviewRow {
-            key: "Action model CP",
-            value: format!(
-                "{} over {} steps — longest path over recorded action dependencies and \
+    rows.extend((!no_action).then(|| {
+        match cp {
+            Some(c) => OverviewRow {
+                key: "Action model CP",
+                value: format!(
+                    "{} over {} steps — longest path over recorded action dependencies and \
                  action durations; not the command-wide critical path reported by Buck.",
-                fmt_dur(c.cp_us),
-                c.entries.len(),
-            ),
-            link: Some("critical_path"),
-        },
-        None => OverviewRow {
-            key: "Action model CP",
-            value: "needs the dependency graph (recorded with --log-action-graph); \
+                    fmt_dur(c.cp_us),
+                    c.entries.len(),
+                ),
+                link: Some("critical_path"),
+            },
+            None => OverviewRow {
+                key: "Action model CP",
+                value: "needs the dependency graph (recorded with --log-action-graph); \
                     action timestamps alone do not establish dependencies"
-                .to_owned(),
-            link: None,
-        },
-    });
+                    .to_owned(),
+                link: None,
+            },
+        }
+    }));
     // The artifact this window is rendering. It used to be the titlebar,
     // which is where nobody needs a 100-character path; provenance
     // belongs here, next to the rest of the capture's identity.
@@ -2502,7 +3058,7 @@ pub fn rule_sites(f: &Facts, n: usize) -> Vec<RuleSiteRow> {
 }
 
 pub const TOP_MEMORY_COLUMNS: Columns = &[
-    ("peak RSS", 90, 'e'),
+    ("peak memory", 90, 'e'),
     ("target", 280, 'w'),
     ("type", 80, 'w'),
     ("wall", 80, 'e'),
@@ -3292,13 +3848,397 @@ impl PeerStats {
 
 #[cfg(test)]
 mod tests {
+    /// The figure is the peak memory of a command, as its detail calls it: not a resident
+    /// set size.
+    #[test]
+    fn the_table_of_the_most_memory_calls_the_figure_peak_memory() {
+        assert_eq!(TOP_MEMORY_COLUMNS[0].0, "peak memory");
+    }
+
+    /// What the overview says of buck2's memory-pressure scheduler, for what the footer of
+    /// a run can say of it: what it held, of which kind, and what it decided that made no
+    /// hold of a row.
+    #[test]
+    fn the_overview_says_of_the_steps_of_a_command_only_that_some_have_no_row() {
+        use serde_json::json;
+        // every step has its row: nothing is said
+        assert_eq!(steps_overview(None, 0), None);
+        assert_eq!(
+            steps_overview(Some(&json!({"rows": 14, "left_out": 0})), 0),
+            None
+        );
+        // more steps than a trace has rows for
+        let cut = json!({"rows": 2_000, "left_out": 345});
+        let longest = "The timeline has the 2,000 longest steps of the command, and 345 more \
+                       are left out: a trace has rows for 2,000 steps at most.";
+        assert_eq!(steps_overview(Some(&cut), 0).as_deref(), Some(longest));
+        // A command profile that did not keep all that the command did: a step may be among
+        // what it did not keep, whether the command has a row for a step or none.
+        let dropped = "The command profile, which the steps are read from, did not keep 12 \
+                       spans of what the command did: a step among them is not on the timeline.";
+        let kept = json!({"rows": 3, "left_out": 0});
+        assert_eq!(steps_overview(Some(&kept), 12).as_deref(), Some(dropped));
+        assert_eq!(steps_overview(None, 12).as_deref(), Some(dropped));
+        assert!(
+            steps_overview(None, 1)
+                .unwrap()
+                .contains("did not keep 1 span of what")
+        );
+        // both
+        assert_eq!(
+            steps_overview(Some(&cut), 12),
+            Some(format!("{longest} {dropped}"))
+        );
+    }
+
+    #[test]
+    fn the_overview_of_the_scheduler_has_words_for_tests_for_actions_and_for_both() {
+        use serde_json::json;
+        let said = |guard: serde_json::Value| guard_overview(Some(&guard)).unwrap();
+        const S: i64 = 1_000_000;
+
+        // tests alone: the figures of a real command
+        let tests = said(json!({
+            "decisions": 353,
+            "delayed_start": 233, "stopped": 60, "frozen": 0, "tests": 293, "actions": 0,
+            "held_us": 21_962_100_000i64, "discarded_us": 1_627_800_000i64,
+            "peak_memory": 129_519_992_832u64, "peak_memory_cache": 20_723_168_870u64,
+            "peak_memory_of": 381,
+        }));
+        let did = "buck2 held back 233 test processes before they started and stopped 60 that \
+                   were running, to start them again (memory pressure)";
+        assert_eq!(tests.did.as_deref(), Some(did));
+        assert_eq!(
+            tests.row,
+            format!(
+                "{did}. They were held for 21,962s in all; 1,628s of running was discarded. \
+                 The most memory charged to buck2 and what it ran was 120.6 GiB, of which \
+                 19.3 GiB was file cache that the kernel can drop (the highest of 381 \
+                 readings)."
+            )
+        );
+        assert_eq!(
+            (tests.held_us, tests.discarded_us),
+            (21_962_100_000, 1_627_800_000)
+        );
+
+        // actions alone, and one alone; nothing was discarded, and no memory is read
+        let actions =
+            said(json!({"decisions": 2, "delayed_start": 2, "actions": 2, "held_us": 9 * S}));
+        assert_eq!(
+            actions.row,
+            "buck2 held back 2 actions before they started (memory pressure). They were held \
+             for 9.0s in all."
+        );
+        let one = said(json!({"decisions": 1, "delayed_start": 1, "actions": 1, "held_us": 8 * S}));
+        assert_eq!(
+            one.row,
+            "buck2 held back 1 action before it started (memory pressure). It was held for \
+             8.0s in all."
+        );
+        let one = said(json!({
+            "decisions": 2, "stopped": 1, "tests": 1, "held_us": 20 * S, "discarded_us": S,
+            // one reading, and a figure for the cache that an older footer does not have
+            "peak_memory": 1 << 30, "peak_memory_of": 1,
+        }));
+        assert_eq!(
+            one.row,
+            "buck2 stopped 1 test process that was running, to start it again (memory \
+             pressure). It was held for 20.0s in all; 1.0s of running was discarded. The most \
+             memory charged to buck2 and what it ran was 1.0 GiB (the highest of 1 reading)."
+        );
+
+        // some of each are commands, and what is counted is named once
+        let both = said(json!({
+            "decisions": 10,
+            "stopped": 2, "frozen": 3, "tests": 1, "actions": 4, "held_us": 30 * S,
+            "frozen_us": 12 * S,
+        }));
+        assert_eq!(
+            both.row,
+            "buck2 stopped 2 commands that were running, to start them again, and froze 3 for \
+             12.0s (memory pressure). They were held for 30.0s in all."
+        );
+        let both = said(json!({
+            "decisions": 7,
+            "delayed_start": 5, "frozen": 1, "tests": 1, "actions": 5, "held_us": 30 * S,
+            "frozen_us": 2 * S,
+        }));
+        assert_eq!(
+            both.row,
+            "buck2 held back 5 commands before they started and froze 1 for 2.0s (memory \
+             pressure). They were held for 30.0s in all."
+        );
+        let frozen = said(json!({
+            "decisions": 2, "frozen": 1, "actions": 1, "held_us": 12 * S, "frozen_us": 12 * S,
+        }));
+        assert_eq!(
+            frozen.row,
+            "buck2 froze 1 action for 12.0s (memory pressure). It was held for 12.0s in all."
+        );
+
+        // Readings and no decision: an ordinary command, of which nothing is said. The
+        // footer keeps what was read.
+        let readings = json!({
+            "readings": 110, "decisions": 0, "peak_memory": 127_238_045_696u64,
+            "peak_memory_cache": 86_973_087_744u64, "peak_memory_of": 110,
+        });
+        assert!(guard_overview(Some(&readings)).is_none());
+        // a log with no event of the scheduler: nothing is said
+        assert!(guard_overview(None).is_none());
+    }
+
+    /// A log that is cut short has decisions about commands that have no row in it. The
+    /// overview does not say of such a log that buck2 held no command back, and it does not
+    /// say of a decision that fits no row that something is wrong with the log.
+    #[test]
+    fn decisions_that_made_no_hold_are_said_as_what_they_are() {
+        use serde_json::json;
+        let said = |guard: serde_json::Value| guard_overview(Some(&guard)).unwrap();
+
+        // every decision is about a command that has no row: the figures of a real log
+        // that was cut in half
+        let cut = said(json!({
+            "decisions": 170, "unmatched": 170, "unpaired": 0, "stopped": 0,
+            "peak_memory": 172_973_511_475u64, "peak_memory_cache": 53_687_091_200u64,
+            "peak_memory_of": 190,
+        }));
+        assert_eq!(cut.did, None);
+        assert_eq!(
+            cut.row,
+            "buck2's scheduler decided 170 times to hold back, stop or start a command again; \
+             none is about a command that this log sees end. The most memory charged to buck2 \
+             and what it ran was 161.1 GiB, of which 50.0 GiB was file cache that the kernel \
+             can drop (the highest of 190 readings)."
+        );
+        assert_eq!((cut.held_us, cut.discarded_us), (0, 0));
+        // one decision, and no hold: "1 time"
+        let once = said(json!({"decisions": 1, "unmatched": 1}));
+        assert_eq!(
+            once.row,
+            "buck2's scheduler decided 1 time to hold back, stop or start a command again; \
+             none is about a command that this log sees end."
+        );
+
+        // some are about a row and made no hold of it: one of each kind, and several
+        let odd = said(json!({
+            "decisions": 3, "unmatched": 2, "ambiguous": 1, "unpaired": 1, "other_command": 1,
+            "unknown": 1,
+        }));
+        assert_eq!(
+            odd.row,
+            "buck2's scheduler decided 3 times to hold back, stop or start a command again. 1 \
+             decision is about a command that this log has no row for: another command of the \
+             same daemon, or one with no recorded end. 1 decision names a command that \
+             several rows ran at that time, and was given to none. 1 decision has no \
+             counterpart in the log, and made no hold. 1 event was of another command, and \
+             was not read. 1 event was of a kind that is not known here."
+        );
+        let odd = said(json!({
+            "decisions": 9, "unmatched": 6, "ambiguous": 4, "unpaired": 3, "other_command": 4,
+            "unknown": 5,
+        }));
+        assert_eq!(
+            odd.row,
+            "buck2's scheduler decided 9 times to hold back, stop or start a command again. 2 \
+             decisions are about commands that this log has no row for: another command of \
+             the same daemon, or one with no recorded end. 4 decisions name a command that \
+             several rows ran at that time, and were given to none. 3 decisions have no \
+             counterpart in the log, and made no hold. 4 events were of another command, and \
+             were not read. 5 events were of a kind that is not known here."
+        );
+        // Every decision names a command that several rows ran: their commands do end in
+        // this log, so it is not said that none does.
+        let twins = said(json!({"decisions": 2, "unmatched": 2, "ambiguous": 2}));
+        assert_eq!(
+            twins.row,
+            "buck2's scheduler decided 2 times to hold back, stop or start a command again. 2 \
+             decisions name a command that several rows ran at that time, and were given to \
+             none."
+        );
+
+        // beside commands that were held, the decisions that fit no row are "more"
+        let held = said(json!({
+            "decisions": 5, "unmatched": 3, "ambiguous": 1, "delayed_start": 2, "actions": 2,
+            "held_us": 9_000_000,
+        }));
+        assert_eq!(
+            held.row,
+            "buck2 held back 2 actions before they started (memory pressure). They were held \
+             for 9.0s in all. 2 more decisions are about commands that this log has no row \
+             for: another command of the same daemon, or one with no recorded end. 1 more \
+             decision names a command that several rows ran at that time, and was given to \
+             none."
+        );
+
+        // a daemon whose scheduler is switched off says so first, where it has a row
+        let off = said(json!({"decisions": 1, "unmatched": 1, "suspension": "disabled"}));
+        assert_eq!(
+            off.row,
+            "buck2's memory-pressure scheduler was switched off for this command. buck2's \
+             scheduler decided 1 time to hold back, stop or start a command again; none is \
+             about a command that this log sees end."
+        );
+        let on = said(json!({"decisions": 1, "unmatched": 1, "suspension": "enabled"}));
+        assert!(
+            on.row.starts_with("buck2's scheduler decided"),
+            "{}",
+            on.row
+        );
+    }
+
+    /// What the overview says of tests, for what the footer of a run can say of them: one
+    /// process or none, a log with no stage of a command executing, and what is counted
+    /// beside the test cases.
+    #[test]
+    fn the_overview_of_tests_has_words_for_one_for_none_and_for_what_is_not_counted() {
+        use serde_json::json;
+        const S: i64 = 1_000_000;
+        let said = |tests: serde_json::Value| tests_overview(Some(&tests), 0).unwrap();
+        assert!(tests_overview(None, 0).is_none());
+
+        // one process and no listing
+        let one = said(json!({
+            "processes": 1, "listings": 0, "cases": 1, "statuses": {"pass": 1},
+            "start_us": 5 * S, "end_us": 35 * S,
+            "process_start_us": 5 * S, "process_end_us": 35 * S,
+            "ran_start_us": 6 * S, "ran_end_us": 34 * S, "at_once": 1,
+            "process_us": 28 * S, "case_us": 2 * S,
+            "unattributed": 0, "whole": 0,
+        }));
+        assert_eq!(
+            one.ran,
+            "1 test process ran 1 test case (1 passed); no test listing"
+        );
+        assert_eq!(
+            one.row,
+            "1 test process ran 1 test case (1 passed); no test listing. It ran from +6.0s to \
+             +34.0s. It took 28.0s; the test cases themselves took 2.0s as the test framework \
+             reports them."
+        );
+        assert_eq!(one.window, Some(("the test process", 30 * S)));
+        assert_eq!(one.failed, 0);
+
+        // no process, and one of each of what is counted beside the test cases
+        let none = said(json!({
+            "processes": 0, "listings": 1, "cases": 0, "statuses": {},
+            "start_us": S, "end_us": 4 * S,
+            "unattributed": 1, "whole": 1, "torn": 1,
+        }));
+        assert_eq!(none.ran, "No test process ran; 1 test listing");
+        assert_eq!(
+            none.row,
+            "No test process ran; 1 test listing. 1 more test result matched no test process. \
+             1 result is of a whole process or listing, not of a test case, and is not counted \
+             here. 1 test with no recorded end (cancelled, or cut short by the log) is left out."
+        );
+        assert_eq!(none.window, Some(("the test listing", 3 * S)));
+        // the one result of a whole listing says how it ended, where the footer has it
+        let listed = said(json!({
+            "processes": 0, "listings": 1, "cases": 0, "statuses": {},
+            "start_us": S, "end_us": 4 * S,
+            "unattributed": 0, "whole": 1, "whole_statuses": {"listing_success": 1},
+        }));
+        assert_eq!(
+            listed.row,
+            "No test process ran; 1 test listing. 1 result (listing succeeded) is of a whole \
+             process or listing, not of a test case, and is not counted here."
+        );
+
+        // A log with no stage of a command executing: the processes ran from the start of
+        // the first to the end of the last, and nothing says how long their commands took.
+        let unstaged = said(json!({
+            "processes": 2, "listings": 0, "cases": 3,
+            "statuses": {"pass": 1, "timeout": 1, "fatal": 1},
+            "start_us": 10 * S, "end_us": 50 * S,
+            "process_start_us": 10 * S, "process_end_us": 50 * S,
+            "case_us": 3 * S, "cached": 1,
+            "unattributed": 3, "unattributed_statuses": {"pass": 2, "omitted": 1},
+            "whole": 2, "whole_statuses": {"pass": 1, "listing_success": 1}, "torn": 2,
+        }));
+        assert_eq!(
+            unstaged.row,
+            "2 test processes ran 3 test cases (1 passed, 1 fatal, 1 timed out); no test \
+             listing. 1 of the processes was served by a cache and did not run. Processes ran \
+             from +10.0s to +50.0s. The test cases themselves took 3.0s as the test framework \
+             reports them. 3 more test results (2 passed, 1 omitted) matched no test process. \
+             2 results (1 passed, 1 listing succeeded) are of a whole process or listing, not \
+             of a test case, and are not counted here. 2 tests with no recorded end \
+             (cancelled, or cut short by the log) are left out."
+        );
+        // Where a cache served every process, none ran: nothing is said of when they did.
+        let all_cached = |processes: i64| {
+            said(json!({
+                "processes": processes, "listings": 0, "cases": processes,
+                "statuses": {"pass": processes},
+                "start_us": 32 * S, "end_us": 45 * S,
+                "process_start_us": 32 * S, "process_end_us": 45 * S,
+                "cached": processes, "unattributed": 0, "whole": 0,
+            }))
+            .row
+        };
+        assert_eq!(
+            all_cached(1),
+            "1 test process ran 1 test case (1 passed); no test listing. 1 of the processes \
+             was served by a cache and did not run."
+        );
+        assert_eq!(
+            all_cached(3),
+            "3 test processes ran 3 test cases (3 passed); no test listing. 3 of the processes \
+             were served by a cache and did not run."
+        );
+        assert_eq!(
+            unstaged.window,
+            Some(("first to last test process", 40 * S))
+        );
+        assert_eq!(unstaged.failed, 2);
+
+        // what the time from the first start of a test to the last end of one is called
+        let window = |listings: i64, processes: i64, listing: (i64, i64), process: (i64, i64)| {
+            let tests = json!({
+                "processes": processes, "listings": listings,
+                "start_us": listing.0.min(process.0) * S,
+                "end_us": listing.1.max(process.1) * S,
+                "process_start_us": process.0 * S, "process_end_us": process.1 * S,
+            });
+            said(tests).window.unwrap().0
+        };
+        assert_eq!(
+            window(1, 2, (1, 5), (3, 9)),
+            "first test listing to last test process"
+        );
+        assert_eq!(window(2, 2, (1, 9), (3, 5)), "first to last test listing");
+        assert_eq!(window(1, 2, (1, 9), (3, 5)), "the test listing");
+        assert_eq!(
+            window(1, 2, (4, 9), (3, 5)),
+            "first test process to last test listing"
+        );
+        assert_eq!(window(1, 2, (4, 5), (3, 9)), "first to last test process");
+        assert_eq!(window(1, 1, (4, 5), (3, 9)), "the test process");
+
+        // how a test case ended, in words
+        for (status, words) in [
+            ("pass", "passed"),
+            ("fail", "failed"),
+            ("skip", "skipped"),
+            ("timeout", "timed out"),
+            ("infra_failure", "infra failure"),
+            ("listing_success", "listing succeeded"),
+            ("listing_failed", "listing failed"),
+            ("not_set", "not set"),
+            ("status_12", "status 12"),
+        ] {
+            assert_eq!(test_status_words(status), words);
+        }
+    }
+
     #[test]
     fn stage_presence_tracks_each_valid_counter_without_growing_the_layout() {
         use serde_json::json;
 
         assert_eq!(
             std::mem::size_of::<Stages>(),
-            std::mem::size_of::<([i64; 17], bool)>()
+            std::mem::size_of::<([i64; 19], bool)>()
         );
         for (key, bit) in [
             ("cache_query_us", Stages::CACHE_QUERY),
@@ -3317,6 +4257,8 @@ mod tests {
             ("download_us", Stages::DOWNLOAD),
             ("rtt_us", Stages::RTT),
             ("daemon_us", Stages::DAEMON),
+            ("memory_hold_us", Stages::MEMORY_HOLD),
+            ("discarded_run_us", Stages::DISCARDED_RUN),
         ] {
             for value in [json!(0), json!(7), json!(-1), json!("bad"), json!(null)] {
                 let row = json!({"ph":"X","cat":"recipe","name":"job","ts":0,"dur":100,
@@ -3340,7 +4282,7 @@ mod tests {
             assert!(stages.has_any(Stages::CACHE_QUERY));
             assert!(!stages.has_any(Stages::EXECUTE));
         }
-        assert!(!Stages::default().has_any(u16::MAX));
+        assert!(!Stages::default().has_any(u32::MAX));
         assert!(
             Stages {
                 execute_us: 7,
@@ -3355,6 +4297,46 @@ mod tests {
             }
             .has_any(Stages::QUEUE)
         );
+    }
+
+    #[test]
+    fn the_time_that_the_scheduler_took_is_among_the_recorded_stages_of_an_action() {
+        use serde_json::json;
+        let args = json!({"stages": {
+            "execute_us": 9, "memory_hold_us": 8, "discarded_run_us": 3, "daemon_us": 1,
+        }});
+        let row = json!({"ph":"X","cat":"recipe","name":"job","ts":0,"dur":21,"args":args});
+        let (_, extras) = census_of(&format!("[\n{row}\n]\n"), "held-stages");
+        let stages = extras.args[0].stages.unwrap();
+        assert_eq!((stages.memory_hold_us, stages.discarded_run_us), (8, 3));
+        // recorded, and not what is left over: the residual stays out of the sum
+        assert_eq!(stages.hard_sum(), 20);
+        // an action with a hold and nothing else beside its run has time that is not its run
+        for (held, bit) in [
+            (
+                Stages {
+                    memory_hold_us: 8,
+                    ..Stages::default()
+                },
+                Stages::MEMORY_HOLD,
+            ),
+            (
+                Stages {
+                    discarded_run_us: 3,
+                    ..Stages::default()
+                },
+                Stages::DISCARDED_RUN,
+            ),
+        ] {
+            assert!(held.has_any(bit));
+            assert!(held.has_any(Stages::HARD_NON_EXECUTION));
+            assert!(!held.has_any(Stages::EXECUTE | Stages::DERIVED));
+            assert!(!held.has_any(Stages::HARD_NON_EXECUTION & !bit));
+        }
+        // as the detail of the row reads them
+        let raw = crate::detail::stages_of(&args).unwrap();
+        assert_eq!(raw[crate::detail::STAGE_MEMORY_HOLD_IDX], 8);
+        assert_eq!(raw.iter().sum::<i64>(), 21);
     }
 
     #[test]

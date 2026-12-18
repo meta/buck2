@@ -21,58 +21,12 @@ use tokio::time::Instant;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
 
-pub static UDS_DAEMON_FILENAME: &str = "buckd.uds";
-
 #[cfg(unix)]
-pub async fn get_channel_uds(
-    unix_socket: &Path,
-    change_to_parent_dir: bool,
-) -> buck2_error::Result<Channel> {
-    use buck2_fs::error::IoResultExt;
-    use buck2_fs::fs_util;
-
-    use crate::home_buck_tmp::home_buck_tmp_dir;
-    use crate::temp_path::TempPath;
-
-    // Symlink to temp file to connect to unix domain socket
-    // since the unix domain socket path is limited to 108 characters.
-    // https://man7.org/linux/man-pages/man7/unix.7.html
-    if change_to_parent_dir {
-        let symlink = TempPath::new_in(home_buck_tmp_dir()?)?;
-
-        fs_util::symlink(unix_socket, symlink.path()).categorize_internal()?;
-
-        let r = get_channel_uds_no_symlink(symlink.path())
-            .await
-            .with_buck_error_context(|| {
-                format!(
-                    "Failed to connect to unix domain socket `{}` using symlink `{}`",
-                    unix_socket.display(),
-                    symlink.path().display(),
-                )
-            })?;
-
-        symlink.close()?;
-
-        Ok(r)
-    } else {
-        get_channel_uds_no_symlink(unix_socket)
-            .await
-            .with_buck_error_context(|| {
-                format!(
-                    "Failed to connect to unix domain socket `{}`",
-                    unix_socket.display()
-                )
-            })
-    }
-}
-
-#[cfg(unix)]
-async fn get_channel_uds_no_symlink(connect_to: &Path) -> buck2_error::Result<Channel> {
+pub async fn get_channel_uds(unix_socket: &Path) -> buck2_error::Result<Channel> {
     use tonic::codegen::http::Uri;
     use tower::service_fn;
 
-    let connect_to = connect_to.to_owned();
+    let connect_to = unix_socket.to_owned();
     // This URL string is not relevant to the connection. Some URL is required for the function to work but the closure running inside connect_with_connector()
     // deals with connecting to the unix domain socket.
     configure_endpoint(Endpoint::try_from("http://[::]:50051")?)
@@ -85,13 +39,16 @@ async fn get_channel_uds_no_symlink(connect_to: &Path) -> buck2_error::Result<Ch
         }))
         .await
         .tag(ErrorTag::ServerTransportError)
+        .with_buck_error_context(|| {
+            format!(
+                "Failed to connect to unix domain socket `{}`",
+                unix_socket.display()
+            )
+        })
 }
 
 #[cfg(windows)]
-pub async fn get_channel_uds(
-    _unix_filename: &Path,
-    _chg_dir: bool,
-) -> buck2_error::Result<Channel> {
+pub async fn get_channel_uds(_unix_filename: &Path) -> buck2_error::Result<Channel> {
     Err(buck2_error::buck2_error!(
         buck2_error::ErrorTag::WindowsUnsupported,
         "Unix domain sockets are not supported on Windows",

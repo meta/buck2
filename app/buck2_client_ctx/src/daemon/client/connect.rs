@@ -28,7 +28,6 @@ use buck2_common::buckd_connection::ConnectionType;
 use buck2_common::buckd_connection::daemon_is_exiting;
 use buck2_common::client_utils::RetryError;
 use buck2_common::client_utils::get_channel_tcp;
-use buck2_common::client_utils::get_channel_uds;
 use buck2_common::client_utils::retrying;
 use buck2_common::daemon_compatibility::DaemonCompatibilityKey;
 use buck2_common::daemon_dir::DaemonDir;
@@ -395,18 +394,6 @@ pub struct BuckdConnectDaemonOptions {
     pub(crate) allow_daemon_start_unsandboxed_via_wrapper: bool,
 }
 
-async fn get_channel(
-    endpoint: ConnectionType,
-    change_to_parent_dir: bool,
-) -> buck2_error::Result<Channel> {
-    match endpoint {
-        ConnectionType::Uds { unix_socket } => {
-            Ok(get_channel_uds(&unix_socket, change_to_parent_dir).await?)
-        }
-        ConnectionType::Tcp { port } => Ok(get_channel_tcp(Ipv4Addr::LOCALHOST, port).await?),
-    }
-}
-
 #[derive(Clone)]
 pub struct BuckAddAuthTokenInterceptor {
     auth_token: AsciiMetadataValue,
@@ -426,7 +413,8 @@ pub async fn new_daemon_api_client(
     auth_token: String,
 ) -> buck2_error::Result<DaemonApiClient<InterceptedService<Channel, BuckAddAuthTokenInterceptor>>>
 {
-    let channel = get_channel(endpoint, true).await?;
+    let ConnectionType::Tcp { port } = endpoint;
+    let channel = get_channel_tcp(Ipv4Addr::LOCALHOST, port).await?;
     Ok(DaemonApiClient::with_interceptor(
         channel,
         BuckAddAuthTokenInterceptor {

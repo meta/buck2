@@ -310,7 +310,7 @@ async fn spawn_worker(
         let connect = retrying(initial_delay, max_delay, timeout, move || {
             // TODO(ctolliday) T153604304
             // add handshake over grpc before returning a handle, to make sure the worker is responding
-            get_channel_uds(socket_path, false)
+            get_channel_uds(socket_path)
         });
 
         let check_exit = async move {

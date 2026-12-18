@@ -43,8 +43,9 @@ use buck2_wrapper_common::kill;
 use crate::server::ProxyService;
 use crate::server::ProxyState;
 use crate::slot::live_slot_owner;
-use crate::slot::lock_legacy_slot;
+use crate::slot::lock_legacy_slot_blocking;
 use crate::slot::proxy_dir;
+use crate::slot::slot_lock_timeout;
 
 /// Whether the shared daemon's process is gone, counting a zombie as gone: the daemon's parent
 /// may not have reaped it yet, and its outputs are released either way.
@@ -80,10 +81,6 @@ fn append_log(path: AbsNormPathBuf) -> buck2_error::Result<File> {
         .append(true)
         .open(path)?)
 }
-
-/// How long a proxy waits for its tenant directory's lifecycle lock before giving up. A client
-/// holds it across a kill of the previous owner, which may take the legacy four-second grace.
-const SLOT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn run(path: &Path, descriptor: Option<i32>) -> buck2_error::Result<()> {
     let spec: TenantProxySpec = serde_json::from_reader(File::open(path)?)?;
@@ -140,7 +137,7 @@ pub fn run(path: &Path, descriptor: Option<i32>) -> buck2_error::Result<()> {
         // Clients of every release change this directory's owner only under its lifecycle
         // lock, so publishing under it too means none of them finds a half-written slot or
         // has its own daemon's record overwritten.
-        let _lifecycle = lock_legacy_slot(&directory, SLOT_LOCK_TIMEOUT)?;
+        let _lifecycle = lock_legacy_slot_blocking(&directory, slot_lock_timeout()?)?;
         if let Some(owner) = live_slot_owner(&directory, info.pid)? {
             return Err(buck2_error!(
                 ErrorTag::Input,

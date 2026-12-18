@@ -14,18 +14,23 @@
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
+use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
 use buck2_cli_proto::DaemonProcessInfo;
+use buck2_client_ctx::daemon::client::connect::buckd_startup_init_timeout;
 use buck2_common::daemon_compatibility::TENANT_PROXY_SPEC_FILE;
 use buck2_common::daemon_compatibility::TenantProxySpec;
 use buck2_common::daemon_dir::DaemonDir;
 use buck2_common::invocation_paths::TenantPaths;
 use buck2_core::fs::project::ProjectRoot;
+use buck2_error::ErrorTag;
+use buck2_error::buck2_error;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::file_name::FileName;
 use buck2_fs::paths::file_name::FileNameBuf;
+use buck2_util::threads::thread_spawn;
 use buck2_wrapper_common::BUCKD_LIFECYCLE;
 use buck2_wrapper_common::kill;
 use buck2_wrapper_common::pid::Pid;
@@ -38,8 +43,8 @@ pub(crate) fn proxy_dir(spec: &TenantProxySpec) -> buck2_error::Result<DaemonDir
     .unshared_daemon_dir()
 }
 
-pub(crate) fn legacy_lock(directory: &DaemonDir) -> buck2_error::Result<File> {
-    let file = OpenOptions::new()
+fn open_legacy_lock(directory: &DaemonDir) -> buck2_error::Result<File> {
+    Ok(OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -48,9 +53,47 @@ pub(crate) fn legacy_lock(directory: &DaemonDir) -> buck2_error::Result<File> {
             directory
                 .path
                 .join(FileName::unchecked_new(BUCKD_LIFECYCLE)),
-        )?;
+        )?)
+}
+
+pub(crate) fn legacy_lock(directory: &DaemonDir) -> buck2_error::Result<File> {
+    let file = open_legacy_lock(directory)?;
     file.try_lock().map_err(std::io::Error::from)?;
     Ok(file)
+}
+
+/// How long a proxy waits for its tenant directory's lifecycle lock before it gives up
+/// publishing: a client's whole startup deadline. A client of the checkout holds the lock while
+/// it stops the directory's previous owner, which takes the kill's connect, grace and force
+/// timeouts, and while it starts the namespace's daemon; the clients queued behind it then take
+/// it in turn. Read from the daemon's environment, which the proxy inherits.
+pub(crate) fn slot_lock_timeout() -> buck2_error::Result<Duration> {
+    buckd_startup_init_timeout()
+}
+
+/// Takes `buckd.lifecycle` for the proxy's publication, blocking for up to `timeout`. A blocked
+/// waiter is handed the lock as it is released, where one that polls, as [`lock_legacy_slot`]
+/// does, competes with the clients polling for it and is starved by a queue of them. The wait
+/// runs on a thread, since a blocking lock cannot be abandoned: after the timeout the thread
+/// keeps waiting, and the caller, which exits the process, lets it go.
+pub(crate) fn lock_legacy_slot_blocking(
+    directory: &DaemonDir,
+    timeout: Duration,
+) -> buck2_error::Result<File> {
+    let file = open_legacy_lock(directory)?;
+    let (sender, receiver) = mpsc::channel();
+    thread_spawn("buck2-proxy-slot-lock", move || {
+        let locked = file.lock().map(|()| file).map_err(buck2_error::Error::from);
+        let _ignored = sender.send(locked);
+    })?;
+    match receiver.recv_timeout(timeout) {
+        Ok(locked) => locked,
+        Err(_) => Err(buck2_error!(
+            ErrorTag::Input,
+            "Timed out after {timeout:?} waiting for the lifecycle lock of `{directory}`, which a \
+             client of the checkout holds while it starts, replaces or stops the checkout's daemon"
+        )),
+    }
 }
 
 /// How long the daemon's side waits for `buckd.lifecycle`. Enough for the supervisor's slot check

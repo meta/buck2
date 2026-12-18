@@ -41,11 +41,18 @@ use crate::registry::proxy_key;
 use crate::slot::SLOT_LOCK_WAIT;
 use crate::slot::lock_legacy_slot;
 use crate::slot::proxy_dir;
+use crate::slot::slot_lock_timeout;
 use crate::supervisor;
 
-/// How long the launcher waits for the proxy to publish, which covers the proxy waiting out a
-/// client that holds the slot's lifecycle lock across a legacy kill.
-pub(crate) const PROXY_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// What the launcher allows the proxy beyond its wait for the slot's lifecycle lock: its start and
+/// the liveness handshake.
+const PROXY_STARTUP_MARGIN: Duration = Duration::from_secs(5);
+
+/// How long the launcher waits for the proxy to publish, which covers the proxy waiting out the
+/// clients that hold the slot's lifecycle lock.
+fn proxy_startup_timeout() -> buck2_error::Result<Duration> {
+    Ok(slot_lock_timeout()? + PROXY_STARTUP_MARGIN)
+}
 
 pub(crate) struct ProxyChild(pub(crate) std::process::Child);
 
@@ -309,7 +316,7 @@ fn wait_for_publication(
     startup: &ProxyStartup,
     lost: &AtomicBool,
 ) -> buck2_error::Result<DaemonProcessInfo> {
-    let deadline = Instant::now() + PROXY_STARTUP_TIMEOUT;
+    let deadline = Instant::now() + proxy_startup_timeout()?;
     loop {
         if let Some(status) = exit_status(startup)? {
             return Err(startup_failure(directory, startup, status));

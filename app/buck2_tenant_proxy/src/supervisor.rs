@@ -34,7 +34,6 @@ use buck2_util::threads::thread_spawn;
 
 use crate::emergency::emergency_exit;
 use crate::events::record_proxy_event;
-use crate::launch::PROXY_STARTUP_TIMEOUT;
 use crate::launch::ProxyChild;
 use crate::registry::ProxyExit;
 use crate::registry::ProxyKey;
@@ -44,6 +43,10 @@ use crate::slot::SLOT_LOCK_WAIT;
 use crate::slot::lock_legacy_slot;
 use crate::slot::slot_files;
 use crate::slot::slot_matches;
+
+/// How long the proxy may take to identify itself over the liveness link, which it does as soon
+/// as it starts, before it waits for anything.
+const PROXY_IDENTIFICATION_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// What the supervisor of one proxy holds besides its liveness link.
 pub(crate) struct Watched {
@@ -114,10 +117,9 @@ fn follow_liveness(
     pid: i64,
     graceful: &mut bool,
 ) -> buck2_error::Result<()> {
-    // The proxy identifies itself as soon as it starts, within the launcher's startup budget.
     reader
         .get_mut()
-        .set_read_timeout(Some(PROXY_STARTUP_TIMEOUT))?;
+        .set_read_timeout(Some(PROXY_IDENTIFICATION_TIMEOUT))?;
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let reference: UnidaemonTenantReference = serde_json::from_str(&line)?;

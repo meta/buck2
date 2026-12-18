@@ -614,6 +614,67 @@ async fn test_unidaemon_kill_of_the_last_tenant_does_not_fail_a_connected_comman
     killed
 }
 
+/// A client of the checkout holds the tenant directory's lifecycle lock for up to a startup
+/// deadline while it stops the directory's previous owner or starts the namespace's daemon, and
+/// the clients queued behind it take it in turn. The proxy of a registering generation, which
+/// publishes under that lock, waits that out. Before this diff it gave up after ten seconds, and
+/// the daemon failed the registering command with `Tenant proxy exited during startup`.
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_registration_waits_out_a_held_lifecycle_lock(
+    buck: &mut Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    // Longer than the ten seconds the proxy used to allow.
+    const HELD: Duration = Duration::from_secs(12);
+    let gate = tmp_path.join("register");
+    buck.set_env(
+        "BUCK2_TEST_UNIDAEMON_REGISTER_GATE",
+        format!("held,{}", gate.display()),
+    );
+    let tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let held = isolated_buck(&tenants[0], "held");
+    let mut build = None;
+    let result = async {
+        // With the namespace's daemon up, registering is all the command has left to do.
+        tenants[1].build(&["//:tenant_value"]).await?;
+        let daemon = daemon_pid(&tenants[1]).await?;
+        build = Some(held.build(&["//:tenant_value"]).spawn());
+        wait_for_marker(&tmp_path.join("register.started"), &mut build).await?;
+        // The command has released the lock to register; another client of the checkout takes
+        // it now and keeps it while the proxy publishes.
+        let lock = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(proxy_slot(&held).join("buckd.lifecycle"))?;
+        lock.lock()?;
+        let released = Instant::now();
+        touch(&tmp_path.join("register.release"))?;
+        tokio::time::sleep(HELD).await;
+        drop(lock);
+        let output = wait_within(build.take().unwrap(), THIRTY_SECONDS)
+            .await?
+            .context("The registering command failed while the lifecycle lock was held")?;
+        let waited = Instant::now() - released;
+        assert!(
+            waited >= HELD,
+            "registered after {waited:?} with the lock held"
+        );
+        assert!(
+            !output.stderr.contains("Tenant proxy exited during startup"),
+            "{}",
+            output.stderr
+        );
+        assert_eq!(daemon_pid(&held).await?, daemon);
+        anyhow::Ok(())
+    }
+    .await;
+    touch(&tmp_path.join("register.release"))?;
+    finish(build).await;
+    let killed = kill_all([&held, &tenants[0], &tenants[1]]).await;
+    result?;
+    killed
+}
+
 /// A `kill` in a tenant whose generation is still initializing fails the command that is
 /// registering it, with the daemon's refusal and at once: the refusal is not mistaken for a lost
 /// connection when the daemon goes on to exit because that was its only tenant, and is not held

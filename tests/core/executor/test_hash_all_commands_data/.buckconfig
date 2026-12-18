@@ -10,6 +10,3 @@ prelude = prelude
 
 [buck2]
   materializations = deferred
-  hash_all_commands = true
-  declare_match_in_depfiles = true
-  declare_in_local_executor = true

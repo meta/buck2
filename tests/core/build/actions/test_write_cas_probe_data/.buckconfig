@@ -8,4 +8,3 @@ prelude = .
 [buck2]
 materializations = deferred
 defer_write_actions = true
-ttl_refresh_enabled = true

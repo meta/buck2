@@ -10,4 +10,3 @@ prelude = prelude
 
 [buck2]
   materializations = deferred
-  hash_all_commands = true

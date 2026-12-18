@@ -10,6 +10,3 @@
 
 [buildfile]
   name = TARGETS.fixture
-
-[buck2]
-  deconflict_content_based_paths_rollout = true

@@ -488,8 +488,6 @@ impl BxlServerCommand {
                 &ctx.bxl_label,
                 &ensured_artifact_errors,
                 None,
-                None,
-                None,
             )?
         } else {
             None

@@ -609,8 +609,6 @@ impl<'a> BuildReportCollector<'a> {
         bxl_label: &BxlFunctionLabel,
         errors: &[buck2_error::Error],
         detailed_metrics: Option<DetailedAggregatedMetrics>,
-        _action_graph_sketch_result: Option<ActionGraphSketchResult>,
-        _artifact_path_sketch_result: Option<ArtifactPathSketchResult>,
         graph_properties_opts: GraphPropertiesOptions,
     ) -> Result<BuildReport, BuildReportGenerationError> {
         let mut this = Self::new(
@@ -1285,8 +1283,6 @@ pub fn write_bxl_build_report(
     bxl_label: &BxlFunctionLabel,
     errors: &[buck2_error::Error],
     detailed_metrics: Option<DetailedAggregatedMetrics>,
-    action_graph_sketch_result: Option<ActionGraphSketchResult>,
-    artifact_path_sketch_result: Option<ArtifactPathSketchResult>,
 ) -> Result<Option<String>, buck2_error::Error> {
     let build_report = BuildReportCollector::convert_bxl(
         trace_id,
@@ -1302,8 +1298,6 @@ pub fn write_bxl_build_report(
         bxl_label,
         errors,
         detailed_metrics,
-        action_graph_sketch_result,
-        artifact_path_sketch_result,
         opts.graph_properties_opts,
     )?;
 

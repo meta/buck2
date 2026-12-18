@@ -410,7 +410,12 @@ def create_jar_artifact_kotlincd(
         library_kotlinc_arguments = extra_kotlinc_arguments
         applicability_report = None
         if own_source_only_abi != None and kosabi_applicability_cell_root != None and _checks_composable_applier_parity(extra_kotlinc_arguments):
-            library_kotlinc_arguments = extra_kotlinc_arguments + ["-P", cmd_args(own_source_only_abi, format = _OWN_SOURCE_ONLY_ABI_OPTION + "{}")]
+            parity_abi = (
+                _without_resources(actions, actions_identifier, java_toolchain.jar_builder, own_source_only_abi, resources_map)
+                if resources_map and should_kotlinc_run_incrementally
+                else own_source_only_abi
+            )
+            library_kotlinc_arguments = extra_kotlinc_arguments + ["-P", cmd_args(parity_abi, format = _OWN_SOURCE_ONLY_ABI_OPTION + "{}")]
 
             # Only a compile that enforces the rule writes the report its validation reads: one that
             # only logs the rule's findings passes with them.
@@ -1643,6 +1648,43 @@ def _define_kotlincd_action(
         **incremental_run_params,
     )
     return proto, used_jars_json_output
+
+def _without_resources(
+    actions: AnalysisActions, actions_identifier: [str, None], jar_builder: RunInfo, jar: Artifact, resources_map: dict[str, Artifact]
+) -> Artifact:
+    """
+    `jar` without the library's own resources. The library compile names its own source-only ABI in a compiler
+    option, and an incremental round compiles in full when a file an option names changes; the applier parity
+    rule reads only the classes, so a resource-only edit must not change that file.
+    """
+    patterns = actions.write(
+        declare_prefixed_name("own_source_only_abi_resources.txt", actions_identifier),
+        ["^\\Q{}\\E(/.*)?$".format(name) for name in sorted(resources_map.keys())],
+        has_content_based_path = True,
+    )
+    entries = actions.write(
+        declare_prefixed_name("own_source_only_abi_entries.txt", actions_identifier),
+        [jar],
+        has_content_based_path = False,
+    )
+    classes = declare_prefixed_output(actions, actions_identifier, "own_source_only_abi_classes.jar", has_content_based_path = True)
+    actions.run(
+        cmd_args(
+            jar_builder,
+            "--output",
+            classes.as_output(),
+            "--entries-to-jar",
+            entries,
+            "--blocklist-patterns",
+            patterns,
+            "--blocklist-patterns-matcher",
+            "substring",
+            hidden = [jar],
+        ),
+        category = "own_source_only_abi_without_resources",
+        identifier = actions_identifier,
+    )
+    return classes
 
 def _create_incremental_config(
     actions: AnalysisActions,

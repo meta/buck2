@@ -626,6 +626,10 @@ class ComposableTargetInference(
    * Its body forwards every parameter to the member it wraps, so it takes that member's declared
    * scheme, one applier variable shared by every position the member leaves unwritten. A member
    * that writes its own scheme passes it on through the copied annotations instead.
+   *
+   * The forwarding call goes to the delegate's own member: where the class of the delegate's type
+   * overrides the wrapped member, as an object that implements the interface does, the call takes
+   * that override's scheme, and a target with no parameter position is written too.
    */
   fun delegatedMemberAnnotation(function: FirFunction): ComposableTargetAnnotation? {
     if (function.origin != FirDeclarationOrigin.Delegated) return null
@@ -635,9 +639,66 @@ class ComposableTargetInference(
     if (hasSchemeSpecified(symbol) || hasSchemeSpecified(wrapped)) return null
     if (!isComposableFunction(function) && !hasComposableParameter(symbol)) return null
     if (hasOverlyWideParameters(symbol) || hasOpenTypeParameters(symbol)) return null
+    val override = delegateOverride(function, wrapped)
+    if (override != null) {
+      val scheme = DeclarationFunction(override).toDeclaredScheme(Open(0))
+      if (scheme.parameters.isNotEmpty()) return scheme.inferredTargetCompat()
+      return when (val target = scheme.target) {
+        is Token -> ComposableTargetAnnotation.Target(target.value)
+        // The member's own target is a variable only the call binds, so the backend numbers it
+        // nowhere: it writes the appliers the override constrains it to, and nothing for an
+        // unconstrained one.
+        is Open ->
+            (openTargetAnnotationCompat(target) as? ComposableTargetAnnotation.ConstrainedTarget)
+                ?.copy(index = -1)
+      }
+    }
     val scheme = declarationScheme(wrapped, Open(0))
     if (scheme.parameters.isEmpty()) return null
     return scheme.inferredTargetCompat()
+  }
+
+  /**
+   * The member that overrides [wrapped] in the class of the delegate's type, which the forwarding
+   * call of the delegated [function] calls; null where that class does not override it.
+   * `FirImplementationByDelegationWithDifferentGenericSignatureChecker` reads the delegate's
+   * members from the same scope.
+   */
+  @OptIn(ScopeFunctionRequiresPrewarm::class)
+  private fun delegateOverride(
+      function: FirFunction,
+      wrapped: FirFunctionSymbol<*>,
+  ): FirNamedFunctionSymbol? {
+    val member = wrapped as? FirNamedFunctionSymbol ?: return null
+    // The delegate's own type is its initializer's: the field takes the supertype it implements.
+    val delegate =
+        function.delegatedWrapperData?.delegateFieldSymbol?.resolvedInitializer ?: return null
+    recordExpressionSources(delegate)
+    // [expand] reads the aliases the type is written with.
+    val owner = expand(delegate.resolvedType).toRegularClassSymbol(session) ?: return null
+    recordHierarchy(owner)
+    val scope =
+        owner.unsubstitutedScope(
+            session,
+            ScopeSession(),
+            withForcedTypeCalculator = false,
+            memberRequiredPhase = null,
+        )
+    val original = member.unwrapFakeOverrides()
+    var found: FirNamedFunctionSymbol? = null
+    scope.processFunctionsByName(member.name) { candidate ->
+      val declaration = candidate.unwrapFakeOverrides()
+      if (found != null || declaration == original) return@processFunctionsByName
+      scope.processOverriddenFunctions(candidate) { overridden ->
+        if (overridden.unwrapFakeOverrides() == original) {
+          found = declaration
+          ProcessorAction.STOP
+        } else {
+          ProcessorAction.NEXT
+        }
+      }
+    }
+    return found
   }
 
   /**
@@ -3634,6 +3695,56 @@ class ComposableTargetInference(
   /** Records in [reads] that [symbol]'s declaration was read. */
   private fun recordRead(symbol: FirBasedSymbol<*>?) {
     if (symbol != null) reads?.declarations?.add(symbol)
+  }
+
+  /**
+   * Records in [reads] what gives [expression] its type: every callable, class and type alias it
+   * names, in its receivers, arguments and types too. A factory whose return type changes, or an
+   * alias that expands to another class, changes the type.
+   */
+  private fun recordExpressionSources(expression: FirExpression) {
+    if (reads == null) return
+    expression.accept(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            when (element) {
+              is FirResolvedQualifier ->
+                  element.relativeClassFqName?.let {
+                    recordRead(
+                        session.symbolProvider.getClassLikeSymbolByClassId(
+                            ClassId(element.packageFqName, it, false),
+                        ),
+                    )
+                  }
+              is FirQualifiedAccessExpression ->
+                  recordRead(
+                      (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol,
+                  )
+              // A type it names, as a cast's or a type argument's: its aliases are read.
+              is FirResolvedTypeRef -> expand(element.coneType)
+              else -> {}
+            }
+            element.acceptChildren(this)
+          }
+        },
+    )
+  }
+
+  /**
+   * Records in [reads] [klass] and every class it extends: a member found in their scope, or one
+   * that is missing there, decides what was read, and an override added to any of them changes it.
+   */
+  private fun recordHierarchy(klass: FirRegularClassSymbol) {
+    if (reads == null) return
+    val seen = HashSet<FirRegularClassSymbol>()
+    fun visit(symbol: FirRegularClassSymbol) {
+      if (!seen.add(symbol)) return
+      recordRead(symbol)
+      symbol.resolvedSuperTypes.forEach { type ->
+        type.fullyExpandedType(session).toRegularClassSymbol(session)?.let(::visit)
+      }
+    }
+    visit(klass)
   }
 
   /** Records in [reads] that [classId] was looked up and missed. */

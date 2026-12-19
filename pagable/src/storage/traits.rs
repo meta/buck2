@@ -706,6 +706,13 @@ impl CommitFrontier {
 /// - Remote graph hydration: fetching pre-serialized graphs from remote storage with
 ///   optional caching of deserialized arcs to avoid repeated deserialization overhead
 ///
+/// # What page-in requires
+///
+/// Page-in does not check what it reads; see
+/// [`PagableDeserialize`](crate::PagableDeserialize). A backend has to return the data it was
+/// given, unchanged, and to a reader built from the same code as the writer: stored hashes and
+/// orders only hold there.
+///
 /// # Methods
 ///
 /// - [`fetch_arc_or_data_blocking`](Self::fetch_arc_or_data_blocking): Try to fetch either

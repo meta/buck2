@@ -212,6 +212,19 @@ pub trait PagableEagerSerialize {
 /// provides access to both serde deserialization and arc identity preservation.
 ///
 /// Use `#[derive(PagableDeserialize)]` for automatic implementation.
+///
+/// # What page-in trusts
+///
+/// Page-in trusts that it reads what page-out wrote. An impl may take what was stored as it
+/// is, without checking it again: a map its entry count, its hashes and its order, and its keys
+/// as distinct. What was not stored, such as the hashes of a `HashMap`, is computed again.
+///
+/// A stored hash or order has to hold when it is read back, so the `Hash` and `Ord` of a key
+/// depend on the key's contents, never on an address.
+///
+/// Bytes that page-out did not write are not supported: reading them may fail, give a wrong
+/// value, panic or be memory-unsafe. Returning what was written is up to the
+/// [`PagableStorage`](crate::storage::traits::PagableStorage).
 pub trait PagableDeserialize<'de>: Sized {
     /// Deserialize a value using the provided deserializer.
     fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(

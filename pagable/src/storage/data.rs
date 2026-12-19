@@ -58,9 +58,7 @@ impl DataKey {
     /// Reconstructs a `DataKey` from the 16-byte form written by [`bytemuck::bytes_of`] /
     /// [`bytemuck::cast_slice`].
     ///
-    /// Fails if the bytes encode a zero first half. A `DataKey` always has a non-zero first
-    /// half; bytes read back from storage are untrusted, so this is checked here rather than
-    /// assumed.
+    /// Fails if the bytes encode a zero first half, which no `DataKey` has.
     pub fn from_stored_bytes(bytes: [u8; 16]) -> anyhow::Result<Self> {
         let lo = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
         let hi = u64::from_ne_bytes(bytes[8..].try_into().unwrap());
@@ -115,8 +113,7 @@ impl ContentHash {
     /// The hash whose two halves these 16 bytes hold, for a backend that reads back a hash it
     /// recorded.
     ///
-    /// Fails if the first half is zero, which it never is in a hash; bytes read back from
-    /// storage are untrusted.
+    /// Fails if the first half is zero, which it never is in a hash.
     pub fn from_stored_bytes(bytes: [u8; 16]) -> anyhow::Result<Self> {
         let lo = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
         let hi = u64::from_ne_bytes(bytes[8..].try_into().unwrap());

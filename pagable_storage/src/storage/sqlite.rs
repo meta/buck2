@@ -474,6 +474,12 @@ pub struct SqliteOptions {
 /// the next unused one, or the id of the row with the same content if the shard
 /// was handed that before, also when that row was dropped before it was written.
 /// See [`ShardInner::enqueue`].
+///
+/// A row is not verified when it is read: its check byte tells it from another row, not from
+/// the same row with changed content. Nothing in the files records who wrote them either. The
+/// store relies on its directory instead: only the process that created the store writes
+/// there, and no later process is given the same files. buck2 gives each daemon a directory of
+/// its own under `buck-out`, which the user can write to.
 pub struct SqliteBackedPagableStorage {
     shards: Vec<Shard>,
     /// Shared with every shard; see [`ShardInner::next_seq`].

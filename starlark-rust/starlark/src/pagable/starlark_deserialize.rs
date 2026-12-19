@@ -36,6 +36,11 @@ use crate::values::deferred::DeferredReadContext;
 /// Foo<'v>`, and a type that holds none implements it at every brand, `impl<'fv>
 /// StarlarkDeserialize<'fv> for Bar`; `#[derive(StarlarkPagable)]` picks the shape from the type's
 /// lifetime parameters.
+///
+/// What is read is trusted to be what page-out wrote; see
+/// [`PagableDeserialize`](pagable::PagableDeserialize). Reading anything else can be
+/// memory-unsafe: a stored reference to a value is not checked against the value it then points
+/// to, neither its string tag nor, for a typed reference, its type.
 pub trait StarlarkDeserialize<'fv>: Sized {
     /// Deserialize this value using the provided context.
     ///

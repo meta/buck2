@@ -294,8 +294,14 @@ async def buck_fixture(  # noqa C901 : "too complex"
         if isolation_prefix is not None:
             buck.set_isolation_prefix(isolation_prefix)
 
-        with _dump_on_sigterm(buck):
-            yield buck
+        try:
+            with _dump_on_sigterm(buck):
+                yield buck
+        except BaseException:
+            if not marker.skip_final_kill:
+                with contextlib.suppress(Exception):
+                    buck.run_sync("kill", timeout=_KILL_SECONDS)
+            raise
 
         daemon_panic = None
         if not (marker.allow_daemon_panics or marker.inplace):

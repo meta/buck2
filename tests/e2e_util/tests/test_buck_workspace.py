@@ -8,6 +8,8 @@
 
 import contextlib
 import io
+import os
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -250,6 +252,38 @@ class BuckTestMethodTest(unittest.TestCase):  # lint-ignore: AsyncTestInTestCase
 
         result = self.run_case(Case)
         self.assertEqual(len(result.failures), 1)
+
+    def test_failure_stops_the_daemon_without_masking_the_failure(self) -> None:
+        class Case(BuckTestCase):
+            @buck_test(inplace=False)
+            async def test_it(self, buck: Buck) -> None:
+                self.fail("test body failed")
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(
+                os.environ,
+                TEST_EXECUTABLE="buck2",
+                TEST_REPO_DATA=tmp,
+                BUCK2_MAX_BLOCKING_THREADS="4",
+            ),
+            mock.patch.object(
+                buck_workspace,
+                "_get_common_dir",
+                return_value=Path(tempfile.gettempdir()),
+            ),
+            mock.patch.object(buck_workspace, "_ensure_fseventsd_running"),
+            mock.patch.object(
+                Buck, "run_sync", side_effect=OSError("kill failed")
+            ) as kill,
+        ):
+            result = unittest.TestResult()
+            Case("test_it").run(result)
+
+        self.assertEqual(result.errors, [])
+        self.assertEqual(len(result.failures), 1)
+        self.assertIn("test body failed", result.failures[0][1])
+        kill.assert_called_once_with("kill", timeout=buck_workspace._KILL_SECONDS)
 
     def test_skipped_os_passes_without_a_buck(self) -> None:
         with mock.patch.object(buck_workspace.platform, "system", return_value="Linux"):

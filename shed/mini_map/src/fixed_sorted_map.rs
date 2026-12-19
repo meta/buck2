@@ -20,10 +20,6 @@ use allocative::Allocative;
 use equivalent::Equivalent;
 #[cfg(feature = "pagable_dep")]
 use pagable::Pagable;
-#[cfg(feature = "pagable_dep")]
-use pagable::PagableDeserialize;
-#[cfg(feature = "pagable_dep")]
-use pagable::PagableSerialize;
 use serde::Deserialize;
 use serde::Serialize;
 use strong_hash::StrongHash;
@@ -54,6 +50,7 @@ use crate::fixed_insertion_map::iter::ValuesMut;
 /// Positions are ranks: [`get_index(0)`](Self::get_index) is the smallest key. When a key repeats
 /// during construction the last value wins, as it would for a sequence of inserts. Values can be
 /// replaced in place afterwards; keys and their ranks cannot change.
+#[cfg_attr(feature = "pagable_dep", derive(Pagable))]
 pub struct MiniFixedSortedMap<K, V>(MiniFixedInsertionMap<K, V>);
 
 impl<K, V> MiniFixedSortedMap<K, V> {
@@ -392,32 +389,14 @@ where
     }
 }
 
-#[cfg(feature = "pagable_dep")]
-impl<K: Pagable, V: Pagable> PagableSerialize for MiniFixedSortedMap<K, V> {
-    fn pagable_serialize(
-        &self,
-        serializer: &mut dyn pagable::PagableSerializer,
-    ) -> pagable::Result<()> {
-        self.0.pagable_serialize(serializer)
-    }
-}
-
-#[cfg(feature = "pagable_dep")]
-impl<'de, K: Pagable + Ord, V: Pagable> PagableDeserialize<'de> for MiniFixedSortedMap<K, V> {
-    fn pagable_deserialize<D: pagable::PagableDeserializer<'de> + ?Sized>(
-        deserializer: &mut D,
-    ) -> pagable::Result<Self> {
-        // Serialized by this type, so already sorted; sorting again is a cheap way not to trust
-        // bytes with an invariant.
-        Ok(Self::from(MiniMutInsertionMap::pagable_deserialize(
-            deserializer,
-        )?))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::hash_map::DefaultHasher;
+
+    #[cfg(feature = "pagable_dep")]
+    use pagable::PagableDeserialize;
+    #[cfg(feature = "pagable_dep")]
+    use pagable::PagableSerialize;
 
     use super::*;
 

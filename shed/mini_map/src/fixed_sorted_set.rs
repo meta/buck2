@@ -20,10 +20,6 @@ use allocative::Allocative;
 use equivalent::Equivalent;
 #[cfg(feature = "pagable_dep")]
 use pagable::Pagable;
-#[cfg(feature = "pagable_dep")]
-use pagable::PagableDeserialize;
-#[cfg(feature = "pagable_dep")]
-use pagable::PagableSerialize;
 use serde::Deserialize;
 use serde::Serialize;
 use strong_hash::StrongHash;
@@ -42,6 +38,7 @@ use crate::mut_insertion_set::IntoIterHashed;
 /// [`MiniFixedInsertionSet`] whose elements are in ascending order, so that iteration order,
 /// `==`, `Hash`, [`StrongHash`] and the serialized bytes depend on the contents alone. Positions
 /// are ranks.
+#[cfg_attr(feature = "pagable_dep", derive(Pagable))]
 pub struct MiniFixedSortedSet<T>(MiniFixedInsertionSet<T>);
 
 impl<T> MiniFixedSortedSet<T> {
@@ -286,32 +283,14 @@ where
     }
 }
 
-#[cfg(feature = "pagable_dep")]
-impl<T: Pagable> PagableSerialize for MiniFixedSortedSet<T> {
-    fn pagable_serialize(
-        &self,
-        serializer: &mut dyn pagable::PagableSerializer,
-    ) -> pagable::Result<()> {
-        self.0.pagable_serialize(serializer)
-    }
-}
-
-#[cfg(feature = "pagable_dep")]
-impl<'de, T: Pagable + Ord> PagableDeserialize<'de> for MiniFixedSortedSet<T> {
-    fn pagable_deserialize<D: pagable::PagableDeserializer<'de> + ?Sized>(
-        deserializer: &mut D,
-    ) -> pagable::Result<Self> {
-        // Serialized by this type, so already sorted; sorting again is a cheap way not to trust
-        // bytes with an invariant.
-        Ok(Self::from(MiniMutInsertionSet::pagable_deserialize(
-            deserializer,
-        )?))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::hash_map::DefaultHasher;
+
+    #[cfg(feature = "pagable_dep")]
+    use pagable::PagableDeserialize;
+    #[cfg(feature = "pagable_dep")]
+    use pagable::PagableSerialize;
 
     use super::*;
 

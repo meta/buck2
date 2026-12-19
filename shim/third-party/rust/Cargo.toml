@@ -106,7 +106,7 @@ image = { version = "0.25.10", features = ["bmp", "dds", "ff", "gif", "hdr", "ic
 indent_write = "2.2.0"
 indenter = "0.3.4"
 indexmap = { version = "2.15.0", features = ["arbitrary", "rayon", "serde"] }
-indoc = "2.0.8"
+indoc = "2.0.9"
 inferno = { version = "0.12.8", default-features = false }
 internment = { version = "0.8.6", features = ["arc", "serde"] }
 inventory = "0.3.25"

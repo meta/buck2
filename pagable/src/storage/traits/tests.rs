@@ -1780,6 +1780,27 @@ fn a_native_cache_chain_is_collected_in_one_pass() {
 }
 
 #[test]
+fn collecting_bindings_gives_back_their_table_capacity() {
+    const NODES: usize = 500;
+    let cache = DeserializedArcCache::new();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let chain = cached_native_chain(&cache, &drops, NODES);
+    let capacity_bound = cache.map.capacity();
+    assert!(capacity_bound >= NODES);
+
+    assert_eq!(cache.evict_expired().removed, 0);
+    assert_eq!(
+        cache.map.capacity(),
+        capacity_bound,
+        "a sweep that removes nothing leaves the tables alone"
+    );
+
+    drop(chain);
+    assert_eq!(cache.evict_expired().removed, NODES);
+    assert_eq!(cache.map.capacity(), 0);
+}
+
+#[test]
 fn out_of_order_bindings_are_collected_by_fresh_fallback_passes() {
     const NODES: usize = 8;
     let cache = DeserializedArcCache::new();

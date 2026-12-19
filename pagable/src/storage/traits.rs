@@ -583,6 +583,10 @@ impl DeserializedArcCache {
                 break;
             }
         }
+        if stats.removed != 0 {
+            // Removing entries leaves the tables at the size the bindings once needed.
+            self.map.shrink_to_fit();
+        }
         stats.elapsed = started.elapsed();
         stats
     }

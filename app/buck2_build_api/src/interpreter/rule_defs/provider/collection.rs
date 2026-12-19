@@ -29,9 +29,6 @@ use serde::Serialize;
 use serde::Serializer;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::pagable::SmallMapKeyDeserialize;
-use starlark::pagable::StarlarkDeserialize;
-use starlark::pagable::StarlarkDeserializeContext;
 use starlark::static_starlark_value;
 use starlark::values::AllocFrozenRepresentation;
 use starlark::values::AllocRepresentation;
@@ -59,7 +56,6 @@ use starlark::values::ValueTyped;
 use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
-use starlark_map::Hashed;
 
 use crate::actions::impls::json::SerializeOrFail;
 use crate::interpreter::rule_defs::provider::DefaultInfo;
@@ -116,8 +112,7 @@ pub struct ProviderCollection<'v> {
 /// pagable-only (`buck2_core` cannot depend on `starlark`), so the
 /// `BuckMutInsertionMap<K, V>: StarlarkSerialize/Deserialize` blanket can't apply
 /// directly to the inner type. The newtype gets `StarlarkPagable` via
-/// `StarlarkPagableViaPagable` and provides the matching
-/// [`SmallMapKeyDeserialize`] impl.
+/// `StarlarkPagableViaPagable`.
 #[derive(
     Debug,
     Allocative,
@@ -142,15 +137,6 @@ impl std::ops::Deref for CollectionKey {
 impl starlark_map::Equivalent<CollectionKey> for ProviderId {
     fn equivalent(&self, key: &CollectionKey) -> bool {
         self == key.0.as_ref()
-    }
-}
-
-impl<'fv> SmallMapKeyDeserialize<'fv> for CollectionKey {
-    fn starlark_deserialize_hashed(
-        ctx: &mut dyn StarlarkDeserializeContext<'_, 'fv>,
-    ) -> starlark::Result<Hashed<Self>> {
-        let k = Self::starlark_deserialize(ctx)?;
-        Ok(Hashed::new(k))
     }
 }
 

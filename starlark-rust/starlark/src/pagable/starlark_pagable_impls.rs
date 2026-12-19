@@ -21,7 +21,6 @@
 //! This allows these types to be used directly in `#[derive(StarlarkPagable)]`
 //! without needing `#[starlark_pagable(pagable)]`.
 
-use std::hash::Hash;
 use std::marker::PhantomData;
 use std::num::NonZeroI32;
 use std::sync::Arc;
@@ -51,12 +50,10 @@ use starlark_syntax::syntax::ast::AssignOp;
 use crate::pagable::starlark_deserialize::StarlarkDeserialize;
 use crate::pagable::starlark_deserialize::StarlarkDeserializeContext;
 use crate::pagable::starlark_deserialize_context::StarlarkDeserializerImpl;
-use crate::pagable::starlark_deserialize_context::deserialize_for_inspection;
 use crate::pagable::starlark_serialize::StarlarkSerialize;
 use crate::pagable::starlark_serialize::StarlarkSerializeContext;
 use crate::pagable::starlark_serialize::StarlarkSerializeScope;
 use crate::pagable::starlark_serialize_context::StarlarkSerializerImpl;
-use crate::values::StringValue;
 
 /// Implement `StarlarkSerialize` and `StarlarkDeserialize` for a type
 /// by delegating to its `PagableSerialize`/`PagableDeserialize` impls.
@@ -191,9 +188,10 @@ impl<'fv, T: StarlarkDeserialize<'fv>> StarlarkDeserialize<'fv> for Option<T> {
 // ============================================================================
 
 impl<K: StarlarkSerialize, V: StarlarkSerialize> StarlarkSerialize for MiniMutInsertionMap<K, V> {
+    /// Writes the length, then each entry's stored hash, key and value in iteration order.
     fn starlark_serialize(&self, ctx: &mut dyn StarlarkSerializeContext) -> crate::Result<()> {
         self.len().pagable_serialize(ctx.pagable())?;
-        for (k, v) in self.iter() {
+        for (k, v) in self.iter_hashed() {
             k.starlark_serialize(ctx)?;
             v.starlark_serialize(ctx)?;
         }
@@ -201,18 +199,20 @@ impl<K: StarlarkSerialize, V: StarlarkSerialize> StarlarkSerialize for MiniMutIn
     }
 }
 
-impl<'fv, K: SmallMapKeyDeserialize<'fv>, V: StarlarkDeserialize<'fv>> StarlarkDeserialize<'fv>
+impl<'fv, K: StarlarkDeserialize<'fv>, V: StarlarkDeserialize<'fv>> StarlarkDeserialize<'fv>
     for MiniMutInsertionMap<K, V>
 {
+    /// Takes each key's hash as it was stored and the keys as distinct, so no key is read: a key
+    /// may be a value that is not built yet.
     fn starlark_deserialize(
         ctx: &mut dyn StarlarkDeserializeContext<'_, 'fv>,
     ) -> crate::Result<Self> {
         let len = usize::pagable_deserialize(ctx.pagable())?;
         let mut map = MiniMutInsertionMap::with_capacity(len);
         for _ in 0..len {
-            let hashed_k = K::starlark_deserialize_hashed(ctx)?;
+            let k = Hashed::<K>::starlark_deserialize(ctx)?;
             let v = V::starlark_deserialize(ctx)?;
-            map.insert_hashed(hashed_k, v);
+            map.insert_hashed_unique_unchecked(k, v);
         }
         Ok(map)
     }
@@ -224,7 +224,7 @@ impl<K: StarlarkSerialize, V: StarlarkSerialize> StarlarkSerialize for SmallMap<
     }
 }
 
-impl<'fv, K: SmallMapKeyDeserialize<'fv>, V: StarlarkDeserialize<'fv>> StarlarkDeserialize<'fv>
+impl<'fv, K: StarlarkDeserialize<'fv>, V: StarlarkDeserialize<'fv>> StarlarkDeserialize<'fv>
     for SmallMap<K, V>
 {
     fn starlark_deserialize(
@@ -243,22 +243,22 @@ impl<'fv, K: SmallMapKeyDeserialize<'fv>, V: StarlarkDeserialize<'fv>> StarlarkD
 impl<T: StarlarkSerialize> StarlarkSerialize for MiniMutInsertionSet<T> {
     fn starlark_serialize(&self, ctx: &mut dyn StarlarkSerializeContext) -> crate::Result<()> {
         self.len().pagable_serialize(ctx.pagable())?;
-        for v in self.iter() {
+        for v in self.iter_hashed() {
             v.starlark_serialize(ctx)?;
         }
         Ok(())
     }
 }
 
-impl<'fv, T: SmallMapKeyDeserialize<'fv>> StarlarkDeserialize<'fv> for MiniMutInsertionSet<T> {
+impl<'fv, T: StarlarkDeserialize<'fv>> StarlarkDeserialize<'fv> for MiniMutInsertionSet<T> {
     fn starlark_deserialize(
         ctx: &mut dyn StarlarkDeserializeContext<'_, 'fv>,
     ) -> crate::Result<Self> {
         let len = usize::pagable_deserialize(ctx.pagable())?;
         let mut set = MiniMutInsertionSet::with_capacity(len);
         for _ in 0..len {
-            let hashed = T::starlark_deserialize_hashed(ctx)?;
-            set.insert_hashed(hashed);
+            let hashed = Hashed::<T>::starlark_deserialize(ctx)?;
+            set.insert_hashed_unique_unchecked(hashed);
         }
         Ok(set)
     }
@@ -270,72 +270,13 @@ impl<T: StarlarkSerialize> StarlarkSerialize for SmallSet<T> {
     }
 }
 
-impl<'fv, T: SmallMapKeyDeserialize<'fv>> StarlarkDeserialize<'fv> for SmallSet<T> {
+impl<'fv, T: StarlarkDeserialize<'fv>> StarlarkDeserialize<'fv> for SmallSet<T> {
     fn starlark_deserialize(
         ctx: &mut dyn StarlarkDeserializeContext<'_, 'fv>,
     ) -> crate::Result<Self> {
         Ok(SmallSet::from(MiniMutInsertionSet::starlark_deserialize(
             ctx,
         )?))
-    }
-}
-
-/// Trait for types that can be deserialized as SmallMap keys, at the brand `'fv`.
-/// Bridges the gap between types with `Hash` (use `Hashed::new`) and
-/// starlark value types (use `get_hashed()`).
-pub trait SmallMapKeyDeserialize<'fv>: StarlarkDeserialize<'fv> + Eq + Sized {
-    /// Deserialize `Self` and compute its `Hashed` representation.
-    fn starlark_deserialize_hashed(
-        ctx: &mut dyn StarlarkDeserializeContext<'_, 'fv>,
-    ) -> crate::Result<Hashed<Self>>;
-}
-
-/// Impl for types with `Hash` — hash is computed via the standard `Hash` trait.
-macro_rules! impl_small_map_key_hash {
-    ($($ty:ty),* $(,)?) => {
-        $(
-            impl<'fv> SmallMapKeyDeserialize<'fv> for $ty {
-                fn starlark_deserialize_hashed(
-                    ctx: &mut dyn StarlarkDeserializeContext<'_, 'fv>,
-                ) -> crate::Result<Hashed<Self>> {
-                    let k = Self::starlark_deserialize(ctx)?;
-                    Ok(Hashed::new(k))
-                }
-            }
-        )*
-    };
-}
-
-impl_small_map_key_hash!(String, bool, u8, u16, u32, u64, usize, i8, i16, i32, i64);
-
-impl<'fv, T> SmallMapKeyDeserialize<'fv> for Arc<T>
-where
-    Arc<T>: StarlarkDeserialize<'fv> + Hash + Eq,
-{
-    fn starlark_deserialize_hashed(
-        ctx: &mut dyn StarlarkDeserializeContext<'_, 'fv>,
-    ) -> crate::Result<Hashed<Self>> {
-        let k: Self = deserialize_for_inspection(ctx)?;
-        Ok(Hashed::new(k))
-    }
-}
-
-/// `Value` has no `Hash` impl; `Value::get_hashed` hashes it. Hashing and
-/// collision equality require readable keys, not unfinished construction references.
-impl<'v> SmallMapKeyDeserialize<'v> for crate::values::Value<'v> {
-    fn starlark_deserialize_hashed(
-        ctx: &mut dyn StarlarkDeserializeContext<'_, 'v>,
-    ) -> crate::Result<Hashed<Self>> {
-        deserialize_for_inspection::<Self>(ctx)?.get_hashed()
-    }
-}
-
-/// String hash is infallible.
-impl<'v> SmallMapKeyDeserialize<'v> for StringValue<'v> {
-    fn starlark_deserialize_hashed(
-        ctx: &mut dyn StarlarkDeserializeContext<'_, 'v>,
-    ) -> crate::Result<Hashed<Self>> {
-        Ok(StringValue::starlark_deserialize(ctx)?.get_hashed())
     }
 }
 

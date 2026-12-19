@@ -217,8 +217,7 @@ fn build_where_clause(generics: &Generics, extra: &[WherePredicate]) -> TokenStr
 /// Carve-outs: `PhantomData<T>` is skipped (its impls don't depend on
 /// `T`), as are fields marked `#[starlark_pagable(skip)]`.
 ///
-/// Cases that need extra bounds (e.g. a `SmallMap<K, V>` whose `K` needs
-/// `SmallMapKeyDeserialize` for the deserialize impl) are not handled here —
+/// Cases that need extra bounds beyond the per-field ones are not handled here —
 /// use the explicit `#[starlark_pagable(bound = "...")]` escape hatch for those.
 fn compute_auto_bounds(
     input: &DeriveInput,

@@ -84,7 +84,6 @@ pub use starlark_deserialize_context::PartialDeserStats;
 pub use starlark_deserialize_context::starlark_deserialization_state_retained_bytes;
 pub use starlark_deserialize_context::starlark_partial_deser_stats;
 pub use starlark_pagable::StarlarkPagable;
-pub use starlark_pagable_impls::SmallMapKeyDeserialize;
 pub use starlark_serialize::StarlarkSerialize;
 pub use starlark_serialize::StarlarkSerializeContext;
 #[doc(hidden)]

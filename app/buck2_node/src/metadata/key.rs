@@ -17,10 +17,6 @@ use dupe::Dupe;
 use pagable::Pagable;
 use ref_cast::RefCast;
 use serde::Serialize;
-use starlark::collections::Hashed;
-use starlark::pagable::SmallMapKeyDeserialize;
-use starlark::pagable::StarlarkDeserialize;
-use starlark::pagable::StarlarkDeserializeContext;
 use starlark::values::StarlarkPagableViaPagable;
 
 #[derive(Debug, buck2_error::Error)]
@@ -53,15 +49,6 @@ pub struct MetadataKey(ArcStr);
 impl MetadataKey {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
-    }
-}
-
-impl<'fv> SmallMapKeyDeserialize<'fv> for MetadataKey {
-    fn starlark_deserialize_hashed(
-        ctx: &mut dyn StarlarkDeserializeContext<'_, 'fv>,
-    ) -> starlark::Result<Hashed<Self>> {
-        let k = Self::starlark_deserialize(ctx)?;
-        Ok(Hashed::new(k))
     }
 }
 

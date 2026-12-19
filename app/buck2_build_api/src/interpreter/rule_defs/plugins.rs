@@ -16,9 +16,6 @@ use buck2_hash::BuckMutInsertionMap;
 use buck2_interpreter::plugins::PLUGIN_KIND_FROM_VALUE;
 use derive_more::Display;
 use dupe::Dupe;
-use starlark::pagable::SmallMapKeyDeserialize;
-use starlark::pagable::StarlarkDeserialize;
-use starlark::pagable::StarlarkDeserializeContext;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -28,7 +25,6 @@ use starlark::values::StarlarkValue;
 use starlark::values::Trace;
 use starlark::values::Value;
 use starlark::values::starlark_value;
-use starlark_map::Hashed;
 
 /// Wrapper around `PluginKind` to impl `Trace` and `Freeze`
 #[derive(
@@ -52,14 +48,6 @@ struct PluginKindWrapper(
     #[starlark_pagable(pagable)]
     PluginKind,
 );
-
-impl<'fv> SmallMapKeyDeserialize<'fv> for PluginKindWrapper {
-    fn starlark_deserialize_hashed(
-        ctx: &mut dyn StarlarkDeserializeContext<'_, 'fv>,
-    ) -> starlark::Result<Hashed<Self>> {
-        Ok(Hashed::new(Self::starlark_deserialize(ctx)?))
-    }
-}
 
 impl Borrow<PluginKind> for PluginKindWrapper {
     fn borrow(&self) -> &PluginKind {

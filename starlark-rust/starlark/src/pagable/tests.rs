@@ -3575,34 +3575,50 @@ fn round_trip_owned_pagable_ser_de_impl(
     <OwnedFrozen<Value>>::pagable_deserialize(&mut de).map_err(crate::Error::new_other)
 }
 
-/// A function's module contains a dictionary keyed by that same function.
+/// A function's module contains a dictionary keyed by that same function. While the module is
+/// paged in for the function, the function is a key that is not built yet: the dictionary takes
+/// the key's stored hash and does not read the key.
 #[test]
-fn test_unfinished_function_dict_key_is_rejected() -> crate::Result<()> {
+fn test_unfinished_function_dict_key_pages_in() -> crate::Result<()> {
     use crate::environment::Module;
     use crate::eval::Evaluator;
     use crate::syntax::AstModule;
     use crate::syntax::Dialect;
+    use crate::values::dict::Dict;
+    use crate::values::types::dict::value::DictGen;
 
-    let ast = AstModule::parse(
-        "key_cycle.star",
-        "def f():\n    return 0\nd = {f: 1}\n".to_owned(),
-        &Dialect::Extended,
-    )?;
     let globals = GlobalsBuilder::new().build_named(GlobalFrozenHeapName {
         name: TEST_EVAL_HEAP_NAME,
     });
-    let module = Module::with_temp_heap(|module| {
-        Evaluator::new(&module).eval_module(ast, &globals).unwrap();
-        module.freeze_named(TestHeapName::heap_name("unfinished_function_dict_key"))
-    })?;
-    let root = module.get("f")?;
-    drop(module);
-    let error = round_trip_owned_pagable_ser_de_impl(root)
-        .expect_err("hashing an unfinished dictionary key must fail closed");
-    assert!(
-        format!("{error:#}").contains("depends on its unfinished constructor"),
-        "{error:#}"
-    );
+    // Each round trip pages out of a fresh module: a page-out binds the rows it wrote to the
+    // live values, and a second page-out of the same values into another storage would reference
+    // rows that storage never wrote.
+    let root = |name: &str| -> crate::Result<OwnedFrozen<Value<'static>>> {
+        let ast = AstModule::parse(
+            "key_cycle.star",
+            "def f():\n    return 0\nd = {f: 1}\n".to_owned(),
+            &Dialect::Extended,
+        )?;
+        let module = Module::with_temp_heap(|module| {
+            Evaluator::new(&module).eval_module(ast, &globals).unwrap();
+            module.freeze_named(TestHeapName::heap_name("unfinished_function_dict_key"))
+        })?;
+        Ok(module.get(name)?)
+    };
+    round_trip_owned_pagable_ser_de_impl(root("f")?)
+        .expect("a dict keyed by an unfinished value pages in on its stored hash");
+
+    let restored = round_trip_owned_pagable_ser_de_impl(root("d")?)?;
+    let dict = restored
+        .as_ref()
+        .value()
+        .downcast_ref::<DictGen<Dict>>()
+        .unwrap();
+    assert_eq!(dict.0.content.len(), 1);
+    let (key, _) = dict.0.content.iter().next().unwrap();
+    assert_eq!(key.get_type(), "function");
+    // A lookup hashes the key again, and finds the entry only under the hash that was stored.
+    assert_eq!(dict.0.get(*key)?.map(|v| v.unpack_i32()), Some(Some(1)));
     Ok(())
 }
 

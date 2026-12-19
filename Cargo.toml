@@ -419,7 +419,7 @@ itertools = "0.16.0"
 jiff = { version = "1.0.2", features = ["serde", "tzdb-bundle-always"] }
 libc = "0.2.191"
 linked-hash-map = { version = "0.5", features = ["serde_impl"] }
-linkme = "0.3.38"
+linkme = "0.3.40"
 lock_free_hashtable = { version = "0.2.0", path = "shed/lock_free_hashtable", features = ["allocative"] }
 lock_free_vec = { path = "shed/lock_free_vec" }
 logos = "0.16.2"

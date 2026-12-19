@@ -290,15 +290,16 @@ pub enum HeldContent {
 }
 
 /// The paths a materializer tracks, as the BlobStore takes content out of them
-/// (`BlobStore::find`).
+/// (`BlobStore::find_all`).
 #[async_trait]
 pub trait TrackedPaths: Send + Sync {
-    /// A tracked path holding a file of `digest`, held for reading until the lease drops;
+    /// Returns one entry per digest, in the order of `digests`. An entry is a tracked path
+    /// that holds a file of the digest, held for reading until the lease drops. An entry is
     /// `None` when no such path can be held without waiting.
-    async fn hold_file(
+    async fn hold_files(
         &self,
-        digest: &FileDigest,
-    ) -> buck2_error::Result<Option<(AbsNormPathBuf, ReadLease)>>;
+        digests: &[FileDigest],
+    ) -> buck2_error::Result<Vec<Option<(AbsNormPathBuf, ReadLease)>>>;
 }
 
 /// The authority on the artifact paths in buck-out: it tracks what is on disk at them, and

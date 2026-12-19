@@ -711,22 +711,41 @@ fn duplicate(error: &MaterializationError) -> MaterializationError {
 
 #[async_trait]
 impl<T: IoHandler + Allocative> TrackedPaths for DiskStateMaterializer<T> {
-    /// A read hold on a path holding the digest, which never waits.
-    async fn hold_file(
+    /// Sends the digests that the index has paths for to the processor in one request. The
+    /// processor holds a path for reading only when it can do so without waiting.
+    async fn hold_files(
         &self,
-        digest: &FileDigest,
-    ) -> buck2_error::Result<Option<(AbsNormPathBuf, ReadLease)>> {
-        // Only what the index has a path for is worth a round trip to the processor.
-        if !self.index.holds(digest) {
-            return Ok(None);
+        digests: &[FileDigest],
+    ) -> buck2_error::Result<Vec<Option<(AbsNormPathBuf, ReadLease)>>> {
+        // The processor can't hold a digest that has no path in the index, so we don't send
+        // it there.
+        let indexed: Vec<bool> = digests.iter().map(|d| self.index.holds(d)).collect();
+        let asked: Vec<FileDigest> = digests
+            .iter()
+            .zip(&indexed)
+            .filter(|(_, indexed)| **indexed)
+            .map(|(digest, _)| digest.dupe())
+            .collect();
+        let mut sources = if asked.is_empty() {
+            Vec::new()
+        } else {
+            self.sender.hold_sources(asked).await?
         }
-        let mut sources = self.sender.hold_sources(vec![digest.dupe()]).await?;
-        Ok(sources.pop().flatten().map(|(path, guard)| {
-            (
-                self.io.fs().resolve(&path),
-                ReadLease::new(Roots(vec![guard])),
-            )
-        }))
+        .into_iter();
+        Ok(indexed
+            .into_iter()
+            .map(|indexed| {
+                if !indexed {
+                    return None;
+                }
+                sources.next().flatten().map(|(path, guard)| {
+                    (
+                        self.io.fs().resolve(&path),
+                        ReadLease::new(Roots(vec![guard])),
+                    )
+                })
+            })
+            .collect())
     }
 }
 

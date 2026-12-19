@@ -127,6 +127,17 @@ impl ValueDeserSlot {
     }
 }
 
+/// What stays known of a claimed value, by the address of its payload.
+#[derive(Allocative, Clone, Copy)]
+struct ClaimedSlot {
+    /// The value's index in the heap's data. Lazy allocation order is not
+    /// necessarily that order.
+    index: u32,
+    alloc_size: NonZeroU32,
+    #[allocative(skip)]
+    vtable: &'static AValueVTable,
+}
+
 /// The size on the wire of one entry of a heap's table of value offsets.
 const OFFSET_ENTRY_BYTES: usize = 8;
 
@@ -391,6 +402,8 @@ struct InitWaiterState {
 #[derive(Allocative)]
 struct SlotFailure {
     index: usize,
+    /// The Starlark value type registered for the slot.
+    value_type: &'static str,
     cause: Arc<str>,
 }
 
@@ -436,15 +449,14 @@ pub(crate) struct HeapMetadata {
     base_pos: PagableCursor,
     /// Per-slot init state. See [`AtomicSlotState`].
     init_states: Vec<AtomicSlotState>,
-    /// Reverse map from each claimed payload address to its original recipe
-    /// index. Lazy allocation order is not necessarily recipe order.
+    /// Each claimed value, by its payload address.
     ///
     /// Populated when a slot is claimed: the mapping is a
     /// property of the arena allocation, and recording it up front means no
     /// reader can observe a payload address without also finding its index. An
     /// aborted claim therefore leaves a correct-but-unreferenced entry, which is
     /// preferable to the address resolving to nothing.
-    original_indices_by_payload: RwLock<HashMap<usize, u32>>,
+    claimed: RwLock<HashMap<usize, ClaimedSlot>>,
     /// Coordinates waiters that lost a per-slot initialization race.
     init_waiters: InitWaiters,
 }
@@ -466,6 +478,14 @@ impl HeapMetadata {
             })
         };
         read_offset_entry(de)
+    }
+
+    fn claimed_slot(&self, payload: usize) -> Option<ClaimedSlot> {
+        self.claimed
+            .read()
+            .expect("claimed slot map lock poisoned")
+            .get(&payload)
+            .copied()
     }
 }
 
@@ -501,10 +521,25 @@ impl HeapPublication<'_> {
 
     fn fail(&mut self, index: usize, cause: Arc<str>) {
         let state = &self.metadata.init_states[index];
-        if matches!(state.load(Ordering::Relaxed), SlotState::Failed) {
-            return;
-        }
-        self.waiters.failures.push(SlotFailure { index, cause });
+        let header = match state.load(Ordering::Relaxed) {
+            SlotState::Failed => return,
+            SlotState::NotStarted => None,
+            SlotState::InProgress(header)
+            | SlotState::Constructed(header)
+            | SlotState::Ready(header) => Some(header),
+        };
+        // A failed slot no longer says where its value was.
+        let value_type = header
+            .and_then(|header| {
+                let payload = StarlarkValueRawPtr::new_header_ptr(header).ptr as usize;
+                self.metadata.claimed_slot(payload)
+            })
+            .map_or("<unclaimed>", |slot| slot.vtable.type_name);
+        self.waiters.failures.push(SlotFailure {
+            index,
+            value_type,
+            cause,
+        });
         state.fail();
         self.changed = true;
     }
@@ -650,13 +685,7 @@ impl HeapDeserializationState {
     /// Size of the claimed slot whose payload starts at `payload`, if any.
     /// `try_claim` records this before writing the sentinel header.
     pub(crate) fn uninitialized_slot_size(&self, payload: *const ()) -> Option<ValueAllocSize> {
-        let metadata = self.metadata.get()?;
-        let index = *metadata
-            .original_indices_by_payload
-            .read()
-            .expect("original index map lock poisoned")
-            .get(&(payload as usize))?;
-        let slot = metadata.slots.get(index as usize)?;
+        let slot = self.metadata.get()?.claimed_slot(payload as usize)?;
         Some(ValueAllocSize::new(AlignedSize::new_bytes(
             slot.alloc_size.get() as usize,
         )))
@@ -733,7 +762,7 @@ impl HeapDeserializationState {
                 offset_table_start,
                 base_pos,
                 init_states,
-                original_indices_by_payload: RwLock::new(HashMap::new()),
+                claimed: RwLock::new(HashMap::new()),
                 init_waiters: InitWaiters::new(),
             },
             stats,
@@ -768,20 +797,14 @@ impl HeapDeserializationState {
 
     /// Return the original recipe index for a claimed payload pointer.
     pub(crate) fn original_value_index(&self, raw_ptr: usize) -> Option<u32> {
-        self.metadata
-            .get()?
-            .original_indices_by_payload
-            .read()
-            .expect("original index map lock poisoned")
-            .get(&raw_ptr)
-            .copied()
+        Some(self.metadata.get()?.claimed_slot(raw_ptr)?.index)
     }
 
     /// Walkers must not expose locally constructed values with unfinished edges.
     pub(crate) fn unreadable_slot_size(&self, payload: *const ()) -> Option<ValueAllocSize> {
-        let index = self.original_value_index(payload as usize)? as usize;
         let m = self.metadata.get()?;
-        if m.init_states[index]
+        let slot = m.claimed_slot(payload as usize)?;
+        if m.init_states[slot.index as usize]
             .load(Ordering::Acquire)
             .ready_ptr()
             .is_some()
@@ -789,7 +812,7 @@ impl HeapDeserializationState {
             return None;
         }
         Some(ValueAllocSize::new(AlignedSize::new_bytes(
-            m.slots[index].alloc_size.get() as usize,
+            slot.alloc_size.get() as usize,
         )))
     }
 
@@ -884,10 +907,17 @@ impl HeapDeserializationState {
         let header_ptr = NonNull::new(header_ptr).expect("the arena never allocates at null");
         let raw_ptr = StarlarkValueRawPtr::new_header_ptr(header_ptr.as_ptr());
         // Indexed before the header is written, for walks that meet the sentinel.
-        m.original_indices_by_payload
+        m.claimed
             .write()
-            .expect("original index map lock poisoned")
-            .insert(raw_ptr.ptr as usize, recipe_index);
+            .expect("claimed slot map lock poisoned")
+            .insert(
+                raw_ptr.ptr as usize,
+                ClaimedSlot {
+                    index: recipe_index,
+                    alloc_size: slot.alloc_size,
+                    vtable: slot.vtable,
+                },
+            );
         // SAFETY: sentinel vtable so any access before `starlark_deserialize`
         // would panic.
         unsafe {
@@ -1036,7 +1066,7 @@ impl HeapDeserializationState {
             .get()
             .expect("failed slot must have parsed metadata");
         let index = value_index as usize;
-        let cause = m
+        let (value_type, cause) = m
             .init_waiters
             .state
             .lock()
@@ -1044,13 +1074,20 @@ impl HeapDeserializationState {
             .failures
             .iter()
             .find(|failure| failure.index == index)
-            .map(|failure| failure.cause.dupe())
-            .unwrap_or_else(|| Arc::from("original deserialization error was not recorded"));
+            .map_or_else(
+                || {
+                    (
+                        "<unrecorded>",
+                        Arc::from("original deserialization error was not recorded"),
+                    )
+                },
+                |failure| (failure.value_type, failure.cause.dupe()),
+            );
 
         PagableError::PartialDeserializationFailed {
             heap_id: self.heap_id,
             value_index,
-            value_type: m.slots[index].vtable.type_name,
+            value_type,
             cause,
         }
     }

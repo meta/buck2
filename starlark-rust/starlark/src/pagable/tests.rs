@@ -2976,6 +2976,19 @@ fn page_in_heap_with_a_failed_slot() -> crate::Result<(
         failed.is_err(),
         "the second root's value fails to deserialize by construction"
     );
+
+    // The value stays failed. A later read reports its type and the first error.
+    let mut de = handle.root_deserializer(key, &data);
+    OwnedFrozen::<Value>::pagable_deserialize(&mut de).map_err(crate::Error::new_other)?;
+    let again = OwnedFrozen::<Value>::pagable_deserialize(&mut de)
+        .err()
+        .map(|e| format!("{e:#}"))
+        .expect("a failed value is not read again");
+    assert!(
+        again.contains("type `DropFieldErrorTestData`")
+            && again.contains("intentional test failure"),
+        "got: {again}"
+    );
     Ok((backing, good))
 }
 

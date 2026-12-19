@@ -142,7 +142,7 @@ private fun isJavaSdk(pkg: String): Boolean =
           pkg == prefix || pkg.startsWith("$prefix.")
         }
 
-private fun String.isSdkImport(): Boolean = isKotlinSdk(this) || isJavaSdk(this)
+internal fun String.isSdkImport(): Boolean = isKotlinSdk(this) || isJavaSdk(this)
 
 fun FullTypeQualifier.isSdkQualifier(): Boolean {
   val pkg = pkgAsString()

@@ -171,43 +171,9 @@ class KotlinClasspathDeclarations(
    */
   fun inheritedNestedNamesOf(binaryName: String): Set<String> =
       inheritedNestedNamesCache.getOrPut(binaryName) {
-        val names = mutableSetOf<String>()
-        val seen = mutableSetOf<String>()
-        val queue = ArrayDeque(listOf(binaryName))
-        while (queue.isNotEmpty()) {
-          val current = queue.removeFirst()
-          if (current == "java/lang/Object" || !seen.add(current)) continue
-          val bytes = classBytes(current) ?: continue
-          ClassReader(bytes)
-              .accept(
-                  object : ClassVisitor(Opcodes.ASM9) {
-                    override fun visit(
-                        version: Int,
-                        access: Int,
-                        name: String?,
-                        signature: String?,
-                        superName: String?,
-                        interfaces: Array<out String>?,
-                    ) {
-                      superName?.let { queue += it }
-                      interfaces?.let { queue += it }
-                    }
-
-                    // The classes directly nested in `current`, as its InnerClasses attribute
-                    // lists them (a nested class also lists its outer class: `outerName` tells).
-                    override fun visitInnerClass(
-                        name: String?,
-                        outerName: String?,
-                        innerName: String?,
-                        access: Int,
-                    ) {
-                      if (outerName == current && innerName != null) names += innerName
-                    }
-                  },
-                  ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES,
-              )
+        supertypeClosure(binaryName, skipUnreadable = false).flatMapTo(mutableSetOf()) {
+          it.nestedNames
         }
-        names
       }
 
   /** True when a class entry of the classpath lies in package [pkgPath] (`a/b`) or below it. */
@@ -217,6 +183,105 @@ class KotlinClasspathDeclarations(
       } else {
         pkgPath in packageIndex
       }
+
+  /** True when the class [binaryName] (`a/b/Outer$Inner`) has a class entry on the classpath. */
+  fun hasClass(binaryName: String): Boolean = hasClassEntry("$binaryName.class")
+
+  /**
+   * The interface bounds of every class type parameter with two or more bounds that the classpath
+   * class [binaryName] declares, or its classpath superclasses and interfaces declare,
+   * transitively, as the binary names of the bounds mapped to how many type arguments each takes
+   * (the largest one when the attributes disagree). The `Signature` attribute tells an interface
+   * bound from a class bound whether or not the bound's own class file is on the classpath. A class
+   * file that the reader cannot read adds no bounds.
+   */
+  fun multiBoundInterfaceBoundsOf(binaryName: String): Map<String, Int> =
+      multiBoundInterfaceBoundsCache.getOrPut(binaryName) {
+        val bounds = linkedMapOf<String, Int>()
+        for (header in supertypeClosure(binaryName, skipUnreadable = true)) {
+          for (parameter in header.signature?.let(::signatureTypeParameters).orEmpty()) {
+            if (parameter.boundCount < 2) continue
+            for (bound in parameter.interfaceBounds) {
+              bound.binaryName?.let { bounds.merge(it, bound.typeArguments, ::maxOf) }
+            }
+          }
+        }
+        bounds
+      }
+
+  /**
+   * The headers of the classpath class [binaryName] and of its classpath superclasses and
+   * interfaces, transitively, `java/lang/Object` excepted. A class file that the reader cannot read
+   * is skipped when [skipUnreadable] is true; otherwise the reader's error is thrown.
+   */
+  private fun supertypeClosure(binaryName: String, skipUnreadable: Boolean): List<ClassHeader> {
+    val headers = mutableListOf<ClassHeader>()
+    val seen = mutableSetOf<String>()
+    val queue = ArrayDeque(listOf(binaryName))
+    while (queue.isNotEmpty()) {
+      val current = queue.removeFirst()
+      if (current == "java/lang/Object" || !seen.add(current)) continue
+      val header =
+          try {
+            classHeader(current)
+          } catch (e: RuntimeException) {
+            if (!skipUnreadable) throw e
+            null
+          } ?: continue
+      header.superName?.let { queue += it }
+      queue += header.interfaces
+      headers += header
+    }
+    return headers
+  }
+
+  /**
+   * The header of the classpath class [binaryName], read once per class; null when no jar has the
+   * class. Throws what the class reader throws for a class file it cannot read.
+   */
+  private fun classHeader(binaryName: String): ClassHeader? {
+    if (classHeaderCache.containsKey(binaryName)) return classHeaderCache[binaryName]
+    val header = classBytes(binaryName)?.let { readClassHeader(binaryName, it) }
+    classHeaderCache[binaryName] = header
+    return header
+  }
+
+  private fun readClassHeader(binaryName: String, bytes: ByteArray): ClassHeader {
+    var superName: String? = null
+    var interfaces: List<String> = emptyList()
+    var signature: String? = null
+    val nestedNames = mutableListOf<String>()
+    ClassReader(bytes)
+        .accept(
+            object : ClassVisitor(Opcodes.ASM9) {
+              override fun visit(
+                  version: Int,
+                  access: Int,
+                  name: String?,
+                  classSignature: String?,
+                  superClass: String?,
+                  superInterfaces: Array<out String>?,
+              ) {
+                superName = superClass
+                interfaces = superInterfaces?.toList().orEmpty()
+                signature = classSignature
+              }
+
+              // The classes directly nested in the class, as its InnerClasses attribute lists them
+              // (a nested class also lists its outer class: `outerName` tells).
+              override fun visitInnerClass(
+                  name: String?,
+                  outerName: String?,
+                  innerName: String?,
+                  access: Int,
+              ) {
+                if (outerName == binaryName && innerName != null) nestedNames += innerName
+              }
+            },
+            ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES,
+        )
+    return ClassHeader(superName, interfaces, signature, nestedNames)
+  }
 
   /**
    * Maps each exact package path (`a/b`, or `""` for the default package) to the classpath jars
@@ -274,6 +339,21 @@ class KotlinClasspathDeclarations(
   }
 
   private val inheritedNestedNamesCache = mutableMapOf<String, Set<String>>()
+
+  private val multiBoundInterfaceBoundsCache = mutableMapOf<String, Map<String, Int>>()
+
+  private val classHeaderCache = mutableMapOf<String, ClassHeader?>()
+
+  /**
+   * What the supertype walks read of a classpath class file: its superclass, its interfaces, its
+   * class `Signature` attribute and the simple names of the classes nested directly in it.
+   */
+  private class ClassHeader(
+      val superName: String?,
+      val interfaces: List<String>,
+      val signature: String?,
+      val nestedNames: List<String>,
+  )
 
   private fun classBytes(binaryName: String): ByteArray? {
     val entry = "$binaryName.class"

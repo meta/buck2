@@ -18,6 +18,7 @@ import com.facebook.kotlin.compilerplugins.kosabi.common.stub.model.KStub
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util.calculateQualifierList
 import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtUserType
+import org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType
 import org.jetbrains.kotlin.psi.psiUtil.parents
 
 /** [InnerClassStubsGenerator] should be after [CtorStubsGenerator] in the generation pipeline. */
@@ -45,11 +46,11 @@ class InterfaceStubsGenerator : StubsGenerator {
     // whichever stub comes first and discards the other class-kinded bounds, which moves the
     // erasure of the parameter.
     //
-    // A nested bound cannot be retyped either way -- its enclosing stub would stay a class whose
-    // InnerClasses entry then describes an interface member, which javac rejects -- and the
-    // decision is whole-group rather than per bound: on facecast's 36-bound clause, retyping the
-    // group's OTHER tails still broke resolution of the nested bound at position 13, and dropping
-    // any one earlier retype cleared it.
+    // A group that holds a nested bound is left alone as a whole: on facecast's 36-bound clause,
+    // retyping the group's OTHER tails broke resolution of the nested bound at position 13, and
+    // dropping any one earlier retype cleared it. A nested interface stub in a class outer stub is
+    // itself sound: kotlinc and javac accept a class whose InnerClasses entry describes an
+    // interface member, and the classpath pass below makes that pair.
     val multiBoundStubs =
         context.multiBoundGroups
             .filterNot { group -> group.any { nested(context, candidatesFor(it), it) } }
@@ -67,6 +68,138 @@ class InterfaceStubsGenerator : StubsGenerator {
       if (iType in context.ambiguousInterfaceTypes && calledStubs.any { it === stub }) continue
       stub.type = KStub.Type.INTERFACE
     }
+
+    // A type parameter erases to its first bound unless a bound is a class, which JVMS 4.7.9.1
+    // writes first. A bound of a classpath supertype's type parameter that is off the reduced
+    // classpath is a stub, born a class, or no class at all, which kotlinc takes for a class too:
+    // the parameter then erases to it, and the module's bridges and overrides get descriptors the
+    // class compiled against the real bound does not have. The supertype's `Signature` attribute
+    // names each such bound as an interface bound, so its stub is made an interface, and created
+    // when nothing created it. A nested bound's outer stub stays a class. A stub the module
+    // constructs keeps its class shape.
+    //
+    // The pass trusts the attribute. A dependency's source-only ABI lists a class bound in an
+    // interface slot only when that dependency fails its own build under the
+    // `KOSABI/class-bound-not-first` rule, so no dependency that builds carries one.
+    val declared = context.declaredTypes.mapTo(hashSetOf()) { it.segments }
+    for ((binaryName, typeArguments) in
+        classpathMultiBoundInterfaceBounds(context, ::candidatesFor)) {
+      val stub = interfaceBoundStub(context, declared, binaryName, typeArguments) ?: continue
+      if (stub.type == KStub.Type.INTERFACE || stub.ctor != null) continue
+      // Redundant with the `ctor` check, which `CtorStubsGenerator` sets for every supertype
+      // call.
+      if (calledStubs.any { it === stub }) continue
+      stub.type = KStub.Type.INTERFACE
+    }
+  }
+
+  /**
+   * The interface bounds of the type parameters with two or more bounds that the classpath
+   * supertypes of the module's classes and objects declare or inherit from their classpath
+   * supertypes, as binary names mapped to their type argument counts (the largest one when the
+   * attributes disagree), for the bounds whose class is off the reduced classpath.
+   */
+  private fun classpathMultiBoundInterfaceBounds(
+      context: GenerationContext,
+      candidatesFor: (KtUserType) -> List<FullTypeQualifier>,
+  ): Map<String, Int> {
+    val declarations = context.kotlinClasspathDeclarations
+    val bounds = linkedMapOf<String, Int>()
+    val supertypes =
+        context.projectFiles
+            .flatMap { it.collectDescendantsOfType<KtClassOrObject>() }
+            .flatMap { it.superTypeListEntries }
+            .mapNotNull { it.typeAsUserType }
+    for (supertype in supertypes) {
+      for (binaryName in classpathBinaryNames(context, candidatesFor(supertype), supertype)) {
+        for ((bound, typeArguments) in declarations.multiBoundInterfaceBoundsOf(binaryName)) {
+          if (!declarations.hasClass(bound)) bounds.merge(bound, typeArguments, ::maxOf)
+        }
+      }
+    }
+    return bounds
+  }
+
+  /** The binary names of the classpath classes that the supertype entry [type] can name. */
+  private fun classpathBinaryNames(
+      context: GenerationContext,
+      candidates: Collection<FullTypeQualifier>,
+      type: KtUserType,
+  ): Set<String> {
+    val qualifierList = type.calculateQualifierList()
+    val imp = context.resolveImportedType(candidates, qualifierList.first(), type.containingKtFile)
+    val qualifiedNames =
+        if (imp != null) {
+          listOf(imp.segments + qualifierList.drop(1))
+        } else {
+          listOf(qualifierList, context.packageSegmentsOf(type.containingKtFile) + qualifierList)
+        }
+    return qualifiedNames.flatMapTo(linkedSetOf()) {
+      context.kotlinClasspathDeclarations.binaryNamesOfOneName(it.joinToString("."))
+    }
+  }
+
+  /**
+   * The stub of the class [binaryName] (`a/b/Outer$Inner`), which is off the reduced classpath:
+   * created with [typeArguments] type parameters when nothing created it, together with the outer
+   * stubs it lacks, as classes. Null for a class of the default package, for one that the module
+   * declares or whose outer class it declares (segments in [declared]), for a class nested in a
+   * lower-case outer or in a package whose last segment is capitalised, and when an outer class is
+   * on the classpath, which a stub would shadow.
+   */
+  private fun interfaceBoundStub(
+      context: GenerationContext,
+      declared: Set<List<String>>,
+      binaryName: String,
+      typeArguments: Int,
+  ): KStub? {
+    val pkgSegments = binaryName.substringBeforeLast('/', "").split('/')
+    val names = binaryName.substringAfterLast('/').split('$')
+    if ((pkgSegments + names).any { it.isEmpty() }) return null
+    val pkg = pkgSegments.joinToString(".")
+    // Like the other generators, write no stubs for the Kotlin and Java SDKs.
+    if (pkg.isSdkImport()) return null
+    // The renderer nests a stub in its outer only when the outer starts with an upper-case
+    // letter or is a proven nested class, which this pass does not mark: it would write a bound
+    // nested in a lower-case outer under another name. A bound in a package whose last segment
+    // is capitalised is skipped as well, although the renderer names it right: that skip only
+    // misses a stub.
+    if (
+        names.dropLast(1).any { !it.first().isUpperCase() } ||
+            pkgSegments.last().first().isUpperCase()
+    ) {
+      return null
+    }
+    if ((1..names.size).any { depth -> pkgSegments + names.take(depth) in declared }) return null
+    val pkgPath = pkgSegments.joinToString("/")
+    val outerOnClasspath =
+        (1 until names.size).any { depth ->
+          context.kotlinClasspathDeclarations.hasClass(
+              "$pkgPath/" + names.take(depth).joinToString("$"),
+          )
+        }
+    if (outerOnClasspath) return null
+    var stub =
+        context.stubsContainer.find(pkg, names.first())
+            ?: KStub(pkg, names.first()).also { context.stubsContainer.add(it) }
+    var owner = names.first()
+    for (inner in names.drop(1)) {
+      val outer = stub
+      stub =
+          outer.innerStubs.find { it.name == inner }
+              ?: KStub("$pkg.$owner", inner).also { outer.innerStubs += it }
+      owner = "$owner.$inner"
+    }
+    if (stub.genericTypes == 0) stub.genericTypes = typeArguments
+    Logger.log(
+        """
+        |  [Classpath interface bound]
+        |    - name: $pkg:${names.joinToString(".")}
+        |    - typeArguments: $typeArguments
+      """
+            .trimMargin(),
+    )
+    return stub
   }
 
   private fun stubOf(
@@ -201,8 +334,7 @@ class InterfaceStubsGenerator : StubsGenerator {
     }
   }
 
-  // Retyping a nested stub would leave its enclosing stub a class whose InnerClasses entry
-  // describes an interface member, and javac rejects that pair while completing the outer.
+  // Whether [type] names a nested type: the multi-bound pass leaves a group that holds one alone.
   private fun nested(
       context: GenerationContext,
       candidates: Collection<FullTypeQualifier>,

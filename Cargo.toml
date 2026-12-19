@@ -336,7 +336,7 @@ buck2_worker_proto = { path = "app/buck2_worker_proto" }
 buck2_wrapper_common = { path = "app/buck2_wrapper_common" }
 bumpalo = { version = "3.20.4", features = ["allocator_api", "collections"] }
 bytes = { version = "1.12.2", features = ["serde"] }
-bytesize = "2.7.0"
+bytesize = "2.9.0"
 clap = { version = "4.6.10", features = ["derive", "env", "string", "unicode", "wrap_help"] }
 clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 cmp_any = { version = "0.8.1", path = "gazebo/cmp_any" }

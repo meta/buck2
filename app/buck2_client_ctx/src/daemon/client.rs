@@ -30,6 +30,7 @@ use buck2_fs::fs_util;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::file_name::FileName;
 use buck2_wrapper_common::BUCKD_LIFECYCLE;
+use buck2_wrapper_common::DAEMONLESS_LOCK;
 use futures::Stream;
 use futures::StreamExt;
 use futures::TryStreamExt;
@@ -182,6 +183,11 @@ impl BuckdLifecycleLock {
                 seen_lifecycle = true;
                 continue;
             }
+            if p.file_name() == DAEMONLESS_LOCK {
+                // A running `--no-buckd` client flocks this file; it needs to survive for the
+                // next daemon-less invocation.
+                continue;
+            }
             if keep_prev {
                 if p.file_name() != Self::BUCKD_PREV_DIR {
                     let file_name = p.file_name();
@@ -210,6 +216,41 @@ impl Drop for BuckdLifecycleLock {
         self.lock_file
             .unlock()
             .expect("Unexpected failure to unlock buckd.lifecycle file.")
+    }
+}
+
+/// Lock for serializing `--no-buckd` invocations.
+///
+/// Without locking, a second invocation would kill whatever daemon `buckd.info` records, which is
+/// the first invocation's in-process daemon. Avoid that by taking an exclusive flock on the daemon
+/// dir, which the caller keeps for the rest of the client process's life: the kernel releases it
+/// when the process exits, crashes, or execs the target in `buck2 run`, i.e. exactly when the
+/// in-process daemon dies. On Windows `buck2 run` keeps the client+daemon alive while the target
+/// runs, so there the slot stays owned by the first invocation.
+///
+/// There is no deadline: a daemon-less build legitimately runs for hours. The wait polls, so that
+/// dropping it, e.g. on Ctrl-C, ends it: a thread blocked in `flock()` cannot be cancelled.
+pub async fn acquire_daemonless_slot(daemon_dir: &DaemonDir) -> buck2_error::Result<File> {
+    create_dir_all(&daemon_dir.path)?;
+    let file = File::create(daemon_dir.path.as_path().join(DAEMONLESS_LOCK))?;
+    let mut delay = Duration::from_millis(5);
+    let mut announced = false;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).buck_error_context("Locking the daemon-less slot");
+            }
+        }
+        if !announced {
+            crate::eprintln!(
+                "Another `--no-buckd` command owns this isolation dir; waiting for it to finish..."
+            )?;
+            announced = true;
+        }
+        tokio::time::sleep(delay).await;
+        delay = std::cmp::min(delay * 2, Duration::from_millis(100));
     }
 }
 

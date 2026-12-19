@@ -15,11 +15,6 @@
 //! round trip. A hit is a candidate until the processor holds the path for reading, where the
 //! tree has the last word.
 
-#[cfg(test)]
-use std::sync::atomic::AtomicU64;
-#[cfg(test)]
-use std::sync::atomic::Ordering;
-
 use allocative::Allocative;
 use buck2_common::file_ops::metadata::FileDigest;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
@@ -34,10 +29,6 @@ use crate::materializers::v2::tree::TreeChange;
 pub(crate) struct DigestIndex {
     /// The paths holding each digest, most recently tracked last.
     files: BuckDashMap<FileDigest, Vec<ProjectRelativePathBuf>>,
-    /// How many paths `find_holder` has offered.
-    #[cfg(test)]
-    #[allocative(skip)]
-    offered: AtomicU64,
 }
 
 impl DigestIndex {
@@ -73,23 +64,11 @@ impl DigestIndex {
         });
     }
 
-    /// Offers `take` the tracked paths holding a file of `digest`, as of now, until it takes
-    /// one. `take` runs with those paths locked, so it must not use the index.
-    pub(crate) fn find_holder<R>(
-        &self,
-        digest: &FileDigest,
-        mut take: impl FnMut(&ProjectRelativePath) -> Option<R>,
-    ) -> Option<R> {
-        self.files.get(digest)?.iter().find_map(|path| {
-            #[cfg(test)]
-            self.offered.fetch_add(1, Ordering::Relaxed);
-            take(path)
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn offered(&self) -> u64 {
-        self.offered.load(Ordering::Relaxed)
+    /// The tracked paths holding a file of `digest`, as of now.
+    pub(crate) fn holders(&self, digest: &FileDigest) -> Vec<ProjectRelativePathBuf> {
+        self.files
+            .get(digest)
+            .map_or_else(Vec::new, |paths| paths.clone())
     }
 
     /// Whether any tracked path holds a file of `digest`, as of now.

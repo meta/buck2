@@ -140,6 +140,16 @@ prelude.python_test(
 )
 
 prelude.python_test(
+    name = "test_compile_and_package",
+    srcs = [
+        "compile_and_package.py",
+        "tests/test_compile_and_package.py",
+        "utils.py",
+    ],
+    base_module = "",
+)
+
+prelude.python_test(
     name = "test_extract_proguard_rules",
     srcs = [
         "extract_proguard_rules.py",

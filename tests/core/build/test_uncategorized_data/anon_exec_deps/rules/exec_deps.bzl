@@ -54,6 +54,27 @@ exec_dep_good = rule(
     },
 )
 
+def _exec_dep_sub_target_impl(ctx: AnalysisContext) -> Promise:
+    def f(providers):
+        res = providers[MirrorInfo].info
+        _assert_eq(res.exec_dep.label.configured_target().name, "remote_only")
+        _assert_eq(res.exec_dep.label.sub_target, ["sub"])
+        return [DefaultInfo()]
+
+    return ctx.actions.anon_target(
+        _mirror_exec_dep,
+        {
+            "exec_dep": ctx.attrs.dep[ExecDepInfo].info.sub_target("sub"),
+        },
+    ).promise.map(f)
+
+exec_dep_sub_target = rule(
+    impl = _exec_dep_sub_target_impl,
+    attrs = {
+        "dep": attrs.dep(),
+    },
+)
+
 def _exec_dep_bad_impl(ctx: AnalysisContext) -> Promise:
     def f(providers):
         res = providers[MirrorInfo].info

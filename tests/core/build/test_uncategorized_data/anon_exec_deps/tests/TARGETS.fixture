@@ -1,4 +1,4 @@
-load("//rules:exec_deps.bzl", "exec_dep_bad", "exec_dep_good", "exec_dep_rejects_dep", "passthrough")
+load("//rules:exec_deps.bzl", "exec_dep_bad", "exec_dep_good", "exec_dep_rejects_dep", "exec_dep_sub_target", "passthrough")
 load("//rules:rules.bzl", "command")
 
 command(
@@ -25,6 +25,13 @@ passthrough(
 
 exec_dep_good(
     name = "exec_dep_good",
+    default_target_platform = "//platforms:target",
+    exec_compatible_with = ["//platforms:remote_only"],
+    dep = ":passthrough_remote",
+)
+
+exec_dep_sub_target(
+    name = "exec_dep_sub_target",
     default_target_platform = "//platforms:target",
     exec_compatible_with = ["//platforms:remote_only"],
     dep = ":passthrough_remote",

@@ -102,7 +102,13 @@ config_setting = rule(
 )
 
 def _command(ctx):
-    return [DefaultInfo(default_output = ctx.attrs.command), RunInfo(args = cmd_args(ctx.attrs.command))]
+    return [
+        DefaultInfo(
+            default_output = ctx.attrs.command,
+            sub_targets = {"sub": [DefaultInfo(default_output = ctx.attrs.command)]},
+        ),
+        RunInfo(args = cmd_args(ctx.attrs.command)),
+    ]
 
 command = rule(
     impl = _command,

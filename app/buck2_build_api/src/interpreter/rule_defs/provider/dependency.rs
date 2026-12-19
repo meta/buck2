@@ -213,7 +213,12 @@ impl<'v> StarlarkValue<'v> for Dependency<'v> {
             lbl.target().dupe(),
             lbl.name().push(ProviderName::new(subtarget.to_owned())?),
         );
-        Ok(heap.alloc(Dependency::new(heap, lbl, providers, None)))
+        Ok(heap.alloc(Dependency::new(
+            heap,
+            lbl,
+            providers,
+            this.execution_platform(),
+        )))
     }
 
     /// Gets a specific provider from this dependency by provider type. Returns None if the

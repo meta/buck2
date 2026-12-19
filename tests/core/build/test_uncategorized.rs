@@ -90,6 +90,9 @@ async fn test_anon_target_exec_deps(buck: &Buck) -> anyhow::Result<()> {
     buck.build(&["//tests:exec_dep_good", "--remote-only"])
         .await?;
 
+    buck.build(&["//tests:exec_dep_sub_target", "--remote-only"])
+        .await?;
+
     buck.build(&["//tests:exec_dep_bad", "--local-only"])
         .await
         .expect_failure()

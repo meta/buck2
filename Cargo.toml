@@ -523,7 +523,7 @@ sync_wrapper = "1.0.3"
 sys-info = "0.9.1"
 sysinfo = { version = "0.40.5", features = ["system"], default-features = false }
 take_mut = "0.2"
-tar = "0.4.46"
+tar = "0.4.47"
 tempfile = "3.27.0"
 termcolor = "1.0"
 termimad = "0.35.5"

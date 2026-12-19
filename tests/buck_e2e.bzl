@@ -38,6 +38,7 @@ def buck_e2e_test(
     cfg_modifiers = None,
     ci_srcs = [],
     ci_deps = [],
+    ci_hint_reason = None,
     compatible_with = None,
     heavyweight_threads = "",
     remote_execution = None,
@@ -56,6 +57,8 @@ def buck_e2e_test(
     meta_only:
         Whether all of the target's tests need Meta's infrastructure or repository. Open source
         does not get the target. For some of a target's tests, see `BuckTest::meta_only`.
+    ci_hint_reason:
+        The `reason` of the `ci_hint` created when `ci_srcs` or `ci_deps` is set.
     """
     srcs = srcs or []
     is_rust = _is_rust_test(name, srcs)
@@ -240,7 +243,7 @@ def buck_e2e_test(
         ci_hint(
             ci_srcs = ci_srcs,
             ci_deps = ci_deps,
-            reason = "Non isolated buck2 e2e tests depend heavily on macros",
+            reason = ci_hint_reason or "Non isolated buck2 e2e tests depend heavily on macros",
             target = name,
             compatible_with = compatible_with,
             # This matches the actual test binary (via _convert_binary in
@@ -306,6 +309,7 @@ def buck2_e2e_test(
     require_nano_prelude = None,
     ci_srcs = [],
     ci_deps = [],
+    ci_hint_reason = None,
     compatible_with = None,
     heavyweight_threads = "4",
     remote_execution = None,
@@ -342,10 +346,13 @@ def buck2_e2e_test(
         Whether the test needs Meta's infrastructure or repository; see `buck_e2e_test`.
     typing_validation:
         Passed to `python_unittest`; ignored for Rust tests.
+    ci_hint_reason:
+        See `buck_e2e_test`.
     """
     kwargs = {
         "base_module": base_module,
         "ci_deps": ci_deps,
+        "ci_hint_reason": ci_hint_reason,
         "ci_srcs": ci_srcs,
         "compatible_with": compatible_with,
         "contacts": contacts,

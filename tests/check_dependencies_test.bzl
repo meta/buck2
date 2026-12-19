@@ -7,6 +7,7 @@
 # above-listed licenses.
 
 load("@fbcode//buck2/tests:buck_e2e.bzl", "buck2_e2e_test")
+# @oss-disable[end= ]: load("@fbcode//buck2/tests:check_dependencies_legacy_ci_hints.fb.bzl", "legacy_explicit_ci_hints")
 load("@fbcode_macros//build_defs:native_rules.bzl", "buck_genrule")
 load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
 load("@fbsource//tools/build_defs/windows:powershell.bzl", "powershell_cmd_exe")
@@ -15,10 +16,45 @@ load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
 # This is meant to be Open-source friendly. In our e2e tests, we invoke a variant from
 # tools/build_defs/check_dependencies_test.bzl that passes additional arguments for meta specific allowlist.
 
+legacy_explicit_ci_hints = {} # @oss-enable
+
+def _has_legacy_explicit_ci_hint(name):
+    package = native.get_cell_name() + "//" + native.package_name()
+    for pattern in legacy_explicit_ci_hints.get(package, []):
+        if pattern.startswith("*"):
+            if name.endswith(pattern[1:]):
+                return True
+        elif pattern.endswith("*"):
+            if name.startswith(pattern[:-1]):
+                return True
+        elif name == pattern:
+            return True
+    return False
+
+def _cell_qualified(target):
+    """`ci_deps` takes `:name` or `cell//path:name`, so `@//`, `@cell//`, `//`, and `path:name` are rewritten."""
+    target = target.removeprefix("@")
+    if target.startswith(":") or (not target.startswith("//") and "//" in target):
+        return target
+    return native.get_cell_name() + "//" + target.removeprefix("//")
+
 def _check_dependencies_test(name, target, contacts, env, labels: list[str], deps, compatible_with = None, **kwargs):
     # The test module's name comes from `base_module`; leaving it to the calling
     # package lets it collide with a stdlib module (e.g. a package named `cmd`).
     kwargs.setdefault("base_module", "buck2.tests.e2e_util")
+    requested_ci_deps = kwargs.pop("ci_deps", None) or []
+    ci_srcs = kwargs.pop("ci_srcs", None) or []
+    ci_deps = []
+    if _has_legacy_explicit_ci_hint(name):
+        # The package declares this test's hint itself, and Buck would reject
+        # the generated target as a duplicate.
+        ci_srcs = []
+    else:
+        for t in requested_ci_deps + [target]:
+            q = _cell_qualified(t)
+            if q not in ci_deps:
+                ci_deps.append(q)
+    ci_hint_reason = kwargs.pop("ci_hint_reason", None) or "The test checks the dependency graph of the targets in `ci_deps`."
     buck2_e2e_test(
         contacts = contacts,
         name = name,
@@ -30,15 +66,13 @@ def _check_dependencies_test(name, target, contacts, env, labels: list[str], dep
         test_with_deployed_buck2 = True,
         skip_deployed_buck2_version_dep = True,
         use_buck_api = False,
-        # In order for target determinator to trigger this test when the `target` specified has changed, we need to introduce a dep on `target`.
-        # However, we cannot introduce a configured dep, because the `target` may not be compatible with platform of dependencies test.
-        # This adds a dep on `target` in a select arm that is never satisfied. This will work for TD because TD only looks at deps on unconfigured
-        # target graph.
-        deps = (deps or [])
-        + select({
-            "DEFAULT": [],
-            "ovr_config//:none": [target],
-        }),
+        # Declare the audited target via `ci_deps` (which emits a `ci_hint`) rather than a
+        # never-matching `select` dep, so configured target filtering keeps the test when the
+        # audited target changes without configuring it for the test's platform.
+        deps = list(deps) if type(deps) == "list" else deps,
+        ci_deps = ci_deps,
+        ci_srcs = ci_srcs,
+        ci_hint_reason = ci_hint_reason,
         compatible_with = compatible_with,
         **kwargs,
     )
@@ -204,6 +238,7 @@ def audit_dependents_test(name, target, contacts, source_target, allowlist_patte
         },
         labels = ["audit_dependents_test"],
         deps = deps,
+        ci_deps = (kwargs.pop("ci_deps", None) or []) + [source_target],
         **kwargs,
     )
 

@@ -551,7 +551,7 @@ tower-layer = "0.3.3"
 tower-lsp-server = "0.22.1"
 tower-service = "0.3.3"
 tracing = { version = "0.1.45", features = ["attributes", "valuable"] }
-tracing-subscriber = { version = "0.3.23", features = ["chrono", "env-filter", "json", "local-time", "parking_lot", "registry"] }
+tracing-subscriber = { version = "0.3.24", features = ["chrono", "env-filter", "json", "local-time", "parking_lot", "registry"] }
 triomphe = { version = "0.1.17", features = ["arc-swap"] }
 twox-hash = "2.1.5"
 uuid = { version = "1.29.3", features = ["rng-getrandom", "serde", "v4", "v5", "v6", "v7", "v8"] }

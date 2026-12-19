@@ -115,6 +115,14 @@ impl<T> ArcLoader<T> {
 }
 
 impl<T, M> PendingValue<T, M> {
+    /// Whether the value to load was handed over by [`DeferredValue::adopt`], so that
+    /// loading it reads no storage. False while another thread is loading.
+    fn is_adopted(&self) -> bool {
+        self.load
+            .try_lock()
+            .is_some_and(|loader| matches!(*loader, Some(Loader::Adopted(_))))
+    }
+
     fn load(&self) -> crate::Result<T> {
         let mut loader = self.load.lock();
         let value = match loader
@@ -247,6 +255,11 @@ impl<T, M> DeferredValue<T, M> {
             DeferredValueState::Pending(pending) => match pending.value.get() {
                 Some(value) => Ok(value),
                 None => {
+                    // Nothing to wait for, so no need to tell the runtime that this
+                    // thread will block.
+                    if pending.is_adopted() {
+                        return Ok(pending.value.get_or_try_init(|| pending.load())?);
+                    }
                     if holding_cell() {
                         return Err(ReadRefused(
                             "Cold deferred field read while this thread is restoring another value; refused because it could deadlock",
@@ -661,6 +674,17 @@ mod tests {
         assert!(value.read().is_err());
         assert!(!value.is_resolved());
         assert_eq!(*DeferredValue::<_>::new(17).read()?, 17);
+        Ok(())
+    }
+
+    #[cfg(any(not(miri), target_os = "linux"))]
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn single_thread_runtime_reads_an_adopted_value() -> crate::Result<()> {
+        // Such a read loads nothing, so it does not ask the runtime for a thread to block.
+        let value = DeferredValue::pending(|| Ok(1));
+        value.adopt(2);
+        assert_eq!(*value.read()?, 2);
         Ok(())
     }
 

@@ -100,10 +100,12 @@ async fn test_anon_target_exec_deps(buck: &Buck) -> anyhow::Result<()> {
             "Exec deps and the current anon target must have the same execution platform resolution",
         );
 
-    buck.build(&["//tests:exec_dep_rejects_dep"])
+    let failure = buck
+        .build(&["//tests:exec_dep_rejects_dep"])
         .await
-        .expect_failure()
-        .assert_stderr_matches("exec dep is missing the execution platform resolution");
+        .expect_failure();
+    failure.assert_exit_code(ExitCode::UserError);
+    failure.assert_stderr_matches("Expected an execution dependency");
     Ok(())
 }
 

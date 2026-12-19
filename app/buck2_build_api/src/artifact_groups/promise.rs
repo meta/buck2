@@ -26,41 +26,51 @@ use starlark::codemap::FileSpan;
 use starlark::values::Trace;
 
 #[derive(Debug, buck2_error::Error)]
-#[buck2(tag = Input)]
 pub enum PromiseArtifactResolveError {
     #[error("Resolved promise of the artifact promise was not an artifact (was `{0}`)")]
+    #[buck2(tag = Input)]
     NotAnArtifact(String),
     #[error("Artifact promise {1} {} wasn't resolved", maybe_declared_at(_0))]
+    #[buck2(tag = Input)]
     PromiseNotResolved(Option<FileSpan>, String),
     #[error("Artifact promise was resolved multiple times")]
+    #[buck2(tag = Input)]
     AlreadyResolved,
     #[error(
         "Artifact promise is not yet resolved, this indicates it was used as an artifact during the analysis where it was declared"
     )]
+    #[buck2(tag = Input)]
     PromiseNotYetResolved,
     #[error("Artifact promise resolved to artifact with associated artifacts, this isn't allowed")]
+    #[buck2(tag = Input)]
     HasAssociatedArtifacts,
     #[error(
         "Artifact promise resolved to a source artifact, this isn't allowed: an artifact promise must resolve to a build artifact"
     )]
+    #[buck2(tag = Input)]
     SourceArtifact,
     #[error(
         "assert_short_path() was called with `short_path = {0}`, but it did not match the artifact's actual short path: `{1}`"
     )]
+    #[buck2(tag = Input)]
     ShortPathMismatch(ForwardRelativePathBuf, String),
     #[error("Internal error: analysis result did not contain promise with ID ({0})")]
+    #[buck2(tag = InternalError)]
     NotFoundInAnalysis(PromiseArtifactId),
     #[error(
         "Internal error: promise artifact (id: {0}) owner is ({1}), which is not an anon target"
     )]
+    #[buck2(tag = InternalError)]
     OwnerIsNotAnonTarget(PromiseArtifactId, BaseDeferredKey),
     #[error(
         "Artifact promise resolved to artifact that uses content based paths. Call `actions.assert_has_content_based_path` on the promised artifact to assert that.\n  Promise ID: {0}\n  Artifact: {1}"
     )]
+    #[buck2(tag = Input)]
     UsesContentBasedPath(PromiseArtifactId, String),
     #[error(
         "Artifact promise resolved to artifact that does not use content based paths. Remove the `actions.assert_has_content_based_path` on the promised artifact.\n  Promise ID: {0}\n  Artifact: {1}"
     )]
+    #[buck2(tag = Input)]
     DoesNotUseContentBasedPath(PromiseArtifactId, String),
 }
 
@@ -285,5 +295,36 @@ impl fmt::Display for PromiseArtifactAttr {
         }
         write!(f, ">")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use buck2_core::configuration::data::ConfigurationData;
+    use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
+    use buck2_error::ErrorTag;
+
+    use super::*;
+
+    #[test]
+    fn promise_lookup_failures_are_internal() {
+        let owner = BaseDeferredKey::TargetLabel(ConfiguredTargetLabel::testing_parse(
+            "cell//pkg:t",
+            ConfigurationData::testing_new(),
+        ));
+        let id = PromiseArtifactId::new(owner.clone(), 0);
+        for error in [
+            PromiseArtifactResolveError::NotFoundInAnalysis(id.clone()),
+            PromiseArtifactResolveError::OwnerIsNotAnonTarget(id, owner),
+        ] {
+            assert_eq!(
+                buck2_error::Error::from(error).tags(),
+                [ErrorTag::InternalError]
+            );
+        }
+        assert_eq!(
+            buck2_error::Error::from(PromiseArtifactResolveError::SourceArtifact).tags(),
+            [ErrorTag::Input]
+        );
     }
 }

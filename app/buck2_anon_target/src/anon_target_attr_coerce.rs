@@ -280,8 +280,10 @@ pub(crate) enum AnonTargetCoercionError {
     )]
     #[buck2(tag = Input)]
     ArgToolPlatformMismatch(String, String, String),
-    #[error("Internal error: exec dep is missing the execution platform resolution")]
-    #[buck2(tag = Tier0)]
+    #[error(
+        "Expected an execution dependency for the anonymous target, but this dependency has no execution platform. Only a dependency that comes from an `attrs.exec_dep()` attribute has one"
+    )]
+    #[buck2(tag = Input)]
     ExecDepMissingExecPlatformResolution,
     #[error(
         "Exec deps and the current anon target must have the same execution platform resolution. Exec dep's execution platform: ({0}), anon target's execution platform: ({1})"

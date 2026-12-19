@@ -101,30 +101,15 @@ pub(crate) fn deserialize_for_inspection<'fv, T: StarlarkDeserialize<'fv>>(
     T::starlark_deserialize(ctx)
 }
 
-/// Per-slot metadata for partial-deser. Immutable after `deserialize_metadata`.
-#[derive(Allocative)]
-pub(crate) struct ValueDeserSlot {
+/// What allocating a value takes, read from the heap's data when the value
+/// is claimed.
+struct ValueDeserSlot {
     /// This value's vtable, used for deserialization dispatch.
-    #[allocative(skip)]
     vtable: &'static AValueVTable,
     /// Which bump (drop or non-drop) this value lives in.
     bump_kind: BumpKind,
     /// Size in bytes to allocate for this value's header + payload.
     alloc_size: NonZeroU32,
-}
-
-impl ValueDeserSlot {
-    pub(crate) fn new(
-        vtable: &'static AValueVTable,
-        bump_kind: BumpKind,
-        alloc_size: NonZeroU32,
-    ) -> Self {
-        Self {
-            vtable,
-            bump_kind,
-            alloc_size,
-        }
-    }
 }
 
 /// What stays known of a claimed value, by the address of its payload.
@@ -440,11 +425,15 @@ enum WaitFor {
 /// `try_claim`.
 #[derive(Allocative)]
 pub(crate) struct HeapMetadata {
-    /// All values in this heap.
-    slots: Vec<ValueDeserSlot>,
+    /// The values before this index live in the drop bump.
+    drop_value_count: usize,
     /// Where the table of value offsets starts in the heap's data. A claim
     /// reads its value's entry from there.
     offset_table_start: PagableCursor,
+    /// Where each value's type and size start in the heap's data, as a byte
+    /// offset from `offset_table_start`. They follow the offset table in value
+    /// order and their width varies, so a claim needs this to find its value's.
+    slot_positions: Box<[u32]>,
     /// Absolute cursor position of value data start (base for relative offsets).
     base_pos: PagableCursor,
     /// Per-slot init state. See [`AtomicSlotState`].
@@ -478,6 +467,35 @@ impl HeapMetadata {
             })
         };
         read_offset_entry(de)
+    }
+
+    /// Reads what allocating the value at `index` takes. `de` is over this
+    /// heap's data.
+    fn read_slot(
+        &self,
+        de: &mut dyn PagableDeserializer<'_>,
+        index: usize,
+    ) -> crate::Result<ValueDeserSlot> {
+        // SAFETY: where `parse_metadata` found the value's type and size to
+        // start, in a region that holds no arcs.
+        unsafe {
+            de.seek(PagableCursor {
+                byte_pos: self.offset_table_start.byte_pos + self.slot_positions[index] as usize,
+                arc_index: self.offset_table_start.arc_index,
+            })
+        };
+        let vtable = lookup_vtable(DeserTypeId::pagable_deserialize(de)?)?;
+        let alloc_size = NonZeroU32::new(u32::pagable_deserialize(de)?)
+            .ok_or(PagableError::ZeroAllocSize { index })?;
+        Ok(ValueDeserSlot {
+            vtable,
+            bump_kind: if index < self.drop_value_count {
+                BumpKind::Drop
+            } else {
+                BumpKind::NonDrop
+            },
+            alloc_size,
+        })
     }
 
     fn claimed_slot(&self, payload: usize) -> Option<ClaimedSlot> {
@@ -693,12 +711,15 @@ impl HeapDeserializationState {
 
     /// Number of values in this heap.
     pub(crate) fn value_count(&self, storage: &PagableStorageHandle) -> crate::Result<usize> {
-        Ok(self.metadata(storage)?.slots.len())
+        Ok(self.metadata(storage)?.init_states.len())
     }
 
     /// Parse the metadata region from the recipe: `total_count`,
     /// `drop_value_count`, offset table, per-value metadata. Called
     /// once on first `metadata()`; subsequent calls hit `OnceLock`.
+    ///
+    /// Checks every value's type and size and keeps only where they are: a
+    /// claim reads its value's from the recipe.
     fn parse_metadata(
         &self,
         storage: &PagableStorageHandle,
@@ -724,20 +745,21 @@ impl HeapDeserializationState {
             last_offset = stream_offset;
         }
 
-        let mut slots: Vec<ValueDeserSlot> = Vec::with_capacity(total_count);
+        let mut slot_positions = Vec::with_capacity(total_count);
+        let mut value_alloc_bytes = 0u64;
         for i in 0..total_count {
-            let deser_type_id = DeserTypeId::pagable_deserialize(&mut *de)?;
-            let vtable = lookup_vtable(deser_type_id)?;
+            let position = de.position().byte_pos - offset_table_start.byte_pos;
+            slot_positions.push(
+                u32::try_from(position).map_err(|_| {
+                    anyhow::anyhow!("heap {:?}: metadata exceeds 4 GiB", self.heap_id)
+                })?,
+            );
+            lookup_vtable(DeserTypeId::pagable_deserialize(&mut *de)?)?;
             // A zero alloc_size is never valid (every value occupies at least its
             // header), so a zero here means a corrupt page-out stream.
             let alloc_size = NonZeroU32::new(u32::pagable_deserialize(&mut *de)?)
                 .ok_or(PagableError::ZeroAllocSize { index: i })?;
-            let bump_kind = if i < drop_value_count {
-                BumpKind::Drop
-            } else {
-                BumpKind::NonDrop
-            };
-            slots.push(ValueDeserSlot::new(vtable, bump_kind, alloc_size));
+            value_alloc_bytes += alloc_size.get() as u64;
         }
         // base_pos is the cursor right after per-value metadata — i.e. now.
         let base_pos = de.position();
@@ -747,8 +769,7 @@ impl HeapDeserializationState {
         let stats = partial_deser_stats::enabled().then(|| partial_deser_stats::MetadataStats {
             retained_blob_bytes: recipe_retained_data_len(&*header.recipe),
             values: total_count as u64,
-            // Walks every slot, so it is behind the same branch.
-            value_alloc_bytes: slots.iter().map(|s| s.alloc_size.get() as u64).sum(),
+            value_alloc_bytes,
             // `saturating_sub`: these come off the stream, and a diagnostic
             // must not panic on a malformed table.
             value_serialized_bytes: last_offset.saturating_sub(first_offset) as u64,
@@ -758,8 +779,9 @@ impl HeapDeserializationState {
             .collect();
         Ok((
             HeapMetadata {
-                slots,
+                drop_value_count,
                 offset_table_start,
+                slot_positions: slot_positions.into_boxed_slice(),
                 base_pos,
                 init_states,
                 claimed: RwLock::new(HashMap::new()),
@@ -873,9 +895,11 @@ impl HeapDeserializationState {
         }
 
         // Read before taking the claim lock. A claim that loses the race below
-        // has read it for nothing.
-        let (stream_offset, arc_offset) =
-            m.read_value_offsets(&mut *self.header()?.recipe.open(storage), index)?;
+        // has read them for nothing.
+        let mut de = self.header()?.recipe.open(storage);
+        let (stream_offset, arc_offset) = m.read_value_offsets(&mut *de, index)?;
+        let slot = m.read_slot(&mut *de, index)?;
+        drop(de);
 
         // The claim lock serializes claims: its holder performs the not-started
         // -> in-progress transition and publishes the header pointer before
@@ -888,7 +912,6 @@ impl HeapDeserializationState {
             return Ok(result);
         }
 
-        let slot = &m.slots[index];
         let abs_pos = PagableCursor {
             byte_pos: m.base_pos.byte_pos + stream_offset as usize,
             arc_index: m.base_pos.arc_index + arc_offset as usize,
@@ -2195,9 +2218,12 @@ mod tests {
     use pagable::testing::TestingDeserializer;
     use pagable::testing::TestingSerializer;
 
+    use super::AValueVTable;
     use super::ActiveClaim;
+    use super::BumpKind;
     use super::ClaimResult;
     use super::DeferredResolveContext;
+    use super::DeserTypeId;
     use super::DeserWaitKey;
     use super::HeapDeserializationState;
     use super::HeapValueId;
@@ -2206,6 +2232,7 @@ mod tests {
     use super::StarlarkDeserWaitGraph;
     use super::StarlarkDeserializerImpl;
     use super::StarlarkHeapBindings;
+    use super::lookup_vtable;
     use super::with_deferred_values;
     use crate::pagable::error::PagableError;
     use crate::pagable::serialized_frozen_value::SerializedFrozenValue;
@@ -2558,6 +2585,60 @@ mod tests {
                     assert_eq!(
                         metadata.read_value_offsets(&mut *de, index).unwrap(),
                         in_order[index],
+                        "value {index} of {count}"
+                    );
+                }
+            });
+        }
+    }
+
+    /// A value's type and size, read the way a claim reads them, are the ones
+    /// a pass over the whole of the heap's metadata finds.
+    #[test]
+    fn test_value_type_and_size_read_at_claim_match_the_metadata() {
+        for count in (1..=40).chain([100]) {
+            with_restored_heap_of_mixed_values(count, |state, storage| {
+                let header = state.header().unwrap();
+                let mut de = header.recipe.open(storage);
+                // SAFETY: where loading the header left off.
+                unsafe { de.seek(header.metadata_start) };
+                let count = u32::pagable_deserialize(&mut *de).unwrap() as usize;
+                let drop_value_count = u32::pagable_deserialize(&mut *de).unwrap() as usize;
+                for _ in 0..=count {
+                    super::read_offset_entry(&mut *de).unwrap();
+                }
+                let in_order: Vec<(*const AValueVTable, u32)> = (0..count)
+                    .map(|_| {
+                        let type_id = DeserTypeId::pagable_deserialize(&mut *de).unwrap();
+                        let vtable: *const AValueVTable = lookup_vtable(type_id).unwrap();
+                        (vtable, u32::pagable_deserialize(&mut *de).unwrap())
+                    })
+                    .collect();
+                if count >= 16 {
+                    assert!(0 < drop_value_count && drop_value_count < count);
+                    for width in [1 << 7, 1 << 14, 1 << 21] {
+                        assert!(
+                            in_order
+                                .iter()
+                                .any(|(_, size)| (width >> 7..width).contains(size)),
+                            "the sizes take one, two and three bytes on the wire"
+                        );
+                    }
+                }
+
+                let metadata = state.metadata(storage).unwrap();
+                // Claims come in any order.
+                for index in (0..count).rev() {
+                    let slot = metadata.read_slot(&mut *de, index).unwrap();
+                    let vtable: *const AValueVTable = slot.vtable;
+                    let bump_kind = if index < drop_value_count {
+                        BumpKind::Drop
+                    } else {
+                        BumpKind::NonDrop
+                    };
+                    assert_eq!(
+                        (vtable, slot.alloc_size.get(), slot.bump_kind),
+                        (in_order[index].0, in_order[index].1, bump_kind),
                         "value {index} of {count}"
                     );
                 }

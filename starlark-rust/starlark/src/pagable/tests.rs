@@ -6026,14 +6026,14 @@ fn bench_pagable_ser_deser_by_value_type() -> crate::Result<()> {
 }
 
 // ============================================================================
-// Regression: concurrent page-in must not hash a not-yet-deserialized value.
+// Regression: a concurrent page-in must wait for a value another thread is
+// still building.
 //
 // A `SmallMapFvData` is keyed by a `GateKey` whose deserialization blocks on a
 // global gate. Thread A claims the key and blocks mid-deserialization; thread B
-// then deserializes the map, which must hash that key. Before the fix, B got the
-// not-yet-materialized (sentinel) pointer and hashing it panicked with
-// "accessing a frozen value that has not been deserialized yet". With the fix B
-// blocks until the key is materialized, then hashes the real value.
+// then deserializes the map. B must not finish before the key is built: until
+// then the key is a (sentinel) pointer, and reading it panics with "accessing a
+// frozen value that has not been deserialized yet".
 //
 // The gate makes the cross-thread collision deterministic: B is only started
 // once A has signalled it is blocked inside the key's deser, so the key is
@@ -6053,8 +6053,8 @@ struct GateChannels {
 static GATE: std::sync::Mutex<Option<GateChannels>> = std::sync::Mutex::new(None);
 
 /// A unit field whose deserialization blocks on [`GATE`] (one-shot). Embedding it
-/// in `GateKey` keeps that key's slot in-progress while another thread races to
-/// hash it.
+/// in `GateKey` keeps that key's slot in-progress while another thread pages in
+/// a map keyed by it.
 #[derive(Debug, Allocative)]
 struct GateField;
 
@@ -6117,14 +6117,13 @@ impl<'v> StarlarkValue<'v> for GateKey {
 
 /// Cross-thread regression. Thread A claims a `GateKey` and blocks inside its
 /// deserialization (via the gate), so the key's slot stays in-progress. Thread B
-/// then deserializes a `SmallMapFvData` keyed by it, which must hash that key.
-/// Pre-fix B took the not-yet-materialized (sentinel) key and panicked hashing
-/// it; with the fix B waits for the slot, then hashes the real value. The
+/// then deserializes a `SmallMapFvData` keyed by it, and has to wait for the
+/// slot: a map handed back earlier has a key that is not built yet. The
 /// `started`/`release` channels make the collision deterministic: B starts only
 /// after A is confirmed blocked, and A is released only after B has reached the
 /// key.
 #[test]
-fn test_concurrent_page_in_does_not_hash_sentinel_key() {
+fn test_concurrent_page_in_waits_for_in_progress_key() {
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -6212,19 +6211,22 @@ fn test_concurrent_page_in_does_not_hash_sentinel_key() {
         .recv_timeout(Duration::from_secs(10))
         .expect("key deser never started");
 
-    // Thread B: deserialize the map, which must hash the (in-progress) key.
+    // Thread B: deserialize the map, whose key is in progress on thread A.
     let h_b = deser_one(map_data, handle.clone(), storage.clone());
 
-    // Give B time to reach the key — pre-fix it hashes the sentinel and panics
-    // here; post-fix it blocks on the slot — then release A so the key
-    // materializes (waking a post-fix waiter).
+    // Give B time to reach the key, where it has to wait for the slot. Then
+    // release A so the key materializes, which wakes B.
     std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !h_b.is_finished(),
+        "the map was paged in while its key was still being built"
+    );
     release_tx.send(()).ok();
 
     h_a.join().expect("thread A panicked").unwrap();
     match h_b.join() {
         Ok(r) => r.unwrap_or_else(|e| panic!("map deser failed: {e:#}")),
-        // Pre-fix: B panicked hashing the sentinel key — re-raise so the test fails.
+        // B read the key before it was built: re-raise so the test fails.
         Err(panic) => std::panic::resume_unwind(panic),
     }
 

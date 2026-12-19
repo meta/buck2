@@ -399,7 +399,7 @@ http-body-util = "0.1.5"
 httparse = "1.7.1"
 httptest = "0.16.4"
 humantime = "2.4.0"
-hyper = { version = "=1.11.0", features = ["client", "http1", "http2"] }
+hyper = { version = "1.13.1", features = ["client", "http1", "http2"] }
 hyper-http-proxy = "1.2.0"
 hyper-rustls = { version = "0.27.11", features = ["http2"] }
 hyper-timeout = "0.5.2"

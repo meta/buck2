@@ -10,7 +10,6 @@
 
 use std::ffi::OsString;
 use std::path::Path;
-#[cfg(fbcode_build)]
 use std::sync::Arc;
 
 use buck2_error::BuckErrorContext;
@@ -19,9 +18,12 @@ use buck2_error::conversion::from_any_with_tag;
 #[cfg(fbcode_build)]
 use dupe::Dupe;
 use rustls::ClientConfig;
+use rustls::ConfigBuilder;
 use rustls::RootCertStore;
+use rustls::client::WantsClientCert;
 #[cfg(fbcode_build)]
 use rustls::client::WebPkiServerVerifier;
+use rustls::crypto::CryptoProvider;
 #[cfg(any(
     not(buck_build),
     all(
@@ -69,6 +71,23 @@ fn setup_cryptography() -> std::result::Result<(), std::sync::Arc<rustls::crypto
     // Note that all but the first call will fail, so we callers should only use
     // this function as early as possible in their lifetime
     crypto_provider::default_provider().install_default()
+}
+
+/// The crypto provider that `setup_cryptography` installs as the process default.
+pub fn default_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(crypto_provider::default_provider())
+}
+
+fn client_config_builder(
+    roots: RootCertStore,
+) -> buck2_error::Result<ConfigBuilder<ClientConfig, WantsClientCert>> {
+    Ok(
+        ClientConfig::builder_with_provider(default_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| from_any_with_tag(e, buck2_error::ErrorTag::Certs))
+            .buck_error_context("Error selecting TLS protocol versions")?
+            .with_root_certificates(roots),
+    )
 }
 
 /// Load system root certs, trying a few different methods to get a valid root
@@ -205,9 +224,7 @@ async fn load_cert_pair<P: AsRef<Path>>(
 
 pub async fn tls_config_with_system_roots() -> buck2_error::Result<ClientConfig> {
     let system_roots = load_system_root_certs().await?;
-    Ok(ClientConfig::builder()
-        .with_root_certificates(system_roots)
-        .with_no_client_auth())
+    Ok(client_config_builder(system_roots)?.with_no_client_auth())
 }
 
 pub async fn tls_config_with_single_cert<P: AsRef<Path>>(
@@ -218,8 +235,7 @@ pub async fn tls_config_with_single_cert<P: AsRef<Path>>(
     let (cert, key) = load_cert_pair(cert_path, key_path)
         .await
         .buck_error_context("Error loading certificate pair")?;
-    ClientConfig::builder()
-        .with_root_certificates(system_roots)
+    client_config_builder(system_roots)?
         .with_client_auth_cert(cert, key)
         .map_err(|e| from_any_with_tag(e, buck2_error::ErrorTag::Certs))
         .buck_error_context("Error creating TLS config with cert and key path")
@@ -377,10 +393,16 @@ mod tests {
         }
 
         fn server_config(&self, client_roots: RootCertStore) -> ServerConfig {
-            let verifier = WebPkiClientVerifier::builder(Arc::new(client_roots))
-                .build()
-                .unwrap();
-            let mut config = ServerConfig::builder()
+            let provider = default_crypto_provider();
+            let verifier = WebPkiClientVerifier::builder_with_provider(
+                Arc::new(client_roots),
+                provider.dupe(),
+            )
+            .build()
+            .unwrap();
+            let mut config = ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_client_cert_verifier(verifier)
                 .with_single_cert(vec![self.cert.clone()], self.key.clone_key())
                 .unwrap();
@@ -447,8 +469,8 @@ mod tests {
         let internal_server = internal.server_config(internal.roots());
         let system_server = system.server_config(internal.roots());
         let untrusted_server = untrusted.server_config(internal.roots());
-        let mut config = ClientConfig::builder()
-            .with_root_certificates(internal.roots())
+        let mut config = client_config_builder(internal.roots())
+            .unwrap()
             .with_client_auth_cert(vec![internal.cert.clone()], internal.key.clone_key())
             .unwrap();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];

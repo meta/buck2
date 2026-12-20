@@ -481,10 +481,14 @@ mod tests {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["::1".to_owned()])
                 .expect("should generate a self-signed certificate");
-        let server_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.der().clone()], private_key(&signing_key))
-            .expect("should accept the generated certificate");
+        let server_config = rustls::ServerConfig::builder_with_provider(
+            buck2_certs::certs::default_crypto_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("should support the default protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], private_key(&signing_key))
+        .expect("should accept the generated certificate");
         let port = tls_server(server_config).await?;
 
         let client = HttpClientBuilder::https_with_system_roots().await?.build();
@@ -529,14 +533,22 @@ mod tests {
             .add(ca_cert.der().clone())
             .expect("should accept the CA certificate");
         let roots = Arc::new(roots);
-        let client_verifier = rustls::server::WebPkiClientVerifier::builder(roots.dupe())
-            .build()
-            .expect("should build a client certificate verifier");
-        let server_config = rustls::ServerConfig::builder()
+        let provider = buck2_certs::certs::default_crypto_provider();
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            roots.dupe(),
+            provider.dupe(),
+        )
+        .build()
+        .expect("should build a client certificate verifier");
+        let server_config = rustls::ServerConfig::builder_with_provider(provider.dupe())
+            .with_safe_default_protocol_versions()
+            .expect("should support the default protocol versions")
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(vec![server_cert.der().clone()], private_key(&server_key))
             .expect("should accept the server certificate");
-        let client_config = rustls::ClientConfig::builder()
+        let client_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("should support the default protocol versions")
             .with_root_certificates(roots)
             .with_client_auth_cert(vec![client_cert.der().clone()], private_key(&client_key))
             .expect("should accept the client certificate");

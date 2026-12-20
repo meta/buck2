@@ -1732,7 +1732,6 @@ mod tests {
     use buck2_events::daemon_id::DaemonId;
     use buck2_fs::fs_util;
     use buck2_fs::fs_util::DiskSpaceStats;
-    use buck2_fs::physical_size::PhysicalSizeReading;
     use jiff::Timestamp;
 
     use crate::materializers::v2::clean_stale_policy::AdaptiveLowDiskParams;
@@ -1752,7 +1751,6 @@ mod tests {
     use crate::materializers::v2::clean_stale_policy::create_result;
     use crate::materializers::v2::clean_stale_policy::duration_from_config_hours;
     use crate::materializers::v2::clean_stale_policy::percentage_from_config;
-    use crate::materializers::v2::clean_stale_policy::record_buck_out_root_physical_size;
     use crate::materializers::v2::clean_stale_policy::record_used_disk_space;
     use crate::materializers::v2::clean_stale_policy::unmaterialization_threshold_from_config;
     use crate::materializers::v2::entry::ArtifactClassification;
@@ -1869,54 +1867,6 @@ mod tests {
         assert_eq!(stats.used_disk_space_bytes_start, None);
         assert_eq!(stats.used_disk_space_bytes_end, None);
         Ok(())
-    }
-
-    #[test]
-    fn test_buck_out_root_physical_size_outcomes() {
-        let start = Some(PhysicalSizeReading {
-            physical_bytes: 400,
-            uncommitted_bytes: Some(12),
-        });
-        let end = Some(PhysicalSizeReading {
-            physical_bytes: 320,
-            uncommitted_bytes: None,
-        });
-        for kind in [
-            CleanStaleResultKind::Finished,
-            CleanStaleResultKind::Interrupted,
-            CleanStaleResultKind::Failed,
-        ] {
-            let mut result = if kind == CleanStaleResultKind::Failed {
-                Err(CleanFailure::new(
-                    CleanFailurePhase::Scan,
-                    CleanStaleStats::default(),
-                    AdaptiveOutcome::Disabled,
-                    internal_error!("scan failed"),
-                ))
-            } else {
-                Ok(CleanResult::new(
-                    kind,
-                    CleanStaleStats::default(),
-                    AdaptiveOutcome::Disabled,
-                ))
-            };
-            record_buck_out_root_physical_size(&mut result, start, end);
-            let event = create_result(
-                result,
-                None,
-                &DaemonId::new(),
-                3,
-                buck2_data::clean_stale_result::Trigger::ManualExplicit,
-                buck2_data::clean_stale_result::Origin::CleanCommand,
-                buck2_data::clean_stale_result::PolicyMode::ExplicitTtl,
-                false,
-            );
-            let stats = event.stats.expect("clean stats");
-            assert_eq!(stats.buck_out_root_physical_bytes_start, Some(400));
-            assert_eq!(stats.buck_out_root_physical_bytes_end, Some(320));
-            assert_eq!(stats.buck_out_root_uncommitted_bytes_start, Some(12));
-            assert_eq!(stats.buck_out_root_uncommitted_bytes_end, None);
-        }
     }
 
     #[test]

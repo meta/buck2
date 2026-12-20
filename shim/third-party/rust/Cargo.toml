@@ -174,7 +174,7 @@ ruff_source_file = "0.0.25"
 ruff_text_size = "0.0.25"
 rusqlite = { version = "0.40.0", features = ["backup", "blob", "bundled", "column_decltype", "fallible_uint", "functions", "limits", "modern_sqlite", "serde_json", "session", "vtab"] }
 rustc-hash = "2.1.4"
-rustls = { version = "0.23.48", features = ["ring"] }
+rustls = { version = "0.23.49", features = ["ring"] }
 rustls-native-certs = "0.8.3"
 rustls-pki-types = { version = "1.16.0", features = ["alloc", "std"] }
 rustyline = { version = "19.0.0", features = ["derive"] }

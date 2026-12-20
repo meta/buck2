@@ -13,6 +13,7 @@ See explanation in buck2/prelude/rust/cargo_buildscript.bzl:_make_cc_shim
 
 import argparse
 import os
+import subprocess
 import sys
 from pathlib import Path
 from pprint import pformat
@@ -70,6 +71,10 @@ def main():
 
     os.chdir(args.cwd)
     try:
+        if os.name == "nt":
+            # On Windows, os.exec* does not quote arguments containing spaces,
+            # and exits with status 0 without waiting for the child process.
+            sys.exit(subprocess.call(cc))
         os.execl(cc[0], cc[0], *cc[1:])
     except Exception:
         print(f"exec failed: {pformat(cc)}", file=sys.stderr)

@@ -53,6 +53,8 @@ use pagable::PagableDeserializer;
 use pagable::PagableDeserializerRecipe;
 use pagable::StorageContext;
 use pagable::StorageState;
+#[cfg(fbcode_build)]
+use pagable::deser_recipe::ReloadableRecipeSource;
 use pagable::storage::handle::PagableStorageHandle;
 
 use crate::pagable::DeserTypeId;
@@ -141,6 +143,8 @@ fn read_offset_entry(de: &mut dyn PagableDeserializer<'_>) -> crate::Result<(u32
 
 /// The recipe and allocation owned by a [`SlotClaimGuard`].
 struct DeserializeRecipe {
+    /// The heap's row, which the value is read from.
+    row: Arc<dyn PagableDeserializerRecipe>,
     /// The slot's index in the heap's metadata.
     index: usize,
     /// Absolute cursor position of this value's data.
@@ -580,8 +584,32 @@ impl Drop for HeapPublication<'_> {
 /// are bound on the heap itself.
 #[derive(Allocative)]
 struct HeapHeaderState {
-    recipe: Arc<dyn PagableDeserializerRecipe>,
+    source: HeapHeaderSource,
     metadata_start: PagableCursor,
+}
+
+#[derive(Allocative)]
+enum HeapHeaderSource {
+    #[cfg(fbcode_build)]
+    Stored(ReloadableRecipeSource),
+    Resident(Arc<dyn PagableDeserializerRecipe>),
+}
+
+impl HeapHeaderState {
+    /// The heap's row for one read, fetched again if a purge dropped it. The read keeps it
+    /// alive whatever is purged meanwhile.
+    fn acquire(
+        &self,
+        storage: &PagableStorageHandle,
+    ) -> crate::Result<Arc<dyn PagableDeserializerRecipe>> {
+        #[cfg(not(fbcode_build))]
+        let _ = storage;
+        match &self.source {
+            #[cfg(fbcode_build)]
+            HeapHeaderSource::Stored(source) => Ok(source.acquire(storage)?),
+            HeapHeaderSource::Resident(recipe) => Ok(recipe.dupe()),
+        }
+    }
 }
 
 /// The owning `FrozenFrozenHeap`'s arena and the information needed to lazily
@@ -657,30 +685,39 @@ impl HeapDeserializationState {
     }
 
     /// Record the header as loaded. Two loaders of one header record the same
-    /// thing; the heap, and its retained bytes, are counted once, for the load
-    /// kept.
+    /// thing; the heap and its initial byte size are counted once, for the
+    /// load kept.
     pub(crate) fn set_header(
         &self,
         recipe: Arc<dyn PagableDeserializerRecipe>,
         metadata_start: PagableCursor,
+        storage: &PagableStorageHandle,
     ) {
+        let retained_bytes =
+            partial_deser_stats::enabled().then(|| recipe_retained_data_len(&*recipe));
+        #[cfg(fbcode_build)]
+        let source = match recipe.reloadable(storage) {
+            Some(source) => HeapHeaderSource::Stored(source),
+            None => HeapHeaderSource::Resident(recipe),
+        };
+        #[cfg(not(fbcode_build))]
+        let source = {
+            let _ = storage;
+            HeapHeaderSource::Resident(recipe)
+        };
         let header = HeapHeaderState {
-            recipe,
+            source,
             metadata_start,
         };
         if self.header.set(header).is_err() {
             return;
         }
-        // Counts headers loaded and retained, whether or not any value is ever
-        // claimed - a dependency loaded for its own dependencies lands here too.
-        if partial_deser_stats::enabled() {
+        if let Some(retained_bytes) = retained_bytes {
             partial_deser_stats::add(&partial_deser_stats::HEAPS_LOADED, 1);
-            if let Some(header) = self.header.get() {
-                partial_deser_stats::add(
-                    &partial_deser_stats::HEAP_RETAINED_BLOB_BYTES,
-                    recipe_retained_data_len(&*header.recipe),
-                );
-            }
+            partial_deser_stats::add(
+                &partial_deser_stats::HEAP_RETAINED_BLOB_BYTES,
+                retained_bytes,
+            );
         }
     }
 
@@ -725,7 +762,8 @@ impl HeapDeserializationState {
         storage: &PagableStorageHandle,
     ) -> crate::Result<(HeapMetadata, Option<partial_deser_stats::MetadataStats>)> {
         let header = self.header()?;
-        let mut de = header.recipe.open(storage);
+        let row = header.acquire(storage)?;
+        let mut de = row.open(storage);
         // SAFETY: `metadata_start` was captured while loading this header; it is
         // a valid position in the recipe.
         unsafe { de.seek(header.metadata_start) };
@@ -767,7 +805,7 @@ impl HeapDeserializationState {
         // Recorded by `metadata` only for the parse that is kept: two threads
         // can race to parse one heap, and counting here would count it twice.
         let stats = partial_deser_stats::enabled().then(|| partial_deser_stats::MetadataStats {
-            retained_blob_bytes: recipe_retained_data_len(&*header.recipe),
+            retained_blob_bytes: recipe_retained_data_len(&*row),
             values: total_count as u64,
             value_alloc_bytes,
             // `saturating_sub`: these come off the stream, and a diagnostic
@@ -894,9 +932,11 @@ impl HeapDeserializationState {
             return Ok(result);
         }
 
-        // Read before taking the claim lock. A claim that loses the race below
-        // has read them for nothing.
-        let mut de = self.header()?.recipe.open(storage);
+        // Fetch before claiming: an I/O failure must leave this slot retryable,
+        // and storage reads must not hold the arena's claim lock.
+        let row = self.header()?.acquire(storage)?;
+        // A claim that loses the race below has read these for nothing.
+        let mut de = row.open(storage);
         let (stream_offset, arc_offset) = m.read_value_offsets(&mut *de, index)?;
         let slot = m.read_slot(&mut *de, index)?;
         drop(de);
@@ -954,6 +994,7 @@ impl HeapDeserializationState {
             state: self,
             value,
             claim: Some(DeserializeRecipe {
+                row,
                 index,
                 abs_pos,
                 vtable: slot.vtable,
@@ -2075,9 +2116,8 @@ fn deserialize_claim(
 
     // The caller may be reading a different stream (e.g. a pagable Arc body).
     // A fresh deserializer also gives concurrent resolves independent cursors.
-    let recipe = slot_claim.state.header()?.recipe.dupe();
     let result = {
-        let mut de = recipe.open(storage);
+        let mut de = target.row.open(storage);
         // SAFETY: metadata parsing computed this position from the target
         // heap's offset table, so it is valid in this recipe's bytes.
         unsafe { de.seek(target.abs_pos) };
@@ -2566,7 +2606,8 @@ mod tests {
         for count in (1..=40).chain([100]) {
             with_restored_heap_of_mixed_values(count, |state, storage| {
                 let header = state.header().unwrap();
-                let mut de = header.recipe.open(storage);
+                let row = header.acquire(storage).unwrap();
+                let mut de = row.open(storage);
                 // SAFETY: where loading the header left off.
                 unsafe { de.seek(header.metadata_start) };
                 let count = u32::pagable_deserialize(&mut *de).unwrap() as usize;
@@ -2599,7 +2640,8 @@ mod tests {
         for count in (1..=40).chain([100]) {
             with_restored_heap_of_mixed_values(count, |state, storage| {
                 let header = state.header().unwrap();
-                let mut de = header.recipe.open(storage);
+                let row = header.acquire(storage).unwrap();
+                let mut de = row.open(storage);
                 // SAFETY: where loading the header left off.
                 unsafe { de.seek(header.metadata_start) };
                 let count = u32::pagable_deserialize(&mut *de).unwrap() as usize;

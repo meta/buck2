@@ -4857,6 +4857,167 @@ fn deser_owned_frozen_value_with_scope_from_storage(
     Ok((value, scope))
 }
 
+#[cfg(fbcode_build)]
+#[test]
+fn test_purged_heap_row_reload_is_retryable_and_preserves_identity() -> crate::Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use pagable::DataKey;
+    use pagable::arc_erase::ArcEraseDyn;
+    use pagable::storage::data::PagableData;
+    use pagable::storage::handle::PagableStorageHandle;
+    use pagable::storage::in_memory::InMemoryPagableStorage;
+    use pagable::storage::traits::DeserializedArcCache;
+    use pagable::storage::traits::PagableStorage;
+
+    struct ReloadStorage {
+        inner: Arc<dyn PagableStorage>,
+        reads: AtomicUsize,
+        fail_next: AtomicBool,
+    }
+
+    // Written out by hand because `async_trait` is not a dependency of this crate.
+    impl PagableStorage for ReloadStorage {
+        fn arc_cache(&self) -> &DeserializedArcCache {
+            self.inner.arc_cache()
+        }
+
+        fn associate_arc_with_data_key(&self, arc: &dyn ArcEraseDyn, key: DataKey) {
+            self.inner.associate_arc_with_data_key(arc, key)
+        }
+
+        fn fetch_data_blocking(&self, key: &DataKey) -> pagable::Result<Arc<PagableData>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(anyhow::anyhow!("injected row reload failure"));
+            }
+            self.inner.fetch_data_blocking(key)
+        }
+
+        fn fetch_data<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            key: &'life1 DataKey,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = pagable::Result<Arc<PagableData>>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.fetch_data_blocking(key) })
+        }
+
+        fn schedule_for_paging(&self, arc: Box<dyn ArcEraseDyn>) {
+            self.inner.schedule_for_paging(arc)
+        }
+
+        fn storage_context(&self) -> &StorageContext {
+            self.inner.storage_context()
+        }
+
+        fn store_data(&self, data: PagableData) -> pagable::Result<DataKey> {
+            self.inner.store_data(data)
+        }
+
+        fn store_data_ticketed(
+            &self,
+            data: PagableData,
+        ) -> anyhow::Result<(DataKey, pagable::storage::traits::WriteTicket)> {
+            self.inner.store_data_ticketed(data)
+        }
+
+        fn commit_frontier(&self) -> pagable::storage::traits::CommitFrontier {
+            self.inner.commit_frontier()
+        }
+
+        fn discard_unwritten(&self) {
+            self.inner.discard_unwritten()
+        }
+    }
+
+    let heap = ErasingHeap::new();
+    let first = heap.alloc_simple(SimpleData {
+        flag: true,
+        count: 1,
+    });
+    let second = heap.alloc_simple(SimpleData {
+        flag: false,
+        count: 2,
+    });
+    let owner = heap.into_ref_named(TestHeapName::heap_name("purged_row"));
+    // SAFETY: both values were allocated in `owner`, which each OFV retains.
+    let (first, second) = unsafe {
+        (
+            OwnedFrozen::from_erased(owner.clone(), first),
+            OwnedFrozen::from_erased(owner, second),
+        )
+    };
+    let backing = InMemoryPagableStorage::new();
+    let first_key = ser_owned_frozen_value_into_storage(&backing, &first)?;
+    let second_key = ser_owned_frozen_value_into_storage(&backing, &second)?;
+    drop((first, second));
+    backing.handle().arc_cache().clear();
+    let storage = Arc::new(ReloadStorage {
+        inner: backing.handle(),
+        reads: AtomicUsize::new(0),
+        fail_next: AtomicBool::new(false),
+    });
+    let handle = PagableStorageHandle::new(storage.clone());
+    let first = deser_owned_frozen_from_storage(&backing, &handle, &first_key)?;
+    assert_eq!(storage.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(handle.purge_decoded_rows().decoded_count(), 1);
+
+    let again = deser_owned_frozen_from_storage(&backing, &handle, &first_key)?;
+    assert_eq!(first.owner(), again.owner());
+    assert_eq!(
+        first.as_ref().value().ptr_value(),
+        again.as_ref().value().ptr_value()
+    );
+    assert_eq!(
+        storage.reads.load(Ordering::SeqCst),
+        1,
+        "ready slots need no row"
+    );
+
+    storage.fail_next.store(true, Ordering::SeqCst);
+    let error = deser_owned_frozen_from_storage(&backing, &handle, &second_key).unwrap_err();
+    assert!(format!("{error:#}").contains("injected row reload failure"));
+    assert_eq!(
+        first
+            .owner()
+            .heap_arc()
+            .collect_undrop_headers_ordered()
+            .len(),
+        1
+    );
+    let second = deser_owned_frozen_from_storage(&backing, &handle, &second_key)?;
+    assert_eq!(first.owner(), second.owner());
+    assert_eq!(
+        second
+            .as_ref()
+            .value()
+            .downcast_ref::<SimpleData>()
+            .unwrap()
+            .count,
+        2
+    );
+    assert_eq!(
+        storage.reads.load(Ordering::SeqCst),
+        3,
+        "failed reload then successful retry"
+    );
+    assert_eq!(handle.purge_decoded_rows().decoded_count(), 1);
+    assert_eq!(handle.purge_decoded_rows().decoded_count(), 0);
+    Ok(())
+}
+
 /// Two heaps sealed under one name, read back in one page-in. Each pointer
 /// resolves into the heap it was written against, and binding the second is
 /// not a collision with the first.
@@ -5410,6 +5571,9 @@ fn test_multi_ofv_shared_heap_incremental_partial_deser() -> crate::Result<()> {
 
     let d1_ptr_after_1 = dep_undrop_after_1[0] as *const _ as usize;
 
+    #[cfg(fbcode_build)]
+    assert!(!handle.purge_decoded_rows().is_empty());
+
     // ---- 4. Step 2: deser OFV2 from the SAME storage. ----
     let restored_ofv2 = deser_owned_frozen_from_storage(&backing, &handle, &key2)?;
     let b_data: &RefData = restored_ofv2
@@ -5470,6 +5634,8 @@ fn test_multi_ofv_shared_heap_incremental_partial_deser() -> crate::Result<()> {
     assert_eq!(b_target.count, 2);
 
     // ---- 5. Step 3: deser OFV3 — strict subset of OFV1's materialization. ----
+    #[cfg(fbcode_build)]
+    assert!(!handle.purge_decoded_rows().is_empty());
     let restored_ofv3 = deser_owned_frozen_from_storage(&backing, &handle, &key3)?;
     // OFV3's value points directly at d1 in dep_heap.
     let d3_target: &SimpleData = restored_ofv3

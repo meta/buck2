@@ -1561,12 +1561,6 @@ async fn test_data_key_io_in_invocation_record(buck: &Buck) -> anyhow::Result<()
         "record running total {} is behind the page-out's {page_out_daemon_bytes_out}",
         cumulative["data_key_bytes_out"]
     );
-    // DataKeys are content-addressed, so nothing can be read that was not written
-    // first: net offloaded bytes are never negative.
-    assert!(
-        cumulative["data_key_bytes_out"] >= cumulative["data_key_bytes_in"],
-        "paged-in bytes exceed paged-out bytes in the running totals: {cumulative:?}"
-    );
     // DataKey accounting is a superset of the per-DICE-value page-in bytes, which
     // miss nested PagableArc sub-values. Both are deltas for this same command.
     let page_in_bytes = count_or_zero(&rebuild.invocation_record()?["page_in_bytes"])?;

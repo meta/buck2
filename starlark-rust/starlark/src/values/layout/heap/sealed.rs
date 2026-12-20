@@ -916,7 +916,7 @@ impl FrozenHeapArc {
             }
             FrozenFrozenHeap::read_refs_and_body_header(arc, &mut *de, scope)?
         };
-        state.set_header(recipe, metadata_start);
+        state.set_header(recipe, metadata_start, storage);
         Ok(())
     }
 
@@ -1071,7 +1071,7 @@ pub(crate) fn deserialize_heap_arc_with_recipe(
     heap.arena
         .deserialization_state()
         .expect("installed above")
-        .set_header(recipe, metadata_start);
+        .set_header(recipe, metadata_start, &de.storage());
     scope.register_heap(
         heap_id,
         WeakFrozenHeapRef(PartialPagableArc::downgrade(&heap)),

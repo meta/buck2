@@ -22,6 +22,8 @@ use crate::arc_erase::ArcErase;
 use crate::arc_erase::ArcEraseDyn;
 use crate::context::PagableDeserializerImpl;
 use crate::deferred_value::HeldCell;
+use crate::deser_recipe::DecodedRowCache;
+use crate::deser_recipe::DetachedRows;
 use crate::deser_recipe::PagableDeserializerRecipeImpl;
 use crate::pagable_arc::PagableArc;
 use crate::storage::data::DataKey;
@@ -166,7 +168,7 @@ impl PagableStorageHandle {
             row_was_read();
             let mut deserializer = PagableDeserializerImpl::new(&data, self);
             let recipe: Arc<dyn PagableDeserializerRecipe> =
-                Arc::new(PagableDeserializerRecipeImpl::new(data.dupe()));
+                Arc::new(PagableDeserializerRecipeImpl::stored(data.dupe(), key));
             let arc = deserialize_fn(&mut deserializer, recipe)?;
             storage.associate_arc_with_data_key(&*arc, key);
             Ok(arc)
@@ -211,7 +213,16 @@ impl PagableStorageHandle {
     ) -> crate::Result<Arc<dyn PagableDeserializerRecipe>> {
         let data = self.backing_storage().fetch_data_blocking(&key)?;
         row_was_read();
-        Ok(Arc::new(PagableDeserializerRecipeImpl::new(data)))
+        Ok(Arc::new(PagableDeserializerRecipeImpl::stored(data, key)))
+    }
+
+    /// Detaches all cached decoded rows; a later read fetches its row again. Active reads retain
+    /// their own leases. Restored Arc identities, heap metadata and initialized values are
+    /// unaffected.
+    pub fn purge_decoded_rows(&self) -> DetachedRows {
+        self.storage_context()
+            .get::<DecodedRowCache>()
+            .map_or_else(DetachedRows::default, |cache| cache.purge())
     }
 
     /// Entries in the arc cache, live or not yet swept.

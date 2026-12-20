@@ -42,6 +42,7 @@ use pagable::DataKey;
 use pagable::DeferredReadFailures;
 use pagable::StorageContext;
 use pagable::arc_erase::ArcEraseDyn;
+use pagable::deser_recipe::DetachedRows;
 use pagable::storage::data::PagableData;
 use pagable::storage::handle::PagableStorageHandle;
 use pagable::storage::noop::NoopPagableStorage;
@@ -641,6 +642,9 @@ impl DiceStorage {
         cancelled: PageOutCancel,
         roots: Vec<Box<dyn PageOutRoot>>,
     ) -> anyhow::Result<PageOutTimes> {
+        scopeguard::defer! {
+            self.purge_decoded_rows();
+        }
         let mut times = PageOutTimes::default();
         if keys.is_empty() && roots.is_empty() {
             return Ok(times);
@@ -885,6 +889,7 @@ impl DiceStorage {
                 cleanup_freed_bytes = freed_bytes,
                 "Evicted backed DICE values",
             );
+            self.purge_decoded_rows();
         }
         evicted.values
     }
@@ -965,6 +970,11 @@ impl DiceStorage {
         }
         self.evict_candidates(state_handle, snapshot, Some(access_cutoff), Some(stop))
             .await
+    }
+
+    /// Drops the decoded rows that lazy heap reads keep, so a later read fetches its row again.
+    pub(crate) fn purge_decoded_rows(&self) {
+        free_off_thread(self.storage_handle().purge_decoded_rows());
     }
 
     /// Frees what evictions the core has applied left behind: the backend's caches and the
@@ -1382,6 +1392,18 @@ impl AwaitingCommit {
         for (root, key) in self.roots.take_covered(frontier) {
             root.committed(key);
         }
+    }
+}
+
+/// Frees purged rows on the blocking pool: dropping large buffers can take long enough to stall
+/// an async task. Outside a Tokio runtime there is no such task, so they are freed inline.
+fn free_off_thread(rows: DetachedRows) {
+    if rows.is_empty() {
+        return;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn_blocking(move || drop(rows))),
+        Err(_) => drop(rows),
     }
 }
 

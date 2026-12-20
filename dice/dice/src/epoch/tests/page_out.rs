@@ -1428,6 +1428,30 @@ async fn waits_one_task_joins_are_each_polled_a_few_times() -> anyhow::Result<()
     Ok(())
 }
 
+/// A page-out drops the decoded rows, also when it has nothing to write.
+#[tokio::test]
+async fn page_out_purges_decoded_rows() -> anyhow::Result<()> {
+    let storage = InMemoryPagableStorage::new();
+    let (dice, _root) = make_dice(DiceStorage::new(storage.handle())).await;
+    let handle = dice.pagable_storage_handle().unwrap();
+
+    let row_key = storage.handle().store_data(PagableData {
+        data: vec![42],
+        arcs: Vec::new(),
+    })?;
+    let source = handle
+        .fetch_recipe_by_key(row_key)?
+        .reloadable(&handle)
+        .expect("a fetched row is reloadable");
+    drop(source.acquire(&handle)?);
+
+    assert_eq!(dice.pagable_status().await.candidate_count, 0);
+    dice.page_out().await?;
+    assert!(handle.purge_decoded_rows().is_empty());
+
+    Ok(())
+}
+
 /// After page_out + rehydrate, multiple repeated lookups stay served from memory
 /// (they go through the in-memory hydrated value, not back through the storage).
 #[tokio::test]

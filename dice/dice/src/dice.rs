@@ -368,6 +368,14 @@ impl Dice {
             .map(DiceStorage::storage_context)
     }
 
+    /// Drops the decoded storage rows that restored heaps keep for lazy reads; a later read
+    /// fetches its row again. The rows are freed on the blocking pool.
+    pub fn purge_decoded_rows(&self) {
+        if let Some(storage) = &self.pagable_storage {
+            storage.purge_decoded_rows();
+        }
+    }
+
     /// Pagable storage handle used by serializer-specific debug telemetry.
     #[doc(hidden)]
     pub fn pagable_storage_handle(&self) -> Option<PagableStorageHandle> {

@@ -1045,6 +1045,63 @@ async fn test_builtin_providers_with_none_fields_are_read_back_from_a_page(
     Ok(())
 }
 
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    meta_only = "Decoded Starlark rows are reloadable only in Meta's build; OSS recipes retain their bytes"
+)]
+async fn test_command_end_purges_decoded_rows(buck: &Buck) -> anyhow::Result<()> {
+    hydration_settings(
+        buck,
+        &[
+            ("page_out_on_idle", Bool(false)),
+            ("defer_field_reads", Bool(true)),
+        ],
+    )?;
+    // Deferred providers are read from their analysis row on first access, so
+    // the two commands read different providers of one restored analysis.
+    for (name, read) in [
+        ("my_info", "providers[MyInfo].value"),
+        (
+            "default_info",
+            "len(providers[DefaultInfo].default_outputs)",
+        ),
+    ] {
+        std::fs::write(
+            buck.cwd().join(format!("read_{name}.bxl")),
+            format!(
+                "load(\":rules.bzl\", \"MyInfo\")\n\
+                 def _main(ctx):\n\
+                 \x20   providers = ctx.analysis(ctx.configured_targets(\"root//:analysis_leaf\")).providers()\n\
+                 \x20   ctx.output.print({read})\n\
+                 main = bxl_main(impl = _main, cli_args = {{}})\n"
+            ),
+        )?;
+    }
+
+    buck.build(&["//:analysis_leaf"]).await?;
+    page_out(buck).await?;
+    let first = buck.bxl(&["root//:read_my_info.bxl:main"]).await?;
+    assert_eq!(first.stdout.trim(), "0");
+    assert!(
+        paged_in_count(&first)? > 0,
+        "the first command should restore the analysis"
+    );
+    let second = buck.bxl(&["root//:read_default_info.bxl:main"]).await?;
+    assert_eq!(second.stdout.trim(), "0");
+    assert_eq!(
+        paged_in_count(&second)?,
+        0,
+        "the second command should reuse the resident analysis, not restore a DICE value"
+    );
+    assert!(
+        count_or_zero(&second.invocation_record()?["paging_data_keys_in"])? > 0,
+        "the first command's end should purge the analysis row, so reading a \
+         provider it left unread fetches the row again"
+    );
+    Ok(())
+}
+
 async fn page_out_bxl_dynamic_callback_after_page_in(
     buck: &Buck,
     defer_field_reads: bool,

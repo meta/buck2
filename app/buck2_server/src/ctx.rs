@@ -153,6 +153,7 @@ use buck2_util::early_command_timing::EarlyCommandTimingBuilder;
 use buck2_util::early_command_timing::FILE_WATCHER_WAIT;
 use buck2_util::truncate::truncate_container;
 use buck2_validation::enabled_optional_validations_key::SetEnabledOptionalValidations;
+use dice::Dice;
 use dice::DiceComputations;
 use dice::DiceData;
 use dice::DiceTransactionUpdater;
@@ -342,6 +343,10 @@ pub struct ServerCommandContext<'a> {
     exit_when: ExitWhen,
 
     command_start: Instant,
+
+    /// Declared after `base_context`, whose drop takes this command out of the active commands:
+    /// two commands that end together then cannot each see the other still running.
+    _purge_decoded_rows: PurgeDecodedRowsWhenIdle,
 }
 
 impl<'a> ServerCommandContext<'a> {
@@ -458,6 +463,8 @@ impl<'a> ServerCommandContext<'a> {
             base_context.events.instant_event(observed);
         }
 
+        let purge_decoded_rows =
+            PurgeDecodedRowsWhenIdle(base_context.tenant.dice_manager.unsafe_dice().dupe());
         Ok(ServerCommandContext {
             base_context,
             buck_settings,
@@ -495,6 +502,7 @@ impl<'a> ServerCommandContext<'a> {
             preemptible: client_context.preemptible(),
             exit_when: client_context.exit_when(),
             command_start,
+            _purge_decoded_rows: purge_decoded_rows,
         })
     }
 
@@ -1470,6 +1478,18 @@ impl Drop for ServerCommandContext<'_> {
     fn drop(&mut self) {
         // Ensure we cancel the heartbeat guard first.
         std::mem::drop(self.heartbeat_guard_handle.take());
+    }
+}
+
+/// Drops the decoded rows that restored heaps keep once no command is running. Commands share
+/// the rows, so the last one to end drops them.
+struct PurgeDecodedRowsWhenIdle(Arc<Dice>);
+
+impl Drop for PurgeDecodedRowsWhenIdle {
+    fn drop(&mut self) {
+        if crate::active_commands::active_commands().is_empty() {
+            self.0.purge_decoded_rows();
+        }
     }
 }
 

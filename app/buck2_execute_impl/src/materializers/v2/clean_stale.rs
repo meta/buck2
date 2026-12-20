@@ -88,7 +88,9 @@ use crate::materializers::v2::clean_stale_policy::create_result;
 use crate::materializers::v2::clean_stale_policy::disk_space_probe_path;
 use crate::materializers::v2::clean_stale_policy::get_size;
 use crate::materializers::v2::clean_stale_policy::initial_stats;
+use crate::materializers::v2::clean_stale_policy::record_buck_out_root_physical_size;
 use crate::materializers::v2::clean_stale_policy::rematerialization_deadline;
+use crate::materializers::v2::clean_stale_policy::sample_buck_out_root_physical_size;
 use crate::materializers::v2::clean_stale_policy::scratch_sweep;
 use crate::materializers::v2::cleanup_gate::BackgroundCleanupGate;
 use crate::materializers::v2::config::MaterializerConfigs;
@@ -245,9 +247,14 @@ impl<T: IoHandler> Cleaner<T> {
             let start = Instant::now();
             let disk_space = CleanDiskSpace::new(cleaner.buck_out_abs_path.as_deref());
             let observer = cleaner.begin();
+            let physical_start =
+                sample_buck_out_root_physical_size(cleaner.buck_out_abs_path.dupe()).await;
             let mut result = cleaner.dupe().run_inner(command.clone(), observer).await;
             cleaner.interrupt();
+            let physical_end =
+                sample_buck_out_root_physical_size(cleaner.buck_out_abs_path.dupe()).await;
             disk_space.record(&mut result);
+            record_buck_out_root_physical_size(&mut result, physical_start, physical_end);
             let trace_id = match command.trigger {
                 Trigger::Scheduled => None,
                 _ => Some(command.dispatcher.trace_id().dupe()),

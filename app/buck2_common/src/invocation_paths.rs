@@ -150,6 +150,11 @@ impl TenantPaths {
         ProjectRelativePath::unchecked_new("buck-out")
     }
 
+    /// Absolute top-level buck-out root shared across all isolation directories.
+    pub fn buck_out_root(&self) -> AbsNormPathBuf {
+        self.project_root.root().join(Self::buck_out_dir_prefix())
+    }
+
     /// Project-relative output directory for this tenant.
     pub fn buck_out_dir(&self) -> ProjectRelativePathBuf {
         Self::buck_out_dir_prefix().join(&self.isolation)
@@ -642,6 +647,13 @@ impl InvocationPaths {
 
     pub fn buck_out_dir_prefix() -> &'static ProjectRelativePath {
         TenantPaths::buck_out_dir_prefix()
+    }
+
+    pub fn buck_out_root(&self) -> AbsNormPathBuf {
+        self.roots
+            .project_root
+            .root()
+            .join(Self::buck_out_dir_prefix())
     }
 
     pub fn buck_out_dir(&self) -> ProjectRelativePathBuf {

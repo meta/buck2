@@ -1853,6 +1853,16 @@ message Snapshot {
   // `daemon_uptime_s` for the tenant a daemon started with; a tenant that
   // joined a shared daemon later, or was recreated after eviction, is younger.
   optional uint64 tenant_uptime_s = 3003;
+
+  // Committed physical bytes on disk for this checkout's top-level buck-out
+  // root (across its isolation dirs and checkout-local shared daemon state),
+  // accounting for compression and deduplicating intra-volume reflinks. Absent
+  // when buck-out is not an isolated subvolume/volume or on probe failure.
+  optional uint64 buck_out_root_physical_bytes = 3004;
+  // Pending uncommitted bytes reserved in memory for this checkout's top-level
+  // buck-out root (e.g. btrfs `rsv_data`, uncompressed) before transaction
+  // commit.
+  optional uint64 buck_out_root_uncommitted_bytes = 3005;
 }
 
 message StandaloneTtlRefreshStats {
@@ -2310,6 +2320,15 @@ message CleanStaleStats {
   // failure.
   optional uint64 used_disk_space_bytes_start = 70;
   optional uint64 used_disk_space_bytes_end = 71;
+  // Committed physical bytes on disk for the top-level buck-out root (across
+  // all isolation dirs and shared daemon state) at start and end of cleaning;
+  // absent when unavailable.
+  optional uint64 buck_out_root_physical_bytes_start = 72;
+  optional uint64 buck_out_root_physical_bytes_end = 73;
+  // Pending uncommitted bytes reserved in memory for the top-level buck-out
+  // root (e.g. btrfs `rsv_data`, uncompressed) at start and end of cleaning.
+  optional uint64 buck_out_root_uncommitted_bytes_start = 74;
+  optional uint64 buck_out_root_uncommitted_bytes_end = 75;
 }
 
 enum CleanStaleResultKind {
@@ -4005,6 +4024,9 @@ message InvocationRecord {
   optional uint64 event_log_manifold_ttl_s = 90;
   optional uint64 peak_used_disk_space_bytes = 92;
   optional uint64 total_disk_space_bytes = 93;
+  // Peak committed physical bytes on disk observed across snapshots for the
+  // top-level buck-out root (all isolation dirs and shared daemon state).
+  optional uint64 peak_buck_out_root_physical_bytes = 792;
   // Average RE download speed
   optional uint64 re_avg_download_speed = 94;
   // Average RE upload speed

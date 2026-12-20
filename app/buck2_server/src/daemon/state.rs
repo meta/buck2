@@ -164,6 +164,7 @@ use crate::daemon::server::TenantStateInitPreferences;
 use crate::daemon::tenting_provider::create_tenting_acl_provider;
 use crate::paging::EvictionGate;
 use crate::paging::PageOutThresholds;
+use crate::snapshot::BuckOutRootPhysicalSizeSampler;
 use crate::snapshot::DepFileDbSizeSampler;
 
 /// For a buckd process there is a single DaemonState created at startup and never destroyed.
@@ -363,6 +364,10 @@ pub struct RepoState {
 
     /// Persisted local dep-file cache and its size sampler for this repo, if enabled.
     pub(crate) persisted_dep_file_cache: Option<PersistedDepFileCache>,
+
+    /// Background sampler for the physical disk usage of this checkout's top-level `buck-out` root.
+    #[allocative(skip)]
+    pub(crate) buck_out_root_physical_size: Arc<BuckOutRootPhysicalSizeSampler>,
 
     /// Live local dep-file cache for this repo.
     pub dep_file_cache: Arc<dyn DepFileCache>,
@@ -779,6 +784,8 @@ impl TenantState {
                 }
             }
         });
+        let buck_out_root_physical_size =
+            BuckOutRootPhysicalSizeSampler::start(paths.buck_out_root(), runtime);
         let incremental_db_state = Arc::new(incremental_db_state);
         let materializer_state_identity = materializer_db.as_ref().map(|d| d.identity().clone());
 
@@ -974,6 +981,7 @@ impl TenantState {
             previous_command_data: LockedPreviousCommandData::new(),
             incremental_db_state,
             persisted_dep_file_cache,
+            buck_out_root_physical_size,
             dep_file_cache,
             paranoid,
             re_use_case: invocation_re_use_case(

@@ -257,6 +257,7 @@ pub struct InvocationRecorder {
     has_new_buckconfigs: bool,
     external_config_selection: Option<buck2_data::ExternalConfigSelection>,
     peak_used_disk_space_bytes: Option<u64>,
+    peak_buck_out_root_physical_bytes: Option<u64>,
     peak_normalized_system_load1: Option<f64>,
     peak_normalized_system_load5: Option<f64>,
     peak_blob_store_entries: Option<u64>,
@@ -447,6 +448,7 @@ impl InvocationRecorder {
             has_new_buckconfigs: false,
             external_config_selection: None,
             peak_used_disk_space_bytes: None,
+            peak_buck_out_root_physical_bytes: None,
             peak_normalized_system_load1: None,
             peak_normalized_system_load5: None,
             peak_blob_store_entries: None,
@@ -1273,6 +1275,7 @@ impl InvocationRecorder {
             event_log_manifold_ttl_s: manifold_event_log_ttl().ok().map(|t| t.as_secs()),
             total_disk_space_bytes: self.system_info.total_disk_space_bytes.take(),
             peak_used_disk_space_bytes: self.peak_used_disk_space_bytes.take(),
+            peak_buck_out_root_physical_bytes: self.peak_buck_out_root_physical_bytes.take(),
             peak_normalized_system_load1: self.peak_normalized_system_load1.take(),
             peak_normalized_system_load5: self.peak_normalized_system_load5.take(),
             peak_blob_store_entries: self.peak_blob_store_entries.take(),
@@ -2090,6 +2093,10 @@ impl InvocationRecorder {
         self.peak_blob_store_logical_bytes = max(
             self.peak_blob_store_logical_bytes,
             Some(update.blob_store_bytes),
+        );
+        self.peak_buck_out_root_physical_bytes = max(
+            self.peak_buck_out_root_physical_bytes,
+            update.buck_out_root_physical_bytes,
         );
 
         if let Some(ref unix_stats) = update.unix_system_stats {
@@ -3010,5 +3017,54 @@ mod tests {
 
         let record = record_after_lookups(4, 10).await;
         assert_eq!(record.re_average_local_cache_lookup_microseconds, Some(2.5));
+    }
+
+    #[tokio::test]
+    async fn test_peak_buck_out_root_physical_bytes() {
+        let trace_id = TraceId::new();
+        let start = SystemTime::now();
+        let mut recorder = InvocationRecorder::new(trace_id.clone(), None, start, vec![]);
+        for (i, bytes) in [None, Some(100), Some(350), Some(200), None]
+            .into_iter()
+            .enumerate()
+        {
+            let snapshot = buck2_data::Snapshot {
+                buck_out_root_physical_bytes: bytes,
+                ..Default::default()
+            };
+            recorder
+                .handle_events(&[Arc::new(BuckEvent::new(
+                    start + Duration::from_secs(i as u64),
+                    trace_id.clone(),
+                    None,
+                    None,
+                    buck2_data::buck_event::Data::Instant(buck2_data::InstantEvent {
+                        data: Some(buck2_data::instant_event::Data::Snapshot(Box::new(
+                            snapshot,
+                        ))),
+                    }),
+                ))])
+                .await
+                .unwrap();
+        }
+        let record = record_of(&recorder.create_record_event());
+        assert_eq!(record.peak_buck_out_root_physical_bytes, Some(350));
+
+        // Absent on every snapshot stays absent on the record.
+        let mut empty_recorder = InvocationRecorder::new(trace_id.clone(), None, start, vec![]);
+        empty_recorder
+            .handle_events(&[Arc::new(BuckEvent::new(
+                start,
+                trace_id,
+                None,
+                None,
+                buck2_data::buck_event::Data::Instant(buck2_data::InstantEvent {
+                    data: Some(buck2_data::instant_event::Data::Snapshot(Box::default())),
+                }),
+            ))])
+            .await
+            .unwrap();
+        let empty_record = record_of(&empty_recorder.create_record_event());
+        assert_eq!(empty_record.peak_buck_out_root_physical_bytes, None);
     }
 }

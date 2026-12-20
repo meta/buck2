@@ -27,6 +27,8 @@ use buck2_execute::re::manager::ReConnectionManager;
 use buck2_fs::fs_util::DiskSpaceStats;
 use buck2_fs::fs_util::disk_space_stats;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
+use buck2_fs::physical_size::PhysicalSizeProbe;
+use buck2_fs::physical_size::PhysicalSizeReading;
 use buck2_hash::IntentionallyStdHashMap;
 use buck2_util::process_stats::process_stats;
 use buck2_util::system_stats::UnixSystemStats;
@@ -186,6 +188,66 @@ impl Drop for DepFileDbSizeSampler {
     }
 }
 
+/// How long the physical-size sampler pauses after each reading.
+const PHYSICAL_SIZE_SAMPLE_DELAY: Duration = Duration::from_secs(1);
+
+/// Keeps the latest physical-size reading of the checkout's top-level `buck-out` root, sampled off
+/// to the side so building a snapshot never performs filesystem I/O or spawns unbounded blocking
+/// tasks.
+pub struct BuckOutRootPhysicalSizeSampler {
+    latest: Mutex<Option<PhysicalSizeReading>>,
+    sampler: OnceLock<tokio::task::JoinHandle<()>>,
+}
+
+impl BuckOutRootPhysicalSizeSampler {
+    /// Starts sampling `buck_out_root` on `rt`, which must outlive the daemon's commands. Re-probes
+    /// on each pass so live redirections or recreated subvolumes are picked up, and pauses after
+    /// each reading completes so at most one blocking call is ever in flight per repo.
+    pub fn start(buck_out_root: AbsNormPathBuf, rt: &tokio::runtime::Handle) -> Arc<Self> {
+        let this = Arc::new(Self {
+            latest: Mutex::new(None),
+            sampler: OnceLock::new(),
+        });
+        let buck_out_root = Arc::new(buck_out_root);
+        let sampling = rt.spawn({
+            let this = Arc::downgrade(&this);
+            let rt = rt.clone();
+            async move {
+                loop {
+                    let root = buck_out_root.dupe();
+                    let measured = rt
+                        .spawn_blocking(move || {
+                            PhysicalSizeProbe::probe(&*root).and_then(|probe| probe.read())
+                        })
+                        .await;
+                    if let Ok(measured) = measured {
+                        let Some(this) = this.upgrade() else {
+                            return;
+                        };
+                        *this.latest.lock().unwrap_or_else(PoisonError::into_inner) = measured;
+                    }
+                    tokio::time::sleep(PHYSICAL_SIZE_SAMPLE_DELAY).await;
+                }
+            }
+        });
+        let _unused = this.sampler.set(sampling);
+        this
+    }
+
+    /// The latest physical-size reading, or `None` if unavailable or not yet sampled.
+    pub fn latest(&self) -> Option<PhysicalSizeReading> {
+        *self.latest.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for BuckOutRootPhysicalSizeSampler {
+    fn drop(&mut self) {
+        if let Some(sampling) = self.sampler.take() {
+            sampling.abort();
+        }
+    }
+}
+
 impl SnapshotCollector {
     pub fn new(
         daemon: Arc<DaemonStateData>,
@@ -208,6 +270,7 @@ impl SnapshotCollector {
     pub async fn create_snapshot(&self) -> buck2_data::Snapshot {
         let mut snapshot = buck2_data::Snapshot::default();
         self.add_system_metrics(&mut snapshot);
+        self.add_buck_out_root_physical_size(&mut snapshot);
         self.add_daemon_metrics(&mut snapshot);
         self.add_re_metrics(&mut snapshot);
         self.add_write_action_cache_metrics(&mut snapshot);
@@ -569,6 +632,14 @@ impl SnapshotCollector {
                 load15,
             });
         }
+    }
+
+    fn add_buck_out_root_physical_size(&self, snapshot: &mut buck2_data::Snapshot) {
+        let Some(reading) = self.tenant.repo.buck_out_root_physical_size.latest() else {
+            return;
+        };
+        snapshot.buck_out_root_physical_bytes = Some(reading.physical_bytes);
+        snapshot.buck_out_root_uncommitted_bytes = reading.uncommitted_bytes;
     }
 
     fn add_tokio_runtime_stats(&self, snapshot: &mut buck2_data::Snapshot) {
@@ -1084,6 +1155,17 @@ mod dep_file_db_size_sampler_tests {
             Arc::new(NoopDepFileStore),
             &tokio::runtime::Handle::current(),
         );
+        assert_eq!(1, Arc::strong_count(&sampler));
+    }
+
+    #[tokio::test]
+    async fn physical_size_sampler_task_does_not_keep_it_alive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root =
+            buck2_fs::paths::abs_norm_path::AbsNormPathBuf::try_from(dir.path().to_path_buf())
+                .expect("abs norm path");
+        let sampler =
+            super::BuckOutRootPhysicalSizeSampler::start(root, &tokio::runtime::Handle::current());
         assert_eq!(1, Arc::strong_count(&sampler));
     }
 }

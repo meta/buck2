@@ -130,12 +130,14 @@ public class KosabiStubgenStepsBuilder {
       steps.addAll(MakeCleanDirectoryIsolatedStep.of(stubsOutputZipDir));
 
       // Java imports feed KSP resolution only; without KSP processors stubgen skips the javac
-      // parse and collects Java declarations alone. Same predicate as KspStepsBuilder.
+      // parse and collects Java declarations alone. Same predicate as KspStepsBuilder, for both
+      // stubgen engines.
       JavacPluginParams annotationProcessorParams =
           extraParams.getResolvedJavacOptions().getJavaAnnotationProcessorParams();
       ImmutableList<ResolvedJavacPluginProperties> kspAnnotationProcessors =
           KspStepsBuilder.getKspAnnotationProcessors(
               getAnnotationProcessors(annotationProcessorParams));
+      boolean skipJavaImports = kspAnnotationProcessors.isEmpty();
       ImmutableSortedSet<RelPath> stubgenSourceFilePaths =
           getStubgenSourceFilePaths(sourceFilePaths);
 
@@ -153,7 +155,8 @@ public class KosabiStubgenStepsBuilder {
                 compilationClasspathBuilder.build(),
                 stubgenOutputDir,
                 stubgenClassOutputDir,
-                reportsOutput));
+                reportsOutput,
+                skipJavaImports));
       } else {
         steps.add(
             new KosabiStubgenStep(
@@ -184,7 +187,7 @@ public class KosabiStubgenStepsBuilder {
                 stubgenClassOutputDir,
                 kotlinCDAnalytics,
                 languageVersion,
-                kspAnnotationProcessors.isEmpty()));
+                skipJavaImports));
       }
 
       steps.add(

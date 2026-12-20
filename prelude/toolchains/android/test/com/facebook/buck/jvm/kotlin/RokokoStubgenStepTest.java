@@ -70,7 +70,8 @@ public class RokokoStubgenStepTest {
         ImmutableList.of(),
         RelPath.get("stubs"),
         RelPath.get("classes"),
-        RelPath.get("reports"));
+        RelPath.get("reports"),
+        true /* skipJavaImports */);
   }
 
   private static ImmutableSortedSet<RelPath> sourcesOf(String... paths) {

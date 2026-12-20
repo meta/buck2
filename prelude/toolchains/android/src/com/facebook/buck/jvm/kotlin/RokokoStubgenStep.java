@@ -19,6 +19,7 @@ import com.facebook.buck.step.StepExecutionResult;
 import com.facebook.buck.step.StepExecutionResults;
 import com.facebook.buck.step.isolatedsteps.IsolatedStep;
 import com.facebook.infer.annotation.Nullsafe;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSortedSet;
@@ -44,6 +45,7 @@ public class RokokoStubgenStep implements IsolatedStep {
   private final RelPath stubgenDir;
   private final RelPath stubClassOutputDir;
   private final RelPath reportsOutput;
+  private final boolean skipJavaImports;
 
   RokokoStubgenStep(
       BuildTargetValue invokingRule,
@@ -52,7 +54,8 @@ public class RokokoStubgenStep implements IsolatedStep {
       ImmutableList<AbsPath> compilationClasspath,
       RelPath stubgenDir,
       RelPath stubClassOutputDir,
-      RelPath reportsOutput) {
+      RelPath reportsOutput,
+      boolean skipJavaImports) {
     this.invokingRule = invokingRule;
     this.rokokoStubgenSo = rokokoStubgenSo;
     this.sourceFilePaths = sourceFilePaths;
@@ -60,6 +63,12 @@ public class RokokoStubgenStep implements IsolatedStep {
     this.stubgenDir = stubgenDir;
     this.stubClassOutputDir = stubClassOutputDir;
     this.reportsOutput = reportsOutput;
+    this.skipJavaImports = skipJavaImports;
+  }
+
+  @VisibleForTesting
+  boolean getSkipJavaImports() {
+    return skipJavaImports;
   }
 
   @Override
@@ -124,10 +133,11 @@ public class RokokoStubgenStep implements IsolatedStep {
               classpathStrings.toArray(new String[0]),
               classesOut,
               stubsOut,
-              logPath);
+              logPath,
+              skipJavaImports);
       LOG.info(
-          "ROKOKO_STUBGEN|%s|jni|sources=%d|error=%s",
-          invokingRule.getFullyQualifiedName(), sources.size(), error);
+          "ROKOKO_STUBGEN|%s|jni|sources=%d|skipJavaImports=%s|error=%s",
+          invokingRule.getFullyQualifiedName(), sources.size(), skipJavaImports, error);
       if (error != null) {
         return new StepExecutionResult(1, Optional.of(error));
       }

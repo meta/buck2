@@ -9,7 +9,7 @@
 load(":go_list.bzl", "GoListOut")
 load(":toolchain.bzl", "GoToolchainInfo", "get_toolchain_env_vars")
 
-def go_list_stdlib(actions: AnalysisActions, go_toolchain: GoToolchainInfo, cgo_enabled: bool) -> Artifact:
+def go_list_stdlib(actions: AnalysisActions, go_toolchain: GoToolchainInfo, build_tags: list[str], cgo_enabled: bool) -> Artifact:
     env = get_toolchain_env_vars(go_toolchain)
 
     # Hack: cut out redundant dependencies as we only care about "src" dir
@@ -17,6 +17,7 @@ def go_list_stdlib(actions: AnalysisActions, go_toolchain: GoToolchainInfo, cgo_
 
     env["CGO_ENABLED"] = "1" if cgo_enabled else "0"
 
+    all_tags = go_toolchain.build_tags + build_tags
     go_list_stdlib_out = actions.declare_output("go_list_stdlib.txt", has_content_based_path = True)
     go_list_args = [
         go_toolchain.go_wrapper,
@@ -25,7 +26,7 @@ def go_list_stdlib(actions: AnalysisActions, go_toolchain: GoToolchainInfo, cgo_
         "--convert-json-stream",
         "list",
         "-json=ImportPath,ImportMap,EmbedFiles,Name,Imports,GoFiles,HFiles,CFiles,CXXFiles,CgoFiles,SFiles,SysoFiles,CgoCFLAGS,CgoCPPFLAGS,IgnoredGoFiles,IgnoredOtherFiles,EmbedPatterns",
-        ["-tags", ",".join(go_toolchain.build_tags)] if go_toolchain.build_tags else [],
+        ["-tags", ",".join(all_tags)] if all_tags else [],
         ["-race"] if go_toolchain.race and cgo_enabled else [],
         ["-asan"] if go_toolchain.asan and cgo_enabled else [],
         "std",

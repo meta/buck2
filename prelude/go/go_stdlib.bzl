@@ -27,7 +27,7 @@ load(":toolchain.bzl", "GoToolchainInfo", "GoVersion")
 def go_stdlib_impl(ctx: AnalysisContext) -> list[Provider]:
     go_toolchain = ctx.attrs._go_toolchain[GoToolchainInfo]
 
-    go_list_stdlib_out = go_list_stdlib(ctx.actions, go_toolchain, ctx.attrs._cgo_enabled)
+    go_list_stdlib_out = go_list_stdlib(ctx.actions, go_toolchain, ctx.attrs._build_tags, ctx.attrs._cgo_enabled)
 
     pkgdir = ctx.actions.declare_output("pkgdir", dir = True, has_content_based_path = True)
 

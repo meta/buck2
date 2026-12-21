@@ -1057,18 +1057,27 @@ impl<K, V> Drop for MiniMutInsertionMap<K, V> {
 impl<K: Clone, V: Clone> Clone for MiniMutInsertionMap<K, V> {
     /// The clone has no spare capacity.
     fn clone(&self) -> Self {
+        self.clone_with_capacity(self.len())
+    }
+}
+
+impl<K: Clone, V: Clone> MiniMutInsertionMap<K, V> {
+    /// A clone with room for `capacity` entries, or for the entries it has if they are more:
+    /// what a copy that will be added to is made as, in one allocation.
+    pub fn clone_with_capacity(&self, capacity: usize) -> Self {
         let len = self.len();
-        if len == 0 {
+        let capacity = capacity.max(len);
+        if capacity == 0 {
             return Self::new();
         }
-        let offsets = layout::checked_offsets::<K, V>(len, true);
+        let offsets = layout::checked_offsets::<K, V>(capacity, true);
         let ptr = alloc_block(offsets.layout);
         let dealloc = DeallocGuard {
             ptr,
             layout: offsets.layout,
         };
         // SAFETY: freshly allocated with this layout.
-        let new = unsafe { Raw::new(ptr, len, true) };
+        let new = unsafe { Raw::new(ptr, capacity, true) };
         let mut guard = InitGuard::new(new.arrays());
         for (i, (key, value)) in self.iter_hashed().enumerate() {
             let hash = key.hash().get();
@@ -1627,6 +1636,34 @@ mod tests {
         assert_eq!(i.next(), Some((1, "a")));
         assert_eq!(i.next(), Some((3, "b")));
         assert_eq!(i.next(), None);
+    }
+
+    #[test]
+    fn test_clone_with_capacity() {
+        let mut map = MiniMutInsertionMap::new();
+        for i in 0..40u32 {
+            map.insert(i, i.to_string());
+        }
+        // Room for more, with and without an index: the entries, their order and lookups are
+        // the map's, and nothing is allocated until the room is used up.
+        for capacity in [0, 40, 45, 200] {
+            let mut clone = map.clone_with_capacity(capacity);
+            assert_eq!(capacity.max(40), clone.capacity());
+            assert!(clone.iter().eq(map.iter()));
+            assert_eq!(Some(&"7".to_owned()), clone.get(&7));
+            clone.assert_invariants();
+            let block = clone.ptr;
+            for i in 40..clone.capacity() as u32 {
+                clone.insert(i, i.to_string());
+            }
+            assert_eq!(block, clone.ptr);
+            assert_eq!(40, map.len());
+            clone.assert_invariants();
+        }
+        let few = MiniMutInsertionMap::<u32, u32>::new().clone_with_capacity(3);
+        assert_eq!((0, 3), (few.len(), few.capacity()));
+        let none = MiniMutInsertionMap::<u32, u32>::new().clone_with_capacity(0);
+        assert_eq!(0, none.capacity());
     }
 
     #[test]

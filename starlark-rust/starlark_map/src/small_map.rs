@@ -80,6 +80,16 @@ impl<K, V> SmallMap<K, V> {
         SmallMap(MiniMutInsertionMap::with_capacity(n))
     }
 
+    /// A clone with room for `capacity` entries, or for the entries it has if they are more.
+    #[inline]
+    pub fn clone_with_capacity(&self, capacity: usize) -> Self
+    where
+        K: Clone,
+        V: Clone,
+    {
+        SmallMap(self.0.clone_with_capacity(capacity))
+    }
+
     /// Number of entries.
     ///
     /// Also inherent, not just reachable through [`Deref`], so that `SmallMap::len` works as a

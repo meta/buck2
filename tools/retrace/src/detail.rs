@@ -97,8 +97,8 @@ pub struct Stage {
     /// the warning that belongs with the number but does not fit the
     /// one-line definition; `None` wherever [`Stage::help`] carries it
     pub caveat: Option<&'static str>,
-    /// `None` is `execute_us`, painted in the action's own build-type
-    /// colour
+    /// `None` is `execute_us`, which has no colour of its own here: every stage bar
+    /// paints it in the window colour `execution_total`
     pub color: Option<[u8; 3]>,
 }
 
@@ -2643,7 +2643,7 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
             None => format!(
                 "{} \u{2014} {}",
                 if src.is_empty() { "(unrecorded)" } else { &src },
-                crate::analyses::classify_type(&src, name)
+                crate::parse::kind_name(&src, name)
             ),
         },
     ));
@@ -3343,7 +3343,7 @@ pub fn analysis_prompt(rec: &Value, question: &str, ctx: &PromptCtx) -> String {
         format!("  full label:  {}", str_of(a, "target")),
         format!(
             "  build type:  {} (heuristic)",
-            crate::analyses::classify_type(src, name)
+            crate::parse::kind_name(src, name)
         ),
         format!(
             "  category:    {}",
@@ -5418,7 +5418,7 @@ mod tests {
         );
         let get = |k: &str| rows.iter().find(|r| r.key == k).map(|r| r.value.clone());
         assert_eq!(get("Target").unwrap(), "z (cxx_link)");
-        assert_eq!(get("Category").unwrap(), "cxx_link \u{2014} binary");
+        assert_eq!(get("Category").unwrap(), "cxx_link \u{2014} library");
         assert_eq!(get("Started").unwrap(), "+100us from selected run origin");
         assert_eq!(get("Wall time").unwrap(), "800us");
         assert!(get("Stages").unwrap().contains("lookup 100us"));

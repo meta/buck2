@@ -474,12 +474,21 @@ fn ready() -> gui::Ready {
 }
 
 fn ready_over(stem: &str) -> gui::Ready {
-    let mut tr = parse::parse(&testdata(&format!("{stem}-trace.json"))).unwrap();
+    ready_over_files(
+        &testdata(&format!("{stem}-trace.json")),
+        &testdata(&format!("{stem}-graph.jsonl")),
+    )
+}
+
+/// A window over the trace file at `trace` and the graph file at `graph`, which are of the
+/// run that the fixtures are of.
+fn ready_over_files(trace: &str, graph: &str) -> gui::Ready {
+    let mut tr = parse::parse(trace).unwrap();
     // the health panel prints these, and on a fixture this small they are
     // whatever the machine did in the sub-millisecond range
     tr.parse_ms = 7;
     tr.index_ms = 3;
-    let g = retrace::graph::load_graph(&testdata(&format!("{stem}-graph.jsonl"))).unwrap();
+    let g = retrace::graph::load_graph(graph).unwrap();
     let run_id = Some("aaaa-bbbb".to_owned());
     let mut quality = retrace::quality::Quality::assess(&tr, run_id.as_deref(), Some(&g));
     let dag = retrace::dag::build_full(&tr, &g, run_id.as_deref()).map(|(b, st)| {
@@ -518,8 +527,19 @@ fn harness(app: gui::Ready) -> egui_kittest::Harness<'static, gui::Ready> {
 }
 
 fn harness_sized(app: gui::Ready, size: egui::Vec2) -> egui_kittest::Harness<'static, gui::Ready> {
+    harness_on(app, size, 1.0)
+}
+
+/// [`harness_sized`], on a screen that draws `pixels` to a point: 2 is a dense screen, and
+/// 1.1 is what a window zoomed to 110% draws at.
+fn harness_on(
+    app: gui::Ready,
+    size: egui::Vec2,
+    pixels: f32,
+) -> egui_kittest::Harness<'static, gui::Ready> {
     let mut h = egui_kittest::Harness::builder()
         .with_size(size)
+        .with_pixels_per_point(pixels)
         .with_options(snapshot_options())
         .build_ui_state(|ui, app| gui::update_ready(app, ui), app);
     // kittest builds its own context, so it does not pass through the
@@ -2443,7 +2463,7 @@ fn tables_breakdown_peers_stall() {
     assert_eq!(
         an.breakdown
             .iter()
-            .find(|r| r.ty == "binary")
+            .find(|r| r.ty == "library")
             .unwrap()
             .total_us,
         800
@@ -4349,6 +4369,535 @@ fn cp_cascade_folded() {
     assert!(!h.state().cascade.fold);
     assert_eq!(h.state().cascade.status, gui::cascade::Status::Complete);
     assert!(h.state().cascade.steps.len() < 84);
+}
+
+/// The color of each box that the scene in `h` filled inside `within`, and of each run of
+/// words there that starts with a mark (`■`), in the order they were painted.
+fn colors_within(
+    h: &egui_kittest::Harness<'_, gui::Ready>,
+    within: egui::Rect,
+) -> (Vec<egui::Color32>, Vec<egui::Color32>) {
+    fn of(
+        shape: &egui::Shape,
+        clip: egui::Rect,
+        within: egui::Rect,
+        fills: &mut Vec<egui::Color32>,
+        marks: &mut Vec<egui::Color32>,
+    ) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    of(shape, clip, within, fills, marks);
+                }
+            }
+            egui::Shape::Rect(filled) => {
+                let seen = filled.rect.intersect(clip);
+                if seen.is_positive() && within.contains_rect(seen) {
+                    fills.push(filled.fill);
+                }
+            }
+            egui::Shape::Text(text) if text.galley.job.text.starts_with('\u{25a0}') => {
+                let seen = text.visual_bounding_rect().intersect(clip);
+                if seen.is_positive() && within.contains_rect(seen) {
+                    marks.push(text.galley.job.sections[0].format.color);
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut fills, mut marks) = (Vec::new(), Vec::new());
+    for clipped in &h.output().shapes {
+        of(
+            &clipped.shape,
+            clipped.clip_rect,
+            within.expand(1.0),
+            &mut fills,
+            &mut marks,
+        );
+    }
+    (fills, marks)
+}
+
+/// Where the detail of the selected action is drawn.
+fn detail_window(h: &egui_kittest::Harness<'_, gui::Ready>) -> egui::Rect {
+    h.ctx
+        .memory(|memory| memory.area_rect(egui::Id::new(("popup", "detail"))))
+        .expect("the detail's window")
+}
+
+/// Where the chart of the chronology is drawn in the detail: between the line that says how
+/// to read it and the list of what was observed.
+fn chart_of_the_chronology(h: &egui_kittest::Harness<'_, gui::Ready>) -> egui::Rect {
+    let above = h.get_by_label_contains("hatching means").rect();
+    let below = h.get_by_label("Observation").rect();
+    let window = detail_window(h);
+    assert!(above.bottom() < below.top() && below.top() < window.bottom());
+    egui::Rect::from_min_max(
+        egui::pos2(window.left(), above.bottom()),
+        egui::pos2(window.right(), below.top()),
+    )
+}
+
+/// Where the bar of the action at `index` is drawn on the timeline.
+fn bar_on_the_timeline(app: &gui::Ready, index: usize) -> egui::Rect {
+    let action = app.tr.acts[index];
+    let x = |us: f64| app.canvas_x0 + ((us - app.t_left) / app.upp) as f32;
+    let top = app.canvas_y0 + action.lane as f32 * app.row_h - app.scroll;
+    egui::Rect::from_min_max(
+        egui::pos2(x(action.ts as f64), top),
+        egui::pos2(x((action.ts + action.dur) as f64), top + app.row_h),
+    )
+}
+
+/// An action's execution is one green in its stage bar and in the line of its stages,
+/// whatever the class of the action: the color of the class is for the bar on the timeline.
+#[test]
+fn execution_is_one_green_in_the_detail_of_an_action_of_every_class() {
+    let green = retrace::config::ui_color(retrace::config::UI_EXECUTION_TOTAL);
+    assert_eq!(green, egui::Color32::from_rgb(0x2e, 0x8b, 0x57));
+    for (class, class_name) in retrace::types::CLASS_NAMES.into_iter().enumerate() {
+        let mut app = ready_over("activity");
+        let action = app
+            .tr
+            .acts
+            .iter()
+            .position(|a| app.tr.names[a.name as usize] == "input_setup (cxx_compile)")
+            .expect("the fixture has the action");
+        let tr = Arc::get_mut(&mut app.tr).expect("fixture trace is uniquely owned");
+        tr.acts[action].color = class as u8;
+        app.select(action);
+        let mut h = harness(app);
+        let of_class = retrace::config::class_color(class);
+        assert_ne!(of_class, green);
+
+        let bar = h.get_by_label("Stage totals \u{2014} show stages");
+        let said = bar.value().unwrap_or_default();
+        assert!(said.contains("execution"), "{said}");
+        let (pieces, _) = colors_within(&h, bar.rect());
+        assert!(
+            pieces.contains(&green),
+            "{class_name}: the bar should have execution in its one green: {pieces:?}"
+        );
+        assert!(
+            !pieces.contains(&of_class),
+            "{class_name}: no piece of the bar should be in the color of the class"
+        );
+
+        // the lines of the stages, each after a mark in the color of its piece
+        click(&mut h, "Stage totals \u{2014} show stages");
+        h.get_by_label(STAGE_BODY_EXPLANATION);
+        let (_, marks) = colors_within(&h, detail_window(&h));
+        assert!(
+            marks.contains(&green),
+            "{class_name}: the line of execution should have a mark in its one green: {marks:?}"
+        );
+        assert!(!marks.contains(&of_class), "{class_name}: {marks:?}");
+    }
+}
+
+/// A test of a `buck2 test` command has a stage bar and a chronology as an action has, and
+/// the run of its process is the same green in both.
+#[test]
+fn the_run_of_a_test_is_the_green_of_execution_in_its_stage_bar_and_its_chronology() {
+    let green = retrace::config::ui_color(retrace::config::UI_EXECUTION_TOTAL);
+    let scratch = tempfile::tempdir().unwrap();
+    let log = retrace::ingest::testlog::memory_pressure_log(scratch.path());
+    let (mut app, _scratch) = ready_over_the_log(log, scratch);
+    let stopped = test_named(&app, "alpha_test (test: Alpha.stopped)");
+    assert_eq!(app.tr.acts[stopped].color, retrace::types::CLASS_TEST);
+    let of_tests = retrace::config::class_color(usize::from(retrace::types::CLASS_TEST));
+    app.select(stopped);
+    let mut h = harness(app);
+    settle(&mut h);
+
+    let bar = h.get_by_label("Stage totals \u{2014} show stages").rect();
+    let (pieces, _) = colors_within(&h, bar);
+    assert!(pieces.contains(&green), "{pieces:?}");
+    assert!(!pieces.contains(&of_tests), "{pieces:?}");
+
+    // The stage bar is under the chart of the chronology.
+    click_disclosure(&mut h, "Chronological activity");
+    h.get_by_label("Recorded client-clock activity")
+        .scroll_to_me();
+    h.run();
+    let (runs, _) = colors_within(&h, chart_of_the_chronology(&h));
+    assert!(
+        runs.contains(&green),
+        "the chronology should have the run that counted in the green of execution: {runs:?}"
+    );
+    assert!(!runs.contains(&of_tests), "{runs:?}");
+}
+
+/// The glossary has a square in each stage's color before its name: execution's is its one
+/// green, as every stage bar has it.
+#[test]
+fn the_glossary_has_execution_in_the_green_that_every_stage_bar_has_it_in() {
+    let mut app = ready();
+    app.panels.glossary = true;
+    let mut h = harness(app);
+    let execution = retrace::detail::STAGE_EXEC_IDX;
+    h.get_by_label(retrace::detail::STAGES[execution].label)
+        .scroll_to_me();
+    h.run();
+    let name = h
+        .get_by_label(retrace::detail::STAGES[execution].label)
+        .rect();
+    let square = h
+        .query_all_by_label("\u{25a0}")
+        .map(|square| square.rect())
+        .find(|square| (square.center().y - name.center().y).abs() < 4.0)
+        .expect("the stage has a square of its color");
+    let (_, marks) = colors_within(&h, square.expand(2.0));
+    assert_eq!(
+        marks,
+        [retrace::config::ui_color(
+            retrace::config::UI_EXECUTION_TOTAL
+        )]
+    );
+}
+
+/// A line of hatching in a scene.
+struct HatchLine {
+    /// Where the line starts.
+    from: egui::Pos2,
+    /// What the line is clipped to: the box that is hatched, where it is in view.
+    hatched: egui::Rect,
+    color: egui::Color32,
+    /// The color of what is under the middle of the line: of the last box that was filled
+    /// there before the line was drawn.
+    under: egui::Color32,
+    /// That box.
+    over: egui::Rect,
+}
+
+/// Each line of hatching that is seen within `within` in the scene in `h`. A line whose
+/// middle a later box was filled over is not seen. A line of hatching is one point wide
+/// and rises to the right by as much as it goes to the right; so do the lines of the corner
+/// that a window is resized by, which `within` has to leave out.
+fn hatching_within(
+    h: &egui_kittest::Harness<'_, gui::Ready>,
+    within: egui::Rect,
+) -> Vec<HatchLine> {
+    fn of(
+        shape: &egui::Shape,
+        clip: egui::Rect,
+        filled: &mut Vec<(egui::Rect, egui::Color32)>,
+        lines: &mut Vec<(egui::Pos2, HatchLine)>,
+    ) {
+        match shape {
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    of(shape, clip, filled, lines);
+                }
+            }
+            egui::Shape::Rect(rect) if rect.fill.a() == 255 => {
+                let seen = rect.rect.intersect(clip);
+                lines.retain(|(middle, _)| !seen.contains(*middle));
+                filled.push((seen, rect.fill));
+            }
+            egui::Shape::LineSegment {
+                points: [from, to],
+                stroke,
+            } if stroke.width == 1.0
+                && to.x > from.x
+                && ((to.x - from.x) - (from.y - to.y)).abs() < 0.01 =>
+            {
+                let middle = from.lerp(*to, 0.5);
+                if !clip.contains(middle) {
+                    return;
+                }
+                let under = filled.iter().rev().find(|(rect, _)| rect.contains(middle));
+                if let Some((over, under)) = under {
+                    let line = HatchLine {
+                        from: *from,
+                        hatched: clip,
+                        color: stroke.color,
+                        under: *under,
+                        over: *over,
+                    };
+                    lines.push((middle, line));
+                }
+            }
+            _ => {}
+        }
+    }
+    let (mut filled, mut lines) = (Vec::new(), Vec::new());
+    for clipped in &h.output().shapes {
+        of(&clipped.shape, clipped.clip_rect, &mut filled, &mut lines);
+    }
+    lines
+        .into_iter()
+        .filter(|(middle, _)| within.contains(*middle))
+        .map(|(_, line)| line)
+        .collect()
+}
+
+/// The colors that the scene in `h` has hatching over within `within`. Each line of the
+/// hatching is held to three things. It is in the stroke for the color that is under it,
+/// which is easy to tell on that color. It runs through the middles of the pixels, where a
+/// slanted line is drawn at its full strength: there its x and its y add up to a whole
+/// number of pixels. And it is a whole number of steps from the other lines of its box, a
+/// step being 4 points to the nearest pixel, so that the gaps between the lines are equal.
+#[track_caller]
+fn hatched_and_told(
+    h: &egui_kittest::Harness<'_, gui::Ready>,
+    within: egui::Rect,
+) -> Vec<egui::Color32> {
+    let scale = h.ctx.pixels_per_point();
+    let step = (4.0 * scale).round();
+    let mut hatched = Vec::new();
+    // the first line of each box that is hatched, in pixels along the slant
+    let mut firsts: Vec<(egui::Rect, f32)> = Vec::new();
+    for line in hatching_within(h, within) {
+        let HatchLine { from, under, .. } = line;
+        let pixels = (from.x + from.y) * scale;
+        assert!(
+            (pixels - pixels.round()).abs() < 0.01,
+            "a line of the hatching over {under:?} starts at {from:?}, between the pixels"
+        );
+        let first = match firsts.iter().find(|(of, _)| *of == line.hatched) {
+            Some((_, first)) => *first,
+            None => {
+                firsts.push((line.hatched, pixels));
+                pixels
+            }
+        };
+        let steps = (pixels - first) / step;
+        assert!(
+            (steps - steps.round()).abs() < 0.01,
+            "the lines of the hatching over {under:?} are not {step} pixels apart: one is \
+             {} pixels from the first",
+            pixels - first
+        );
+        assert_eq!(
+            line.color,
+            gui::colors::hatch_on(under),
+            "the hatching over {under:?}"
+        );
+        let apart = retrace::config::contrast(line.color, under);
+        assert!(
+            apart >= 2.5,
+            "hatching in {:?} over {under:?} is only {apart:.2}:1 from it",
+            line.color
+        );
+        if !hatched.contains(&under) {
+            hatched.push(under);
+        }
+    }
+    hatched
+}
+
+/// The color of a stage, by the stage's key.
+fn color_of_stage(key: &str) -> egui::Color32 {
+    let at = retrace::detail::STAGES
+        .iter()
+        .position(|stage| stage.key == key)
+        .expect("a stage has the key");
+    retrace::config::stage_color(at)
+}
+
+/// Hatching says that a state was cancelled, that a run was discarded or that buck2 held a
+/// command back. It is easy to tell on whatever it is drawn over: on the blue of the bar of a
+/// compiler and on execution's green as on the pale tint of a discarded run. And it is so
+/// on any screen: on one that draws a pixel to a point, on a dense one, and in a window that
+/// is zoomed, which draws 1.1 pixels to a point.
+#[test]
+fn hatching_is_easy_to_tell_on_whatever_it_is_drawn_over() {
+    use retrace::config;
+    let size = egui::vec2(1450.0, 900.0);
+    for pixels in [1.0, 1.1, 1.5, 2.0] {
+        // A state that was cancelled while the action went on: on the timeline it is
+        // hatched over the color of the action's class, and in the chronology over its
+        // stage's color.
+        let app = select_fixture_action("activity", "fallback (rustc)");
+        let action = app.selected.expect("the action is selected");
+        let of_class = config::class_color(usize::from(app.tr.acts[action].color));
+        assert_eq!(
+            of_class,
+            config::class_color(0),
+            "a compiler makes an object"
+        );
+        let mut h = harness_on(app, size, pixels);
+        assert_eq!(h.ctx.pixels_per_point(), pixels);
+        let bar = bar_on_the_timeline(h.state(), action);
+        assert_eq!(hatched_and_told(&h, bar), [of_class], "at {pixels}");
+        click_disclosure(&mut h, "Chronological activity");
+        h.get_by_label("Recorded client-clock activity");
+        let chart = chart_of_the_chronology(&h);
+        assert_eq!(
+            hatched_and_told(&h, chart),
+            [color_of_stage("materialize_us")],
+            "at {pixels}"
+        );
+
+        // A run that buck2 stopped and discarded, and the hold after it: on the timeline
+        // over a pale tint of the bar's color and over the color of a hold, and in the
+        // chronology over execution's green.
+        let scratch = tempfile::tempdir().unwrap();
+        let log = retrace::ingest::testlog::memory_pressure_log(scratch.path());
+        let (mut app, _scratch) = ready_over_the_log(log, scratch);
+        let stopped = test_named(&app, "alpha_test (test: Alpha.stopped)");
+        let of_tests = config::class_color(usize::from(app.tr.acts[stopped].color));
+        let tint = gui::colors::discarded_run(of_tests, config::ui_color(config::UI_STAGE_TAIL));
+        app.select(stopped);
+        let mut h = harness_on(app, size, pixels);
+        settle(&mut h);
+        let bar = bar_on_the_timeline(h.state(), stopped);
+        assert_eq!(
+            hatched_and_told(&h, bar),
+            [tint, color_of_stage("memory_hold_us")],
+            "the run that was discarded, and then the hold, at {pixels}"
+        );
+        click_disclosure(&mut h, "Chronological activity");
+        h.get_by_label("Recorded client-clock activity")
+            .scroll_to_me();
+        h.run();
+        let chart = chart_of_the_chronology(&h);
+        assert_eq!(
+            hatched_and_told(&h, chart),
+            [color_of_stage("execute_us")],
+            "at {pixels}"
+        );
+    }
+}
+
+/// Nothing of hatching is drawn outside the box that is hatched. A line of it has a width
+/// and soft edges, and its ends are on the edges of the box: with a stroke that is near
+/// white they would show as dots along the box, on the dark ground of a chronology.
+///
+/// So in the picture of a chronology with a discarded run, the row of pixels above the
+/// hatched run and the row below it are each of one color from end to end, and so are the
+/// column to its left and the column to its right.
+#[test]
+fn hatching_stays_inside_what_is_hatched() {
+    if !pictures_are_compared() {
+        return;
+    }
+    for scale in [1.0, 1.5] {
+        let scratch = tempfile::tempdir().unwrap();
+        let log = retrace::ingest::testlog::memory_pressure_log(scratch.path());
+        let (mut app, _scratch) = ready_over_the_log(log, scratch);
+        let stopped = test_named(&app, "alpha_test (test: Alpha.stopped)");
+        app.select(stopped);
+        let mut h = harness_on(app, egui::vec2(1450.0, 900.0), scale);
+        settle(&mut h);
+        click_disclosure(&mut h, "Chronological activity");
+        h.get_by_label("Recorded client-clock activity")
+            .scroll_to_me();
+        h.run();
+        let green = color_of_stage("execute_us");
+        // the run is the box that was filled in the green under the hatching
+        let run = hatching_within(&h, chart_of_the_chronology(&h))
+            .into_iter()
+            .find(|line| line.under == green)
+            .expect("the discarded run is hatched over the green of execution")
+            .over;
+        let lines = gui::colors::hatch_on(green);
+        assert!(retrace::config::contrast(lines, green) > 3.0);
+
+        let picture = h.render().expect("the scene is drawn");
+        let width = picture.width() as usize;
+        let pixels = picture.as_raw();
+        let at = |x: usize, y: usize| {
+            let at = (y * width + x) * 4;
+            [pixels[at], pixels[at + 1], pixels[at + 2]]
+        };
+        // the run in pixels, as the window cuts a clip to whole pixels
+        let whole = |points: f32| (points * scale).round() as usize;
+        let (left, right) = (whole(run.left()), whole(run.right()));
+        let (top, bottom) = (whole(run.top()), whole(run.bottom()));
+        assert!(right - left > 40 && bottom - top > 6, "{run:?}");
+        // The corners are left out: the neighbours of the run meet there.
+        let along = left + 2..right - 2;
+        let down = top + 2..bottom - 2;
+        let row = |y: usize| along.clone().map(|x| at(x, y)).collect::<Vec<_>>();
+        let column = |x: usize| down.clone().map(|y| at(x, y)).collect::<Vec<_>>();
+        let of_one_color = |pixels: &[[u8; 3]]| pixels.iter().all(|pixel| *pixel == pixels[0]);
+        // The run itself is hatched: the rows and columns just inside it are not of one color.
+        for inside in [
+            row(top + 1),
+            row(bottom - 2),
+            column(left + 1),
+            column(right - 2),
+        ] {
+            assert!(!of_one_color(&inside), "at {scale}: {run:?} is not hatched");
+        }
+        let around = [
+            ("the row above", row(top - 1)),
+            ("the row below", row(bottom)),
+            ("the column to the left of", column(left - 1)),
+            ("the column to the right of", column(right)),
+        ];
+        for (which, outside) in around {
+            assert!(
+                of_one_color(&outside),
+                "at {scale}: {which} the hatched run has pixels of the hatching: {:?}",
+                outside
+                    .iter()
+                    .filter(|pixel| **pixel != outside[0])
+                    .take(4)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+/// The critical path's window hatches what was not measured in two places: the share of its
+/// composition bar that is of steps with no counters, and such a step in the strip of its
+/// steps, under a scheme in which the step's own color is a stage's too. Both are hatched
+/// over the color of what was not measured, in the stroke for that color.
+#[test]
+fn the_critical_path_hatches_what_was_not_measured_in_the_stroke_for_its_color() {
+    let not_measured = retrace::config::ui_color(retrace::config::UI_UNMEASURED);
+    let window = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.ctx
+            .memory(|memory| {
+                memory.area_rect(egui::Id::new(("popup", "Critical path (dependency graph)")))
+            })
+            .expect("the critical path's window")
+    };
+    // The smoke fixture with its last action made the longest: the critical path then ends
+    // in that action, which has no counters.
+    let scratch = tempfile::tempdir().unwrap();
+    let trace = std::fs::read_to_string(testdata("smoke-trace.json")).unwrap();
+    let brief = r#""name":"w (genrule)","ts":1000450,"dur":300,"#;
+    let long = r#""name":"w (genrule)","ts":1000450,"dur":3000,"#;
+    assert!(trace.contains(brief));
+    let path = scratch.path().join("slow-trace.json");
+    std::fs::write(&path, trace.replace(brief, long)).unwrap();
+    let over_the_path = || {
+        let mut app = ready_over_files(path.to_str().unwrap(), &testdata("smoke-graph.jsonl"));
+        let last = *app.cp_list.last().expect("the build has a critical path");
+        assert_eq!(app.tr.names[app.tr.acts[last].name as usize], "w (genrule)");
+        app.panels.cp = true;
+        let mut h = harness(app);
+        h.run();
+        let bar = h
+            .get_by_label("Counter composition of the critical path")
+            .rect();
+        // the strip of steps is above the bar
+        let window = window(&h);
+        let strip = egui::Rect::from_min_max(window.min, egui::pos2(window.right(), bar.top()));
+        (h, bar, strip)
+    };
+
+    let (h, bar, strip) = over_the_path();
+    assert_eq!(
+        hatched_and_told(&h, bar),
+        [not_measured],
+        "the share of the composition bar"
+    );
+    // In the built-in scheme a step with no counters is drawn in the color of its class.
+    assert_eq!(hatched_and_told(&h, strip), [], "the strip of steps");
+
+    under_the_second_scheme();
+    let (h, bar, strip) = over_the_path();
+    assert_eq!(
+        hatched_and_told(&h, strip),
+        [not_measured],
+        "the step with no counters, in the strip of steps"
+    );
+    assert_eq!(hatched_and_told(&h, bar), [not_measured]);
 }
 
 #[test]

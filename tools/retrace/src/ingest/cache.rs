@@ -49,9 +49,9 @@ use crate::types::Outcome;
 
 /// Bump when scan/emission semantics change, even if the wire format does
 /// not. This is deliberately independent of GUI-only binary rebuilds.
-/// Version 22 has a row for each step of the command itself: a wait for another command, a
-/// sync of the file watcher, the sending of a file to a device.
-pub(super) const CONVERSION_VERSION: u32 = 22;
+/// Version 24 gives the bar of an action the class that its category says, as the tables
+/// and the action's detail do.
+pub(super) const CONVERSION_VERSION: u32 = 24;
 
 #[cfg(not(unix))]
 fn content_digest(path: &Path, cancel: Option<&AtomicBool>) -> anyhow::Result<[u8; 20]> {

@@ -489,7 +489,7 @@ fn chart(ui: &mut egui::Ui, profile: &CommandProfile, state: &mut State) {
                             // produce thousands of full-width hatch patterns per frame.
                             // Every interval retains its canceled tooltip and detail.
                             if span.cancelled && state.selection == Selection::Lifecycle(i) {
-                                widgets::hatch(ui.painter(), r);
+                                widgets::hatch(ui.painter(), r, color(kind));
                             }
                             let hit = r.expand2(egui::vec2((3.0 - r.width()).max(0.0) / 2.0, 0.0));
                             if ui

@@ -1634,7 +1634,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
             .min_col_width(150.0)
             .show(ui, |ui| {
                 for si in 0..crate::detail::STAGE_N {
-                    let c = crate::config::stage_color(si).unwrap_or(colors::CLASS_COLORED_MARK);
+                    let c = crate::config::stage_color(si);
                     // The square is in the stage's color. Its name is in the look's
                     // ink: many of the colors are too pale to write in.
                     ui.horizontal(|ui| {

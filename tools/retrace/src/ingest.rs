@@ -2696,6 +2696,40 @@ mod tests {
         }
     }
 
+    /// An action that a cache served has a `cache` bar, whichever cache it was: one of the
+    /// two action caches, a dep file, or remote execution's own cache. Its bar and the count
+    /// of the cache hits go by the same sign.
+    #[test]
+    fn the_bar_of_an_action_that_any_cache_served_is_of_the_class_cache() {
+        use buck2_data::ActionExecutionKind as Kind;
+        let class = |kind: Kind| {
+            let (d, _scratch) = crate::scratch_dir();
+            let log = testlog::cached_execution_log(&d, kind as i32, false, false);
+            let tr = run(&Source::Path(log), &d, &d, false).unwrap().trace();
+            let action = tr
+                .acts
+                .iter()
+                .find(|act| act.flags & crate::types::F_NOT_RECIPE == 0)
+                .expect("the log has one action");
+            let hit = action.flags & crate::types::F_CACHE_HIT != 0;
+            assert_eq!(tr.n_hits, usize::from(hit), "{kind:?}");
+            (crate::types::CLASS_NAMES[usize::from(action.color)], hit)
+        };
+        for served in [
+            Kind::ActionCache,
+            Kind::LocalActionCache,
+            Kind::LocalDepFile,
+            Kind::RemoteDepFileCache,
+            Kind::RemoteServedFromCache,
+        ] {
+            assert_eq!(class(served), ("cache", true), "{served:?}");
+        }
+        // one that ran is of the kind that its category says
+        for ran in [Kind::Local, Kind::Remote, Kind::RemoteDeduplicated] {
+            assert_eq!(class(ran), ("object", false), "{ran:?}");
+        }
+    }
+
     #[test]
     fn remote_execution_missing_new_timing_fields_does_not_prove_reuse() {
         // Older/default RemoteCommand payloads have cache_hit=false and

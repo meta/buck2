@@ -76,8 +76,12 @@ struct CacheArgs {
 
 #[derive(serde::Deserialize)]
 struct XArgs<'a> {
+    /// The executor. Nothing here goes by it, but a row whose `kind` is no text has a
+    /// malformed field: it is read again without the field, and the field is counted.
+    #[serde(borrow, rename = "kind")]
+    _kind: Option<Cow<'a, str>>,
     #[serde(borrow)]
-    kind: Option<Cow<'a, str>>,
+    src: Option<Cow<'a, str>>,
     exit: Option<i64>,
     sig: Option<i64>,
     // `failed` is a boolean on actions but a count on run-end records.
@@ -135,36 +139,204 @@ impl Intern {
     }
 }
 
-pub fn classify(name: &str, kind: Option<&str>) -> u8 {
-    if matches!(
-        kind,
-        Some("action_cache") | Some("local_action_cache") | Some("remote_served_from_cache")
-    ) {
-        return 6;
+/// The kinds that an action's category or name can say it is of, each as its place in
+/// [`CLASS_NAMES`]. With [`CLASS_OTHER`] they are the kinds of thing built.
+const OBJECT: u8 = 0;
+const LIBRARY: u8 = 1;
+const BINARY: u8 = 2;
+const GENERATED: u8 = 3;
+const SCRIPT: u8 = 4;
+/// The class of the bar of an action that a cache served, whatever the action builds.
+const CLASS_CACHE: u8 = 6;
+
+/// The Buck2 categories whose kind is fixed, kind by kind in the order of the rule's lines.
+/// They are looked up before the words of a category are read, so that `http_archive` is no
+/// archive and `cuda_compile_prepare` compiles nothing.
+pub(crate) const CATEGORY_KINDS: [(&str, u8); 24] = [
+    // what a genrule makes, and what Buck2 fetches
+    ("genrule", GENERATED),
+    ("download_file", GENERATED),
+    ("cas_artifact", GENERATED),
+    ("http_archive", GENERATED),
+    // what Buck2 does itself, with no command: it writes a file, copies one, or makes a
+    // directory of links
+    ("write", SCRIPT),
+    ("write_json", SCRIPT),
+    ("write_macros_to_file", SCRIPT),
+    ("write_hmap", SCRIPT),
+    ("copy", SCRIPT),
+    ("symlinked_dir", SCRIPT),
+    ("assembled_dir", SCRIPT),
+    // Compilers whose category does not say that they compile. The Kotlin compiler has one
+    // prefix that is joined to its name with no underscore. One link makes a single object.
+    ("rustc", OBJECT),
+    ("javac_and_jar", OBJECT),
+    ("pre_dex", OBJECT),
+    ("semanticdbkotlinc", OBJECT),
+    ("ocaml_complete_obj_link", OBJECT),
+    // The linker where it makes the interface of a shared library, and a shared library with
+    // its symbols stripped. A link with no more to its category makes a shared library: the
+    // link of an executable says what it links. One link makes a library of shaders.
+    ("generate_shared_library_interface", LIBRARY),
+    ("strip_shared_lib", LIBRARY),
+    ("cxx_link", LIBRARY),
+    ("apple_metallib_link", LIBRARY),
+    // an executable with its symbols stripped
+    ("strip_executable", BINARY),
+    // what is written down for a compile, and compiles nothing
+    ("cxx_compilation_database", CLASS_OTHER),
+    ("filter_modules_precompile_argsfile", CLASS_OTHER),
+    ("cuda_compile_prepare", CLASS_OTHER),
+];
+
+/// The categories of the Kotlin and the Java compiler, which also end the category of the
+/// compiler where it makes only a library's interface: `source_only_abi_kotlincd_jar`.
+const COMPILER_ENDINGS: [&str; 3] = ["kotlinc", "javacd_jar", "kotlincd_jar"];
+
+/// The categories of the optimiser, over one object or over one member of an archive, which
+/// also begin its category for one kind of link: `thin_lto_opt_object_rust_binary`. It makes
+/// an object of either.
+const OPTIMISER_BEGINNINGS: [&str; 2] = ["thin_lto_opt_object", "thin_lto_opt_archive"];
+
+/// The words of a link's category that say that it makes a shared library.
+const SHARED_LIBRARY_LINKS: [&str; 7] = [
+    "shared",
+    "link_group",
+    "stub_library",
+    "interface",
+    "omnibus",
+    "dynamic_thunk",
+    "native_extension",
+];
+
+/// The endings of the file of a shared library.
+const SHARED_LIBRARY_ENDINGS: [&str; 3] = [".so", ".dylib", ".dll"];
+
+/// What the name of a link's action holds where the link's output is in an Apple framework.
+const FRAMEWORK_DIRECTORY: &str = ".framework/";
+
+/// Whether `category` is of a link: it is `link`, or has the word `link` after an
+/// underscore, as `cxx_link` and `cxx_link_executable` have. `link_groups_extract_syms`,
+/// which lists symbols, has the word at its start. `symlinked_dir` and
+/// `static_archive_linker` have the letters and not the word.
+fn is_link(category: &str) -> bool {
+    category == "link" || category.split('_').skip(1).any(|word| word == "link")
+}
+
+/// Whether `category` has `words` as words of its own: with an underscore or an end of the
+/// category on each side of them. `cxx_link_rust_shared` has `shared`, and
+/// `cxx_link_unshared` has only its letters.
+fn has_words(category: &str, words: &str) -> bool {
+    category.match_indices(words).any(|(at, _)| {
+        let (before, after) = (&category[..at], &category[at + words.len()..]);
+        (before.is_empty() || before.ends_with('_')) && (after.is_empty() || after.starts_with('_'))
+    })
+}
+
+/// Whether `name`, in small letters, holds the file of a shared library: an ending of such
+/// a file at the end of the name or before a space, a closing bracket or a version (a dot
+/// and a digit, as in `libx.so.1`), or the directory of a framework. The letters of an
+/// ending inside a word are no file: `json.sorter` is none.
+fn names_a_shared_library(name: &str) -> bool {
+    let ends_a_file = |after: &str| {
+        let mut rest = after.chars();
+        match rest.next() {
+            None | Some(' ' | ')') => true,
+            Some('.') => rest.next().is_some_and(|digit| digit.is_ascii_digit()),
+            Some(_) => false,
+        }
+    };
+    name.contains(FRAMEWORK_DIRECTORY)
+        || SHARED_LIBRARY_ENDINGS.iter().any(|ending| {
+            name.match_indices(ending)
+                .any(|(at, _)| ends_a_file(&name[at + ending.len()..]))
+        })
+}
+
+/// What kind of thing an action builds, as its place in [`CLASS_NAMES`]: one of the six from
+/// `object` to `other`. Everything that says what kind an action is asks here: the colour of
+/// its bar on the timeline and the chip that names the colour, its detail, the tables and
+/// `--json`. So they agree.
+///
+/// `category` is Buck2's category of the action, the `args.src` of its row, and it decides,
+/// by the first line of the rule that fits it. A link is the one category that can leave
+/// the kind open: it is a `library` where its category has a word that says that it makes a
+/// shared library or `name` holds the file of one, and a `binary` otherwise. The words of
+/// the rule are words: they are cut off by underscores. A category that is not known
+/// here is `other`, whatever the action is called: a name holds a target and a file, and
+/// their words say nothing of what the action does. Only a row with no category at all
+/// goes by its name.
+pub fn kind_of(category: &str, name: &str) -> u8 {
+    if category.is_empty() {
+        return kind_of_name(name);
     }
+    let lowered;
+    let category = if category.bytes().any(|b| b.is_ascii_uppercase()) {
+        lowered = category.to_ascii_lowercase();
+        lowered.as_str()
+    } else {
+        category
+    };
+    if let Some((_, kind)) = CATEGORY_KINDS.iter().find(|(known, _)| *known == category) {
+        return *kind;
+    }
+    if category.starts_with("genrule_") {
+        // a genrule that says what type of thing it generates
+        GENERATED
+    } else if COMPILER_ENDINGS.iter().any(|compiler| {
+        let before = category.strip_suffix(compiler);
+        before.is_some_and(|before| before.is_empty() || before.ends_with('_'))
+    }) || OPTIMISER_BEGINNINGS.iter().any(|optimiser| {
+        let after = category.strip_prefix(optimiser);
+        after.is_some_and(|after| after.is_empty() || after.starts_with('_'))
+    }) {
+        OBJECT
+    } else if is_link(category) {
+        let shared = SHARED_LIBRARY_LINKS
+            .iter()
+            .any(|words| has_words(category, words))
+            || names_a_shared_library(&name.to_ascii_lowercase());
+        if shared { LIBRARY } else { BINARY }
+    } else if category.contains("archive") {
+        // a static library
+        LIBRARY
+    } else if category.contains("compile") {
+        OBJECT
+    } else {
+        CLASS_OTHER
+    }
+}
+
+/// [`kind_of`] as the name of the kind: what the tables and an action's detail call it.
+pub fn kind_name(category: &str, name: &str) -> &'static str {
+    CLASS_NAMES[usize::from(kind_of(category, name))]
+}
+
+/// The kind of an action whose row has no category, by the words and the suffix of its name.
+fn kind_of_name(name: &str) -> u8 {
     let base = name.rsplit('/').next().unwrap_or(name);
     let last = base.rsplit(' ').next().unwrap_or(base);
     if last.ends_with(".o") || last.ends_with(".obj") || name.contains("compile") {
-        0
+        OBJECT
     } else if last.ends_with(".a")
         || last.ends_with(".so")
         || last.ends_with(".dylib")
         || name.contains("library")
     {
-        1
+        LIBRARY
     } else if name.contains("link") || name.contains("binary") {
-        2
+        BINARY
     } else if name.contains("genrule")
         || name.contains("write")
         || name.contains("generated")
         || name.contains("symlink")
         || name.contains("copy")
     {
-        3
+        GENERATED
     } else if last.ends_with(".sh") || last.ends_with(".py") || name.contains("script") {
-        4
+        SCRIPT
     } else {
-        5
+        CLASS_OTHER
     }
 }
 
@@ -416,15 +588,15 @@ impl ChunkOut {
         {
             self.rejected_fields += 1;
         }
-        let (kind, failed, hit) = match &r.args {
+        let (src, failed, hit) = match &r.args {
             Some(a) => (
-                a.kind.as_deref(),
+                a.src.as_deref().unwrap_or_default(),
                 a.failed.as_ref().and_then(|value| value.as_bool()) == Some(true)
                     || a.exit.unwrap_or(0) != 0
                     || a.sig.unwrap_or(0) != 0,
                 a.cache.is_some(),
             ),
-            None => (None, false, false),
+            None => ("", false, false),
         };
         let test = r.cat == Some("test");
         let step = r.cat == Some("command");
@@ -443,8 +615,12 @@ impl ChunkOut {
         } else if step {
             // whatever it is called: the name of a file that it sent says nothing of it
             CLASS_OTHER
+        } else if hit {
+            // A cache served it, whatever it builds: the one sign of that is the row's
+            // `cache`, which the count of the cache hits goes by too.
+            CLASS_CACHE
         } else {
-            classify(name, kind)
+            kind_of(src, name)
         };
         // cache/phase bookkeeping rows must not inflate span; a test or a step of the
         // command is work of the command
@@ -1707,10 +1883,12 @@ mod tests {
         assert_eq!(tr.n_hits, 1);
         assert_eq!(tr.n_failed, 1);
         assert_eq!(tr.busy, 1_800); // all rows, phases included
-        // cache-hit action classed "cache" via kind, genrule via name
+        // cache-hit action classed "cache" via kind, the others via their categories: the
+        // genrule, the compiler, and a phase, which is of no kind
         assert_eq!(tr.class_count[6], 1);
         assert_eq!(tr.class_count[3], 1);
-        assert_eq!(tr.class_count[5], 2);
+        assert_eq!(tr.class_count[0], 1);
+        assert_eq!(tr.class_count[5], 1);
         // 3 overlapping recipes in the daemon band + 1 phase row behind
         assert_eq!(tr.bands.len(), 2);
         assert_eq!(tr.bands[0].nrows, 3);
@@ -2138,20 +2316,410 @@ mod tests {
     }
 
     #[test]
-    fn classify_buck_names() {
-        assert_eq!(classify("z (cxx_link)", Some("action_cache")), 6);
-        assert_eq!(
-            classify("z (cxx_link)", Some("remote_served_from_cache")),
-            6,
-            "RE serving its own cache is a cache hit"
-        );
-        assert_eq!(classify("z (cxx_link)", Some("local")), 2);
-        assert_eq!(classify("w (genrule)", Some("local")), 3);
-        assert_eq!(classify("y.o (cxx_compile)", Some("remote")), 0);
+    fn a_row_with_no_category_goes_by_its_name() {
+        assert_eq!(kind_of("", "z (cxx_link)"), BINARY);
+        assert_eq!(kind_of("", "w (genrule)"), GENERATED);
+        assert_eq!(kind_of("", "y.o (cxx_compile)"), OBJECT);
         // suffix rules look at the LAST space-separated token
-        assert_eq!(classify("libx.a", None), 1);
-        assert_eq!(classify("out/run.sh", None), 4);
-        assert_eq!(classify("y (rustc emit)", Some("local")), 5);
+        assert_eq!(kind_of("", "libx.a"), LIBRARY);
+        assert_eq!(kind_of("", "out/run.sh"), SCRIPT);
+        assert_eq!(kind_of("", "y (rustc emit)"), CLASS_OTHER);
+        assert_eq!(kind_name("", "mystery"), "other");
+    }
+
+    #[test]
+    fn the_kinds_are_the_classes_of_their_names() {
+        for (kind, name) in [
+            (OBJECT, "object"),
+            (LIBRARY, "library"),
+            (BINARY, "binary"),
+            (GENERATED, "generated"),
+            (SCRIPT, "script"),
+            (CLASS_OTHER, "other"),
+            (CLASS_CACHE, "cache"),
+            (CLASS_TEST, "test"),
+        ] {
+            assert_eq!(CLASS_NAMES[usize::from(kind)], name);
+        }
+    }
+
+    /// Every line of the rule. Each category is tried under a name that has the words that a
+    /// name is read by where there is no category: none of them counts.
+    #[test]
+    fn the_category_of_an_action_says_what_kind_it_is_whatever_it_is_called() {
+        let kinds = [
+            // the categories whose kind is fixed, each with its kind written out
+            ("genrule", "generated"),
+            ("download_file", "generated"),
+            ("cas_artifact", "generated"),
+            ("http_archive", "generated"),
+            ("write", "script"),
+            ("write_json", "script"),
+            ("write_macros_to_file", "script"),
+            ("write_hmap", "script"),
+            ("copy", "script"),
+            ("symlinked_dir", "script"),
+            ("assembled_dir", "script"),
+            ("rustc", "object"),
+            ("javac_and_jar", "object"),
+            ("pre_dex", "object"),
+            ("semanticdbkotlinc", "object"),
+            ("ocaml_complete_obj_link", "object"),
+            ("generate_shared_library_interface", "library"),
+            ("strip_shared_lib", "library"),
+            ("cxx_link", "library"),
+            ("apple_metallib_link", "library"),
+            ("strip_executable", "binary"),
+            ("cxx_compilation_database", "other"),
+            ("filter_modules_precompile_argsfile", "other"),
+            ("cuda_compile_prepare", "other"),
+            // a genrule that says what it is of, whatever that is
+            ("genrule_x", "generated"),
+            ("genrule_compile_x", "generated"),
+            // the Kotlin and the Java compiler, and what ends with an underscore and one
+            ("kotlinc", "object"),
+            ("ksp_kotlinc", "object"),
+            ("javacd_jar", "object"),
+            ("kotlincd_jar", "object"),
+            ("source_only_abi_kotlincd_jar", "object"),
+            ("source_abi_javacd_jar", "object"),
+            // the letters of a compiler at the end of another word: no compiler
+            ("notkotlinc", "other"),
+            ("x_notjavacd_jar", "other"),
+            ("x_notkotlincd_jar", "other"),
+            // the optimiser makes an object, of a member of an archive too
+            ("thin_lto_opt_object", "object"),
+            ("thin_lto_opt_object_x", "object"),
+            ("thin_lto_opt_archive_x", "object"),
+            ("thin_lto_opt_objects", "other"),
+            ("thin_lto_opt_archived_x", "library"),
+            // a link is of a binary, unless its category says a shared library
+            ("link", "binary"),
+            ("cxx_link_executable", "binary"),
+            ("go_link", "binary"),
+            ("thin_lto_link_x", "binary"),
+            ("cxx_link_archive_x", "binary"),
+            ("cxx_link_rust_shared", "library"),
+            ("ocaml_shared_link", "library"),
+            ("cxx_link_link_group", "library"),
+            ("cxx_link_stub_library", "library"),
+            ("cxx_link_interface", "library"),
+            ("cxx_link_dummy_omnibus", "library"),
+            ("cxx_link_omnibus_root", "library"),
+            ("cxx_link_swift_dynamic_thunk", "library"),
+            ("cxx_link_native_extension", "library"),
+            // the letters of such a word inside another word say nothing
+            ("cxx_link_unshared", "binary"),
+            ("cxx_link_link_groups", "binary"),
+            ("cxx_link_stub_library2", "binary"),
+            ("cxx_link_interfaces", "binary"),
+            ("cxx_link_omnibuses", "binary"),
+            ("cxx_link_dynamic_thunks", "binary"),
+            ("cxx_link_native_extensions", "binary"),
+            // the word `link` at the start of a category, or its letters: no link
+            ("link_groups_extract_syms", "other"),
+            ("link_tree", "other"),
+            ("relinker_unrelinked_exports", "other"),
+            ("rust_shared_library_symlinks", "other"),
+            // an archive is a static library, and what is called its linker links nothing
+            ("archive", "library"),
+            ("archive_thin", "library"),
+            ("static_archive_linker", "library"),
+            ("c_compile", "object"),
+            ("cxx_compile", "object"),
+            ("cxx_modules_precompile", "object"),
+            // a category that is not known is of no kind
+            ("generate_hmap", "other"),
+            ("strip_debug", "other"),
+            ("strip_type_declarations", "other"),
+            ("cxx_compilation_database_merge", "other"),
+            // a category in capitals is the same category
+            ("CXX_COMPILE", "object"),
+            ("Write", "script"),
+        ];
+        for (category, kind) in kinds {
+            let name = format!("a_library_compile_script ({category} generated/binary.py)");
+            assert_eq!(kind_name(category, &name), kind, "{name}");
+        }
+        for (category, _) in CATEGORY_KINDS {
+            assert!(
+                kinds
+                    .iter()
+                    .any(|(written_out, _)| *written_out == category),
+                "the kind of {category} should be written out here"
+            );
+        }
+        // Names as buck2 gives them. A compiler links nothing, though its name has the word.
+        // A link with no more to its category makes a shared library, whatever it is called.
+        for (category, name, kind) in [
+            ("rustc", "retrace_lib (rustc metadata [pic])", "object"),
+            ("rustc", "ref-cast-build (rustc link [pic])", "object"),
+            ("c_compile", "protobuf (c_compile linker/link.c)", "object"),
+            ("cxx_link", "z (cxx_link)", "library"),
+            ("cxx_link", "LLVMDemangle (cxx_link)", "library"),
+            (
+                "link_groups_extract_syms",
+                "t (link_groups_extract_syms t.so)",
+                "other",
+            ),
+        ] {
+            assert_eq!(kind_name(category, name), kind, "{name}");
+        }
+        // A link whose category does not say what it makes is of a library where its name
+        // holds the file of a shared one: an ending of such a file at the end of the name,
+        // or before a space, a closing bracket or a version; or the directory of a framework.
+        let link = "cxx_link_executable";
+        for file in [
+            "libz.so (cxx_link_executable)",
+            "LIBZ.SO (cxx_link_executable)",
+            "t (cxx_link_executable t.so)",
+            "t (cxx_link_executable t.dylib)",
+            "t (cxx_link_executable t.dll)",
+            "t (cxx_link_executable libt.so.1)",
+            "t (cxx_link_executable libt.so.1.2.3)",
+            "t (cxx_link_executable T.framework/T)",
+            "t (cxx_link_executable) libt.so",
+        ] {
+            assert_eq!(kind_name(link, file), "library", "{file}");
+        }
+        // The letters of an ending inside a word, or before anything else, are no file.
+        for no_file in [
+            "z (cxx_link_executable)",
+            "json.sorter (cxx_link_executable)",
+            "resolve.sol (cxx_link_executable resolve)",
+            "t (cxx_link_executable a.solution)",
+            "t (cxx_link_executable foo.sock)",
+            "t (cxx_link_executable x.dllimport)",
+            "t (cxx_link_executable x.dylibs)",
+            "t (cxx_link_executable libt.so.debug)",
+            "t (cxx_link_executable libt.so.)",
+            "t (cxx_link_executable my.sol/tool)",
+            "t (cxx_link_executable T.framework)",
+        ] {
+            assert_eq!(kind_name(link, no_file), "binary", "{no_file}");
+        }
+    }
+
+    /// The rows of the table in the contract's section on what kind an action is: the words
+    /// of each row's two cells, less what is in brackets. What a row says in brackets is an
+    /// example or an explanation and no part of the rule, so the table can name there what
+    /// a line does not fit.
+    ///
+    /// The section is read by its lines. The contract is in the program as the checkout has
+    /// it, and a checkout on Windows ends each line in two characters.
+    fn rows_of_the_rule(contract: &str) -> Vec<(String, String)> {
+        fn less_what_is_in_brackets(cell: &str) -> String {
+            let mut kept = String::new();
+            let mut open = 0;
+            for letter in cell.chars() {
+                match letter {
+                    '(' => open += 1,
+                    ')' => open -= 1,
+                    _ if open == 0 => kept.push(letter),
+                    _ => {}
+                }
+            }
+            // a bracket takes the space before it with it
+            kept.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace(" ,", ",")
+                .replace(" ;", ";")
+        }
+        let mut section = contract
+            .lines()
+            .skip_while(|line| *line != "## What kind an action is")
+            .skip(1)
+            .take_while(|line| !line.starts_with("## "))
+            .peekable();
+        assert!(
+            section.peek().is_some(),
+            "the contract should have the section"
+        );
+        section
+            .filter(|line| line.starts_with("| ") && !line.starts_with("| A category"))
+            .filter_map(|line| line.trim_matches('|').split_once(" | "))
+            .map(|(category, kind)| {
+                (
+                    less_what_is_in_brackets(category),
+                    less_what_is_in_brackets(kind),
+                )
+            })
+            .collect()
+    }
+
+    /// The table is read from the contract whichever way its lines end: with one character,
+    /// or with the two of a checkout on Windows.
+    #[test]
+    fn the_rule_is_read_from_a_contract_whose_lines_end_as_windows_ends_them() {
+        let contract = include_str!("../docs/contract.md");
+        let rows = rows_of_the_rule(contract);
+        assert!(!rows.is_empty());
+        let ended_in_one = contract.replace("\r\n", "\n");
+        let ended_in_two = ended_in_one.replace('\n', "\r\n");
+        assert_ne!(ended_in_one, ended_in_two);
+        assert_eq!(rows_of_the_rule(&ended_in_one), rows);
+        assert_eq!(rows_of_the_rule(&ended_in_two), rows);
+    }
+
+    /// The contract tells a reader the rule in a table. The table is the rule: it has the
+    /// lines of the rule in their order, each in the words that are written here from the
+    /// lists of the code. So a row that is moved, a name that is left out and an ending
+    /// that is said to be the whole of a category are all seen.
+    #[test]
+    fn the_contract_has_the_rule_as_the_code_has_it() {
+        // `a`, `b` or `c`
+        fn listed(names: &[&str]) -> String {
+            let names: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+            match names.split_last() {
+                Some((last, rest)) if !rest.is_empty() => {
+                    format!("{} or {last}", rest.join(", "))
+                }
+                _ => names.concat(),
+            }
+        }
+        // The table of the code has its categories kind by kind, in the order of the rows.
+        let mut kinds: Vec<u8> = CATEGORY_KINDS.iter().map(|(_, kind)| *kind).collect();
+        kinds.dedup();
+        assert_eq!(
+            kinds,
+            [GENERATED, SCRIPT, OBJECT, LIBRARY, BINARY, CLASS_OTHER]
+        );
+        let fixed = |kind: u8| {
+            let names: Vec<&str> = CATEGORY_KINDS
+                .iter()
+                .filter(|(_, of)| *of == kind)
+                .map(|(category, _)| *category)
+                .collect();
+            format!("is {}", listed(&names))
+        };
+        let row = |category: String, kind: &str| (category, kind.to_owned());
+        let rule = [
+            row(
+                format!("{}, or starts with `genrule_`", fixed(GENERATED)),
+                "`generated`",
+            ),
+            row(fixed(SCRIPT), "`script`"),
+            row(
+                format!(
+                    "{}; is {}, or ends with an underscore and one of them; is {}, or starts \
+                     with one of them and an underscore",
+                    fixed(OBJECT),
+                    listed(&COMPILER_ENDINGS),
+                    listed(&OPTIMISER_BEGINNINGS),
+                ),
+                "`object`",
+            ),
+            row(fixed(LIBRARY), "`library`"),
+            row(fixed(BINARY), "`binary`"),
+            row(fixed(CLASS_OTHER), "`other`"),
+            row(
+                "is a link: it is `link`, or has the word `link` after an underscore".to_owned(),
+                &format!(
+                    "`library` where the category has the word {}, or the action's name has \
+                     {} at its end or before a space, a closing bracket or a version, or has \
+                     `{FRAMEWORK_DIRECTORY}` in it; `binary` otherwise",
+                    listed(&SHARED_LIBRARY_LINKS),
+                    listed(&SHARED_LIBRARY_ENDINGS),
+                ),
+            ),
+            row("has `archive` in it".to_owned(), "`library`"),
+            row("has `compile` in it".to_owned(), "`object`"),
+            row("is anything else".to_owned(), "`other`"),
+        ];
+        let contract = rows_of_the_rule(include_str!("../docs/contract.md"));
+        for (nth, (said, held)) in contract.iter().zip(&rule).enumerate() {
+            assert_eq!(said, held, "row {} of the contract's table", nth + 1);
+        }
+        assert_eq!(contract.len(), rule.len());
+    }
+
+    /// A row whose executor is no text keeps its bar. Nothing here goes by the executor,
+    /// but the field is read, so that one that is not of its type is counted among the
+    /// malformed fields as any other is.
+    #[test]
+    fn a_row_whose_executor_is_no_text_keeps_its_bar_and_is_counted() {
+        let rows = [
+            r#"{"ph":"X","cat":"recipe","name":"lib (rustc)","ts":0,"dur":10,"args":{"src":"rustc","kind":7}}"#,
+            r#"{"ph":"X","cat":"recipe","name":"bin (rustc)","ts":0,"dur":10,"args":{"src":"rustc","kind":"local"}}"#,
+        ];
+        let (path, _scratch) = tmp_file(
+            "executor-trace.json",
+            &format!("[\n{}\n]\n", rows.join(",\n")),
+        );
+        let tr = parse(&path).expect("should parse a trace with an executor that is no text");
+        assert_eq!(tr.acts.len(), 2);
+        assert!(tr.acts.iter().all(|act| act.color == OBJECT));
+        assert_eq!(tr.health.rejected_fields, 1, "{:?}", tr.health.warnings);
+    }
+
+    #[test]
+    fn a_bar_is_of_the_class_that_the_category_of_its_row_says() {
+        let row = |cat: &str, name: &str, args: &str| {
+            format!(
+                "{{\"ph\":\"X\",\"cat\":\"{cat}\",\"name\":\"{name}\",\"ts\":0,\
+                 \"dur\":10,\"args\":{{{args}}}}}"
+            )
+        };
+        // the name of the row of each action, what its `args` hold, and the class of its bar
+        let actions = [
+            // the action that a person saw grey on the timeline and `object` in its detail
+            ("lib (rustc metadata [pic])", r#""src":"rustc""#, OBJECT),
+            ("a_library (write link.txt)", r#""src":"write""#, SCRIPT),
+            ("libx.a (archive)", r#""src":"archive""#, LIBRARY),
+            // A cache served it: the bar says so, whatever the action builds and whichever
+            // cache it was. The sign of that is the row's `cache`, not its executor.
+            (
+                "cached (rustc emit)",
+                r#""src":"rustc","cache":{}"#,
+                CLASS_CACHE,
+            ),
+            (
+                "ran (rustc emit)",
+                r#""src":"rustc","kind":"action_cache""#,
+                OBJECT,
+            ),
+            // no category: the name
+            ("out/libx.a", r#""kind":"local""#, LIBRARY),
+            // a category that is no text is none: the name, and the field is counted
+            ("out/run.sh", r#""src":7"#, SCRIPT),
+        ];
+        // a test and a step of the command are of their own classes, whatever their rows say
+        let others = [
+            ("test", "a_test (test: 2 cases)", CLASS_TEST),
+            ("command", "install: send libx.so", CLASS_OTHER),
+        ];
+        let text = actions
+            .iter()
+            .map(|(name, args, _)| row("recipe", name, args))
+            .chain(
+                others
+                    .iter()
+                    .map(|(cat, name, _)| row(cat, name, r#""src":"cxx_link","cache":{}"#)),
+            )
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let (path, _scratch) = tmp_file("classes-trace.json", &format!("[\n{text}\n]\n"));
+        let tr = parse(&path).expect("should parse a trace of rows with categories");
+        let classes = actions
+            .iter()
+            .map(|(name, _, class)| (name, class))
+            .chain(others.iter().map(|(_, name, class)| (name, class)));
+        for (name, class) in classes {
+            let act = tr
+                .acts
+                .iter()
+                .find(|act| tr.names[act.name as usize] == *name)
+                .expect("should have a row of each name");
+            assert_eq!(act.color, *class, "{name}");
+        }
+        assert_eq!(tr.acts.len(), actions.len() + others.len());
+        assert_eq!(tr.health.rejected_fields, 1, "{:?}", tr.health.warnings);
+        // the bars of the actions that are `cache` are those that are counted as cache hits
+        for act in tr.acts.iter().filter(|act| act.flags & F_NOT_RECIPE == 0) {
+            assert_eq!(act.color == CLASS_CACHE, act.flags & F_CACHE_HIT != 0);
+        }
+        assert_eq!(tr.n_hits, 1);
     }
 
     #[test]

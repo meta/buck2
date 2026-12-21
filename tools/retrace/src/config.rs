@@ -113,8 +113,8 @@ pub const UI_FOCUS: usize = 8;
 pub const UI_CAUTION: usize = 9;
 /// A command that ended well, in a list that says how each of its commands ended.
 pub const UI_SUCCESS: usize = 10;
-/// Execution in the critical path's strip, legend and composition bar. An action drawn on its
-/// own keeps its class colour for it.
+/// Execution in every stage bar and its legend, whatever the action's class, unless the palette
+/// gives the stage `execute_us` a colour of its own.
 pub const UI_EXECUTION_TOTAL: usize = 11;
 /// The ground of a chip on the bar that reports no trouble. The words on a chip are black or
 /// white, whichever is read more easily on its ground.
@@ -128,7 +128,7 @@ pub const UI_FAILURE_FILL: usize = 14;
 pub const UI_SUCCESS_FILL: usize = 15;
 
 /// The built-in timeline palette, indexed by `Act::color`
-/// (`parse::classify`), parallel to [`CLASS_NAMES`].
+/// (`parse::kind_of`), parallel to [`CLASS_NAMES`].
 pub const CLASS_COLORS: [[u8; 3]; CLASS_N] = [
     [0x5b, 0x7d, 0xa8],
     [0xb0, 0x7a, 0xa5],
@@ -147,8 +147,8 @@ pub const CLASS_COLORS: [[u8; 3]; CLASS_N] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub class: [[u8; 3]; CLASS_N],
-    /// `None` is a stage with no colour of its own, painted in the action's class colour:
-    /// `execute_us`, in the built-in palette.
+    /// `None` is a stage with no colour of its own, drawn in `execution_total`: `execute_us`,
+    /// in the built-in palette.
     pub stage: [Option<[u8; 3]>; STAGE_N],
     pub ui: [[u8; 3]; UI_N],
 }
@@ -222,9 +222,7 @@ const COLOR_VISION_DEFICIENCY_CLASS: &[(&str, [u8; 3])] = &[
 /// The `color-vision-deficiency` scheme's colour for each stage, by its [`STAGE_ORDER`] key.
 /// Stages that share a built-in colour share one here too.
 ///
-/// Execution has a colour here, though it has no built-in one and takes the action's class
-/// colour. This scheme's classes and stages draw on the same few hues, so execution in its
-/// class colour would be the very colour of another stage of the same action.
+/// Execution has a colour here, though it has no built-in one: the scheme's `execution_total`.
 const COLOR_VISION_DEFICIENCY_STAGE: &[(&str, [u8; 3])] = &[
     ("execute_us", hue::BLUISH_GREEN),
     ("cache_query_us", hue::YELLOW),
@@ -608,7 +606,7 @@ pub fn parse(text: &str) -> anyhow::Result<(Settings, Vec<String>)> {
         |i, c| s.palette.ui[i] = c,
     );
     // A scheme that gives execution a stage colour has every bar draw execution in it, so
-    // `execution_total`, the name of execution's colour in the critical path's bars, would name
+    // `execution_total`, the name of execution's colour where the stage has none, would name
     // nothing. Under such a scheme it names execution's one colour, unless `execute_us`, the
     // stage's own name, was applied from the file too.
     if scheme_colours_execution
@@ -814,10 +812,16 @@ pub fn class_color(i: usize) -> egui::Color32 {
     egui::Color32::from_rgb(r, g, b)
 }
 
-/// The colour for a stage band. `None` is a stage the palette has no colour for, which
-/// takes the action's own class colour instead: `execute_us`, in the built-in palette.
-pub fn stage_color(i: usize) -> Option<egui::Color32> {
-    palette().stage[i].map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
+/// The colour of a stage, in every stage bar and legend. A stage that the palette has no
+/// colour of its own for is drawn in `execution_total`: `execute_us`, in the built-in palette.
+pub fn stage_color(i: usize) -> egui::Color32 {
+    let [r, g, b] = stage_in(palette(), i);
+    egui::Color32::from_rgb(r, g, b)
+}
+
+/// What a stage is drawn in: its own colour, or execution's where it has none.
+fn stage_in(palette: &Palette, stage: usize) -> [u8; 3] {
+    palette.stage[stage].unwrap_or(palette.ui[UI_EXECUTION_TOTAL])
 }
 
 /// The colour of an action class where it is drawn among stage colours and read against
@@ -831,27 +835,25 @@ pub fn class_color_among_stages(i: usize) -> Option<egui::Color32> {
 
 fn class_among_stages(palette: &Palette, class: usize) -> Option<[u8; 3]> {
     let colour = palette.class[class.min(CLASS_N - 1)];
-    // What a stage is drawn in there: its own colour, or execution's where it has none.
-    let taken = palette
-        .stage
-        .iter()
-        .any(|stage| stage.unwrap_or(palette.ui[UI_EXECUTION_TOTAL]) == colour);
+    let taken = (0..STAGE_N).any(|stage| stage_in(palette, stage) == colour);
     (!taken).then_some(colour)
+}
+
+/// WCAG relative luminance of a colour, from 0 (black) to 1 (white).
+pub(crate) fn luminance(c: egui::Color32) -> f32 {
+    let lin = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
 }
 
 /// WCAG contrast ratio between two colours, from 1 (identical) to 21.
 pub fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
-    fn luminance(c: egui::Color32) -> f32 {
-        let lin = |v: u8| {
-            let v = f32::from(v) / 255.0;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-    }
     let (la, lb) = (luminance(a), luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
@@ -1068,7 +1070,7 @@ mod tests {
         assert_eq!(
             s.palette.stage[exec],
             Some(hue::BLUISH_GREEN),
-            "execution has a colour of its own in the scheme, not the action's class colour"
+            "execution has a stage colour of its own in the scheme"
         );
 
         let (named_default, w) = parse("[colors]\nscheme = \"default\"\n").unwrap();
@@ -1127,11 +1129,82 @@ mod tests {
             "a named `execution_total` should be drawn when the `execute_us` beside it was refused"
         );
 
-        // without the scheme the two stay apart: one action's execution keeps its class colour
+        // without the scheme execution has no stage colour, and `execution_total` is the one
+        // colour that every bar draws it in
         let (s, w) = parse("[colors.ui]\nexecution_total = \"#ff00ff\"\n").unwrap();
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(s.palette.stage[STAGE_EXEC_IDX], None);
         assert_eq!(s.palette.ui[UI_EXECUTION_TOTAL], MAGENTA);
+        assert_eq!(stage_in(&s.palette, STAGE_EXEC_IDX), MAGENTA);
+    }
+
+    /// Execution is one colour in every stage bar and legend, whatever the class of the action:
+    /// the green named `execution_total`, until a settings file names another.
+    #[test]
+    fn execution_is_drawn_in_one_colour_whatever_the_class_of_the_action() {
+        const GREEN: [u8; 3] = [0x2e, 0x8b, 0x57];
+        let built_in = Palette::builtin();
+        assert_eq!(built_in.ui[UI_EXECUTION_TOTAL], GREEN);
+        assert_eq!(stage_in(&built_in, STAGE_EXEC_IDX), GREEN);
+        assert!(
+            !built_in.class.contains(&GREEN),
+            "execution's colour should be the colour of no class"
+        );
+        // what the window draws with, under the built-in settings that a test sees
+        assert_eq!(
+            stage_color(STAGE_EXEC_IDX),
+            egui::Color32::from_rgb(0x2e, 0x8b, 0x57)
+        );
+        assert_eq!(stage_color(STAGE_EXEC_IDX), ui_color(UI_EXECUTION_TOTAL));
+        // every other stage keeps the colour that the stage table gives it
+        for (i, stage) in STAGES.iter().enumerate() {
+            if let Some([r, g, b]) = stage.color {
+                assert_eq!(
+                    stage_color(i),
+                    egui::Color32::from_rgb(r, g, b),
+                    "{}",
+                    stage.key
+                );
+            } else {
+                assert_eq!(i, STAGE_EXEC_IDX, "{} has no colour of its own", stage.key);
+            }
+        }
+
+        // `execute_us` sets it, as for any stage, and wins over `execution_total`
+        let (s, w) = parse(
+            "[colors.stage]\nexecute_us = \"#010203\"\n\
+             [colors.ui]\nexecution_total = \"#ff00ff\"\n",
+        )
+        .unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(stage_in(&s.palette, STAGE_EXEC_IDX), [0x01, 0x02, 0x03]);
+    }
+
+    /// Execution has one colour in every bar, so it has to be told at a glance from the other
+    /// stages of the bar, the light greens among them: with full colour vision it is 30 or more
+    /// from each, by the CIE76 colour difference, where about 2 is just noticeable.
+    #[test]
+    fn execution_is_told_from_every_other_stage_in_the_built_in_palette() {
+        let built_in = Palette::builtin();
+        let full_vision = &VISIONS[0].1;
+        let apart = |a: [u8; 3], b: [u8; 3]| {
+            let (a, b) = (seen(a, full_vision), seen(b, full_vision));
+            (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt()
+        };
+        let execution = stage_in(&built_in, STAGE_EXEC_IDX);
+        for (key, colour) in STAGE_ORDER.into_iter().zip(built_in.stage) {
+            let Some(colour) = colour else {
+                continue;
+            };
+            assert!(
+                apart(execution, colour) >= 30.0,
+                "execution and {key} are only {:.1} apart",
+                apart(execution, colour)
+            );
+        }
+        for tail in [UI_STAGE_TAIL, UI_UNMEASURED] {
+            assert!(apart(execution, built_in.ui[tail]) >= 30.0);
+        }
     }
 
     /// The grounds of the bar's chips are window colours like any other: a settings file
@@ -1516,14 +1589,11 @@ mod tests {
         );
 
         // What is drawn side by side in a stage bar: each stage's colour, and execution's.
-        // `fallback` is what a bar gives execution when the palette has no colour for it: the
-        // critical path's bar a colour of its own, and one action's bar the action's class
-        // colour.
         let exec = STAGE_ORDER
             .iter()
             .position(|key| *key == "execute_us")
             .unwrap();
-        let stages = |palette: &Palette, fallback: [u8; 3]| -> Vec<(&str, [u8; 3])> {
+        let stages = |palette: &Palette| -> Vec<(&str, [u8; 3])> {
             let mut colours: Vec<(&str, [u8; 3])> = Vec::new();
             for (i, (key, colour)) in STAGE_ORDER.into_iter().zip(palette.stage).enumerate() {
                 // stages that share a colour are meant to read as one
@@ -1536,28 +1606,21 @@ mod tests {
             }
             // execution is a stage of its own whatever its colour: if another stage has the
             // same one, the two are 0 apart
-            colours.push(("execution", palette.stage[exec].unwrap_or(fallback)));
+            colours.push(("execution", stage_in(palette, exec)));
             colours
         };
-        let (apart, which) = least_apart(&stages(&scheme, scheme.ui[UI_EXECUTION_TOTAL]));
+        let (apart, which) = least_apart(&stages(&scheme));
         assert!(
             apart >= 12.0,
-            "in the critical path's bar the scheme's {which} are only {apart:.1} apart"
+            "in a stage bar the scheme's {which} are only {apart:.1} apart"
         );
-        for (class, colour) in CLASS_NAMES.into_iter().zip(scheme.class) {
-            let (apart, which) = least_apart(&stages(&scheme, colour));
-            assert!(
-                apart >= 12.0,
-                "in the bar of one {class} action the scheme's {which} are only {apart:.1} apart"
-            );
-        }
         // a step of the critical path with no stage counters is drawn whole, among the stage
         // colours: in its class's colour, where the palette lets that colour be used there
         for (i, class) in CLASS_NAMES.into_iter().enumerate() {
             let Some(colour) = class_among_stages(&scheme, i) else {
                 continue;
             };
-            let mut strip = stages(&scheme, scheme.ui[UI_EXECUTION_TOTAL]);
+            let mut strip = stages(&scheme);
             strip.push((class, colour));
             let (apart, which) = least_apart(&strip);
             assert!(
@@ -1565,7 +1628,7 @@ mod tests {
                 "in the critical path's strip the scheme's {which} are only {apart:.1} apart"
             );
         }
-        let (apart, which) = least_apart(&stages(&built_in, built_in.ui[UI_EXECUTION_TOTAL]));
+        let (apart, which) = least_apart(&stages(&built_in));
         assert!(
             apart < 5.0,
             "the built-in palette's {which} are {apart:.1} apart"
@@ -1662,7 +1725,7 @@ mod tests {
         assert_eq!(s.palette.class[binary], [0x01, 0x02, 0x03]);
         let exec = STAGE_ORDER.iter().position(|n| *n == "execute_us").unwrap();
         // `execute_us` is the one stage with no built-in colour; naming it
-        // in the file is how a user opts out of the class colour.
+        // in the file gives it one that is not `execution_total`'s.
         assert_eq!(s.palette.stage[exec], Some([0x11, 0x22, 0x33]));
         for key in [
             "cache_hit_us",

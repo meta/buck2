@@ -194,13 +194,30 @@ pub fn info(ui: &mut egui::Ui, about: &str, says: &str) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Diagonal hatching over a filled rect. Callers supply an explicit legend:
+/// How far apart the lines of hatching are, in points.
+const HATCH_STEP: f32 = 4.0;
+
+/// Diagonal hatching over a rect that is filled with `fill`, in a stroke that is easy to
+/// tell on that color, and nowhere outside the rect. Callers supply an explicit legend:
 /// the counter view marks missing measurements; the observed-activity view
 /// marks a canceled state with recorded boundaries (not unmeasured time).
-pub fn hatch(p: &egui::Painter, r: egui::Rect) {
-    let stroke = egui::Stroke::new(1.0, colors::HATCH);
-    let mut x = r.left() - r.height();
-    while x < r.right() {
+pub fn hatch(p: &egui::Painter, r: egui::Rect, fill: egui::Color32) {
+    let stroke = egui::Stroke::new(1.0, colors::hatch_on(fill));
+    // A line has a width and soft edges, and its ends are on the edges of `r`: what of it
+    // would fall outside `r` is not drawn.
+    let p = p.with_clip_rect(r);
+    // A slanted line that runs between the middles of the pixels is drawn at half its
+    // strength over twice its width. The first line is moved by less than a pixel to where
+    // it runs through them: there its x and its y add up to a whole number of pixels. The
+    // lines are 4 points apart, to the nearest whole number of pixels, so that each of them
+    // runs so and the gaps between them are equal at any zoom.
+    let pixels = p.pixels_per_point();
+    let step = (HATCH_STEP * pixels).round().max(1.0) / pixels;
+    let first = r.left() - r.height();
+    let first = first - ((first + r.bottom()) * pixels).rem_euclid(1.0) / pixels;
+    let lines = ((r.right() - first) / step).ceil().max(0.0) as usize;
+    for line in 0..lines {
+        let x = first + line as f32 * step;
         let a = egui::pos2(x.max(r.left()), r.bottom() - (r.left() - x).max(0.0));
         let b = egui::pos2(
             (x + r.height()).min(r.right()),
@@ -209,7 +226,6 @@ pub fn hatch(p: &egui::Painter, r: egui::Rect) {
         if a.x < b.x {
             p.line_segment([a, b], stroke);
         }
-        x += 4.0;
     }
 }
 

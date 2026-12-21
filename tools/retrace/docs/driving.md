@@ -88,17 +88,16 @@ window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
   @5 button “Build timeline”
   @6 button “Help”
   @7 label “object”
-  @8 label “binary”
-  @9 label “other”
-  @10 label “graph: 12 edges | CP 5.8 s”
-  @11 button “Beta”
-  @12 button “Report a problem”
-  @13 button “Timeline overview”
+  @8 label “other”
+  @9 label “graph: 12 edges | CP 5.8 s”
+  @10 button “Beta”
+  @11 button “Report a problem”
+  @12 button “Timeline overview”
+  @13 part
   @14 part
   @15 part
-  @16 part
-  @17 button “Stop it”
-  @18 label “A program that you run on this machine can drive this window.”
+  @16 button “Stop it”
+  @17 label “A program that you run on this machine can drive this window.”
 ```
 
 The first line is the window: its title, and its width and height in points.
@@ -127,8 +126,8 @@ $ retrace ctl wait
 the window is at rest
 $ retrace ctl look --in="Critical Path" --find=steps
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
-  @19 label “9 steps · 5.8 s dependency-model duration”
-  @20 label “Top 5 steps individually save 5.1 s; simulating all 5 together saves 4.8 s — they overlap.”
+  @18 label “9 steps · 5.8 s dependency-model duration”
+  @19 label “Top 5 steps individually save 5.1 s; simulating all 5 together saves 4.8 s — they overlap.”
 ```
 
 The timeline is drawn as a picture, so its bars are not among the parts.
@@ -158,7 +157,7 @@ the parts with their references:
 
 ```
 $ retrace ctl click "critical path"
-not done: 2 parts say “critical path”: @4 button “Critical path”, @21 window “Critical Path”. Name one by its reference, or tell them apart with --in=TITLE, --role=KIND or --nth=N
+not done: 2 parts say “critical path”: @4 button “Critical path”, @20 window “Critical Path”. Name one by its reference, or tell them apart with --in=TITLE, --role=KIND or --nth=N
 ```
 
 Tell such parts apart with `--in=TITLE` for the popup the part is in,
@@ -215,7 +214,7 @@ parts together.
 ```
 $ retrace ctl look --find=simulate
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
-  @22 button “Simulate: admission waits removed”
+  @21 button “Simulate: admission waits removed”
 ```
 
 What `look` prints has no places in it. `retrace ctl --json look` has: its
@@ -375,7 +374,7 @@ $ retrace ctl hover "Build timeline"
 pointed the mouse at button “Build timeline”
 $ retrace ctl look --find="recorded clock"
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
-  @23 label “Startup, analysis, actions and installation on one recorded clock”
+  @22 label “Startup, analysis, actions and installation on one recorded clock”
 ```
 
 ### type
@@ -400,7 +399,7 @@ $ retrace ctl type link
 typed “link” into text box “substring, or a digest prefix”
 $ retrace ctl look --find=matches
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
-  @24 label “5 matches — Enter jumps to the first, N / Shift+N cycle”
+  @23 label “5 matches — Enter jumps to the first, N / Shift+N cycle”
 ```
 
 ### key
@@ -455,7 +454,7 @@ set slider “Step” to 3
 $ retrace ctl look --in="Critical Path" --find=step
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
 ...
-  @27 slider “Step” holds “3”
+  @26 slider “Step” holds “3”
 ...
 $ retrace ctl set --role=slider Step 40
 not done: slider “Step” takes 1 to 9: 40 is outside that
@@ -536,8 +535,8 @@ $ retrace ctl point @selection "The last action of the build."
 left a note at the selected action
 $ retrace ctl look --find="Note:"
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
-  @30 button “Note: Startup, analysis and actions on one clock.”
-  @31 button “Note: The last action of the build.”
+  @29 button “Note: Startup, analysis and actions on one clock.”
+  @30 button “Note: The last action of the build.”
 $ retrace ctl unpoint
 took 2 notes away
 ```
@@ -695,8 +694,8 @@ $ retrace ctl click "Critical path"
 pressed button “Critical path”
 $ retrace ctl look --in="Critical Path" --find=steps
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
-  @19 label “9 steps · 5.8 s dependency-model duration”
-  @20 label “Top 5 steps individually save 5.1 s; simulating all 5 together saves 4.8 s — they overlap.”
+  @18 label “9 steps · 5.8 s dependency-model duration”
+  @19 label “Top 5 steps individually save 5.1 s; simulating all 5 together saves 4.8 s — they overlap.”
 ```
 
 Select the step that took longest. The window opens its details over the
@@ -852,6 +851,6 @@ The window could not do it now:
 A reference that has gone stale fails like this:
 
 ```
-$ retrace ctl click @22
-not done: @22 was button “Simulate: admission waits removed”, and is no longer there: look again
+$ retrace ctl click @21
+not done: @21 was button “Simulate: admission waits removed”, and is no longer there: look again
 ```

@@ -499,9 +499,7 @@ tell certain colours apart can still tell its colours apart:
 
 It recolours the action classes, the stages, failure and success with hues that
 stay apart without red-green or blue-yellow vision, and greys that differ in
-lightness. Execution gets one colour of its own in every stage bar; in the
-built-in palette one action's execution takes the action's class colour. A
-colour set by name in the same file is applied over the scheme.
+lightness. A colour set by name in the same file is applied over the scheme.
 
 The size limit of the local cache, in GiB (0 is no limit):
 

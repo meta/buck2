@@ -612,6 +612,50 @@ rows or unfinished run records: artifact health is checked independently.
 - Zero-weight structural rows (transitive-set join nodes) never enter
   work/time denominators; they carry connectivity, not cost.
 
+## What kind an action is
+
+An action is of one kind: `object`, `library`, `binary`, `generated`, `script` or
+`other`. The kind is the `type` of the action in `--json`, the Type column of the
+tables, what the Category row of the action's detail says after the category
+(`rustc — object`), and the class that colours the action's bar on the timeline.
+One rule gives all four, so they agree.
+
+Buck2's category of the action (`args.src`) decides, by the first of these lines
+that fits it:
+
+| A category that | is |
+|---|---|
+| is `genrule`, `download_file`, `cas_artifact` or `http_archive`, or starts with `genrule_` (what a genrule makes, and what Buck2 fetches) | `generated` |
+| is `write`, `write_json`, `write_macros_to_file`, `write_hmap`, `copy`, `symlinked_dir` or `assembled_dir` (what Buck2 does itself, with no command) | `script` |
+| is `rustc`, `javac_and_jar`, `pre_dex`, `semanticdbkotlinc` or `ocaml_complete_obj_link`; is `kotlinc`, `javacd_jar` or `kotlincd_jar`, or ends with an underscore and one of them; is `thin_lto_opt_object` or `thin_lto_opt_archive`, or starts with one of them and an underscore | `object` |
+| is `generate_shared_library_interface`, `strip_shared_lib`, `cxx_link` or `apple_metallib_link` | `library` |
+| is `strip_executable` | `binary` |
+| is `cxx_compilation_database`, `filter_modules_precompile_argsfile` or `cuda_compile_prepare` (what is written down for a compile, and compiles nothing) | `other` |
+| is a link: it is `link`, or has the word `link` after an underscore (as `cxx_link_executable` and `go_link` have) | `library` where the category has the word `shared`, `link_group`, `stub_library`, `interface`, `omnibus`, `dynamic_thunk` or `native_extension`, or the action's name has `.so`, `.dylib` or `.dll` at its end or before a space, a closing bracket or a version (a dot and a digit, as in `libx.so.1`), or has `.framework/` in it; `binary` otherwise |
+| has `archive` in it | `library` |
+| has `compile` in it | `object` |
+| is anything else | `other` |
+
+What a row says in brackets is an example or an explanation, and no part of the rule.
+
+The words of the rule are words: each has an underscore or an end of the category on
+either side of it. So `cxx_link_rust_shared` says that it links a shared library, and a
+category that has the letters of `shared` inside a longer word does not. A category
+that has the word `link` only at its start is no link: `link_groups_extract_syms`
+lists symbols. Nor is one that has the letters of `link` and not the word:
+`symlinked_dir` is in the table, and `static_archive_linker` makes an archive. A plain
+`cxx_link` makes a shared library: the link of an executable says what it links, as
+`cxx_link_executable` does.
+
+But for the file of a shared library in a link, the words of an action's name do not
+count: a name holds a target and a file, which say nothing of what the action does.
+Only a row with no category at all goes by its name.
+
+Two classes of the timeline are not kinds. The bar of an action that a cache served
+is `cache`, whatever the action builds and whichever cache it was: the action cache,
+the local one, a dep file, or remote execution's own. These are the actions that are
+counted as cache hits. The bar of a test is `test`.
+
 ## Build outcome and capture completeness are independent
 
 `run_end.outcome` (`success`, `failed` or `unknown`; `exit` is null

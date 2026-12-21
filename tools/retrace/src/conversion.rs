@@ -913,7 +913,7 @@ mod tests {
     use crate::ingest::testlog;
 
     /// The version of the converter that the files of these tests say made them.
-    const VERSION: u32 = 22;
+    const VERSION: u32 = 24;
 
     /// Loads the build whose rows are in `trace_file`, with the graph of `graph_file` if
     /// that is a graph, as the readers of those files load it. Writes the conversion file
@@ -1246,13 +1246,13 @@ mod tests {
         assert_eq!(
             header.trim_end(),
             concat!(
-                r#"{"retrace_conversion":3,"of":{"conversion_version":22,"run":"small","cap"#,
+                r#"{"retrace_conversion":3,"of":{"conversion_version":24,"run":"small","cap"#,
                 r#"ture":"stamp","phases":false},"bytes":2128,"store":{"at":1024,"len":0},""#,
                 r#"rows":{"at":1024,"len":537,"hash":"b6b402e211a2a3ccc6f230e55460f2714baa7"#,
                 r#"7f7149f6c3249a93a310ac87aec"},"table":{"at":1561,"len":139,"hash":"81c32dc"#,
                 r#"c77253ef1412b4f3c2f38628e02b12b0ae1ad388e0bae9c11f0ee7010"},"trace":{"at"#,
-                r#"":1700,"len":116,"hash":"e781cdc0c52c4221d30cc030fd87c3875fdf40bfaeea951"#,
-                r#"0d3c9dc98b6f2eeb3"},"graph":{"at":1816,"len":156,"hash":"3b447315b8c987d"#,
+                r#"":1700,"len":116,"hash":"785c9a2dd85168f0678e5831c2eeb6133988ccdd4dd625e"#,
+                r#"5e0a4158957e38ad0"},"graph":{"at":1816,"len":156,"hash":"3b447315b8c987d"#,
                 r#"a08156a56ce7b204f882488b119328b1cfbe8d32b75a5f5eb"},"note":{"at":1972,"l"#,
                 r#"en":156,"hash":"b6fc9aa530f16764af373995f192835a39b1b17e56424b9f3726d569"#,
                 r#"896f0a8e"}}"#,
@@ -1310,13 +1310,14 @@ mod tests {
             )
         );
         // Two actions of 13 fields each, their names, one lane, one band, the three tables
-        // of one name each, the figures, the class totals, and a health with no warning.
+        // of one name each, the figures, the class totals, and a health with no warning. The
+        // bar of the second is of the class `cache`: a cache served the action.
         assert_eq!(
             part(&kept.header.trace),
             concat!(
-                "0200280000000060c10000000000280a00020201fb2101a401fcfffffffffcffffffff000100",
+                "0200280000000060c10000000000280a00060201fb2101a401fcfffffffffcffffffff000100",
                 "00000000001c400209636f6d70696c652061066c696e6b206101000228010001056275636b32",
-                "0101640101770105736d616c6c32fbd007320001010001000000000028000a00000000000000",
+                "0101640101770105736d616c6c32fbd00732000101000000000001002800000000000a000000",
                 "0000",
             )
         );
@@ -1373,8 +1374,8 @@ mod tests {
         );
         assert_eq!(
             said("of-another-converter", &bytes, VERSION + 1),
-            "FILE: this conversion was made by version 22 of the converter, and this retrace \
-             converts as version 23: the log has to be converted again"
+            "FILE: this conversion was made by version 24 of the converter, and this retrace \
+             converts as version 25: the log has to be converted again"
         );
         let mut later = bytes.clone();
         let format = b"{\"retrace_conversion\":3,";

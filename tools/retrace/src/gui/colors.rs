@@ -128,11 +128,80 @@ pub const SIMULATION_GROUND: Color32 = Color32::from_rgb(0xdc, 0xe8, 0xf8);
 pub const UNACCOUNTED_MARK: Color32 = Color32::from_gray(0xa0);
 /// The mark of a line that is no stage's, among the stages of an action.
 pub const REMAINDER_MARK: Color32 = Color32::from_gray(0x9a);
-/// The hatching over time that was not measured, and its mark in a legend.
+/// The mark of time that was not measured, in a legend. Hatching itself is drawn in
+/// [`hatch_on`] what is under it.
 pub const HATCH: Color32 = Color32::from_gray(0x70);
-/// The mark of a stage that has no color of its own, in the glossary: the stage is drawn in
-/// the color of its action's class.
-pub const CLASS_COLORED_MARK: Color32 = Color32::from_gray(0x60);
+
+/// How far the stroke of hatching is from what it is drawn over, as a WCAG contrast ratio,
+/// where a grey can be that far: as far as [`HATCH`] is from the built-in ground of a bar.
+const HATCH_CONTRAST: f32 = 3.86;
+/// The least that hatching on the side of the words is from what it is drawn over, and the
+/// least that it is from the words where a grey can be both.
+const HATCH_LEAST_CONTRAST: f32 = 3.0;
+/// The least that white or black is from a color for the hatching over that color to be on
+/// the far side of it from the words.
+const HATCH_FAR_SIDE_CONTRAST: f32 = 2.5;
+/// The grey nearest to black that is [`HATCH_LEAST_CONTRAST`] from it: from black words.
+const HATCH_FROM_BLACK_WORDS: u8 = 0x5a;
+/// The grey nearest to white that is [`HATCH_LEAST_CONTRAST`] from it: from white words.
+const HATCH_FROM_WHITE_WORDS: u8 = 0x94;
+
+/// The stroke of hatching that is drawn over `fill`: a grey that is easy to tell on it, so
+/// that hatching shows on a dark color as it does on a light one.
+///
+/// Words are written over hatching: the name of an action on its bar, the name of a state
+/// in a chronology. They are black on a color that black is read on more easily, and white
+/// on any other, and the grey is chosen for them to be read through the hatching:
+///
+/// - Where white or black on the far side of `fill` from the words is
+///   [`HATCH_FAR_SIDE_CONTRAST`] from `fill`, the grey is on that side: light lines under
+///   black words. It is [`HATCH_CONTRAST`] from `fill`, or white or black where no grey is.
+/// - Over any other color the grey is on the side of the words. It is [`HATCH_CONTRAST`]
+///   from `fill`, or nearer to `fill` than that for it to be [`HATCH_LEAST_CONTRAST`] from
+///   the words, and never nearer to `fill` than [`HATCH_LEAST_CONTRAST`].
+pub fn hatch_on(fill: Color32) -> Color32 {
+    use crate::config::contrast;
+    let level_of = |luminance: f32| {
+        let luminance = luminance.clamp(0.0, 1.0);
+        let level = if luminance <= 0.003_130_8 {
+            12.92 * luminance
+        } else {
+            1.055 * luminance.powf(1.0 / 2.4) - 0.055
+        };
+        (level * 255.0).round() as u8
+    };
+    let ground = crate::config::luminance(fill) + 0.05;
+    // the greys that are `ratio` from the fill, on its lighter side and on its darker one
+    let lighter = |ratio: f32| level_of(ratio * ground - 0.05);
+    let darker = |ratio: f32| level_of(ground / ratio - 0.05);
+    let far_enough = |level: u8| contrast(Color32::from_gray(level), fill) >= HATCH_LEAST_CONTRAST;
+
+    let level = if crate::config::black_or_white_on(fill) == Color32::BLACK {
+        if contrast(Color32::WHITE, fill) >= HATCH_FAR_SIDE_CONTRAST {
+            lighter(HATCH_CONTRAST)
+        } else {
+            // the grey nearest to the fill that is far enough from it
+            let mut nearest = darker(HATCH_LEAST_CONTRAST);
+            while nearest > 0 && !far_enough(nearest) {
+                nearest -= 1;
+            }
+            darker(HATCH_CONTRAST)
+                .max(HATCH_FROM_BLACK_WORDS)
+                .min(nearest)
+        }
+    } else if contrast(Color32::BLACK, fill) >= HATCH_FAR_SIDE_CONTRAST {
+        darker(HATCH_CONTRAST)
+    } else {
+        let mut nearest = lighter(HATCH_LEAST_CONTRAST);
+        while nearest < u8::MAX && !far_enough(nearest) {
+            nearest += 1;
+        }
+        lighter(HATCH_CONTRAST)
+            .min(HATCH_FROM_WHITE_WORDS)
+            .max(nearest)
+    };
+    Color32::from_gray(level)
+}
 
 /// `color` dimmed: the part of a stage's piece that went to waiting for a permit. It is
 /// dimmed enough to read as the dead part of the stage in color and in grayscale alike.
@@ -187,7 +256,199 @@ pub fn rgb([red, green, blue]: [u8; 3]) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config;
     use crate::gui::scanned;
+
+    /// Every color that hatching is drawn over, in the two schemes: the color of a bar (a
+    /// class's, or that of a failure), the pale tint of a run that was discarded, a stage's
+    /// color (a hold's and execution's green among them), the ground of a bar and the color
+    /// of what was not measured.
+    fn hatched_fills() -> Vec<(&'static str, Color32)> {
+        let schemes = [
+            ("default", config::Palette::builtin()),
+            (
+                "color-vision-deficiency",
+                config::Palette::color_vision_deficiency(),
+            ),
+        ];
+        let mut fills = Vec::new();
+        for (scheme, palette) in schemes {
+            let ground = rgb(palette.ui[config::UI_STAGE_TAIL]);
+            let bars: Vec<Color32> = palette
+                .class
+                .into_iter()
+                .chain([palette.ui[config::UI_FAILURE]])
+                .map(rgb)
+                .collect();
+            let execution = palette.ui[config::UI_EXECUTION_TOTAL];
+            let stages = palette.stage.map(|stage| rgb(stage.unwrap_or(execution)));
+            let of_scheme = bars
+                .iter()
+                .copied()
+                .chain(bars.iter().map(|bar| discarded_run(*bar, ground)))
+                .chain(stages)
+                .chain([ground, rgb(palette.ui[config::UI_UNMEASURED])]);
+            fills.extend(of_scheme.map(|fill| (scheme, fill)));
+        }
+        fills
+    }
+
+    /// Whether `stroke` is on the side of `fill` that the words over `fill` are on: darker
+    /// than `fill` under black words, lighter under white ones.
+    fn on_the_side_of_the_words(stroke: Color32, fill: Color32) -> bool {
+        let lighter = config::luminance(stroke) > config::luminance(fill);
+        lighter == (config::black_or_white_on(fill) == Color32::WHITE)
+    }
+
+    /// Whether some grey is 3:1 or more from `fill` and from the words over it.
+    fn a_grey_is_far_from_both(fill: Color32) -> bool {
+        let words = config::black_or_white_on(fill);
+        (0..=u8::MAX)
+            .map(Color32::from_gray)
+            .any(|grey| config::contrast(grey, fill) >= 3.0 && config::contrast(grey, words) >= 3.0)
+    }
+
+    /// What a stroke over `fill` is held to, whatever `fill` is. It is 2.5:1 from `fill` or
+    /// more, and 3:1 or more where it is on the side of the words. The words are 2.75:1
+    /// from it or more.
+    #[track_caller]
+    fn told_and_read(of: &str, fill: Color32) {
+        let stroke = hatch_on(fill);
+        let from_fill = config::contrast(stroke, fill);
+        let least = if on_the_side_of_the_words(stroke, fill) {
+            3.0
+        } else {
+            2.5
+        };
+        assert!(
+            from_fill >= least,
+            "{of}: hatching in {stroke:?} over {fill:?} is only {from_fill:.2}:1 from it"
+        );
+        let from_words = config::contrast(stroke, config::black_or_white_on(fill));
+        assert!(
+            from_words >= 2.75,
+            "{of}: the words over {fill:?} are only {from_words:.2}:1 from hatching in {stroke:?}"
+        );
+    }
+
+    /// Hatching is easy to tell on each color that it is drawn over, in both schemes, and on
+    /// any color that a settings file can give a bar or a stage.
+    #[test]
+    fn hatching_is_easy_to_tell_on_every_color_that_it_is_drawn_over() {
+        for (scheme, fill) in hatched_fills() {
+            told_and_read(scheme, fill);
+        }
+        for red in (0..=255u8).step_by(15) {
+            for green in (0..=255u8).step_by(15) {
+                for blue in (0..=255u8).step_by(15) {
+                    told_and_read("any color", Color32::from_rgb(red, green, blue));
+                }
+            }
+        }
+        // On the ground of a bar it is the grey of its mark in a legend.
+        let builtin = config::Palette::builtin();
+        assert_eq!(hatch_on(rgb(builtin.ui[config::UI_STAGE_TAIL])), HATCH);
+    }
+
+    /// The name of an action is written on its bar in black or in white, over the hatching
+    /// of the bar, and is read through it. Wherever a grey is 3:1 from the color under the
+    /// hatching and from the words too, the hatching is such a grey; over the colors of the
+    /// two schemes the words are 2.8:1 from it at the least.
+    #[test]
+    fn hatching_leaves_the_words_over_it_to_be_read() {
+        let mut fills = hatched_fills();
+        // and any color: the greys, and a few of each hue
+        fills.extend((0..=u8::MAX).map(|level| ("a grey", Color32::from_gray(level))));
+        for red in (0..=255u8).step_by(51) {
+            for green in (0..=255u8).step_by(51) {
+                for blue in (0..=255u8).step_by(51) {
+                    fills.push(("any color", Color32::from_rgb(red, green, blue)));
+                }
+            }
+        }
+        for (of, fill) in fills {
+            let stroke = hatch_on(fill);
+            let words = config::black_or_white_on(fill);
+            let (from_fill, from_words) = (
+                config::contrast(stroke, fill),
+                config::contrast(stroke, words),
+            );
+            if of != "a grey" && of != "any color" {
+                assert!(
+                    from_words >= 2.8,
+                    "{of}: the words over {fill:?} are only {from_words:.2}:1 from {stroke:?}"
+                );
+            }
+            if a_grey_is_far_from_both(fill) {
+                assert!(
+                    from_fill >= 3.0 && from_words >= 3.0,
+                    "{of}: hatching in {stroke:?} over {fill:?} is {from_fill:.2}:1 from it and \
+                     {from_words:.2}:1 from the words, and a grey can be 3:1 from both"
+                );
+            }
+        }
+
+        let lighter = |a: Color32, b: Color32| config::luminance(a) > config::luminance(b);
+        let from = config::contrast;
+        let builtin = config::Palette::builtin();
+        // On the far side from the words: light lines under the black words on the blue of a
+        // compiler's bar and on execution's green.
+        for fill in [builtin.class[0], builtin.ui[config::UI_EXECUTION_TOTAL]].map(rgb) {
+            assert_eq!(config::black_or_white_on(fill), Color32::BLACK);
+            assert!(lighter(hatch_on(fill), fill), "{fill:?}");
+            assert!(from(hatch_on(fill), Color32::BLACK) > 15.0);
+        }
+        // On the far side too where white is 2.5:1 from the color and not 3:1: white lines
+        // on the green of the bar of a binary, not dark ones that the black words are lost in.
+        let green = rgb(builtin.class[2]);
+        assert!((2.5..3.0).contains(&from(Color32::WHITE, green)));
+        assert_eq!(hatch_on(green), Color32::WHITE);
+        // On the side of the words, where white is too near the color: the pale tint of a
+        // test's discarded run has dark lines that are 3:1 from the black words and from it.
+        let test = usize::from(crate::types::CLASS_TEST);
+        let ground = rgb(builtin.ui[config::UI_STAGE_TAIL]);
+        let tint = discarded_run(rgb(builtin.class[test]), ground);
+        let lines = hatch_on(tint);
+        assert!(on_the_side_of_the_words(lines, tint));
+        assert!(from(lines, Color32::BLACK) >= 3.0 && from(lines, tint) >= 3.0);
+        assert!(
+            from(lines, tint) < 3.8,
+            "the lines are nearer the tint for the words"
+        );
+
+        // The second scheme. Dark lines under the white words on its blue.
+        let second = config::Palette::color_vision_deficiency();
+        let blue = rgb(second.class[0]);
+        assert_eq!(config::black_or_white_on(blue), Color32::WHITE);
+        assert!(lighter(blue, hatch_on(blue)));
+        assert!(from(hatch_on(blue), Color32::WHITE) > 15.0);
+        // Its bar of a test is a dark grey with white words, and black is too near it: light
+        // lines, 3:1 from the grey and from the words.
+        let dark_grey = rgb(second.class[test]);
+        let lines = hatch_on(dark_grey);
+        assert_eq!(config::black_or_white_on(dark_grey), Color32::WHITE);
+        assert!(on_the_side_of_the_words(lines, dark_grey));
+        assert!(from(lines, Color32::WHITE) >= 3.0 && from(lines, dark_grey) >= 3.0);
+        // The tint of that bar's discarded run is a color that no grey is 3:1 from with the
+        // words too: the lines keep 3:1 from the tint, and the words are 2.8:1 from them.
+        let tint = discarded_run(dark_grey, rgb(second.ui[config::UI_STAGE_TAIL]));
+        let lines = hatch_on(tint);
+        assert!(!a_grey_is_far_from_both(tint));
+        assert!(from(lines, tint) >= 3.0);
+        assert!((2.8..3.0).contains(&from(lines, Color32::BLACK)));
+    }
+
+    /// The two greys that hatching is kept away from the words by are the nearest to black
+    /// and to white that are 3:1 from them.
+    #[test]
+    fn the_greys_nearest_to_the_words_are_three_to_one_from_them() {
+        let from_black = |level: u8| config::contrast(Color32::from_gray(level), Color32::BLACK);
+        assert!(from_black(HATCH_FROM_BLACK_WORDS) >= HATCH_LEAST_CONTRAST);
+        assert!(from_black(HATCH_FROM_BLACK_WORDS - 1) < HATCH_LEAST_CONTRAST);
+        let from_white = |level: u8| config::contrast(Color32::from_gray(level), Color32::WHITE);
+        assert!(from_white(HATCH_FROM_WHITE_WORDS) >= HATCH_LEAST_CONTRAST);
+        assert!(from_white(HATCH_FROM_WHITE_WORDS + 1) < HATCH_LEAST_CONTRAST);
+    }
 
     /// What may follow `Color32::` anywhere in the window: no color at all, and what a text
     /// is laid out in before each stretch of it is given its ink.

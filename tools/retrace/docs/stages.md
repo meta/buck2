@@ -87,16 +87,15 @@ the hash counter. Legacy or other sources retain the generic **hashing** label.
 These phases require the corresponding producer instrumentation. Older captures do
 not gain invented zeros or intervals; a new conversion cannot recover unrecorded spans.
 
-`execute_us` paints in the action's build-type colour where one action is drawn:
-in the timeline and in the action's detail popup. In the critical path's strip,
-legend and composition bar it is read against the other stages, and paints in one
-green (`[colors.ui] execution_total`). Under the `color-vision-deficiency` scheme it
-has that one colour in the action's detail popup too, because a build type's colour
-there is also a stage's; `execution_total` names it, unless `[colors.stage] execute_us`
-does. For the same reason a step of the critical path that has no stage counters,
-which the strip otherwise fills with its build type's colour, is hatched as "not
-measured" under that scheme. It measures command
-elapsed time, not necessarily productive CPU time. Other counters describe
+`execute_us` paints in one green in every stage bar and legend, whatever kind of
+action it is the execution of: in an action's detail popup, and in the critical
+path's strip, legend and composition bar. `[colors.ui] execution_total` names that
+colour, unless `[colors.stage] execute_us` does. The action's bar on the timeline
+keeps the colour of its class, which says what kind of action it is. A step of the
+critical path that has no stage counters is filled with its class's colour in the
+strip. Under the `color-vision-deficiency` scheme a class's colour is also a
+stage's, so such a step is hatched as "not measured" there. `execute_us` measures
+command elapsed time, not necessarily productive CPU time. Other counters describe
 surrounding work or waiting, not necessarily idleness.
 
 ## Compact action details: totals and optional chronology
@@ -273,8 +272,11 @@ overview's **Memory holds** row where there is one.
 On the timeline a hold is a stretch of the command's bar in the hold's colour,
 hatched. A discarded run is a paler tint of the bar's own colour, hatched: it
 is part of the command, and no work of it counted. A cancelled state is hatched
-over the bar's colour. Where the pointer is over a bar, the window says what
-each kind of stretch means.
+over the bar's colour. The lines of the hatching are a grey that is plain on
+the colour under them. Where it can be, the grey is on the far side of that
+colour from the words written over it: light lines under dark words, dark lines
+under light ones. Where the pointer is over a bar, the window says what each
+kind of stretch means.
 
 ### Why there is no band called "upload"
 

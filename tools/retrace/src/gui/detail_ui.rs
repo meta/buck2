@@ -47,13 +47,6 @@ use crate::detail;
 use crate::humanize;
 use crate::types::Trace;
 
-/// Execution where it is read against the stages around it and not against the timeline: summed
-/// over many actions, or as one step of a path. An action drawn on its own keeps its class
-/// colour for it.
-fn exec_total_color() -> egui::Color32 {
-    config::ui_color(config::UI_EXECUTION_TOTAL)
-}
-
 /// A legend entry: `mark` in `colour`, then `name` in the text colour. A dark or a pale colour
 /// would take its name with it if the name were drawn in it too.
 fn legend_entry(
@@ -128,7 +121,7 @@ fn stage_pieces(totals: &[i64; detail::STAGE_N], prepared: detail::Prepared) -> 
         .enumerate()
         .map(|(si, &us)| SharePiece {
             us,
-            color: stage_color(si).unwrap_or_else(exec_total_color),
+            color: stage_color(si),
             name: detail::stage_chip(si, prepared),
             hatched: false,
             kind: ShareKind::Stage(si),
@@ -269,7 +262,7 @@ fn shares_bar(
         let shown = whole.intersect(rect);
         painter.rect_filled(shown, 0.0, piece.color);
         if piece.hatched {
-            widgets::hatch(&painter, shown);
+            widgets::hatch(&painter, shown, piece.color);
         }
         painter.rect_stroke(
             whole,
@@ -600,8 +593,7 @@ fn det_stages_cells(ui: &mut egui::Ui, tr: &Trace, d: &Detail, row: &detail::Row
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if l.chip {
                             let chip = match l.stage {
-                                Some(si) => stage_color(si)
-                                    .unwrap_or(config::class_color(tr.acts[d.idx].color as usize)),
+                                Some(si) => stage_color(si),
                                 None => colors::REMAINDER_MARK,
                             };
                             ui.label(egui::RichText::new("\u{25a0}").color(chip).size(11.0));
@@ -705,7 +697,7 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActiv
         segs.push((
             Some(si),
             v,
-            stage_color(si).unwrap_or(config::class_color(tr.acts[d.idx].color as usize)),
+            stage_color(si),
             stage_bar_name(si, &d.rec["args"]),
             marks[si] == detail::StageMark::Red,
         ));
@@ -1226,8 +1218,7 @@ fn activity_color(name: &str) -> egui::Color32 {
     detail::STAGES
         .iter()
         .position(|s| s.key == key)
-        .and_then(stage_color)
-        .unwrap_or_else(stage_tail)
+        .map_or_else(stage_tail, stage_color)
 }
 
 /// A real elapsed-time axis. Unlike the counter-composition bar, each mark
@@ -1305,7 +1296,7 @@ fn det_activity(ui: &mut egui::Ui, d: &Detail, out: &mut DetOut) {
                         if s.start_us == s.end_us {
                             p.vline(r.left(), r.y_range(), egui::Stroke::new(1.0, color));
                         }
-                        if (s.cancelled || s.discarded) && r.width() >= 2.0 { super::widgets::hatch(&p, r); }
+                        if (s.cancelled || s.discarded) && r.width() >= 2.0 { super::widgets::hatch(&p, r, color); }
                         if r.width() > 100.0 {
                             let label = format!("{}{}", s.label, if s.cancelled { " · canceled" } else { "" });
                             let galley = p.layout_no_wrap(label, egui::FontId::proportional(10.5), config::black_or_white_on(color));
@@ -2554,9 +2545,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                                     egui::pos2((cx + w).min(r.right()), r.bottom()),
                                 ),
                                 0.0,
-                                // the strip is read against its legend, so execution is the
-                                // legend's colour here and not the action's own
-                                stage_color(si).unwrap_or_else(exec_total_color),
+                                stage_color(si),
                             );
                             cx += w;
                         }
@@ -2570,7 +2559,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                         // measured", which is what it is.
                         None => {
                             p.rect_filled(r, 1.0, unmeasured_color());
-                            widgets::hatch(&p, r);
+                            widgets::hatch(&p, r, unmeasured_color());
                         }
                     },
                 }
@@ -2627,7 +2616,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                 // them: input preparation by where the path's steps had it done.
                 let prepared = evidence.prepared();
                 for si in 0..detail::STAGE_N {
-                    let c = stage_color(si).unwrap_or_else(exec_total_color);
+                    let c = stage_color(si);
                     let name = detail::stage_chip(si, prepared);
                     ui.label(legend_entry(ui, '\u{25a0}', name, c))
                         .on_hover_text(detail::path_stage_hover(si, prepared));
@@ -3357,7 +3346,7 @@ mod tests {
         };
         let execution = SharePiece {
             us: 4_000_000,
-            color: exec_total_color(),
+            color: stage_color(exec),
             name: "execution",
             hatched: false,
             kind: ShareKind::Stage(exec),
@@ -3470,14 +3459,13 @@ mod tests {
     #[test]
     fn bar_labels_stay_readable_on_every_colour_they_are_painted_on() {
         let mut backgrounds = vec![
-            exec_total_color(),
             colors::SIMULATED,
             stage_tail(),
             unmeasured_color(),
             egui::Color32::BLACK,
             egui::Color32::WHITE,
         ];
-        backgrounds.extend((0..detail::STAGE_N).filter_map(stage_color));
+        backgrounds.extend((0..detail::STAGE_N).map(stage_color));
         backgrounds.extend((0..config::CLASS_N).map(config::class_color));
         for bg in backgrounds {
             assert!(

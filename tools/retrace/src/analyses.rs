@@ -177,62 +177,6 @@ pub fn shlex_join(words: &[String]) -> String {
 }
 
 // ===================================================================
-// §1  build types (the taxonomy the breakdown and the legend share)
-// ===================================================================
-
-/// Exact category names whose type is fixed. Checked BEFORE the
-/// substring heuristics — the proto checked "link" first, which sent
-/// `symlinked_dir` to "binary" (a documented parity bug, fixed here now
-/// that parity with the Python original is no longer the contract).
-const BUCK_CATEGORY_TYPES: [(&str, &str); 10] = [
-    ("genrule", "generated"),
-    ("download_file", "generated"),
-    ("http_archive", "generated"),
-    ("thrift", "generated"),
-    ("write", "script"),
-    ("write_json", "script"),
-    ("write_file", "script"),
-    ("copy", "script"),
-    ("symlinked_dir", "script"),
-    ("mkdir", "script"),
-];
-
-/// Build type from the action's category (`args.src`) and its display
-/// name.
-pub fn classify_type(src: &str, name: &str) -> &'static str {
-    let cat = src.to_lowercase();
-    for (k, v) in BUCK_CATEGORY_TYPES {
-        if cat == k {
-            return v;
-        }
-    }
-    let par = match name.rfind('(') {
-        Some(i) => name[i..].to_lowercase(),
-        None => String::new(),
-    };
-    if cat.contains("link") || par.contains("link") {
-        let name = name.to_ascii_lowercase();
-        if name.contains(".so") || name.contains(".dylib") || name.contains(".dll") {
-            return "library";
-        }
-        return "binary";
-    }
-    if cat.contains("archive") {
-        return "archive";
-    }
-    if cat.contains("compile")
-        || cat.contains("cxx")
-        || matches!(
-            cat.as_str(),
-            "rustc" | "javacd_jar" | "kotlincd_jar" | "javac" | "kotlinc" | "dex" | "d8" | "aapt2"
-        )
-    {
-        return "object";
-    }
-    "other"
-}
-
-// ===================================================================
 // §2  Extras: the analysis-only per-action fields
 // ===================================================================
 
@@ -1179,7 +1123,8 @@ fn args_of_row(r: &JRow<'_>, name: &str, named: &mut Interned) -> (EvArgs, Optio
         );
         e.wall_time_us = a.wall_time_us;
         if r.cat == Some("recipe") {
-            ty = Some(classify_type(a.src.as_deref().unwrap_or(""), name));
+            let category = a.src.as_deref().unwrap_or_default();
+            ty = Some(crate::parse::kind_name(category, name));
         }
     }
     (e, ty)
@@ -1352,8 +1297,9 @@ pub(crate) struct ChunkForAnalyses {
     numeric_total: i128,
 }
 
-/// The kinds of thing built that [`classify_type`] tells apart. A conversion file keeps a
-/// kind as its place here, so a new kind goes at the end.
+/// The kinds of thing built, as a conversion file keeps them: each as its place here, so a new
+/// kind goes at the end. No action is an `archive` any more, which is a `library`: the name
+/// keeps its place so that the others keep theirs.
 const BUILD_TYPES: [&str; 7] = [
     "generated",
     "script",
@@ -1385,7 +1331,7 @@ impl ChunkForAnalyses {
             .iter()
             .map(|kind| {
                 let place = BUILD_TYPES.iter().position(|known| known == kind);
-                place.expect("should be a kind that `classify_type` gives") as u8
+                place.expect("should be a kind that `parse::kind_of` gives") as u8
             })
             .collect();
         (
@@ -4490,22 +4436,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_type_buck_categories() {
-        assert_eq!(classify_type("rustc", "y (rustc emit)"), "object");
-        assert_eq!(classify_type("cxx_link", "z (cxx_link)"), "binary");
-        assert_eq!(classify_type("cxx_link", "libz.so (cxx_link)"), "library");
-        assert_eq!(classify_type("cxx_link", "LIBZ.SO (cxx_link)"), "library");
-        assert_eq!(classify_type("genrule", "w (genrule)"), "generated");
-        // the proto's link-substring bug is fixed: exact table wins
-        assert_eq!(
-            classify_type("symlinked_dir", "out (symlinked_dir)"),
-            "script"
-        );
-        assert_eq!(classify_type("archive", "libx.a (archive)"), "archive");
-        assert_eq!(classify_type("", "mystery"), "other");
-    }
-
-    #[test]
     fn only_kinds_that_ran_a_command_can_be_simulated_as_cache_hits() {
         let row = |name: &str, kind: &str| {
             format!(
@@ -4550,8 +4480,9 @@ mod tests {
         assert_eq!(y.stages.unwrap().queue_us, Some(50));
         assert_eq!(y.maxrss, Some(1_000_000));
         assert_eq!(y.bytes_in, 5_000_000);
+        // a link with no more to its category makes a shared library
         let (z, zty) = by_name("z (cxx_link)");
-        assert_eq!(zty, "binary");
+        assert_eq!(zty, "library");
         let c = z.cache.unwrap();
         assert_eq!(c.bytes, Some(2048));
         assert_eq!(c.lookup_us, Some(100));
@@ -4792,11 +4723,11 @@ mod tests {
         let f = Facts::for_run(&tr, &x, None).unwrap();
         let b = breakdown(&f);
         let row = |ty: &str| b.iter().find(|r| r.ty == ty).unwrap().clone();
-        assert_eq!(row("binary").total_us, 800);
-        assert_eq!(row("binary").share_pct, 50);
+        assert_eq!(row("library").total_us, 800);
+        assert_eq!(row("library").share_pct, 50);
         assert_eq!(row("object").share_pct, 31); // floor(500*100/1600)
         assert_eq!(row("generated").count, 1);
-        assert_eq!(b[0].ty, "binary"); // longest first
+        assert_eq!(b[0].ty, "library"); // longest first
 
         let rs = rule_sites(&f, 40);
         assert_eq!(rs[0].rule, "cxx_link");

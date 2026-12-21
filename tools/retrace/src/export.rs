@@ -3054,6 +3054,158 @@ mod tests {
         }
     }
 
+    /// One rule says what kind an action is, so everything that says it says the same: the
+    /// class of the action's bar on the timeline, which the chips on the menu bar name, the
+    /// type in the tables and in `--json`, the `Category` row of the action's detail, and the
+    /// prompt that is copied from the detail.
+    #[test]
+    fn everything_that_says_what_kind_an_action_is_says_the_same() {
+        // Every category whose kind is fixed, under a name whose words are of other kinds;
+        // then the categories that are read by their words, one that is not known, names as
+        // recorded builds have them, and two actions with no category.
+        let mut actions: Vec<(String, String)> = crate::parse::CATEGORY_KINDS
+            .iter()
+            .map(|(category, _)| {
+                let name = format!("a_library_compile_link_script ({category} out/libx.so)");
+                ((*category).to_owned(), name)
+            })
+            .collect();
+        actions.extend(
+            [
+                ("genrule_x", "record (genrule_x)"),
+                ("genrule_compile_x", "tree (genrule_compile_x)"),
+                ("kotlincd_jar", "names (kotlincd_jar)"),
+                (
+                    "source_only_abi_javacd_jar",
+                    "type (source_only_abi_javacd_jar)",
+                ),
+                ("cxx_link", "z (cxx_link)"),
+                ("cxx_link", "z (cxx_link libz.so)"),
+                ("cxx_link_rust_shared", "core (cxx_link_rust_shared)"),
+                (
+                    "link_groups_extract_syms",
+                    "t (link_groups_extract_syms libt.so)",
+                ),
+                (
+                    "thin_lto_opt_archive_x",
+                    "main (thin_lto_opt_archive_x libx.a)",
+                ),
+                ("archive_thin", "x (archive_thin libx.a)"),
+                ("cxx_compile", "kill (cxx_compile Kill.cpp)"),
+                (
+                    "cxx_compilation_database",
+                    "libpython (cxx_compilation_database)",
+                ),
+                ("generate_hmap", "a_library (generate_hmap buck-headers)"),
+                ("rustc", "retrace_lib (rustc metadata [pic])"),
+                ("rustc", "_ref-cast-1-build-script-build (rustc link [pic])"),
+                (
+                    "write",
+                    "_std-build-script-run-library (write link_args.txt)",
+                ),
+                ("symlinked_dir", "core (symlinked_dir __empty__)"),
+                ("", "out/libx.a"),
+                ("", "mystery"),
+            ]
+            .map(|(category, name)| (category.to_owned(), name.to_owned())),
+        );
+        let rows: Vec<Value> = actions
+            .iter()
+            .enumerate()
+            .map(|(nth, (category, name))| {
+                let mut args = json!({"run": "r", "kind": "local"});
+                if !category.is_empty() {
+                    args["src"] = json!(category);
+                }
+                json!({
+                    "ph": "X", "cat": "recipe", "name": name, "ts": 1_000 + nth, "dur": 10,
+                    "args": args,
+                })
+            })
+            .collect();
+        let (path, _scratch) = crate::scratch_path("kinds-trace.json");
+        let body: Vec<String> = rows.iter().map(Value::to_string).collect();
+        std::fs::write(&path, format!("[\n{}\n]\n", body.join(",\n"))).unwrap();
+        let tr = crate::parse::parse(path.to_str().unwrap()).unwrap();
+        let x = analyses::load_extras(&tr);
+        let f = Facts::for_run(&tr, &x, None).unwrap();
+        let asked = |topic: &str, action| {
+            let args = TopicArgs {
+                action,
+                ..Default::default()
+            };
+            export(
+                &tr,
+                &f,
+                None,
+                None,
+                &[topic.to_owned()],
+                actions.len(),
+                &args,
+            )
+        };
+        let longest = asked("longest", None);
+        let longest = longest["longest"]["data"].as_array().unwrap();
+        assert_eq!(longest.len(), actions.len());
+
+        let mut of_kind = std::collections::BTreeMap::new();
+        for (category, name) in &actions {
+            let kind = crate::parse::kind_name(category, name);
+            *of_kind.entry(kind).or_insert(0) += 1;
+            let at = (0..tr.acts.len())
+                .find(|&at| tr.names[tr.acts[at].name as usize] == *name)
+                .unwrap();
+            let class = crate::types::CLASS_NAMES[usize::from(tr.acts[at].color)];
+            assert_eq!(class, kind, "the bar of {name}");
+            assert_eq!(x.ty[at], kind, "{name} in the tables");
+            let row = longest.iter().find(|row| row["target"] == **name).unwrap();
+            assert_eq!(row["type"], kind, "{name} in --json");
+            let detail = asked("action-detail", Some(name.as_str()));
+            let said = detail["action_detail"]["data"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["key"] == "Category")
+                .unwrap();
+            let named = if category.is_empty() {
+                "(unrecorded)"
+            } else {
+                category
+            };
+            assert_eq!(
+                said["value"],
+                format!("{named} \u{2014} {kind}"),
+                "the detail of {name}"
+            );
+            let row = rows.iter().find(|row| row["name"] == **name).unwrap();
+            let prompt = crate::detail::analysis_prompt(row, "Why?", &Default::default());
+            assert!(
+                prompt.contains(&format!("\n  build type:  {kind} (heuristic)\n")),
+                "the prompt of {name}: {prompt}"
+            );
+        }
+        // the breakdown by type counts the actions of each kind, and knows no other kind
+        let breakdown = asked("breakdown", None);
+        let breakdown = breakdown["breakdown"]["data"].as_array().unwrap();
+        assert_eq!(breakdown.len(), of_kind.len());
+        for row in breakdown {
+            let kind = row["type"].as_str().unwrap();
+            assert_eq!(row["actions"], of_kind[kind], "{kind} in the breakdown");
+        }
+        // The rule gives each of the six kinds, so each was held.
+        assert_eq!(
+            of_kind.keys().copied().collect::<Vec<_>>(),
+            [
+                "binary",
+                "generated",
+                "library",
+                "object",
+                "other",
+                "script"
+            ]
+        );
+    }
+
     #[test]
     fn every_emitted_topic_is_reachable_via_topics() {
         // an asked-block whose name is missing from TOPICS is dead

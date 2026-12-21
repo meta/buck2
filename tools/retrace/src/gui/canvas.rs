@@ -65,7 +65,7 @@ pub fn stage_tail() -> egui::Color32 {
 /// The fill of a stretch of a bar for which buck2 held the command back: the colour of the
 /// memory hold among the stages, so that a bar and its stage bar agree.
 fn held_fill() -> egui::Color32 {
-    config::stage_color(detail::STAGE_MEMORY_HOLD_IDX).unwrap_or_else(stage_tail)
+    config::stage_color(detail::STAGE_MEMORY_HOLD_IDX)
 }
 
 /// What the stretches of a bar mean, for the pointer over a bar.
@@ -1221,15 +1221,18 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                                     want_light.painted(row, rect.x_range());
                                 }
                             }
-                            Stretch::Lost => widgets::hatch(&plot_painter, rect),
+                            // A state that was cancelled is among what was going on, so the
+                            // bar's own colour is under its hatching. Where a discarded run or
+                            // a hold has the stretch, that is painted over it.
+                            Stretch::Lost => widgets::hatch(&plot_painter, rect, base),
                             Stretch::Discarded => {
                                 let tint = colors::discarded_run(base, stage_tail());
                                 plot_painter.rect_filled(rect, 0.0, tint);
-                                widgets::hatch(&plot_painter, rect);
+                                widgets::hatch(&plot_painter, rect, tint);
                             }
                             Stretch::Held => {
                                 plot_painter.rect_filled(rect, 0.0, held);
-                                widgets::hatch(&plot_painter, rect);
+                                widgets::hatch(&plot_painter, rect, held);
                                 if held_wants_light {
                                     want_light.painted(row, rect.x_range());
                                 }

@@ -73,12 +73,6 @@ def get_toolchain_env_vars(toolchain: GoToolchainInfo) -> dict[str, str | cmd_ar
 
     return env
 
-def evaluate_cgo_enabled(cgo_enabled: bool, override_cgo_enabled: bool | None = None) -> bool:
-    if override_cgo_enabled != None:
-        return override_cgo_enabled
-
-    return cgo_enabled
-
 def resolve_go_version(actions: AnalysisActions, go_root: Artifact) -> DynamicValue:
     return actions.dynamic_output_new(
         _resolve_go_version(

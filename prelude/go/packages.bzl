@@ -113,16 +113,18 @@ _cgo_syscall_exclude = set([
     "runtime/asan",
 ])
 
+def cgo_implicit_imports(pkg_import_path: str, standard: bool) -> set[str]:
+    imports = set()
+    if not standard or pkg_import_path != "runtime/cgo":
+        imports.add("runtime/cgo")
+    if not standard or pkg_import_path not in _cgo_syscall_exclude:
+        imports.add("syscall")
+    return imports
+
 def implicit_imports(
     pkg_name: str, pkg_import_path: str, standard: bool, has_cgo_files: bool, coverage_enabled: bool, coverage_mode: GoCoverageMode | None
 ) -> set[str]:
-    imports = set()
-    if has_cgo_files:
-        if not standard or pkg_import_path != "runtime/cgo":
-            imports.add("runtime/cgo")
-
-        if not standard or pkg_import_path not in _cgo_syscall_exclude:
-            imports.add("syscall")
+    imports = cgo_implicit_imports(pkg_import_path, standard) if has_cgo_files else set()
 
     if pkg_name == "main":
         if coverage_enabled and coverage_mode != None:

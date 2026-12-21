@@ -44,6 +44,7 @@ load(
     "@prelude//utils:utils.bzl",
     "from_named_set",
     "map_idx",
+    "value_or",
 )
 load(":attrs.bzl", "go_common")
 load(":cgo_builder.bzl", "get_cgo_build_context")
@@ -52,7 +53,7 @@ load(":coverage.bzl", "GoCoverageMode")
 load(":link.bzl", "GoPkgLinkInfo", "get_inherited_link_pkgs")
 load(":package_builder.bzl", "GoBuildConfig", "GoSourceInputs", "declare_package_build")
 load(":packages.bzl", "GoPkgDriverInfos", "cgo_exported_preprocessor", "go_attr_pkg_name", "merge_pkgs")
-load(":toolchain.bzl", "GoToolchainInfo", "evaluate_cgo_enabled", "get_toolchain_env_vars")
+load(":toolchain.bzl", "GoToolchainInfo", "get_toolchain_env_vars")
 
 def go_library_impl(ctx: AnalysisContext) -> list[Provider]:
     pkg_import_path = go_attr_pkg_name(ctx)
@@ -76,7 +77,7 @@ def go_library_impl(ctx: AnalysisContext) -> list[Provider]:
             build_tags = ctx.attrs._build_tags,
             coverage_enabled = ctx.attrs.coverage_enabled,
             coverage_mode = coverage_mode,
-            cgo_enabled = evaluate_cgo_enabled(ctx.attrs._cgo_enabled, ctx.attrs.override_cgo_enabled),
+            cgo_enabled = value_or(ctx.attrs.override_cgo_enabled, ctx.attrs._cgo_enabled),
         ),
         deps = ctx.attrs.deps,
     )

@@ -7,7 +7,7 @@
 # above-listed licenses.
 
 load("@prelude//:paths.bzl", "paths")
-load("@prelude//cxx:cxx_context.bzl", "get_cxx_toolchain_info", "get_opt_cxx_toolchain_info")
+load("@prelude//cxx:cxx_context.bzl", "get_opt_cxx_toolchain_info")
 load("@prelude//cxx:cxx_library.bzl", "cxx_compile_srcs")
 load(
     "@prelude//cxx:cxx_sources.bzl",
@@ -31,6 +31,7 @@ load("@prelude//cxx:target_sdk_version.bzl", "get_target_sdk_version_flags")
 load("@prelude//linking:types.bzl", "Linkage")
 load("@prelude//os_lookup:defs.bzl", "OsLookup")
 load("@prelude//utils:cmd_script.bzl", "cmd_script")
+load(":packages.bzl", "cgo_implicit_imports")
 load(":toolchain.bzl", "GoToolchainInfo", "get_toolchain_env_vars")
 
 CGoToolOut = record(
@@ -54,8 +55,6 @@ CGoBuildContext = record(
     cxx_preprocessor_flags = field(list[typing.Any]),
     # Deps info
     inherited_preprocessor_infos = field(list[CPreprocessorInfo]),
-    # Store "_cxx_toolchain" as "Dependency" for use in "anon_target"
-    _cxx_toolchain = field(Dependency | None, None),
 )
 
 def get_cgo_build_context(ctx: AnalysisContext) -> CGoBuildContext | None:
@@ -64,7 +63,7 @@ def get_cgo_build_context(ctx: AnalysisContext) -> CGoBuildContext | None:
         return None
 
     return CGoBuildContext(
-        cxx_toolchain_info = get_cxx_toolchain_info(ctx),
+        cxx_toolchain_info = cxx_toolchain_info,
         target_sdk_version_flags = get_target_sdk_version_flags(ctx),
         exec_os_type = ctx.attrs._exec_os_type[OsLookup],
         header_namespace = cxx_attr_header_namespace(ctx),
@@ -72,15 +71,7 @@ def get_cgo_build_context(ctx: AnalysisContext) -> CGoBuildContext | None:
         cxx_compiler_flags = ctx.attrs.cxx_compiler_flags,
         cxx_preprocessor_flags = ctx.attrs.cxx_preprocessor_flags,
         inherited_preprocessor_infos = cxx_inherited_preprocessor_infos(ctx.attrs.deps),
-        _cxx_toolchain = ctx.attrs._cxx_toolchain,
     )
-
-_syscall_import_exclude_list = set([
-    "runtime/asan",
-    "runtime/cgo",
-    "runtime/race",
-    "runtime/msan",
-])
 
 def _cgo(
     actions: AnalysisActions,
@@ -97,8 +88,7 @@ def _cgo(
     """
     Run `cgo` on `.go` sources to generate Go, C, and C-Header sources.
     """
-    unimport_runtime_cgo = standard and pkg_import_path == "runtime/cgo"
-    unimport_syscall = standard and pkg_import_path in _syscall_import_exclude_list
+    imports = cgo_implicit_imports(pkg_import_path, standard)
 
     # //line paths are resolved by go/parser against gen_dir.
     trimpath_replaces = cmd_args(
@@ -112,8 +102,8 @@ def _cgo(
         "--",
         cmd_args(gen_dir, format = "-objdir={}"),
         ["-trimpath", trimpath_replaces],
-        ["-import_runtime_cgo=false"] if unimport_runtime_cgo else [],
-        ["-import_syscall=false"] if unimport_syscall else [],
+        ["-import_runtime_cgo=false"] if "runtime/cgo" not in imports else [],
+        ["-import_syscall=false"] if "syscall" not in imports else [],
         "--",
         cgo_c_flags + cgo_cpp_flags,
         cgo_build_context.cxx_compiler_flags,
@@ -186,13 +176,7 @@ def build_cgo(
     c_files: list[Artifact],
     c_flags: list[str],
     cpp_flags: list[str],
-    anon_targets_allowed: bool = True,
 ) -> (list[Artifact], list[Artifact]):
-    """
-    Arguments:
-        anon_targets_allowed: Set to `True` if the execution context allows calls to the `AnalysisActions#anon_target` API.
-                              For example, this API is NOT allowed in the context of the `AnalaysisActions#dynamic_outputs` callback.
-    """
     if len(cgo_files) == 0:
         actions.copied_dir(gen_dir, {})
         return [], []
@@ -236,8 +220,7 @@ def build_cgo(
             srcs = [CxxSrcWithFlags(file = src) for src in c_files + c_gen_srcs],
             compiler_flags = go_toolchain_info.cxx_compiler_flags + c_flags + cgo_build_context.cxx_compiler_flags + cgo_build_context.target_sdk_version_flags,
             preprocessor_flags = cpp_flags + cgo_build_context.cxx_preprocessor_flags,
-            anon_targets_allowed = anon_targets_allowed,
-            _cxx_toolchain = cgo_build_context._cxx_toolchain,
+            anon_targets_allowed = False,
             use_content_based_paths = True,
         ),
         # Create private header tree and propagate via args.

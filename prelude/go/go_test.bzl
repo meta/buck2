@@ -34,7 +34,7 @@ load(":coverage.bzl", "GoCoverageMode")
 load(":link.bzl", "GoBuildMode", "get_inherited_link_pkgs", "link")
 load(":package_builder.bzl", "GoBuildConfig", "GoSourceInputs", "declare_package_build")
 load(":packages.bzl", "go_attr_pkg_name")
-load(":toolchain.bzl", "GoToolchainInfo", "evaluate_cgo_enabled")
+load(":toolchain.bzl", "GoToolchainInfo")
 
 def _gen_test_main(
     ctx: AnalysisContext,
@@ -68,7 +68,7 @@ def is_subpackage_of(other_pkg_import_path: str, pkg_import_path: str) -> bool:
 
 def go_test_impl(ctx: AnalysisContext) -> list[Provider]:
     pkg_import_path = go_attr_pkg_name(ctx)
-    cgo_enabled = evaluate_cgo_enabled(ctx.attrs._cgo_enabled)
+    cgo_enabled = ctx.attrs._cgo_enabled
 
     deps = ctx.attrs.deps
     srcs = ctx.attrs.srcs

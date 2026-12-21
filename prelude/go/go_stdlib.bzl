@@ -22,14 +22,12 @@ load(
 load(":go_list_stdlib.bzl", "go_list_stdlib", "parse_go_list_stdlib_out")
 load(":package_builder.bzl", "BuildPackageGoList", "BuildPackageParams", "build_package", "go_list_for_build")
 load(":packages.bzl", "GoPkg", "GoStdlib", "GoStdlibDynamicValue", "implicit_imports")
-load(":toolchain.bzl", "GoToolchainInfo", "GoVersion", "evaluate_cgo_enabled")
+load(":toolchain.bzl", "GoToolchainInfo", "GoVersion")
 
 def go_stdlib_impl(ctx: AnalysisContext) -> list[Provider]:
     go_toolchain = ctx.attrs._go_toolchain[GoToolchainInfo]
 
-    cgo_enabled = evaluate_cgo_enabled(ctx.attrs._cgo_enabled)
-
-    go_list_stdlib_out = go_list_stdlib(ctx.actions, go_toolchain, cgo_enabled)
+    go_list_stdlib_out = go_list_stdlib(ctx.actions, go_toolchain, ctx.attrs._cgo_enabled)
 
     pkgdir = ctx.actions.declare_output("pkgdir", dir = True, has_content_based_path = True)
 
@@ -237,7 +235,6 @@ def get_cgo_build_context(ctx: AnalysisContext) -> CGoBuildContext | None:
         cxx_compiler_flags = [],
         cxx_preprocessor_flags = [],
         inherited_preprocessor_infos = [],
-        _cxx_toolchain = ctx.attrs._cxx_toolchain,
     )
 
 go_stdlib = prelude_rule(
@@ -248,15 +245,12 @@ go_stdlib = prelude_rule(
         target configuration. It has no user-facing attributes and is
         consumed implicitly by other Go rules.
     """,
-    attrs = (
-        {}
-        | {
-            "_build_tags": build_tags_attr,
-            "_cgo_enabled": cgo_enabled_attr,
-            "_cxx_toolchain": toolchains_common.cxx(),
-            "_exec_os_type": buck.exec_os_type_arg(),
-            "_go_toolchain": toolchains_common.go(),
-        }
-    ),
+    attrs = {
+        "_build_tags": build_tags_attr,
+        "_cgo_enabled": cgo_enabled_attr,
+        "_cxx_toolchain": toolchains_common.cxx(),
+        "_exec_os_type": buck.exec_os_type_arg(),
+        "_go_toolchain": toolchains_common.go(),
+    },
     cfg = go_stdlib_transition,
 )

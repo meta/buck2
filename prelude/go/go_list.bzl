@@ -62,7 +62,7 @@ def go_list(
         {strip_package_root(src.short_path, package_root): src for src in srcs},
         has_content_based_path = True,
     )
-    all_tags = [] + go_toolchain.build_tags + build_tags
+    all_tags = go_toolchain.build_tags + build_tags
 
     go_list_args = [
         go_toolchain.pkg_analyzer,

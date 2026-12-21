@@ -359,7 +359,6 @@ def build_package(
         c_files = c_cxx_files,
         c_flags = go_list.cgo_cflags,
         cpp_flags = go_list.cgo_cppflags,
-        anon_targets_allowed = False,
     )
 
     symabis = _symabis(

@@ -1343,6 +1343,7 @@ pub(crate) struct InstrReturnCheckType;
 impl<'v> BcInstr<'v> for InstrReturnConst {
     type Arg = Value<'v>;
 
+    #[inline(always)]
     fn run<'b>(
         _eval: &mut Evaluator<'v, '_, '_>,
         _frame: BcFramePtr<'v>,
@@ -1728,6 +1729,7 @@ pub(crate) struct InstrEnd;
 impl<'v> BcInstr<'v> for InstrEnd {
     type Arg = BcInstrEndArg<'v>;
 
+    #[inline(always)]
     fn run<'b>(
         _eval: &mut Evaluator<'v, '_, '_>,
         _frame: BcFramePtr<'v>,

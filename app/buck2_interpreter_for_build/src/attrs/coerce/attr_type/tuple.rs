@@ -56,7 +56,7 @@ impl AttrTypeCoerce for TupleAttrType {
             }
         };
         if let Some(list) = StarlarkList::from_value(value) {
-            coerce(list.content())
+            coerce(&list.content())
         } else {
             coerce(<StarlarkTuple>::unpack_value_err(value)?.content())
         }

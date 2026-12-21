@@ -412,7 +412,8 @@ impl<'v> TypeCompiled<'v> {
             let elems = t.content().try_map(|t| Self::ty_denoted_by(*t))?;
             Ok(Ty::tuple(elems))
         } else if let Some(t) = StarlarkList::from_value(ty) {
-            match t.content() {
+            // SAFETY: assumed, not checked: reading what types the values denote runs no Starlark code and changes no list.
+            match unsafe { t.content_unchecked() } {
                 [] | [_] => Err(TypingError::List.into()),
                 // A union type, can match any
                 ts @ [_, _, ..] => Ok(Ty::unions(ts.try_map(|t| Self::ty_denoted_by(*t))?)),

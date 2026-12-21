@@ -20,6 +20,7 @@ use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
 use std::marker::PhantomData;
+use std::ops::Deref;
 use std::slice;
 
 use dupe::Clone_;
@@ -133,7 +134,9 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for StarlarkList<'v, T> {
 
     #[cold]
     fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
-        let why = ListRepr::of_value(value).and_then(|repr| wrong_item::<T>(repr.content()));
+        // SAFETY: assumed, not checked: a matcher runs no Starlark code and changes no list.
+        let why =
+            ListRepr::of_value(value).and_then(|repr| wrong_item::<T>(unsafe { repr.content() }));
         (Self::starlark_type_repr(), why)
     }
 }
@@ -216,7 +219,8 @@ impl<'v, T> StarlarkList<'v, T> {
     /// The number of items.
     #[inline]
     pub fn len(self) -> usize {
-        self.repr.content().len()
+        // SAFETY: only the length is read.
+        unsafe { self.repr.content() }.len()
     }
 
     /// Whether the list has no items.
@@ -225,16 +229,40 @@ impl<'v, T> StarlarkList<'v, T> {
         self.len() == 0
     }
 
-    /// The items as they are now, as plain values: for a hot path, which an iterator's
-    /// bookkeeping would show on.
-    ///
-    /// The slice does not follow the list and does not keep it from changing: if the list is
-    /// changed while the slice is held, the slice may show neither the old items nor the new.
-    /// So it borrows the `StarlarkList`, which keeps it from being stored or returned, and
-    /// code that holds it runs no Starlark code.
+    /// The items, as a slice. The list cannot be changed while the slice is alive: a change
+    /// is the error it is in a Starlark `for` loop.
     #[inline]
-    pub fn content(&self) -> &[Value<'v>] {
-        self.repr.content()
+    pub fn content(self) -> ListContent<'v> {
+        match self.repr {
+            ListRepr::Frozen(list) => ListContent {
+                items: list.as_ref().0.content(),
+                iterated: None,
+            },
+            ListRepr::Unfrozen(list) => {
+                let array = list.as_ref().0.content.get();
+                array.inc_iter_count();
+                ListContent {
+                    items: array.as_ref().content(),
+                    iterated: Some(array),
+                }
+            }
+        }
+    }
+
+    /// The items as they are now, as a slice that does not keep the list from changing.
+    ///
+    /// # Safety
+    ///
+    /// While the slice is held, nothing changes the list and the heap it is in is not
+    /// garbage-collected. So no Starlark code runs, which can do either.
+    ///
+    /// A caller that hands the items to code it does not control (a value's `equals`,
+    /// `compare` or `repr`, a type matcher, a serializer) assumes this of that code: nothing
+    /// checks it.
+    #[inline]
+    pub(crate) unsafe fn content_unchecked(self) -> &'v [Value<'v>] {
+        // SAFETY: the caller's.
+        unsafe { self.repr.content() }
     }
 
     /// The items, as plain values. The list cannot be changed while the iterator is alive.
@@ -279,7 +307,8 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkList<'v, T> {
     /// `get` is: this is a loop, and where it goes is the compiler's to decide.
     #[inline]
     fn items_are_of_the_type(repr: ListRepr<'v>) -> bool {
-        repr.content().iter().all(|x| T::matches(*x))
+        // SAFETY: assumed, not checked: a matcher runs no Starlark code and changes no list.
+        unsafe { repr.content() }.iter().all(|x| T::matches(*x))
     }
 
     /// The immutable empty list, which needs no heap.
@@ -369,6 +398,68 @@ impl<'v, T> Display for StarlarkList<'v, T> {
     }
 }
 
+/// The items of a list, as a slice.
+///
+/// While it is alive the list counts as being iterated, so a change to the list is the error
+/// it is in a Starlark `for` loop, and the slice stays the list's items. A tuple's items are
+/// one too, for code that reads either: a tuple does not change.
+pub struct ListContent<'v> {
+    items: &'v [Value<'v>],
+    /// The array of a mutable list, whose count of iterators this holds one of.
+    iterated: Option<ValueTyped<'v, Array<'v>>>,
+}
+
+impl<'v> Drop for ListContent<'v> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(array) = self.iterated {
+            array.dec_iter_count();
+        }
+    }
+}
+
+impl<'v> Deref for ListContent<'v> {
+    type Target = [Value<'v>];
+
+    #[inline]
+    fn deref(&self) -> &[Value<'v>] {
+        self.items
+    }
+}
+
+impl<'a, 'v> IntoIterator for &'a ListContent<'v> {
+    type Item = &'a Value<'v>;
+    type IntoIter = slice::Iter<'a, Value<'v>>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
+impl<'v> Debug for ListContent<'v> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Debug::fmt(self.items, f)
+    }
+}
+
+impl<'v, T> From<StarlarkList<'v, T>> for ListContent<'v> {
+    #[inline]
+    fn from(list: StarlarkList<'v, T>) -> Self {
+        list.content()
+    }
+}
+
+impl<'v, T> From<StarlarkTuple<'v, T>> for ListContent<'v> {
+    #[inline]
+    fn from(tuple: StarlarkTuple<'v, T>) -> Self {
+        ListContent {
+            items: tuple.content(),
+            iterated: None,
+        }
+    }
+}
+
 /// The items of a list as plain values: [`StarlarkList::values`].
 ///
 /// While it is alive the list counts as being iterated, so a change to the list is the error
@@ -431,8 +522,8 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, StarlarkList<'v, T>> {
 
     /// [`StarlarkList::content`].
     #[inline]
-    pub fn content(&self) -> &[Value<'v>] {
-        self.list().repr.content()
+    pub fn content(self) -> ListContent<'v> {
+        self.list().content()
     }
 
     /// [`StarlarkList::values`].
@@ -477,8 +568,44 @@ mod tests {
     use crate::values::ValueOfAndGet;
     use crate::values::int::IntView;
     use crate::values::list::AllocList;
+    use crate::values::list::ListContent;
     use crate::values::list::StarlarkList;
     use crate::values::string::StarlarkStr;
+    use crate::values::tuple::AllocTuple;
+    use crate::values::tuple::StarlarkTuple;
+
+    #[test]
+    fn test_a_list_cannot_be_changed_while_its_content_is_held() {
+        Heap::temp(|heap| {
+            let value = heap.alloc(AllocList([1, 2, 3])).to_value();
+            let list = StarlarkList::from_value(value).unwrap();
+            let content = list.content();
+            let again = ListContent::from(list);
+            assert!(list.mutable().is_err());
+            assert_eq!(Some(2), content[1].unpack_i32());
+            assert_eq!(3, (&content).into_iter().count());
+            // The list can be changed once the last of them is gone.
+            drop(content);
+            assert!(list.mutable().is_err());
+            drop(again);
+            list.mutable()
+                .unwrap()
+                .push(heap.alloc(4i32).to_value(), heap)
+                .unwrap();
+            assert_eq!(4, list.content().len());
+        });
+    }
+
+    #[test]
+    fn test_the_content_of_a_tuple_and_of_the_empty_list() {
+        Heap::temp(|heap| {
+            let value = heap.alloc(AllocTuple([1, 2])).to_value();
+            let tuple = StarlarkTuple::from_value(value).unwrap();
+            assert_eq!(2, ListContent::from(tuple).len());
+            // The empty list is shared and immutable: nothing is counted.
+            assert!(StarlarkList::<Value>::empty().content().is_empty());
+        });
+    }
 
     #[test]
     fn test_reading() {
@@ -494,10 +621,10 @@ mod tests {
             // The handle reads the list as the list does.
             assert_eq!(3, handle.len());
             assert_eq!(vec![1, 2, 3], handle.try_to_vec::<i32>().unwrap());
-            assert!(std::ptr::eq(handle.content(), handle.list().content()));
+            assert!(std::ptr::eq(&*handle.content(), &*handle.list().content()));
             // A parameter spelled as the type is the reading.
             let unpacked = StarlarkList::from_value(list).unwrap();
-            assert!(std::ptr::eq(reading.content(), unpacked.content()));
+            assert!(std::ptr::eq(&*reading.content(), &*unpacked.content()));
             assert!(<StarlarkList<StarlarkStr>>::unpack_value_opt(list).is_none());
         });
     }

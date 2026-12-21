@@ -52,6 +52,7 @@ use dupe::Dupe;
 use hashbrown::HashTable;
 use hashbrown::hash_table;
 use starlark::values::Value;
+use starlark::values::list::ListContent;
 use starlark::values::list::StarlarkList;
 use starlark::values::tuple::StarlarkTuple;
 
@@ -315,12 +316,11 @@ impl<'v> AttrCoercionContext<'v> for BuildAttrCoercionContext {
             PARSED.set(PARSED.get() + 1);
             CfgModifiers::from_target(value, &ModifierLabelParser::new(&self.cell_resolver))
         };
-        let list = StarlarkList::from_value(value);
-        let items = match &list {
+        let items = match StarlarkList::from_value(value) {
             Some(list) => Some(list.content()),
-            None => StarlarkTuple::from_value(value).map(|tuple| tuple.content()),
+            None => StarlarkTuple::from_value(value).map(ListContent::from),
         };
-        match items.and_then(strings_of) {
+        match items.as_deref().and_then(strings_of) {
             Some(strings) => self.modifiers_of_strings(strs_hash(strings.clone()), strings, parse),
             None => parse(),
         }

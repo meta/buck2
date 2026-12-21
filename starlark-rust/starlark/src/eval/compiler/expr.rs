@@ -498,8 +498,8 @@ impl<'f> IrSpanned<'f, ExprCompiled<'f>> {
         match &self.node {
             ExprCompiled::List(xs) if xs.len() <= MAX_LEN => Some(ExprShortList::Exprs(xs)),
             ExprCompiled::Value(v) => {
-                // A constant of the compiled code: nothing changes it under the slice.
-                let content = StarlarkList::from_value(*v)?.repr().content();
+                // SAFETY: a constant of the compiled code, which nothing changes.
+                let content = unsafe { StarlarkList::from_value(*v)?.content_unchecked() };
                 if content.len() <= MAX_LEN {
                     Some(ExprShortList::Constants(content))
                 } else {
@@ -881,7 +881,8 @@ impl<'f> ExprCompiled<'f> {
             if v.len() > 1000 {
                 return None;
             }
-            let items = Self::try_values(span, v.content(), ctx)?;
+            // SAFETY: the list is this compilation's own, and the items are copied.
+            let items = Self::try_values(span, unsafe { v.content_unchecked() }, ctx)?;
             Some(ExprCompiled::List(items))
         } else if let Some(v) = Tuple::from_value(v) {
             if v.len() > 1000 {

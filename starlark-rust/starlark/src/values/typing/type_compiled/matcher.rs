@@ -390,7 +390,10 @@ impl Matcher {
     #[inline(never)]
     fn list_of_str_matches<'v>(value: Value<'v>) -> bool {
         match StarlarkList::from_value(value) {
-            Some(list) => list.content().iter().all(|v| v.unpack_str().is_some()),
+            // SAFETY: no Starlark code runs and no list changes while the items are read.
+            Some(list) => unsafe { list.content_unchecked() }
+                .iter()
+                .all(|v| v.unpack_str().is_some()),
             None => false,
         }
     }
@@ -398,7 +401,8 @@ impl Matcher {
     #[inline(never)]
     fn list_matches<'v>(item: &Matcher, value: Value<'v>) -> bool {
         match StarlarkList::from_value(value) {
-            Some(list) => Matcher::slice_matches(item, list.content()),
+            // SAFETY: assumed, not checked: a matcher runs no Starlark code and changes no list.
+            Some(list) => Matcher::slice_matches(item, unsafe { list.content_unchecked() }),
             None => false,
         }
     }

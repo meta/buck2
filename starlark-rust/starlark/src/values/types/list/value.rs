@@ -162,7 +162,8 @@ impl<'v> ListData<'v> {
         let new_cap = cmp::max(new_cap, 4);
 
         let new_array = heap.alloc_array(new_cap);
-        new_array.extend_from_slice(self.content());
+        // SAFETY: the items are copied before anything else runs.
+        new_array.extend_from_slice(unsafe { self.content() });
         self.content.set(new_array);
     }
 
@@ -278,7 +279,8 @@ impl<'v> ListData<'v> {
         if this.ptr_eq(other) {
             // The list cannot be iterated while it is changed: its items are appended in place.
             self.double(heap)?;
-        } else if let Some(items) = items_as_slice(other) {
+        // SAFETY: `other` is another list, and its items are copied before anything else runs.
+        } else if let Some(items) = unsafe { items_as_slice(other) } {
             // Nothing that could start to iterate this list runs between the items of a
             // slice, so the list is checked once.
             self.extend_from_slice(items, heap)?;
@@ -372,11 +374,17 @@ impl<'v> ListData<'v> {
         self.content.get().len()
     }
 
-    /// List content.
+    /// The items as they are now, as a slice that does not keep the list from changing.
     ///
-    /// Note this operation does not prevent mutation of this list while
-    /// holding the slice. But such mutation does not violate memory-safety.
-    pub fn content(&self) -> &[Value<'v>] {
+    /// # Safety
+    ///
+    /// While the slice is held, nothing changes the list and the heap it is in is not
+    /// garbage-collected. So no Starlark code runs, which can do either.
+    ///
+    /// A caller that hands the items to code it does not control (a value's `equals`,
+    /// `compare` or `repr`, a type matcher, a serializer) assumes this of that code: nothing
+    /// checks it.
+    pub(crate) unsafe fn content(&self) -> &[Value<'v>] {
         self.content.get().as_ref().content()
     }
 }
@@ -395,7 +403,17 @@ impl<'v> Display for FrozenListData<'v> {
 
 // This trait need to be `pub(crate)` because `ListGen<T>` is.
 pub(crate) trait ListLike<'v>: Debug + Allocative {
-    fn content(&self) -> &[Value<'v>];
+    /// The items as they are now, as a slice that does not keep the list from changing.
+    ///
+    /// # Safety
+    ///
+    /// While the slice is held, nothing changes the list and the heap it is in is not
+    /// garbage-collected. So no Starlark code runs, which can do either.
+    ///
+    /// A caller that hands the items to code it does not control (a value's `equals`,
+    /// `compare` or `repr`, a type matcher, a serializer) assumes this of that code: nothing
+    /// checks it.
+    unsafe fn content(&self) -> &[Value<'v>];
     fn set_at(&self, i: usize, v: Value<'v>) -> crate::Result<()>;
 
     // These functions are unsafe for the same reason
@@ -407,7 +425,7 @@ pub(crate) trait ListLike<'v>: Debug + Allocative {
 }
 
 impl<'v> ListLike<'v> for ListData<'v> {
-    fn content(&self) -> &[Value<'v>] {
+    unsafe fn content(&self) -> &[Value<'v>] {
         self.content.get().as_ref().content()
     }
 
@@ -438,7 +456,7 @@ impl<'v> ListLike<'v> for ListData<'v> {
 }
 
 impl<'v> ListLike<'v> for FrozenListData<'v> {
-    fn content(&self) -> &[Value<'v>] {
+    unsafe fn content(&self) -> &[Value<'v>] {
         self.content()
     }
 
@@ -518,19 +536,36 @@ impl<'v> ListRepr<'v> {
         }
     }
 
-    /// The items as they are now. The slice does not follow a list that changes: what holds
-    /// it across code that can change the list reads stale items.
+    /// The items as they are now, as a slice that does not keep the list from changing.
+    ///
+    /// # Safety
+    ///
+    /// While the slice is held, nothing changes the list and the heap it is in is not
+    /// garbage-collected. So no Starlark code runs, which can do either.
+    ///
+    /// A caller that hands the items to code it does not control (a value's `equals`,
+    /// `compare` or `repr`, a type matcher, a serializer) assumes this of that code: nothing
+    /// checks it.
     #[inline]
-    pub(crate) fn content(self) -> &'v [Value<'v>] {
-        with_list!(self, |l| l.content())
+    pub(crate) unsafe fn content(self) -> &'v [Value<'v>] {
+        match self {
+            ListRepr::Frozen(list) => list.as_ref().0.content(),
+            // SAFETY: the caller's.
+            ListRepr::Unfrozen(list) => unsafe { list.as_ref().0.content() },
+        }
     }
 }
 
 /// The items of `value` as a slice, if it is a list or a tuple.
+///
+/// # Safety
+///
+/// As for [`ListRepr::content`].
 #[inline]
-fn items_as_slice<'v>(value: Value<'v>) -> Option<&'v [Value<'v>]> {
+unsafe fn items_as_slice<'v>(value: Value<'v>) -> Option<&'v [Value<'v>]> {
     if let Some(list) = ListRepr::of_value(value) {
-        Some(list.content())
+        // SAFETY: the caller's.
+        Some(unsafe { list.content() })
     } else {
         Tuple::from_value(value).map(|tuple| tuple.content())
     }
@@ -544,7 +579,8 @@ fn repeated<'v>(
     times: i32,
     heap: Heap<'v>,
 ) -> ValueOf<'v, StarlarkList<'v>> {
-    let content = list.content();
+    // SAFETY: no Starlark code runs and no list changes while the slice is read.
+    let content = unsafe { list.content_unchecked() };
     let mut result = Vec::with_capacity(content.len() * cmp::max(0, times) as usize);
     for _ in 0..times {
         result.extend(content.iter());
@@ -591,7 +627,8 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkList<'v>>> {
         Ok(if let Some(xs) = StarlarkList::from_value(a.to_value()) {
-            heap.alloc_list(xs.content())
+            // SAFETY: the items are copied before anything else runs.
+            heap.alloc_list(unsafe { xs.content_unchecked() })
         } else {
             let it = a.iterate(heap)?;
             heap.alloc(AllocList(it))
@@ -601,7 +638,8 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     fn collect_repr(this: Self, s: &mut String) {
         // Fast path as repr() for lists is quite hot
         s.push('[');
-        for (i, v) in this.content().iter().enumerate() {
+        // SAFETY: assumed, not checked: the `repr` of a value runs no Starlark code and changes no list.
+        for (i, v) in unsafe { this.content_unchecked() }.iter().enumerate() {
             if i != 0 {
                 s.push_str(", ");
             }
@@ -622,17 +660,20 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     // compiler then tells the operand's representations apart once, where its type is tested,
     // and not again after the list is read (measured: 2 instructions).
     fn equals(this: Self, other: Self) -> crate::Result<bool> {
-        let other = other.content();
-        equals_slice(this.content(), other, |x, y| x.equals(*y))
+        // SAFETY: assumed, not checked: the equality of values runs no Starlark code and changes no list.
+        let (this, other) = unsafe { (this.content_unchecked(), other.content_unchecked()) };
+        equals_slice(this, other, |x, y| x.equals(*y))
     }
 
     fn compare(this: Self, other: Self) -> crate::Result<Ordering> {
-        let other = other.content();
-        compare_slice(this.content(), other, |x, y| x.compare(*y))
+        // SAFETY: assumed, not checked: the comparison of values runs no Starlark code and changes no list.
+        let (this, other) = unsafe { (this.content_unchecked(), other.content_unchecked()) };
+        compare_slice(this, other, |x, y| x.compare(*y))
     }
 
     fn at(this: Self, index: i32) -> crate::Result<Value<'v>> {
-        let content = this.content();
+        // SAFETY: one item is read before anything else runs.
+        let content = unsafe { this.content_unchecked() };
         let i = convert_index(index, content.len() as i32)? as usize;
         Ok(content[i])
     }
@@ -642,7 +683,8 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     }
 
     fn is_in(this: Self, other: Value<'v>) -> crate::Result<bool> {
-        for x in this.content().iter() {
+        // SAFETY: assumed, not checked: the equality of values runs no Starlark code and changes no list.
+        for x in unsafe { this.content_unchecked() }.iter() {
             if x.equals(other)? {
                 return Ok(true);
             }
@@ -657,8 +699,9 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
         stride: NoneOr<i32>,
         heap: Heap<'v>,
     ) -> crate::Result<ValueOf<'v, StarlarkList<'v>>> {
+        // SAFETY: the items are copied before anything else runs.
         let res = apply_slice(
-            this.content(),
+            unsafe { this.content_unchecked() },
             start.into_option(),
             stop.into_option(),
             stride.into_option(),
@@ -683,8 +726,9 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     }
 
     fn add(this: Self, other: Self, heap: Heap<'v>) -> ValueOf<'v, StarlarkList<'v>> {
-        let other = other.content();
-        heap.alloc_list_concat(this.content(), other)
+        // SAFETY: the items are copied before anything else runs.
+        let (this, other) = unsafe { (this.content_unchecked(), other.content_unchecked()) };
+        heap.alloc_list_concat(this, other)
     }
 
     fn mul(this: Self, times: i32, heap: Heap<'v>) -> ValueOf<'v, StarlarkList<'v>> {
@@ -813,8 +857,8 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
         #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
         #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> starlark::Result<i32> {
-        // `equals` runs no Starlark code, so the list does not change under the slice.
-        let content = this.content();
+        // SAFETY: assumed, not checked: the equality of values runs no Starlark code and changes no list.
+        let content = unsafe { this.content_unchecked() };
         let (start, end) =
             convert_indices(content.len() as i32, start.into_option(), end.into_option());
         if let Some(haystack) = content.get(start..end) {
@@ -940,9 +984,9 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
         this: Self,
         #[starlark(require = pos)] needle: Value<'v>,
     ) -> starlark::Result<NoneType> {
-        // `equals` runs no Starlark code, so the list does not change under the slice.
         let mut position = None;
-        for (i, v) in this.content().iter().enumerate() {
+        // SAFETY: assumed, not checked: the equality of values runs no Starlark code and changes no list.
+        for (i, v) in unsafe { this.content_unchecked() }.iter().enumerate() {
             // Starlark equality can fail (e.g. on recursive values); report that rather
             // than treating the element as unequal.
             if v.equals(needle)? {
@@ -987,7 +1031,8 @@ impl<'v, T: ListLike<'v>> Serialize for ListGen<T> {
     where
         S: serde::Serializer,
     {
-        serializer.collect_seq(self.0.content().iter())
+        // SAFETY: assumed, not checked: serializing values runs no Starlark code and changes no list.
+        serializer.collect_seq(unsafe { self.0.content() }.iter())
     }
 }
 

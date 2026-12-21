@@ -1171,7 +1171,7 @@ fn first_wrong_item<'v>(values: &[Value<'v>]) -> Option<Value<'v>> {
     values
         .iter()
         .find_map(|value| match StarlarkList::from_value(*value) {
-            Some(list) => first_wrong_item(list.content()),
+            Some(list) => first_wrong_item(&list.content()),
             None if CommandLineArg::new(*value).is_some() => None,
             None => Some(*value),
         })
@@ -1238,12 +1238,8 @@ impl<'v> UnpackValue<'v> for StarlarkCommandLineValueUnpack<'v> {
     #[inline]
     fn unpack_named_param(value: Value<'v>, param_name: &str) -> starlark::Result<Self> {
         Self::unpack_value(value)?.ok_or_else(|| {
-            let list = StarlarkList::from_value(value);
-            wrong_param_error::<StarlarkCmdArgsInput>(
-                value,
-                param_name,
-                list.as_ref().map(|list| list.content()),
-            )
+            let items = StarlarkList::from_value(value).map(StarlarkList::content);
+            wrong_param_error::<StarlarkCmdArgsInput>(value, param_name, items.as_deref())
         })
     }
 }
@@ -1287,7 +1283,7 @@ impl<'v> StarlarkCommandLineData<'v> {
     ) -> buck2_error::Result<()> {
         match value {
             StarlarkCommandLineValueUnpack::List(values) => {
-                self.add_values(values.list().content())?
+                self.add_values(&values.list().content())?
             }
             StarlarkCommandLineValueUnpack::CommandLineArg(value) => self.items.push(value),
         }
@@ -1321,7 +1317,7 @@ impl<'v> StarlarkCommandLineData<'v> {
     fn add_hidden(&mut self, value: StarlarkCommandLineValueUnpack<'v>) -> buck2_error::Result<()> {
         match value {
             StarlarkCommandLineValueUnpack::List(values) => {
-                for value in values.list().content() {
+                for value in &values.list().content() {
                     self.add_hidden(StarlarkCommandLineValueUnpack::unpack_value_err(*value)?)?
                 }
             }

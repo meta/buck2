@@ -48,6 +48,7 @@ use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::dict::StarlarkDict;
 use starlark::values::int::IntView;
+use starlark::values::list::ListContent;
 use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneType;
 use starlark::values::string::STRING_TYPE;
@@ -430,10 +431,7 @@ fn to_anon_target_tuple(
     let Some(tuple_or_list) = <Either<StarlarkTuple, StarlarkList>>::unpack_value_opt(value) else {
         return Err(AnonTargetCoercionError::type_error("tuple", value).into());
     };
-    let items = match &tuple_or_list {
-        Either::Left(tuple) => tuple.content(),
-        Either::Right(list) => list.content(),
-    };
+    let items: ListContent = tuple_or_list.either_into();
     // Use comparison rather than equality below. If the tuple is too short,
     // it is implicitly extended using None.
     if items.len() <= tuple_attr_type.xs.len() {
@@ -465,10 +463,7 @@ fn to_anon_target_list(
     let Some(list_or_tuple) = <Either<StarlarkList, StarlarkTuple>>::unpack_value_opt(value) else {
         return Err(AnonTargetCoercionError::type_error("list", value).into());
     };
-    let items = match &list_or_tuple {
-        Either::Left(list) => list.content(),
-        Either::Right(tuple) => tuple.content(),
-    };
+    let items: ListContent = list_or_tuple.either_into();
     Ok(AnonTargetAttr::List(ListLiteral(
         // TODO(wendyy) intern attr
         items

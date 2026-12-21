@@ -15,6 +15,7 @@ use buck2_node::attrs::configurable::AttrIsConfigurable;
 use either::Either;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
+use starlark::values::list::ListContent;
 use starlark::values::list::StarlarkList;
 use starlark::values::tuple::StarlarkTuple;
 
@@ -47,12 +48,9 @@ impl AttrTypeCoerce for ListAttrType {
 pub(crate) struct ListOrTuple<'v>(Either<StarlarkList<'v>, StarlarkTuple<'v>>);
 
 impl<'v> ListOrTuple<'v> {
-    /// The items. Coercion runs no Starlark code, so a list does not change under the slice.
-    pub(crate) fn items(&self) -> &[Value<'v>] {
-        match &self.0 {
-            Either::Left(list) => list.content(),
-            Either::Right(tuple) => tuple.content(),
-        }
+    /// The items. A list cannot be changed while they are held.
+    pub(crate) fn items(&self) -> ListContent<'v> {
+        self.0.either_into()
     }
 }
 

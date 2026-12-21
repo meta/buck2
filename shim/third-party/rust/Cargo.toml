@@ -114,7 +114,7 @@ ipnetwork = { version = "0.21.1", features = ["serde"] }
 is_proc_translated = "0.1.1"
 itertools = "0.16.0"
 jemallocator = { package = "tikv-jemallocator", version = "0.8.0" }
-jiff = { version = "1.0.2", features = ["serde", "tzdb-bundle-always"] }
+jiff = { version = "1.1.1", features = ["serde", "tzdb-bundle-always"] }
 libc = "0.2.192"
 libfuzzer-sys = "0.4.13"
 linked-hash-map = { version = "0.5", features = ["serde_impl"] }

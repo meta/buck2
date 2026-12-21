@@ -7094,7 +7094,7 @@ dependencies = [
  "equivalent",
  "mini_vec",
  "pagable",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "strong_hash",
@@ -9176,7 +9176,7 @@ dependencies = [
  "ruff_python_trivia",
  "ruff_source_file",
  "ruff_text_size",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "salsa",
  "similar",
  "supports-hyperlinks",
@@ -9208,7 +9208,7 @@ dependencies = [
  "ruff_cache",
  "ruff_macros",
  "ruff_text_size",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "static_assertions",
  "tracing",
@@ -9274,7 +9274,7 @@ dependencies = [
  "ruff_python_trivia",
  "ruff_source_file",
  "ruff_text_size",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "thin-vec",
  "thiserror 2.0.21",
@@ -9301,7 +9301,7 @@ dependencies = [
  "ruff_python_trivia",
  "ruff_source_file",
  "ruff_text_size",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "salsa",
  "serde",
  "smallvec",
@@ -9326,7 +9326,7 @@ dependencies = [
  "ruff_python_trivia",
  "ruff_text_size",
  "ruff_unicode_names2",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "stacker",
  "static_assertions",
  "thin-vec",
@@ -9345,7 +9345,7 @@ dependencies = [
  "memchr",
  "ruff_source_file",
  "ruff_text_size",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "unicode-ident",
  "unicode-normalization",
 ]
@@ -9417,7 +9417,7 @@ dependencies = [
  "dunce",
  "elf",
  "fbinit",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -9440,9 +9440,9 @@ checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustc_version"
@@ -9606,7 +9606,7 @@ dependencies = [
  "inventory",
  "parking_lot 0.13.0",
  "portable-atomic",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "salsa-macro-rules",
  "salsa-macros",
  "smallvec",
@@ -10152,7 +10152,7 @@ dependencies = [
  "clap",
  "indexmap",
  "rayon",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "serde",
  "serde_json",
 ]
@@ -11333,7 +11333,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb30dbbd9036155e74adad6812e9898d03ec374946234fbcebd5dfc7b9187b90"
 dependencies = [
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
 ]
 
 [[package]]

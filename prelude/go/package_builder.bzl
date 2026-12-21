@@ -688,7 +688,7 @@ def _embedcfg(
 def _asm_args(go_toolchain: GoToolchainInfo, go_version: GoVersion, pkg_import_path: str, main: bool, shared: bool):
     return [
         ["-p", "main" if main else pkg_import_path],
-        ["-I", go_toolchain.env_go_root.project("pkg/include")] if go_toolchain.env_go_root else [],
+        ["-I", go_toolchain.env_go_root.project("pkg/include")],
         ["-D", "GOOS_" + go_toolchain.env_go_os] if go_toolchain.env_go_os else [],
         ["-D", "GOARCH_" + go_toolchain.env_go_arch] if go_toolchain.env_go_arch else [],
         ["-shared"] if shared else [],

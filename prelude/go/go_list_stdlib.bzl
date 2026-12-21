@@ -12,9 +12,6 @@ load(":toolchain.bzl", "GoToolchainInfo", "get_toolchain_env_vars")
 def go_list_stdlib(actions: AnalysisActions, go_toolchain: GoToolchainInfo, cgo_enabled: bool) -> Artifact:
     env = get_toolchain_env_vars(go_toolchain)
 
-    if go_toolchain.env_go_root == None:
-        fail("GOROOT has to be set ahead of time for native stdlib build")
-
     # Hack: cut out redundant dependencies as we only care about "src" dir
     env["GOROOT"] = cmd_args(go_toolchain.env_go_root.project("src"), parent = 1)
 

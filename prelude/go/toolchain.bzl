@@ -17,7 +17,7 @@ GoDistrInfo = provider(
     # @unsorted-dict-items
     fields = {
         "bin_go": provider_field(RunInfo),
-        "go_root": provider_field(Artifact | None),
+        "go_root": provider_field(Artifact),
         "tool_asm": provider_field(RunInfo),
         "tool_compile": provider_field(RunInfo),
         "tool_cover": provider_field(RunInfo),
@@ -44,7 +44,7 @@ GoToolchainInfo = provider(
         "env_go_arch": provider_field(str),
         "env_go_os": provider_field(str),
         "env_go_arm": provider_field(str | None, default = None),
-        "env_go_root": provider_field(Artifact | None, default = None),
+        "env_go_root": provider_field(Artifact),
         "env_go_debug": provider_field(dict[str, str], default = {}),
         "env_go_experiment": provider_field(list[str], default = []),
         "external_linker_flags": provider_field(typing.Any, default = []),
@@ -81,10 +81,7 @@ def evaluate_cgo_enabled(cgo_enabled: bool, override_cgo_enabled: bool | None = 
 
     return cgo_enabled
 
-def resolve_go_version(actions: AnalysisActions, go_root: Artifact | None, version: GoVersion | None = None) -> DynamicValue:
-    if version == None and go_root == None:
-        fail("A Go toolchain without a version requires GOROOT")
-
+def resolve_go_version(actions: AnalysisActions, go_root: Artifact, version: GoVersion | None = None) -> DynamicValue:
     return actions.dynamic_output_new(
         _resolve_go_version(
             version = version,

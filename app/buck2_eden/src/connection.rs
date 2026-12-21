@@ -110,7 +110,7 @@ impl EdenDaemonIdentity {
 
 /// How long a command waits for the Eden version it reports. The query answers in
 /// milliseconds unless Eden is overloaded.
-const VERSION_REPORT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const VERSION_REPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Allocative)]
 pub struct EdenConnectionManager {
@@ -319,15 +319,18 @@ impl EdenConnectionManager {
 
     /// The Eden version for a command to report. Eden refuses requests while it is overloaded,
     /// and a reported value must not fail or hold up a command: when the query fails or takes
-    /// too long, there is no version to report.
-    pub async fn get_eden_version_for_report(&self) -> buck2_error::Result<Option<String>> {
-        let queried = tokio::time::timeout(VERSION_REPORT_TIMEOUT, self.get_eden_version())
+    /// longer than `wait`, there is no version to report.
+    pub async fn get_eden_version_for_report(
+        &self,
+        wait: Duration,
+    ) -> buck2_error::Result<Option<String>> {
+        let queried = tokio::time::timeout(wait, self.get_eden_version())
             .await
             .unwrap_or_else(|_| {
                 Err(buck2_error!(
                     buck2_error::ErrorTag::IoEdenVersionError,
-                    "Eden did not report its version within {}s",
-                    VERSION_REPORT_TIMEOUT.as_secs()
+                    "Eden did not report its version within {:?}",
+                    wait
                 ))
             });
         match queried {
@@ -716,7 +719,10 @@ mod tests {
             );
             assert_eq!(
                 None,
-                manager.get_eden_version_for_report().await.unwrap(),
+                manager
+                    .get_eden_version_for_report(VERSION_REPORT_TIMEOUT)
+                    .await
+                    .unwrap(),
                 "A failed query should leave no version to report"
             );
         });

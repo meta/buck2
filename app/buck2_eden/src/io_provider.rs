@@ -61,6 +61,7 @@ use futures::stream::poll_fn;
 use tokio::sync::mpsc;
 
 use crate::connection::EdenConnectionManager;
+use crate::connection::VERSION_REPORT_TIMEOUT;
 use crate::error::EdenDataIntoResult;
 use crate::error::EdenError;
 use crate::semaphore::buck2_default;
@@ -627,7 +628,9 @@ impl IoProvider for EdenIoProvider {
     }
 
     async fn eden_version(&self) -> buck2_error::Result<Option<String>> {
-        self.manager.get_eden_version_for_report().await
+        self.manager
+            .get_eden_version_for_report(VERSION_REPORT_TIMEOUT)
+            .await
     }
 
     async fn verify_eden_identity(&self) -> buck2_error::Result<()> {

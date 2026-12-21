@@ -35,7 +35,6 @@ def go_stdlib_impl(ctx: AnalysisContext) -> list[Provider]:
 
     go_stdlib_value = ctx.actions.dynamic_output_new(
         _build_stdlib(
-            goroot = go_toolchain.env_go_root,
             go_list_stdlib_out = go_list_stdlib_out,
             target_label = ctx.label,
             go_toolchain = go_toolchain,
@@ -55,9 +54,10 @@ def _build_stdlib_impl(
     go_toolchain: GoToolchainInfo,
     cgo_build_context: None | CGoBuildContext,
     go_list_stdlib_out: ArtifactValue,
-    goroot: Artifact,
     pkgdir: OutputArtifact,
 ) -> list[Provider]:
+    goroot = go_toolchain.env_go_root
+
     # First pass: parse all packages and collect their imports
     parsed_libs = {}  # import_path -> StdGoListOut
     for lib in go_list_stdlib_out.read_json():
@@ -133,7 +133,6 @@ _build_stdlib = dynamic_actions(
         "cgo_build_context": dynattrs.value(None | CGoBuildContext),
         "go_list_stdlib_out": dynattrs.artifact_value(),
         "go_toolchain": dynattrs.value(GoToolchainInfo),
-        "goroot": dynattrs.value(Artifact),
         "pkgdir": dynattrs.output(),
         "target_label": dynattrs.value(Label),
     },

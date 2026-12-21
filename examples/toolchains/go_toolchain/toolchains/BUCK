@@ -82,7 +82,6 @@ go_distr(
         "config//os:macos": select({"config//cpu:arm64": ":archive_go1.24.4.darwin-arm64"}),
         "config//os:windows": select({"config//cpu:x86_64": ":archive_go1.24.4.windows-amd64"}),
     }),
-    version = "1.24.4",
 )
 
 go_toolchain(

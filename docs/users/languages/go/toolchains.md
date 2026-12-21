@@ -33,7 +33,8 @@ Hermetic toolchains consist of two rules: `go*_distr` and `go*_toolchain`.
 The `*_distr` rules wrap Go distributions produced by `go tool dist`, such as
 those available at [go.dev/dl](https://go.dev/dl/).
 
-You can use either local or `http_archive` Go distributions.
+You can use either local or `http_archive` Go distributions. `go_toolchain`
+reads the Go minor version from the distribution's GOROOT.
 
 ### Toolchain Locations
 
@@ -59,7 +60,6 @@ go_distr(
         "config//os:linux": select({"config//cpu:x86_64": "path/to/go-linux-amd64"}),
         "config//os:macos": select({"config//cpu:arm64": "path/to/go-darwin-arm64"}),
     }),
-    version = "1.X.Y",
 )
 
 # Note: selects are resolved against target-platform

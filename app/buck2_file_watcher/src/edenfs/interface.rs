@@ -11,6 +11,7 @@
 use std::path::PathBuf;
 use std::str;
 use std::sync::Arc;
+use std::time::Duration;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -107,6 +108,19 @@ impl EdenVersionOfMount {
     /// What Eden reported, if `mount_generation` is the one it reported it with.
     fn reported_at(&self, mount_generation: i64) -> Option<Option<&str>> {
         (self.mount_generation == mount_generation).then_some(self.version.as_deref())
+    }
+}
+
+/// How long a sync waits for the Eden version once the Eden daemon it asks has already let one
+/// sync go without it. Eden answers in milliseconds unless it is overloaded.
+const VERSION_RETRY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long a sync waits for a version that is not on record. An Eden daemon is asked on every
+/// sync until it reports one: with the full wait the first time, and a short one after that.
+fn version_wait(known: Option<&EdenVersionOfMount>, mount_generation: i64) -> Duration {
+    match known.and_then(|known| known.reported_at(mount_generation)) {
+        Some(_) => VERSION_RETRY_TIMEOUT,
+        None => VERSION_REPORT_TIMEOUT,
     }
 }
 
@@ -865,17 +879,18 @@ impl EdenFsFileWatcher {
     }
 
     /// The version of the Eden daemon that reports `mount_generation`, if that daemon has
-    /// reported one or does so in time. It is asked on every sync until it reports one.
+    /// reported one or does so in time.
     async fn eden_version(&self, mount_generation: i64) -> buck2_error::Result<Option<String>> {
-        if let Some(known) = &*self.eden_version.read().await
-            && let Some(Some(version)) = known.reported_at(mount_generation)
-        {
-            return Ok(Some(version.to_owned()));
-        }
-        let version = self
-            .manager
-            .get_eden_version_for_report(VERSION_REPORT_TIMEOUT)
-            .await?;
+        let wait = {
+            let known = self.eden_version.read().await;
+            if let Some(known) = &*known
+                && let Some(Some(version)) = known.reported_at(mount_generation)
+            {
+                return Ok(Some(version.to_owned()));
+            }
+            version_wait(known.as_ref(), mount_generation)
+        };
+        let version = self.manager.get_eden_version_for_report(wait).await?;
         *self.eden_version.write().await = Some(EdenVersionOfMount {
             mount_generation,
             version: version.clone(),

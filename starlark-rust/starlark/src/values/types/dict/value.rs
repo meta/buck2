@@ -459,6 +459,8 @@ trait DictLike<'v>: Debug + Allocative {
         Self: 'a,
         'v: 'a;
     fn content<'a>(&'a self) -> Self::ContentRef<'a>;
+    /// The number of entries.
+    fn len(&self) -> usize;
     // These functions are unsafe for the same reason
     // `StarlarkValue` iterator functions are unsafe.
     unsafe fn iter_start(&self) -> crate::Result<()>;
@@ -476,6 +478,17 @@ impl<'v> DictLike<'v> for DictCell<'v> {
 
     fn content<'a>(&'a self) -> Ref<'a, SmallMap<Value<'v>, Value<'v>>> {
         Ref::map(self.dict.borrow(), |x| &x.content)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        // SAFETY: the reference is gone before this returns, so the dict is not borrowed
+        // mutably while it is alive.
+        match unsafe { self.dict.try_borrow_unguarded() } {
+            Ok(dict) => dict.content.len(),
+            // Mutably borrowed: panics as any borrow does.
+            Err(_) => self.dict.borrow().content.len(),
+        }
     }
 
     #[inline]
@@ -536,6 +549,11 @@ impl<'v> DictLike<'v> for Dict<'v> {
 
     fn content<'a>(&'a self) -> &'a SmallMap<Value<'v>, Value<'v>> {
         &self.content
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.content.len()
     }
 
     unsafe fn iter_start(&self) -> crate::Result<()> {
@@ -628,6 +646,12 @@ impl<'v> DictRepr<'v> {
             },
             DictRepr::Frozen(_) => Err(cannot_mutate(ValueError::CannotMutateImmutableValue)),
         }
+    }
+
+    /// The number of entries, read without counting a borrow of a mutable dict.
+    #[inline]
+    fn len(self) -> usize {
+        with_dict!(self, |d| d.len())
     }
 
     #[inline]
@@ -749,7 +773,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
     }
 
     fn to_bool(this: Self) -> bool {
-        !this.repr().content().is_empty()
+        this.repr().len() != 0
     }
 
     // The operand is a plain value read with `from_value`, not a typed `Self`: read as a
@@ -788,7 +812,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
     }
 
     fn length(this: Self) -> i32 {
-        this.repr().content().len() as i32
+        this.repr().len() as i32
     }
 
     #[inline(always)]
@@ -807,7 +831,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
     }
 
     unsafe fn iter_size_hint(this: Self, index: usize) -> (usize, Option<usize>) {
-        let len = this.repr().content().len();
+        let len = this.repr().len();
         debug_assert!(index <= len);
         let rem = len - index;
         (rem, Some(rem))
@@ -1231,6 +1255,8 @@ mod tests {
     use crate::values::dict::Dict;
     use crate::values::dict::DictMut;
     use crate::values::dict::DictRef;
+    use crate::values::dict::value::DictCell;
+    use crate::values::dict::value::DictLike;
     use crate::values::dict::value::MutableDict;
     use crate::values::typing::type_compiled::matcher::DictMatcherId;
     use crate::values::typing::type_compiled::matcher::Matcher;
@@ -1471,5 +1497,21 @@ D.update(**D)
 "#,
             "Immutable",
         );
+    }
+
+    #[test]
+    fn test_len_of_a_mutable_dict_counts_no_borrow() {
+        let cell = DictCell::default();
+        assert_eq!(0, cell.len());
+        // Nothing is left borrowed.
+        drop(cell.dict.borrow_mut());
+    }
+
+    #[test]
+    #[should_panic(expected = "already mutably borrowed")]
+    fn test_len_of_a_mutably_borrowed_dict_panics() {
+        let cell = DictCell::default();
+        let _changing = cell.dict.borrow_mut();
+        cell.len();
     }
 }

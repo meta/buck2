@@ -26,6 +26,7 @@ use buck2_core::soft_error;
 use buck2_data::FileWatcherEventType as Type;
 use buck2_data::FileWatcherKind as Kind;
 use buck2_eden::connection::EdenConnectionManager;
+use buck2_eden::connection::VERSION_REPORT_TIMEOUT;
 use buck2_eden::semaphore;
 use buck2_error::BuckErrorContext;
 use buck2_error::internal_error;
@@ -863,14 +864,18 @@ impl EdenFsFileWatcher {
         }
     }
 
-    /// The version of the Eden daemon that reports `mount_generation`.
+    /// The version of the Eden daemon that reports `mount_generation`, if that daemon has
+    /// reported one or does so in time. It is asked on every sync until it reports one.
     async fn eden_version(&self, mount_generation: i64) -> buck2_error::Result<Option<String>> {
         if let Some(known) = &*self.eden_version.read().await
-            && let Some(version) = known.reported_at(mount_generation)
+            && let Some(Some(version)) = known.reported_at(mount_generation)
         {
-            return Ok(version.map(str::to_owned));
+            return Ok(Some(version.to_owned()));
         }
-        let version = self.manager.get_eden_version().await?;
+        let version = self
+            .manager
+            .get_eden_version_for_report(VERSION_REPORT_TIMEOUT)
+            .await?;
         *self.eden_version.write().await = Some(EdenVersionOfMount {
             mount_generation,
             version: version.clone(),
@@ -950,7 +955,7 @@ mod tests {
         assert_eq!(
             Some(None),
             no_version.reported_at(7),
-            "An Eden daemon that reported no version is not asked again"
+            "An Eden daemon that was asked and reported no version is on record as such"
         );
     }
 }

@@ -94,6 +94,21 @@ struct Checkpoint {
     baseline: FileSystemBaseline,
 }
 
+/// What Eden reported as its version, and the mount generation it reported with it. Eden derives
+/// the generation from its process, so the answer holds for as long as the generation does.
+#[derive(Allocative)]
+struct EdenVersionOfMount {
+    mount_generation: i64,
+    version: Option<String>,
+}
+
+impl EdenVersionOfMount {
+    /// What Eden reported, if `mount_generation` is the one it reported it with.
+    fn reported_at(&self, mount_generation: i64) -> Option<Option<&str>> {
+        (self.mount_generation == mount_generation).then_some(self.version.as_deref())
+    }
+}
+
 #[derive(Allocative)]
 pub(crate) struct EdenFsFileWatcher {
     manager: EdenConnectionManager,
@@ -108,7 +123,7 @@ pub(crate) struct EdenFsFileWatcher {
     last_mergebase: RwLock<Option<MergebaseDetails>>,
     mergebase_with: Option<String>,
     dice_clear_on_mergebase_change: bool,
-    eden_version: RwLock<Option<String>>,
+    eden_version: RwLock<Option<EdenVersionOfMount>>,
     dep_file_cache: Arc<dyn DepFileCache>,
 }
 
@@ -192,7 +207,7 @@ impl EdenFsFileWatcher {
         let new_position = result.toPosition;
 
         let mut file_change_tracker = FileChangeTracker::new();
-        let eden_version = self.eden_version().await?;
+        let eden_version = self.eden_version(new_position.mountGeneration).await?;
         let base_stats = self.base_file_watcher_stats(eden_version.clone()).await;
         let mut stats = FileWatcherStats::new(base_stats, result.changes.len());
         let mut large_or_unknown_change = false;
@@ -848,12 +863,18 @@ impl EdenFsFileWatcher {
         }
     }
 
-    async fn eden_version(&self) -> buck2_error::Result<Option<String>> {
-        if let Some(version) = &*self.eden_version.read().await {
-            return Ok(Some(version.clone()));
+    /// The version of the Eden daemon that reports `mount_generation`.
+    async fn eden_version(&self, mount_generation: i64) -> buck2_error::Result<Option<String>> {
+        if let Some(known) = &*self.eden_version.read().await
+            && let Some(version) = known.reported_at(mount_generation)
+        {
+            return Ok(version.map(str::to_owned));
         }
         let version = self.manager.get_eden_version().await?;
-        *self.eden_version.write().await = version.clone();
+        *self.eden_version.write().await = Some(EdenVersionOfMount {
+            mount_generation,
+            version: version.clone(),
+        });
         Ok(version)
     }
 
@@ -898,5 +919,38 @@ impl FileWatcher for EdenFsFileWatcher {
             },
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_eden_version_holds_only_for_its_mount_generation() {
+        let known = EdenVersionOfMount {
+            mount_generation: 7,
+            version: Some("20220102-030405".to_owned()),
+        };
+        assert_eq!(
+            Some(Some("20220102-030405")),
+            known.reported_at(7),
+            "The same generation means the same Eden daemon"
+        );
+        assert_eq!(
+            None,
+            known.reported_at(8),
+            "Another generation may be another Eden daemon, with another version"
+        );
+
+        let no_version = EdenVersionOfMount {
+            mount_generation: 7,
+            version: None,
+        };
+        assert_eq!(
+            Some(None),
+            no_version.reported_at(7),
+            "An Eden daemon that reported no version is not asked again"
+        );
     }
 }

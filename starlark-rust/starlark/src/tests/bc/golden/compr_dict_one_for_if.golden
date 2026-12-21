@@ -12,12 +12,12 @@ Max stack size: 4
 Instructions:
         # instrs.star.bzl:1:14-43
      0: DictNew ->&3
-     8: Iter &y 0 ->&4 ->&x 136
+     8: Iter &y 0 ->&4 ->&x 144
   >   32: IfBr &x 72
-      48: Continue &4 0 ->&x 32 136
+      48: Continue &4 0 ->&x 32 144
   >   72: Const 1 ->&5
-      96: ComprDictInsert &3 &x &5
-     112: Continue &4 0 ->&x 32 136
-  >136: Mov &3 ->&2
-   152: Return &2
-   160: End
+      96: ComprDictInsertSized &3 &y &x &5
+     120: Continue &4 0 ->&x 32 144
+  >144: Mov &3 ->&2
+   160: Return &2
+   168: End

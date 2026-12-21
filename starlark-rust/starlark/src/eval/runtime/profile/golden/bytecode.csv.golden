@@ -74,6 +74,7 @@ Opcode,Count,Count / Total
 "DictConstKeys",0,"0.000"
 "ComprListAppend",0,"0.000"
 "ComprDictInsert",0,"0.000"
+"ComprDictInsertSized",0,"0.000"
 "CheckType",0,"0.000"
 "Br",0,"0.000"
 "IfBr",0,"0.000"

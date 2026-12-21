@@ -95,6 +95,7 @@ pub(crate) enum BcOpcode {
     DictConstKeys,
     ComprListAppend,
     ComprDictInsert,
+    ComprDictInsertSized,
     CheckType,
     Br,
     IfBr,

@@ -17,11 +17,14 @@
 
 //! Compile comprehensions.
 
+use std::cell::Cell;
+
 use crate::eval::bc::compiler::expr::write_n_exprs;
 use crate::eval::bc::compiler::if_compiler::write_if_then;
 use crate::eval::bc::compiler::stmt::write_for;
 use crate::eval::bc::compiler::stmt::write_for_with_over;
 use crate::eval::bc::instr_impl::InstrComprDictInsert;
+use crate::eval::bc::instr_impl::InstrComprDictInsertSized;
 use crate::eval::bc::instr_impl::InstrComprListAppend;
 use crate::eval::bc::instr_impl::InstrDictNew;
 use crate::eval::bc::instr_impl::InstrDictNewSized;
@@ -107,6 +110,36 @@ impl<'f> ComprCompiled<'f> {
                                 bc.write_instr::<InstrDictNewSized>(span, (over, temp.to_out()))
                             },
                             insert,
+                        );
+                    } else if rem.is_empty() {
+                        // An `if` can skip items: the first entry makes the room.
+                        let over_slot = Cell::new(None);
+                        write_for_with_over(
+                            &first.over,
+                            &first.var,
+                            first.over.span,
+                            bc,
+                            |over, bc| {
+                                over_slot.set(Some(over));
+                                bc.write_instr::<InstrDictNew>(span, temp.to_out())
+                            },
+                            |bc| {
+                                for c in &first.ifs {
+                                    write_if_then(
+                                        c,
+                                        MaybeNot::Not,
+                                        |bc| bc.write_continue(c.span),
+                                        bc,
+                                    );
+                                }
+                                let over = over_slot.get().unwrap();
+                                write_n_exprs([k, v], bc, |[k_slot, v_slot], bc| {
+                                    bc.write_instr::<InstrComprDictInsertSized>(
+                                        k.span,
+                                        (temp.to_in(), over, k_slot, v_slot),
+                                    );
+                                });
+                            },
                         );
                     } else {
                         bc.write_instr::<InstrDictNew>(span, temp.to_out());

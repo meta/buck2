@@ -182,6 +182,59 @@ fn test_dict_one_for_room() {
     assert_eq!(8, dict_compr_room("'abcde'.elems()"));
 }
 
+/// The room of the dict `compr` makes, a comprehension over `xs`, which is `over`.
+fn dict_compr_room_of(over: &str, compr: &str) -> usize {
+    Module::with_temp_heap(|module| {
+        let mut eval = Evaluator::new(&module);
+        let program = format!("xs = {over}\n{compr}");
+        let ast = AstModule::parse("a.star", program, &Dialect::AllOptionsInternal).unwrap();
+        let dict = eval
+            .eval_module(ast, &Globals::extended_internal())
+            .unwrap();
+        DictRef::from_value(dict).unwrap().content.capacity()
+    })
+}
+
+#[test]
+fn test_dict_one_for_if_room() {
+    // The first item that passes makes room for every item.
+    assert_eq!(
+        3,
+        dict_compr_room_of("[1, 2, 3]", "{x: 1 for x in xs if x > 1}")
+    );
+    assert_eq!(
+        5,
+        dict_compr_room_of("range(5)", "{x: 1 for x in xs if x == 4}")
+    );
+    // No item passes: no storage.
+    assert_eq!(
+        0,
+        dict_compr_room_of("[1, 2, 3]", "{x: 1 for x in xs if x > 3}")
+    );
+    // Many items: the room the first entry makes is limited, and the dict grows from there.
+    assert_eq!(
+        16,
+        dict_compr_room_of("range(100)", "{x: 1 for x in xs if x < 10}")
+    );
+    assert_eq!(
+        32,
+        dict_compr_room_of("range(100)", "{x: 1 for x in xs if x < 20}")
+    );
+    // No length to go by: the dict grows as it is filled.
+    assert_eq!(
+        4,
+        dict_compr_room_of("'abc'.elems()", "{x: 1 for x in xs if x}")
+    );
+}
+
+#[test]
+fn test_dict_one_for_if_loop_variable_is_iterable() {
+    check_comp(&[
+        "x = [[1, 2], [], [3]]",
+        "{len(x): 1 for x in x if x} == {2: 1, 1: 1}",
+    ]);
+}
+
 #[test]
 fn test_dict_one_for_large_range_grows_on_demand() {
     assert_eq!(1024, dict_compr_room_with_key("range(1024)", "1"));

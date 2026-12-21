@@ -167,6 +167,15 @@ pub async fn kill_unidaemon_tenant(
     command: TenantShutdownCommand,
     expected_daemon: Option<&str>,
 ) -> buck2_error::Result<()> {
+    #[cfg(unix)]
+    crate::daemon::client::BuckdStartupLock::wait_and_fence_in_flight_startup_with_lifecycle(
+        lifecycle,
+        crate::startup_deadline::StartupDeadline::duration_from_now(
+            crate::daemon::client::connect::buckd_connect_timeout()?.max(Duration::from_secs(10)),
+        )?,
+    )
+    .await?;
+
     let directory = lifecycle.daemon_dir();
     let proxy = match (probe_slot_dir(directory).await?, expected_daemon) {
         (SlotOwner::Proxy(proxy), expected)

@@ -20,6 +20,8 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use buck2_cli_proto::DaemonProcessInfo;
 use buck2_cli_proto::daemon_api_client::DaemonApiClient;
@@ -43,7 +45,6 @@ use buck2_error::ErrorTag;
 use buck2_error::buck2_error;
 use buck2_error::conversion::from_any_with_tag;
 use buck2_events::daemon_id::DaemonId;
-use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_resource_control::spawn_daemon::create_daemon_spawn_command;
@@ -51,6 +52,7 @@ use buck2_settings::BuckSettingChange;
 use buck2_util::truncate::truncate;
 use buck2_wrapper_common::invocation_id::TraceId;
 use buck2_wrapper_common::kill::process_exists;
+use buck2_wrapper_common::kill::process_start_time;
 use buck2_wrapper_common::kill::recorded_process_may_be_running;
 use buck2_wrapper_common::pid::Pid;
 use dupe::Dupe;
@@ -70,13 +72,25 @@ use crate::client_ctx::AgentAdvice;
 use crate::command_outcome::CommandOutcome;
 use crate::daemon::client::BuckdClient;
 use crate::daemon::client::BuckdClientConnector;
+use crate::daemon::client::BuckdLaunchRecord;
 use crate::daemon::client::BuckdLifecycleLock;
+use crate::daemon::client::BuckdRegistrationIntentGuard;
+use crate::daemon::client::BuckdStartupLock;
+use crate::daemon::client::PrevDirCleanup;
+use crate::daemon::client::clear_buckd_launch_record_best_effort;
+use crate::daemon::client::has_active_proxy_spec;
+use crate::daemon::client::has_active_registration_intent;
 use crate::daemon::client::kill;
 use crate::daemon::client::kill::hard_kill_until;
+use crate::daemon::client::read_buckd_launch_record;
+use crate::daemon::client::read_buckd_pid_file;
+use crate::daemon::client::revoke_buckd_launch_record;
 use crate::daemon::client::tenant_slot::SlotOwner;
 use crate::daemon::client::tenant_slot::TenantProxy;
 use crate::daemon::client::tenant_slot::probe_slot;
 use crate::daemon::client::tonic_status_to_error;
+use crate::daemon::client::verify_launch_token;
+use crate::daemon::client::write_buckd_launch_record;
 use crate::daemon::daemon_windows::spawn_background_process_on_windows;
 use crate::daemon_constraints;
 use crate::daemon_constraints::get_possibly_nested_invocation_daemon_uuid;
@@ -354,6 +368,10 @@ pub struct BuckdConnectDaemonOptions {
     pub(crate) replacement_policy: DaemonReplacementPolicy,
     pub(crate) new_isolation_dir_advice: AgentAdvice,
     pub(crate) trace_id: TraceId,
+    /// Only connect when routing is unshared and the isolation directory has no active or
+    /// occupying daemon under `BuckdLifecycleLock`. Never touches a shared daemon and never
+    /// kills or replaces an existing daemon.
+    pub(crate) vacant_unshared_only: bool,
     /// Start the daemon by asking the installed Buck wrapper to re-exec it
     /// outside of the AI sandbox.
     ///
@@ -558,7 +576,20 @@ impl<'a> BuckdLifecycle<'a> {
         })
     }
 
-    async fn clean_daemon_dir(&self) -> buck2_error::Result<()> {
+    async fn try_lock(
+        paths: &'a InvocationPaths,
+    ) -> buck2_error::Result<Option<BuckdLifecycle<'a>>> {
+        Ok(BuckdLifecycleLock::try_lock(paths.daemon_dir()?)
+            .await?
+            .map(|lock| BuckdLifecycle::<'a> { paths, lock }))
+    }
+
+    async fn clean_daemon_dir(
+        &self,
+        startup_lock: Option<&BuckdStartupLock>,
+        prev_cleanup: PrevDirCleanup,
+        deadline: &StartupDeadline,
+    ) -> buck2_error::Result<()> {
         if self.paths.routing()?.is_shared()
             && !daemon_dir_is_inactive(self.paths, self.lock.daemon_dir()).await?
         {
@@ -575,15 +606,29 @@ impl<'a> BuckdLifecycle<'a> {
                 )
             });
         }
-        self.lock
-            .clean_daemon_dir(true)
-            .buck_error_context("Cleaning daemon dir")
+        let res = match startup_lock {
+            Some(startup_lock) => {
+                self.lock
+                    .clean_daemon_dir_with_startup_lock(prev_cleanup, startup_lock)
+                    .await
+            }
+            None => {
+                let clean_deadline = StartupDeadline::duration_from_now(
+                    deadline.rem_duration("cleaning daemon dir")?,
+                )?;
+                self.lock
+                    .clean_daemon_dir(prev_cleanup, clean_deadline)
+                    .await
+            }
+        };
+        res.buck_error_context("Cleaning daemon dir")
             .tag(ErrorTag::DaemonDirCleanupFailed)
     }
 
     async fn start_server(
         &self,
         options: &BuckdConnectDaemonOptions,
+        startup_lock: Option<BuckdStartupLock>,
         deadline: &StartupDeadline,
     ) -> buck2_error::Result<()> {
         let constraints = &options.constraints;
@@ -594,6 +639,26 @@ impl<'a> BuckdLifecycle<'a> {
 
         args.push("--daemon-id");
         args.push(&daemon_id_s);
+        let startup_deadline_epoch_ms_s = if cfg!(unix) {
+            args.push("--verify-launch-token");
+            // Sample wall time BEFORE `rem_duration` so descheduling between the two reads
+            // conservatively shrinks rather than extends the transmitted epoch deadline.
+            let now_since_epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let rem = deadline.rem_duration("launching buck2 daemon")?;
+            let epoch_ms = now_since_epoch
+                .saturating_add(rem)
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64;
+            Some(epoch_ms.to_string())
+        } else {
+            None
+        };
+        if let Some(epoch_ms_s) = &startup_deadline_epoch_ms_s {
+            args.push("--startup-deadline-epoch-ms");
+            args.push(epoch_ms_s);
+        }
 
         if matches!(options.daemon_startup_mode, DaemonStartupMode::CleanStale) {
             args.push("--started-for-clean-stale");
@@ -677,10 +742,12 @@ impl<'a> BuckdLifecycle<'a> {
                 &daemon_env_removals,
                 &constraints.daemon_startup_config,
                 &daemon_id,
+                startup_lock.internal_error("Unix daemon startup requires BuckdStartupLock")?,
                 deadline,
             )
             .await
         } else {
+            drop(startup_lock);
             self.start_server_windows(
                 args,
                 &daemon_env_vars,
@@ -720,6 +787,7 @@ impl<'a> BuckdLifecycle<'a> {
         daemon_env_removals: &[&str],
         daemon_startup_config: &DaemonStartupConfig,
         daemon_id: &DaemonId,
+        startup_lock: BuckdStartupLock,
         deadline: &StartupDeadline,
     ) -> buck2_error::Result<()> {
         let project_dir = self.paths.project_root();
@@ -789,8 +857,70 @@ impl<'a> BuckdLifecycle<'a> {
             cmd.arg0(title);
         }
 
+        let daemon_dir = self.lock.daemon_dir();
+        // Spawn the launcher while holding `startup_lock`: the child blocks on `BuckdStartupLock`
+        // before inspecting `buckd.launch`, so we write one single committed `BuckdLaunchRecord`
+        // carrying the real `launcher_pid` + `launcher_start_time` before releasing `startup_lock`.
+        // No uncommitted PID-less record is ever published.
         let launch_start = Instant::now();
-        let mut child = cmd.spawn()?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                drop(startup_lock);
+                return Err(err.into());
+            }
+        };
+        let launcher_pid = child.id();
+        let launcher_start_time = launcher_pid.and_then(|pid| {
+            Pid::from_u32(pid)
+                .ok()
+                .and_then(|p| process_start_time(Some(p)))
+        });
+        let record_result = match launcher_pid {
+            Some(pid) => write_buckd_launch_record(
+                daemon_dir,
+                &BuckdLaunchRecord {
+                    daemon_id: daemon_id.to_string(),
+                    launcher_pid: Some(pid),
+                    launcher_start_time,
+                    daemon_pid: None,
+                    daemon_start_time: None,
+                },
+            ),
+            None => Err(buck2_error!(
+                ErrorTag::DaemonConnect,
+                "Spawned buck2 daemon launcher exited before its PID could be recorded"
+            )),
+        };
+        if let Err(err) = record_result {
+            // Pre-commit abort (before releasing `startup_lock`): the launcher is still blocked on
+            // `BuckdStartupLock` and has not forked or touched `daemon_dir`. Authoritatively revoke
+            // any launch record, kill, and reap the launcher before dropping `startup_lock`, and
+            // surface any cleanup error rather than silently discarding it.
+            let mut cleanup_errors = Vec::new();
+            if let Err(e) = revoke_buckd_launch_record(daemon_dir) {
+                cleanup_errors.push(format!("revoke buckd.launch: {e:#}"));
+            }
+            if let Err(e) = child.kill().await {
+                if e.kind() != std::io::ErrorKind::InvalidInput {
+                    cleanup_errors.push(format!("kill launcher: {e}"));
+                }
+            }
+            if let Err(e) = child.wait().await {
+                cleanup_errors.push(format!("reap launcher: {e}"));
+            }
+            drop(startup_lock);
+            if !cleanup_errors.is_empty() {
+                return Err(err.context(format!(
+                    "Pre-commit launcher abort also encountered cleanup errors: {}",
+                    cleanup_errors.join("; ")
+                )));
+            }
+            return Err(err);
+        }
+        // Committed handoff: release `startup_lock` so the spawned launcher can acquire it, verify
+        // its launch token, and double-fork into the detached daemon.
+        drop(startup_lock);
         let mut stdout_taken = child
             .stdout
             .take()
@@ -800,59 +930,83 @@ impl<'a> BuckdLifecycle<'a> {
             .take()
             .internal_error("Child should have its stderr piped")?;
 
-        let status_fut = async {
-            let result = timeout(timeout_secs, child.wait()).await;
-            match result {
-                Err(_elapsed) => {
-                    // The launcher has not completed within the timeout: kill it and collect
-                    // the status.
-                    child.kill().await.buck_error_context(
-                        "Error killing process after buck2 daemon launch timing out",
-                    )?;
-                    // This should return immediately as kill() waits for the process to end. We
-                    // wait here again to fetch the ExitStatus.
-                    let status = child
-                        .wait()
-                        .await
-                        .buck_error_context("Daemon startup timed out")?;
-                    buck2_error::Ok(LauncherExit::KilledOnTimeout {
-                        status,
-                        elapsed: Instant::now() - launch_start,
-                    })
+        let joined = {
+            let status_fut = async {
+                let result = timeout(timeout_secs, child.wait()).await;
+                match result {
+                    Err(_elapsed) => {
+                        // The launcher has not completed within the timeout: kill it and collect
+                        // the status.
+                        child.kill().await.buck_error_context(
+                            "Error killing process after buck2 daemon launch timing out",
+                        )?;
+                        // This should return immediately as kill() waits for the process to end. We
+                        // wait here again to fetch the ExitStatus.
+                        let status = child
+                            .wait()
+                            .await
+                            .buck_error_context("Daemon startup timed out")?;
+                        buck2_error::Ok(LauncherExit::KilledOnTimeout {
+                            status,
+                            elapsed: Instant::now() - launch_start,
+                        })
+                    }
+                    Ok(result) => Ok(LauncherExit::Exited(result?)),
                 }
-                Ok(result) => Ok(LauncherExit::Exited(result?)),
-            }
-        };
-        let stdout_fut = async {
-            let mut buf = Vec::new();
-            stdout_taken
-                .read_to_end(&mut buf)
-                .await
-                .buck_error_context("Error reading stdout of child")?;
-            Ok(buf)
-        };
-        let stderr_fut = async {
-            let mut buf = Vec::new();
-            stderr_taken
-                .read_to_end(&mut buf)
-                .await
-                .buck_error_context("Error reading stderr of child")?;
-            Ok(buf)
-        };
+            };
+            let stdout_fut = async {
+                let mut buf = Vec::new();
+                stdout_taken
+                    .read_to_end(&mut buf)
+                    .await
+                    .buck_error_context("Error reading stdout of child")?;
+                Ok(buf)
+            };
+            let stderr_fut = async {
+                let mut buf = Vec::new();
+                stderr_taken
+                    .read_to_end(&mut buf)
+                    .await
+                    .buck_error_context("Error reading stderr of child")?;
+                Ok(buf)
+            };
 
-        // `buck2 daemon` will either:
-        // * fork and kill parent (daemonize) on Unix
-        // * or spawn another process and exit on Windows
-        // so we wait for termination of the child process.
-        let joined = try_join3(status_fut, stdout_fut, stderr_fut).await;
+            // `buck2 daemon` will either:
+            // * fork and kill parent (daemonize) on Unix
+            // * or spawn another process and exit on Windows
+            // so we wait for termination of the child process.
+            try_join3(status_fut, stdout_fut, stderr_fut).await
+        };
         match joined {
-            Err(error) => Err(BuckdConnectError::BuckDaemonLaunchFailed { error }.into()),
+            Err(error) => {
+                // Post-commit best-effort cleanup: `startup_lock` was already handed off, so the
+                // launcher may already have double-forked. Reap the direct launcher process if it
+                // is still alive, and if nobody currently holds `BuckdStartupLock` clear our stale
+                // launch token so the slot does not remain blocked.
+                if child.try_wait().ok().flatten().is_none() {
+                    let _unused = child.kill().await;
+                    let _unused = child.wait().await;
+                }
+                if let Ok(Some(lock)) = BuckdStartupLock::try_lock(daemon_dir.clone()).await {
+                    if verify_launch_token(daemon_dir, &daemon_id.to_string()).unwrap_or(false) {
+                        clear_buckd_launch_record_best_effort(daemon_dir);
+                    }
+                    drop(lock);
+                }
+                Err(BuckdConnectError::BuckDaemonLaunchFailed { error }.into())
+            }
             // Our own kill: report it as a launch timeout, not as a daemon that was killed by
             // somebody else. `DAEMON_STARTUP_FAILED:SIGKILL` is left for launchers that die from
             // a signal on their own, within the timeout.
             Ok((LauncherExit::KilledOnTimeout { status, elapsed }, stdout, stderr))
                 if maybe_killed_by_sigkill(status) =>
             {
+                if let Ok(Some(lock)) = BuckdStartupLock::try_lock(daemon_dir.clone()).await {
+                    if verify_launch_token(daemon_dir, &daemon_id.to_string()).unwrap_or(false) {
+                        clear_buckd_launch_record_best_effort(daemon_dir);
+                    }
+                    drop(lock);
+                }
                 Err(BuckdConnectError::BuckDaemonLaunchTimeout {
                     timeout: timeout_secs,
                     configured: configured_timeout,
@@ -868,6 +1022,13 @@ impl<'a> BuckdLifecycle<'a> {
                 stderr,
             )) => {
                 if !status.success() {
+                    if let Ok(Some(lock)) = BuckdStartupLock::try_lock(daemon_dir.clone()).await {
+                        if verify_launch_token(daemon_dir, &daemon_id.to_string()).unwrap_or(false)
+                        {
+                            clear_buckd_launch_record_best_effort(daemon_dir);
+                        }
+                        drop(lock);
+                    }
                     let exit_status_error = buck2_error::Error::from(status);
                     Err(BuckdConnectError::BuckDaemonStartupFailed {
                         stdout: String::from_utf8_lossy(&stdout).to_string(),
@@ -1058,6 +1219,13 @@ impl BootstrapBuckdClient {
     ) -> LocalBoxFuture<'a, buck2_error::Result<ConnectAttempt>> {
         Box::pin(async move {
             let shared = paths.routing()?.is_shared();
+            let vacant_unshared_only = matches!(
+                &options,
+                BuckdConnectOptions::Options(opts) if opts.vacant_unshared_only
+            );
+            if vacant_unshared_only && shared {
+                return Err(BuckdConnectError::DeclinedSharedDaemon.into());
+            }
             let deadline = StartupDeadline::duration_from_now(buckd_startup_init_timeout()?)?;
             let tenant_lifecycle = if shared && matches!(&options, BuckdConnectOptions::Options(_))
             {
@@ -1210,122 +1378,140 @@ impl BootstrapBuckdClient {
             let res = match &options {
                 BuckdConnectOptions::ExistingOnly => establish_connection_existing(&daemon_dir)
                     .await
-                    .map(BootstrapConnectOutcome::Connected),
+                    .map(BootstrapConnectOutcome::Connected)
+                    .map_err(EstablishConnectionError::Connect),
                 BuckdConnectOptions::Options(options) => {
                     establish_connection(paths, options, events_ctx).await
                 }
             };
 
-            if let Err(e) = res {
-                if client_declined_to_connect(&e) {
-                    return Err(e);
+            let mut client = match res {
+                Err(EstablishConnectionError::Declined(e)) => return Err(e),
+                #[cfg(windows)]
+                Err(EstablishConnectionError::Unsupported(e)) => return Err(e),
+                Err(EstablishConnectionError::PreLaunchProbe(e)) => {
+                    return Err(e.tag([ErrorTag::DaemonConnect]));
                 }
-                Err(daemon_connect_error(e, paths)
-                    .await
-                    .tag([ErrorTag::DaemonConnect]))
-            } else {
-                let mut client = match res? {
-                    BootstrapConnectOutcome::Connected(client) => client,
-                    BootstrapConnectOutcome::SkippedLiveDaemon(reason) => {
-                        return Ok(ConnectAttempt::SkippedLiveDaemon(reason));
+                Err(EstablishConnectionError::Connect(e)) => {
+                    if client_declined_to_connect(&e) {
+                        return Err(e);
                     }
-                };
-                if paths.unidaemon_key().is_some() {
-                    if let BuckdConnectOptions::Options(options) = &options {
-                        if let Some(rejected) = &options.constraints.reject_daemon {
-                            // The slot's proxy stood for the daemon that was just replaced.
-                            if client.constraints.daemon_id != *rejected
-                                && slot_daemon_id.as_deref() == Some(rejected.as_str())
-                                && let Some(lifecycle) = &tenant_lifecycle
-                            {
-                                // A sibling command may have registered with the replacement
-                                // and published a new proxy by now, which is left alone. A proxy
-                                // that could not be stopped is found by the next command's
-                                // connect, standing for a daemon that is gone, and killed there.
-                                if let Err(error) = kill::kill_unidaemon_tenant(
-                                    lifecycle,
-                                    kill::TenantShutdownCommand::Rejected,
-                                    Some(rejected),
-                                )
-                                .await
-                                {
-                                    tracing::warn!(
-                                        "Could not stop the rejected daemon's proxy in `{}`: {error:#}",
-                                        lifecycle.daemon_dir()
-                                    );
-                                }
-                            }
-                        }
-                        // The lock covers changes of the tenant directory's owner, and the daemon
-                        // this command may have just started is one: until the tenant's proxy
-                        // owns the directory, a client of any release that finds it vacant starts
-                        // a daemon of its own over the tenant's outputs. Registration publishes
-                        // the proxy under the lock and then waits for the tenant to initialize,
-                        // which may take long, so the lock is released only here.
-                        drop(tenant_lifecycle);
-                        // Test gate, `<isolation>,<path>`: a command of that isolation writes
-                        // `<path>.started` here, connected but not yet registered, and waits for
-                        // `<path>.release`.
-                        if let Some(gate) = buck2_env!(
-                            "BUCK2_TEST_UNIDAEMON_REGISTER_GATE",
-                            applicability = testing
-                        )? && let Some((isolation, gate)) = gate.split_once(',')
-                            && paths.isolation == isolation
+                    return Err(daemon_connect_error(e, paths)
+                        .await
+                        .tag([ErrorTag::DaemonConnect]));
+                }
+                Ok(BootstrapConnectOutcome::Connected(client)) => client,
+                Ok(BootstrapConnectOutcome::SkippedLiveDaemon(reason)) => {
+                    return Ok(ConnectAttempt::SkippedLiveDaemon(reason));
+                }
+            };
+            if paths.unidaemon_key().is_some() {
+                if let BuckdConnectOptions::Options(options) = &options {
+                    if let Some(rejected) = &options.constraints.reject_daemon {
+                        // The slot's proxy stood for the daemon that was just replaced.
+                        if client.constraints.daemon_id != *rejected
+                            && slot_daemon_id.as_deref() == Some(rejected.as_str())
+                            && let Some(lifecycle) = &tenant_lifecycle
                         {
-                            std::fs::write(format!("{gate}.started"), b"registering")?;
-                            while !std::path::Path::new(&format!("{gate}.release")).exists() {
-                                tokio::time::sleep(Duration::from_millis(10)).await;
-                            }
-                        }
-                        let registration = client
-                            .client
-                            .unstable_register_tenant(tonic::Request::new(
-                                buck2_cli_proto::UnstableRegisterTenantRequest {
-                                    context: Some(buck2_cli_proto::ClientContext {
-                                        working_dir: paths.project_root().root().to_string(),
-                                        tenant_identity: Some(buck2_cli_proto::TenantIdentity {
-                                            project_root: paths.project_root().root().to_string(),
-                                            isolation: paths.isolation.to_string(),
-                                        }),
-                                        command_name: "register-unidaemon".to_owned(),
-                                        trace_id: options.trace_id.to_string(),
-                                        ..Default::default()
-                                    }),
-                                    reject_materializer_state: options
-                                        .constraints
-                                        .reject_materializer_state
-                                        .clone(),
-                                },
-                            ))
-                            .await;
-                        let response = match registration {
-                            Ok(response) => response.into_inner(),
-                            Err(status) if daemon_is_exiting(&status) => {
-                                return Ok(ConnectAttempt::DaemonExiting(status.into()));
-                            }
-                            // The connection broke, and the daemon's process went between
-                            // accepting this command and its registration, with an exit this
-                            // command did not see refused or with a crash. Connecting again starts
-                            // a fresh one either way. An answer the daemon sent stands, whatever
-                            // the daemon does next: a refusal of a `kill` or `clean` must not be
-                            // undone by a replacement.
-                            Err(status)
-                                if !answered_by_daemon(&status)
-                                    && namespace_daemon_gone(paths, client.info.pid).await =>
+                            // A sibling command may have registered with the replacement
+                            // and published a new proxy by now, which is left alone. A proxy
+                            // that could not be stopped is found by the next command's
+                            // connect, standing for a daemon that is gone, and killed there.
+                            if let Err(error) = kill::kill_unidaemon_tenant(
+                                lifecycle,
+                                kill::TenantShutdownCommand::Rejected,
+                                Some(rejected),
+                            )
+                            .await
                             {
-                                return Ok(ConnectAttempt::DaemonExiting(status.into()));
+                                tracing::warn!(
+                                    "Could not stop the rejected daemon's proxy in `{}`: {error:#}",
+                                    lifecycle.daemon_dir()
+                                );
                             }
-                            Err(status) => return Err(status.into()),
-                        };
-                        if let Some(extra) = &mut client.constraints.extra {
-                            extra.materializer_state_identity =
-                                response.materializer_state_identity;
                         }
-                        paths.select_tenant_generation(response.generation);
                     }
+                    // The lock covers changes of the tenant directory's owner, and the daemon
+                    // this command may have just started is one: until the tenant's proxy
+                    // owns the directory, a client of any release that finds it vacant starts
+                    // a daemon of its own over the tenant's outputs. Registration publishes
+                    // the proxy under the lock and then waits for the tenant to initialize,
+                    // which may take long, so the lock is released only here — AFTER recording
+                    // a lifecycle-protected registration intent so guarded unshared warmups
+                    // (`--start-daemon-only-if-vacant-unshared`) decline instead of cleaning
+                    // the slot and racing registration.
+                    let _registration_intent = if let Some(lifecycle) = &tenant_lifecycle {
+                        Some(BuckdRegistrationIntentGuard::record(
+                            lifecycle,
+                            client.constraints.daemon_id.clone(),
+                            client.info.pid,
+                            client.info.pid_start_time,
+                        )?)
+                    } else {
+                        None
+                    };
+                    drop(tenant_lifecycle);
+                    // Test gate, `<isolation>,<path>`: a command of that isolation writes
+                    // `<path>.started` here, connected but not yet registered, and waits for
+                    // `<path>.release`.
+                    if let Some(gate) = buck2_env!(
+                        "BUCK2_TEST_UNIDAEMON_REGISTER_GATE",
+                        applicability = testing
+                    )? && let Some((isolation, gate)) = gate.split_once(',')
+                        && paths.isolation == isolation
+                    {
+                        std::fs::write(format!("{gate}.started"), b"registering")?;
+                        while !std::path::Path::new(&format!("{gate}.release")).exists() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
+                    let registration = client
+                        .client
+                        .unstable_register_tenant(tonic::Request::new(
+                            buck2_cli_proto::UnstableRegisterTenantRequest {
+                                context: Some(buck2_cli_proto::ClientContext {
+                                    working_dir: paths.project_root().root().to_string(),
+                                    tenant_identity: Some(buck2_cli_proto::TenantIdentity {
+                                        project_root: paths.project_root().root().to_string(),
+                                        isolation: paths.isolation.to_string(),
+                                    }),
+                                    command_name: "register-unidaemon".to_owned(),
+                                    trace_id: options.trace_id.to_string(),
+                                    ..Default::default()
+                                }),
+                                reject_materializer_state: options
+                                    .constraints
+                                    .reject_materializer_state
+                                    .clone(),
+                            },
+                        ))
+                        .await;
+                    let response = match registration {
+                        Ok(response) => response.into_inner(),
+                        Err(status) if daemon_is_exiting(&status) => {
+                            return Ok(ConnectAttempt::DaemonExiting(status.into()));
+                        }
+                        // The connection broke, and the daemon's process went between
+                        // accepting this command and its registration, with an exit this
+                        // command did not see refused or with a crash. Connecting again starts
+                        // a fresh one either way. An answer the daemon sent stands, whatever
+                        // the daemon does next: a refusal of a `kill` or `clean` must not be
+                        // undone by a replacement.
+                        Err(status)
+                            if !answered_by_daemon(&status)
+                                && namespace_daemon_gone(paths, client.info.pid).await =>
+                        {
+                            return Ok(ConnectAttempt::DaemonExiting(status.into()));
+                        }
+                        Err(status) => return Err(status.into()),
+                    };
+                    if let Some(extra) = &mut client.constraints.extra {
+                        extra.materializer_state_identity = response.materializer_state_identity;
+                    }
+                    paths.select_tenant_generation(response.generation);
                 }
-                Ok(ConnectAttempt::Connected(Box::new(client)))
             }
+            Ok(ConnectAttempt::Connected(Box::new(client)))
         })
     }
 
@@ -1441,6 +1627,7 @@ pub async fn connect_buckd(
 pub(crate) fn client_declined_to_connect(error: &buck2_error::Error) -> bool {
     error.has_tag(ErrorTag::AgentAdviceBlocked)
         || error.has_tag(ErrorTag::DaemonUnreachableFromNestedClient)
+        || error.has_tag(ErrorTag::DaemonIsBusy)
 }
 
 pub async fn establish_connection_existing(
@@ -1504,26 +1691,85 @@ async fn daemon_dir_is_inactive(
     }
 }
 
-/// Checks for an empty daemon directory or consistent metadata naming a daemon that is no longer
-/// running, judged as [`BuckdProcessInfo::may_be_running`] does.
-/// Hold lifecycle coordination when using the result to change daemon state.
+/// Returns `true` if `daemon_dir.buckd_launch()` carries a committed launch record naming a
+/// launcher or daemon process that may still be running.
+///
+/// Explicitly separates absent or corrupt/oversized records (`Ok(false)`, reclaimable) from I/O
+/// errors or non-regular files such as symlinks/FIFOs (`Err(_)`, fail-closed) so an unreadable
+/// launch record is never mistaken for a vacant slot.
+pub(crate) fn has_active_launch_record(daemon_dir: &DaemonDir) -> buck2_error::Result<bool> {
+    let record = match read_buckd_launch_record(daemon_dir)? {
+        crate::daemon::client::BuckdLaunchRecordRead::Missing
+        | crate::daemon::client::BuckdLaunchRecordRead::InvalidOrCorrupt => return Ok(false),
+        crate::daemon::client::BuckdLaunchRecordRead::Valid(record) => record,
+    };
+    let recorded_at = fs_util::metadata(daemon_dir.buckd_launch())
+        .ok()
+        .and_then(|metadata| metadata.modified().ok());
+    for (pid, start_time) in [
+        (record.daemon_pid, record.daemon_start_time),
+        (record.launcher_pid, record.launcher_start_time),
+    ] {
+        if let Some(pid) = pid
+            && recorded_process_may_be_running(
+                Pid::from_u32(pid)?,
+                start_time.unwrap_or(0),
+                recorded_at,
+            )?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Checks for an inactive daemon directory: no active `buckd.launch` record, no live shared-tenant
+/// registration intent (`buckd.registering.*`) or live `proxy-spec.json`, and either no live
+/// recorded process (`buckd.info` / `buckd.pid`) or consistent metadata naming a daemon that is no
+/// longer running, judged as [`BuckdProcessInfo::may_be_running`] does.
+///
+/// Leftover log files (`buckd.stdout`, `buckd.stderr`, `buckd.error.log`) and dead `buckd.pid`
+/// files from tenant eviction, `--no-buckd`, or a failed daemon start are treated as stale once
+/// none of the active markers above exist. Callers acting on vacancy MUST hold both
+/// [`BuckdLifecycleLock`] and [`BuckdStartupLock`] (and verify tenant disk ownership).
 pub async fn shared_daemon_is_inactive(daemon_dir: &DaemonDir) -> buck2_error::Result<bool> {
     let daemon_dir = daemon_dir.clone();
     tokio::task::spawn_blocking(move || -> buck2_error::Result<bool> {
+        if has_active_launch_record(&daemon_dir)?
+            || has_active_registration_intent(&daemon_dir)?
+            || has_active_proxy_spec(&daemon_dir)?
+        {
+            return Ok(false);
+        }
         let Some(info) = BuckdProcessInfo::load_if_exists(&daemon_dir)? else {
-            return Ok(![
-                daemon_dir.buckd_pid(),
-                daemon_dir.buckd_stdout(),
-                daemon_dir.buckd_stderr(),
-                daemon_dir.buckd_error_log(),
-            ]
-            .iter()
-            .any(|path| path.exists()));
+            if let Some(pid_contents) = read_buckd_pid_file(&daemon_dir)? {
+                let trimmed = pid_contents.trim();
+                if !trimmed.is_empty() {
+                    let recorded_pid: i64 = trimmed.parse()?;
+                    if recorded_pid > 0 {
+                        let recorded_at = fs_util::metadata(daemon_dir.buckd_pid())
+                            .ok()
+                            .and_then(|metadata| metadata.modified().ok());
+                        if recorded_process_may_be_running(
+                            Pid::from_i64(recorded_pid)?,
+                            0,
+                            recorded_at,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            return Ok(true);
         };
-        let recorded_pid: i64 = fs_util::read_to_string(daemon_dir.buckd_pid())
-            .categorize_internal()?
-            .trim()
-            .parse()?;
+        let Some(pid_contents) = read_buckd_pid_file(&daemon_dir)? else {
+            return Err(buck2_error::buck2_error!(
+                ErrorTag::Environment,
+                "buckd.info exists without buckd.pid in `{}`",
+                daemon_dir.path
+            ));
+        };
+        let recorded_pid: i64 = pid_contents.trim().parse()?;
         Ok(recorded_pid == info.info.pid && !info.may_be_running()?)
     })
     .await?
@@ -1618,15 +1864,58 @@ async fn buckd_pid_may_be_running(daemon_dir: &DaemonDir) -> Option<i64> {
         .then_some(raw_pid)
 }
 
+enum EstablishConnectionError {
+    /// Client intentionally declined to connect/start before mutating daemon state.
+    Declined(buck2_error::Error),
+    /// Option is unsupported on this platform; fail closed without touching daemon state or logs.
+    #[cfg(windows)]
+    Unsupported(buck2_error::Error),
+    /// A pre-launch vacancy probe failed before this invocation tried to start a daemon.
+    /// Must NOT be replaced by a prior daemon's stale `buckd.error.log` or `buckd.stderr`.
+    PreLaunchProbe(buck2_error::Error),
+    /// Ordinary connect/launch failure where daemon logs from this attempt are diagnostic.
+    Connect(buck2_error::Error),
+}
+
 async fn establish_connection(
     paths: &InvocationPaths,
     options: &BuckdConnectDaemonOptions,
     events_ctx: &mut EventsCtx,
-) -> buck2_error::Result<BootstrapConnectOutcome> {
+) -> Result<BootstrapConnectOutcome, EstablishConnectionError> {
+    #[cfg(windows)]
+    if options.vacant_unshared_only {
+        return Err(EstablishConnectionError::Unsupported(
+            buck2_error::buck2_error!(
+                ErrorTag::Input,
+                "`--start-daemon-only-if-vacant-unshared` is not supported on Windows because detached daemon startup does not synchronize first-marker publication under `BuckdLifecycleLock`"
+            ),
+        ));
+    }
     // There are many places where `establish_connection_inner` may hang.
     // If it does, better print something to the user instead of hanging quietly forever.
-    let timeout = buckd_startup_init_timeout()?;
-    let deadline = StartupDeadline::duration_from_now(timeout)?;
+    let timeout = buckd_startup_init_timeout().map_err(EstablishConnectionError::Connect)?;
+    let deadline =
+        StartupDeadline::duration_from_now(timeout).map_err(EstablishConnectionError::Connect)?;
+    let vacant_lock = if options.vacant_unshared_only {
+        let daemon_dir = paths
+            .daemon_dir()
+            .map_err(EstablishConnectionError::PreLaunchProbe)?;
+        match deadline
+            .run(
+                "checking vacant unshared daemon slot",
+                acquire_vacant_unshared_lifecycle(paths, &daemon_dir),
+            )
+            .await
+        {
+            Ok(lock) => Some(lock),
+            Err(e) if client_declined_to_connect(&e) => {
+                return Err(EstablishConnectionError::Declined(e));
+            }
+            Err(e) => return Err(EstablishConnectionError::PreLaunchProbe(e)),
+        }
+    } else {
+        None
+    };
     let mut cold_startup_phase = None;
     let result = deadline
         .down(
@@ -1635,6 +1924,7 @@ async fn establish_connection(
                 establish_connection_inner(
                     paths,
                     options,
+                    vacant_lock,
                     timeout,
                     events_ctx,
                     &mut cold_startup_phase,
@@ -1649,7 +1939,7 @@ async fn establish_connection(
     {
         recorder.record_client_tag(phase.invocation_tag());
     }
-    result
+    result.map_err(EstablishConnectionError::Connect)
 }
 
 fn explain_failed_to_connect_reason(reason: buck2_data::DaemonWasStartedReason) -> &'static str {
@@ -1673,10 +1963,53 @@ fn explain_failed_to_connect_reason(reason: buck2_data::DaemonWasStartedReason) 
     }
 }
 
+/// Ensures that `paths` uses unshared routing and that `daemon_dir` and its tenant disk lock are
+/// genuinely vacant. Must be called while holding [`BuckdLifecycle`].
+async fn ensure_vacant_unshared_slot(
+    paths: &InvocationPaths,
+    daemon_dir: &DaemonDir,
+) -> buck2_error::Result<()> {
+    if paths.routing()?.is_shared() {
+        return Err(BuckdConnectError::DeclinedSharedDaemon.into());
+    }
+    if BuckdLifecycleLock::daemon_dir_has_overlapping_subdir(daemon_dir)? {
+        return Err(BuckdConnectError::DeclinedNonVacantDaemon.into());
+    }
+    if !shared_daemon_is_inactive(daemon_dir).await? {
+        return Err(BuckdConnectError::DeclinedNonVacantDaemon.into());
+    }
+    if !paths.tenant_paths().try_check_disk_unowned().await? {
+        return Err(BuckdConnectError::DeclinedNonVacantDaemon.into());
+    }
+    Ok(())
+}
+
+/// Checks routing, acquires [`BuckdLifecycle`] and [`BuckdStartupLock`] without waiting, and
+/// verifies the slot is genuinely vacant before starting an unshared daemon. Declines immediately
+/// with `DaemonIsBusy` on shared routing, lifecycle- or startup-lock contention, active/pending
+/// daemon state, or an owned tenant disk lock.
+async fn acquire_vacant_unshared_lifecycle<'a>(
+    paths: &'a InvocationPaths,
+    daemon_dir: &DaemonDir,
+) -> buck2_error::Result<(BuckdLifecycle<'a>, BuckdStartupLock)> {
+    if paths.routing()?.is_shared() {
+        return Err(BuckdConnectError::DeclinedSharedDaemon.into());
+    }
+    let Some(lifecycle_lock) = BuckdLifecycle::try_lock(paths).await? else {
+        return Err(BuckdConnectError::DeclinedNonVacantDaemon.into());
+    };
+    let Some(startup_lock) = BuckdStartupLock::try_lock(daemon_dir.clone()).await? else {
+        return Err(BuckdConnectError::DeclinedNonVacantDaemon.into());
+    };
+    ensure_vacant_unshared_slot(paths, daemon_dir).await?;
+    Ok((lifecycle_lock, startup_lock))
+}
+
 #[allow(clippy::collapsible_match)]
 async fn establish_connection_inner(
     paths: &InvocationPaths,
     options: &BuckdConnectDaemonOptions,
+    vacant_lock: Option<(BuckdLifecycle<'_>, BuckdStartupLock)>,
     deadline: StartupDeadline,
     events_ctx: &mut EventsCtx,
     cold_startup_phase: &mut Option<ColdStartupPhase>,
@@ -1685,31 +2018,61 @@ async fn establish_connection_inner(
     let daemon_dir = paths.daemon_dir()?;
     let refuse_replacement = matches!(options.replacement_policy, DaemonReplacementPolicy::Refuse);
 
-    let res = deadline
-        .half()?
-        .run("connecting to existing buck daemon", {
-            try_connect_existing_before_acquiring_lifecycle_lock(&daemon_dir, constraints).map(Ok)
-        })
-        .await;
-    if let Ok(connect_before_restart) = res {
-        if let ConnectBeforeRestart::Accepted(client) = connect_before_restart {
-            return Ok(BootstrapConnectOutcome::Connected(client));
-        };
+    if vacant_lock.is_none() {
+        let res = deadline
+            .half()?
+            .run("connecting to existing buck daemon", {
+                try_connect_existing_before_acquiring_lifecycle_lock(&daemon_dir, constraints)
+                    .map(Ok)
+            })
+            .await;
+        if let Ok(connect_before_restart) = res {
+            if let ConnectBeforeRestart::Accepted(client) = connect_before_restart {
+                return Ok(BootstrapConnectOutcome::Connected(client));
+            };
+        }
     }
 
     // At this point, we've either failed to connect to buckd or buckd had the wrong constraints.
     // Get the lifecycle lock to ensure we don't have races with other processes as we check and change things.
-    let lifecycle_lock = deadline
-        .down("acquire lifecycle lock", |deadline| {
-            BuckdLifecycle::lock_with_timeout(paths, deadline)
-        })
-        .await?;
-
-    // Even if we didn't connect before, it's possible that we just raced with another invocation
-    // starting the server, so we try to connect again while holding the lock.
-    let mut unstopped_daemon = None;
-    let daemon_was_started_reason = {
-        match BuckdProcessInfo::load_if_exists(&daemon_dir) {
+    let (lifecycle_lock, startup_lock, daemon_was_started_reason, unstopped_daemon) = if let Some(
+        (lifecycle_lock, startup_lock),
+    ) =
+        vacant_lock
+    {
+        events_ctx
+            .handle_agent_advice(options.trace_id.dupe(), options.new_isolation_dir_advice)
+            .await?;
+        events_ctx.eprintln("Starting new buck2 daemon...").await?;
+        (
+            lifecycle_lock,
+            Some(startup_lock),
+            buck2_data::DaemonWasStartedReason::NoBuckdInfo,
+            None,
+        )
+    } else {
+        let lifecycle_lock = deadline
+            .down("acquire lifecycle lock", |deadline| {
+                BuckdLifecycle::lock_with_timeout(paths, deadline)
+            })
+            .await?;
+        // On Unix, wait for any detached daemon launcher/daemonization still holding
+        // `BuckdStartupLock` (for example after its connecting client was killed before
+        // `buckd.info` was published) before inspecting `buckd.info` or cleaning `daemon_dir`.
+        // Compiled out on Windows where detached `CreateProcessW` daemon startup does not
+        // participate in `BuckdStartupLock`.
+        #[cfg(unix)]
+        let startup_lock = Some(
+            deadline
+                .down("acquire daemon startup lock", |deadline| {
+                    BuckdStartupLock::lock_with_timeout(daemon_dir.clone(), deadline)
+                })
+                .await?,
+        );
+        #[cfg(not(unix))]
+        let startup_lock: Option<BuckdStartupLock> = None;
+        let mut unstopped_daemon = None;
+        let daemon_was_started_reason = match BuckdProcessInfo::load_if_exists(&daemon_dir) {
             Ok(Some(buckd_info)) => {
                 let connected = match try_connect_existing(&buckd_info, &deadline, &lifecycle_lock)
                     .await
@@ -1978,7 +2341,13 @@ async fn establish_connection_inner(
 
                 buck2_data::DaemonWasStartedReason::CouldNotLoadBuckdInfo
             }
-        }
+        };
+        (
+            lifecycle_lock,
+            startup_lock,
+            daemon_was_started_reason,
+            unstopped_daemon,
+        )
     };
 
     let client = deadline
@@ -1991,6 +2360,7 @@ async fn establish_connection_inner(
                 start_new_buckd_and_connect(
                     deadline,
                     &lifecycle_lock,
+                    startup_lock,
                     options,
                     events_ctx,
                     daemon_was_started_reason,
@@ -2006,6 +2376,7 @@ async fn establish_connection_inner(
 async fn start_new_buckd_and_connect(
     deadline: StartupDeadline,
     lifecycle_lock: &BuckdLifecycle<'_>,
+    startup_lock: Option<BuckdStartupLock>,
     options: &BuckdConnectDaemonOptions,
     events_ctx: &mut EventsCtx,
     daemon_was_started_reason: buck2_data::DaemonWasStartedReason,
@@ -2016,8 +2387,18 @@ async fn start_new_buckd_and_connect(
     let constraints = &options.constraints;
 
     // Daemon dir may be corrupted. Safer to delete it.
+    // On guarded `--start-daemon-only-if-vacant-unshared` warmup, leave `<daemon_dir>/prev/`
+    // completely untouched and only unlink stale flat files inside `daemon_dir` itself so cleanup
+    // can never race a nested checkout initializing under `prev/`.
     *cold_startup_phase = Some(ColdStartupPhase::CleanDaemonDir);
-    lifecycle_lock.clean_daemon_dir().await?;
+    let prev_cleanup = if options.vacant_unshared_only {
+        PrevDirCleanup::Skip
+    } else {
+        PrevDirCleanup::Backup
+    };
+    lifecycle_lock
+        .clean_daemon_dir(startup_lock.as_ref(), prev_cleanup, &deadline)
+        .await?;
 
     // A previous daemon of this isolation directory may still be releasing its outputs, and the
     // new daemon cannot start until it has. A running `buck2 clean` holds the lifecycle lock, so
@@ -2045,7 +2426,7 @@ async fn start_new_buckd_and_connect(
     // Now there's definitely no server that can be connected to
     *cold_startup_phase = Some(ColdStartupPhase::LaunchDaemon);
     lifecycle_lock
-        .start_server(options, &deadline)
+        .start_server(options, startup_lock, &deadline)
         .await
         .buck_error_context("Error starting buck2 daemon")?;
 
@@ -2446,6 +2827,18 @@ enum BuckdConnectError {
         pid: i64,
         reason: DaemonWasStartedReason,
     },
+    #[error(
+        "Declined to connect or start a daemon because `--start-daemon-only-if-vacant-unshared` \
+         was set and this checkout uses shared daemon routing"
+    )]
+    #[buck2(tag = DaemonIsBusy)]
+    DeclinedSharedDaemon,
+    #[error(
+        "Declined to connect or start a daemon because `--start-daemon-only-if-vacant-unshared` \
+         was set and this isolation directory already has an active or non-vacant daemon"
+    )]
+    #[buck2(tag = DaemonIsBusy)]
+    DeclinedNonVacantDaemon,
     #[error("buckd info {path} does not exist")]
     #[buck2(tag = BuckdInfoMissing)]
     BuckdInfoMissing { path: AbsNormPathBuf },
@@ -3313,5 +3706,1261 @@ mod tests {
         remove_in_process_daemon_info(&daemon_dir);
         assert!(daemon_dir.buckd_info().exists());
         assert!(daemon_dir.buckd_pid().exists());
+    }
+
+    fn test_invocation_paths(
+        project_root: &std::path::Path,
+        routing: buck2_common::daemon_routing::DaemonRouting,
+    ) -> InvocationPaths {
+        let root = buck2_core::fs::project::ProjectRoot::new_unchecked(
+            AbsNormPathBuf::new(project_root.to_owned()).unwrap(),
+        );
+        InvocationPaths::new(
+            buck2_common::invocation_roots::InvocationRoots {
+                project_root: root,
+                cwd: buck2_core::fs::project_rel_path::ProjectRelativePath::empty().to_buf(),
+            },
+            buck2_fs::paths::file_name::FileNameBuf::try_from("v2".to_owned()).unwrap(),
+            Some(routing),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_vacant_unshared_only_declines_shared_routing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_invocation_paths(
+            tmp.path(),
+            buck2_common::daemon_routing::DaemonRouting::Shared,
+        );
+        let daemon_dir = DaemonDir {
+            path: AbsNormPathBuf::new(tmp.path().join("daemon")).unwrap(),
+        };
+        let err = ensure_vacant_unshared_slot(&paths, &daemon_dir)
+            .await
+            .expect_err("shared routing must be declined");
+        assert!(client_declined_to_connect(&err));
+        assert!(err.has_tag(ErrorTag::DaemonIsBusy));
+        assert!(
+            err.to_string().contains("shared daemon routing"),
+            "got: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_vacant_unshared_only_declines_active_or_inconsistent_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_invocation_paths(
+            tmp.path(),
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let daemon_dir = DaemonDir {
+            path: AbsNormPathBuf::new(tmp.path().join("daemon")).unwrap(),
+        };
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+
+        // Active process occupying the slot must be declined untouched.
+        let pid = i64::from(std::process::id());
+        let info = DaemonProcessInfo {
+            pid,
+            endpoint: "tcp:44805".to_owned(),
+            version: "v".to_owned(),
+            auth_token: "t".to_owned(),
+            pid_start_time: 0,
+            daemon_id: "d".to_owned(),
+        };
+        std::fs::write(daemon_dir.buckd_info(), serde_json::to_vec(&info).unwrap()).unwrap();
+        std::fs::write(daemon_dir.buckd_pid(), format!("{pid}\n")).unwrap();
+        let err = ensure_vacant_unshared_slot(&paths, &daemon_dir)
+            .await
+            .expect_err("active daemon must be declined");
+        assert!(client_declined_to_connect(&err));
+        assert!(err.has_tag(ErrorTag::DaemonIsBusy));
+        assert!(
+            daemon_dir.buckd_info().exists(),
+            "existing buckd.info must remain untouched"
+        );
+
+        // Corrupt/unparseable metadata must fail closed while preserving the probe error context
+        // instead of misreporting it as a busy/occupied slot.
+        std::fs::write(daemon_dir.buckd_info(), "not-json").unwrap();
+        let err = ensure_vacant_unshared_slot(&paths, &daemon_dir)
+            .await
+            .expect_err("corrupt daemon dir must propagate probe error");
+        assert!(!client_declined_to_connect(&err));
+        assert!(
+            format!("{err:#}").contains("restore consistent buckd.info and buckd.pid"),
+            "probe error must preserve actionable context: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_vacant_unshared_probe_error_not_replaced_by_stale_daemon_error_log() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_invocation_paths(
+            tmp.path(),
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let daemon_dir = paths.daemon_dir().unwrap();
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+
+        // Corrupt buckd.info alongside a stale prior daemon structured error log.
+        std::fs::write(daemon_dir.buckd_info(), "not-json").unwrap();
+        let stale_report = buck2_data::ErrorReport {
+            message: "stale prior daemon error".to_owned(),
+            ..Default::default()
+        };
+        std::fs::write(
+            daemon_dir.buckd_error_log(),
+            serde_json::to_vec(&stale_report).unwrap(),
+        )
+        .unwrap();
+
+        let opts = BuckdConnectDaemonOptions {
+            constraints: request(DesiredTraceIoState::Existing),
+            daemon_startup_mode: DaemonStartupMode::Standard,
+            replacement_policy: DaemonReplacementPolicy::Allow,
+            new_isolation_dir_advice: AgentAdvice::not_applicable(
+                buck2_agent_interactive::Advice::NewIsolationDir,
+            ),
+            trace_id: TraceId::new(),
+            vacant_unshared_only: true,
+            #[cfg(all(fbcode_build, target_os = "linux"))]
+            allow_daemon_start_unsandboxed_via_wrapper: false,
+        };
+        let mut events_ctx = EventsCtx::new(None, vec![]);
+        let err = match BootstrapBuckdClient::connect(
+            &paths,
+            BuckdConnectOptions::Options(opts),
+            &mut events_ctx,
+        )
+        .await
+        {
+            Ok(_) => panic!("corrupt daemon dir must fail pre-launch probe"),
+            Err(err) => err,
+        };
+        let rendered = format!("{err:#}");
+        #[cfg(windows)]
+        {
+            assert!(
+                err.has_tag(ErrorTag::Input) && rendered.contains("not supported on Windows"),
+                "Windows must reject vacant_unshared_only with Input error, got: {rendered}"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(
+                rendered.contains("restore consistent buckd.info and buckd.pid"),
+                "expected pre-launch probe error to be preserved, got: {rendered}"
+            );
+        }
+        assert!(
+            !rendered.contains("stale prior daemon error"),
+            "stale buckd.error.log must not replace pre-launch error, got: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_vacant_unshared_only_declines_contended_lifecycle_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_invocation_paths(
+            tmp.path(),
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let daemon_dir = paths.daemon_dir().unwrap();
+        let held = BuckdLifecycleLock::lock_with_timeout(
+            daemon_dir.clone(),
+            StartupDeadline::duration_from_now(Duration::from_secs(5)).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let err = match acquire_vacant_unshared_lifecycle(&paths, &daemon_dir).await {
+            Ok(_) => panic!("contended lifecycle lock must decline immediately"),
+            Err(err) => err,
+        };
+        assert!(client_declined_to_connect(&err));
+        assert!(err.has_tag(ErrorTag::DaemonIsBusy));
+
+        drop(held);
+        let acquired = acquire_vacant_unshared_lifecycle(&paths, &daemon_dir)
+            .await
+            .expect("released empty slot should acquire lifecycle lock");
+        drop(acquired);
+    }
+
+    #[tokio::test]
+    async fn test_vacant_unshared_only_allows_empty_or_dead_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_invocation_paths(
+            tmp.path(),
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let daemon_dir = DaemonDir {
+            path: AbsNormPathBuf::new(tmp.path().join("daemon")).unwrap(),
+        };
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+
+        ensure_vacant_unshared_slot(&paths, &daemon_dir)
+            .await
+            .expect("empty unshared daemon dir must be accepted");
+
+        // Consistent record pointing to a non-existent PID is treated as vacant.
+        let dead_pid = 999_999_999_i64;
+        let info = DaemonProcessInfo {
+            pid: dead_pid,
+            endpoint: "tcp:44805".to_owned(),
+            version: "v".to_owned(),
+            auth_token: "t".to_owned(),
+            pid_start_time: 0,
+            daemon_id: "d".to_owned(),
+        };
+        std::fs::write(daemon_dir.buckd_info(), serde_json::to_vec(&info).unwrap()).unwrap();
+        std::fs::write(daemon_dir.buckd_pid(), format!("{dead_pid}\n")).unwrap();
+        ensure_vacant_unshared_slot(&paths, &daemon_dir)
+            .await
+            .expect("consistent dead-pid daemon dir must be accepted");
+
+        // Holding the tenant disk lock must cause vacant-slot check to decline with DaemonIsBusy.
+        let _held = buck2_common::invocation_paths::TenantDiskForCleanup::take(
+            &paths.tenant_paths(),
+            Duration::from_secs(1),
+        )
+        .await
+        .expect("acquire tenant disk lock");
+        let err = ensure_vacant_unshared_slot(&paths, &daemon_dir)
+            .await
+            .expect_err("held tenant disk lock must be declined");
+        assert!(err.has_tag(buck2_error::ErrorTag::DaemonIsBusy));
+        assert!(client_declined_to_connect(&err));
+    }
+
+    #[tokio::test]
+    async fn test_vacant_unshared_declines_pending_launch_and_allows_exited_launcher() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_invocation_paths(
+            tmp.path(),
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let daemon_dir = paths.daemon_dir().unwrap();
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+
+        // 1. Live launcher recorded before first daemon marker must decline.
+        let mut live_launcher =
+            buck2_util::process::background_command(if cfg!(windows) { "cmd" } else { "sleep" })
+                .args(if cfg!(windows) {
+                    &["/C", "ping -n 30 127.0.0.1 >nul"][..]
+                } else {
+                    &["30"][..]
+                })
+                .spawn()
+                .unwrap();
+        let launcher_pid = live_launcher.id();
+        let launcher_start_time = Pid::from_u32(launcher_pid)
+            .ok()
+            .and_then(|p| process_start_time(Some(p)));
+        write_buckd_launch_record(
+            &daemon_dir,
+            &BuckdLaunchRecord {
+                daemon_id: "daemon-live-launcher".to_owned(),
+                launcher_pid: Some(launcher_pid),
+                launcher_start_time,
+                daemon_pid: None,
+                daemon_start_time: None,
+            },
+        )
+        .unwrap();
+        let err = acquire_vacant_unshared_lifecycle(&paths, &daemon_dir)
+            .await
+            .err()
+            .expect("live pending launcher must decline");
+        assert!(err.has_tag(ErrorTag::DaemonIsBusy));
+        assert!(client_declined_to_connect(&err));
+
+        // 2. Once the launcher exits without publishing any daemon files, slot is vacant again.
+        drop(live_launcher.kill());
+        drop(live_launcher.wait());
+        let acquired = acquire_vacant_unshared_lifecycle(&paths, &daemon_dir)
+            .await
+            .expect("exited launcher with no daemon markers should be vacant");
+        drop(acquired);
+    }
+
+    #[tokio::test]
+    async fn test_launch_token_fences_superseded_launcher_and_clean_preserves_startup_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon_dir = DaemonDir {
+            path: AbsNormPathBuf::new(tmp.path().join("daemon")).unwrap(),
+        };
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+
+        let lifecycle = BuckdLifecycleLock::lock_with_timeout(
+            daemon_dir.clone(),
+            StartupDeadline::duration_from_now(Duration::from_secs(5)).unwrap(),
+        )
+        .await
+        .unwrap();
+        let startup_lock = BuckdStartupLock::try_lock(daemon_dir.clone())
+            .await
+            .unwrap()
+            .expect("uncontended startup lock");
+        write_buckd_launch_record(
+            &daemon_dir,
+            &BuckdLaunchRecord {
+                daemon_id: "daemon-A".to_owned(),
+                launcher_pid: Some(std::process::id()),
+                launcher_start_time: process_start_time(Pid::from_u32(std::process::id()).ok()),
+                daemon_pid: None,
+                daemon_start_time: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            crate::daemon::client::verify_launch_token(&daemon_dir, "daemon-A").unwrap(),
+            "committed matching launch token must verify"
+        );
+        assert!(
+            !crate::daemon::client::verify_launch_token(&daemon_dir, "daemon-B").unwrap(),
+            "superseded launch token must be rejected"
+        );
+
+        // Cleaning the daemon dir must remove `buckd.launch`, preserve `buckd.lifecycle` inside
+        // `daemon_dir` (with `prev/` created by `PrevDirCleanup::Backup`), and preserve the
+        // reserved `BuckdStartupLock` file outside `daemon_dir`.
+        lifecycle
+            .clean_daemon_dir_with_startup_lock(PrevDirCleanup::Backup, &startup_lock)
+            .await
+            .unwrap();
+        assert!(
+            !daemon_dir.buckd_launch().exists(),
+            "clean_daemon_dir must clear stale buckd.launch"
+        );
+        let lock_path = BuckdStartupLock::lock_path(&daemon_dir).unwrap();
+        assert!(
+            lock_path.exists(),
+            "clean_daemon_dir must preserve reserved BuckdStartupLock outside daemon_dir"
+        );
+        assert!(
+            !lock_path.starts_with(daemon_dir.path.as_path()),
+            "startup lock must live outside daemon_dir so clean leaves only buckd.lifecycle"
+        );
+        assert!(
+            !crate::daemon::client::verify_launch_token(&daemon_dir, "daemon-A").unwrap(),
+            "cleaned launch record must fence out stale launcher"
+        );
+        drop(startup_lock);
+        drop(lifecycle);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_startup_lock_disjoint_from_isolation_dir_nested_checkouts_and_name_max() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Order 1: an existing legal isolation dir literally named `.v2.buckd.startup.lock` must
+        // never collide with `v2`'s startup lock.
+        let project_root = tmp.path().join("outer");
+        let v2_dir = DaemonDir {
+            path: AbsNormPathBuf::new(project_root.join("v2")).unwrap(),
+        };
+        let colliding_iso = project_root.join(".v2.buckd.startup.lock");
+        std::fs::create_dir_all(&colliding_iso).unwrap();
+        std::fs::create_dir_all(&v2_dir.path).unwrap();
+        let lock1 = BuckdStartupLock::lock_blocking(&v2_dir).unwrap();
+        let lock1_path = BuckdStartupLock::lock_path(&v2_dir).unwrap();
+        assert!(
+            !lock1_path.starts_with(&project_root),
+            "startup lock must live outside the project daemon tree: {}",
+            lock1_path.display()
+        );
+        drop(lock1);
+
+        // Order 2: creating a legal isolation dir named `.v2.buckd.startup.lock` after locking a
+        // fresh `v2` slot must also succeed with zero collision.
+        let project_root_2 = tmp.path().join("outer2");
+        let v2_dir_2 = DaemonDir {
+            path: AbsNormPathBuf::new(project_root_2.join("v2")).unwrap(),
+        };
+        std::fs::create_dir_all(&v2_dir_2.path).unwrap();
+        let lock2 = BuckdStartupLock::lock_blocking(&v2_dir_2).unwrap();
+        std::fs::create_dir_all(project_root_2.join(".v2.buckd.startup.lock")).unwrap();
+        drop(lock2);
+
+        // Nested checkout: cleaning `outer/v2` must leave both `outer/v2` and `outer/inner/v2`
+        // startup locks completely untouched.
+        let nested_dir = DaemonDir {
+            path: AbsNormPathBuf::new(project_root.join("inner").join("v2")).unwrap(),
+        };
+        std::fs::create_dir_all(&nested_dir.path).unwrap();
+        let nested_lock = BuckdStartupLock::lock_blocking(&nested_dir).unwrap();
+        let nested_lock_path = BuckdStartupLock::lock_path(&nested_dir).unwrap();
+        assert_ne!(lock1_path, nested_lock_path);
+        let lc = BuckdLifecycleLock::try_lock(v2_dir.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        lc.clean_daemon_dir(
+            PrevDirCleanup::Remove,
+            StartupDeadline::duration_from_now(Duration::from_secs(5)).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(lock1_path.exists());
+        assert!(nested_lock_path.exists());
+        drop(lc);
+        drop(nested_lock);
+
+        // Basename near NAME_MAX (250 bytes) must map to a fixed 69-byte `<blake3>.lock` name.
+        let long_name = "a".repeat(250);
+        let long_dir = DaemonDir {
+            path: AbsNormPathBuf::new(tmp.path().join(&long_name)).unwrap(),
+        };
+        std::fs::create_dir_all(&long_dir.path).unwrap();
+        let long_lock = BuckdStartupLock::lock_blocking(&long_dir).unwrap();
+        let long_lock_path = BuckdStartupLock::lock_path(&long_dir).unwrap();
+        assert_eq!(
+            long_lock_path.file_name().unwrap().len(),
+            64 + ".lock".len()
+        );
+        drop(long_lock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_startup_lock_non_truncating_and_rejects_symlink_or_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon_dir = DaemonDir {
+            path: AbsNormPathBuf::new(tmp.path().join("slot_non_trunc")).unwrap(),
+        };
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+        let lock_path = BuckdStartupLock::lock_path(&daemon_dir).unwrap();
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        // Pre-seed marker bytes and verify opening the lock never truncates them.
+        std::fs::write(&lock_path, b"keep-me").unwrap();
+        let lock = BuckdStartupLock::lock_blocking(&daemon_dir).unwrap();
+        assert_eq!(std::fs::read(&lock_path).unwrap(), b"keep-me");
+        drop(lock);
+        let _unused = std::fs::remove_file(&lock_path);
+
+        // Symlink at lock path must be rejected via O_NOFOLLOW.
+        let target = tmp.path().join("symlink_target");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+        assert!(
+            BuckdStartupLock::try_lock_blocking(&daemon_dir).is_err(),
+            "symlink at startup lock path must be rejected"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        let _unused = std::fs::remove_file(&lock_path);
+
+        // Directory at lock path must be rejected (regular files only).
+        std::fs::create_dir(&lock_path).unwrap();
+        assert!(
+            BuckdStartupLock::try_lock_blocking(&daemon_dir).is_err(),
+            "directory at startup lock path must be rejected"
+        );
+        let _unused = std::fs::remove_dir(&lock_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_wait_and_fence_propagates_launch_record_unlink_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon_dir = DaemonDir {
+            path: AbsNormPathBuf::new(tmp.path().join("slot_unlink_err")).unwrap(),
+        };
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+        // Placing a directory at `buckd.launch` causes `std::fs::remove_file` to fail with
+        // EISDIR/EPERM (non-NotFound), proving `wait_and_fence_in_flight_startup` fails closed
+        // instead of claiming a queued launch token was revoked.
+        std::fs::create_dir(daemon_dir.buckd_launch()).unwrap();
+        let res = BuckdStartupLock::wait_and_fence_in_flight_startup(
+            daemon_dir.clone(),
+            StartupDeadline::duration_from_now(Duration::from_secs(5)).unwrap(),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "wait_and_fence_in_flight_startup must fail closed when revoking buckd.launch fails"
+        );
+        assert!(
+            daemon_dir.buckd_launch().exists(),
+            "unrevoked entry must still be observed after failed fence"
+        );
+        let _unused = std::fs::remove_dir(daemon_dir.buckd_launch());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unix_startup_lock_fork_helper() {
+        let Ok(daemon_dir_str) = std::env::var("BUCK2_TEST_STARTUP_LOCK_DAEMON_DIR") else {
+            return;
+        };
+        let ready_path = std::env::var("BUCK2_TEST_STARTUP_LOCK_READY_PATH").unwrap();
+        let release_path = std::env::var("BUCK2_TEST_STARTUP_LOCK_RELEASE_PATH").unwrap();
+        let daemon_dir = DaemonDir {
+            path: AbsNormPathBuf::new(PathBuf::from(daemon_dir_str)).unwrap(),
+        };
+        let lock = BuckdStartupLock::lock_blocking(&daemon_dir).unwrap();
+        // SAFETY: invoked via `--test-threads=1` as a dedicated helper subprocess before spawning
+        // any threads, mirroring `Daemonize::start`'s fork with `BuckdStartupLock` held.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid > 0 {
+            // Forget `lock` so parent exits cleanly without calling `unlock()`, matching
+            // `Daemonize::start`'s parent `_exit(0)` leaving the open-file-description flock held
+            // by the forked child.
+            std::mem::forget(lock);
+            return;
+        }
+        std::fs::write(&ready_path, format!("{}", std::process::id())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !std::path::Path::new(&release_path).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Publish `buckd.info` and remove `buckd.launch` FROM INSIDE the forked daemon process
+        // right before releasing `BuckdStartupLock`, matching `daemon.rs`'s post-daemonize sequence.
+        let published = DaemonProcessInfo {
+            pid: i64::from(std::process::id()),
+            endpoint: "tcp:44805".to_owned(),
+            version: "v".to_owned(),
+            auth_token: "t".to_owned(),
+            pid_start_time: 0,
+            daemon_id: "forked-daemon".to_owned(),
+        };
+        std::fs::write(
+            daemon_dir.buckd_info(),
+            serde_json::to_vec(&published).unwrap(),
+        )
+        .unwrap();
+        crate::daemon::client::clear_buckd_launch_record_best_effort(&daemon_dir);
+        drop(lock);
+        // SAFETY: immediate exit in forked child so libtest does not run twice.
+        unsafe { libc::_exit(0) };
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_unix_startup_lock_held_by_launcher_blocks_guarded_and_waits_for_ordinary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_invocation_paths(
+            tmp.path(),
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let daemon_dir = paths.daemon_dir().unwrap();
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+
+        // Simulate a detached Unix launcher that has already acquired `BuckdStartupLock` and
+        // forked (`Daemonize::start`) while its connecting client was killed before `buckd.info`
+        // was written.
+        let ready_path = tmp.path().join("locked.ready");
+        let release_path = tmp.path().join("release.go");
+        let exe = std::env::current_exe().unwrap();
+        let status = buck2_util::process::background_command(exe)
+            .args([
+                "--exact",
+                "daemon::client::connect::tests::test_unix_startup_lock_fork_helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .env(
+                "BUCK2_TEST_STARTUP_LOCK_DAEMON_DIR",
+                daemon_dir.path.as_os_str(),
+            )
+            .env("BUCK2_TEST_STARTUP_LOCK_READY_PATH", &ready_path)
+            .env("BUCK2_TEST_STARTUP_LOCK_RELEASE_PATH", &release_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fork helper exited with {status}");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_path.exists() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "forked lock holder failed to signal readiness"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 1. Guarded connector must decline immediately even though `buckd.lifecycle` is free and
+        // `buckd.info` does not exist yet.
+        let err = acquire_vacant_unshared_lifecycle(&paths, &daemon_dir)
+            .await
+            .err()
+            .expect("held BuckdStartupLock across fork must decline guarded connector");
+        assert!(err.has_tag(ErrorTag::DaemonIsBusy));
+        assert!(client_declined_to_connect(&err));
+
+        // 2. Ordinary connector AND per-slot mutators (`kill_command_impl` used by `--no-buckd`,
+        // `buck kill`, and `buck clean`; note `buck killall` enumerates processes without holding
+        // per-slot lifecycle locks) must wait on `BuckdStartupLock` until the forked daemon
+        // publishes `buckd.info` and releases the lock.
+        let daemon_dir_for_kill = daemon_dir.clone();
+        let kill_waiter = tokio::spawn(async move {
+            let lifecycle = BuckdLifecycleLock::lock_with_timeout(
+                daemon_dir_for_kill.clone(),
+                StartupDeadline::duration_from_now(Duration::from_secs(5)).unwrap(),
+            )
+            .await
+            .unwrap();
+            BuckdStartupLock::wait_and_fence_in_flight_startup(
+                lifecycle.daemon_dir().clone(),
+                StartupDeadline::duration_from_now(Duration::from_secs(5)).unwrap(),
+            )
+            .await
+            .unwrap();
+            let saw_info = BuckdProcessInfo::load_if_exists(lifecycle.daemon_dir())
+                .unwrap()
+                .map(|p| p.info.daemon_id);
+            drop(lifecycle);
+            saw_info
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !kill_waiter.is_finished(),
+            "slot mutator must still be waiting while forked daemon holds BuckdStartupLock"
+        );
+
+        // Signal the forked daemon child to publish `buckd.info` and release `BuckdStartupLock`.
+        std::fs::write(&release_path, "go\n").unwrap();
+
+        let saw_daemon_id = kill_waiter.await.unwrap();
+        assert_eq!(
+            saw_daemon_id.as_deref(),
+            Some("forked-daemon"),
+            "slot mutator must observe buckd.info published by the forked daemon before startup lock release"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_uncommitted_pidless_launch_record_is_rejected_and_does_not_strand_vacant_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_invocation_paths(
+            tmp.path(),
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let daemon_dir = paths.daemon_dir().unwrap();
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+
+        // Write an uncommitted (PID-less) `buckd.launch` record as if an older crash or corrupted
+        // write left one behind.
+        crate::daemon::client::write_buckd_launch_record(
+            &daemon_dir,
+            &crate::daemon::client::BuckdLaunchRecord {
+                daemon_id: "uncommitted-daemon".to_owned(),
+                launcher_pid: None,
+                launcher_start_time: None,
+                daemon_pid: None,
+                daemon_start_time: None,
+            },
+        )
+        .unwrap();
+
+        // `verify_launch_token` must reject uncommitted PID-less records.
+        assert!(
+            !crate::daemon::client::verify_launch_token(&daemon_dir, "uncommitted-daemon").unwrap(),
+            "PID-less launch record must never authorize daemonization"
+        );
+
+        // And `shared_daemon_is_inactive` / guarded connect must NOT be permanently stranded by it.
+        assert!(
+            shared_daemon_is_inactive(&daemon_dir).await.unwrap(),
+            "uncommitted PID-less launch record must be reclaimable on a vacant slot"
+        );
+        let (_lifecycle, _startup_lock) = acquire_vacant_unshared_lifecycle(&paths, &daemon_dir)
+            .await
+            .expect("vacant slot with uncommitted PID-less launch record must remain claimable");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_kill_command_fences_queued_launcher_before_it_acquires_startup_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon_dir = DaemonDir {
+            path: AbsNormPathBuf::new(tmp.path().join("daemon")).unwrap(),
+        };
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+
+        crate::daemon::client::write_buckd_launch_record(
+            &daemon_dir,
+            &crate::daemon::client::BuckdLaunchRecord {
+                daemon_id: "queued-daemon".to_owned(),
+                launcher_pid: Some(std::process::id()),
+                launcher_start_time: process_start_time(Pid::from_u32(std::process::id()).ok()),
+                daemon_pid: None,
+                daemon_start_time: None,
+            },
+        )
+        .unwrap();
+        assert!(crate::daemon::client::verify_launch_token(&daemon_dir, "queued-daemon").unwrap());
+
+        let lifecycle = BuckdLifecycleLock::lock_with_timeout(
+            daemon_dir.clone(),
+            StartupDeadline::duration_from_now(Duration::from_secs(5)).unwrap(),
+        )
+        .await
+        .unwrap();
+        crate::daemon::client::kill::kill_command_impl(&lifecycle, "competing --no-buckd", true)
+            .await
+            .unwrap();
+        drop(lifecycle);
+
+        assert!(
+            !crate::daemon::client::verify_launch_token(&daemon_dir, "queued-daemon").unwrap(),
+            "kill_command_impl must fence queued detached launchers before returning"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_overlapping_nested_checkout_subdir_declines_guarded_connect_and_survives_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        let nested = outer.join("v2").join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let outer_paths = test_invocation_paths(
+            &outer,
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let nested_paths = test_invocation_paths(
+            &nested,
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+
+        let outer_daemon_dir = outer_paths.daemon_dir().unwrap();
+        let nested_daemon_dir = nested_paths.daemon_dir().unwrap();
+        assert!(
+            nested_daemon_dir.path.starts_with(&outer_daemon_dir.path),
+            "nested checkout starting with parent isolation name nests under parent daemon_dir"
+        );
+        std::fs::create_dir_all(&nested_daemon_dir.path).unwrap();
+        std::fs::write(nested_daemon_dir.buckd_info(), b"{}").unwrap();
+
+        // 1. Guarded connect on outer must decline rather than touch overlapping nested metadata.
+        let err = acquire_vacant_unshared_lifecycle(&outer_paths, &outer_daemon_dir)
+            .await
+            .err()
+            .expect("overlapping nested daemon subdir must decline guarded connect");
+        assert!(err.has_tag(ErrorTag::DaemonIsBusy));
+        assert!(client_declined_to_connect(&err));
+
+        // 2. Cleaning outer's daemon_dir (`PrevDirCleanup::Backup` and `PrevDirCleanup::Remove`)
+        // must preserve the nested checkout's daemon metadata subtree intact.
+        let lifecycle = BuckdLifecycleLock::lock_with_timeout(
+            outer_daemon_dir.clone(),
+            StartupDeadline::duration_from_now(Duration::from_secs(5)).unwrap(),
+        )
+        .await
+        .unwrap();
+        let startup = BuckdStartupLock::try_lock(outer_daemon_dir.clone())
+            .await
+            .unwrap()
+            .expect("uncontended outer startup lock");
+        std::fs::write(outer_daemon_dir.buckd_stdout(), b"outer-log").unwrap();
+        lifecycle
+            .clean_daemon_dir_with_startup_lock(PrevDirCleanup::Backup, &startup)
+            .await
+            .unwrap();
+        assert!(
+            nested_daemon_dir.buckd_info().exists(),
+            "Backup clean on outer must preserve nested checkout daemon metadata"
+        );
+        lifecycle
+            .clean_daemon_dir_with_startup_lock(PrevDirCleanup::Remove, &startup)
+            .await
+            .unwrap();
+        assert!(
+            nested_daemon_dir.buckd_info().exists(),
+            "Remove clean on outer must preserve nested checkout daemon metadata"
+        );
+        drop(startup);
+        drop(lifecycle);
+
+        // 3. Flat `prev/buckd.lifecycle` branch (isolated with NO subdirectories inside `prev/`):
+        // must decline guarded connect and survive `Backup` and `Remove` cleans.
+        let prev_flat_outer = tmp.path().join("outer_prev_flat");
+        std::fs::create_dir_all(&prev_flat_outer).unwrap();
+        let prev_flat_paths = test_invocation_paths(
+            &prev_flat_outer,
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let prev_flat_dd = prev_flat_paths.daemon_dir().unwrap();
+        let flat_prev_dir = prev_flat_dd.path.as_path().join("prev");
+        std::fs::create_dir_all(&flat_prev_dir).unwrap();
+        std::fs::write(flat_prev_dir.join("buckd.lifecycle"), b"").unwrap();
+        std::fs::write(flat_prev_dir.join("buckd.info"), b"{}").unwrap();
+        let err = acquire_vacant_unshared_lifecycle(&prev_flat_paths, &prev_flat_dd)
+            .await
+            .err()
+            .expect("flat prev/buckd.lifecycle must decline guarded connect");
+        assert!(err.has_tag(ErrorTag::DaemonIsBusy));
+        assert!(client_declined_to_connect(&err));
+
+        // 4. Nested subdirectory `<outer>/v2/prev/deep` branch (isolated with NO flat
+        // `prev/buckd.lifecycle` at `prev/`): must decline guarded connect and survive cleanup.
+        let prev_deep_outer = tmp.path().join("outer_prev_deep");
+        let prev_nested_deep = prev_deep_outer.join("v2").join("prev").join("deep");
+        std::fs::create_dir_all(&prev_nested_deep).unwrap();
+        let prev_deep_outer_paths = test_invocation_paths(
+            &prev_deep_outer,
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let prev_deep_paths = test_invocation_paths(
+            &prev_nested_deep,
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let prev_deep_outer_dd = prev_deep_outer_paths.daemon_dir().unwrap();
+        let prev_deep_dd = prev_deep_paths.daemon_dir().unwrap();
+        std::fs::create_dir_all(&prev_deep_dd.path).unwrap();
+        std::fs::write(prev_deep_dd.buckd_info(), b"{}").unwrap();
+        let err = acquire_vacant_unshared_lifecycle(&prev_deep_outer_paths, &prev_deep_outer_dd)
+            .await
+            .err()
+            .expect("nested checkout under prev/deep must decline guarded connect");
+        assert!(err.has_tag(ErrorTag::DaemonIsBusy));
+        assert!(client_declined_to_connect(&err));
+
+        // 5. Standalone `prev/` contract + nested checkout survival: a plain flat `prev/` backup
+        // directory refreshes with the latest daemon logs on `PrevDirCleanup::Backup` (never
+        // copying transient coordination metadata like `buckd.registering.*`/`proxy-spec.json`/
+        // `buckd.launch` into `prev/`), stays untouched on `PrevDirCleanup::Skip`, and is removed
+        // on `PrevDirCleanup::Remove`, while a `prev/` containing nested-checkout metadata
+        // (`prev/buckd.lifecycle` + `prev/buckd.info`) survives both `Backup` and `Remove`.
+        let race_outer = tmp.path().join("outer_prev_race");
+        std::fs::create_dir_all(&race_outer).unwrap();
+        let race_outer_paths = test_invocation_paths(
+            &race_outer,
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let race_outer_dd = race_outer_paths.daemon_dir().unwrap();
+        let race_prev_dir = race_outer_dd.path.as_path().join("prev");
+        std::fs::create_dir_all(&race_prev_dir).unwrap();
+        assert!(
+            !BuckdLifecycleLock::daemon_dir_has_overlapping_subdir(&race_outer_dd).unwrap(),
+            "empty legacy prev/ must not falsely trip overlap probe"
+        );
+        let race_lifecycle = BuckdLifecycleLock::lock_with_timeout(
+            race_outer_dd.clone(),
+            StartupDeadline::duration_from_now(Duration::from_secs(5)).unwrap(),
+        )
+        .await
+        .unwrap();
+        let race_startup = BuckdStartupLock::try_lock(race_outer_dd.clone())
+            .await
+            .unwrap()
+            .expect("uncontended race_outer startup lock");
+        // Plain flat `prev/` refreshes backup logs into `<daemon_dir>/prev/` on Backup.
+        std::fs::write(race_prev_dir.join("stale.log"), b"old-backup").unwrap();
+        std::fs::write(race_outer_dd.buckd_stdout(), b"outer-log-0").unwrap();
+        race_lifecycle
+            .clean_daemon_dir_with_startup_lock(PrevDirCleanup::Backup, &race_startup)
+            .await
+            .unwrap();
+        assert!(
+            !race_outer_dd.buckd_stdout().exists(),
+            "outer flat file must be cleaned out of daemon_dir"
+        );
+        assert!(
+            !race_prev_dir.join("stale.log").exists(),
+            "stale flat backup file in disposable prev/ must be rotated out on Backup"
+        );
+        assert_eq!(
+            std::fs::read_to_string(race_prev_dir.join("buckd.stdout")).unwrap(),
+            "outer-log-0",
+            "standalone Backup must preserve <daemon_dir>/prev backup contract"
+        );
+
+        // Guarded warmup path (`PrevDirCleanup::Skip`) must clean only stale flat files inside
+        // `daemon_dir` itself and leave `prev/` (even without `prev/buckd.lifecycle`) completely
+        // untouched so it can never unlink newly published `prev/buckd.info` or `prev/buckd.pid`.
+        std::fs::write(race_prev_dir.join("buckd.info"), b"{\"pid\":77}").unwrap();
+        std::fs::write(race_prev_dir.join("buckd.pid"), b"77\n").unwrap();
+        std::fs::write(race_outer_dd.buckd_stdout(), b"outer-stale-for-skip").unwrap();
+        race_lifecycle
+            .clean_daemon_dir_with_startup_lock(PrevDirCleanup::Skip, &race_startup)
+            .await
+            .unwrap();
+        assert!(
+            !race_outer_dd.buckd_stdout().exists(),
+            "Skip clean must still unlink stale flat files in daemon_dir itself"
+        );
+        assert_eq!(
+            std::fs::read_to_string(race_prev_dir.join("buckd.info")).unwrap(),
+            "{\"pid\":77}",
+            "Skip clean must leave prev/buckd.info untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(race_prev_dir.join("buckd.pid")).unwrap(),
+            "77\n",
+            "Skip clean must leave prev/buckd.pid untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(race_prev_dir.join("buckd.stdout")).unwrap(),
+            "outer-log-0",
+            "Skip clean must leave existing prev/ files untouched"
+        );
+
+        // Stale transient coordination metadata (`buckd.registering.*`, `proxy-spec.json`,
+        // `buckd.launch`) in `daemon_dir` must NEVER be copied into `prev/` during `Backup`,
+        // otherwise `is_disposable_prev_backup_dir` would permanently misclassify `prev/` as an
+        // overlapping nested checkout.
+        let stale_reg = race_outer_dd.buckd_registering("stale-reg-token").unwrap();
+        let stale_proxy = race_outer_dd.path.as_path().join("proxy-spec.json");
+        std::fs::write(&stale_reg, b"{}").unwrap();
+        std::fs::write(&stale_proxy, b"{}").unwrap();
+        std::fs::write(race_outer_dd.buckd_launch(), b"{}").unwrap();
+        std::fs::write(race_outer_dd.buckd_stdout(), b"outer-log-after-stale-meta").unwrap();
+        race_lifecycle
+            .clean_daemon_dir_with_startup_lock(PrevDirCleanup::Backup, &race_startup)
+            .await
+            .unwrap();
+        assert!(
+            !race_prev_dir
+                .join("buckd.registering.stale-reg-token")
+                .exists()
+                && !race_prev_dir.join("proxy-spec.json").exists()
+                && !race_prev_dir.join("buckd.launch").exists(),
+            "Backup clean must not copy transient coordination metadata into prev/"
+        );
+        assert!(
+            !stale_reg.exists() && !stale_proxy.exists() && !race_outer_dd.buckd_launch().exists(),
+            "Backup clean must still remove stale transient coordination metadata from daemon_dir"
+        );
+        assert_eq!(
+            std::fs::read_to_string(race_prev_dir.join("buckd.stdout")).unwrap(),
+            "outer-log-after-stale-meta",
+            "Backup clean must still back up regular daemon logs into prev/"
+        );
+        assert!(
+            !BuckdLifecycleLock::daemon_dir_has_overlapping_subdir(&race_outer_dd).unwrap(),
+            "prev/ after Backup of stale coordination metadata must stay disposable"
+        );
+
+        race_lifecycle
+            .clean_daemon_dir_with_startup_lock(PrevDirCleanup::Remove, &race_startup)
+            .await
+            .unwrap();
+        assert!(
+            !race_prev_dir.exists(),
+            "standalone Remove clean must remove a disposable flat prev/ backup dir"
+        );
+
+        // Simulate concurrent nested checkout starting at `prev/` AFTER parent's probe and BEFORE
+        // parent's clean executes.
+        std::fs::create_dir_all(&race_prev_dir).unwrap();
+        std::fs::write(race_prev_dir.join("buckd.lifecycle"), b"").unwrap();
+        std::fs::write(race_prev_dir.join("buckd.info"), b"{\"pid\":42}").unwrap();
+        std::fs::write(race_outer_dd.buckd_stdout(), b"outer-log").unwrap();
+        race_lifecycle
+            .clean_daemon_dir_with_startup_lock(PrevDirCleanup::Backup, &race_startup)
+            .await
+            .unwrap();
+        assert!(
+            !race_outer_dd.buckd_stdout().exists(),
+            "outer flat file must be moved out of daemon_dir"
+        );
+        assert!(
+            race_prev_dir.join("buckd.lifecycle").exists()
+                && race_prev_dir.join("buckd.info").exists(),
+            "nested prev/ metadata created after probe must survive Backup clean"
+        );
+        std::fs::write(race_outer_dd.buckd_stdout(), b"outer-log-2").unwrap();
+        race_lifecycle
+            .clean_daemon_dir_with_startup_lock(PrevDirCleanup::Remove, &race_startup)
+            .await
+            .unwrap();
+        assert!(
+            race_prev_dir.join("buckd.lifecycle").exists()
+                && race_prev_dir.join("buckd.info").exists(),
+            "nested prev/ metadata must survive Remove clean"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_read_buckd_launch_record_hardens_non_regular_io_and_corrupt_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon_dir = DaemonDir {
+            path: AbsNormPathBuf::new(tmp.path().join("launch-hardening")).unwrap(),
+        };
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+
+        // 1. Missing record -> Missing (reclaimable).
+        assert_eq!(
+            read_buckd_launch_record(&daemon_dir).unwrap(),
+            crate::daemon::client::BuckdLaunchRecordRead::Missing
+        );
+        assert!(!has_active_launch_record(&daemon_dir).unwrap());
+
+        // 2. Corrupt JSON and oversized (> 8 KiB) JSON -> InvalidOrCorrupt (reclaimable).
+        std::fs::write(daemon_dir.buckd_launch(), b"{not valid json").unwrap();
+        assert_eq!(
+            read_buckd_launch_record(&daemon_dir).unwrap(),
+            crate::daemon::client::BuckdLaunchRecordRead::InvalidOrCorrupt
+        );
+        assert!(!has_active_launch_record(&daemon_dir).unwrap());
+
+        let huge = vec![b' '; 16 * 1024];
+        std::fs::write(daemon_dir.buckd_launch(), huge).unwrap();
+        assert_eq!(
+            read_buckd_launch_record(&daemon_dir).unwrap(),
+            crate::daemon::client::BuckdLaunchRecordRead::InvalidOrCorrupt
+        );
+        assert!(!has_active_launch_record(&daemon_dir).unwrap());
+
+        // 3. Symlink at `buckd.launch` -> fail-closed Err (O_NOFOLLOW).
+        std::fs::remove_file(daemon_dir.buckd_launch()).unwrap();
+        let target = tmp.path().join("target.json");
+        std::fs::write(&target, b"{}").unwrap();
+        std::os::unix::fs::symlink(&target, daemon_dir.buckd_launch()).unwrap();
+        assert!(
+            has_active_launch_record(&daemon_dir).is_err(),
+            "symlink at buckd.launch must fail closed"
+        );
+
+        // 4. FIFO at `buckd.launch` -> fail-closed Err WITHOUT blocking (O_NONBLOCK + is_file).
+        std::fs::remove_file(daemon_dir.buckd_launch()).unwrap();
+        let c_fifo =
+            std::ffi::CString::new(daemon_dir.buckd_launch().as_os_str().as_encoded_bytes())
+                .unwrap();
+        let mkfifo_rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(mkfifo_rc, 0, "mkfifo should succeed");
+        assert!(
+            has_active_launch_record(&daemon_dir).is_err(),
+            "FIFO at buckd.launch must fail closed without blocking"
+        );
+
+        // 5. Unreadable regular file (chmod 000, when not running as root) -> fail-closed Err.
+        std::fs::remove_file(daemon_dir.buckd_launch()).unwrap();
+        std::fs::write(daemon_dir.buckd_launch(), b"{}").unwrap();
+        std::fs::set_permissions(
+            daemon_dir.buckd_launch(),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                has_active_launch_record(&daemon_dir).is_err(),
+                "unreadable buckd.launch must propagate I/O error fail-closed"
+            );
+        }
+        std::fs::set_permissions(
+            daemon_dir.buckd_launch(),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_registration_intent_blocks_guarded_connect_and_isolates_concurrent_clients() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_invocation_paths(
+            tmp.path(),
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let daemon_dir = paths.daemon_dir().unwrap();
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+
+        let lifecycle = BuckdLifecycleLock::lock_with_timeout(
+            daemon_dir.clone(),
+            StartupDeadline::duration_from_now(Duration::from_secs(5)).unwrap(),
+        )
+        .await
+        .unwrap();
+        let guard_a = BuckdRegistrationIntentGuard::record(
+            &lifecycle,
+            "shared-daemon-1".to_owned(),
+            i64::from(std::process::id()),
+            0,
+        )
+        .unwrap();
+        let guard_b = BuckdRegistrationIntentGuard::record(
+            &lifecycle,
+            "shared-daemon-1".to_owned(),
+            i64::from(std::process::id()),
+            0,
+        )
+        .unwrap();
+        // Release lifecycle lock, reproducing the exact window between `drop(tenant_lifecycle)`
+        // and `unstable_register_tenant` publishing the tenant proxy.
+        drop(lifecycle);
+
+        // Guarded connect must decline while both intents are live.
+        let err = acquire_vacant_unshared_lifecycle(&paths, &daemon_dir)
+            .await
+            .err()
+            .expect("live registration intent must decline guarded connect");
+        assert!(err.has_tag(ErrorTag::DaemonIsBusy));
+        assert!(client_declined_to_connect(&err));
+
+        // Dropping one client's intent must NOT clobber the other concurrent client's intent.
+        drop(guard_a);
+        let err = acquire_vacant_unshared_lifecycle(&paths, &daemon_dir)
+            .await
+            .err()
+            .expect("remaining concurrent registration intent must still decline guarded connect");
+        assert!(err.has_tag(ErrorTag::DaemonIsBusy));
+        assert!(client_declined_to_connect(&err));
+
+        // Once all live registration intents complete, the slot is vacant again.
+        drop(guard_b);
+        let acquired = acquire_vacant_unshared_lifecycle(&paths, &daemon_dir)
+            .await
+            .expect("slot must become vacant once registration intents clear");
+        drop(acquired);
+
+        // A stale registration intent whose client PID is dead must NOT strand the slot.
+        crate::daemon::client::write_buckd_registration_intent(
+            &daemon_dir,
+            &crate::daemon::client::BuckdRegistrationIntent {
+                token: "dead-client-intent".to_owned(),
+                client_pid: 999_999_999,
+                client_start_time: None,
+                daemon_id: "shared-daemon-dead".to_owned(),
+                daemon_pid: 999_999_999,
+                daemon_start_time: 0,
+            },
+        )
+        .unwrap();
+        let acquired = acquire_vacant_unshared_lifecycle(&paths, &daemon_dir)
+            .await
+            .expect("stale registration intent from dead client must be reclaimable");
+        drop(acquired);
+
+        // Symlink at `buckd.registering.*` must fail closed instead of looking vacant.
+        let target = tmp.path().join("intent_symlink_target");
+        std::fs::write(&target, b"{}").unwrap();
+        let symlink_path = daemon_dir.buckd_registering("badlink").unwrap();
+        std::os::unix::fs::symlink(&target, &symlink_path).unwrap();
+        let err = ensure_vacant_unshared_slot(&paths, &daemon_dir)
+            .await
+            .expect_err("symlink at buckd.registering.* must fail closed");
+        assert!(
+            !client_declined_to_connect(&err),
+            "symlink probe error must propagate as probe error, not busy decline: {err:#}"
+        );
+        std::fs::remove_file(&symlink_path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_live_and_stale_proxy_spec_handling_for_guarded_connect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_invocation_paths(
+            tmp.path(),
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let daemon_dir = paths.daemon_dir().unwrap();
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+
+        let key = DaemonCompatibilityKey::new("v", None, "{}", false);
+        let make_spec = |pid: i64| buck2_common::daemon_compatibility::TenantProxySpec {
+            reference: buck2_common::daemon_compatibility::UnidaemonTenantReference {
+                compatibility_key: key.clone(),
+                daemon_id: "shared-daemon".to_owned(),
+                generation: 1,
+            },
+            tenant: buck2_cli_proto::TenantIdentity {
+                project_root: tmp.path().display().to_string(),
+                isolation: "v2".to_owned(),
+            },
+            daemon: DaemonProcessInfo {
+                pid,
+                endpoint: "tcp:44805".to_owned(),
+                version: "v".to_owned(),
+                auth_token: "t".to_owned(),
+                pid_start_time: 0,
+                daemon_id: "shared-daemon".to_owned(),
+            },
+            constraints: buck2_cli_proto::DaemonConstraints::default(),
+            io_provider: None,
+        };
+        let spec_path = daemon_dir
+            .path
+            .join(buck2_fs::paths::file_name::FileName::unchecked_new(
+                buck2_common::daemon_compatibility::TENANT_PROXY_SPEC_FILE,
+            ));
+
+        // Live shared daemon in proxy-spec.json must decline guarded connect.
+        std::fs::write(
+            &spec_path,
+            serde_json::to_vec(&make_spec(i64::from(std::process::id()))).unwrap(),
+        )
+        .unwrap();
+        let err = acquire_vacant_unshared_lifecycle(&paths, &daemon_dir)
+            .await
+            .err()
+            .expect("live proxy-spec.json must decline guarded connect");
+        assert!(err.has_tag(ErrorTag::DaemonIsBusy));
+        assert!(client_declined_to_connect(&err));
+
+        // Stale proxy-spec.json naming a dead shared daemon must be reclaimable.
+        std::fs::write(
+            &spec_path,
+            serde_json::to_vec(&make_spec(999_999_999)).unwrap(),
+        )
+        .unwrap();
+        let acquired = acquire_vacant_unshared_lifecycle(&paths, &daemon_dir)
+            .await
+            .expect("stale proxy-spec.json from dead shared daemon must be reclaimable");
+        drop(acquired);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_stale_logs_and_dead_pid_do_not_strand_vacant_slot_while_live_pid_declines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_invocation_paths(
+            tmp.path(),
+            buck2_common::daemon_routing::DaemonRouting::Unshared,
+        );
+        let daemon_dir = paths.daemon_dir().unwrap();
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+
+        // Leftover logs and a dead `buckd.pid` (as left after tenant eviction, `--no-buckd`, or a
+        // failed start) must NOT permanently strand the dead slot when no intent, launch record,
+        // live process, proxy spec, or disk owner exists.
+        std::fs::write(daemon_dir.buckd_stdout(), b"old stdout\n").unwrap();
+        std::fs::write(daemon_dir.buckd_stderr(), b"old stderr\n").unwrap();
+        std::fs::write(daemon_dir.buckd_error_log(), b"{}").unwrap();
+        std::fs::write(daemon_dir.buckd_pid(), "999999999\n").unwrap();
+        assert!(
+            shared_daemon_is_inactive(&daemon_dir).await.unwrap(),
+            "stale logs and dead buckd.pid must be treated as inactive"
+        );
+        let acquired = acquire_vacant_unshared_lifecycle(&paths, &daemon_dir)
+            .await
+            .expect("stale logs and dead buckd.pid must allow guarded connect to claim slot");
+        drop(acquired);
+
+        // A LIVE `buckd.pid` without `buckd.info` (e.g. mid-startup or active `--no-buckd`) MUST
+        // still decline guarded connect.
+        std::fs::write(daemon_dir.buckd_pid(), format!("{}\n", std::process::id())).unwrap();
+        assert!(
+            !shared_daemon_is_inactive(&daemon_dir).await.unwrap(),
+            "live buckd.pid without buckd.info must report active"
+        );
+        let err = acquire_vacant_unshared_lifecycle(&paths, &daemon_dir)
+            .await
+            .err()
+            .expect("live buckd.pid without buckd.info must decline guarded connect");
+        assert!(err.has_tag(ErrorTag::DaemonIsBusy));
+        assert!(client_declined_to_connect(&err));
+
+        // Corrupt non-numeric `buckd.pid` must fail closed as a probe error.
+        std::fs::write(daemon_dir.buckd_pid(), "not-a-pid\n").unwrap();
+        let err = ensure_vacant_unshared_slot(&paths, &daemon_dir)
+            .await
+            .expect_err("corrupt buckd.pid must fail closed");
+        assert!(!client_declined_to_connect(&err));
     }
 }

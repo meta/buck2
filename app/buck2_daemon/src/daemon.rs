@@ -14,11 +14,18 @@ use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 #[cfg(all(fbcode_build, target_os = "linux"))]
 use bpfjailer_client_rs::SOCK_PATHS as BPFJAILER_SOCK_PATHS;
 use buck2_cli_proto::DaemonProcessInfo;
 use buck2_client_ctx::daemon::client::BuckdLifecycleLock;
+use buck2_client_ctx::daemon::client::BuckdStartupLock;
+use buck2_client_ctx::daemon::client::StartupLockAcquire;
+use buck2_client_ctx::daemon::client::clear_buckd_launch_record_best_effort;
+use buck2_client_ctx::daemon::client::connect::buckd_startup_init_timeout;
 use buck2_client_ctx::daemon::client::namespaces::remove_unidaemon_namespace_dir;
 use buck2_client_ctx::daemon_constraints::gen_daemon_constraints;
 use buck2_client_ctx::startup_deadline::StartupDeadline;
@@ -71,6 +78,8 @@ const BPFJAILER_RESPONSE_FROM_SOCKET_TIMEOUT_MS: i32 = 60000;
 enum DaemonError {
     #[error("The buckd pid file at `{}` had a mismatched pid, expected `{1}`, got `{2}`", _0.display())]
     PidFileMismatch(PathBuf, u32, u32),
+    #[error("Daemon launch for daemon id `{daemon_id}` was superseded before startup completed")]
+    LaunchSuperseded { daemon_id: String },
 }
 
 /// Start or run buck daemon.
@@ -131,6 +140,16 @@ pub struct DaemonCommand {
 
     #[clap(long, hide = true)]
     started_for_clean_stale: bool,
+
+    /// Verify `buckd.launch` still carries `--daemon-id` under `BuckdStartupLock` before creating
+    /// daemon files or daemonizing, fencing out launchers whose client was superseded.
+    #[clap(long, hide = true)]
+    verify_launch_token: bool,
+
+    /// Unix epoch deadline (milliseconds) by which this daemon must acquire `BuckdStartupLock`
+    /// before exiting as superseded.
+    #[clap(long, hide = true)]
+    startup_deadline_epoch_ms: Option<u64>,
 }
 
 impl DaemonCommand {
@@ -150,6 +169,8 @@ impl DaemonCommand {
             tenant_proxy_fd: None,
             unidaemon_reap: None,
             started_for_clean_stale: false,
+            verify_launch_token: false,
+            startup_deadline_epoch_ms: None,
         }
     }
 }
@@ -208,6 +229,41 @@ fn recorded_start_time() -> u64 {
             );
             0
         }
+    }
+}
+
+/// Records the live daemon process's `(pid, start_time)` in `buckd.launch` while holding
+/// `BuckdStartupLock` so `has_active_launch_record` and timeout diagnostics observe the live
+/// post-daemonize grandchild PID before `buckd.info` exists.
+#[cfg(unix)]
+fn update_launch_record_daemon_identity(daemon_dir: &DaemonDir, daemon_id: &str) {
+    let pid = process::id();
+    let start_time = match process_start_time(None) {
+        Some(st) if st != 0 => Some(st),
+        _ => None,
+    };
+    let mut record = match buck2_client_ctx::daemon::client::read_buckd_launch_record(daemon_dir) {
+        Ok(buck2_client_ctx::daemon::client::BuckdLaunchRecordRead::Valid(existing)) => existing,
+        _ => buck2_client_ctx::daemon::client::BuckdLaunchRecord {
+            daemon_id: daemon_id.to_owned(),
+            launcher_pid: Some(pid),
+            launcher_start_time: start_time,
+            daemon_pid: None,
+            daemon_start_time: None,
+        },
+    };
+    record.daemon_id = daemon_id.to_owned();
+    record.daemon_pid = Some(pid);
+    record.daemon_start_time = start_time;
+    if let Err(err) =
+        buck2_client_ctx::daemon::client::write_buckd_launch_record(daemon_dir, &record)
+    {
+        tracing::warn!(
+            daemon_dir = %daemon_dir.path,
+            pid,
+            error = %err,
+            "Failed to record daemon identity in buckd.launch"
+        );
     }
 }
 
@@ -297,6 +353,7 @@ impl DaemonCommand {
         paths: InvocationPaths,
         in_process: bool,
         ready: Box<dyn FnOnce() + Send>,
+        startup_lock: &mut Option<BuckdStartupLock>,
     ) -> buck2_error::Result<()> {
         let prepped_cgroups = if self.has_cgroup {
             // Note: It's important that we do this before daemonizing, as otherwise there may be
@@ -375,6 +432,39 @@ impl DaemonCommand {
             let (listener, endpoint) = init_listener()?;
 
             Self::daemonize(stdout, stderr)?;
+
+            // Record the post-daemonize grandchild's `(pid, start_time)` in `buckd.launch`
+            // IMMEDIATELY after `daemonize()` — BEFORE `exit_bpfjailer()` (which allows up to a
+            // 60s response wait) — while still holding `BuckdStartupLock` so liveness probes and
+            // timeout diagnostics observe the live grandchild PID before `buckd.info` exists.
+            #[cfg(unix)]
+            if startup_lock.is_some() {
+                update_launch_record_daemon_identity(&daemon_dir, &self.daemon_id);
+            }
+
+            // Test gate, `<isolation>,<path>`: a daemon starting for that isolation writes
+            // `<path>.started` atomically after daemonizing while still holding `BuckdStartupLock`
+            // (before `buckd.pid`/`buckd.info` exist) and waits for `<path>.release`.
+            if let Some(gate) =
+                buck2_env!("BUCK2_TEST_DAEMON_STARTUP_GATE", applicability = testing)?
+                && let Some((isolation, gate)) = gate.split_once(',')
+                && paths.isolation == isolation
+            {
+                let pid_text = format!("{}", process::id());
+                let tmp_marker = format!("{gate}.started.{pid_text}.tmp");
+                let final_marker = format!("{gate}.started");
+                if std::fs::write(&tmp_marker, &pid_text).is_ok() {
+                    let _ignored = std::fs::rename(&tmp_marker, &final_marker);
+                }
+                let release_path = format!("{gate}.release");
+                let gate_deadline = Instant::now() + Duration::from_secs(60);
+                while !std::path::Path::new(&release_path).exists()
+                    && Instant::now() < gate_deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+
             Self::exit_bpfjailer();
 
             fs_util::write(&pid_path, format!("{}", process::id())).categorize_internal()?;
@@ -392,6 +482,8 @@ impl DaemonCommand {
             // TODO(nga): this code is executed after server daemonization,
             //   so client has to retry to read it. Fix it.
             write_process_info(&daemon_dir, &process_info)?;
+            clear_buckd_launch_record_best_effort(&daemon_dir);
+            drop(startup_lock.take());
 
             tracing::info!("Daemonized.");
 
@@ -415,6 +507,8 @@ impl DaemonCommand {
             };
 
             write_process_info(&daemon_dir, &process_info)?;
+            clear_buckd_launch_record_best_effort(&daemon_dir);
+            drop(startup_lock.take());
 
             (listener, process_info, endpoint)
         };
@@ -767,14 +861,67 @@ impl DaemonCommand {
             None
         };
         let daemon_dir = paths.daemon_dir()?;
-        if !daemon_dir.path.is_dir() {
-            fs_util::create_dir_all(&daemon_dir.path)?;
-        }
+        let mut startup_lock = if !in_process && cfg!(unix) {
+            if self.verify_launch_token && !daemon_dir.path.is_dir() {
+                return Err(DaemonError::LaunchSuperseded {
+                    daemon_id: self.daemon_id,
+                }
+                .into());
+            }
+            if !self.verify_launch_token && !daemon_dir.path.is_dir() {
+                fs_util::create_dir_all(&daemon_dir.path)?;
+            }
+            let max_wait = buckd_startup_init_timeout().unwrap_or(Duration::from_secs(90));
+            // Capture the monotonic baseline BEFORE sampling wall time so descheduling between
+            // the two reads conservatively shrinks rather than extends the startup deadline.
+            let mono_now = Instant::now();
+            let lock_deadline = match self.startup_deadline_epoch_ms {
+                Some(epoch_ms) => {
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis();
+                    if now_ms >= u128::from(epoch_ms) {
+                        return Err(DaemonError::LaunchSuperseded {
+                            daemon_id: self.daemon_id,
+                        }
+                        .into());
+                    }
+                    let rem_ms = (u128::from(epoch_ms) - now_ms).min(max_wait.as_millis()) as u64;
+                    mono_now + Duration::from_millis(rem_ms)
+                }
+                None => mono_now + max_wait,
+            };
+            let lock = match BuckdStartupLock::lock_blocking_with_deadline(
+                &daemon_dir,
+                lock_deadline,
+                self.verify_launch_token.then_some(self.daemon_id.as_str()),
+            )? {
+                StartupLockAcquire::Acquired(lock) => lock,
+                StartupLockAcquire::Superseded => {
+                    return Err(DaemonError::LaunchSuperseded {
+                        daemon_id: self.daemon_id,
+                    }
+                    .into());
+                }
+            };
+            // Record this pre-daemonize process's authenticated `(pid, start_time)` in
+            // `buckd.launch` under `BuckdStartupLock` for timeout diagnostics if cgroup setup,
+            // priority setup, or lifetime-lock acquisition stalls before `buckd.info`.
+            #[cfg(unix)]
+            update_launch_record_daemon_identity(&daemon_dir, &self.daemon_id);
+            Some(lock)
+        } else {
+            if !daemon_dir.path.is_dir() {
+                fs_util::create_dir_all(&daemon_dir.path)?;
+            }
+            None
+        };
 
         let namespace_state = key
             .as_ref()
             .map(|key| paths.unidaemon_namespace_state_dirs(key));
-        let res = (move || {
+        let res = (|| {
             if let Some(key) = &key {
                 // Released by the kernel when the process exits, and only then; see
                 // `UnidaemonLifetimeLock`. Taken where a failure is reported to the client like
@@ -785,7 +932,13 @@ impl DaemonCommand {
                     Duration::from_secs(10),
                 )?);
             }
-            self.run(log_reload_handle, paths, in_process, ready)
+            self.run(
+                log_reload_handle,
+                paths,
+                in_process,
+                ready,
+                &mut startup_lock,
+            )
         })();
         if let Err(err) = res.as_ref() {
             fs_util::write(
@@ -796,6 +949,7 @@ impl DaemonCommand {
         } else if let Some(namespace_state) = &namespace_state {
             remove_exited_namespace(&daemon_dir, namespace_state);
         }
+        drop(startup_lock);
         // Flush PGO profile data on all daemon exit paths (graceful kill,
         // dir mismatch, inactivity timeout, errors).
         buck2_util::pgo::flush_pgo_profile();
@@ -1043,5 +1197,116 @@ mod tests {
             .await
             .expect("handle join failed")
             .expect("daemon returned error");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_daemon_command_verify_launch_token_fences_missing_mismatched_and_uncommitted() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "buck2-daemon-launch-fence-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _unused = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(tmp_root.clone());
+
+        let project_root = buck2_core::fs::project::ProjectRoot::new_unchecked(
+            buck2_fs::paths::abs_norm_path::AbsNormPathBuf::new(tmp_root).unwrap(),
+        );
+        let paths = InvocationPaths::new(
+            buck2_common::invocation_roots::InvocationRoots {
+                project_root,
+                cwd: buck2_core::fs::project_rel_path::ProjectRelativePath::empty().to_buf(),
+            },
+            buck2_fs::paths::file_name::FileNameBuf::try_from("v2".to_owned()).unwrap(),
+            Some(buck2_common::daemon_routing::DaemonRouting::Unshared),
+        );
+        let daemon_dir = paths.daemon_dir().unwrap();
+        std::fs::create_dir_all(&daemon_dir.path).unwrap();
+
+        let make_cmd = |daemon_id: &str| {
+            let mut cmd =
+                super::DaemonCommand::new_in_process(DaemonStartupConfig::testing_empty());
+            cmd.daemon_id = daemon_id.to_owned();
+            cmd.verify_launch_token = true;
+            cmd
+        };
+
+        // 1. Missing `buckd.launch` -> fenced out cleanly without writing `buckd.error.log`.
+        let err = make_cmd("daemon-expected")
+            .exec(
+                <dyn LogConfigurationReloadHandle>::noop(),
+                paths.clone(),
+                false,
+                Box::new(|| {}),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("superseded"),
+            "missing token should fail as LaunchSuperseded: {err:#}"
+        );
+        assert!(!daemon_dir.buckd_error_log().exists());
+        assert!(!daemon_dir.buckd_info().exists());
+
+        // 2. Uncommitted PID-less `buckd.launch` -> fenced out cleanly.
+        buck2_client_ctx::daemon::client::write_buckd_launch_record(
+            &daemon_dir,
+            &buck2_client_ctx::daemon::client::BuckdLaunchRecord {
+                daemon_id: "daemon-expected".to_owned(),
+                launcher_pid: None,
+                launcher_start_time: None,
+                daemon_pid: None,
+                daemon_start_time: None,
+            },
+        )
+        .unwrap();
+        let err = make_cmd("daemon-expected")
+            .exec(
+                <dyn LogConfigurationReloadHandle>::noop(),
+                paths.clone(),
+                false,
+                Box::new(|| {}),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("superseded"),
+            "PID-less token should fail as LaunchSuperseded: {err:#}"
+        );
+        assert!(!daemon_dir.buckd_error_log().exists());
+
+        // 3. Committed `buckd.launch` with different daemon_id -> fenced out cleanly.
+        buck2_client_ctx::daemon::client::write_buckd_launch_record(
+            &daemon_dir,
+            &buck2_client_ctx::daemon::client::BuckdLaunchRecord {
+                daemon_id: "daemon-other".to_owned(),
+                launcher_pid: Some(std::process::id()),
+                launcher_start_time: None,
+                daemon_pid: None,
+                daemon_start_time: None,
+            },
+        )
+        .unwrap();
+        let err = make_cmd("daemon-expected")
+            .exec(
+                <dyn LogConfigurationReloadHandle>::noop(),
+                paths,
+                false,
+                Box::new(|| {}),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("superseded"),
+            "mismatched token should fail as LaunchSuperseded: {err:#}"
+        );
+        assert!(!daemon_dir.buckd_error_log().exists());
     }
 }

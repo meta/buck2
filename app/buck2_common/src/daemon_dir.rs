@@ -42,4 +42,20 @@ impl DaemonDir {
     pub fn buckd_error_log(&self) -> AbsNormPathBuf {
         self.path.join(FileName::new("buckd.error.log").unwrap())
     }
+
+    /// Path to `buckd.launch` fencing record written under `BuckdStartupLock` immediately after
+    /// spawning a Unix daemon launcher.
+    pub fn buckd_launch(&self) -> AbsNormPathBuf {
+        self.path.join(FileName::new("buckd.launch").unwrap())
+    }
+
+    /// Filename prefix for shared-tenant registration intent files written under the tenant's
+    /// `BuckdLifecycleLock` before releasing the lock to run `unstable_register_tenant`.
+    pub const BUCKD_REGISTERING_PREFIX: &'static str = "buckd.registering.";
+
+    /// Path to a per-attempt shared-tenant registration intent file inside `daemon_dir`.
+    pub fn buckd_registering(&self, token: &str) -> buck2_error::Result<AbsNormPathBuf> {
+        let name = format!("{}{token}", Self::BUCKD_REGISTERING_PREFIX);
+        Ok(self.path.join(FileName::new(&name)?))
+    }
 }

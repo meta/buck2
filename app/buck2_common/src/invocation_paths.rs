@@ -114,6 +114,12 @@ impl TenantPaths {
         Ok(TenantDiskLock::wait_for(self, timeout).await?.map(drop))
     }
 
+    /// Perform a single non-blocking check for whether this tenant's disk state is currently
+    /// unowned, without wrapping directory creation or file open inside a timeout.
+    pub async fn try_check_disk_unowned(&self) -> buck2_error::Result<bool> {
+        Ok(TenantDiskLock::try_acquire(self).await?.is_some())
+    }
+
     /// The daemon directory used by clients without shared daemon routing.
     pub fn unshared_daemon_dir(&self) -> buck2_error::Result<DaemonDir> {
         let paths = self.unshared_invocation_paths();

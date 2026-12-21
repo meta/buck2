@@ -44,7 +44,10 @@ use fbinit::FacebookInit;
 
 use crate::client_ctx::ClientCommandContext;
 use crate::daemon::client::BuckdLifecycleLock;
+#[cfg(unix)]
+use crate::daemon::client::BuckdStartupLock;
 use crate::daemon::client::connect::BuckdProcessInfo;
+use crate::daemon::client::connect::has_active_launch_record;
 use crate::events_ctx::EventsCtx;
 use crate::startup_deadline::StartupDeadline;
 
@@ -316,34 +319,58 @@ async fn prune_exited_unidaemon_namespace(
     else {
         return Ok(());
     };
-    // Starters hold the lifecycle lock, so asking again under it catches a daemon started since.
+    // Acquire `BuckdStartupLock` non-blocking under `BuckdLifecycleLock` so pruning never races a
+    // detached daemon that passed `verify_launch_token` and has not yet taken
+    // `UnidaemonLifetimeLock` or published `buckd.info`.
+    #[cfg(unix)]
+    let Some(startup_lock) = BuckdStartupLock::try_lock(dir.clone()).await? else {
+        return Ok(());
+    };
+    // Starters hold the lifecycle and startup locks, so asking again under both catches a daemon
+    // started or queued since.
     if unidaemon_namespace_may_be_live(paths, key, &dir).await? {
         return Ok(());
     }
     set_aside_namespace_state(paths, key)?;
-    remove_unidaemon_namespace_dir(&lifecycle).await
+    #[cfg(unix)]
+    {
+        lifecycle
+            .remove_namespace_dir_with_startup_lock(&startup_lock)
+            .await
+    }
+    #[cfg(not(unix))]
+    {
+        remove_unidaemon_namespace_dir(&lifecycle).await
+    }
 }
 
 /// Removes the namespace daemon directory that `lifecycle` locks, and the namespace with it when
 /// nothing else is left there. The caller has established that no daemon of the namespace is
-/// running, or is that daemon on its way out.
+/// running, or is that daemon on its way out. Best-effort with respect to `BuckdStartupLock`:
+/// if another launcher or daemon currently holds the startup lock, this yields immediately
+/// without blocking the async runtime while holding `lifecycle`.
 pub async fn remove_unidaemon_namespace_dir(
     lifecycle: &BuckdLifecycleLock,
 ) -> buck2_error::Result<()> {
-    lifecycle.clean_daemon_dir(false)?;
-    let dir = lifecycle.daemon_dir();
-    tokio::fs::remove_dir_all(&dir.path).await?;
-    let _ignored = tokio::fs::remove_dir(
-        dir.path
-            .parent()
-            .internal_error("Namespace has no parent")?,
-    )
-    .await;
-    Ok(())
+    #[cfg(unix)]
+    {
+        let Some(startup_lock) = BuckdStartupLock::try_lock(lifecycle.daemon_dir().clone()).await?
+        else {
+            return Ok(());
+        };
+        lifecycle
+            .remove_namespace_dir_with_startup_lock(&startup_lock)
+            .await
+    }
+    #[cfg(not(unix))]
+    {
+        lifecycle.remove_namespace_dir_without_startup_lock().await
+    }
 }
 
-/// Whether a daemon may still run in the namespace: one holds its lifetime lock, or its record
-/// names a process that may be running, as it does for a daemon of a release without the lock.
+/// Whether a daemon may still run in the namespace: one holds its lifetime lock, has a live
+/// committed `buckd.launch` record, or its `buckd.info` record names a process that may be
+/// running, as it does for a daemon of a release without the lock.
 async fn unidaemon_namespace_may_be_live(
     paths: &InvocationPaths,
     key: &DaemonCompatibilityKey,
@@ -354,8 +381,178 @@ async fn unidaemon_namespace_may_be_live(
     }
     match BuckdProcessInfo::load_if_exists(dir) {
         Ok(Some(info)) => info.may_be_running(),
-        Ok(None) => Ok(false),
+        Ok(None) => has_active_launch_record(dir),
         // A record that cannot be read is no evidence that its daemon is gone.
         Err(_) => Ok(true),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use buck2_common::daemon_compatibility::DaemonCompatibilityKey;
+    use buck2_common::invocation_roots::InvocationRoots;
+    use buck2_fs::paths::file_name::FileNameBuf;
+    use buck2_wrapper_common::kill::process_start_time;
+    use buck2_wrapper_common::pid::Pid;
+
+    use super::*;
+    use crate::daemon::client::BuckdLaunchRecord;
+    use crate::daemon::client::write_buckd_launch_record;
+
+    fn test_paths(root: &std::path::Path) -> InvocationPaths {
+        let project_root = buck2_core::fs::project::ProjectRoot::new_unchecked(
+            AbsNormPathBuf::new(root.to_owned()).unwrap(),
+        );
+        InvocationPaths::new(
+            InvocationRoots {
+                project_root,
+                cwd: buck2_core::fs::project_rel_path::ProjectRelativePath::empty().to_buf(),
+            },
+            FileNameBuf::try_from("v2".to_owned()).unwrap(),
+            Some(buck2_common::daemon_routing::DaemonRouting::Shared),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_prune_skips_namespace_with_startup_lock_or_active_launch_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(tmp.path());
+        let key = DaemonCompatibilityKey::new("v1", None, "cfg", false);
+        let dir = paths.unidaemon_dir(&key).unwrap();
+        std::fs::create_dir_all(&dir.path).unwrap();
+
+        // 1. Holding `BuckdStartupLock` prevents pruning even when no `UnidaemonLifetimeLock`
+        // or `buckd.info` exists yet.
+        let startup_lock = BuckdStartupLock::lock_blocking(&dir).unwrap();
+        prune_exited_unidaemon_namespace(&paths, &key)
+            .await
+            .unwrap();
+        assert!(
+            dir.path.is_dir(),
+            "prune must not remove a namespace while BuckdStartupLock is held"
+        );
+        drop(startup_lock);
+
+        // 2. An active committed `buckd.launch` also prevents pruning.
+        write_buckd_launch_record(
+            &dir,
+            &BuckdLaunchRecord {
+                daemon_id: "unidaemon-starting".to_owned(),
+                launcher_pid: Some(std::process::id()),
+                launcher_start_time: process_start_time(Pid::from_u32(std::process::id()).ok()),
+                daemon_pid: None,
+                daemon_start_time: None,
+            },
+        )
+        .unwrap();
+        prune_exited_unidaemon_namespace(&paths, &key)
+            .await
+            .unwrap();
+        assert!(
+            dir.path.is_dir(),
+            "prune must not remove a namespace while a committed launcher is live"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_unidaemon_namespace_dir_keeps_locks_held_across_future_cancellation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = test_paths(tmp.path());
+        let key = DaemonCompatibilityKey::new("v1", None, "cfg-cancel", false);
+        let dir = paths.unidaemon_dir(&key).unwrap();
+        std::fs::create_dir_all(&dir.path).unwrap();
+        std::fs::write(dir.path.as_path().join("entry_0"), b"payload").unwrap();
+
+        let lifecycle = BuckdLifecycleLock::lock_with_timeout(
+            dir.clone(),
+            StartupDeadline::duration_from_now(std::time::Duration::from_secs(5)).unwrap(),
+        )
+        .await
+        .unwrap();
+        let startup = BuckdStartupLock::try_lock(dir.clone())
+            .await
+            .unwrap()
+            .expect("uncontended startup lock");
+
+        // Synchronize deterministically right INSIDE the single `spawn_blocking` closure after
+        // `revoke_buckd_launch_record` and BEFORE `remove_dir_all` completes, AND receive a
+        // completion signal strictly AFTER both `_lifecycle_guard` and `_startup_guard` drop.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (unlocked_tx, unlocked_rx) = std::sync::mpsc::channel::<()>();
+        let handle = tokio::spawn(async move {
+            {
+                let fut = lifecycle.remove_namespace_dir_with_startup_lock_inner(
+                    &startup,
+                    move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                    },
+                    move || {
+                        let _ = unlocked_tx.send(());
+                    },
+                );
+                tokio::pin!(fut);
+                // Poll once to schedule the `spawn_blocking` task, wait until the blocking thread
+                // is deterministically paused mid-delete, then drop `fut` at the end of this block
+                // and drop both outer `lifecycle` and `startup` guard handles.
+                let waker = futures::task::noop_waker();
+                let mut cx = std::task::Context::from_waker(&waker);
+                assert!(
+                    fut.as_mut().poll(&mut cx).is_pending(),
+                    "blocking removal must remain pending while paused inside mid-delete hook"
+                );
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("blocking removal closure must enter mid-delete hook");
+            }
+            drop(lifecycle);
+            drop(startup);
+        });
+        handle.await.unwrap();
+
+        // While the blocking closure is paused mid-delete — AFTER the outer future and both outer
+        // guard handles were dropped — BOTH `BuckdLifecycleLock` AND `BuckdStartupLock` MUST remain
+        // exclusively locked (`WouldBlock`).
+        assert!(
+            BuckdLifecycleLock::try_lock(dir.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "BuckdLifecycleLock must stay held during mid-deletion after future cancellation"
+        );
+        assert!(
+            BuckdStartupLock::try_lock(dir.clone())
+                .await
+                .unwrap()
+                .is_none(),
+            "BuckdStartupLock must stay held during mid-deletion after future cancellation"
+        );
+        assert!(
+            dir.path.exists(),
+            "namespace dir must still exist while blocked mid-delete"
+        );
+
+        // Unblock the single blocking closure, wait for explicit post-unlock completion, and verify
+        // BOTH locks can be reacquired cleanly and the directory is gone.
+        release_tx.send(()).unwrap();
+        unlocked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("single-closure namespace removal must complete and drop both locks");
+        assert!(!dir.path.exists(), "namespace dir must be removed");
+        assert!(
+            BuckdLifecycleLock::try_lock(dir.clone())
+                .await
+                .unwrap()
+                .is_some(),
+            "BuckdLifecycleLock must be released once blocking removal completes"
+        );
+        assert!(
+            BuckdStartupLock::try_lock(dir.clone())
+                .await
+                .unwrap()
+                .is_some(),
+            "BuckdStartupLock must be released once blocking removal completes"
+        );
     }
 }

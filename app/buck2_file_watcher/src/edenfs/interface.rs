@@ -631,6 +631,10 @@ impl EdenFsFileWatcher {
         Ok(ProcessChangeStatus::Processed)
     }
 
+    fn verify_sapling_exit(&self, to: Option<&str>) -> bool {
+        self.dice_clear_on_mergebase_change && to.is_some()
+    }
+
     async fn process_sapling_status(
         &self,
         tracker: &mut FileChangeTracker,
@@ -640,9 +644,15 @@ impl EdenFsFileWatcher {
         processed_changes: &mut BuckMutSet<EdenFsEvent>,
     ) -> buck2_error::Result<ProcessChangeStatus> {
         // limit results to MAX_SAPLING_STATUS_CHANGES
-        match get_status(&self.eden_root, &from, to, MAX_SAPLING_STATUS_CHANGES)
-            .await
-            .buck_error_context("Failed to get Sapling status.")?
+        match get_status(
+            &self.eden_root,
+            from,
+            to,
+            MAX_SAPLING_STATUS_CHANGES,
+            self.verify_sapling_exit(to),
+        )
+        .await
+        .buck_error_context("Failed to get Sapling status.")?
         {
             SaplingGetStatusResult::TooManyChanges => Ok(ProcessChangeStatus::LargeOrUnknown),
             SaplingGetStatusResult::Normal(status) => {
@@ -699,9 +709,15 @@ impl EdenFsFileWatcher {
         processed_changes: &mut BuckMutSet<EdenFsEvent>,
     ) -> buck2_error::Result<ProcessChangeStatus> {
         // limit results to MAX_SAPLING_STATUS_CHANGES
-        match get_dir_diff(&self.eden_root, &from, to, MAX_SAPLING_STATUS_CHANGES)
-            .await
-            .buck_error_context("Failed to get Sapling debugdiffdirs.")?
+        match get_dir_diff(
+            &self.eden_root,
+            from,
+            to,
+            MAX_SAPLING_STATUS_CHANGES,
+            self.verify_sapling_exit(to),
+        )
+        .await
+        .buck_error_context("Failed to get Sapling debugdiffdirs.")?
         {
             SaplingGetStatusResult::TooManyChanges => Ok(ProcessChangeStatus::LargeOrUnknown),
             SaplingGetStatusResult::Normal(status) => {

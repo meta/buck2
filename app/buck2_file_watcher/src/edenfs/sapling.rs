@@ -8,6 +8,8 @@
  * above-listed licenses.
  */
 
+mod status_diagnostics;
+
 use std::env;
 use std::io;
 use std::path::Path;
@@ -254,55 +256,63 @@ fn parse_log_output(output: Vec<u8>) -> buck2_error::Result<Option<MergebaseDeta
     }))
 }
 
-// Get status between two revisions. If second is None, then it is the working copy.
-// Limit the number of results to limit_results. If the number of results is greater than
-// limit_results, then return true (and empty vec) to indicate that there are more results.
-pub(crate) async fn get_status<D: AsRef<Path>, F: AsRef<str>, S: AsRef<str>>(
-    current_dir: D,
-    first: F,
-    second: Option<S>,
+// `None` for the second revision compares against the working copy.
+pub(crate) async fn get_status(
+    current_dir: &Path,
+    first: &str,
+    second: Option<&str>,
     limit_results: usize,
+    verify_exit: bool,
 ) -> buck2_error::Result<SaplingGetStatusResult> {
-    let mut args = vec!["--traceback", "-mardu", "--rev", first.as_ref()];
-    if let Some(ref second) = second {
-        args.push("--rev");
-        args.push(second.as_ref());
+    let mut args = vec!["--traceback", "-mardu", "--rev", first];
+    if let Some(second) = second {
+        args.extend(["--rev", second]);
     }
 
-    run_status_command(current_dir, "status", &args, limit_results).await
+    run_status_command(current_dir, "status", &args, limit_results, verify_exit).await
 }
 
-// Get directory differences between two revisions. If second is None, then it is the working copy.
-// Limit the number of results to limit_results. If the number of results is greater than
-// limit_results return TooManyResults.
-pub(crate) async fn get_dir_diff<D: AsRef<Path>, F: AsRef<str>, S: AsRef<str>>(
-    current_dir: D,
-    first: F,
-    second: Option<S>,
+pub(crate) async fn get_dir_diff(
+    current_dir: &Path,
+    first: &str,
+    second: Option<&str>,
     limit_results: usize,
+    verify_exit: bool,
 ) -> buck2_error::Result<SaplingGetStatusResult> {
-    let mut args = vec!["--rev", first.as_ref()];
-    if let Some(ref second) = second {
-        args.push("--rev");
-        args.push(second.as_ref());
+    let mut args = vec!["--rev", first];
+    if let Some(second) = second {
+        args.extend(["--rev", second]);
     }
 
-    run_status_command(current_dir, "debugdiffdirs", &args, limit_results).await
+    run_status_command(
+        current_dir,
+        "debugdiffdirs",
+        &args,
+        limit_results,
+        verify_exit,
+    )
+    .await
 }
 
 /// Runs a Sapling subcommand that emits status lines, and parses them.
-async fn run_status_command<D: AsRef<Path>>(
-    current_dir: D,
+async fn run_status_command(
+    current_dir: &Path,
     subcommand: &'static str,
     args: &[&str],
     limit_results: usize,
+    verify_exit: bool,
 ) -> buck2_error::Result<SaplingGetStatusResult> {
-    let mut output = async_background_command(get_sapling_exe_path())
+    let mut command = async_background_command(get_sapling_exe_path());
+    command
         .current_dir(current_dir)
         .env("HGPLAIN", "1")
         .arg(subcommand)
         .args(args)
-        .stdout(Stdio::piped())
+        .stdout(Stdio::piped());
+    if verify_exit {
+        command.stderr(Stdio::piped()).kill_on_drop(true);
+    }
+    let mut output = command
         .spawn()
         .map_err(|error| SaplingError::CommandFailed { subcommand, error })?;
 
@@ -310,8 +320,18 @@ async fn run_status_command<D: AsRef<Path>>(
         .stdout
         .take()
         .ok_or(SaplingError::MissingStdout { subcommand })?;
-    let reader = BufReader::new(stdout);
+    let statuses = read_status_lines(BufReader::new(stdout), limit_results);
+    if verify_exit {
+        status_diagnostics::collect(&mut output, subcommand, statuses).await
+    } else {
+        statuses.await
+    }
+}
 
+async fn read_status_lines(
+    reader: impl tokio::io::AsyncBufRead + Unpin,
+    limit_results: usize,
+) -> buck2_error::Result<SaplingGetStatusResult> {
     let mut status = vec![];
     let mut lines = reader.lines();
     while let Some(line) = lines.next_line().await? {

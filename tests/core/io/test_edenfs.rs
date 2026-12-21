@@ -10,6 +10,8 @@
 
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use buck2_e2e::prelude::*;
@@ -42,6 +44,8 @@ use common_io::file_watcher_symlink_tests::run_replace_file_with_symlink_test;
 use common_io::file_watcher_tests::FileSystemType;
 use common_io::file_watcher_tests::setup_file_watcher_test;
 use common_io::file_watcher_tests::verify_results;
+#[cfg(unix)]
+use common_io::utils::get_files;
 use regex::Regex;
 
 /// Opens `path` to append, creating it if needed, as Python's `open(path, "a")`.
@@ -318,6 +322,105 @@ async fn test_edenfs_checkout_dir_changes(buck: &Buck) -> anyhow::Result<()> {
     ];
     assert!(!is_fresh_instance);
     verify_results(&results, &required);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[buck_test(setup_eden = true)]
+async fn test_edenfs_incomplete_status(buck: &mut Buck) -> anyhow::Result<()> {
+    check_incomplete_commit_diff(buck, "status").await
+}
+
+#[cfg(unix)]
+#[buck_test(setup_eden = true)]
+async fn test_edenfs_incomplete_debugdiffdirs(buck: &mut Buck) -> anyhow::Result<()> {
+    check_incomplete_commit_diff(buck, "debugdiffdirs").await
+}
+
+#[cfg(unix)]
+async fn check_incomplete_commit_diff(buck: &mut Buck, subcommand: &str) -> anyhow::Result<()> {
+    let cwd = buck.cwd().to_owned();
+    let shim = cwd.with_extension("sapling-shim");
+    let fail = shim.with_extension("fail");
+    let invoked = shim.with_extension("invoked");
+    tokio::fs::write(
+        &shim,
+        r#"#!/bin/sh
+if [ -f "${0%.*}.fail" ] && [ "$(cat "${0%.*}.fail")" = "$1" ]; then
+    printf '%s\n' "$1" > "${0%.*}.invoked"
+    case "$1" in
+        status) printf 'A files/def\n' ;;
+        debugdiffdirs) printf 'M files\n' ;;
+    esac
+    echo 'abort: repository fixture not found!' >&2
+    exit 17
+fi
+exec sl "$@"
+"#,
+    )
+    .await?;
+    tokio::fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).await?;
+    buck.set_daemon_routing(false)?;
+    buck.set_env("EDEN_HG_BINARY", &shim);
+    setup_file_watcher_test(buck).await?;
+    let base = output(&["sl", "whereami"], &cwd).await?;
+    create_and_commit(&cwd, "files/def").await?;
+    let head = create_and_commit(&cwd, "files/new_dir/entry").await?;
+    run_checked(&["sl", "bookmark", "--force", "--rev", &base, "main"], &cwd).await?;
+    run_checked(&["sl", "goto", &base], &cwd).await?;
+    buck.kill().await?;
+    let base_files = get_files(buck).await?;
+    assert_eq!(base_files, ["files/abc", "files/d/empty"]);
+
+    run_checked(&["sl", "goto", &head], &cwd).await?;
+    let head_files = get_files(buck).await?;
+    let fresh = filter_events(
+        buck,
+        &[
+            "Event",
+            "data",
+            "SpanEnd",
+            "data",
+            "FileWatcher",
+            "stats",
+            "fresh_instance",
+        ],
+    )
+    .await?;
+    assert_eq!(
+        fresh.first().and_then(|value| value.as_bool()),
+        Some(false),
+        "main is pinned to the common ancestor"
+    );
+    assert_eq!(
+        head_files,
+        [
+            "files/abc",
+            "files/d/empty",
+            "files/def",
+            "files/new_dir/entry"
+        ]
+    );
+
+    run_checked(&["sl", "goto", &base], &cwd).await?;
+    assert_eq!(get_files(buck).await?, base_files);
+    tokio::fs::write(&fail, subcommand).await?;
+    run_checked(&["sl", "goto", &head], &cwd).await?;
+    let result = buck.targets(&["root//:"]).await;
+    assert_eq!(
+        tokio::fs::read_to_string(&invoked).await?.trim(),
+        subcommand
+    );
+    result
+        .expect_failure()
+        .assert_stderr_matches("abort: repository fixture not found!");
+
+    tokio::fs::remove_file(&fail).await?;
+    let retried_files = get_files(buck).await?;
+    buck.kill().await?;
+    let cold_files = get_files(buck).await?;
+    assert_eq!(retried_files, cold_files);
+    assert_eq!(retried_files, head_files);
     Ok(())
 }
 

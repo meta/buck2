@@ -1,8 +1,13 @@
 load("@fbcode_macros//build_defs:native_rules.bzl", "alias", "buck_filegroup")
 load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
 load("@fbsource//tools/build_defs:rust_unittest.bzl", "rust_unittest")
+load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("@fbsource//tools/target_determinator/macros:fbcode_ci_helpers.bzl", "fbcode_ci")
 
 oncall("build_infra")
+
+# @oss-disable[end= ]: _is_oss = False
+_is_oss = True # @oss-enable
 
 # Constraint controlling the "pagable" Cargo feature of the starlark crate.
 # When enabled, pagable serialization/deserialization support for starlark values is enabled.
@@ -101,6 +106,9 @@ rust_library(
     }),
     rustc_flags = [
         "--cfg=rust_nightly",
+        # Lets the bytecode interpreter's dispatch jump be duplicated into every
+        # instruction handler; `tests/dispatch_form.rs` checks the result.
+        "-Cllvm-args=-tail-dup-pred-size=256",
     ] + select({
         ":pagable[enabled]": ["--cfg=starlark_require_heap_names"],
         "DEFAULT": [],
@@ -162,6 +170,26 @@ rust_library(
         "//buck2/starlark-rust/starlark_syntax:starlark_syntax",
     ],
 )
+
+# The dispatch check needs the internal toolchain and build modes.
+# buildifier: disable=no-effect
+rust_unittest(
+    name = "dispatch_form",
+    srcs = ["tests/dispatch_form.rs"],
+    autocargo = {"ignore_rule": True},
+    compile_env = select({
+        "DEFAULT": {},
+        "ovr_config//build_mode/constraints:lto[fat]": {"STARLARK_LTO_BUILD": "1"},
+        "ovr_config//build_mode/constraints:lto[monolithic]": {"STARLARK_LTO_BUILD": "1"},
+        "ovr_config//build_mode/constraints:lto[thin]": {"STARLARK_LTO_BUILD": "1"},
+    }),
+    crate_root = "tests/dispatch_form.rs",
+    labels = ci.labels(fbcode_ci.use_opt_instead_of_dev()),
+    deps = [
+        "fbsource//third-party/rust:object",
+        ":starlark",
+    ],
+) if not _is_oss else None
 
 # Cargo discovers `tests/miri.rs` on its own; starlark-rust's GitHub CI runs it with
 # `cargo miri test --test miri`.

@@ -20,9 +20,11 @@
 use crate::eval::bc::compiler::expr::write_n_exprs;
 use crate::eval::bc::compiler::if_compiler::write_if_then;
 use crate::eval::bc::compiler::stmt::write_for;
+use crate::eval::bc::compiler::stmt::write_for_with_over;
 use crate::eval::bc::instr_impl::InstrComprDictInsert;
 use crate::eval::bc::instr_impl::InstrComprListAppend;
 use crate::eval::bc::instr_impl::InstrDictNew;
+use crate::eval::bc::instr_impl::InstrDictNewSized;
 use crate::eval::bc::instr_impl::InstrListNew;
 use crate::eval::bc::stack_ptr::BcSlotOut;
 use crate::eval::bc::writer::BcWriter;
@@ -85,16 +87,31 @@ impl<'f> ComprCompiled<'f> {
                 }
                 ComprCompiled::Dict(k_v, clauses) => {
                     let (k, v) = &**k_v;
-                    bc.write_instr::<InstrDictNew>(span, temp.to_out());
-                    let (first, rem) = clauses.split_last();
-                    first.write_bc(bc, rem, |bc| {
+                    let insert = |bc: &mut BcWriter<'f>| {
                         write_n_exprs([k, v], bc, |[k_slot, v_slot], bc| {
                             bc.write_instr::<InstrComprDictInsert>(
                                 k.span,
                                 (temp.to_in(), k_slot, v_slot),
                             );
                         });
-                    });
+                    };
+                    let (first, rem) = clauses.split_last();
+                    if rem.is_empty() && first.ifs.is_empty() {
+                        // One entry at most per item iterated over.
+                        write_for_with_over(
+                            &first.over,
+                            &first.var,
+                            first.over.span,
+                            bc,
+                            |over, bc| {
+                                bc.write_instr::<InstrDictNewSized>(span, (over, temp.to_out()))
+                            },
+                            insert,
+                        );
+                    } else {
+                        bc.write_instr::<InstrDictNew>(span, temp.to_out());
+                        first.write_bc(bc, rem, insert);
+                    }
                 }
             };
             bc.write_mov(span, temp.to_in(), target);

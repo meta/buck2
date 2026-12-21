@@ -45,9 +45,23 @@ pub(crate) fn write_for<'f>(
     bc: &mut BcWriter<'f>,
     body: impl FnOnce(&mut BcWriter<'f>),
 ) {
+    write_for_with_over(over, var, span, bc, |_, _| {}, body)
+}
+
+/// A `for` loop. `before_loop` writes what runs once `over` is evaluated, in the slot it is
+/// given, and before the iteration starts.
+pub(crate) fn write_for_with_over<'f>(
+    over: &IrSpanned<'f, ExprCompiled<'f>>,
+    var: &IrSpanned<'f, AssignCompiledValue<'f>>,
+    span: FrameSpan<'f>,
+    bc: &mut BcWriter<'f>,
+    before_loop: impl FnOnce(BcSlotIn, &mut BcWriter<'f>),
+    body: impl FnOnce(&mut BcWriter<'f>),
+) {
     let definitely_assigned = bc.save_definitely_assigned();
 
     over.write_bc_cb(bc, |over, bc| {
+        before_loop(over, bc);
         if let Some(var) = var.as_local_non_captured() {
             // Typical case: `for x in ...: ...`,
             // compile loop assignment directly to a local variable.

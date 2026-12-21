@@ -715,6 +715,12 @@ pub trait StarlarkType<'v>:
     }
 
     /// Returns the size hint for the iterator.
+    ///
+    /// This is also called, with index 0, on a value that is about to be iterated, before
+    /// [`iterate`](Self::iterate) is called on it. The hint is then for an iteration of the
+    /// value as it is at that moment: a value that changes before it is iterated yields a
+    /// different number of items. A value whose iterator is another value answers for that
+    /// iterator.
     unsafe fn iter_size_hint(_this: Self::Get, _index: usize) -> (usize, Option<usize>) {
         (0, None)
     }

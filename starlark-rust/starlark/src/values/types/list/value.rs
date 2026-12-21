@@ -320,8 +320,10 @@ impl<'v> ListLike<'v> for ListData<'v> {
         self.content.get().to_value()
     }
 
-    unsafe fn iter_size_hint(&self, _index: usize) -> (usize, Option<usize>) {
-        panic!("Iteration is performed on Array")
+    unsafe fn iter_size_hint(&self, index: usize) -> (usize, Option<usize>) {
+        // Iteration is performed on `Array`, so this is asked of a list before it is iterated.
+        let rem = self.len().saturating_sub(index);
+        (rem, Some(rem))
     }
 
     unsafe fn iter_next(&self, _index: usize) -> Option<Value<'v>> {

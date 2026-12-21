@@ -78,6 +78,7 @@ use crate::values::any_complex::StarlarkAnyComplex;
 use crate::values::dict::Dict;
 use crate::values::int::pointer_i32::PointerI32;
 use crate::values::layout::value_not_special::ValueNotSpecial;
+use crate::values::range::Range;
 use crate::values::string::dot_format::format_one;
 use crate::values::string::interpolation::percent_s_one;
 use crate::values::types::any_array::AnyArray;
@@ -919,12 +920,14 @@ pub(crate) struct InstrDictConstKeysImpl;
 pub(crate) struct InstrDictNPopImpl;
 pub(crate) struct InstrListNewImpl;
 pub(crate) struct InstrDictNewImpl;
+pub(crate) struct InstrDictNewSizedImpl;
 
 pub(crate) type InstrTupleNPop = InstrNoFlow<InstrTupleNPopImpl>;
 pub(crate) type InstrListNew = InstrNoFlow<InstrListNewImpl>;
 pub(crate) type InstrListNPop = InstrNoFlow<InstrListNPopImpl>;
 pub(crate) type InstrListOfConsts = InstrNoFlow<InstrListOfConstsImpl>;
 pub(crate) type InstrDictNew = InstrNoFlow<InstrDictNewImpl>;
+pub(crate) type InstrDictNewSized = InstrNoFlow<InstrDictNewSizedImpl>;
 pub(crate) type InstrDictOfConsts = InstrNoFlow<InstrDictOfConstsImpl>;
 pub(crate) type InstrDictConstKeys = InstrNoFlow<InstrDictConstKeysImpl>;
 pub(crate) type InstrDictNPop = InstrNoFlow<InstrDictNPopImpl>;
@@ -1081,6 +1084,39 @@ impl<'v> InstrNoFlowImpl<'v> for InstrDictNewImpl {
         target: &BcSlotOut,
     ) -> crate::Result<()> {
         let dict = eval.heap().alloc(Dict::default());
+        frame.set_bc_slot(*target, dict.to_value());
+        Ok(())
+    }
+}
+
+/// The room to give a dict that gets one entry at most per item of `over`: how many items
+/// `over` says iterating it yields, or none if it does not say.
+fn iterated_capacity<'v>(over: Value<'v>) -> usize {
+    // A range holds no items, so a long one says nothing about the memory in use: past
+    // this length the dict grows as it is filled.
+    const MAX_RANGE_PREALLOC: usize = 1024;
+    match over.get_ref().iter_size_hint(0) {
+        (_, Some(items)) if items <= MAX_RANGE_PREALLOC || !over.has_representation::<Range>() => {
+            items
+        }
+        _ => 0,
+    }
+}
+
+/// An empty dict, with the room [`iterated_capacity`] gives for the value about to be
+/// iterated over.
+impl<'v> InstrNoFlowImpl<'v> for InstrDictNewSizedImpl {
+    type Arg = (BcSlotIn, BcSlotOut);
+
+    #[inline(always)]
+    fn run_with_args(
+        eval: &mut Evaluator<'v, '_, '_>,
+        frame: BcFramePtr<'v>,
+        _: BcPtrAddr,
+        (over, target): &(BcSlotIn, BcSlotOut),
+    ) -> crate::Result<()> {
+        let room = iterated_capacity(frame.get_bc_slot(*over));
+        let dict = eval.heap().alloc(Dict::new(SmallMap::with_capacity(room)));
         frame.set_bc_slot(*target, dict.to_value());
         Ok(())
     }

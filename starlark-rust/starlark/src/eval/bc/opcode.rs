@@ -89,6 +89,7 @@ pub(crate) enum BcOpcode {
     ListNPop,
     ListOfConsts,
     DictNew,
+    DictNewSized,
     DictNPop,
     DictOfConsts,
     DictConstKeys,

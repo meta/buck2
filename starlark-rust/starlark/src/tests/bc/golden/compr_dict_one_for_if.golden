@@ -1,0 +1,23 @@
+# @generated
+# To regenerate, run:
+# ```
+# STARLARK_RUST_REGENERATE_GOLDEN_TESTS=1 cargo test -p starlark --lib
+# ```
+
+def test(y): return {x: 1 for x in y if x}
+
+# Bytecode:
+
+Max stack size: 4
+Instructions:
+        # instrs.star.bzl:1:14-43
+     0: DictNew ->&3
+     8: Iter &y 0 ->&4 ->&x 136
+  >   32: IfBr &x 72
+      48: Continue &4 0 ->&x 32 136
+  >   72: Const 1 ->&5
+      96: ComprDictInsert &3 &x &5
+     112: Continue &4 0 ->&x 32 136
+  >136: Mov &3 ->&2
+   152: Return &2
+   160: End

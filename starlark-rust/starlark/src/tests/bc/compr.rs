@@ -53,3 +53,27 @@ fn test_if_true_clause_on_freeze() {
         "def test(y): return [x for x in y if C]\nC = False\nC = True",
     );
 }
+
+#[test]
+fn test_dict_one_for() {
+    bc_golden_test(
+        "compr_dict_one_for",
+        "def test(y): return {x: 1 for x in y}",
+    );
+}
+
+#[test]
+fn test_dict_one_for_if() {
+    bc_golden_test(
+        "compr_dict_one_for_if",
+        "def test(y): return {x: 1 for x in y if x}",
+    );
+}
+
+#[test]
+fn test_dict_two_fors() {
+    bc_golden_test(
+        "compr_dict_two_fors",
+        "def test(y): return {x: 1 for z in y for x in z}",
+    );
+}

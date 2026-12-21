@@ -68,6 +68,7 @@ Opcode,Count,Count / Total
 "TupleNPop",0,"0.000"
 "ListNPop",0,"0.000"
 "DictNew",0,"0.000"
+"DictNewSized",0,"0.000"
 "DictNPop",0,"0.000"
 "DictOfConsts",0,"0.000"
 "DictConstKeys",0,"0.000"

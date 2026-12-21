@@ -627,7 +627,7 @@ impl IoProvider for EdenIoProvider {
     }
 
     async fn eden_version(&self) -> buck2_error::Result<Option<String>> {
-        Ok(self.manager.get_eden_version().await?)
+        self.manager.get_eden_version_for_report().await
     }
 
     async fn verify_eden_identity(&self) -> buck2_error::Result<()> {

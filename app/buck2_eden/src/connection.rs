@@ -108,6 +108,10 @@ impl EdenDaemonIdentity {
     }
 }
 
+/// How long a command waits for the Eden version it reports. The query answers in
+/// milliseconds unless Eden is overloaded.
+const VERSION_REPORT_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Allocative)]
 pub struct EdenConnectionManager {
     connector: EdenConnector,
@@ -311,6 +315,28 @@ impl EdenConnectionManager {
         }
 
         Ok(join_version(&values))
+    }
+
+    /// The Eden version for a command to report. Eden refuses requests while it is overloaded,
+    /// and a reported value must not fail or hold up a command: when the query fails or takes
+    /// too long, there is no version to report.
+    pub async fn get_eden_version_for_report(&self) -> buck2_error::Result<Option<String>> {
+        let queried = tokio::time::timeout(VERSION_REPORT_TIMEOUT, self.get_eden_version())
+            .await
+            .unwrap_or_else(|_| {
+                Err(buck2_error!(
+                    buck2_error::ErrorTag::IoEdenVersionError,
+                    "Eden did not report its version within {}s",
+                    VERSION_REPORT_TIMEOUT.as_secs()
+                ))
+            });
+        match queried {
+            Ok(version) => Ok(version),
+            Err(e) => {
+                soft_error!("eden_version_query_failed", e);
+                Ok(None)
+            }
+        }
     }
 
     pub async fn with_eden<F, Fut, T, E>(&self, f: F) -> Result<T, ConnectAndRequestError<E>>
@@ -649,5 +675,50 @@ mod tests {
             identity(100, Some(1000)).is_same_daemon(&identity(100, None)),
             "Without a start time on one side, matching pids should match"
         );
+    }
+
+    /// A manager whose Eden socket nothing listens on, so every request to Eden fails.
+    fn manager_without_eden(fb: FacebookInit) -> EdenConnectionManager {
+        let nowhere = AbsPathBuf::new(std::env::temp_dir().join("buck2_eden_test_no_socket"))
+            .expect("the temp dir should be absolute");
+        let no_client = buck2_error!(
+            buck2_error::ErrorTag::IoEdenConnectionError,
+            "this test has no Eden"
+        );
+        EdenConnectionManager {
+            connector: EdenConnector {
+                fb,
+                mount: Arc::new(EdenMountPoint(nowhere.clone())),
+                socket: nowhere,
+            },
+            connection: Mutex::new(EdenConnection {
+                epoch: 0,
+                client: futures::future::ready(Err(no_client)).boxed().shared(),
+            }),
+            semaphore: Semaphore::new(1),
+            project_root: ForwardRelativePath::empty().to_buf(),
+            identity: Mutex::new(None),
+        }
+    }
+
+    #[fbinit::test]
+    fn test_failed_version_query_reports_no_version(fb: FacebookInit) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("the runtime should build");
+        runtime.block_on(async {
+            let manager = manager_without_eden(fb);
+            assert!(
+                manager.get_eden_version().await.is_err(),
+                "The query itself should fail without an Eden to ask"
+            );
+            assert_eq!(
+                None,
+                manager.get_eden_version_for_report().await.unwrap(),
+                "A failed query should leave no version to report"
+            );
+        });
     }
 }

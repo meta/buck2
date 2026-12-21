@@ -362,7 +362,9 @@ def build_package(
         anon_targets_allowed = False,
     )
 
-    symabis = _symabis(actions, go_toolchain, go_version, params.pkg_import_path, params.main, s_files, go_list.h_files, params.assembler_flags)
+    symabis = _symabis(
+        actions, go_toolchain, go_version, params.pkg_import_path, params.main, params.standard, s_files, go_list.h_files, params.assembler_flags
+    )
 
     embedcfg = _embedcfg(actions, go_toolchain, params.pkg_import_path, params.package_root, params.embed_srcs, go_list.embed_patterns)
 
@@ -427,6 +429,7 @@ def build_package(
             go_version,
             params.pkg_import_path,
             params.main,
+            params.standard,
             s_files,
             go_list.h_files,
             asmhdr,
@@ -549,6 +552,7 @@ def _symabis(
     go_version: GoVersion,
     pkg_import_path: str,
     main: bool,
+    standard: bool,
     s_files: list[Artifact],
     h_files: list[Artifact],
     assembler_flags: list[str],
@@ -569,7 +573,7 @@ def _symabis(
         "--",
         go_toolchain.assembler_flags,
         assembler_flags,
-        _asm_args(go_toolchain, go_version, pkg_import_path, main, False),  # flag -shared doesn't matter for symabis
+        _asm_args(go_toolchain, go_version, pkg_import_path, main, standard, shared = False),  # flag -shared doesn't matter for symabis
         "-gensymabis",
         ["-o", symabis.as_output()],
         ["-I", cmd_args(fake_asmhdr, parent = 1)],
@@ -589,6 +593,7 @@ def _asssembly(
     go_version: GoVersion,
     pkg_import_path: str,
     main: bool,
+    standard: bool,
     s_files: list[Artifact],
     h_files: list[Artifact],
     asmhdr: Artifact | None,
@@ -612,7 +617,7 @@ def _asssembly(
             "--",
             go_toolchain.assembler_flags,
             assembler_flags,
-            _asm_args(go_toolchain, go_version, pkg_import_path, main, shared),
+            _asm_args(go_toolchain, go_version, pkg_import_path, main, standard, shared),
             ["-o", o_file.as_output()],
             ["-I", cmd_args(asmhdr, parent = 1)] if asmhdr else [],  # can it actually be None?
             [cmd_args(h_files, parent = 1, prepend = "-I")] if h_files else [],
@@ -685,12 +690,12 @@ def _embedcfg(
 
     return embedcfg.with_associated_artifacts([srcs_dir])
 
-def _asm_args(go_toolchain: GoToolchainInfo, go_version: GoVersion, pkg_import_path: str, main: bool, shared: bool):
+def _asm_args(go_toolchain: GoToolchainInfo, go_version: GoVersion, pkg_import_path: str, main: bool, standard: bool, shared: bool):
     return [
         ["-p", "main" if main else pkg_import_path],
         ["-I", go_toolchain.env_go_root.project("pkg/include")],
         ["-D", "GOOS_" + go_toolchain.env_go_os] if go_toolchain.env_go_os else [],
         ["-D", "GOARCH_" + go_toolchain.env_go_arch] if go_toolchain.env_go_arch else [],
         ["-shared"] if shared else [],
-        ["-std"] if go_version.minor >= 27 else [],  # todo: safe to remove once go1.28 is released
+        ["-std"] if standard and go_version.minor >= 27 else [],
     ]

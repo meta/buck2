@@ -81,11 +81,18 @@ public class VideoRecordingReportLayer extends ReportLayer {
               "# screenrecord can hang while stopping: force-kill it if it outlives the grace"
                   + " period",
               String.format(
-                  "(sleep %d; kill -KILL $pid) </dev/null >/dev/null 2>&1 &",
+                  "(sleep %d && kill -KILL $pid) </dev/null >/dev/null 2>&1 &",
                   SCREENRECORD_STOP_GRACE_SECONDS),
               "watchdog=$!",
-              "wait $pid",
-              "kill $watchdog 2>/dev/null || true"));
+              // Capturing the status keeps `set -e` from exiting before the watchdog
+              // cleanup below when screenrecord ends nonzero.
+              "status=0",
+              "wait $pid || status=$?",
+              // Killing only the watchdog subshell orphans its sleep, which keeps the
+              // adb shell session open for the rest of the grace period.
+              "pkill -P $watchdog 2>/dev/null || true",
+              "kill $watchdog 2>/dev/null || true",
+              "exit $status"));
       scriptFile.deleteOnExit();
       scriptFileWriter.close();
       // push script to device

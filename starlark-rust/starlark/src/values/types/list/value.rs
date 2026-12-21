@@ -62,6 +62,7 @@ use crate::values::list::AllocList;
 use crate::values::list::StarlarkList;
 use crate::values::none::NoneOr;
 use crate::values::none::NoneType;
+use crate::values::types::tuple::value::Tuple;
 use crate::values::typing::StarlarkIter;
 
 #[derive(Clone, Default, Trace, Debug, ProvidesStaticType, Allocative)]
@@ -174,25 +175,60 @@ impl<'v> ListData<'v> {
         self.reserve_additional_slow(additional, heap);
     }
 
-    pub(crate) fn double(&self, heap: Heap<'v>) {
+    /// Appends the items of the list to itself: an error if the list is being iterated.
+    #[inline]
+    pub(crate) fn double(&self, heap: Heap<'v>) -> anyhow::Result<()> {
+        self.check_can_mutate()?;
         self.reserve_additional(self.len(), heap);
         self.content.get().double();
+        Ok(())
     }
 
+    /// Appends the items of `iter`: an error if the list is being iterated.
+    ///
+    /// That is checked again for each item. Taking an item from `iter` runs other code,
+    /// Starlark or native, and that code can start to iterate this list.
     #[inline]
-    pub(crate) fn extend<I: IntoIterator<Item = Value<'v>>>(&self, iter: I, heap: Heap<'v>) {
-        match self.try_extend(iter.into_iter().map(Ok::<_, Infallible>), heap) {
+    pub(crate) fn extend<I: IntoIterator<Item = Value<'v>>>(
+        &self,
+        iter: I,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<()> {
+        self.check_can_mutate()?;
+        let iter = iter
+            .into_iter()
+            .map(|item| self.check_can_mutate().map(|()| item));
+        // SAFETY: checked above, and again after each item is taken from `iter`.
+        unsafe { self.try_extend_unchecked(iter, heap) }
+    }
+
+    /// Appends the items of `iter` to a list that is known not to be iterated.
+    ///
+    /// # Safety
+    ///
+    /// The list is not being iterated, now or when an item has been taken from `iter`.
+    #[inline]
+    pub(crate) unsafe fn extend_unchecked<I: IntoIterator<Item = Value<'v>>>(
+        &self,
+        iter: I,
+        heap: Heap<'v>,
+    ) {
+        // SAFETY: the caller's.
+        match unsafe { self.try_extend_unchecked(iter.into_iter().map(Ok::<_, Infallible>), heap) }
+        {
             Ok(()) => {}
         }
     }
 
+    /// # Safety
+    ///
+    /// As for [`extend_unchecked`](Self::extend_unchecked).
     #[inline]
-    pub(crate) fn try_extend<E, I: IntoIterator<Item = Result<Value<'v>, E>>>(
+    unsafe fn try_extend_unchecked<E, I: Iterator<Item = Result<Value<'v>, E>>>(
         &self,
         iter: I,
         heap: Heap<'v>,
     ) -> Result<(), E> {
-        let iter = iter.into_iter();
         let (lo, hi) = iter.size_hint();
         match hi {
             Some(hi) if lo == hi => {
@@ -210,29 +246,95 @@ impl<'v> ListData<'v> {
                 // Default slow version.
                 self.reserve_additional(iter.size_hint().0, heap);
                 for item in iter {
-                    self.push(item?, heap);
+                    // SAFETY: the caller's.
+                    unsafe { self.push_unchecked(item?, heap) };
                 }
             }
         }
         Ok(())
     }
 
-    pub(crate) fn push(&self, value: Value<'v>, heap: Heap<'v>) {
+    /// Appends `items`, which are not this list's: an error if the list is being iterated.
+    #[inline]
+    pub(crate) fn extend_from_slice(
+        &self,
+        items: &[Value<'v>],
+        heap: Heap<'v>,
+    ) -> anyhow::Result<()> {
+        self.check_can_mutate()?;
+        self.reserve_additional(items.len(), heap);
+        self.content.get().extend_from_slice(items);
+        Ok(())
+    }
+
+    /// `this.extend(other)` and `this += other`, where `this` is this list as a value.
+    #[inline]
+    pub(crate) fn extend_from_value(
+        &self,
+        this: Value<'v>,
+        other: Value<'v>,
+        heap: Heap<'v>,
+    ) -> crate::Result<()> {
+        if this.ptr_eq(other) {
+            // The list cannot be iterated while it is changed: its items are appended in place.
+            self.double(heap)?;
+        } else if let Some(items) = items_as_slice(other) {
+            // Nothing that could start to iterate this list runs between the items of a
+            // slice, so the list is checked once.
+            self.extend_from_slice(items, heap)?;
+        } else {
+            self.extend(other.iterate(heap)?, heap)?;
+        }
+        Ok(())
+    }
+
+    /// Appends `value`: an error if the list is being iterated.
+    #[inline]
+    pub(crate) fn push(&self, value: Value<'v>, heap: Heap<'v>) -> anyhow::Result<()> {
+        self.check_can_mutate()?;
+        // SAFETY: just checked.
+        unsafe { self.push_unchecked(value, heap) };
+        Ok(())
+    }
+
+    /// Appends `value` to a list that is known not to be iterated.
+    ///
+    /// # Safety
+    ///
+    /// The list is not being iterated.
+    #[inline]
+    pub(crate) unsafe fn push_unchecked(&self, value: Value<'v>, heap: Heap<'v>) {
         self.reserve_additional(1, heap);
         self.content.get().push(value);
     }
 
-    pub(crate) fn clear(&self) {
+    /// Removes every item: an error if the list is being iterated.
+    #[inline]
+    pub(crate) fn clear(&self) -> anyhow::Result<()> {
+        self.check_can_mutate()?;
         self.content.get().clear();
+        Ok(())
     }
 
-    pub(crate) fn insert(&self, index: usize, value: Value<'v>, heap: Heap<'v>) {
+    /// Puts `value` at `index`: an error if the list is being iterated.
+    #[inline]
+    pub(crate) fn insert(
+        &self,
+        index: usize,
+        value: Value<'v>,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<()> {
+        self.check_can_mutate()?;
         self.reserve_additional(1, heap);
         self.content.get().insert(index, value);
+        Ok(())
     }
 
-    pub(crate) fn remove(&self, index: usize) -> Value<'v> {
-        self.content.get().remove(index)
+    /// Removes and returns the item at `index`: an error if the list is being iterated.
+    #[inline]
+    pub(crate) fn remove(&self, index: usize) -> anyhow::Result<Value<'v>> {
+        self.check_can_mutate()?;
+        Ok(self.content.get().remove(index))
     }
 }
 
@@ -421,6 +523,16 @@ impl<'v> ListRepr<'v> {
     #[inline]
     pub(crate) fn content(self) -> &'v [Value<'v>] {
         with_list!(self, |l| l.content())
+    }
+}
+
+/// The items of `value` as a slice, if it is a list or a tuple.
+#[inline]
+fn items_as_slice<'v>(value: Value<'v>) -> Option<&'v [Value<'v>]> {
+    if let Some(list) = ListRepr::of_value(value) {
+        Some(list.content())
+    } else {
+        Tuple::from_value(value).map(|tuple| tuple.content())
     }
 }
 
@@ -613,7 +725,7 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
         heap: Heap<'v>,
     ) -> anyhow::Result<NoneType> {
         let this = this.mutable()?;
-        this.push(el, heap);
+        this.push(el, heap)?;
         Ok(NoneType)
     }
 
@@ -634,7 +746,7 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     #[starlark(method)]
     fn clear(this: Self) -> anyhow::Result<NoneType> {
         let this = this.mutable()?;
-        this.clear();
+        this.clear()?;
         Ok(NoneType)
     }
 
@@ -662,15 +774,8 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
         #[starlark(require = pos)] other: ValueOf<'v, StarlarkIter<Value<'v>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneType> {
-        let res = this.mutable()?;
-        if this.to_value().ptr_eq(other.to_value()) {
-            // If the types alias, we can't borrow the `other` for iteration.
-            // But we can do something smarter to double the elements
-            res.double(heap);
-        } else {
-            let it = other.iterate(heap)?;
-            res.extend(it, heap);
-        }
+        this.mutable()?
+            .extend_from_value(this.to_value(), other.to_value(), heap)?;
         Ok(NoneType)
     }
 
@@ -752,7 +857,7 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     ) -> anyhow::Result<NoneType> {
         let this = this.mutable()?;
         let index = starlark_syntax::convert_indices::convert_index(this.len() as i32, index);
-        this.insert(index, el, heap);
+        this.insert(index, el, heap)?;
         Ok(NoneType)
     }
 
@@ -793,7 +898,7 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
         if index < 0 || index >= this.len() as i32 {
             return Err(ValueError::IndexOutOfBound(index).into());
         }
-        Ok(this.remove(index as usize))
+        this.remove(index as usize)
     }
 
     /// [list.remove](
@@ -848,7 +953,7 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
         let Some(position) = position else {
             return Err(not_found(needle, this.to_value(), "list "));
         };
-        this.mutable()?.remove(position);
+        this.mutable()?.remove(position)?;
         Ok(NoneType)
     }
 }
@@ -890,6 +995,41 @@ impl<'v, T: ListLike<'v>> Serialize for ListGen<T> {
 mod tests {
     use crate::assert;
     use crate::assert::Assert;
+
+    #[test]
+    fn test_extend() {
+        assert::all_true(
+            r#"
+xs = [1]; xs.extend([2, 3]); xs == [1, 2, 3]
+xs = [1]; xs.extend((2, 3)); xs == [1, 2, 3]
+xs = [1]; xs.extend({2: "a", 3: "b"}); xs == [1, 2, 3]
+xs = [1]; xs.extend(range(2, 4)); xs == [1, 2, 3]
+xs = [1]; xs.extend([]); xs.extend(()); xs == [1]
+xs = [1]; xs += [2, 3]; xs == [1, 2, 3]
+xs = [1]; xs += (2, 3); xs == [1, 2, 3]
+xs = [1, 2]; xs.extend(xs); xs += xs; xs == [1, 2, 1, 2, 1, 2, 1, 2]
+ys = [2, 3]; xs = [1]; xs.extend(ys); ys.append(4); xs == [1, 2, 3]
+"#,
+        );
+        // A list that grows past the room it has.
+        assert::is_true("xs = []\nfor i in range(100): xs.extend([i, i])\nlen(xs) == 200");
+        // A list is not extended while it is iterated, whatever it is extended with.
+        assert::fail(
+            "xs = [1]\nfor x in xs: xs.extend([2])",
+            "mutates an iterable",
+        );
+        assert::fail(
+            "xs = [1]\nfor x in xs: xs.extend((2,))",
+            "mutates an iterable",
+        );
+        assert::fail(
+            "xs = [1]\nfor x in xs: xs.extend(range(2))",
+            "mutates an iterable",
+        );
+        assert::fail("xs = [1]\nfor x in xs: xs += [2]", "mutates an iterable");
+        // The list it is extended with can be.
+        assert::is_true("ys = [1, 2]\nxs = []\nfor y in ys: xs.extend(ys)\nxs == [1, 2, 1, 2]");
+    }
 
     #[test]
     fn test_to_str() {

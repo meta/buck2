@@ -656,13 +656,7 @@ pub(crate) fn add_assign<'v>(
         match rhs.get_ref().radd(lhs, heap) {
             Some(v) => v,
             _ => {
-                let list = ListData::from_value_mut(lhs)?;
-                if lhs.ptr_eq(rhs) {
-                    list.double(heap);
-                } else {
-                    // TODO: if RHS is list, consider calling `List::extend_from_slice`.
-                    list.extend(rhs.iterate(heap)?, heap);
-                }
+                ListData::from_value_mut(lhs)?.extend_from_value(lhs, rhs, heap)?;
                 Ok(lhs)
             }
         }

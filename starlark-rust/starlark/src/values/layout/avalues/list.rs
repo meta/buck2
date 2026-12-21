@@ -233,7 +233,8 @@ impl<'v> Heap<'v> {
     fn alloc_list_values(self, elems: impl Iterator<Item = Value<'v>>) -> Value<'v> {
         let array = self.alloc_array(0);
         let list = self.alloc_raw(list_avalue(array));
-        list.0.extend(elems, self);
+        // SAFETY: the list was made here, and nothing else has it yet.
+        unsafe { list.0.extend_unchecked(elems, self) };
         list.to_value()
     }
 

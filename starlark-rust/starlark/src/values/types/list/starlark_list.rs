@@ -521,13 +521,46 @@ mod tests {
     /// a list that grows moves its items to a new array, which a reference to the items would
     /// not see. An iterator does keep the list from changing, and the change is an error.
     #[test]
+    fn test_storage_obtained_before_an_iteration_cannot_change_the_list() {
+        Heap::temp(|heap| {
+            let list = heap.alloc(AllocList([1, 2])).to_value();
+            let reading = <StarlarkList<IntView>>::unpack_value_opt(list).unwrap();
+            let item = heap.alloc(3i32).to_value();
+            let storage = reading.mutable().unwrap();
+            {
+                let _values = reading.values();
+                assert!(storage.push(item, heap).is_err());
+                assert!(storage.insert(0, item, heap).is_err());
+                assert!(storage.remove(0).is_err());
+                assert!(storage.clear().is_err());
+                assert!(storage.double(heap).is_err());
+                assert!(storage.extend([item], heap).is_err());
+                assert_eq!(2, reading.len());
+            }
+            storage.push(item, heap).unwrap();
+            assert_eq!(3, reading.len());
+
+            // An iteration that starts while the list is extended stops the extension there.
+            let mut values = None;
+            let items = (0..3i32).map(|i| {
+                if i == 1 {
+                    values = Some(reading.values());
+                }
+                heap.alloc(i).to_value()
+            });
+            assert!(storage.extend(items, heap).is_err());
+            assert_eq!(4, reading.len());
+        });
+    }
+
+    #[test]
     fn test_reading_and_changing() {
         Heap::temp(|heap| {
             let list = heap.alloc(AllocList([1])).to_value();
             let reading = <StarlarkList<IntView>>::unpack_value_opt(list).unwrap();
             let storage = reading.mutable().unwrap();
             for i in 0..100i32 {
-                storage.push(heap.alloc(i).to_value(), heap);
+                storage.push(heap.alloc(i).to_value(), heap).unwrap();
             }
             assert_eq!(101, reading.len());
             assert_eq!(
@@ -545,7 +578,8 @@ mod tests {
             reading
                 .mutable()
                 .unwrap()
-                .push(heap.alloc("s").to_value(), heap);
+                .push(heap.alloc("s").to_value(), heap)
+                .unwrap();
             assert!(reading.iter().last().unwrap().is_err());
             assert!(reading.try_to_vec::<i32>().is_err());
         });

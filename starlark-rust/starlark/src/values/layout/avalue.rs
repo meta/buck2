@@ -522,7 +522,8 @@ mod tests {
             let tuple = module.heap().alloc_tuple(&[list]).to_value();
             ListData::from_value_mut(list)
                 .unwrap()
-                .push(tuple, module.heap());
+                .push(tuple, module.heap())
+                .unwrap();
             module.set("t", tuple);
             module.freeze_named(StarlarkTestHeapName::frozen_heap_name())?;
             crate::Result::Ok(())

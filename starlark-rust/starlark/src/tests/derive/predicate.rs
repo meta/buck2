@@ -933,7 +933,8 @@ fn test_recursive_type_is_not_stable() {
         assert!(shapes.try_get().is_ok());
         ListData::from_value_mut(list.to_value())
             .unwrap()
-            .push(heap.alloc_simple(Blot).to_value(), heap);
+            .push(heap.alloc_simple(Blot).to_value(), heap)
+            .unwrap();
         assert!(shapes.try_get().is_err());
     });
 }

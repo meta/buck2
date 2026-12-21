@@ -379,6 +379,21 @@ impl<'v> Dict<'v> {
         Dict { content }
     }
 
+    /// The room a copy of a dict of `len` entries is made with. A copy is made to be changed,
+    /// and a copy made at its exact size doubles on the first entry added.
+    fn room_of_copy(len: usize) -> usize {
+        len + len.div_ceil(8)
+    }
+
+    /// A copy with the room of [`room_of_copy`](Self::room_of_copy) and for `additional` more
+    /// entries.
+    fn copy_to_add_to(&self, additional: usize) -> Dict<'v> {
+        let room = Dict::room_of_copy(self.content.len()) + additional;
+        Dict {
+            content: self.content.clone_with_capacity(room),
+        }
+    }
+
     /// Reserve capacity to insert `additional` elements without reallocating.
     pub fn reserve(&mut self, additional: usize) {
         self.content.reserve(additional);
@@ -695,11 +710,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
             None => Ok(kwargs),
             Some(pos) => {
                 let mut result: Dict = match DictRef::from_value(pos) {
-                    Some(pos) => {
-                        let mut result = (*pos).clone();
-                        result.reserve(kwargs.len());
-                        result
-                    }
+                    Some(pos) => pos.copy_to_add_to(kwargs.len()),
                     None => {
                         let it = pos.iterate(heap)?;
                         let mut result = SmallMap::with_capacity(it.size_hint().0 + kwargs.len());
@@ -825,12 +836,10 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
         let rhs = rhs.borrowed();
         let content = this.repr().content();
         if content.is_empty() {
-            return (*rhs).clone();
+            return rhs.copy_to_add_to(0);
         }
-        // Might be faster if we preallocate the capacity, but then copying in the LHS
-        // is more expensive and might oversize given the behaviour on duplicates.
-        // If this becomes a bottleneck, benchmark.
-        let mut items = content.clone();
+        // Room for the entries of both, as if they shared no key.
+        let mut items = content.clone_with_capacity(Dict::room_of_copy(content.len() + rhs.len()));
         for (k, v) in rhs.iter_hashed() {
             items.insert_hashed(k, v);
         }
@@ -1361,6 +1370,25 @@ b1 and b2 and b3
             assert_eq!(17, checked);
             assert_ne!(id, other);
         })
+    }
+
+    #[test]
+    fn test_a_copy_keeps_the_order_and_is_separate() {
+        assert::pass(
+            r#"
+a = {"x": 1, "y": 2}
+b = dict(a, z = 3)
+b["w"] = 4
+assert_eq(list(b.items()), [("x", 1), ("y", 2), ("z", 3), ("w", 4)])
+c = a | {"y": 5, "v": 6}
+c["u"] = 7
+assert_eq(list(c.items()), [("x", 1), ("y", 5), ("v", 6), ("u", 7)])
+d = {} | a
+d["t"] = 8
+assert_eq(list(d.items()), [("x", 1), ("y", 2), ("t", 8)])
+assert_eq(list(a.items()), [("x", 1), ("y", 2)])
+"#,
+        );
     }
 
     #[test]

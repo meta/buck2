@@ -424,6 +424,133 @@ exec sl "$@"
     Ok(())
 }
 
+/// Has the file watcher run a stand-in for Sapling, written to `dir`, that refuses every command
+/// while the file this returns exists, and runs the command when it does not.
+#[cfg(unix)]
+fn set_refusable_sapling(buck: &mut Buck, dir: &Path) -> anyhow::Result<std::path::PathBuf> {
+    let sapling = dir.join("refusable-hg");
+    fs::write(
+        &sapling,
+        "#!/bin/sh\nif [ -e \"$0.refuse\" ]; then\n  echo \"[BLOCKED] hg command blocked by the policy of this test\" >&2\n  exit 1\nfi\nexec hg \"$@\"\n",
+    )?;
+    fs::set_permissions(&sapling, fs::Permissions::from_mode(0o755))?;
+    buck.set_env("EDEN_HG_BINARY", &sapling);
+    Ok(dir.join("refusable-hg.refuse"))
+}
+
+/// The file watcher's stats of the last command.
+#[cfg(unix)]
+async fn file_watcher_stats(buck: &Buck) -> anyhow::Result<serde_json::Value> {
+    let stats = filter_events(
+        buck,
+        &["Event", "data", "SpanEnd", "data", "FileWatcher", "stats"],
+    )
+    .await?;
+    Ok(stats[0].clone())
+}
+
+#[cfg(unix)]
+#[buck_test(setup_eden = true, skip_for_os = ["windows"])]
+async fn test_edenfs_mergebase_lookup_refused(
+    buck: &mut Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let refuse = set_refusable_sapling(buck, tmp_path)?;
+    fs::write(&refuse, "")?;
+    // Its `targets` is the daemon's first command, which looks the mergebase up.
+    setup_file_watcher_test(buck).await?;
+    let stats = file_watcher_stats(buck).await?;
+    assert_eq!(stats["fresh_instance"], true);
+    assert_eq!(
+        stats["incomplete_events_reason"],
+        "Sapling was not allowed to look up the mergebase"
+    );
+    assert!(stats["branched_from_revision"].is_null(), "{stats}");
+
+    open_append(&buck.cwd().join("files").join("abc"))?.write_all(b"modify")?;
+    open_append(&buck.cwd().join("files").join("def"))?;
+    assert_eq!(
+        common_io::utils::get_files(buck).await?,
+        ["files/abc", "files/d/empty", "files/def"]
+    );
+    let stats = file_watcher_stats(buck).await?;
+    assert_eq!(stats["fresh_instance"], false);
+    let changed: Vec<_> = stats["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|event| event["path"].as_str())
+        .collect();
+    assert!(
+        changed.contains(&"files/abc") && changed.contains(&"files/def"),
+        "{stats}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[buck_test(setup_eden = true, skip_for_os = ["windows"])]
+async fn test_edenfs_mergebase_lookup_refused_after_checkout(
+    buck: &mut Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let refuse = set_refusable_sapling(buck, tmp_path)?;
+    setup_file_watcher_test(buck).await?;
+
+    // The mergebase of `f2` and of `f1` is `f1`: without a refusal, the checkout of `f1` is
+    // not a fresh instance, as in `test_edenfs_checkout_with_mergebase`.
+    let f1 = create_and_commit(buck.cwd(), "files/d1/f1").await?;
+    let f2 = create_and_commit(buck.cwd(), "files/d2/f2").await?;
+    run_checked(&["sl", "co", &f1], buck.cwd()).await?;
+    run_checked(&["sl", "bookmark", "--force", "main"], buck.cwd()).await?;
+    create_and_commit(buck.cwd(), "files/d3/f3").await?;
+    run_checked(&["sl", "co", &f2], buck.cwd()).await?;
+    buck.targets(&["root//:"]).await?;
+    assert!(!file_watcher_stats(buck).await?["branched_from_revision"].is_null());
+
+    fs::write(&refuse, "")?;
+    run_checked(&["sl", "co", &f1], buck.cwd()).await?;
+    assert_eq!(
+        common_io::utils::get_files(buck).await?,
+        ["files/abc", "files/d/empty", "files/d1/f1"]
+    );
+    let stats = file_watcher_stats(buck).await?;
+    assert_eq!(stats["fresh_instance"], true);
+    assert_eq!(
+        stats["incomplete_events_reason"],
+        "Sapling was not allowed to look up the mergebase"
+    );
+    assert!(stats["branched_from_revision"].is_null(), "{stats}");
+
+    // The next command starts from that state.
+    open_append(&buck.cwd().join("files").join("def"))?;
+    assert_eq!(
+        common_io::utils::get_files(buck).await?,
+        ["files/abc", "files/d/empty", "files/d1/f1", "files/def"]
+    );
+    assert_eq!(file_watcher_stats(buck).await?["fresh_instance"], false);
+    Ok(())
+}
+
+#[buck_test(setup_eden = true)]
+async fn test_edenfs_mergebase_revset_that_quotes_a_refusal_is_not_refused(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    let buckconfig = buck.cwd().join(".buckconfig");
+    let config = fs::read_to_string(&buckconfig)?;
+    let quoting = config.replace(
+        "watchman_merge_base = main",
+        "watchman_merge_base = [BLOCKED] hg command blocked by mistake",
+    );
+    assert_ne!(config, quoting);
+    fs::write(&buckconfig, quoting)?;
+
+    let failure = buck.targets(&["root//:"]).await.expect_failure();
+    failure.assert_stderr_matches("Failed to obtain mergebase");
+    failure.assert_stderr_matches("parse error");
+    Ok(())
+}
+
 #[buck_test(setup_eden = true)]
 async fn test_edenfs_directory_rename(buck: &Buck) -> anyhow::Result<()> {
     fs::create_dir(buck.cwd().join("d1"))?;

@@ -80,7 +80,21 @@ pub(crate) enum EdenFsWatcherError {
 enum ProcessChangeStatus {
     Processed,
     LargeOrUnknown,
+    /// A large change, after which Sapling was not allowed to look up the mergebase.
+    MergebaseRefused,
 }
+
+/// How a lookup of the mergebase compares with the one before it.
+#[derive(PartialEq)]
+enum MergebaseUpdate {
+    Unchanged,
+    Changed,
+    /// A sandbox did not let Sapling look the mergebase up, so there is none now.
+    Refused,
+}
+
+/// Why the stats of a sync have no events when the mergebase lookup was refused.
+const MERGEBASE_REFUSED: &str = "Sapling was not allowed to look up the mergebase";
 
 #[derive(Eq, PartialEq, Hash)]
 struct EdenFsEvent {
@@ -226,6 +240,7 @@ impl EdenFsFileWatcher {
         let base_stats = self.base_file_watcher_stats(eden_version.clone()).await;
         let mut stats = FileWatcherStats::new(base_stats, result.changes.len());
         let mut large_or_unknown_change = false;
+        let mut mergebase_refused = false;
         // EdenFS Sometimes emits duplicated notifications
         // This can happen as we receive file changes from a commit transitions and from an explicit notification.
         // Also eden will report duplicates if there were another changes between changes on the same file.
@@ -235,24 +250,25 @@ impl EdenFsFileWatcher {
             // Once a large or unknown change is detected, we need to invalidate DICE. Therefore,
             // skip processing the rest of the changes and continue to propagate true.
             if large_or_unknown_change {
-                self.skip_change(&change).await?;
+                mergebase_refused |= self.skip_change(&change).await? == MergebaseUpdate::Refused;
             } else {
-                large_or_unknown_change = self
+                let status = self
                     .process_change(
                         &change,
                         &mut file_change_tracker,
                         &mut stats,
                         &mut processed_changes,
                     )
-                    .await?
-                    == ProcessChangeStatus::LargeOrUnknown;
+                    .await?;
+                large_or_unknown_change = status != ProcessChangeStatus::Processed;
+                mergebase_refused |= status == ProcessChangeStatus::MergebaseRefused;
             }
         }
 
         let mut dice = dice;
         if large_or_unknown_change {
             (stats, file_change_tracker, baseline, dice) = self
-                .on_large_or_unknown_change(dice, eden_version)
+                .on_large_or_unknown_change(dice, eden_version, mergebase_refused)
                 .await
                 .buck_error_context("Failed to handle large or unknown change.")?;
         }
@@ -435,11 +451,17 @@ impl EdenFsFileWatcher {
                 }
                 LargeChangeNotification::lostChanges(_lost_changes) => {
                     let current_rev = ".";
-                    self.update_mergebase(current_rev)
+                    match self
+                        .update_mergebase(current_rev)
                         .await
-                        .buck_error_context("Failed to update mergebase.")?;
-                    // Return LargeOrUnknown indicating a large change (i.e. invalidate DICE).
-                    ProcessChangeStatus::LargeOrUnknown
+                        .buck_error_context("Failed to update mergebase.")?
+                    {
+                        MergebaseUpdate::Refused => ProcessChangeStatus::MergebaseRefused,
+                        // Return LargeOrUnknown indicating a large change (i.e. invalidate DICE).
+                        MergebaseUpdate::Unchanged | MergebaseUpdate::Changed => {
+                            ProcessChangeStatus::LargeOrUnknown
+                        }
+                    }
                 }
                 LargeChangeNotification::UnknownField(_) => {
                     soft_error!(
@@ -477,7 +499,10 @@ impl EdenFsFileWatcher {
 
     // Skip processing changes after a large or unknown change. Commit
     // transitions still need to be "processed" to update the mergebase.
-    async fn skip_change(&self, change: &ChangeNotification) -> buck2_error::Result<()> {
+    async fn skip_change(
+        &self,
+        change: &ChangeNotification,
+    ) -> buck2_error::Result<MergebaseUpdate> {
         if let ChangeNotification::largeChange(LargeChangeNotification::commitTransition(
             commit_transition,
         )) = change
@@ -485,10 +510,10 @@ impl EdenFsFileWatcher {
             let to = hex::encode(&commit_transition.to);
             self.update_mergebase(&to)
                 .await
-                .buck_error_context("Failed to update mergebase.")?;
+                .buck_error_context("Failed to update mergebase.")
+        } else {
+            Ok(MergebaseUpdate::Unchanged)
         }
-
-        Ok(())
     }
 
     fn process_file_watcher_event(
@@ -775,19 +800,30 @@ impl EdenFsFileWatcher {
         to: &str,
         processed_changes: &mut BuckMutSet<EdenFsEvent>,
     ) -> buck2_error::Result<ProcessChangeStatus> {
-        let mergebase_changed = self
+        match self
             .update_mergebase(to)
             .await
-            .buck_error_context("Failed to update mergebase.")?;
-
-        if mergebase_changed && self.dice_clear_on_mergebase_change {
+            .buck_error_context("Failed to update mergebase.")?
+        {
+            // A sandbox that refuses the mergebase does not answer what changed either:
+            // invalidate DICE, whatever dice_clear_on_mergebase_change says.
+            MergebaseUpdate::Refused => Ok(ProcessChangeStatus::MergebaseRefused),
             // Mergebase has changed - invalidate DICE.
-            Ok(ProcessChangeStatus::LargeOrUnknown)
-        } else {
+            MergebaseUpdate::Changed if self.dice_clear_on_mergebase_change => {
+                Ok(ProcessChangeStatus::LargeOrUnknown)
+            }
             // Mergebase has not changed (or dice_clear_on_mergebase_change is disabled) -
             // compute changes from source control
-            self.process_source_control_changes(tracker, stats, from, Some(to), processed_changes)
+            MergebaseUpdate::Unchanged | MergebaseUpdate::Changed => {
+                self.process_source_control_changes(
+                    tracker,
+                    stats,
+                    from,
+                    Some(to),
+                    processed_changes,
+                )
                 .await
+            }
         }
     }
 
@@ -796,6 +832,7 @@ impl EdenFsFileWatcher {
         &self,
         dice: DiceTransactionUpdater,
         eden_version: Option<String>,
+        mergebase_refused: bool,
     ) -> buck2_error::Result<(
         FileWatcherStats,
         FileChangeTracker,
@@ -858,7 +895,14 @@ impl EdenFsFileWatcher {
             };
             Ok((stats, tracker, baseline, dice))
         } else {
-            base_stats.incomplete_events_reason = Some("Large or Unknown change".to_owned());
+            base_stats.incomplete_events_reason = Some(
+                if mergebase_refused {
+                    MERGEBASE_REFUSED
+                } else {
+                    "Large or Unknown change"
+                }
+                .to_owned(),
+            );
             Ok((
                 FileWatcherStats::new(base_stats, 0),
                 FileChangeTracker::new(),
@@ -869,12 +913,15 @@ impl EdenFsFileWatcher {
     }
 
     // Compute and update the mergebase.
-    async fn update_mergebase(&self, to: &str) -> buck2_error::Result<bool> {
+    async fn update_mergebase(&self, to: &str) -> buck2_error::Result<MergebaseUpdate> {
         if let Some(mergebase_with) = &self.mergebase_with {
             // Compute new mergebase.
-            let mergebase = get_mergebase(&self.eden_root, &to, mergebase_with)
-                .await
-                .buck_error_context("Failed to get mergebase")?;
+            let (mergebase, refused) =
+                match get_mergebase(&self.eden_root, &to, mergebase_with).await {
+                    Ok(mergebase) => (mergebase, false),
+                    Err(e) if e.has_tag(buck2_error::ErrorTag::BlockedByPolicy) => (None, true),
+                    Err(e) => return Err(e.context("Failed to get mergebase")),
+                };
             let last_mergebase = self.mergebase.read().await.clone();
 
             // Update mergebases
@@ -885,12 +932,17 @@ impl EdenFsFileWatcher {
                 *mergebase_write_lock = mergebase.clone();
             }
 
-            // Return true indicating a large change (i.e. invalidate DICE).
-            Ok(last_mergebase.is_none() || last_mergebase != mergebase)
+            Ok(if refused {
+                MergebaseUpdate::Refused
+            } else if last_mergebase.is_none() || last_mergebase != mergebase {
+                // A large change (i.e. invalidate DICE).
+                MergebaseUpdate::Changed
+            } else {
+                MergebaseUpdate::Unchanged
+            })
         } else {
-            // If we have no mergebase_with, return true
-            // indicating a large change (i.e. invalidate DICE).
-            Ok(true)
+            // If we have no mergebase_with, indicate a large change (i.e. invalidate DICE).
+            Ok(MergebaseUpdate::Changed)
         }
     }
 

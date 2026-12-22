@@ -262,8 +262,9 @@ message ClientContext {
 
 // Whether a command runs on a person's behalf, and what decided it, as the
 // client's environment shows. An agent acting with a person's identity counts
-// as that person. A Crewmate's own identity is reported as such: it does not
-// say whether a person drives the Crewmate.
+// as that person, and so does a process that holds the identity of a person's
+// development environment. A Crewmate's own identity is reported as such: it
+// does not say whether a person drives the Crewmate.
 enum CommandOrigin {
   // From a client that does not classify, or that could not.
   COMMAND_ORIGIN_UNKNOWN = 0;
@@ -277,6 +278,7 @@ enum CommandOrigin {
   NON_USER_CI = 8;
   NON_USER_NON_HUMAN_ACCOUNT = 9;
   CREWMATE_CERTIFICATE = 10;
+  USER_SANDBOX_CERTIFICATE = 11;
 }
 
 message TargetsRequest {

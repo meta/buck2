@@ -12,6 +12,16 @@ use buck2_cli_proto::CommandOrigin;
 
 /// Whether this command runs on a person's behalf, and what decided it. An agent acting with a
 /// person's identity counts as that person: this does not tell a human from an agent.
+///
+/// A process certificate carries a set of identities, read as a whole. Their types are the ACL
+/// identity types of `configerator/structs/infrasec/if/acl.thrift`:
+/// - `USER` names a person, also when an agent acts for that person
+///   ([wiki](https://wiki.internalmeta.com/wiki/XSF/IAM_for_Agents/Agent_Identity_Attributes_-_Overview)).
+/// - `CREWMATE` names a non-human worker with an identity of its own
+///   ([wiki](https://wiki.internalmeta.com/wiki/XSF/Identity_%26_Access/Crewmates)).
+/// - `SANDBOX` names the owner of the development environment a process runs in, for a process
+///   that does not hold the owner's `USER` identity
+///   ([note](https://fb.workplace.com/notes/1212034326395505)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OnBehalfOf {
     #[cfg(fbcode_build)]
@@ -29,6 +39,11 @@ pub(crate) enum UserReason {
     Corp,
     /// The process certificate has a `USER` identity.
     UserCertificate,
+    /// The process certificate has a `SANDBOX` identity that names a person, and no `USER` or
+    /// `CREWMATE` identity: the command runs in that person's development environment. This
+    /// says a person's environment ran the command, not which person: the identity names an
+    /// owner of the environment, and whoever runs a command with it is reported as that owner.
+    SandboxCertificate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,8 +57,8 @@ pub(crate) enum NonUserReason {
     /// [wiki](https://wiki.internalmeta.com/wiki/Labs%40Meta).
     #[cfg(fbcode_build)]
     Lab,
-    /// The process certificate, possibly the host's, has identities, and none is a `USER` or a
-    /// `CREWMATE` identity.
+    /// The process certificate, possibly the host's, has identities, and none names a person or
+    /// a Crewmate.
     #[cfg(fbcode_build)]
     NoUserIdentity,
     /// No identities could be read from the process certificate: it is missing, unreadable or
@@ -121,11 +136,10 @@ impl OnBehalfOf {
     #[cfg(all(fbcode_build, target_os = "linux"))]
     fn from_process_certificate() -> buck2_error::Result<Self> {
         Ok(match identity_env::try_system_identities_from_env() {
-            Ok(identities) => Self::from_identity_types(
-                identities
-                    .iter()
-                    .map(|identity| identity.as_ref().get_type()),
-            ),
+            Ok(identities) => Self::from_identities(identities.iter().map(|identity| {
+                let identity = identity.as_ref();
+                (identity.get_type(), identity.get_data())
+            })),
             Err(e) => {
                 buck2_core::soft_error!(
                     "command_origin_certificate_identities",
@@ -140,27 +154,39 @@ impl OnBehalfOf {
         })
     }
 
-    /// A `USER` identity decides before a `CREWMATE` one. No identities at all is a certificate
-    /// that could not be read.
+    /// From `(type, data)` identities. A `USER` identity decides before a `CREWMATE` one, and a
+    /// `CREWMATE` one before a `SANDBOX` one. No identities at all is a certificate that could
+    /// not be read.
     #[cfg(all(fbcode_build, any(target_os = "linux", test)))]
-    fn from_identity_types<'a>(types: impl IntoIterator<Item = &'a str>) -> Self {
+    fn from_identities<'a>(identities: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         let mut any = false;
         let mut crewmate = false;
-        for identity_type in types {
+        let mut sandbox_of_a_person = false;
+        for (identity_type, data) in identities {
             any = true;
             match identity_type {
                 "USER" => return OnBehalfOf::User(UserReason::UserCertificate),
                 "CREWMATE" => crewmate = true,
+                "SANDBOX" => sandbox_of_a_person |= Self::names_a_person(data),
                 _ => {}
             }
         }
         if crewmate {
             OnBehalfOf::Crewmate
+        } else if sandbox_of_a_person {
+            OnBehalfOf::User(UserReason::SandboxCertificate)
         } else if any {
             OnBehalfOf::NonUser(NonUserReason::NoUserIdentity)
         } else {
             OnBehalfOf::NonUser(NonUserReason::CertificateUnreadable)
         }
+    }
+
+    /// A development environment nobody has reserved is owned by a placeholder or service
+    /// account.
+    #[cfg(all(fbcode_build, any(target_os = "linux", test)))]
+    fn names_a_person(unixname: &str) -> bool {
+        user::is_human_unixname(unixname) && !user::is_devserver_placeholder_unixname(unixname)
     }
 
     /// Production hosts that are not Linux are CI and build machines.
@@ -177,6 +203,10 @@ impl From<OnBehalfOf> for CommandOrigin {
             OnBehalfOf::User(UserReason::Corp) => CommandOrigin::UserCorp,
             #[cfg(fbcode_build)]
             OnBehalfOf::User(UserReason::UserCertificate) => CommandOrigin::UserCertificate,
+            #[cfg(fbcode_build)]
+            OnBehalfOf::User(UserReason::SandboxCertificate) => {
+                CommandOrigin::UserSandboxCertificate
+            }
             #[cfg(fbcode_build)]
             OnBehalfOf::Crewmate => CommandOrigin::CrewmateCertificate,
             #[cfg(fbcode_build)]
@@ -230,32 +260,78 @@ mod tests {
 
     #[test]
     #[cfg(fbcode_build)]
-    fn certificate_identity_types_decide() {
+    fn certificate_identities_decide() {
         assert_eq!(
-            OnBehalfOf::from_identity_types(["MACHINE", "USER", "MACHINE_TIER"]),
+            OnBehalfOf::from_identities([
+                ("MACHINE", "devvm1.abc0.facebook.com"),
+                ("USER", "alice"),
+                ("MACHINE_TIER", "devvm"),
+            ]),
             OnBehalfOf::User(UserReason::UserCertificate)
         );
         assert_eq!(
-            OnBehalfOf::from_identity_types(["CREWMATE", "MACHINE"]),
+            OnBehalfOf::from_identities([("CREWMATE", "123"), ("MACHINE", "twshared1.abc0")]),
             OnBehalfOf::Crewmate
         );
         assert_eq!(
-            OnBehalfOf::from_identity_types(["CREWMATE", "USER"]),
+            OnBehalfOf::from_identities([("CREWMATE", "123"), ("USER", "alice")]),
             OnBehalfOf::User(UserReason::UserCertificate),
             "a person's identity decides before a Crewmate's"
         );
         assert_eq!(
-            OnBehalfOf::from_identity_types(["SERVICE_IDENTITY", "MACHINE"]),
+            OnBehalfOf::from_identities([
+                ("SERVICE_IDENTITY", "some_service"),
+                ("MACHINE", "twshared1.abc0"),
+            ]),
             OnBehalfOf::NonUser(NonUserReason::NoUserIdentity)
         );
         assert_eq!(
-            OnBehalfOf::from_identity_types([]),
+            OnBehalfOf::from_identities([]),
             OnBehalfOf::NonUser(NonUserReason::CertificateUnreadable),
             "no identities is a certificate that could not be read, not automation's certificate"
         );
         assert!(
             !CommandOrigin::from(OnBehalfOf::Crewmate).is_user(),
             "a Crewmate is reported, and does not count as a person"
+        );
+    }
+
+    #[test]
+    #[cfg(fbcode_build)]
+    fn a_sandbox_identity_counts_as_its_owner() {
+        let sandbox_of_alice = OnBehalfOf::from_identities([
+            ("SANDBOX", "alice"),
+            ("SERVICE_IDENTITY", "nest_sandbox"),
+        ]);
+        assert_eq!(
+            sandbox_of_alice,
+            OnBehalfOf::User(UserReason::SandboxCertificate)
+        );
+        assert!(CommandOrigin::from(sandbox_of_alice).is_user());
+        assert_eq!(
+            OnBehalfOf::from_identities([("SANDBOX", "alice"), ("USER", "alice")]),
+            OnBehalfOf::User(UserReason::UserCertificate),
+            "a person's own identity decides before their sandbox's"
+        );
+        assert_eq!(
+            OnBehalfOf::from_identities([("SANDBOX", "alice"), ("CREWMATE", "123")]),
+            OnBehalfOf::Crewmate,
+            "a Crewmate in a person's sandbox is still a Crewmate"
+        );
+        for owner in ["devenvuser2556", "svcscm", "svc-some_service"] {
+            assert_eq!(
+                OnBehalfOf::from_identities([
+                    ("SANDBOX", owner),
+                    ("SERVICE_IDENTITY", "www_sandbox"),
+                ]),
+                OnBehalfOf::NonUser(NonUserReason::NoUserIdentity),
+                "`{owner}` is not a person"
+            );
+        }
+        assert_eq!(
+            OnBehalfOf::from_identities([("SANDBOX", "devenvuser2556"), ("SANDBOX", "alice")]),
+            OnBehalfOf::User(UserReason::SandboxCertificate),
+            "one owner who is a person is enough"
         );
     }
 

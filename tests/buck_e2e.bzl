@@ -18,6 +18,7 @@ load("@fbsource//tools/build_defs/xplat:shims.bzl", "xplat_shims")
 load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
 load("@fbsource//tools/target_determinator/macros:ci_hint.bzl", "ci_hint")
 load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
+load(":e2e_common.bzl", "BUCK2_NON_ISOLATED_CI_SRCS", _e2e_flavor = "e2e_flavor", _remove_ci_labels = "remove_ci_labels")
 
 def buck_e2e_test(
     name,
@@ -216,29 +217,8 @@ def buck_e2e_test(
         )
 
     if e2e_flavor == "buck2_non_isolated":
-        # These are buck2's own non-isolated e2e tests. Add a ci hint indicating
-        # that they depend on many of the macros in the repo. Intentionally
-        # don't do this for other users of `buck2_e2e_test` in the repo
-        BUCK2_E2E_TEST_CI_SRCS = [
-            "fbandroid/buck2/**",
-            "fbcode/buck2/cfg/**",
-            "fbcode/buck2/prelude/**",
-            "fbcode/buck2/platform/**",
-            "fbcode/buck2/toolchains/**",
-            "fbcode/buck2/tests/targets/**",
-            "fbobjc/buck2/**",
-            "xplat/buck2/**",
-            "xplat/toolchains/**",
-            "!xplat/toolchains/gator/**",
-            "!xplat/toolchains/android/ndk/**",
-            "fbcode/hermetic_infra/fdb/**",
-            "tools/build_defs/**",
-            "!tools/build_defs/llvm/**",
-            "arvr/tools/build_defs/config/**",
-            ".buckconfig",
-            "tools/buckconfigs/**",
-        ]
-        ci_srcs = ci_srcs + BUCK2_E2E_TEST_CI_SRCS
+        # Intentionally don't do this for other users of `buck2_e2e_test`.
+        ci_srcs = ci_srcs + BUCK2_NON_ISOLATED_CI_SRCS
     if ci_srcs or ci_deps:
         ci_hint(
             ci_srcs = ci_srcs,
@@ -251,19 +231,6 @@ def buck_e2e_test(
             default_target_platform = platform_utils.get_cxx_platform_for_current_buildfile().target_platform,
         )
 
-def _e2e_flavor():
-    # For autodeps
-    read_package_value = getattr(native, "read_package_value", None)
-    flavor = read_package_value and read_package_value("buck2_e2e_test.flavor")
-    if flavor == None and not is_full_meta_repo():
-        # Open source does not get the `PACKAGE` files that set the flavor.
-        package = native.package_name()
-        if package.startswith("tests/core/"):
-            return "isolated"
-        if package.startswith("tests/e2e/") or package == "tests/e2e":
-            return "buck2_non_isolated"
-    return flavor
-
 def _is_rust_test(name, srcs):
     rust = [src for src in srcs if src.endswith(".rs")]
     if rust and len(rust) != len(srcs):
@@ -272,20 +239,6 @@ def _is_rust_test(name, srcs):
 
 def _crate_name(name):
     return "".join([c if c.isalnum() or c == "_" else "_" for c in name.elems()])
-
-def _remove_ci_labels(labels, removals):
-    """Apply CI removals without discarding CI labels the caller set.
-
-    Only the last `ci:overwrite` group on a target counts, so the caller's CI
-    labels must live in the same group as the removals.
-    """
-    ci_labels = [label for label in labels if label.startswith("ci:")]
-    other_labels = [label for label in labels if not label.startswith("ci:")]
-    if "ci:overwrite" in ci_labels:
-        for remove in removals:
-            ci_labels = remove(ci_labels)
-        return other_labels + ci_labels
-    return other_labels + ci.labels(*(ci_labels + removals))
 
 def buck2_e2e_test(
     name,

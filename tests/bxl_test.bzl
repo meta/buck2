@@ -6,8 +6,143 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-load("@fbcode//buck2/tests:buck_e2e.bzl", "buck2_e2e_test")
 load("@fbcode_macros//build_defs:export_files.bzl", "export_file")
+load("@fbcode_macros//build_defs:platform_utils.bzl", "platform_utils")
+load("@fbcode_macros//build_defs:python_unittest.bzl", "python_unittest")
+load("@fbcode_macros//build_defs/lib:re_test_utils.bzl", "re_test_utils")
+load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
+load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load("@fbsource//tools/target_determinator/macros:ci_hint.bzl", "ci_hint")
+load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
+load(":e2e_common.bzl", "BUCK2_NON_ISOLATED_CI_SRCS", "e2e_flavor", _remove_ci_labels = "remove_ci_labels")
+
+def bxl_e2e_test(
+    name,
+    srcs,
+    contacts = None,
+    base_module = None,
+    labels = (),
+    deps = None,
+    env = None,
+    resources = None,
+    skip_for_os = (),
+    serialize_test_cases = None,
+    cfg_modifiers = None,
+    ci_srcs = [],
+    ci_deps = [],
+    ci_hint_reason = None,
+    compatible_with = None,
+    heavyweight_threads = "4",
+    remote_execution = None,
+    network_access = None,
+    visibility = None,
+    typing_validation = None,
+    test_with_reverted_buck2 = False,
+    # Kept for compatibility with existing callers that passed `buck2_e2e_test` kwargs.
+    use_buck_api = False,  # @unused
+    meta_only = False,  # @unused
+):
+    """
+    Lightweight `python_unittest` macro for deployed-buck2 BXL tests (`bxl_test`,
+    `check_dependencies_test`, and similar).
+
+    Unlike `buck2_e2e_test`, this only depends on `fbcode//buck2/tests/e2e_util:utilities`
+    (PUBLIC) and never depends on `fbcode//buck2/tests/e2e_util/api:api`, so adding these
+    tests anywhere in the repo does not require visibility changes in `fbcode/buck2`.
+    """
+    if not is_full_meta_repo():
+        return
+
+    labels = list(labels or [])
+    if remote_execution == None and not re_test_utils.labels_have_re_signal(labels):
+        remote_execution = False
+    if network_access == None:
+        network_access = network_access_utils.all()
+
+    for s in skip_for_os:
+        if s not in ["darwin", "windows"]:
+            fail("Skipped os must be one of darwin or windows, not {}".format(s))
+
+    heavyweight_label = {
+        "": "",
+        "4": "heavyweight",
+        "8": "heavyweight8_experimental",
+    }.get(heavyweight_threads)
+    if heavyweight_label == None:
+        fail("Unsupported heavyweight thread count: {}".format(heavyweight_threads))
+    labels.append(heavyweight_label)
+
+    if serialize_test_cases == None or serialize_test_cases:
+        labels.append("serialize_test_cases")
+
+    ci_removals = []
+    if "darwin" in skip_for_os:
+        ci_removals.append(ci.remove(ci.mac(ci.aarch64(ci.opt()))))
+    if "windows" in skip_for_os:
+        ci_removals.append(ci.remove(ci.windows(ci.opt())))
+    if ci_removals:
+        labels = _remove_ci_labels(labels, ci_removals)
+
+    test_env = dict(env or {})
+    test_env["RUST_BACKTRACE"] = "1"
+    test_env["RUST_LIB_BACKTRACE"] = "0"
+    test_env["TEST_EXECUTABLE"] = "buck2"
+    test_env["BUCK2_HARD_ERROR"] = "false"
+    test_env["BUCK2_E2E_TEST_FLAVOR"] = "any"
+    test_env["BUCK2_RUNTIME_THREADS"] = heavyweight_threads
+    test_env["BUCK2_MAX_BLOCKING_THREADS"] = heavyweight_threads
+
+    if deps == None:
+        test_deps = ["fbcode//buck2/tests/e2e_util:utilities"]
+    elif type(deps) == "tuple":
+        test_deps = list(deps) + ["fbcode//buck2/tests/e2e_util:utilities"]
+    else:
+        test_deps = deps + ["fbcode//buck2/tests/e2e_util:utilities"]
+
+    if e2e_flavor() == "buck2_non_isolated":
+        # A `PACKAGE` file marks Buck2's own trees, and authors there don't
+        # pass `ci_srcs`. No other package sets the flavor.
+        ci_srcs = list(ci_srcs) + BUCK2_NON_ISOLATED_CI_SRCS
+
+    kwargs = {"visibility": visibility} if visibility != None else {}
+    variants = [(name, test_env)]
+    if test_with_reverted_buck2:
+        reverted_env = dict(test_env)
+        reverted_env["BUCK2_CHANNEL"] = "previous"
+        variants.append((name + "_with_reverted_buck2", reverted_env))
+
+    for target_name, variant_env in variants:
+        python_unittest(
+            name = target_name,
+            base_module = base_module,
+            srcs = srcs,
+            labels = labels,
+            deps = test_deps,
+            env = variant_env,
+            emails = contacts,
+            remote_execution = remote_execution,
+            network_access = network_access,
+            resources = resources,
+            skip_on_mode_mac = "darwin" in skip_for_os,
+            skip_on_mode_win = "windows" in skip_for_os,
+            modifiers = cfg_modifiers or [],
+            compatible_with = compatible_with,
+            supports_static_listing = False,
+            typing_validation = typing_validation,
+            **kwargs,
+        )
+
+        if ci_srcs or ci_deps:
+            # The caller's `ci_srcs`/`ci_deps`, plus the flavor's patterns above.
+            # @lint-ignore BUCKLINT
+            ci_hint(
+                ci_srcs = ci_srcs,
+                ci_deps = ci_deps,
+                reason = ci_hint_reason or "BXL tests inspect targets outside their direct build graph dependencies",
+                target = target_name,
+                compatible_with = compatible_with,
+                default_target_platform = platform_utils.get_cxx_platform_for_current_buildfile().target_platform,
+            )
 
 def bxl_test(src, name = None, labels = None, buck_args: list[str] | None = None, bxl_args: list[str] | None = None, env: dict[str, str] | None = None, **kwargs):
     """
@@ -62,13 +197,10 @@ def bxl_test(src, name = None, labels = None, buck_args: list[str] | None = None
     if env:
         merged_env.update(env)
 
-    buck2_e2e_test(
+    bxl_e2e_test(
         name = name,
         env = merged_env,
         srcs = {"fbcode//buck2/tests/e2e_util:test_bxl_template.py": "test_bxl_template.py"},
         labels = ["bxl_test"] + (labels if labels else []),
-        test_with_compiled_buck2 = False,
-        test_with_deployed_buck2 = True,
-        skip_deployed_buck2_version_dep = True,
         **kwargs,
     )

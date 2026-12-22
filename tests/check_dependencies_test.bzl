@@ -6,12 +6,12 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-load("@fbcode//buck2/tests:buck_e2e.bzl", "buck2_e2e_test")
 # @oss-disable[end= ]: load("@fbcode//buck2/tests:check_dependencies_legacy_ci_hints.fb.bzl", "legacy_explicit_ci_hints")
 load("@fbcode_macros//build_defs:native_rules.bzl", "buck_genrule")
 load("@fbsource//tools/build_defs/testinfra:network_access_utils.bzl", "network_access_utils")
 load("@fbsource//tools/build_defs/windows:powershell.bzl", "powershell_cmd_exe")
 load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
+load(":bxl_test.bzl", "bxl_e2e_test")
 
 # This is meant to be Open-source friendly. In our e2e tests, we invoke a variant from
 # tools/build_defs/check_dependencies_test.bzl that passes additional arguments for meta specific allowlist.
@@ -55,17 +55,13 @@ def _check_dependencies_test(name, target, contacts, env, labels: list[str], dep
             if q not in ci_deps:
                 ci_deps.append(q)
     ci_hint_reason = kwargs.pop("ci_hint_reason", None) or "The test checks the dependency graph of the targets in `ci_deps`."
-    buck2_e2e_test(
+    bxl_e2e_test(
         contacts = contacts,
         name = name,
         srcs = {"fbcode//buck2/tests/e2e_util:test_bxl_check_dependencies_template.py": "test_bxl_check_dependencies_template.py"},
         env = env,
         heavyweight_threads = "8",
         labels = labels,
-        test_with_compiled_buck2 = False,
-        test_with_deployed_buck2 = True,
-        skip_deployed_buck2_version_dep = True,
-        use_buck_api = False,
         # Declare the audited target via `ci_deps` (which emits a `ci_hint`) rather than a
         # never-matching `select` dep, so configured target filtering keeps the test when the
         # audited target changes without configuring it for the test's platform.

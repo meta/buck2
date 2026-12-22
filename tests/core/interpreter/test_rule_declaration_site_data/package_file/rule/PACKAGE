@@ -1,0 +1,5 @@
+# @nolint
+
+load("//:impls.bzl", "impl")
+
+rule(impl = impl, attrs = {})

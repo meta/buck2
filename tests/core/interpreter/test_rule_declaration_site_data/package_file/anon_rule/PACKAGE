@@ -1,0 +1,5 @@
+# @nolint
+
+load("//:impls.bzl", "impl")
+
+anon_rule(impl = impl, attrs = {}, artifact_promise_mappings = {})

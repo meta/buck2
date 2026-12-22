@@ -1,0 +1,3 @@
+load("//:impls.bzl", "bxl_impl")
+
+bxl.anon_rule(impl = bxl_impl, attrs = {})

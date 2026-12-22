@@ -176,8 +176,10 @@ enum RuleError {
         "Rule defined with both `is_configuration_rule` and `is_toolchain_rule`, these options are mutually exclusive"
     )]
     IsConfigurationAndToolchain,
-    #[error("`rule` can only be declared in bzl files")]
-    RuleNotInBzl,
+    #[error("`{0}` can only be declared in bzl files")]
+    RuleNotInBzl(&'static str),
+    #[error("`bxl.anon_rule` can only be declared in bxl files")]
+    BxlAnonRuleNotInBxl,
     #[error("Cannot specify `cfg` and `supports_incoming_transition` at the same time")]
     CfgAndSupportsIncomingTransition,
     #[error("{0} rules do not support incoming transitions")]
@@ -267,13 +269,14 @@ impl<'v> StarlarkRuleCallable<'v> {
             (PerFileTypeContext::Bxl(bxl_path), RuleImpl::BxlAnon(_)) => {
                 BzlOrBxlPath::Bxl(bxl_path.clone())
             }
-            (PerFileTypeContext::Bxl(_), RuleImpl::BuildRule(_)) => {
-                return Err(RuleError::RuleNotInBzl.into());
+            (_, RuleImpl::BuildRule(_)) => {
+                let function = match artifact_promise_mappings {
+                    Some(_) => "anon_rule",
+                    None => "rule",
+                };
+                return Err(RuleError::RuleNotInBzl(function).into());
             }
-            // TODO(nero): add error for it
-            (_, _) => unreachable!(
-                "unreachable, since bxl.anon_rule is not registered for eval for bzl files"
-            ),
+            (_, RuleImpl::BxlAnon(_)) => return Err(RuleError::BxlAnonRuleNotInBxl.into()),
         };
 
         let attrs = attrs

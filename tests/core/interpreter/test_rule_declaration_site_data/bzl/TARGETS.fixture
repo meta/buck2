@@ -1,0 +1,1 @@
+load(":defs.bzl", "my_rule")  # @unused

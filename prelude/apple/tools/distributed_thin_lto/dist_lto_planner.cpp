@@ -214,7 +214,7 @@ static void writeLinkPlan(std::vector<int>& nonLTOObjectFiles) {
   stream << folly::json::serialize(json, jsonSerializationOptions);
 }
 
-static folly::coro::Task<void> writeOptimizationPlanForObjectFile(
+static folly::coro::movable_task<void> writeOptimizationPlanForObjectFile(
     const std::string& inputObjectFilePath,
     const ObjectFileRecord* objectFile,
     const ObjectFileRecordsMapTy& objectFileRecordsMap,
@@ -294,7 +294,7 @@ int main(int argc, char** argv) {
       parseLoadedObjectFiles();
 
   std::vector<int> nonLTOObjectFiles;
-  std::vector<folly::coro::Task<void>> tasks;
+  std::vector<folly::coro::movable_task<void>> tasks;
   for (const auto& [inputObjectFilePath, objectFileRecord] :
        objectFileRecordsMap) {
     tasks.push_back(writeOptimizationPlanForObjectFile(

@@ -1606,7 +1606,6 @@ impl<R> DiskTree<R> {
 }
 
 #[cfg(test)]
-#[allow(unused_must_use)] // setups load roots that cannot nest
 mod tests {
     use buck2_common::file_ops::metadata::FileMetadata;
     use buck2_common::file_ops::metadata::TrackedFileDigest;
@@ -1681,7 +1680,7 @@ mod tests {
                     "buck-out/v2/gen/fbcode/0123456789abcdef/project{}/target{t}/__target{t}__/out{o}.o",
                     t % 50
                 );
-                tree.load(path(&p), tracked(file(&p)));
+                assert!(tree.load(path(&p), tracked(file(&p))), "{p}");
             }
         }
         tree
@@ -1780,7 +1779,7 @@ mod tests {
         fn with(present: &[(&str, &str)]) -> Self {
             let mut h = Self::new();
             for (p, content) in present {
-                h.tree.load(path(p), tracked(file(content)));
+                assert!(h.tree.load(path(p), tracked(file(content))), "{p}");
             }
             h
         }
@@ -1794,7 +1793,7 @@ mod tests {
                     .iter()
                     .any(|other| *other != *p && path(other).starts_with(path(p)))
                 {
-                    h.tree.load(path(p), tracked(file(p)));
+                    assert!(h.tree.load(path(p), tracked(file(p))), "{p}");
                 }
             }
             h
@@ -1931,8 +1930,8 @@ mod tests {
     #[test]
     fn test_lookup_reads_inside_a_tracked_directory() {
         let mut tree = Tree::new();
-        tree.load(path("d"), tracked(dir(&[("a", "A"), ("sub/b", "B")])));
-        tree.load(path("f"), tracked(file("F")));
+        assert!(tree.load(path("d"), tracked(dir(&[("a", "A"), ("sub/b", "B")]))));
+        assert!(tree.load(path("f"), tracked(file("F"))));
         assert!(matches!(tree.lookup(&path("d")), Lookup::Exact(_)));
         assert!(tree.matches(&path("d/a"), &file("A"), &LinkTypes::Untyped));
         assert!(!tree.matches(&path("d/a"), &file("B"), &LinkTypes::Untyped));
@@ -1958,8 +1957,8 @@ mod tests {
     #[test]
     fn test_loaded_roots_are_trusted() {
         let mut h = Harness::new();
-        h.tree.load(path("x"), tracked(file("x")));
-        h.tree.load(path("d/a"), tracked(file("a")));
+        assert!(h.tree.load(path("x"), tracked(file("x"))));
+        assert!(h.tree.load(path("d/a"), tracked(file("a"))));
 
         let granted = h.granted(1, "x", content(file("x")));
         assert_eq!(granted.mode, Mode::Read);
@@ -2039,13 +2038,15 @@ mod tests {
             ("disk", Want::Content(d.dupe(), typed(&[])), Mode::Read),
         ] {
             let mut h = Harness::new();
-            h.tree.load(
+            assert!(h.tree.load(
                 path("d"),
                 tracked_with(d.dupe(), typed(&[("sub/link", directory)])),
+            ));
+            assert!(h.tree.load(path("u"), tracked(d.dupe())));
+            assert!(
+                h.tree
+                    .load(path("disk"), tracked_with(d.dupe(), typed(&[])))
             );
-            h.tree.load(path("u"), tracked(d.dupe()));
-            h.tree
-                .load(path("disk"), tracked_with(d.dupe(), typed(&[])));
             assert_eq!(h.granted(0, p, want).mode, mode, "`{p}`");
             h.finish();
         }
@@ -2128,10 +2129,10 @@ mod tests {
             (LinkTypes::Untyped, typed(&[]), vec![]),
         ] {
             let mut h = Harness::new();
-            h.tree.load(
+            assert!(h.tree.load(
                 path("d/sub"),
                 tracked_with(sub_with_link.dupe(), child_links),
-            );
+            ));
             let granted = h.granted(0, "d", Want::Content(d_with_link.dupe(), parent_links));
             assert_eq!(granted.mode, Mode::Write);
             assert_eq!(paths(&granted.exclusions), excluded);
@@ -2141,7 +2142,7 @@ mod tests {
         // An untyped child with no symlinks (such as a regular file) is still excluded under a
         // typed parent write.
         let mut h = Harness::new();
-        h.tree.load(path("d/b"), tracked(file("B")));
+        assert!(h.tree.load(path("d/b"), tracked(file("B"))));
         let granted = h.granted(
             0,
             "d",
@@ -2157,10 +2158,10 @@ mod tests {
         // Reporting a parent that leaves out an excluded child's link type preserves the child's
         // recorded type, while reporting a contradicting type is refused.
         let mut h = Harness::new();
-        h.tree.load(
+        assert!(h.tree.load(
             path("d/sub"),
             tracked_with(dir(&[("a", "A")]), typed(&[("link", LinkType::Directory)])),
-        );
+        ));
         let granted = h.granted(0, "d", Want::Content(d.dupe(), typed(&[])));
         assert_eq!(paths(&granted.exclusions), vec!["d/sub"]);
         let Some(Hold::Write(hold)) = h.holds.remove(&0) else {
@@ -2186,7 +2187,7 @@ mod tests {
         // Regression test: an untyped child with symlinks must not be excluded by a typed parent
         // download, so a later reader on the child cannot slip ahead of a queued typed request.
         let mut h = Harness::new();
-        h.tree.load(path("d/sub"), tracked(sub_with_link.dupe()));
+        assert!(h.tree.load(path("d/sub"), tracked(sub_with_link.dupe())));
         let g1 = h.granted(
             1,
             "d",
@@ -2202,10 +2203,10 @@ mod tests {
         // `d`) must still exclude `d/sub` and proceed once A releases `d`, rather than deadlocking
         // on C's read lease.
         let mut h = Harness::new();
-        h.tree.load(
+        assert!(h.tree.load(
             path("d/sub"),
             tracked_with(sub_with_link.dupe(), typed(&[("link", LinkType::File)])),
-        );
+        ));
         let g1 = h.granted(1, "d", Want::Content(d_with_link.dupe(), typed(&[])));
         assert_eq!(paths(&g1.exclusions), vec!["d/sub"]);
         h.queued(
@@ -2250,7 +2251,7 @@ mod tests {
     #[test]
     fn test_an_expansion_keeps_the_link_types() {
         let mut h = Harness::new();
-        h.tree.load(
+        assert!(h.tree.load(
             path("d"),
             tracked_with(
                 dir(&[("a", "A"), ("sub/a", "A")]),
@@ -2259,7 +2260,7 @@ mod tests {
                     ("sub/x/link", LinkType::File),
                 ]),
             ),
-        );
+        ));
         h.granted(0, "d/new", Want::Write);
         for (p, links) in [
             ("d/a", typed(&[])),
@@ -2290,8 +2291,10 @@ mod tests {
     #[test]
     fn test_a_write_inside_a_directory_expands_it() {
         let mut h = Harness::new();
-        h.tree
-            .load(path("d"), tracked(dir(&[("a", "A"), ("b", "B")])));
+        assert!(
+            h.tree
+                .load(path("d"), tracked(dir(&[("a", "A"), ("b", "B")])))
+        );
         let effects = h.tree.acquire(path("d/a"), Want::Write, RequestId(0), 0);
         // `d/a` is added by the expansion and untracked in the same change.
         assert_eq!(removed(&effects.change), vec!["d", "d/a"]);
@@ -2314,7 +2317,7 @@ mod tests {
     #[test]
     fn test_a_write_deep_inside_a_directory_expands_every_level() {
         let mut h = Harness::new();
-        h.tree.load(
+        assert!(h.tree.load(
             path("d"),
             tracked(dir(&[
                 ("a", "A"),
@@ -2322,7 +2325,7 @@ mod tests {
                 ("s/t/y", "Y"),
                 ("s/z", "Z"),
             ])),
-        );
+        ));
         h.granted(0, "d/s/t/x", Want::Write);
         assert_eq!(roots(&h.tree), vec!["d/a", "d/s/t/y", "d/s/z"]);
         h.report(0, file("X2"));
@@ -2371,8 +2374,10 @@ mod tests {
     #[test]
     fn test_a_write_grant_carries_what_it_displaced() {
         let mut h = Harness::with(&[("a", "a")]);
-        h.tree
-            .load(path("d"), tracked(dir(&[("x", "x"), ("y", "y")])));
+        assert!(
+            h.tree
+                .load(path("d"), tracked(dir(&[("x", "x"), ("y", "y")])))
+        );
         // A tracked root: its entry.
         let displaced = h.granted(0, "a", Want::Write).displaced;
         assert!(displaced.is_some_and(|entry| entry.matches(&file("a"))));
@@ -2389,7 +2394,7 @@ mod tests {
     #[test]
     fn test_touch_finds_the_containing_root() {
         let mut tree = Tree::new();
-        tree.load(path("d"), tracked(dir(&[("a", "A")])));
+        assert!(tree.load(path("d"), tracked(dir(&[("a", "A")]))));
         let now = Timestamp::from_second(1000).unwrap();
         assert_eq!(tree.touch(&path("d/a"), now), Some(path("d")));
         assert_eq!(tree.touch(&path("e"), now), None);
@@ -2402,8 +2407,10 @@ mod tests {
     #[test]
     fn test_a_lease_inside_a_tracked_directory_survives_its_expansion() {
         let mut h = Harness::new();
-        h.tree
-            .load(path("d"), tracked(dir(&[("a", "A"), ("b", "B")])));
+        assert!(
+            h.tree
+                .load(path("d"), tracked(dir(&[("a", "A"), ("b", "B")])))
+        );
         h.granted(1, "d/a", content(file("A")));
         h.granted(2, "d/b", Want::Write);
         assert_eq!(roots(&h.tree), vec!["d/a"]);
@@ -2762,7 +2769,7 @@ mod tests {
         // Without an expectation, any tracked content will do, inside a directory included, and
         // the hold is still no use of it.
         let mut h = Harness::new();
-        h.tree.load(path("d"), tracked(dir(&[("a", "A")])));
+        assert!(h.tree.load(path("d"), tracked(dir(&[("a", "A")]))));
         let hold = h
             .tree
             .hold_for_reading(path("d/a"), None)

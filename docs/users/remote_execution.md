@@ -81,9 +81,10 @@ Buck2 can use a remote cache on its own, with every action still run locally.
 The server needs the action cache, CAS and capabilities services of the
 [remote execution API](https://github.com/bazelbuild/remote-apis), and the
 ByteStream service for large files.
-[bazel-remote](https://github.com/buchgr/bazel-remote) provides all of them.
-This is a low-effort way to share build results between checkouts on one
-machine, or across a small team.
+[bazel-remote](https://github.com/buchgr/bazel-remote) provides all of them. For
+a server without the capabilities service, set `capabilities = false` under
+`[buck2_re_client]`. A cache like this is a low-effort way to share build
+results between checkouts on one machine, or across a small team.
 
 Start the cache, here bazel-remote with its gRPC endpoint on port 9092:
 
@@ -136,7 +137,8 @@ Buck2 restarts its daemon when `[buck2_re_client]` changes in `.buckconfig` or
 `.buckconfig.local`. If you change it in a file that one of those includes, run
 `buck2 kill` for the change to take effect.
 
-A cache key covers an action's command line, environment and declared inputs,
-but not tools or headers that the action finds on the host outside of them.
-Share a cache only between machines whose toolchains match, or use hermetic
-toolchains.
+A cache key covers an action's command line, declared inputs and the environment
+variables that the action sets. It does not cover variables that a local action
+inherits from the host, such as `PATH` or `LANG`, or tools and headers that it
+finds on the host. Share a cache only between machines where these match, or use
+hermetic toolchains and set the variables that affect outputs in the action.

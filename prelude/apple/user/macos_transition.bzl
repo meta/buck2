@@ -7,6 +7,7 @@
 # above-listed licenses.
 
 load("@prelude//apple:apple_target_sdk_version.bzl", "get_target_sdk_version_map")
+load("@prelude//apple:versions.bzl", "TARGET_SDK_VERSIONS")
 load("@prelude//transitions:utils.bzl", "transition_utils")
 load("@prelude//utils:expect.bzl", "expect")
 
@@ -15,6 +16,15 @@ Transition from catalyst SDK to macOS SDK. Used for AppKit extension bundle rule
 Transforms both OS and SDK constraints.
 Only sanity check for source configuration is done.
 """
+
+_MACCATALYST_VERSION_REF_PREFIX = "maccatalyst_version_"
+
+def _maccatalyst_version(refs: struct, value: ConstraintValueInfo) -> str:
+    for version in get_target_sdk_version_map():
+        ref = getattr(refs, _MACCATALYST_VERSION_REF_PREFIX + version, None)
+        if ref != None and ref[ConstraintValueInfo] == value:
+            return version
+    fail("No macOS target SDK version for macCatalyst target SDK version {}".format(value.label))
 
 def _macos_transition_impl(platform: PlatformInfo, refs: struct) -> PlatformInfo:
     # This functions operates in the following way:
@@ -49,10 +59,8 @@ def _macos_transition_impl(platform: PlatformInfo, refs: struct) -> PlatformInfo
     constraint_target_sdk_version = refs.target_sdk_version[ConstraintSettingInfo]
     old_target_sdk_version = transition_utils.get_constraint_value(platform, constraint_target_sdk_version)
     if old_target_sdk_version != None:
-        # Get last part of constraint as macCatalyst version
-        maccatalyst_version = str(old_target_sdk_version.label).split("-")[-1]
-
         # Replace target-sdk-version constraint with macOS equivalent from mapping
+        maccatalyst_version = _maccatalyst_version(refs, old_target_sdk_version)
         updated_constraints[constraint_target_sdk_version.label] = getattr(refs, maccatalyst_version)[ConstraintValueInfo]
 
     new_cfg = ConfigurationInfo(
@@ -73,4 +81,9 @@ refs = {
     "target_sdk_version": "config//version:constraint-setting-target-sdk-version",
 }
 refs.update(get_target_sdk_version_map())
+refs.update({
+    _MACCATALYST_VERSION_REF_PREFIX + version: "config//version:constraint-value-target-sdk-version-" + version
+    for version in get_target_sdk_version_map()
+    if version in TARGET_SDK_VERSIONS
+})
 macos_transition = transition(impl = _macos_transition_impl, refs = refs)

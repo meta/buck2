@@ -1,6 +1,5 @@
 {
-  "name": "buck2_explain",
-  "version": "0.0.1",
+  "private": true,
   "license": "MIT OR Apache-2.0",
   "dependencies": {
     "flatbuffers": "23.5.26",

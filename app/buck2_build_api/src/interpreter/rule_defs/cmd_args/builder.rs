@@ -44,6 +44,7 @@ use crate::interpreter::rule_defs::cmd_args::regex::CmdArgsRegex;
 use crate::interpreter::rule_defs::cmd_args::shlex_quote::shlex_quote;
 use crate::interpreter::rule_defs::cmd_args::sink::CommandLineSink;
 use crate::interpreter::rule_defs::cmd_args::traits::ArtifactPathMapper;
+use crate::interpreter::rule_defs::cmd_args::traits::MappedArtifactPathResolver;
 use crate::interpreter::rule_defs::transitive_set::TransitiveSetOrdering;
 
 #[derive(Debug, buck2_error::Error)]
@@ -53,6 +54,10 @@ enum CommandLineOptionsError {
     TooManyParentCalls(String, u32),
     #[error("Command line args in this position do not support write-to-file macros")]
     WriteToFileMacroNotSupported,
+    #[error("Cell paths are not available to actions with `artifact_paths`; use a mapped artifact")]
+    CellPathInMappedAction,
+    #[error("Cannot render absolute paths for an action with `artifact_paths`")]
+    AbsolutePathInMappedAction,
 }
 
 fn path_popn(path: &mut ProjectRelativePathBuf, parents: u32) -> buck2_error::Result<()> {
@@ -96,48 +101,92 @@ fn unpack_relative_origin<'v>(
     })
 }
 
+#[derive(Clone, Copy)]
+enum ArtifactPathResolution<'a> {
+    Buck(&'a dyn ArtifactPathMapper),
+    Mapped {
+        resolver: &'a dyn MappedArtifactPathResolver,
+        cwd: &'a ProjectRelativePath,
+    },
+}
+
+impl<'a> ArtifactPathResolution<'a> {
+    fn new(mapper: &'a dyn ArtifactPathMapper) -> Self {
+        match mapper.mapped_resolver() {
+            Some(resolver) => Self::Mapped {
+                resolver,
+                cwd: resolver.working_directory(),
+            },
+            None => Self::Buck(mapper),
+        }
+    }
+
+    fn working_directory(self) -> Option<&'a ProjectRelativePath> {
+        match self {
+            Self::Mapped { cwd, .. } => Some(cwd),
+            Self::Buck(_) => None,
+        }
+    }
+
+    fn resolve(
+        self,
+        artifact: &Artifact,
+        fs: &ArtifactFs,
+        is_output: bool,
+        is_relative_origin: bool,
+    ) -> buck2_error::Result<Cow<'a, ProjectRelativePath>> {
+        match self {
+            Self::Mapped { resolver, .. } => {
+                Ok(Cow::Borrowed(resolver.resolve(artifact, is_output)?))
+            }
+            Self::Buck(mapping) => {
+                let path = if is_output {
+                    artifact.resolve_path(fs, Some(&ContentBasedPathHash::for_output_artifact()))?
+                } else {
+                    // FIXME(JakobDegen): Just checking the artifact path mapping here is pretty fragile,
+                    // it's very unclear what the conditions are under which things end up in there so there
+                    // may be surprise behavior changes. I had tried just doing the `RelativePathResolution`
+                    // version unconditionally, but that breaks a bunch of genrules which do
+                    // `srcs.project("a").relative_to(srcs)` and expect that to not have any `..`
+                    // components. Fixing those genrules might be ok, or doing some other more principled
+                    // thing (like omitting `..` components only if the artifact on both sides is the same)
+                    // might be ok too
+                    let hash =
+                        mapping.get(artifact).or(is_relative_origin
+                            .then_some(&ContentBasedPathHash::RelativePathResolution));
+                    artifact.resolve_path(fs, hash)?
+                };
+                Ok(Cow::Owned(path))
+            }
+        }
+    }
+}
+
 fn finish_relative_to_path(
     o: &RelativeToOption,
     fs: &ArtifactFs,
-    artifact_path_mapping: &'_ dyn ArtifactPathMapper,
+    artifact_paths: ArtifactPathResolution<'_>,
 ) -> buck2_error::Result<ProjectRelativePathBuf> {
     match o {
         RelativeToOption::Path(p) => Ok(p.to_owned()),
         RelativeToOption::CellPath(cell_path, parents) => {
+            if artifact_paths.working_directory().is_some() {
+                return Err(CommandLineOptionsError::CellPathInMappedAction.into());
+            }
             let mut p = fs.resolve_cell_path(*cell_path)?;
             path_popn(&mut p, *parents)?;
             Ok(p)
         }
-        RelativeToOption::OutputArtifact(a, parents) => {
-            let mut p = a.resolve_path(fs, Some(&ContentBasedPathHash::for_output_artifact()))?;
-            path_popn(&mut p, *parents)?;
-            Ok(p)
-        }
-        RelativeToOption::Artifact(a, parents) => {
-            // If we have the actual path of the artifact (e.g. because it is an input to the
-            // action), then we use that to resolve the relative path normally.
-            //
-            // Otherwise, we have a trick where we use a unique constant value to resolve the path.
-            // This works because it guarantees that we get enough `..` components to walk past the
-            // content hashes:
-            // - "a/b/hash1/c".relative_to("a/b/hash2/d") => "../../hash1/c"
-            // - "a/b/hash1/c".relative_to("a/b/placeholder/d") => "../../hash1/c" Concretely, that
-            // means that relative origins are not required to be inputs to actions
-            //
-            // FIXME(JakobDegen): Just checking the artifact path mapping here is pretty fragile,
-            // it's very unclear what the conditions are under which things end up in there so there
-            // may be surprise behavior changes. I had tried just doing the `RelativePathResolution`
-            // version unconditionally, but that breaks a bunch of genrules which do
-            // `srcs.project("a").relative_to(srcs)` and expect that to not have any `..`
-            // components. Fixing those genrules might be ok, or doing some other more principled
-            // thing (like omitting `..` components only if the artifact on both sides is the same)
-            // might be ok too
-            let hash = artifact_path_mapping
-                .get(a)
-                .unwrap_or(&ContentBasedPathHash::RelativePathResolution);
-            let mut p = a.resolve_path(fs, Some(hash))?;
-            path_popn(&mut p, *parents)?;
-            Ok(p)
+        RelativeToOption::OutputArtifact(artifact, parents)
+        | RelativeToOption::Artifact(artifact, parents) => {
+            let is_output = matches!(o, RelativeToOption::OutputArtifact(..));
+            let path = artifact_paths.resolve(artifact, fs, is_output, true)?;
+            let mut path = match artifact_paths.working_directory() {
+                Some(cwd) => cwd.join(path.as_ref()),
+                None => path.into_owned(),
+            };
+            path_popn(&mut path, *parents)?;
+            Ok(path)
         }
     }
 }
@@ -151,7 +200,7 @@ pub(crate) fn compute_relative_to_path<'v>(
     finish_relative_to_path(
         &unpack_relative_origin(t, parents)?,
         fs,
-        artifact_path_mapping,
+        ArtifactPathResolution::new(artifact_path_mapping),
     )
 }
 
@@ -303,7 +352,7 @@ enum CommandLineBuilderInner<'v, 'a> {
 
 struct CommandLineBuilderRegular<'v, 'a> {
     sink: &'a mut dyn CommandLineSink,
-    artifact_path_mapping: &'a dyn ArtifactPathMapper,
+    artifact_paths: ArtifactPathResolution<'a>,
     fs: &'a ExecutorFs<'a>,
     absolute: bool,
     // Stacks of currently in-scope actions; these are pushed/popped as scopes are entered/exited.
@@ -376,7 +425,7 @@ impl<'v, 'a> CommandLineBuilder<'v, 'a> {
         Self(CommandLineBuilderInner::Regular(
             CommandLineBuilderRegular {
                 sink,
-                artifact_path_mapping,
+                artifact_paths: ArtifactPathResolution::new(artifact_path_mapping),
                 fs,
                 absolute,
                 artifact_options_stack: Vec::new(),
@@ -566,10 +615,7 @@ impl<'v, 'a> CommandLineBuilder<'v, 'a> {
                 Op::PushArtifact(artifact).strong_hash(h);
                 Ok(())
             }
-            CommandLineBuilderInner::Regular(b) => {
-                let p = artifact.resolve_path(b.fs.fs(), b.artifact_path_mapping.get(artifact))?;
-                b.write_project_path(p)
-            }
+            CommandLineBuilderInner::Regular(b) => b.write_artifact_path(artifact, false),
         }
     }
 
@@ -579,13 +625,7 @@ impl<'v, 'a> CommandLineBuilder<'v, 'a> {
                 Op::PushOutputArtifact(artifact).strong_hash(h);
                 Ok(())
             }
-            CommandLineBuilderInner::Regular(b) => {
-                let p = artifact.resolve_path(
-                    b.fs.fs(),
-                    Some(&ContentBasedPathHash::for_output_artifact()),
-                )?;
-                b.write_project_path(p)
-            }
+            CommandLineBuilderInner::Regular(b) => b.write_artifact_path(artifact, true),
         }
     }
 
@@ -614,6 +654,9 @@ impl<'v, 'a> CommandLineBuilder<'v, 'a> {
                 Ok(())
             }
             CommandLineBuilderInner::Regular(b) => {
+                if b.artifact_paths.working_directory().is_some() {
+                    return Err(CommandLineOptionsError::CellPathInMappedAction.into());
+                }
                 let p = b.fs.fs().resolve_cell_path(path)?;
                 b.write_project_path(p)
             }
@@ -663,7 +706,26 @@ impl<'v> CommandLineBuilderRegular<'v, '_> {
         }
     }
 
-    fn write_project_path(&mut self, mut path: ProjectRelativePathBuf) -> buck2_error::Result<()> {
+    fn write_artifact_path(
+        &mut self,
+        artifact: &Artifact,
+        is_output: bool,
+    ) -> buck2_error::Result<()> {
+        let path = self
+            .artifact_paths
+            .resolve(artifact, self.fs.fs(), is_output, false)?;
+        self.write_path(path, self.artifact_paths.working_directory().is_some())
+    }
+
+    fn write_project_path(&mut self, path: ProjectRelativePathBuf) -> buck2_error::Result<()> {
+        self.write_path(Cow::Owned(path), false)
+    }
+
+    fn write_path(
+        &mut self,
+        mut path: Cow<'_, ProjectRelativePath>,
+        path_is_cwd_relative: bool,
+    ) -> buck2_error::Result<()> {
         let ArtifactOptions {
             relative_to,
             absolute_prefix,
@@ -673,6 +735,18 @@ impl<'v> CommandLineBuilderRegular<'v, '_> {
             .artifact_options_stack
             .last()
             .unwrap_or(&DEFAULT_ARTIFACT_OPTIONS);
+        let action_cwd = self.artifact_paths.working_directory();
+        let mut cwd = action_cwd.filter(|p| !p.is_empty());
+        if path_is_cwd_relative && let Some(root) = cwd {
+            if relative_to.is_some() || *parent != 0 {
+                path = Cow::Owned(root.join(path.as_ref()));
+            } else {
+                cwd = None;
+            }
+        }
+        if self.absolute && relative_to.is_none() && action_cwd.is_some() {
+            return Err(CommandLineOptionsError::AbsolutePathInMappedAction.into());
+        }
 
         if *parent != 0 {
             let components = path.iter().count();
@@ -681,23 +755,33 @@ impl<'v> CommandLineBuilderRegular<'v, '_> {
                     CommandLineOptionsError::TooManyParentCalls(path.to_string(), *parent).into(),
                 );
             }
+            let path = path.to_mut();
             for _ in 0..*parent {
                 path.pop();
             }
         }
 
-        let mut rendered = if let Some(relative_to) = relative_to {
-            let p = finish_relative_to_path(relative_to, self.fs.fs(), self.artifact_path_mapping)?
+        let relative_to = relative_to
+            .as_ref()
+            .map(|base| finish_relative_to_path(base, self.fs.fs(), self.artifact_paths))
+            .transpose()?;
+        // Note that for obvious reasons we ignore `absolute` in the case where there's a
+        // `relative_to` provided
+        let mut rendered = if let Some(base) = relative_to.as_deref().or(cwd) {
+            let relative = base
                 .as_forward_relative_path()
                 .as_relative_path()
                 .relative(path.as_forward_relative_path().as_relative_path());
-            path_format(&p, self.fs.path_separator()).into_owned()
+            path_format(&relative, self.fs.path_separator()).into_owned()
         } else if self.absolute {
-            // Note that for obvious reasons we ignore `absolute` in the case where there's a
-            // `relative_to` provided
             path_format_absolute(&path, self.fs.path_separator(), self.fs.fs().fs()).into_owned()
         } else {
-            path_format_owned(path, self.fs.path_separator())
+            match path {
+                Cow::Owned(path) => path_format_owned(path, self.fs.path_separator()),
+                Cow::Borrowed(path) => {
+                    path_format(path.as_ref(), self.fs.path_separator()).into_owned()
+                }
+            }
         };
 
         if let Some(absolute_prefix) = absolute_prefix {

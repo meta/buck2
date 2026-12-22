@@ -11,6 +11,7 @@
 mod artifact_group_values;
 pub mod calculation;
 pub mod deferred;
+pub(crate) mod mapped;
 pub mod promise;
 
 use std::hash::Hash;

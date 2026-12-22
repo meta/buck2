@@ -29,6 +29,7 @@ use buck2_core::execution_types::executor_config::CommandExecutorConfig;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_core::fs::buck_out_path::BuildArtifactPath;
+use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_data::SchedulingMode;
 use buck2_error::BuckErrorContext;
 use buck2_events::dispatch::EventDispatcher;
@@ -55,6 +56,7 @@ use buck2_execute::execute::prepared::PreparedAction;
 use buck2_execute::execute::prepared::PreparedCommand;
 use buck2_execute::execute::request::CommandExecutionRequest;
 use buck2_execute::execute::request::ExecutorPreference;
+use buck2_execute::execute::request::MappedInputTree;
 use buck2_execute::execute::result::CommandExecutionReport;
 use buck2_execute::execute::result::CommandExecutionResult;
 use buck2_execute::execute::result::CommandExecutionStatus;
@@ -73,11 +75,13 @@ use buck2_file_watcher::dep_files::DepFileCache;
 use buck2_file_watcher::dep_files::HasDepFileCache;
 use buck2_file_watcher::mergebase::GetMergebase;
 use buck2_file_watcher::mergebase::Mergebase;
+use buck2_hash::BuckFixedInsertionMap;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_hash::BuckMutInsertionSet;
 use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
 use buck2_hash::buck_mut_insertion_map;
+use buck2_hash::index_map::Iter;
 use buck2_http::HttpClient;
 use buck2_util::strong_hasher::Blake3StrongHasher;
 use derive_more::Display;
@@ -585,6 +589,7 @@ struct BuckActionExecutionContext<'a, 'd> {
     executor: &'a BuckActionExecutor<'d>,
     action: &'a RegisteredAction,
     inputs: BuckMutInsertionMap<ArtifactGroup, ArtifactGroupValues>,
+    mapped_inputs: Vec<Option<Arc<MappedInputTree>>>,
     command_reports: &'a mut Vec<CommandExecutionReport>,
     cancellations: &'a CancellationContext,
 }
@@ -622,6 +627,18 @@ impl ActionExecutionCtx for BuckActionExecutionContext<'_, '_> {
 
     fn artifact_values(&self, artifact: &ArtifactGroup) -> &ArtifactGroupValues {
         self.inputs.get(artifact).unwrap_or_else(|| panic!("Internal error: action {} tried to grab the artifact {} even though it was not an input.", self.action.owner(), artifact))
+    }
+
+    fn staged_inputs(&self) -> Iter<'_, ArtifactGroup, ArtifactGroupValues> {
+        self.inputs.iter()
+    }
+
+    fn staged_mapped_inputs(&self) -> &[Option<Arc<MappedInputTree>>] {
+        &self.mapped_inputs
+    }
+
+    fn has_staged_input(&self, input: &ArtifactGroup) -> bool {
+        self.inputs.contains_key(input)
     }
 
     fn artifact_path_mapping(
@@ -885,6 +902,7 @@ impl ActionExecutionCtx for BuckActionExecutionContext<'_, '_> {
         re_result: Option<&mut TActionResult2>,
         dep_file_bundle: Option<&mut dyn IntoRemoteDepFile>,
         allow_cache_upload: bool,
+        mapped_outputs: Option<&BuckFixedInsertionMap<BuildArtifactPath, ProjectRelativePathBuf>>,
     ) -> buck2_error::Result<CacheUploadResults> {
         let action = self.target();
         Ok(self
@@ -897,6 +915,7 @@ impl ActionExecutionCtx for BuckActionExecutionContext<'_, '_> {
                     mergebase: self.mergebase().0.as_ref(),
                     re_platform: self.re_platform(),
                     allow_cache_upload,
+                    mapped_outputs,
                 },
                 execution_result,
                 re_result,
@@ -924,6 +943,7 @@ impl<'d> BuckActionExecutor<'d> {
         &self,
         waiting_data: WaitingData,
         inputs: BuckMutInsertionMap<ArtifactGroup, ArtifactGroupValues>,
+        mapped_inputs: Vec<Option<Arc<MappedInputTree>>>,
         action: &RegisteredAction,
         cancellations: &CancellationContext,
     ) -> (
@@ -939,6 +959,7 @@ impl<'d> BuckActionExecutor<'d> {
                 executor: self,
                 action,
                 inputs,
+                mapped_inputs,
                 command_reports: &mut command_reports,
                 cancellations,
             };

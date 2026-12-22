@@ -27,7 +27,6 @@ use buck2_core::execution_types::executor_config::MetaInternalExtraParams;
 use buck2_core::execution_types::executor_config::RemoteExecutorDependency;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::fs::project::ProjectRoot;
-use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_data::ReQueueAcquiringDependencies;
 use buck2_data::ReQueueCancelled;
 use buck2_data::ReQueueNoWorkerAvailable;
@@ -101,7 +100,6 @@ use remote_execution::WriteActionResultResponse;
 use tokio::sync::Semaphore;
 
 use crate::digest::CasDigestToReExt;
-use crate::directory::ActionImmutableDirectory;
 use crate::directory::sketch_file_contents;
 use crate::execute::action_digest::ActionDigest;
 use crate::execute::blobs::ActionBlobs;
@@ -133,6 +131,7 @@ use crate::re::stats::OpStats;
 use crate::re::stats::RemoteExecutionClientOpStats;
 use crate::re::stats::RemoteExecutionClientStats;
 use crate::re::ttl::re_expiration_from_ttl;
+use crate::re::uploader::UploadDirectory;
 use crate::re::uploader::UploadStats;
 use crate::re::uploader::Uploader;
 
@@ -410,13 +409,12 @@ impl RemoteExecutionClient {
         .await
     }
 
-    pub async fn upload(
+    pub(crate) async fn upload(
         &self,
         fs: &ProjectRoot,
         materializer: &dyn Materializer,
         blobs: &ActionBlobs,
-        dir_path: &ProjectRelativePath,
-        input_dir: &ActionImmutableDirectory,
+        directory: UploadDirectory<'_>,
         use_case: RemoteExecutorUseCase,
         identity: Option<&ReActionIdentity<'_>>,
     ) -> buck2_error::Result<UploadStats> {
@@ -432,8 +430,7 @@ impl RemoteExecutionClient {
                 fs,
                 self,
                 materializer,
-                dir_path,
-                input_dir,
+                directory,
                 blobs,
                 use_case,
                 identity,

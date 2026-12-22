@@ -2406,6 +2406,7 @@ dependencies = [
  "assert_matches",
  "async-trait",
  "buck2_action_metadata_proto",
+ "buck2_artifact",
  "buck2_build_signals",
  "buck2_cli_proto",
  "buck2_common",

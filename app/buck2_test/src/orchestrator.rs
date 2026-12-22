@@ -1485,6 +1485,7 @@ impl BuckTestOrchestrator<'_> {
                         mergebase: &None,
                         re_platform: executor.re_platform(),
                         allow_cache_upload: true,
+                        mapped_outputs: None,
                     };
                     let _result = match executor
                         .cache_upload(

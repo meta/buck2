@@ -18,11 +18,13 @@ use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::execution_types::executor_config::RePlatformFields;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
+use buck2_core::fs::buck_out_path::BuildArtifactPath;
+use buck2_core::fs::project_rel_path::ProjectRelativePath;
+use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_directory::directory::entry::DirectoryEntry;
 use buck2_error::BuckErrorContext;
 use buck2_events::dispatch::span_async;
 use buck2_execute::digest::CasDigestToReExt;
-use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::directory::ActionDirectoryMember;
 use buck2_execute::directory::directory_to_re_tree;
 use buck2_execute::execute::action_digest_and_blobs::ActionDigestAndBlobs;
@@ -33,12 +35,14 @@ use buck2_execute::execute::cache_uploader::CacheUploadResults;
 use buck2_execute::execute::cache_uploader::DepFileCacheUploadOutcome;
 use buck2_execute::execute::cache_uploader::IntoRemoteDepFile;
 use buck2_execute::execute::cache_uploader::UploadCache;
+use buck2_execute::execute::request::CommandExecutionOutput;
 use buck2_execute::execute::result::CommandExecutionResult;
 use buck2_execute::materialize::materializer::MaterializationPurpose;
 use buck2_execute::materialize::materializer::MaterializeRequest;
 use buck2_execute::materialize::materializer::Materializer;
 use buck2_execute::re::client::ActionCacheWriteType;
 use buck2_execute::re::manager::ManagedRemoteExecutionClient;
+use buck2_hash::BuckFixedInsertionMap;
 use dupe::Dupe;
 use futures::future;
 use futures::future::FutureExt;
@@ -56,6 +60,23 @@ use remote_execution::TTimestamp;
 
 use crate::executors::action_cache_upload_permission_checker::ActionCacheUploadPermissionChecker;
 use crate::executors::to_re_platform::RePlatformFieldsToRePlatform;
+
+fn cache_output_name<'a>(
+    output: &CommandExecutionOutput,
+    buck_path: &'a ProjectRelativePath,
+    mapped_outputs: Option<&'a BuckFixedInsertionMap<BuildArtifactPath, ProjectRelativePathBuf>>,
+) -> buck2_error::Result<&'a str> {
+    match mapped_outputs {
+        Some(paths) => output
+            .build_artifact_path()
+            .and_then(|path| paths.get(path))
+            .map(|path| path.as_str())
+            .ok_or_else(|| {
+                buck2_error::internal_error!("Missing execution path for `{:?}`", output)
+            }),
+        None => Ok(buck_path.as_str()),
+    }
+}
 
 /// A PreparedCommandExecutor that will write to cache after invoking the inner executor
 pub struct CacheUploader {
@@ -160,7 +181,7 @@ impl CacheUploader {
                             result,
                             &mut file_digests,
                             &mut tree_digests,
-                            info.digest_config,
+                            info,
                         )
                         .await
                     {
@@ -354,7 +375,7 @@ impl CacheUploader {
         result: &CommandExecutionResult,
         file_digests: &mut Vec<TrackedFileDigest>,
         tree_digests: &mut Vec<TrackedFileDigest>,
-        digest_config: DigestConfig,
+        info: &CacheUploadInfo<'_>,
     ) -> buck2_error::Result<Result<TActionResult2, CacheUploadOutcome>> {
         let mut upload_futs = vec![];
         let mut output_files: Vec<TFile> = Vec::new();
@@ -363,7 +384,8 @@ impl CacheUploader {
         let mut outputs_to_materialize = Vec::new();
 
         for output_result in result.resolve_outputs(&self.artifact_fs) {
-            let (output, local_path, value) = output_result?;
+            let (output, resolved, local_path, value) = output_result?;
+            let action_path = cache_output_name(output, resolved.path(), info.mapped_outputs)?;
             outputs_to_materialize.push((local_path.clone(), value.dupe()));
             match value.entry().as_ref() {
                 DirectoryEntry::Leaf(ActionDirectoryMember::File(f)) => {
@@ -377,7 +399,7 @@ impl CacheUploader {
                             },
                             ..Default::default()
                         },
-                        name: output.path().to_string(),
+                        name: action_path.to_owned(),
                         executable: f.is_executable,
                         ..Default::default()
                     });
@@ -402,11 +424,11 @@ impl CacheUploader {
                 }
                 DirectoryEntry::Dir(d) => {
                     let tree = directory_to_re_tree(d);
-                    let mut action_blobs = ActionBlobs::new(digest_config);
-                    let tree_digest = action_blobs.add_protobuf_message(&tree, digest_config);
+                    let mut action_blobs = ActionBlobs::new(info.digest_config);
+                    let tree_digest = action_blobs.add_protobuf_message(&tree, info.digest_config);
 
                     output_directories.push(TDirectory2 {
-                        path: output.path().to_string(),
+                        path: action_path.to_owned(),
                         tree_digest: tree_digest.to_re(),
                         root_directory_digest: d.fingerprint().to_re(),
                         ..Default::default()
@@ -478,7 +500,7 @@ impl CacheUploader {
                 .report
                 .std_streams
                 .clone()
-                .into_re(&self.re_client, digest_config)
+                .into_re(&self.re_client, info.digest_config)
                 .await
                 .buck_error_context("Error accessing std_streams")
         };
@@ -680,7 +702,47 @@ fn systemtime_to_ttimestamp(time: SystemTime) -> buck2_error::Result<TTimestamp>
 
 #[cfg(test)]
 mod tests {
+    use buck2_artifact::artifact::output_type::OutputType;
+    use buck2_core::configuration::data::ConfigurationData;
+    use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
+    use buck2_core::fs::buck_out_path::BuckOutPathKind;
+    use buck2_core::target::label::label::TargetLabel;
+    use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
+
     use super::*;
+
+    #[test]
+    fn test_mapped_cache_output_names_use_the_selected_layout() -> buck2_error::Result<()> {
+        let path = BuildArtifactPath::new(
+            BaseDeferredKey::TargetLabel(
+                TargetLabel::testing_parse("root//pkg:owner")
+                    .configure(ConfigurationData::testing_new()),
+            ),
+            ForwardRelativePathBuf::unchecked_new("original.txt".to_owned()),
+            BuckOutPathKind::Configuration,
+        );
+        let mapped = [(
+            path.dupe(),
+            ProjectRelativePathBuf::unchecked_new("files/result".to_owned()),
+        )]
+        .into_iter()
+        .collect();
+        let output = CommandExecutionOutput::BuildArtifact {
+            path,
+            output_type: OutputType::File,
+        };
+        let original = ProjectRelativePath::unchecked_new("buck-out/original.txt");
+        assert_eq!(
+            cache_output_name(&output, original, Some(&mapped))?,
+            "files/result"
+        );
+        assert_eq!(
+            cache_output_name(&output, original, None)?,
+            "buck-out/original.txt"
+        );
+        assert!(cache_output_name(&output, original, Some(&BuckFixedInsertionMap::new())).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_cache_upload_result_maps_rejections() {

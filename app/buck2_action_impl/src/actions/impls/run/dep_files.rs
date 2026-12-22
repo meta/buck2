@@ -45,6 +45,7 @@ use buck2_core::content_hash::ContentBasedPathHash;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_core::fs::buck_out_path::BuildArtifactPath;
+use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_core::soft_error;
 use buck2_core::soft_error_or_panic;
@@ -1011,15 +1012,15 @@ impl Display for RunActionDepFiles {
     }
 }
 
-fn get_output_path_digest(
+fn get_output_path_digest<'a>(
     digest_config: DigestConfig,
-    output_paths: &[(ProjectRelativePathBuf, OutputType)],
+    output_paths: impl ExactSizeIterator<Item = (&'a ProjectRelativePath, OutputType)>,
 ) -> CasDigestData {
     let mut digester = CasDigestData::digester(digest_config.cas_digest_config());
     digester.update(&output_paths.len().to_le_bytes());
-    for (output_path, output_type) in output_paths.iter() {
+    for (output_path, output_type) in output_paths {
         digester.update(output_path.as_str().as_bytes());
-        digester.update(&[*output_type as u8]);
+        digester.update(&[output_type as u8]);
     }
     digester.finalize()
 }

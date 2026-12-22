@@ -162,6 +162,10 @@ impl<'v, F: Fn(InputProperties) -> InputProperties> CommandLineArtifactVisitor<'
     fn skip_hidden(&self) -> bool {
         self.inner.skip_hidden()
     }
+
+    fn expand_transitive_set_projections(&self) -> bool {
+        self.inner.expand_transitive_set_projections()
+    }
 }
 
 /// Fields of `cmd_args`. Abstract mutable and frozen versions.
@@ -444,6 +448,10 @@ impl<'v, F: Fields<'v>> CommandLineArgLike<'v> for FieldsRef<'v, F> {
 
             fn skip_hidden(&self) -> bool {
                 self.inner.skip_hidden()
+            }
+
+            fn expand_transitive_set_projections(&self) -> bool {
+                self.inner.expand_transitive_set_projections()
             }
         }
 

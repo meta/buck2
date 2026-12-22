@@ -84,4 +84,8 @@ impl<'a, 'b, 'v> CommandLineArtifactVisitor<'v> for TaggedVisitor<'a, 'b, 'v> {
     fn inputs_for_path_resolution(&self) -> bool {
         self.inner.inputs_for_path_resolution()
     }
+
+    fn expand_transitive_set_projections(&self) -> bool {
+        self.inner.expand_transitive_set_projections()
+    }
 }

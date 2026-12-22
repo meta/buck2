@@ -147,7 +147,7 @@ impl PagingManager {
     ) -> buck2_data::PagingSummary {
         let dice = self.tenant.dice_manager.unsafe_dice();
         // The delta is this command's work, matching the `page_in_*` fields beside
-        // it; the cumulative totals are a daemon-wide gauge.
+        // it; the cumulative totals are daemon-wide I/O counters.
         let cumulative = dice.storage_io_metrics();
         let memory = dice.paging_memory_metrics();
         let delta = cumulative.map(|c| c.since(self.data_key_io_baseline.unwrap_or(c)));

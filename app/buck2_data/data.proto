@@ -246,14 +246,15 @@ message PageOutSummary {
   /// page-out. Absent if pagable storage is not configured.
   optional uint64 starlark_serialization_state_bytes_after = 13;
   /// Daemon-lifetime running totals as of this page-out finishing. Includes
-  /// nested PagableArc sub-values; `out - in` approximates the bytes currently
-  /// offloaded daemon-wide.
+  /// nested PagableArc sub-values and repeated reads of the same key. I/O
+  /// totals, not unique-key counts or a live memory measurement.
   optional uint64 daemon_data_keys_out = 14;
   optional uint64 daemon_data_key_bytes_out = 15;
   optional uint64 daemon_data_keys_in = 16;
   optional uint64 daemon_data_key_bytes_in = 17;
   /// The same four attributed to this page-out alone. The `..._in` pair is
-  /// normally zero — a page-out only writes — unless a page-in overlapped it.
+  /// nonzero when serialization reads deferred rows or another read overlaps
+  /// it.
   optional uint64 data_keys_out = 18;
   optional uint64 data_key_bytes_out = 19;
   optional uint64 data_keys_in = 20;
@@ -262,13 +263,10 @@ message PageOutSummary {
   /// not go on to page out, because it was cancelled or failed first. The
   /// next page-out of such a value writes its rows again.
   optional uint64 data_keys_discarded = 43;
-  /// Cumulative memory paging has moved since daemon start, measured from the
-  /// allocator where values are actually dropped and rebuilt rather than
-  /// inferred from serialized sizes. An arc still shared with a resident value
-  /// is never freed and so contributes nothing, which the byte counts above
-  /// cannot express. `offloaded - restored` is an upper bound on what paging is
-  /// currently saving: it does not subtract values that were paged out and
-  /// later invalidated, whose memory would have been reclaimed regardless.
+  /// Cumulative allocator movement within DICE eviction/deserialization
+  /// windows. Deferred row reloads, cache purges and invalidation can move
+  /// memory outside these windows, so the difference is not a live
+  /// memory-savings gauge.
   optional int64 daemon_memory_offloaded_bytes = 22;
   optional int64 daemon_memory_restored_bytes = 23;
   /// The same pair attributed to this page-out alone. `restored` is normally
@@ -905,15 +903,14 @@ message PagingSummary {
   optional uint64 paging_data_key_bytes_out = 8;
   optional uint64 paging_data_keys_in = 9;
   optional uint64 paging_data_key_bytes_in = 10;
-  // The same four as daemon-lifetime running totals, whose `out - in` gives the
-  // bytes currently offloaded daemon-wide.
+  // The same four as daemon-lifetime I/O totals, including repeated reads.
+  // Their difference does not measure currently offloaded memory.
   optional uint64 paging_daemon_data_keys_out = 11;
   optional uint64 paging_daemon_data_key_bytes_out = 12;
   optional uint64 paging_daemon_data_keys_in = 13;
   optional uint64 paging_daemon_data_key_bytes_in = 14;
-  // Cumulative memory paging has moved since daemon start, measured from the
-  // allocator where values are dropped and rebuilt. `offloaded - restored` is
-  // an upper bound on what paging is currently saving.
+  // Cumulative allocator movement within DICE eviction/deserialization windows;
+  // excludes deferred reads and cache purges outside those windows.
   optional int64 paging_memory_offloaded_bytes = 15;
   optional int64 paging_memory_restored_bytes = 16;
   // Entries in the deserialized-arc cache at command end.
@@ -944,17 +941,16 @@ message PagingSummary {
 // value pays for the heap's whole blob and slot table: `heap_*` is what
 // page-in must load, `claimed_*` what it actually uses.
 message StarlarkPartialDeserStats {
-  // Heaps whose blob was fetched and retained, dependency-only heaps included.
+  // Heaps whose row was first read, dependency-only heaps included. Not
+  // reloads.
   uint64 heaps_loaded = 1;
-  // Serialized bytes those blobs held so any value in them could still be
-  // claimed later. Cumulative, like every field here: nothing is subtracted
-  // when a heap is dropped.
+  // Initial serialized row bytes per heap. Cumulative, not currently retained:
+  // nothing is subtracted when decoded rows are purged or a heap is dropped.
   uint64 heap_retained_blob_bytes = 2;
   // Of heaps_loaded, those whose slot table was parsed; the remainder were
   // loaded but never used.
   uint64 heaps_with_metadata = 3;
-  // The heap_retained_blob_bytes belonging to those heaps; the remainder is
-  // held by heaps nothing ever read.
+  // The heap_retained_blob_bytes belonging to those heaps.
   uint64 used_heap_retained_blob_bytes = 9;
   // Serialized value-region bytes of the heaps in heaps_with_metadata.
   uint64 heap_value_serialized_bytes = 4;
@@ -4281,16 +4277,14 @@ message InvocationRecord {
   optional uint64 paging_data_key_bytes_out = 454;
   optional uint64 paging_data_keys_in = 455;
   optional uint64 paging_data_key_bytes_in = 456;
-  // The same four as daemon-lifetime running totals, whose `out - in`
-  // approximates the bytes currently offloaded. Compare across rows, never sum.
+  // The same four as daemon-lifetime I/O totals, including repeated reads.
+  // Compare across rows, never sum; their difference is not offloaded memory.
   optional uint64 paging_daemon_data_keys_out = 457;
   optional uint64 paging_daemon_data_key_bytes_out = 458;
   optional uint64 paging_daemon_data_keys_in = 459;
   optional uint64 paging_daemon_data_key_bytes_in = 460;
-  // Cumulative memory paging has moved since daemon start, measured from the
-  // allocator at the points values are actually dropped and rebuilt rather than
-  // inferred from serialized sizes. `offloaded - restored` is an upper bound on
-  // the memory paging is currently saving.
+  // Cumulative allocator movement within DICE eviction/deserialization windows;
+  // excludes deferred reads and cache purges outside those windows.
   optional int64 paging_memory_offloaded_bytes = 461;
   optional int64 paging_memory_restored_bytes = 462;
   // Entries in the deserialized-arc cache at command end.

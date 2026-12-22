@@ -728,13 +728,10 @@ impl Dice {
     }
 }
 
-/// Cumulative DataKey page-out / page-in totals. `bytes_*` sum each DataKey's
-/// serialized value payload, a proxy for allocated in-memory bytes moved (not RSS),
-/// so `bytes_out - bytes_in` approximates the bytes currently offloaded.
-///
-/// This is I/O volume, not freed memory: an arc shared with a still-resident value
-/// is serialized without being dropped, so `bytes_out` over-counts under partial
-/// page-out.
+/// Cumulative successful storage operations and serialized-payload I/O bytes,
+/// including repeated reads of the same DataKey. These are neither unique-key
+/// counts nor live memory measurements: decoded rows can be purged and reread,
+/// and serialized arcs can remain shared with resident values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageIoSnapshot {
     pub data_keys_out: u64,

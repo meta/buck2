@@ -1356,15 +1356,13 @@ mod partial_deser_stats {
 /// A snapshot of [`starlark_partial_deser_stats`].
 #[derive(Debug, Clone, Copy, Dupe, Default, PartialEq, Eq)]
 pub struct PartialDeserStats {
-    /// Heaps restored from storage to the header-loaded stage: dependencies
-    /// bound and the data's recipe retained, slot metadata and values still
-    /// lazy. A skeleton bound without a load is not counted; a heap loaded
-    /// only as another heap's dependency is.
+    /// Heaps whose header was first loaded: dependencies bound and the data's
+    /// recipe retained, slot metadata and values still lazy. A skeleton bound
+    /// without a load is not counted, nor is a reload; a heap loaded only as
+    /// another heap's dependency is.
     pub heaps_loaded: u64,
-    /// Serialized bytes those blobs held so any value in them could still be
-    /// claimed later. Cumulative like the rest: bytes are not subtracted when
-    /// a heap is dropped. Recipes and heap blobs are one-to-one today; a
-    /// shared blob would be counted once per heap.
+    /// Initial serialized row bytes per heap. Cumulative, not currently retained:
+    /// purging rows and dropping heaps subtract nothing. Shared rows count per heap.
     pub heap_retained_blob_bytes: u64,
     /// Of `heaps_loaded`, those whose slot table was parsed — a resolve
     /// reached them. The remainder were loaded but never used.

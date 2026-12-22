@@ -215,10 +215,9 @@ impl PagingMemoryMetrics {
     }
 }
 
-/// Cumulative memory moved by paging since daemon start. `bytes_offloaded -
-/// bytes_restored` is an upper bound on the memory paging is currently saving: it
-/// does not subtract values that were paged out and later invalidated, whose
-/// saving would have been reclaimed anyway.
+/// Cumulative allocator movement within DICE eviction/deserialization windows.
+/// Not a live savings gauge: deferred row reloads, command-end cache purges and
+/// invalidation can allocate or free memory outside these measured windows.
 ///
 /// Signed, because the per-window measurements are: a window that allocated more
 /// than it freed moves a total backwards rather than contributing zero.

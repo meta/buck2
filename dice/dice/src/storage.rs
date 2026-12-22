@@ -2106,8 +2106,7 @@ mod tests {
             "each store_data counts one DataKey and its value-payload bytes"
         );
 
-        // Reads count the same value-payload bytes, so a value read back nets to
-        // zero (`bytes_out - bytes_in`) for that DataKey.
+        // Reads count payload bytes each time, including repeated fetches.
         storage.fetch_data_blocking(&a).unwrap();
         storage.fetch_data_blocking(&b).unwrap();
         let snap = metrics.snapshot();
@@ -2116,6 +2115,11 @@ mod tests {
             (2, 30),
             "each fetch counts one DataKey and its value-payload bytes"
         );
+        storage.fetch_data_blocking(&a).unwrap();
+        storage.fetch_data_blocking(&b).unwrap();
+        let snap = metrics.snapshot();
+        assert_eq!((snap.data_keys_in, snap.bytes_in), (4, 60));
+        assert!(snap.bytes_in > snap.bytes_out);
     }
 
     /// Nested `PagableArc` sub-values get their own `DataKey` and are counted too —

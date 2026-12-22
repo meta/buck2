@@ -637,7 +637,6 @@ impl CommandKind {
                 buck2_daemon::no_buckd::start_in_process_daemon(
                     &daemon_startup_config,
                     paths.clone().get_result()?,
-                    runtime,
                 )?
             }
             #[cfg(client_only)]

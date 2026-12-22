@@ -45,7 +45,7 @@ pub struct TargetCfgUnusedOptions {
     pub target_platforms: Option<String>,
 
     /// This option is not used.
-    #[clap(value_name = "VALUE", long = "modifier", short = 'm')]
+    #[clap(value_name = "VALUE", long = "modifier", short = 'm', hide = true)]
     pub cli_modifier: Vec<String>,
 }
 

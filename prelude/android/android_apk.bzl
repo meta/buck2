@@ -55,8 +55,9 @@ def android_apk_impl(ctx: AnalysisContext) -> list[Provider]:
         resources_info = resources_info,
         compress_resources_dot_arsc = ctx.attrs.resource_compression == "enabled" or ctx.attrs.resource_compression == "enabled_with_strings_as_assets",
         packaging_options = ctx.attrs.packaging_options,
-        # Exclude BUCK_BUILD_ID from assets/BuildInfo.json for release builds.
-        include_build_info_file = ctx.attrs.include_build_info_file and ctx.attrs.package_type != "release",
+        # Exclude BUCK_BUILD_ID from assets/BuildInfo.json for release builds,
+        # unless a debuggable build that uses release packaging opts back in.
+        include_build_info_file = ctx.attrs.include_build_info_file and (ctx.attrs.package_type != "release" or ctx.attrs.include_build_info_file_in_release),
         is_release = ctx.attrs.package_type == "release",
     )
 

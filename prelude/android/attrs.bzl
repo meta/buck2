@@ -268,6 +268,10 @@ android_library(), android_resource(), cxx_library(), groovy_library(), java_lib
             default = False, # @oss-enable
             doc = "Bake `assets/BuildInfo.json` with the buck2 `BUCK_BUILD_ID` into the APK so an installed build can be resolved back to its buck2 build and source commit. On by default for non-release builds in fbsource; set this attribute to `False` to disable. The `apk_build` action invokes a toolchain-provided generator to write the file, so the baked id refreshes when the APK content changes and a no-op rebuild reuses a prior (equally valid) id.",
         ),
+        "include_build_info_file_in_release": attrs.bool(
+            default = False,
+            doc = "Also bake `assets/BuildInfo.json` when `package_type` is `release`, for a debuggable build that only uses release packaging (for example to shrink it). Has no effect when `include_build_info_file` is `False`. Leave it `False` for a build that ships to users.",
+        ),
         "includes_vector_drawables": attrs.bool(
             default = False,
             doc = "When calling AAPT during the packaging process, pass the --no-version-vectors flag which ensures that any vector drawables which make use of the Android support library are backwards compatible with Android 4.4 and earlier.",

@@ -15,10 +15,13 @@ use std::path::PathBuf;
 
 use buck2_e2e::prelude::*;
 
-/// The directories under `top`, `top` first, each with its subdirectories and its other entries,
-/// as Python's `os.walk(top)` lists them: a symlink to a directory counts as a directory but is not
-/// walked, and a directory that cannot be listed (or is not a directory) is left out.
+/// A file at `top` is its own sole file entry. For a directory, list `top` and its descendants
+/// as Python's `os.walk(top)` does: a symlink to a directory counts as a directory but is not
+/// walked, and a directory that cannot be listed is left out.
 fn walk(top: &Path) -> Vec<(PathBuf, Vec<PathBuf>, Vec<PathBuf>)> {
+    if top.is_file() {
+        return vec![(top.to_owned(), Vec::new(), vec![top.to_owned()])];
+    }
     let Ok(entries) = fs::read_dir(top) else {
         return Vec::new();
     };
@@ -65,6 +68,16 @@ fn read_dir(d: &Path) -> anyhow::Result<BTreeMap<PathBuf, Entry>> {
     }
 
     Ok(out)
+}
+
+#[buck_test]
+async fn test_file_output_contents(tmp_path: &Path) -> anyhow::Result<()> {
+    let output = tmp_path.join("out");
+    fs::write(&output, "first")?;
+    let first = read_dir(&output)?;
+    fs::write(&output, "second")?;
+    assert_ne!(first, read_dir(&output)?);
+    Ok(())
 }
 
 async fn output_cleanup(

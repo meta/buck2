@@ -24,11 +24,24 @@ def _code_path_projection(entry: CodePathEntry) -> cmd_args:
         return cmd_args(entry.dir, format = "{}/ebin")
     return cmd_args(entry.dir)
 
-CodePathTSet = transitive_set(args_projections = {"code_path": _code_path_projection})
+def _code_path_ebin_projection(entry: CodePathEntry) -> cmd_args:
+    if entry.ebin:
+        return cmd_args(entry.dir.project("ebin"))
+    return cmd_args(entry.dir)
+
+CodePathTSet = transitive_set(
+    args_projections = {
+        "code_path": _code_path_projection,
+        "code_path_ebin": _code_path_ebin_projection,
+    }
+)
 
 def code_path_args(code_path_tset: CodePathTSet) -> TransitiveSetArgsProjection:
     """The directories of a `CodePathTSet`, as they are passed to `erl -pa`."""
     return code_path_tset.project_as_args("code_path")
+
+def code_path_ebin_args(code_path_tset: CodePathTSet) -> TransitiveSetArgsProjection:
+    return code_path_tset.project_as_args("code_path_ebin")
 
 # Information about an Erlang application and its dependencies.
 

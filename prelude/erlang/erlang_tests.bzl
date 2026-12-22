@@ -16,7 +16,17 @@ load(
     "module_name",
 )
 load(":erlang_dependencies.bzl", "erlang_deps_rule")
-load(":erlang_info.bzl", "CodePathEntry", "CodePathTSet", "ErlangAppInfo", "ErlangAppOrTestInfo", "ErlangDependencyInfo", "ErlangTestInfo", "code_path_args")
+load(
+    ":erlang_info.bzl",
+    "CodePathEntry",
+    "CodePathTSet",
+    "ErlangAppInfo",
+    "ErlangAppOrTestInfo",
+    "ErlangDependencyInfo",
+    "ErlangTestInfo",
+    "code_path_args",
+    "code_path_ebin_args",
+)
 load(":erlang_otp_application.bzl", "normalize_application")
 load(":erlang_paths.bzl", "basename_without_extension")
 load(":erlang_shell.bzl", "erlang_shell")
@@ -119,11 +129,15 @@ def erlang_test_impl(ctx: AnalysisContext) -> Promise:
         )
     )
 
-def _test_binary_base_cmd(toolchain, binary_lib_dep_info: ErlangDependencyInfo) -> cmd_args:
+def _test_binary_base_cmd(toolchain, binary_lib_dep_info: ErlangDependencyInfo, ebin_only: bool = False) -> cmd_args:
     """Emulator, default flags and test-binary lib paths shared by both commands."""
     tools = toolchain.otp_binaries
     app_folders = [dep[ErlangAppInfo].app_folder for dep in binary_lib_dep_info.dependencies.values() if not dep[ErlangAppInfo].virtual]
-    return cmd_args(tools.erl, default_test_args, cmd_args(app_folders, format = "{}/ebin", prepend = "-pa"))
+    if ebin_only:
+        code_path = cmd_args([folder.project("ebin") for folder in app_folders], prepend = "-pa")
+    else:
+        code_path = cmd_args(app_folders, format = "{}/ebin", prepend = "-pa")
+    return cmd_args(tools.erl, default_test_args, code_path)
 
 def _build_erlang_test(ctx: AnalysisContext, dep_info: ErlangDependencyInfo, binary_lib_dep_info: ErlangDependencyInfo) -> Promise:
     toolchain = get_toolchain(ctx)
@@ -157,7 +171,7 @@ def _build_erlang_test(ctx: AnalysisContext, dep_info: ErlangDependencyInfo, bin
     data_dir = _build_resource_dir(ctx, ctx.attrs.resources, suite_data)
 
     output_dir = link_output(ctx, beam, data_dir)
-    test_info_file = _write_test_info_file(
+    test_info_file, test_info_artifact = _write_test_info_file(
         ctx = ctx,
         test_suite = suite_name,
         dep_info = dep_info,
@@ -176,8 +190,8 @@ def _build_erlang_test(ctx: AnalysisContext, dep_info: ErlangDependencyInfo, bin
         ctx = ctx,
         toolchain = toolchain,
         dep_info = dep_info,
-        base_cmd = base_cmd,
-        test_info_file = test_info_file,
+        base_cmd = base_cmd if ctx.attrs.listing_full_inputs else _test_binary_base_cmd(toolchain, binary_lib_dep_info, ebin_only = True),
+        test_info_file = test_info_file if ctx.attrs.listing_full_inputs else test_info_artifact,
         output_dir = output_dir,
         suite_name = suite_name,
     )
@@ -257,7 +271,7 @@ def _build_listing_artifact(
     toolchain,
     dep_info: ErlangDependencyInfo,
     base_cmd: cmd_args,
-    test_info_file: WriteJsonCliArgs,
+    test_info_file: [Artifact, WriteJsonCliArgs],
     output_dir: Artifact,
     suite_name: str,
 ) -> (Artifact, Artifact):
@@ -270,10 +284,10 @@ def _build_listing_artifact(
     listing_result = ctx.actions.declare_output("ct_listing_result", has_content_based_path = False)
     list_cmd = cmd_args(base_cmd)
     # Dependency code paths: the build action has no test bundle to inherit them from.
-    list_cmd.add("-pa", code_path_args(dep_info.code_path_tset))
+    list_cmd.add("-pa", code_path_args(dep_info.code_path_tset) if ctx.attrs.listing_full_inputs else code_path_ebin_args(dep_info.code_path_tset))
     list_cmd.add("--")
     list_cmd.add("-extra")
-    list_cmd.add(cmd_args(test_info_file, format = "--test-info-file={}", hidden = [output_dir]))
+    list_cmd.add(cmd_args(test_info_file, format = "--test-info-file={}", hidden = [output_dir, cmd_args(ctx.attrs._providers)]))
     list_cmd.add("produce-listing", "--output-dir", listing_dir.as_output())
     list_cmd.add(cmd_args(listing_result.as_output(), format = "--listing-output-file={}"))
     # Declared target env overlaid on the toolchain baseline, mirroring the
@@ -297,7 +311,7 @@ def _write_test_info_file(
     erl_cmd: [cmd_args, Artifact],
     raw_target: str,
     inner_trampolines: list[cmd_args],
-) -> WriteJsonCliArgs:
+) -> (WriteJsonCliArgs, Artifact):
     tests_info = {
         "artifact_annotation_mfa": ctx.attrs._artifact_annotation_mfa,
         "common_app_env": ctx.attrs.common_app_env,
@@ -316,7 +330,7 @@ def _write_test_info_file(
     if ctx.attrs.suite.is_source:
         tests_info["suite_source_path"] = cmd_args(ctx.attrs.suite, delimiter = "", ignore_artifacts = True)
     test_info_file = ctx.actions.declare_output("tests_info", has_content_based_path = False)
-    return ctx.actions.write_json(test_info_file, tests_info, with_inputs = True)
+    return (ctx.actions.write_json(test_info_file, tests_info, with_inputs = True), test_info_file)
 
 def _build_resource_dir(ctx: AnalysisContext, resources: list, target_dir: str) -> [Artifact, None]:
     """build mapping for suite data directory

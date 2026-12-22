@@ -71,7 +71,6 @@ use buck2_client_ctx::exit_result::ExitResult;
 use buck2_client_ctx::path_arg::PathArg;
 use buck2_common::convert::ProstDurationExt;
 use buck2_error::BuckErrorContext;
-use buck2_error::BuckErrorOptionContext;
 use buck2_error::buck2_error;
 use buck2_error::conversion::from_any_with_tag;
 use buck2_event_log::read::EventLogPathBuf;
@@ -147,6 +146,32 @@ pub struct OutputArgs {
     pub upload: bool,
 }
 
+#[derive(Debug, buck2_error::Error)]
+#[buck2(tag = InvalidEvent)]
+enum MalformedEventError {
+    #[error("Malformed event log: span event has no span id")]
+    MissingSpanId,
+    #[error("Malformed event log: local execution stage has no parent span")]
+    MissingParentId,
+    #[error("Malformed event log: span end has no duration")]
+    MissingDuration,
+    #[error("Malformed event log: analysis start has no target")]
+    MissingAnalysisTarget,
+    #[error("Malformed event log: action execution start has no action key")]
+    MissingActionKey,
+}
+
+fn span_id(event: &BuckEvent) -> buck2_error::Result<buck2_events::span::SpanId> {
+    Ok(event.span_id().ok_or(MalformedEventError::MissingSpanId)?)
+}
+
+fn span_duration(end: &buck2_data::SpanEndEvent) -> buck2_error::Result<Duration> {
+    end.duration
+        .as_ref()
+        .ok_or(MalformedEventError::MissingDuration)?
+        .try_into_duration()
+}
+
 struct ChromeTraceFirstPass {
     /// Track assignment needs to know, when it sees a SpanStart, whether that
     /// span is going to be included in the final trace.
@@ -219,43 +244,29 @@ impl ChromeTraceFirstPass {
                         };
 
                         if local_execution {
-                            self.local_actions.insert(event.parent_id().unwrap());
+                            self.local_actions.insert(
+                                event
+                                    .parent_id()
+                                    .ok_or(MalformedEventError::MissingParentId)?,
+                            );
                         }
                     }
                 }
             }
             buck2_data::buck_event::Data::SpanEnd(end) => {
                 if let Some(buck2_data::span_end_event::Data::Analysis(_)) = end.data.as_ref() {
-                    if end
-                        .duration
-                        .as_ref()
-                        .expect("Analysis SpanEnd missing duration")
-                        .try_into_duration()?
-                        > Self::LONG_ANALYSIS_CUTOFF
-                    {
-                        self.long_analyses.insert(event.span_id().unwrap());
+                    if span_duration(end)? > Self::LONG_ANALYSIS_CUTOFF {
+                        self.long_analyses.insert(span_id(event)?);
                     }
                 } else if let Some(buck2_data::span_end_event::Data::Load(_)) = end.data.as_ref() {
-                    if end
-                        .duration
-                        .as_ref()
-                        .expect("Load SpanEnd missing duration")
-                        .try_into_duration()?
-                        > Self::LONG_LOAD_CUTOFF
-                    {
-                        self.long_loads.insert(event.span_id().unwrap());
+                    if span_duration(end)? > Self::LONG_LOAD_CUTOFF {
+                        self.long_loads.insert(span_id(event)?);
                     }
                 } else if let Some(buck2_data::span_end_event::Data::LoadPackage(_)) =
                     end.data.as_ref()
                 {
-                    if end
-                        .duration
-                        .as_ref()
-                        .expect("LoadPackage SpanEnd missing duration")
-                        .try_into_duration()?
-                        > Self::LONG_LOAD_PACKAGE_CUTOFF
-                    {
-                        self.long_load_packages.insert(event.span_id().unwrap());
+                    if span_duration(end)? > Self::LONG_LOAD_PACKAGE_CUTOFF {
+                        self.long_load_packages.insert(span_id(event)?);
                     }
                 }
             }
@@ -738,8 +749,7 @@ impl SpanCounters {
         key: &'static str,
         amount: i32,
     ) -> buck2_error::Result<()> {
-        self.open_spans
-            .insert(event.span_id().unwrap(), (key, amount));
+        self.open_spans.insert(span_id(event)?, (key, amount));
         self.counter.bump(event.timestamp(), key, amount)
     }
 
@@ -748,7 +758,7 @@ impl SpanCounters {
         _end: &buck2_data::SpanEndEvent,
         event: &BuckEvent,
     ) -> buck2_error::Result<()> {
-        if let Some((key, value)) = self.open_spans.remove(&event.span_id().unwrap()) {
+        if let Some((key, value)) = self.open_spans.remove(&span_id(event)?) {
             self.counter.subtract(event.timestamp(), key, value)?;
         }
         Ok(())
@@ -1301,7 +1311,7 @@ impl ChromeTraceWriter {
         event: &BuckEvent,
         span: ChromeTraceOpenSpan,
     ) -> buck2_error::Result<()> {
-        self.open_spans.insert(event.span_id().unwrap(), span);
+        self.open_spans.insert(span_id(event)?, span);
         Ok(())
     }
 
@@ -1373,11 +1383,7 @@ impl ChromeTraceWriter {
 
                         let category = if on_critical_path {
                             Some(SpanCategorization::CriticalPath)
-                        } else if self
-                            .first_pass
-                            .long_analyses
-                            .contains(&event.span_id().unwrap())
-                        {
+                        } else if self.first_pass.long_analyses.contains(&span_id(event)?) {
                             Some(SpanCategorization::Uncategorized)
                         } else {
                             None
@@ -1391,7 +1397,7 @@ impl ChromeTraceWriter {
                                         analysis
                                             .target
                                             .as_ref()
-                                            .expect("AnalysisStart event missing 'target' field"),
+                                            .ok_or(MalformedEventError::MissingAnalysisTarget)?,
                                         TargetDisplayOptions::for_chrome_trace()
                                     )?,
                                 );
@@ -1410,11 +1416,7 @@ impl ChromeTraceWriter {
 
                         let category = if on_critical_path {
                             Some(SpanCategorization::CriticalPath)
-                        } else if self
-                            .first_pass
-                            .long_loads
-                            .contains(&event.span_id().unwrap())
-                        {
+                        } else if self.first_pass.long_loads.contains(&span_id(event)?) {
                             Some(SpanCategorization::Uncategorized)
                         } else {
                             None
@@ -1434,7 +1436,7 @@ impl ChromeTraceWriter {
                         } else if self
                             .first_pass
                             .long_load_packages
-                            .contains(&event.span_id().unwrap())
+                            .contains(&span_id(event)?)
                         {
                             Some(SpanCategorization::Uncategorized)
                         } else {
@@ -1451,19 +1453,16 @@ impl ChromeTraceWriter {
                     }
                     buck2_data::span_start_event::Data::ActionExecution(action) => {
                         #[allow(clippy::if_same_then_else)]
-                        let category = if self
-                            .first_pass
-                            .critical_path_action_keys
-                            .contains(action.key.as_ref().unwrap())
-                        {
+                        let category = if self.first_pass.critical_path_action_keys.contains(
+                            action
+                                .key
+                                .as_ref()
+                                .ok_or(MalformedEventError::MissingActionKey)?,
+                        ) {
                             Some(SpanCategorization::CriticalPath)
                         } else if on_critical_path {
                             Some(SpanCategorization::CriticalPath)
-                        } else if self
-                            .first_pass
-                            .local_actions
-                            .contains(&event.span_id().unwrap())
-                        {
+                        } else if self.first_pass.local_actions.contains(&span_id(event)?) {
                             Some(SpanCategorization::Uncategorized)
                         } else {
                             None
@@ -2123,18 +2122,12 @@ impl ChromeTraceWriter {
         event: &BuckEvent,
     ) -> buck2_error::Result<()> {
         self.span_counters.handle_event_end(end, event)?;
-        if let Some((mask, start)) = self
-            .open_build_phase_spans
-            .remove(&event.span_id().unwrap())
-        {
+        let span_id = span_id(event)?;
+        if let Some((mask, start)) = self.open_build_phase_spans.remove(&span_id) {
             self.record_build_phase_end(mask, start, event.timestamp());
         }
-        if let Some(open) = self.open_spans.remove(&event.span_id().unwrap()) {
-            let duration = end
-                .duration
-                .as_ref()
-                .internal_error("Expected SpanEndEvent to have duration")?
-                .try_into_duration()?;
+        if let Some(open) = self.open_spans.remove(&span_id) {
+            let duration = span_duration(end)?;
             if let SpanTrackAssignment::Owned(track_id) = &open.track {
                 self.unused_track_ids
                     .get_mut(&track_id.track_key)
@@ -2544,5 +2537,146 @@ mod tests {
         assert_eq!(rendered_tracks(1, 2).len(), 1);
         assert_eq!(rendered_tracks(0, 1).len(), 0);
         assert_eq!(rendered_tracks(2, 2).len(), 2);
+    }
+
+    fn event(
+        span_id: Option<u64>,
+        parent_id: Option<u64>,
+        data: impl Into<buck2_data::buck_event::Data>,
+    ) -> Arc<BuckEvent> {
+        Arc::new(BuckEvent::new(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            TraceId::new(),
+            span_id.and_then(SpanId::from_u64_opt),
+            parent_id.and_then(SpanId::from_u64_opt),
+            data.into(),
+        ))
+    }
+
+    fn start(data: impl Into<buck2_data::span_start_event::Data>) -> buck2_data::SpanStartEvent {
+        buck2_data::SpanStartEvent {
+            data: Some(data.into()),
+        }
+    }
+
+    fn end(
+        duration: Option<Duration>,
+        data: impl Into<buck2_data::span_end_event::Data>,
+    ) -> buck2_data::SpanEndEvent {
+        buck2_data::SpanEndEvent {
+            duration: duration.map(|d| d.try_into().unwrap()),
+            data: Some(data.into()),
+            ..Default::default()
+        }
+    }
+
+    fn writer(first_pass: ChromeTraceFirstPass) -> ChromeTraceWriter {
+        let invocation = Invocation {
+            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
+            expanded_command_line_args: vec![],
+            working_dir: "/".to_owned(),
+            trace_id: TraceId::new(),
+            start_time: None,
+        };
+        ChromeTraceWriter::new(invocation, first_pass, 1)
+    }
+
+    #[track_caller]
+    fn assert_malformed(result: buck2_error::Result<()>, expected: MalformedEventError) {
+        let error = format!("{:?}", result.expect_err("the event is malformed"));
+        assert!(error.contains(&expected.to_string()), "{error}");
+    }
+
+    #[test]
+    fn test_first_pass_reports_an_event_that_lacks_a_field() {
+        const LONG: Option<Duration> = Some(Duration::from_secs(1));
+        let local_execute = buck2_data::ExecutorStageStart {
+            stage: Some(
+                buck2_data::LocalStage {
+                    stage: Some(buck2_data::LocalExecute::default().into()),
+                }
+                .into(),
+            ),
+        };
+        let ends: [(fn(Option<Duration>) -> buck2_data::SpanEndEvent, &str); 3] = [
+            (|d| end(d, buck2_data::AnalysisEnd::default()), "analysis"),
+            (|d| end(d, buck2_data::LoadBuildFileEnd::default()), "load"),
+            (
+                |d| end(d, buck2_data::LoadPackageEnd::default()),
+                "load_package",
+            ),
+        ];
+
+        let mut first_pass = ChromeTraceFirstPass::new();
+        assert_malformed(
+            first_pass.handle_event(&event(Some(2), None, start(local_execute))),
+            MalformedEventError::MissingParentId,
+        );
+        for (end, kind) in ends {
+            assert_malformed(
+                first_pass.handle_event(&event(Some(1), None, end(None))),
+                MalformedEventError::MissingDuration,
+            );
+            assert_malformed(
+                first_pass.handle_event(&event(None, None, end(LONG))),
+                MalformedEventError::MissingSpanId,
+            );
+            first_pass
+                .handle_event(&event(Some(1), None, end(LONG)))
+                .unwrap_or_else(|e| panic!("a complete {kind} end is accepted: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn test_writer_reports_an_event_that_lacks_a_field() {
+        let action = |key| buck2_data::ActionExecutionStart {
+            key,
+            ..Default::default()
+        };
+        let starts_without_span_id: [buck2_data::span_start_event::Data; 5] = [
+            buck2_data::CommandStart::default().into(),
+            buck2_data::AnalysisStart::default().into(),
+            buck2_data::LoadBuildFileStart::default().into(),
+            buck2_data::LoadPackageStart::default().into(),
+            action(Some(buck2_data::ActionKey::default())).into(),
+        ];
+        for data in starts_without_span_id {
+            assert_malformed(
+                writer(ChromeTraceFirstPass::new()).handle_event(&event(None, None, start(data))),
+                MalformedEventError::MissingSpanId,
+            );
+        }
+        assert_malformed(
+            writer(ChromeTraceFirstPass::new()).handle_event(&event(
+                None,
+                None,
+                end(
+                    Some(Duration::from_secs(1)),
+                    buck2_data::CommandEnd::default(),
+                ),
+            )),
+            MalformedEventError::MissingSpanId,
+        );
+        assert_malformed(
+            writer(ChromeTraceFirstPass::new()).handle_event(&event(
+                Some(1),
+                None,
+                start(action(None)),
+            )),
+            MalformedEventError::MissingActionKey,
+        );
+
+        let mut first_pass = ChromeTraceFirstPass::new();
+        first_pass
+            .long_analyses
+            .insert(SpanId::from_u64(1).unwrap());
+        assert_malformed(
+            writer(first_pass).handle_event(&event(
+                Some(1),
+                None,
+                start(buck2_data::AnalysisStart::default()),
+            )),
+            MalformedEventError::MissingAnalysisTarget,
+        );
     }
 }

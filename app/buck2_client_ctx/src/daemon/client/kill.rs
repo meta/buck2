@@ -26,8 +26,6 @@ use tonic::codegen::InterceptedService;
 use tonic::transport::Channel;
 
 use crate::daemon::client::BuckdLifecycleLock;
-#[cfg(unix)]
-use crate::daemon::client::BuckdStartupLock;
 use crate::daemon::client::connect::BuckAddAuthTokenInterceptor;
 use crate::daemon::client::connect::BuckdProcessInfo;
 use crate::daemon::client::connect::buckd_connect_timeout;
@@ -48,13 +46,6 @@ pub async fn kill_command_impl(
     reason: &str,
     quiet: bool,
 ) -> buck2_error::Result<()> {
-    #[cfg(unix)]
-    BuckdStartupLock::wait_and_fence_in_flight_startup_with_lifecycle(
-        lifecycle_lock,
-        StartupDeadline::duration_from_now(buckd_connect_timeout()?.max(Duration::from_secs(10)))?,
-    )
-    .await?;
-
     let process = match BuckdProcessInfo::load_if_exists(lifecycle_lock.daemon_dir()) {
         Ok(Some(p)) => p,
         Ok(None) => {
@@ -320,101 +311,4 @@ fn get_callers_for_kill() -> Vec<String> {
     }
 
     process_tree.into_iter().rev().collect()
-}
-
-#[cfg(all(test, unix))]
-mod stalled_startup_fence_tests {
-    use buck2_common::daemon_dir::DaemonDir;
-    use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
-
-    use super::*;
-    use crate::daemon::client::BuckdLaunchRecord;
-    use crate::daemon::client::write_buckd_launch_record;
-
-    #[tokio::test]
-    async fn wait_and_fence_fails_closed_on_timeout_without_signalling_and_revokes_once_released() {
-        let tmp = tempfile::tempdir().unwrap();
-        let daemon_dir = DaemonDir {
-            path: AbsNormPathBuf::new(tmp.path().join("stalled-daemon")).unwrap(),
-        };
-        std::fs::create_dir_all(&daemon_dir.path).unwrap();
-
-        let lifecycle = BuckdLifecycleLock::lock_with_timeout(
-            daemon_dir.clone(),
-            StartupDeadline::duration_from_now(Duration::from_secs(5)).unwrap(),
-        )
-        .await
-        .unwrap();
-        let held_startup = BuckdStartupLock::try_lock(daemon_dir.clone())
-            .await
-            .unwrap()
-            .expect("uncontended startup lock");
-
-        let mut innocent_child = buck2_util::process::background_command("sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn innocent child");
-        let innocent_pid = innocent_child.id();
-        let innocent_start = kill::process_start_time(Pid::from_u32(innocent_pid).ok());
-        write_buckd_launch_record(
-            &daemon_dir,
-            &BuckdLaunchRecord {
-                daemon_id: "stalled-timeout".to_owned(),
-                launcher_pid: Some(innocent_pid),
-                launcher_start_time: innocent_start,
-                daemon_pid: Some(innocent_pid),
-                daemon_start_time: innocent_start,
-            },
-        )
-        .unwrap();
-
-        // 1. While `BuckdStartupLock` is held past the deadline, fencing must fail closed WITHOUT
-        // sending any signal to recorded PIDs.
-        let err = BuckdStartupLock::wait_and_fence_in_flight_startup_with_lifecycle(
-            &lifecycle,
-            StartupDeadline::duration_from_now(Duration::from_millis(80)).unwrap(),
-        )
-        .await
-        .expect_err("contended BuckdStartupLock must time out fail-closed");
-        assert!(
-            format!("{err:#}").contains("Timed out waiting for in-flight buckd startup"),
-            "unexpected timeout error: {err:#}"
-        );
-        assert!(
-            innocent_child.try_wait().unwrap().is_none(),
-            "timeout must never signal any recorded PID"
-        );
-        assert!(
-            daemon_dir.buckd_launch().exists(),
-            "buckd.launch must stay intact until BuckdStartupLock is actually acquired"
-        );
-
-        // 2. Once `BuckdStartupLock` is released, fencing succeeds and authoritatively revokes
-        // `buckd.launch` while still leaving recorded PIDs untouched.
-        drop(held_startup);
-        BuckdStartupLock::wait_and_fence_in_flight_startup_with_lifecycle(
-            &lifecycle,
-            StartupDeadline::duration_from_now(Duration::from_secs(2)).unwrap(),
-        )
-        .await
-        .expect("fence must succeed once startup lock is released");
-        assert!(!daemon_dir.buckd_launch().exists());
-        assert!(innocent_child.try_wait().unwrap().is_none());
-
-        // 3. Non-timeout unlink I/O failure (directory at `buckd.launch`) must fail closed.
-        std::fs::create_dir_all(daemon_dir.buckd_launch().as_path().join("blocker")).unwrap();
-        let io_err = BuckdStartupLock::wait_and_fence_in_flight_startup_with_lifecycle(
-            &lifecycle,
-            StartupDeadline::duration_from_now(Duration::from_secs(2)).unwrap(),
-        )
-        .await
-        .expect_err("unlink I/O error must propagate fail-closed");
-        assert!(
-            format!("{io_err:#}").contains("Failed to revoke buckd launch record"),
-            "unexpected unlink error: {io_err:#}"
-        );
-
-        drop(innocent_child.kill());
-        drop(innocent_child.wait());
-    }
 }

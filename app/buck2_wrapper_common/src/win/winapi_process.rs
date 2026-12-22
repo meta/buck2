@@ -14,8 +14,6 @@ use std::io;
 use std::time::Duration;
 
 use buck2_error::BuckErrorContext;
-use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
-use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Foundation::STILL_ACTIVE;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
@@ -44,25 +42,10 @@ impl WinapiProcessHandle {
         WinapiProcessHandle::open_impl(pid, PROCESS_QUERY_INFORMATION)
     }
 
-    /// Check whether `pid` exists and has not ended on Windows without conflating
-    /// `ERROR_ACCESS_DENIED` with a missing process. Uses `PROCESS_SYNCHRONIZE` + `has_ended`
-    /// (`WaitForSingleObject`) so processes exiting with `STILL_ACTIVE` are handled accurately,
-    /// returns `Ok(false)` only on `ERROR_INVALID_PARAMETER` or an ended handle, `Ok(true)` for
-    /// running or access-denied processes, and propagates unexpected OS errors.
-    pub(crate) fn process_exists(pid: Pid) -> buck2_error::Result<bool> {
-        let proc_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid.to_u32()) };
-        let Some(handle) = (unsafe { WinapiHandle::new(proc_handle) }) else {
-            let err = io::Error::last_os_error();
-            return match err.raw_os_error().and_then(|c| u32::try_from(c).ok()) {
-                Some(ERROR_INVALID_PARAMETER) => Ok(false),
-                Some(ERROR_ACCESS_DENIED) => Ok(true),
-                _ => Err(err).with_buck_error_context(|| {
-                    format!("Failed to query process existence for pid {pid}")
-                }),
-            };
-        };
-        let proc = WinapiProcessHandle { handle, pid };
-        Ok(!proc.has_ended()?)
+    /// Open a process handle to ask whether the process has ended. `None` if process doesn't
+    /// exist.
+    pub(crate) fn open_for_wait(pid: Pid) -> Option<WinapiProcessHandle> {
+        WinapiProcessHandle::open_impl(pid, PROCESS_SYNCHRONIZE)
     }
 
     /// Open a process handle to terminate. `None` if process doesn't exist.

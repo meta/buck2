@@ -26,7 +26,6 @@ use buck2_client_ctx::common::CommonEventLogOptions;
 use buck2_client_ctx::common::target_cfg::TargetCfgUnusedOptions;
 use buck2_client_ctx::common::ui::ConsoleType;
 use buck2_client_ctx::daemon::client::BuckdLifecycleLock;
-use buck2_client_ctx::daemon::client::PrevDirCleanup;
 use buck2_client_ctx::daemon::client::kill::TenantShutdownCommand;
 use buck2_client_ctx::daemon::client::kill::kill_command_impl;
 use buck2_client_ctx::daemon::client::kill::kill_unidaemon_tenant;
@@ -343,11 +342,7 @@ async fn clean(
         {
             paths_to_clean.push(daemon_dir.to_string());
             if let Some(lock) = guard.and_then(|guard| guard.lifecycle.as_ref()) {
-                lock.clean_daemon_dir(
-                    PrevDirCleanup::Remove,
-                    StartupDeadline::duration_from_now(Duration::from_secs(10))?,
-                )
-                .await?;
+                lock.clean_daemon_dir(false)?;
             }
         }
 
@@ -399,11 +394,7 @@ async fn clean(
         {
             paths_to_clean.push(daemon_dir.to_string());
             if let Some(lock) = guard.and_then(|guard| guard.lifecycle.as_ref()) {
-                lock.clean_daemon_dir(
-                    PrevDirCleanup::Remove,
-                    StartupDeadline::duration_from_now(Duration::from_secs(10))?,
-                )
-                .await?;
+                lock.clean_daemon_dir(false)?;
             }
         }
 

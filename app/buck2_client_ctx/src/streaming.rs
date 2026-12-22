@@ -271,14 +271,6 @@ impl<T: StreamingCommand> BuckSubcommand for T {
                 T::COMMAND_NAME
             ));
         }
-        if let Err(err) = validate_vacant_unshared_option(
-            self.build_config_opts()
-                .start_daemon_only_if_vacant_unshared,
-            ctx.start_in_process_daemon.is_some(),
-            cfg!(windows),
-        ) {
-            return ExitResult::err_with_exit_code(err, ExitCode::UserError);
-        }
         let in_process_daemon_dir = match &ctx.start_in_process_daemon {
             None => None,
             Some(_) => Some(ctx.paths()?.daemon_dir()?),
@@ -304,9 +296,6 @@ impl<T: StreamingCommand> BuckSubcommand for T {
                         ctx.agent_advice(Advice::NewIsolationDir)?
                     },
                     trace_id: ctx.trace_id.dupe(),
-                    vacant_unshared_only: self
-                        .build_config_opts()
-                        .start_daemon_only_if_vacant_unshared,
                     #[cfg(all(fbcode_build, target_os = "linux"))]
                     allow_daemon_start_unsandboxed_via_wrapper: ctx
                         .immediate_config
@@ -523,46 +512,9 @@ fn should_handle_build_graph_stats<T: StreamingCommand>(
         .unwrap_or(false)
 }
 
-fn validate_vacant_unshared_option(
-    vacant_unshared_only: bool,
-    has_in_process_daemon: bool,
-    is_windows: bool,
-) -> buck2_error::Result<()> {
-    if vacant_unshared_only && is_windows {
-        return Err(buck2_error::buck2_error!(
-            buck2_error::ErrorTag::Input,
-            "`--start-daemon-only-if-vacant-unshared` is not supported on Windows because detached daemon startup does not synchronize first-marker publication under `BuckdLifecycleLock`"
-        ));
-    }
-    if vacant_unshared_only && has_in_process_daemon {
-        return Err(buck2_error::buck2_error!(
-            buck2_error::ErrorTag::Input,
-            "`--start-daemon-only-if-vacant-unshared` cannot be combined with `--no-buckd` / `BUCK2_NO_BUCKD`"
-        ));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_validate_vacant_unshared_option() {
-        assert!(validate_vacant_unshared_option(false, false, false).is_ok());
-        assert!(validate_vacant_unshared_option(false, true, false).is_ok());
-        assert!(validate_vacant_unshared_option(false, false, true).is_ok());
-        assert!(validate_vacant_unshared_option(true, false, false).is_ok());
-
-        let in_process_err = validate_vacant_unshared_option(true, true, false)
-            .expect_err("vacant_unshared_only must reject --no-buckd / BUCK2_NO_BUCKD");
-        assert!(in_process_err.has_tag(buck2_error::ErrorTag::Input));
-
-        let windows_err = validate_vacant_unshared_option(true, false, true)
-            .expect_err("vacant_unshared_only must reject Windows detached daemon startup");
-        assert!(windows_err.has_tag(buck2_error::ErrorTag::Input));
-        assert!(windows_err.to_string().contains("not supported on Windows"));
-    }
 
     #[test]
     fn test_config_flags_read_the_last_flag_for_a_key() -> buck2_error::Result<()> {

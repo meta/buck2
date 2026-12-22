@@ -242,12 +242,6 @@ pub struct CommonBuildConfigurationOptions {
     /// Whether to proceed with or fail this invocation based on the daemon state.
     #[clap(long, ignore_case = true, value_enum)]
     pub exit_when: Option<ExitWhen>,
-
-    /// Start a daemon only when daemon routing is unshared and no daemon is already active or
-    /// occupying this isolation directory. Never touches a shared daemon and never kills or
-    /// replaces an existing daemon.
-    #[clap(long, hide = true)]
-    pub start_daemon_only_if_vacant_unshared: bool,
 }
 
 impl CommonBuildConfigurationOptions {
@@ -370,7 +364,6 @@ impl CommonBuildConfigurationOptions {
             reuse_current_config: false,
             preemptible: Some(PreemptibleWhen::Never),
             exit_when: None,
-            start_daemon_only_if_vacant_unshared: false,
         };
         &DEFAULT
     }
@@ -385,7 +378,6 @@ impl CommonBuildConfigurationOptions {
             reuse_current_config: true,
             preemptible: Some(PreemptibleWhen::OnDifferentState),
             exit_when: None,
-            start_daemon_only_if_vacant_unshared: false,
         };
         &OPTS
     }

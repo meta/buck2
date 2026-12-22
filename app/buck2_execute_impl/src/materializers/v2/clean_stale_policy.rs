@@ -1732,6 +1732,7 @@ mod tests {
     use buck2_events::daemon_id::DaemonId;
     use buck2_fs::fs_util;
     use buck2_fs::fs_util::DiskSpaceStats;
+    use buck2_fs::symlink::symlink_inferring_kind;
     use jiff::Timestamp;
 
     use crate::materializers::v2::clean_stale_policy::AdaptiveLowDiskParams;
@@ -2612,7 +2613,7 @@ mod tests {
         let dir = buck_out.path().join("dir");
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("file"), b"abc").unwrap();
-        buck2_fs::fs_util::symlink(
+        symlink_inferring_kind(
             outside.path(),
             buck2_fs::paths::abs_path::AbsPath::new(&dir.join("link")).unwrap(),
         )

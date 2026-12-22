@@ -49,6 +49,7 @@ use buck2_execute::materialize::produce::produce_locally;
 use buck2_execute::materialize::produce::write_locally;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
+use buck2_fs::symlink::symlink_inferring_kind;
 use dupe::Dupe;
 
 use crate::actions::impls::cas_probe::SourceFile;
@@ -290,10 +291,10 @@ fn copy_entry(
                     "" => ".",
                     target => target,
                 };
-                fs_util::symlink(target, &to).categorize_internal()?;
+                symlink_inferring_kind(target, &to).categorize_internal()?;
             }
             DirectoryEntry::Leaf(ActionDirectoryMember::ExternalSymlink(symlink)) => {
-                fs_util::symlink(symlink.target(), &to).categorize_internal()?;
+                symlink_inferring_kind(symlink.target(), &to).categorize_internal()?;
             }
         }
     }

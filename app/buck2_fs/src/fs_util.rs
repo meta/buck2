@@ -48,8 +48,7 @@ use crate::paths::abs_norm_path::AbsNormPathBuf;
 use crate::paths::abs_path::AbsPath;
 use crate::paths::abs_path::AbsPathBuf;
 use crate::paths::forward_rel_path::ForwardRelativePath;
-#[cfg(windows)]
-use crate::symlink::permission_check;
+use crate::symlink::symlink_inferring_kind;
 
 fn is_retryable(err: &io::Error) -> bool {
     cfg!(target_os = "macos")
@@ -93,95 +92,6 @@ fn if_exists<T>(r: io::Result<T>) -> io::Result<Option<T>> {
         Ok(v) => Ok(Some(v)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
-    }
-}
-
-pub fn symlink<P, Q>(original: P, link: Q) -> Result<(), IoError>
-where
-    P: AsRef<Path>,
-    Q: AsRef<AbsPath>,
-{
-    let _guard = IoCounterKey::Symlink.guard();
-    let original_ref = original.as_ref();
-    let link_ref = link.as_ref();
-    symlink_impl(original_ref, link_ref).map_err(|e| {
-        e.context(format!(
-            "symlink(original={}, link={})",
-            original_ref.display(),
-            link_ref.display(),
-        ))
-        .check_eden(link_ref)
-    })
-}
-
-#[cfg(unix)]
-fn symlink_impl(original: &Path, link: &AbsPath) -> Result<(), IoError> {
-    std::os::unix::fs::symlink(original, link.as_maybe_relativized()).map_err(IoError::new)
-}
-
-/// Create symlink on Windows.
-#[cfg(windows)]
-fn symlink_impl(original: &Path, link: &AbsPath) -> Result<(), IoError> {
-    use std::borrow::Cow;
-    use std::io::ErrorKind;
-
-    use common_path::common_path;
-
-    let link = link.as_path();
-
-    // If original is a relative path, fix it up to be absolute
-    let target_abspath = if original.is_absolute() {
-        Cow::Borrowed(original)
-    } else {
-        Cow::Owned(
-            link.parent()
-                .ok_or_else(|| {
-                    IoError::new(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "Expected path with a parent in symlink target",
-                    ))
-                    .tag(ErrorTag::SymlinkParentMissing)
-                })?
-                .join(original),
-        )
-    };
-    let target_abspath = std::path::absolute(&target_abspath).map_err(IoError::new)?;
-
-    // Relative symlinks in Windows are relative from the real/canonical path of the link,
-    // so it can get messy when the symlink lives in buck-out. For Windows, we'll canonicalize,
-    // or if the target doesn't exist yet simulate canonicalize() by canonicalizing the common
-    // ancestor between the target and link and appending the rest. The common ancestor should
-    // live somewhere between repo root / buck-out and link's directory, which should both exist.
-    // Canonicalize() will also handle adding the verbatim prefix \\?\, which is required for
-    // supporting paths longer than 260
-    // In general, it should be OK to opt for absolute / canonical paths when possible as
-    // buck will not read any of these paths.
-    let target_canonical = if let Ok(path) = target_abspath.canonicalize() {
-        path
-    } else {
-        // target doesn't exist yet, try to guess the canonical path
-        if let Some(common_path) = common_path(&target_abspath, link) {
-            let from_common = target_abspath
-                .strip_prefix(&common_path)
-                .map_err(|e| IoError::new(io::Error::other(e)))?;
-            let common_canonicalized = common_path.canonicalize().map_err(IoError::new)?;
-            common_canonicalized.join(from_common)
-        } else {
-            target_abspath
-        }
-    };
-
-    let target_metadata = target_canonical.metadata();
-    match target_metadata {
-        Ok(meta) if meta.is_dir() => {
-            permission_check(std::os::windows::fs::symlink_dir(&target_canonical, link))
-        }
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(IoError::new(e)),
-        _ => {
-            // Either file or not existent. Default to file.
-            // TODO(T144443238): This will cause issues if the file type turns out to be directory, fix this
-            permission_check(std::os::windows::fs::symlink_file(&target_canonical, link))
-        }
     }
 }
 
@@ -793,7 +703,7 @@ fn reflink_or_copy_all_impl(from: &AbsNormPath, to: &AbsNormPath) -> buck2_error
         Ok(())
     } else if file_type.is_symlink() {
         let target = read_link(from).categorize_internal()?;
-        symlink(target, to).categorize_internal()
+        symlink_inferring_kind(target, to).categorize_internal()
     } else {
         reflink_or_copy(from, to).categorize_internal()
     }
@@ -1426,7 +1336,6 @@ pub fn pin_executable<P: AsRef<AbsPath>>(path: P) -> Result<PinnedExecutable, Io
 /// Should only be used in tests.
 pub mod uncategorized {
     use std::fs;
-    use std::path::Path;
     use std::path::PathBuf;
 
     pub use super::Linked;
@@ -1449,14 +1358,6 @@ pub mod uncategorized {
     use crate::paths::abs_norm_path::AbsNormPath;
     use crate::paths::abs_norm_path::AbsNormPathBuf;
     use crate::paths::abs_path::AbsPath;
-
-    pub fn symlink<P, Q>(original: P, link: Q) -> buck2_error::Result<()>
-    where
-        P: AsRef<Path>,
-        Q: AsRef<AbsPath>,
-    {
-        super::symlink(original, link).uncategorized()
-    }
 
     pub fn set_current_dir<P: AsRef<AbsPath>>(path: P) -> buck2_error::Result<()> {
         super::set_current_dir(path).uncategorized()
@@ -1611,6 +1512,7 @@ mod tests {
     use crate::paths::abs_norm_path::AbsNormPath;
     use crate::paths::abs_path::AbsPath;
     use crate::paths::forward_rel_path::ForwardRelativePath;
+    use crate::symlink::symlink_inferring_kind;
 
     #[test]
     fn if_exists_read_dir() -> buck2_error::Result<()> {
@@ -1672,7 +1574,7 @@ mod tests {
         // Create dir1 and link symlink_dir1 to dir1
         fs_util::create_dir_all(&dir1)?;
         assert!(fs_util::symlink_metadata(&dir1)?.is_dir());
-        fs_util::symlink(&dir1, &symlink_dir1)?;
+        symlink_inferring_kind(&dir1, &symlink_dir1).uncategorized()?;
         assert!(fs_util::symlink_metadata(&symlink_dir1)?.is_symlink());
 
         // Remove the symlink, dir1 should still be in tact
@@ -1697,7 +1599,7 @@ mod tests {
         // Create file1 and link symlink_file1 to file1
         File::create(&file1)?;
         assert!(fs_util::symlink_metadata(&file1)?.is_file());
-        fs_util::symlink(&file1, &symlink_file1)?;
+        symlink_inferring_kind(&file1, &symlink_file1).uncategorized()?;
         assert!(fs_util::symlink_metadata(&symlink_file1)?.is_symlink());
 
         // Remove the symlink, file1 should still be in tact
@@ -1729,7 +1631,7 @@ mod tests {
         assert!(target_path1.to_str().unwrap().len() > max_path);
 
         fs_util::create_dir_all(target_path1.parent().unwrap())?;
-        fs_util::symlink(&target_path1, &symlink1)?;
+        symlink_inferring_kind(&target_path1, &symlink1).uncategorized()?;
         fs_util::write(&target_path1, b"This is File1")?;
         assert_eq!(fs_util::read_to_string(&symlink1)?, "This is File1");
 
@@ -1743,7 +1645,7 @@ mod tests {
         assert!(target_path2.to_str().unwrap().len() > max_path);
         fs_util::create_dir_all(&target_path2)?;
         let target_path2 = target_path2.join("file2");
-        fs_util::symlink(&target_path2, &symlink2)?;
+        symlink_inferring_kind(&target_path2, &symlink2).uncategorized()?;
         fs_util::write(&target_path2, b"This is File2")?;
         assert_eq!(fs_util::read_to_string(&symlink2)?, "This is File2");
         Ok(())
@@ -1755,7 +1657,7 @@ mod tests {
         let root = AbsPath::new(tempdir.path())?;
         let symlink_path = root.join("symlink");
         let target_path = root.join("file");
-        fs_util::symlink(&target_path, &symlink_path)?;
+        symlink_inferring_kind(&target_path, &symlink_path).uncategorized()?;
         fs_util::write(&target_path, b"File content")?;
         assert_eq!(fs_util::read_to_string(&symlink_path)?, "File content");
         Ok(())
@@ -1768,7 +1670,7 @@ mod tests {
         let symlink_path = root.join("missing/symlink");
         let target_path = root.join("file");
         let res =
-            crate::fs_util::symlink(&target_path, &symlink_path).map_err(|e| e.categorize_input());
+            symlink_inferring_kind(&target_path, &symlink_path).map_err(|e| e.categorize_input());
         let err = buck2_error::Error::from(res.unwrap_err());
         assert!(err.has_tag(ErrorTag::MissingInputPath));
         Ok(())
@@ -1784,8 +1686,8 @@ mod tests {
         fs_util::write(file_path, b"Content")?;
         let symlink1_path = dir_path.join("symlink1");
         let symlink2_path = dir_path.join("symlink2");
-        fs_util::symlink(&dir_path, &symlink1_path)?;
-        fs_util::symlink(&symlink1_path, &symlink2_path)?;
+        symlink_inferring_kind(&dir_path, &symlink1_path).uncategorized()?;
+        symlink_inferring_kind(&symlink1_path, &symlink2_path).uncategorized()?;
         assert_eq!(
             fs_util::read_to_string(symlink2_path.join("file"))?,
             "Content"
@@ -1805,7 +1707,7 @@ mod tests {
         let dir_path = root.join("dir1");
         fs_util::create_dir_all(dir_path)?;
         let relative_symlink1_path = root.join("relative_symlink1");
-        fs_util::symlink("dir1/file1", &relative_symlink1_path)?;
+        symlink_inferring_kind("dir1/file1", &relative_symlink1_path).uncategorized()?;
         fs_util::write(root.join("dir1/file1"), b"File content")?;
         assert_eq!(
             fs_util::read_to_string(&relative_symlink1_path)?,
@@ -1827,7 +1729,7 @@ mod tests {
         fs_util::create_dir_all(&dir2)?;
         let relative_symlink1_path = dir2.join("relative_symlink1");
         // Symlink creation should still work even if dir1 doesn't exist yet
-        fs_util::symlink("../dir1/file1", &relative_symlink1_path)?;
+        symlink_inferring_kind("../dir1/file1", &relative_symlink1_path).uncategorized()?;
         // Create dir1, test that we can write into file1 and symlink1
         fs_util::create_dir_all(dir1)?;
         fs_util::write(root.join("dir1/file1"), b"File content")?;
@@ -1877,7 +1779,7 @@ mod tests {
 
         // Simple symlink to a directory
         let symlink_to_subdir1 = root2.join("symlink_to_subdir1");
-        fs_util::symlink(&subdir1, &symlink_to_subdir1)?;
+        symlink_inferring_kind(&subdir1, &symlink_to_subdir1).uncategorized()?;
         assert_eq!(
             fs_util::read_link(&symlink_to_subdir1)?.canonicalize()?,
             subdir1.as_path()
@@ -1891,7 +1793,7 @@ mod tests {
         // /tmp2/symlink_to_subdir1/symlink_to_file2 would live in /tmp1/dir1/subdir1/file2, which means the relative symlink is incorrect
         // Test that symlink properly converts to canonicalized target path
         let symlink_to_file2 = symlink_to_subdir1.join("symlink_to_file2");
-        fs_util::symlink("../dir2/file2", &symlink_to_file2)?;
+        symlink_inferring_kind("../dir2/file2", &symlink_to_file2).uncategorized()?;
         assert_eq!(
             fs_util::read_link(&symlink_to_file2)?.canonicalize()?,
             file2.as_path()
@@ -1903,7 +1805,7 @@ mod tests {
 
         // Test2: Same case as test1, but target file doesn't exist yet
         let symlink_to_file3 = symlink_to_subdir1.join("symlink_to_file3");
-        fs_util::symlink("../dir2/file3", &symlink_to_file3)?;
+        symlink_inferring_kind("../dir2/file3", &symlink_to_file3).uncategorized()?;
         fs_util::write(&file3, b"File content 3")?;
         assert_eq!(
             fs_util::read_link(&symlink_to_file3)?.canonicalize()?,
@@ -1917,7 +1819,8 @@ mod tests {
 
         // Test3: Create a symlink from a symlinked directory to another symlink in the same directory
         let symlink_to_symlink1 = symlink_to_subdir1.join("symlink_to_symlink1");
-        fs_util::symlink("../symlink_to_subdir1/file1", &symlink_to_symlink1)?;
+        symlink_inferring_kind("../symlink_to_subdir1/file1", &symlink_to_symlink1)
+            .uncategorized()?;
         assert_eq!(
             fs_util::read_link(&symlink_to_symlink1)?.canonicalize()?,
             file1.as_path()
@@ -1938,7 +1841,7 @@ mod tests {
         let root = AbsPath::new(tempdir.path())?;
         let abs_symlink1_path = root.join("abs_symlink1");
         let target_abs_path = root.join("dir1/file1");
-        fs_util::symlink(&target_abs_path, &abs_symlink1_path)?;
+        symlink_inferring_kind(&target_abs_path, &abs_symlink1_path).uncategorized()?;
         fs_util::create_dir_all(root.join("dir1"))?;
         fs_util::write(&target_abs_path, b"File content")?;
         assert_eq!(fs_util::read_to_string(&abs_symlink1_path)?, "File content");
@@ -1954,7 +1857,7 @@ mod tests {
         let file_path = dir_path.join("file");
         fs_util::create_dir_all(&dir_path)?;
         fs_util::write(file_path, b"File content")?;
-        fs_util::symlink(&dir_path, &symlink_path)?;
+        symlink_inferring_kind(&dir_path, &symlink_path).uncategorized()?;
         let symlinked_path = symlink_path.join("file");
         assert_eq!(fs_util::read_to_string(symlinked_path)?, "File content");
         fs_util::remove_file(&symlink_path)?;
@@ -1981,7 +1884,7 @@ mod tests {
         let tempdir = tempfile::tempdir()?;
         let symlink_path = tempdir.path().join("symlink");
         let symlink_path = AbsPath::new(&symlink_path)?;
-        fs_util::symlink("path_which_doesnt_exist", symlink_path)?;
+        symlink_inferring_kind("path_which_doesnt_exist", symlink_path).uncategorized()?;
         fs_util::remove_file(symlink_path)?;
         assert_eq!(
             io::ErrorKind::NotFound,
@@ -2082,7 +1985,7 @@ mod tests {
         fs::write(&target_file, b"content")?;
         let dir = root.join("dir");
         fs::create_dir(&dir)?;
-        fs_util::symlink(&target, dir.join("symlink"))?;
+        symlink_inferring_kind(&target, dir.join("symlink")).uncategorized()?;
         let _restore = RestorePermissions(vec![dir.to_path_buf(), target.to_path_buf()]);
         fs::set_permissions(&target, fs::Permissions::from_mode(0o500))?;
         // Unlinking the symlink fails until the directory is made writable.
@@ -2172,7 +2075,7 @@ mod tests {
         fs::write(&target_file, b"content")?;
         let dir = root.join("dir");
         fs::create_dir(&dir)?;
-        fs_util::symlink(&target, dir.join("symlink"))?;
+        symlink_inferring_kind(&target, dir.join("symlink")).uncategorized()?;
 
         fs_util::remove_dir_all(&dir)?;
         assert!(!dir.try_exists()?);
@@ -2225,7 +2128,7 @@ mod tests {
         let root = AbsPath::new(tempdir.path())?;
         let target = root.join("non-existent-target");
         let path = root.join("symlink");
-        fs_util::symlink(target, &path)?;
+        symlink_inferring_kind(target, &path).uncategorized()?;
 
         assert_eq!(vec![path.as_path()], ls(tempdir.path())?, "Sanity check");
 
@@ -2584,7 +2487,8 @@ mod tests {
             src.join(ForwardRelativePath::new("file").unwrap()),
             b"content",
         )?;
-        fs_util::symlink("file", src.join(ForwardRelativePath::new("link").unwrap()))?;
+        symlink_inferring_kind("file", src.join(ForwardRelativePath::new("link").unwrap()))
+            .uncategorized()?;
 
         fs_util::reflink_or_copy_all(&src, &dest)?;
 

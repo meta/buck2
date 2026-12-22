@@ -188,6 +188,7 @@ where
 mod tests {
     use buck2_fs::paths::abs_path::AbsPath;
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+    use buck2_fs::symlink::symlink_inferring_kind;
     use tempfile::TempDir;
 
     use super::*;
@@ -218,11 +219,11 @@ mod tests {
                     fs_util::create_dir_all(abs.join(dir))?;
                 }
                 Entry::RelativeSymlink(symlink) => {
-                    fs_util::symlink(symlink.target, abs.join(symlink.link))
+                    symlink_inferring_kind(symlink.target, abs.join(symlink.link))
                         .categorize_internal()?;
                 }
                 Entry::AbsoluteSymlink(symlink) => {
-                    fs_util::symlink(
+                    symlink_inferring_kind(
                         working_dir.path().join(symlink.target),
                         abs.join(symlink.link),
                     )

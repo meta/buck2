@@ -481,7 +481,7 @@ mod tests {
             self.root = self.dice.new_root_from(self.root).await;
         }
 
-        /// Writes the target verbatim; `fs_util::symlink` makes it absolute on Windows, and
+        /// Writes the target verbatim; the `buck2_fs::symlink` helpers make it absolute on Windows, and
         /// the tests that look at the target want a relative one to stay relative.
         fn symlink(&self, link: &str, target: &str) {
             let link = self

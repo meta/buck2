@@ -120,6 +120,8 @@ mod tests {
     #[cfg(unix)]
     use buck2_fs::fs_util::symlink_metadata_if_exists;
     use buck2_fs::fs_util::uncategorized as fs_util;
+    #[cfg(unix)]
+    use buck2_fs::symlink::symlink_inferring_kind;
 
     use super::*;
 
@@ -134,10 +136,11 @@ mod tests {
         let fs = temp.path();
         fs.write_file(rel("elsewhere/b"), "keep", false)?;
         fs_util::create_dir_all(fs.resolve(rel("out/gen")))?;
-        fs_util::symlink(
+        symlink_inferring_kind(
             fs.resolve(rel("elsewhere")),
             fs.resolve(rel("out/gen/link")),
-        )?;
+        )
+        .uncategorized()?;
         cleanup_path(fs, rel("out/gen/link/b"))?;
         assert!(
             symlink_metadata_if_exists(fs.resolve(rel("out/gen/link")))?.is_none(),
@@ -156,7 +159,7 @@ mod tests {
         let temp = ProjectRootTemp::new()?;
         let fs = temp.path();
         fs.write_file(rel("real/x/y"), "old", false)?;
-        fs_util::symlink(fs.resolve(rel("real")), fs.resolve(rel("out")))?;
+        symlink_inferring_kind(fs.resolve(rel("real")), fs.resolve(rel("out"))).uncategorized()?;
         cleanup_path(fs, rel("out/x/y"))?;
         assert!(!fs.resolve(rel("real/x/y")).exists());
         assert!(

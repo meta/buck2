@@ -24,6 +24,7 @@ use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::relative_path::RelativePath;
 use buck2_fs::paths::relative_path::RelativePathBuf;
+use buck2_fs::symlink::symlink_inferring_kind;
 use dupe::Dupe;
 use pagable::Pagable;
 use ref_cast::RefCast;
@@ -384,7 +385,7 @@ impl ProjectRoot {
         if let Some(parent) = dest_abs.parent() {
             fs_util::create_dir_all(parent)?;
         }
-        fs_util::symlink(src, dest_abs).categorize_internal()
+        symlink_inferring_kind(src, dest_abs).categorize_internal()
     }
 
     /// Create a relative symlink between two relative paths
@@ -414,7 +415,7 @@ impl ProjectRoot {
         if let Some(parent) = dest_abs.parent() {
             fs_util::create_dir_all(parent)?;
         }
-        fs_util::symlink(target_relative, dest_abs).categorize_internal()
+        symlink_inferring_kind(target_relative, dest_abs).categorize_internal()
     }
 
     /// Copy from one path to another. This works for both files and directories.
@@ -519,7 +520,7 @@ impl ProjectRoot {
     /// Creates symbolic link `dest` with the same target as symlink `src`.
     fn copy_symlink(src: &AbsNormPathBuf, dest: &AbsNormPathBuf) -> buck2_error::Result<()> {
         let target = fs_util::read_link(src).categorize_internal()?;
-        fs_util::symlink(target, dest).categorize_internal()
+        symlink_inferring_kind(target, dest).categorize_internal()
     }
 
     fn copy_file(src: &AbsNormPathBuf, dst: &AbsNormPathBuf) -> buck2_error::Result<()> {
@@ -560,9 +561,11 @@ mod tests {
     use std::path::Path;
     use std::path::PathBuf;
 
+    use buck2_fs::error::IoResultExt;
     use buck2_fs::fs_util::uncategorized as fs_util;
     use buck2_fs::paths::abs_path::AbsPath;
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+    use buck2_fs::symlink::symlink_inferring_kind;
 
     use crate::fs::project::ProjectRoot;
     use crate::fs::project::ProjectRootTemp;
@@ -593,10 +596,13 @@ mod tests {
         fs_util::write(fs.path.resolve(file3), "file3 contents")?;
         fs_util::write(fs.path.resolve(file4), "file4 contents")?;
         // Absolute path
-        fs_util::symlink(fs.path.resolve(dir2), fs.path.resolve(link_dir2))?;
+        symlink_inferring_kind(fs.path.resolve(dir2), fs.path.resolve(link_dir2))
+            .uncategorized()?;
         // Relative path
-        fs_util::symlink(Path::new("dir2/dir3"), fs.path.resolve(link_dir3))?;
-        fs_util::symlink(Path::new("dir2/dir3/file3"), fs.path.resolve(link_file3))?;
+        symlink_inferring_kind(Path::new("dir2/dir3"), fs.path.resolve(link_dir3))
+            .uncategorized()?;
+        symlink_inferring_kind(Path::new("dir2/dir3/file3"), fs.path.resolve(link_file3))
+            .uncategorized()?;
 
         fs.path
             .copy(
@@ -899,7 +905,7 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let temp_dir = AbsPath::new(temp_dir.path()).unwrap();
 
-        fs_util::symlink(
+        symlink_inferring_kind(
             project_root.path.root(),
             AbsPath::new(&temp_dir.join("foo")).unwrap(),
         )
@@ -937,7 +943,7 @@ mod tests {
             "hello",
         )
         .unwrap();
-        fs_util::symlink(
+        symlink_inferring_kind(
             Path::new("../../link-target"),
             project_root
                 .root()

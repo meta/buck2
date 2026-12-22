@@ -350,6 +350,7 @@ mod tests {
     use buck2_fs::paths::abs_path::AbsPath;
     use buck2_fs::paths::abs_path::AbsPathBuf;
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+    use buck2_fs::symlink::symlink_inferring_kind;
     use indoc::indoc;
 
     use super::*;
@@ -365,7 +366,7 @@ mod tests {
 
         fs_util::create_dir(&project_root)?;
         fs_util::write(project_root.join(".buckconfig"), "[cells]\nroot = .")?;
-        fs_util::symlink(&project_root, &symlinked_project_root)?;
+        symlink_inferring_kind(&project_root, &symlinked_project_root).uncategorized()?;
 
         let external_mode_file = root.join("mode-file");
         fs_util::write(&external_mode_file, "")?;

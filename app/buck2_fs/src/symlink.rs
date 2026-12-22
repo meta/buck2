@@ -8,14 +8,14 @@
  * above-listed licenses.
  */
 
-//! Symlinks whose Windows type the caller already knows.
+//! Symlink creation, with the Windows type chosen by the caller where it can be.
 //!
-//! [`fs_util`](crate::fs_util::symlink) probes the target and falls back to a
-//! file link when it is missing. When the caller knows whether the target is a
-//! directory or a file from artifact metadata rather than the filesystem, or
-//! wants a missing external target reported instead of silently guessed, it
-//! uses this module. The Windows canonicalization below mirrors that of
-//! `fs_util`.
+//! A caller that knows whether the target is a directory or a file from
+//! artifact metadata uses [`symlink_dir`] or [`symlink_file`], so what happens
+//! to be on disk at the time does not decide the type Windows fixes for the
+//! link. [`symlink_inferring_kind`] covers the callers that do not know, and
+//! [`symlink_to_external_target`] additionally reports a missing external
+//! target instead of silently guessing.
 
 #[cfg(any(windows, test))]
 use std::io;
@@ -61,9 +61,24 @@ where
     symlink_with_kind(original, link, SymlinkKind::InferExternal)
 }
 
+/// Creates a symlink to a target whose kind the caller does not know, probing
+/// the target on Windows and falling back to a file symlink when it is
+/// missing. The fallback does not serve a target that turns out to be a
+/// directory, so callers that know the kind use [`symlink_dir`] or
+/// [`symlink_file`] instead.
+pub fn symlink_inferring_kind<P, Q>(original: P, link: Q) -> Result<(), IoError>
+where
+    P: AsRef<Path>,
+    Q: AsRef<AbsPath>,
+{
+    symlink_with_kind(original, link, SymlinkKind::Infer)
+}
+
+#[derive(Clone, Copy)]
 enum SymlinkKind {
     Directory,
     File,
+    Infer,
     InferExternal,
 }
 
@@ -91,7 +106,7 @@ fn symlink_impl(original: &Path, link: &AbsPath, _kind: SymlinkKind) -> Result<(
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn permission_check(result: io::Result<()>) -> Result<(), IoError> {
+fn permission_check(result: io::Result<()>) -> Result<(), IoError> {
     result.map_err(|e| {
         if io_error_kind_tag(&e) == ErrorTag::IoWindowsPrivilegeNotHeld {
             IoError::new(e)
@@ -142,13 +157,14 @@ fn symlink_impl(original: &Path, link: &AbsPath, kind: SymlinkKind) -> Result<()
     // supporting paths longer than 260
     // In general, it should be OK to opt for absolute / canonical paths when possible as
     // buck will not read any of these paths.
-    let target_canonical = if matches!(kind, SymlinkKind::InferExternal)
+    let target_canonical = if matches!(kind, SymlinkKind::Infer | SymlinkKind::InferExternal)
         && let Ok(path) = target_abspath.canonicalize()
     {
         path
     } else {
-        // For a known type, a concurrent materialization may still replace what is at the
-        // target path. Canonicalize only the common ancestor, not that target.
+        // The target is missing, or its kind is known and a concurrent
+        // materialization may still replace what is at its path. Either way,
+        // canonicalize only the common ancestor, not that target.
         if let Some(common_path) = common_path(&target_abspath, link) {
             let from_common = target_abspath
                 .strip_prefix(&common_path)
@@ -163,15 +179,21 @@ fn symlink_impl(original: &Path, link: &AbsPath, kind: SymlinkKind) -> Result<()
     let directory = match kind {
         SymlinkKind::Directory => true,
         SymlinkKind::File => false,
-        SymlinkKind::InferExternal => match target_canonical.metadata() {
-            Ok(metadata) => metadata.is_dir(),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                report_missing_external_symlink_target(e, &target_canonical)
-                    .map_err(IoError::internal)?;
-                false
+        SymlinkKind::Infer | SymlinkKind::InferExternal => {
+            match target_canonical.metadata() {
+                Ok(metadata) => metadata.is_dir(),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if matches!(kind, SymlinkKind::InferExternal) {
+                        report_missing_external_symlink_target(e, &target_canonical)
+                            .map_err(IoError::internal)?;
+                    }
+                    // TODO(T144443238): a missing target that turns out to be a
+                    // directory does not serve through a file link.
+                    false
+                }
+                Err(e) => return Err(IoError::new(e)),
             }
-            Err(e) => return Err(IoError::new(e)),
-        },
+        }
     };
     if directory {
         permission_check(std::os::windows::fs::symlink_dir(&target_canonical, link))

@@ -112,7 +112,7 @@ where
                     Some(LinkType::File) => {
                         symlink::symlink_file(target, &*dest).categorize_internal()?
                     }
-                    None => fs_util::symlink(target, dest).categorize_internal()?,
+                    None => symlink::symlink_inferring_kind(target, dest).categorize_internal()?,
                 }
             }
             Ok(())
@@ -126,7 +126,7 @@ where
                     symlink::symlink_to_external_target(s.target(), &*dest)
                         .categorize_internal()?;
                 } else {
-                    fs_util::symlink(s.target(), dest).categorize_internal()?;
+                    symlink::symlink_inferring_kind(s.target(), dest).categorize_internal()?;
                 }
             }
             Ok(())

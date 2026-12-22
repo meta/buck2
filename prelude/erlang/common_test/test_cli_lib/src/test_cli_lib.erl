@@ -14,7 +14,9 @@ Entrypoint for the interactive Common Test shell.
 -compile(warn_missing_spec_all).
 
 %% Public API
--export([start/0]).
+-export([start/0, add_dependencies_to_code_path/0]).
+
+-include_lib("common/include/buck_ct_records.hrl").
 
 -spec start() -> ok.
 start() ->
@@ -22,6 +24,7 @@ start() ->
         ok -> ok;
         {error, {already_loaded, test_cli_lib}} -> ok
     end,
+    add_dependencies_to_code_path(),
 
     case application:get_env(test_cli_lib, preamble) of
         undefined ->
@@ -34,6 +37,35 @@ start() ->
                     erlang:halt(1)
             end
     end.
+
+-spec add_dependencies_to_code_path() -> ok.
+add_dependencies_to_code_path() ->
+    case application:get_env(test_cli_lib, test_info_file) of
+        undefined ->
+            ok;
+        {ok, TestInfoFile} when is_binary(TestInfoFile) ->
+            #test_info{dependencies = Dependencies, test_suite = TestSuite} =
+                test_info:load_from_file(TestInfoFile),
+            SuiteDir = common_util:filename_all_to_filename(
+                test_info:make_path_absolute(filename:dirname(TestSuite))
+            ),
+            BootPaths = code_path_up_to(SuiteDir, code:get_path()),
+            ok = code:add_pathsa(Dependencies),
+            ok = code:add_pathsa(lists:reverse(BootPaths)),
+            ok
+    end.
+
+-spec code_path_up_to(file:filename(), [file:filename()]) -> [file:filename()].
+code_path_up_to(Dir, CodePath) ->
+    code_path_up_to(Dir, CodePath, []).
+
+-spec code_path_up_to(file:filename(), [file:filename()], [file:filename()]) -> [file:filename()].
+code_path_up_to(Dir, [], _Acc) ->
+    [Dir];
+code_path_up_to(Dir, [Dir | _Rest], Acc) ->
+    lists:reverse([Dir | Acc]);
+code_path_up_to(Dir, [Path | Rest], Acc) ->
+    code_path_up_to(Dir, Rest, [Path | Acc]).
 
 -spec standard_preamble() -> ok.
 standard_preamble() ->

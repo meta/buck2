@@ -14,8 +14,8 @@ load(":erlang_toolchain.bzl", "get_toolchain")
 def _build_run_info(
     ctx: AnalysisContext,
     *,
-    dep_info: ErlangDependencyInfo,
     additional_code_path: cmd_args,
+    dep_info: [ErlangDependencyInfo, None] = None,
     additional_shell_deps: list[Dependency] = [],
     additional_args: [cmd_args, None] = None,
 ) -> Promise:
@@ -34,7 +34,7 @@ def _build_run_info(
 
 def _do_build_run_info(
     ctx: AnalysisContext,
-    dep_info: ErlangDependencyInfo,
+    dep_info: [ErlangDependencyInfo, None],
     additional_code_path: cmd_args,
     additional_args: [cmd_args, None],
     shell_dep_info: ErlangDependencyInfo,
@@ -48,7 +48,7 @@ def _do_build_run_info(
 
     # add paths
     code_path = cmd_args(
-        code_path_args(dep_info.code_path_tset),
+        code_path_args(dep_info.code_path_tset) if dep_info else cmd_args(),
         additional_code_path,
         code_path_args(shell_dep_info.code_path_tset),
         prepend = "-pa",

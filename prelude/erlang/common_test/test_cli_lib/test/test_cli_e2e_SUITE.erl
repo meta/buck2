@@ -11,7 +11,8 @@
 
 -export([
     test_list/1,
-    test_try_make_path_relative/1
+    test_try_make_path_relative/1,
+    test_add_dependencies_to_code_path/1
 ]).
 
 % elp:ignore WA003 (better_assertions) - Open Source
@@ -23,7 +24,7 @@ suite() ->
     [{appatic, #{enable_autoclean => true}}].
 
 all() ->
-    [test_list, test_try_make_path_relative].
+    [test_list, test_try_make_path_relative, test_add_dependencies_to_code_path].
 
 init_per_suite(Config) ->
     PrivDir = proplists:get_value(priv_dir, Config),
@@ -57,16 +58,16 @@ test_list(_Config) ->
     Expected =
         "test_cli_e2e_SUITE:\n"
         "test_list_SUITE:\n"
-        "\t2 - test_list_SUITE - .test_pass\n"
-        "\t3 - test_list_SUITE - default.test_fail\n"
-        "\t4 - test_list_SUITE - .test_extended_ascii_£\n"
-        "\t5 - test_list_SUITE - .test_unicode_🫠\n",
+        "\t3 - test_list_SUITE - .test_pass\n"
+        "\t4 - test_list_SUITE - default.test_fail\n"
+        "\t5 - test_list_SUITE - .test_extended_ascii_£\n"
+        "\t6 - test_list_SUITE - .test_unicode_🫠\n",
     ?assertEqual({ok, Expected}, test:list_impl("test_list_SUITE")),
 
     EmojiExpected =
         "test_cli_e2e_SUITE:\n"
         "test_list_SUITE:\n"
-        "\t5 - test_list_SUITE - .test_unicode_🫠\n",
+        "\t6 - test_list_SUITE - .test_unicode_🫠\n",
     ?assertEqual({ok, EmojiExpected}, test:list_impl("_🫠")),
 
     ?assertMatch({error, {invalid_regex, _}}, test:list_impl("^[a")),
@@ -92,3 +93,43 @@ test_try_make_path_relative(_Config) ->
 
     DisjointPath = "/completely/different/tree/structure/file",
     ?assertEqual(DisjointPath, test_info:try_make_path_relative(DisjointPath)).
+
+test_add_dependencies_to_code_path(Config) ->
+    PrivDir = proplists:get_value(priv_dir, Config),
+    Base = filename:join(PrivDir, "code_path"),
+    ShellA = filename:join(Base, "shell_a"),
+    ShellB = filename:join(Base, "shell_b"),
+    SuiteDir = filename:join(Base, "suite"),
+    Dep1 = filename:join(Base, "dep_1"),
+    Dep2 = filename:join(Base, "dep_2"),
+    Missing = filename:join(Base, "missing"),
+    Dirs = [ShellA, ShellB, SuiteDir, Dep1, Dep2],
+    ok = filelib:ensure_path(Base),
+    lists:foreach(fun(Dir) -> ok = file:make_dir(Dir) end, Dirs),
+
+    TestInfoFile = filename:join(Base, <<"test_info">>),
+    test_info:write_to_file(TestInfoFile, #test_info{
+        common_app_env = #{},
+        raw_target = ~"raw_target",
+        dependencies = [Dep1, ShellA, Dep2, Missing],
+        test_suite = list_to_binary(filename:join(SuiteDir, "example_SUITE.beam")),
+        config_files = [],
+        providers = [],
+        ct_opts = [],
+        erl_cmd = [~"erl"],
+        extra_flags = [],
+        artifact_annotation_mfa = fun artifact_annotations:default_annotation/1,
+        trampolines = []
+    }),
+
+    try
+        ok = code:add_pathsa([SuiteDir, ShellA, ShellB]),
+        application:set_env(test_cli_lib, test_info_file, TestInfoFile),
+        ?assertEqual(ok, test_cli_lib:add_dependencies_to_code_path()),
+        ?assertEqual(
+            [ShellB, ShellA, SuiteDir, Dep2, Dep1],
+            [Path || Path <- code:get_path(), lists:prefix(Base, Path)]
+        )
+    after
+        code:del_paths(Dirs)
+    end.

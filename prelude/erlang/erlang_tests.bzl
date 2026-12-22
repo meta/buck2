@@ -201,7 +201,6 @@ def _build_erlang_test(ctx: AnalysisContext, dep_info: ErlangDependencyInfo, bin
 
     run_info = erlang_shell.build_run_info(
         ctx,
-        dep_info = dep_info,
         additional_code_path = cmd_args(output_dir),
         additional_shell_deps = [ctx.attrs._cli_lib],
         additional_args = additional_shell_args,

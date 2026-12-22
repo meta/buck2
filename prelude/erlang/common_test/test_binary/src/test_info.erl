@@ -9,7 +9,7 @@
 -module(test_info).
 -compile(warn_missing_spec_all).
 
--export([load_from_file/1, write_to_file/2, try_make_path_relative/1]).
+-export([load_from_file/1, make_path_absolute/1, write_to_file/2, try_make_path_relative/1]).
 -export_type([test_info/0]).
 
 -include_lib("common/include/buck_ct_records.hrl").

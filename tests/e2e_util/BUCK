@@ -50,11 +50,6 @@ python_library(
     deps = [
         "fbsource//third-party/pypi/decorator:decorator",
         "//buck2/tests/e2e_util/api:api",
-        # Temporary: the Apex dependency tests still reach the BXL template
-        # through `buck2_e2e_test`, which only gives them this library, and
-        # the template now runs `bxl_runner`. Remove once they call
-        # `bxl_e2e_test` directly.
-        ":bxl_runner",
     ],
 )
 

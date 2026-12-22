@@ -25,6 +25,7 @@ load(
 load("@prelude//linking:stamp_build_info.bzl", "stamp_build_info")
 load("@prelude//linking:types.bzl", "LinkStyle")
 load("@prelude//os_lookup:defs.bzl", "Os", "OsLookup")
+load("@prelude//utils:graph_utils.bzl", "depth_first_traversal")
 load(
     "@prelude//utils:utils.bzl",
     "filter_and_map_idx",
@@ -32,6 +33,7 @@ load(
 load(
     ":packages.bzl",
     "GoPkg",  # @Unused used as type
+    "GoPkgDynamicValue",
     "GoStdlib",
     "GoStdlibDynamicValue",
     "make_link_importcfg",
@@ -42,7 +44,7 @@ load(":toolchain.bzl", "GoToolchainInfo", "get_toolchain_env_vars")
 # Provider wrapping packages used for linking.
 GoPkgLinkInfo = provider(
     fields = {
-        "pkgs": provider_field(typing.Any, default = None),  # {str: "artifact"}
+        "pkgs": provider_field(dict[str, GoPkg]),
     }
 )
 
@@ -159,11 +161,18 @@ def link(
     if emit_build_id:
         cmd.add("-B", "0x" + "00" * 20)  # reserve a 20-byte NT_GNU_BUILD_ID slot in PT_NOTE
 
+    # The linker can load these packages without a source import.
+    implicit_imports = ["runtime"]
+    if cgo_enabled and link_mode != "internal":
+        implicit_imports.append("runtime/cgo")
     if go_toolchain.race:
         cmd.add("-race")
-
+        implicit_imports.append("runtime/race")
     if go_toolchain.asan:
         cmd.add("-asan")
+        implicit_imports.append("runtime/asan")
+    if go_toolchain.env_go_arch == "arm":
+        implicit_imports.append("math")
 
     # Add inherited Go pkgs to library search path.
     all_pkgs = merge_pkgs([
@@ -269,7 +278,10 @@ def link(
             env_vars = env,
             link_args = cmd,
             main_pkg = main,
+            main_pkg_value = main.dynamic_value,
             deps_pkgs = all_pkgs,
+            deps_pkg_values = {name: pkg.dynamic_value for name, pkg in all_pkgs.items()},
+            implicit_imports = implicit_imports,
             shared = use_shared_code,
             identifier = identifier_prefix,
             out = output.as_output(),
@@ -294,16 +306,26 @@ def _link_impl(
     env_vars: dict[str, str | cmd_args | Artifact],
     link_args: cmd_args,
     main_pkg: GoPkg,
+    main_pkg_value: ResolvedDynamicValue,
     deps_pkgs: dict[str, GoPkg],
+    deps_pkg_values: dict[str, ResolvedDynamicValue],
+    implicit_imports: list[str],
     shared: bool,
     identifier: str,
     out: OutputArtifact,
     allow_cache_upload: bool | None,
 ) -> list[Provider]:
     go_stdlib_value = go_stdlib_value.providers[GoStdlibDynamicValue]
-
     deps = merge_pkgs([go_stdlib_value.pkgs, deps_pkgs])
-    importcfg = make_link_importcfg(actions, deps, shared)
+
+    # Use the full import graph to link only archives reachable from main and the linker's implicit imports.
+    dep_graph = dict(go_stdlib_value.dep_graph)
+    for name, value in deps_pkg_values.items():
+        dep_graph[name] = [imp for imp in value.providers[GoPkgDynamicValue].imports if imp in deps]
+
+    imports = main_pkg_value.providers[GoPkgDynamicValue].imports | set(implicit_imports)
+    required = depth_first_traversal(dep_graph, [name for name in imports if name in deps])
+    importcfg = make_link_importcfg(actions, {name: deps[name] for name in required}, shared)
     main_pkg_o = main_pkg.archive_file_shared if shared else main_pkg.archive_file
 
     cmd = [
@@ -323,7 +345,10 @@ _link = dynamic_actions(
         "env_vars": dynattrs.value(dict[str, str | cmd_args | Artifact]),
         "link_args": dynattrs.value(cmd_args),
         "main_pkg": dynattrs.value(GoPkg),
+        "main_pkg_value": dynattrs.dynamic_value(),  # GoPkgDynamicValue
         "deps_pkgs": dynattrs.value(dict[str, GoPkg]),
+        "deps_pkg_values": dynattrs.dict(str, dynattrs.dynamic_value()),  # GoPkgDynamicValue
+        "implicit_imports": dynattrs.value(list[str]),
         "shared": dynattrs.value(bool),
         "identifier": dynattrs.value(str),
         "out": dynattrs.output(),

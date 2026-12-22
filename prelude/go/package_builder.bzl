@@ -26,6 +26,7 @@ load(
     ":packages.bzl",
     "GoPkg",
     "GoPkgDriverInfo",
+    "GoPkgDynamicValue",
     "GoStdlib",
     "GoStdlibDynamicValue",
     "get_inherited_driver_infos",
@@ -96,7 +97,7 @@ def declare_package_build(
         get_inherited_compile_pkgs(deps),
     ])
 
-    actions.dynamic_output_new(
+    go_pkg_value = actions.dynamic_output_new(
         _build_package_action(
             target_label = target_label,
             pkg_import_path = pkg_import_path,
@@ -125,6 +126,7 @@ def declare_package_build(
             export_file = out_x,
             export_file_shared = out_shared_x,
             coverage_instrumented = config.coverage_enabled and config.coverage_mode != None,
+            dynamic_value = go_pkg_value,
         ),
         GoPkgDriverInfo(
             build_out = out_x,
@@ -200,7 +202,7 @@ def _build_package_action_impl(
     actions.copy_file(out_shared_x, result.x_file_shared)
     actions.copy_file(out_shared_a, result.a_file_shared)
 
-    return []
+    return [GoPkgDynamicValue(imports = result.imports)]
 
 _build_package_action = dynamic_actions(
     impl = _build_package_action_impl,
@@ -286,6 +288,7 @@ BuildPackageResult = record(
     x_file = field(Artifact),
     a_file_shared = field(Artifact),
     x_file_shared = field(Artifact),
+    imports = field(set[str]),
 )
 
 # Packages with forward declarations resolved at runtime.
@@ -378,17 +381,17 @@ def build_package(
     # is identical for the shared and non-shared variants, so they share it.
     srcs_argsfile = actions.write("srcs.go_package_argsfile", go_files_to_compile, has_content_based_path = True) if go_files_to_compile else None
 
+    required_imports = go_list.imports | implicit_imports(
+        pkg_name = go_list.pkg_name,
+        pkg_import_path = params.pkg_import_path,
+        standard = params.standard,
+        has_cgo_files = len(go_list.cgo_files) > 0,
+        coverage_enabled = params.coverage_enabled,
+        coverage_mode = params.coverage_mode,
+    )
+
     def build_variant(shared: bool) -> (Artifact, Artifact):
         build_variant_id = "shared" if shared else "non-shared"  # use  tomake artifacts and actions unique
-
-        required_imports = go_list.imports | implicit_imports(
-            pkg_name = go_list.pkg_name,
-            pkg_import_path = params.pkg_import_path,
-            standard = params.standard,
-            has_cgo_files = len(go_list.cgo_files) > 0,
-            coverage_enabled = params.coverage_enabled,
-            coverage_mode = params.coverage_mode,
-        )
 
         importcfg = make_compile_importcfg(
             actions = actions,
@@ -448,6 +451,7 @@ def build_package(
         x_file = non_shared_x,
         a_file_shared = shared_a,
         x_file_shared = shared_x,
+        imports = required_imports,
     )
 
 # Keep in sync with https://github.com/golang/go/blob/go1.26.0/src/cmd/go/internal/test/test.go#L941

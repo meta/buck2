@@ -21,7 +21,7 @@ load(
 )
 load(":go_list_stdlib.bzl", "go_list_stdlib", "parse_go_list_stdlib_out")
 load(":package_builder.bzl", "BuildPackageGoList", "BuildPackageParams", "build_package", "go_list_for_build")
-load(":packages.bzl", "GoPkg", "GoStdlib", "GoStdlibDynamicValue", "implicit_imports")
+load(":packages.bzl", "GoPkg", "GoPkgDynamicValue", "GoStdlib", "GoStdlibDynamicValue", "implicit_imports")
 load(":toolchain.bzl", "GoToolchainInfo", "GoVersion")
 
 def go_stdlib_impl(ctx: AnalysisContext) -> list[Provider]:
@@ -122,7 +122,7 @@ def _build_stdlib_impl(
     )
 
     return [
-        GoStdlibDynamicValue(pkgs = pkgs),
+        GoStdlibDynamicValue(dep_graph = dep_graph, pkgs = pkgs),
     ]
 
 _build_stdlib = dynamic_actions(
@@ -150,7 +150,7 @@ def _declare_stdlib_package_build(
     out_a_shared = actions.declare_output(params.pkg_import_path + "_shared.a", has_content_based_path = True)
     out_x_shared = actions.declare_output(params.pkg_import_path + "_shared.x", has_content_based_path = True)
 
-    actions.dynamic_output_new(
+    go_pkg_value = actions.dynamic_output_new(
         _build_stdlib_package(
             target_label = target_label,
             go_toolchain = go_toolchain,
@@ -171,6 +171,7 @@ def _declare_stdlib_package_build(
         export_file = out_x,
         export_file_shared = out_x_shared,
         coverage_instrumented = params.coverage_enabled and params.coverage_mode != None,
+        dynamic_value = go_pkg_value,
     )
 
 def _build_stdlib_package_impl(
@@ -200,7 +201,7 @@ def _build_stdlib_package_impl(
     actions.copy_file(out_x, result.x_file)
     actions.copy_file(out_a_shared, result.a_file_shared)
     actions.copy_file(out_x_shared, result.x_file_shared)
-    return []
+    return [GoPkgDynamicValue(imports = result.imports)]
 
 _build_stdlib_package = dynamic_actions(
     impl = _build_stdlib_package_impl,

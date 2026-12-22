@@ -16,6 +16,17 @@ prelude.go_test(
     target_under_test = ":lib",
 )
 
+prelude.go_test(
+    name = "compile_only",
+    package_name = "compile_only",
+    srcs = ["compile_only_test.go"],
+    # @oss-disable[end= ]: env = {"GO_TEST2JSON_TOOL": "$(exe_target fbsource//third-party/go-toolchain:test2json)"},
+    deps = [
+        ":lib",
+        "//buck2/tests/prelude/go/binary/library:lib",
+    ],
+)
+
 py_assertion(
     name = "check_output",
     script = """

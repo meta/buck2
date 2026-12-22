@@ -135,6 +135,8 @@ func loadTestFuncsFromFiles(packageImportPath string, files []string) (*testFunc
 		Package: &Package{
 			ImportPath: packageImportPath,
 		},
+		// Test files can contain compile-time assertions without any test functions.
+		ImportTest: len(files) > 0,
 	}
 	for _, filename := range files {
 		if err := t.load(filename, "_test", &t.ImportTest, &t.NeedTest); err != nil {

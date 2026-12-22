@@ -148,6 +148,7 @@ def go_test_impl(ctx: AnalysisContext) -> list[Provider]:
     )
 
     # Link the above into a Go binary.
+    build_mode = GoBuildMode(value_or(ctx.attrs.build_mode, "exe"))
     (bin, runtime_files, external_debug_info) = link(
         ctx = ctx,
         main = main,
@@ -155,7 +156,7 @@ def go_test_impl(ctx: AnalysisContext) -> list[Provider]:
         pkgs = pkgs,
         deps = deps,
         link_style = value_or(map_val(LinkStyle, ctx.attrs.link_style), LinkStyle("static")),
-        build_mode = GoBuildMode(value_or(ctx.attrs.build_mode, "exe")),
+        build_mode = build_mode,
         linker_flags = ctx.attrs.linker_flags,
         external_linker_flags = ctx.attrs.external_linker_flags,
     )
@@ -181,6 +182,8 @@ def go_test_impl(ctx: AnalysisContext) -> list[Provider]:
             )
         )
 
+    # We associate the archive solely to compile all Go and native sources even when build tags exclude every test file.
+    bin = bin.with_associated_artifacts([tests.archive_file if build_mode == GoBuildMode("exe") else tests.archive_file_shared])
     run_cmd = cmd_args(bin, hidden = [runtime_files, external_debug_info] + copied_resources)
 
     # Setup RE executors based on the `remote_execution` param.

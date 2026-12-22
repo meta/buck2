@@ -13,6 +13,13 @@ prelude.go_test(
     # @oss-disable[end= ]: env = {"GO_TEST2JSON_TOOL": "$(exe_target fbsource//third-party/go-toolchain:test2json)"},
 )
 
+prelude.go_test(
+    name = "filtered",
+    srcs = ["bar_test.go"],
+    # @oss-disable[end= ]: env = {"GO_TEST2JSON_TOOL": "$(exe_target fbsource//third-party/go-toolchain:test2json)"},
+    target_under_test = "//buck2/tests/prelude/go/binary/library:lib",
+)
+
 py_assertion(
     name = "check_output",
     script = """

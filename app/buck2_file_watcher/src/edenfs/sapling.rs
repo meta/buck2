@@ -23,6 +23,7 @@ use buck2_error::BuckErrorOptionContext;
 use buck2_error::ErrorTag;
 use buck2_util::process::async_background_command;
 use regex::RegexSet;
+use sapling_refusals::REFUSALS;
 use tokio::io::AsyncBufReadExt;
 use tokio::io::BufReader;
 
@@ -77,7 +78,7 @@ const SAPLING_ERROR_SIGNATURES: &[(&str, ErrorTag)] = &[
     // [BLOCKED] hg command blocked by Crucible VCS isolation: 'hg log' is not an allowed
     // current-workspace query
     (
-        r"\[BLOCKED\] hg command blocked by",
+        r"(?m)^\[BLOCKED\] hg command blocked by",
         ErrorTag::BlockedByPolicy,
     ),
     // abort: Transport endpoint is not connected: bookmarks.current
@@ -104,6 +105,15 @@ const SAPLING_ERROR_SIGNATURES: &[(&str, ErrorTag)] = &[
         "error getting current working directory",
         ErrorTag::MissingWorkingDir,
     ),
+    //     return os.getcwd()
+    // FileNotFoundError: [Errno 2] No such file or directory
+    // The last frame is `File "<frozen posixpath>", line 412, in abspath` when Sapling fails
+    // while it is still being imported. Other calls raise the same error, so the frame is part
+    // of the signature, and an error about a file names that file after the message.
+    (
+        r#"(?m)(?:os\.getcwd\(\)|File "<frozen posixpath>", line \d+, in abspath)\n\s*FileNotFoundError: \[Errno 2\] No such file or directory$"#,
+        ErrorTag::MissingWorkingDir,
+    ),
     // abort: repository /data/sandcastle/boxes/trunk-hg-full-fbsource not found!
     (r"repository .* not found!", ErrorTag::MissingRepo),
     // abort: '/tmp/scratch' is not inside a repository, but this command requires a repository!
@@ -115,11 +125,36 @@ const SAPLING_ERROR_SIGNATURES: &[(&str, ErrorTag)] = &[
         r"Permission denied \(os error",
         ErrorTag::IoPermissionDenied,
     ),
+    // abort: failed to open file `/data/users/build/fbsource/.hg/dirstate.lock`: Read-only file
+    // system (os error 30)
+    // OSError: [Errno None] failed to open file `/data/users/build/fbsource/.hg/dirstate.lock`:
+    // Read-only file system (os error 30)
+    // The whole line, because Sapling repeats a revset it cannot parse, and a revset can contain
+    // this text.
+    (
+        r"(?m)^(?:abort:|OSError: \[Errno \w+\]) failed to open file `[^`\n]*`: Read-only file system \(os error 30\)$",
+        ErrorTag::IoReadOnlyFilesystem,
+    ),
+    // Caused by 1 errors:
+    // - Read-only file system (os error 30)
+    (
+        r"(?m)^ *- Read-only file system \(os error 30\)$",
+        ErrorTag::IoReadOnlyFilesystem,
+    ),
 ];
 
+/// Every signature in priority order. A sandbox that refused the command comes first: nothing
+/// else on stderr is about a command that ran.
+fn sapling_error_signatures() -> impl Iterator<Item = (&'static str, ErrorTag)> {
+    REFUSALS
+        .iter()
+        .map(|pattern| (*pattern, ErrorTag::BlockedByPolicy))
+        .chain(SAPLING_ERROR_SIGNATURES.iter().copied())
+}
+
 static SAPLING_ERROR_SIGNATURE_SET: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new(SAPLING_ERROR_SIGNATURES.iter().map(|(pattern, _)| pattern))
-        .expect("should be valid regexes, they are a constant in this file")
+    RegexSet::new(sapling_error_signatures().map(|(pattern, _)| pattern))
+        .expect("should be valid regexes, they are constants")
 });
 
 /// Classifies a failure to run Sapling at all, which reports no stderr of its own.
@@ -138,7 +173,8 @@ fn sapling_error_tag(stderr: &str) -> ErrorTag {
         .matches(stderr)
         .into_iter()
         .next()
-        .map_or(ErrorTag::Sapling, |i| SAPLING_ERROR_SIGNATURES[i].1)
+        .and_then(|i| sapling_error_signatures().nth(i))
+        .map_or(ErrorTag::Sapling, |(_, tag)| tag)
 }
 
 #[derive(Debug, PartialEq)]
@@ -388,6 +424,7 @@ fn process_one_status_line(line: &str) -> buck2_error::Result<Option<(SaplingSta
 
 #[cfg(test)]
 mod tests {
+    use buck2_error::ExitCode;
     use buck2_error::Tier;
 
     use super::*;
@@ -442,6 +479,82 @@ mod tests {
             "[BLOCKED] hg command blocked by Crucible VCS isolation: 'hg log' is not an allowed current-workspace query",
             ErrorTag::BlockedByPolicy,
         ),
+        (
+            "abort: failed to open file `/data/users/build/fbsource/.hg/dirstate.lock`: Read-only file system (os error 30)",
+            ErrorTag::IoReadOnlyFilesystem,
+        ),
+        (
+            "OSError: [Errno None] failed to open file `/data/users/build/fbsource/.hg/dirstate.lock`: Read-only file system (os error 30)",
+            ErrorTag::IoReadOnlyFilesystem,
+        ),
+        (
+            "error.MetaLogError: \"/data/repo/.hg/store/metalog/roots/rlock\": cannot open for locking\nCaused by 1 errors:\n- Read-only file system (os error 30)\nabort: internal storage is corrupted",
+            ErrorTag::IoReadOnlyFilesystem,
+        ),
+        (
+            "Caused by:\n    \"/data/repo/.hg/store/hgcommits/v1/rlock\": cannot open for locking\n    Caused by 1 errors:\n    - Read-only file system (os error 30)",
+            ErrorTag::IoReadOnlyFilesystem,
+        ),
+        // A revset that Sapling could not parse contains the text
+        (
+            "sapling.error.ParseError: ('not a prefix: [', 20)\nhg: parse error at 20: not a prefix: [\n(present(ancestor(., [BLOCKED] hg command blocked by mistake))\n                     ^ here)",
+            ErrorTag::Sapling,
+        ),
+        (
+            "abort: unknown revision '[BLOCKED] hg command blocked by mistake'!",
+            ErrorTag::Sapling,
+        ),
+        (
+            "sapling.error.ParseError: ('unexpected token: symbol', 30)\nhg: parse error at 30: unexpected token: symbol\n(present(ancestor(., Read-only file system (os error 30)))\n                               ^ here)",
+            ErrorTag::Sapling,
+        ),
+        (
+            "abort: unknown revision 'abort: failed to open file `x`: Read-only file system (os error 30)'!",
+            ErrorTag::Sapling,
+        ),
+        // A local variable of a traceback contains the text
+        (
+            "    tree = p.parse(tokenize(spec, lookup=lookup))\n    # spec = '- Read-only file system (os error 30)'\nsapling.error.ParseError: ('not a prefix: -', 0)",
+            ErrorTag::Sapling,
+        ),
+        // A hook that failed says the same as one that refused
+        (
+            "Traceback (most recent call last):\n  File \"static:sapling.hook\", line 204, in _exthook\n    raise error.HookAbort(_(\"%s hook %s\") % (name, desc))\nsapling.error.HookAbort: pre-log hook exited with status 1\nabort: pre-log hook exited with status 1",
+            ErrorTag::Sapling,
+        ),
+        (
+            "  File \"static:sapling.dirstate\", line 293, in getcwd\n    return os.getcwd()\nFileNotFoundError: [Errno 2] No such file or directory\nabort: No such file or directory",
+            ErrorTag::MissingWorkingDir,
+        ),
+        (
+            "  File \"<frozen posixpath>\", line 412, in abspath\nFileNotFoundError: [Errno 2] No such file or directory\n",
+            ErrorTag::MissingWorkingDir,
+        ),
+        // A file is missing, not the working directory
+        (
+            "FileNotFoundError: [Errno 2] No such file or directory: '/home/build/.cache/replay-sandbox/case-12/asof-log.jsonl'",
+            ErrorTag::Sapling,
+        ),
+        // The frame of a missing working directory, but the error names a file
+        (
+            "  File \"<frozen posixpath>\", line 412, in abspath\nFileNotFoundError: [Errno 2] No such file or directory: '/unrelated-file'",
+            ErrorTag::Sapling,
+        ),
+        // Another function called `abspath`
+        (
+            "  File \"/opt/tool/paths.py\", line 3, in abspath\nFileNotFoundError: [Errno 2] No such file or directory",
+            ErrorTag::Sapling,
+        ),
+        // The working directory exists, the socket does not
+        (
+            "  File \"/usr/lib/python3.12/socket.py\", line 850, in connect\n    sock.connect(address)\nFileNotFoundError: [Errno 2] No such file or directory",
+            ErrorTag::Sapling,
+        ),
+        // A wrapper that failed, not one that refused by policy
+        (
+            "The replay's as-of wrapper refused this call: LogError(\"cannot write the decision log\")",
+            ErrorTag::Sapling,
+        ),
         // Mentions a repository, but is not a missing one
         (
             "abort: repository requires features unknown to this Mercurial: eden edensparse remotefilelog treestate",
@@ -453,20 +566,34 @@ mod tests {
         ("", ErrorTag::Sapling),
     ];
 
+    /// The examples above, and those of the sandboxes that refuse commands.
+    fn sapling_error_examples() -> impl Iterator<Item = (&'static str, ErrorTag)> {
+        let refused = sapling_refusals::REFUSED
+            .iter()
+            .map(|stderr| (*stderr, ErrorTag::BlockedByPolicy));
+        let not_refused = sapling_refusals::NOT_REFUSED
+            .iter()
+            .map(|stderr| (*stderr, ErrorTag::Sapling));
+        SAPLING_ERROR_EXAMPLES
+            .iter()
+            .copied()
+            .chain(refused)
+            .chain(not_refused)
+    }
+
     #[test]
     fn test_sapling_error_tag() {
-        for (stderr, expected) in SAPLING_ERROR_EXAMPLES {
-            assert_eq!(&sapling_error_tag(stderr), expected, "stderr: {stderr}");
+        for (stderr, expected) in sapling_error_examples() {
+            assert_eq!(sapling_error_tag(stderr), expected, "stderr: {stderr}");
         }
     }
 
     /// Keeps the examples above in step with the signatures they document.
     #[test]
     fn test_every_signature_has_an_example() {
-        for (index, (signature, _)) in SAPLING_ERROR_SIGNATURES.iter().enumerate() {
+        for (index, (signature, _)) in sapling_error_signatures().enumerate() {
             assert!(
-                SAPLING_ERROR_EXAMPLES
-                    .iter()
+                sapling_error_examples()
                     .any(|(stderr, _)| SAPLING_ERROR_SIGNATURE_SET.matches(stderr).matched(index)),
                 "no example matches the signature `{signature}`"
             );
@@ -489,6 +616,30 @@ mod tests {
         assert_eq!(error.get_tier(), Some(Tier::Environment));
         // The `Sapling` tag is generic, so the root cause alone identifies the error
         assert_eq!(error.category_key(), "IO_NOT_CONNECTED");
+    }
+
+    /// A failure with a recognized cause is an environment error and exits with
+    /// `ExitCode::InfraError`. Any other failure exits with `ExitCode::UnknownFailure`.
+    #[test]
+    fn test_mergebase_error_tier_and_exit_code() {
+        for (stderr, tag) in sapling_error_examples() {
+            let error: buck2_error::Error = SaplingError::Mergebase {
+                exit_code: Some(255),
+                stderr: stderr.to_owned(),
+            }
+            .into();
+            let (tier, exit_code) = if tag == ErrorTag::Sapling {
+                (None, ExitCode::UnknownFailure)
+            } else {
+                (Some(Tier::Environment), ExitCode::InfraError)
+            };
+            assert_eq!(error.get_tier(), tier, "stderr: {stderr}");
+            assert_eq!(
+                error.exit_code().exit_code(),
+                exit_code.exit_code(),
+                "stderr: {stderr}"
+            );
+        }
     }
 
     /// Failing to spawn `hg` is the most common Sapling failure, and reports no stderr to

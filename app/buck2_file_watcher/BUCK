@@ -57,6 +57,7 @@ rust_library(
         "//buck2/app/buck2_hash:buck2_hash",
         "//buck2/app/buck2_util:buck2_util",
         "//buck2/dice/dice:dice",
+        # @oss-disable[end= ]: "//buck2/facebook/sapling_refusals:sapling_refusals",
         "//buck2/gazebo/dupe:dupe",
         "//buck2/pagable:pagable",
         # @oss-disable[end= ]: "//common/rust/shed/detect_eden:detect_eden",

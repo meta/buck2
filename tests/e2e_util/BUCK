@@ -50,6 +50,11 @@ python_library(
     deps = [
         "fbsource//third-party/pypi/decorator:decorator",
         "//buck2/tests/e2e_util/api:api",
+        # Temporary: the Apex dependency tests still reach the BXL template
+        # through `buck2_e2e_test`, which only gives them this library, and
+        # the template now runs `bxl_runner`. Remove once they call
+        # `bxl_e2e_test` directly.
+        ":bxl_runner",
     ],
 )
 
@@ -60,6 +65,16 @@ python_unittest(
     deps = [
         "//buck2/tests/e2e_util:utilities",
         "//buck2/tests/e2e_util/api:api",
+    ],
+)
+
+# The templates below run this and nothing else. It has no dependencies of its
+# own, so it's public and a BXL test needs no visibility change here.
+python_library(
+    name = "bxl_runner",
+    srcs = ["bxl_runner.py"],
+    visibility = [
+        "PUBLIC",
     ],
 )
 
@@ -76,8 +91,7 @@ python_library(
     ],
     typing = True,
     deps = [
-        "//buck2/tests/e2e_util:utilities",
-        "//buck2/tests/e2e_util/api:api",
+        ":bxl_runner",
     ],
 )
 
@@ -100,4 +114,11 @@ python_unittest(
     srcs = ["tests/test_buck_result.py"],
     network_access = network_access_utils.none(),
     deps = ["//buck2/tests/e2e_util/api:api"],
+)
+
+python_unittest(
+    name = "bxl_runner_test",
+    srcs = ["tests/test_bxl_runner.py"],
+    network_access = network_access_utils.none(),
+    deps = [":bxl_runner"],
 )

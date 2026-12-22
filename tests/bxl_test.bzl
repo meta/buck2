@@ -46,9 +46,10 @@ def bxl_e2e_test(
     Lightweight `python_unittest` macro for deployed-buck2 BXL tests (`bxl_test`,
     `check_dependencies_test`, and similar).
 
-    Unlike `buck2_e2e_test`, this only depends on `fbcode//buck2/tests/e2e_util:utilities`
-    (PUBLIC) and never depends on `fbcode//buck2/tests/e2e_util/api:api`, so adding these
-    tests anywhere in the repo does not require visibility changes in `fbcode/buck2`.
+    The test runs `bxl_runner.py`, a standard-library-only runner for one
+    `buck2 bxl` command, so it depends on neither Buck2's e2e harness nor
+    `fbcode//buck2/tests/e2e_util/api:api`. Adding these tests anywhere in the
+    repo therefore doesn't require visibility changes in `fbcode/buck2`.
     """
     if not is_full_meta_repo():
         return
@@ -84,20 +85,17 @@ def bxl_e2e_test(
         labels = _remove_ci_labels(labels, ci_removals)
 
     test_env = dict(env or {})
-    test_env["RUST_BACKTRACE"] = "1"
-    test_env["RUST_LIB_BACKTRACE"] = "0"
+    # Pin this after the caller's `env`: `BUCK2_CHANNEL` only means anything
+    # to the deployed launcher, so an override would let a reverted-channel
+    # test quietly run another buck2.
     test_env["TEST_EXECUTABLE"] = "buck2"
-    test_env["BUCK2_HARD_ERROR"] = "false"
-    test_env["BUCK2_E2E_TEST_FLAVOR"] = "any"
-    test_env["BUCK2_RUNTIME_THREADS"] = heavyweight_threads
-    test_env["BUCK2_MAX_BLOCKING_THREADS"] = heavyweight_threads
 
     if deps == None:
-        test_deps = ["fbcode//buck2/tests/e2e_util:utilities"]
+        test_deps = ["fbcode//buck2/tests/e2e_util:bxl_runner"]
     elif type(deps) == "tuple":
-        test_deps = list(deps) + ["fbcode//buck2/tests/e2e_util:utilities"]
+        test_deps = list(deps) + ["fbcode//buck2/tests/e2e_util:bxl_runner"]
     else:
-        test_deps = deps + ["fbcode//buck2/tests/e2e_util:utilities"]
+        test_deps = deps + ["fbcode//buck2/tests/e2e_util:bxl_runner"]
 
     if e2e_flavor() == "buck2_non_isolated":
         # A `PACKAGE` file marks Buck2's own trees, and authors there don't

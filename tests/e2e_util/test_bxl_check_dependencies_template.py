@@ -7,61 +7,75 @@
 # above-listed licenses.
 
 import os
+import sys
+import unittest
 
-from buck2.tests.e2e_util.api.buck import Buck
-from buck2.tests.e2e_util.asserts import expect_failure
-from buck2.tests.e2e_util.buck_workspace import (
-    buck_test,
-    BuckTestCase,
-    get_mode_from_platform,
-)
+from buck2.tests.e2e_util.bxl_runner import run_bxl
 
-
-# This is just a template test case for `check_dependencies_test` to use buck2's e2e test framework.
-# It does not need to be edited for new `check_dependencies_test`.
+# This is just a template test case for `check_dependencies_test`. It does not
+# need to be edited for new `check_dependencies_test`.
 
 FLAVOR = os.environ["FLAVOR"]
 
+_ENV = {"BUCK2_TEST_DISABLE_LOG_UPLOAD": "false"}
 
-def pass_list_arg(from_env_var: str, to_bxl_param: str) -> list[str]:
-    list_env = os.environ[from_env_var]
-    split_list = [] if list_env == "" else list_env.split(",")
-    return [elem for item in split_list for elem in (to_bxl_param, item)]
+# Cap jemalloc arenas for the flavors that walk a whole dependency graph: the
+# default (4*ncpu) arenas each retain dirty pages rounded up to aarch64's 64KB
+# page, inflating the buck2 daemon's DICE-graph RSS ~5x vs x86 (4KB pages).
+# Cuts ARM peak ~68% to x86 parity, no x86 regression. See T286274456.
+_GRAPH_ENV = {
+    **_ENV,
+    "BUCK2_MAX_BLOCKING_THREADS": "8",
+    "BUCK2_RUNTIME_THREADS": "8",
+    "MALLOC_CONF": "narenas:4,dirty_decay_ms:0,muzzy_decay_ms:0",
+    "_RJEM_MALLOC_CONF": "narenas:4,dirty_decay_ms:0,muzzy_decay_ms:0",
+}
 
 
-class BxlCheckDependenciesTemplateTest(BuckTestCase):
-    if FLAVOR == "check_dependencies_test":  # noqa: C901
+def _list_arg(env_var: str, bxl_param: str) -> list[str]:
+    value = os.environ[env_var]
+    items = value.split(",") if value else []
+    return [elem for item in items for elem in (bxl_param, item)]
 
-        @buck_test(inplace=True)
-        async def test_check_dependencies_bxl(self, buck: Buck) -> None:
-            allowlist_args = pass_list_arg(
-                from_env_var="ALLOWLIST", to_bxl_param="--allowlist_patterns"
-            )
-            blocklist_args = pass_list_arg(
-                from_env_var="BLOCKLIST", to_bxl_param="--blocklist_patterns"
-            )
-            expect_failure_msg = os.environ["EXPECT_FAILURE_MSG"]
 
-            mode_argfile = os.environ.get("CHECK_DEPENDENCIES_TEST_FBCODE_BUILD_MODE")
-            if not mode_argfile:
-                mode_argfile = get_mode_from_platform()
+def _optional_env_arg(key: str) -> list[str]:
+    value = os.environ.get(key)
+    return [value] if value else []
 
-            additional_argfile = os.environ.get("EXTRA_BUCK_ARGS_FILE", None)
-            additional_args = []
-            if additional_argfile:
-                additional_args.append(additional_argfile)
 
-            bxl_call = buck.bxl(
-                os.environ["BXL_MAIN"],
-                mode_argfile,
-                *additional_args,
+def _mode_argfile() -> str:
+    mode = os.environ.get("CHECK_DEPENDENCIES_TEST_FBCODE_BUILD_MODE")
+    if mode:
+        return mode
+    return "@fbcode//mode/" + {
+        "darwin": "mac",
+        "win32": "win",
+    }.get(sys.platform, "dev")
+
+
+class BxlCheckDependenciesTemplateTest(unittest.TestCase):
+    def _run(self, *args: str, env: dict[str, str]) -> None:
+        run_bxl(
+            self.id(),
+            os.environ["BXL_MAIN"],
+            *args,
+            env=env,
+            expect_failure_msg=os.environ["EXPECT_FAILURE_MSG"],
+        )
+
+    if FLAVOR == "check_dependencies_test":
+
+        def test_check_dependencies_bxl(self) -> None:
+            self._run(
+                _mode_argfile(),
+                *_optional_env_arg("EXTRA_BUCK_ARGS_FILE"),
                 "--",
                 "--target",
                 os.environ["TARGET"],
                 "--verification_mode",
                 os.environ["VERIFICATION_MODE"],
-                *allowlist_args,
-                *blocklist_args,
+                *_list_arg("ALLOWLIST", "--allowlist_patterns"),
+                *_list_arg("BLOCKLIST", "--blocklist_patterns"),
                 "--target_deps",
                 os.environ["TARGET_DEPS"],
                 *(
@@ -74,92 +88,40 @@ class BxlCheckDependenciesTemplateTest(BuckTestCase):
                     if os.environ.get("DEPS_EXCLUDE_PATTERN")
                     else []
                 ),
-                env={
-                    "BUCK2_TEST_DISABLE_LOG_UPLOAD": "false",
-                    "BUCK2_RUNTIME_THREADS": "8",
-                    "BUCK2_MAX_BLOCKING_THREADS": "8",
-                    # Cap jemalloc arenas: the default (4*ncpu) arenas each retain
-                    # dirty pages rounded up to aarch64's 64KB page, inflating the
-                    # buck2 daemon's DICE-graph RSS ~5x vs x86 (4KB pages). Cuts ARM
-                    # peak ~68% to x86 parity, no x86 regression. See T286274456.
-                    "MALLOC_CONF": "narenas:4,dirty_decay_ms:0,muzzy_decay_ms:0",
-                    "_RJEM_MALLOC_CONF": "narenas:4,dirty_decay_ms:0,muzzy_decay_ms:0",
-                },
+                env=_GRAPH_ENV,
             )
-            if expect_failure_msg == "":
-                await bxl_call
-            else:
-                await expect_failure(bxl_call, stderr_regex=expect_failure_msg)
 
     elif FLAVOR == "audit_dependents_test":
 
-        @buck_test(inplace=True)
-        async def test_audit_dependents_bxl(self, buck: Buck) -> None:
-            allow_list = pass_list_arg(
-                from_env_var="ALLOWLIST", to_bxl_param="--allowlist_patterns"
-            )
-            expect_failure_msg = os.environ["EXPECT_FAILURE_MSG"]
-
-            bxl_call = buck.bxl(
-                os.environ["BXL_MAIN"],
+        def test_audit_dependents_bxl(self) -> None:
+            self._run(
                 "--",
                 "--target",
                 os.environ["TARGET"],
                 "--source_target",
                 os.environ["SOURCE_TARGET"],
                 "--allowlist_patterns",
-                *allow_list,
-                env={
-                    "BUCK2_TEST_DISABLE_LOG_UPLOAD": "false",
-                },
+                *_list_arg("ALLOWLIST", "--allowlist_patterns"),
+                env=_ENV,
             )
-            if expect_failure_msg == "":
-                await bxl_call
-            else:
-                await expect_failure(bxl_call, stderr_regex=expect_failure_msg)
 
     elif FLAVOR == "assert_dependencies_test":
 
-        @buck_test(inplace=True)
-        async def test_check_dependencies_bxl(self, buck: Buck) -> None:
-            dep_list = pass_list_arg(from_env_var="DEPS", to_bxl_param="--deps")
-            expect_failure_msg = os.environ["EXPECT_FAILURE_MSG"]
-            additional_argfile = os.environ.get("EXTRA_BUCK_ARGS_FILE")
-            additional_args = [additional_argfile] if additional_argfile else []
-            bxl_call = buck.bxl(
-                os.environ["BXL_MAIN"],
-                *additional_args,
+        def test_check_dependencies_bxl(self) -> None:
+            self._run(
+                *_optional_env_arg("EXTRA_BUCK_ARGS_FILE"),
                 "--",
                 "--target",
                 os.environ["TARGET"],
-                *dep_list,
-                env={
-                    "BUCK2_TEST_DISABLE_LOG_UPLOAD": "false",
-                },
+                *_list_arg("DEPS", "--deps"),
+                env=_ENV,
             )
-            if expect_failure_msg == "":
-                await bxl_call
-            else:
-                await expect_failure(bxl_call, stderr_regex=expect_failure_msg)
 
     elif FLAVOR == "check_mutually_exclusive_dependencies_test":
 
-        @buck_test(inplace=True)
-        async def test_check_mutually_exclusive_dependencies_bxl(
-            self, buck: Buck
-        ) -> None:
-            expect_failure_msg = os.environ["EXPECT_FAILURE_MSG"]
-
-            # Build mode argfile is passed directly to buck2 as an argfile
-            # e.g., "@fbsource//arvr/mode/android/linux/opt"
-            build_mode_argfile = os.environ.get("BUILD_MODE_ARGFILE", "")
-            additional_args = []
-            if build_mode_argfile:
-                additional_args.append(build_mode_argfile)
-
-            bxl_call = buck.bxl(
-                os.environ["BXL_MAIN"],
-                *additional_args,
+        def test_check_mutually_exclusive_dependencies_bxl(self) -> None:
+            self._run(
+                *_optional_env_arg("BUILD_MODE_ARGFILE"),
                 "--",
                 "--target",
                 os.environ["TARGET"],
@@ -167,22 +129,8 @@ class BxlCheckDependenciesTemplateTest(BuckTestCase):
                 os.environ["MUTUALLY_EXCLUSIVE_GROUP"],
                 "--target_deps",
                 os.environ["TARGET_DEPS"],
-                env={
-                    "BUCK2_TEST_DISABLE_LOG_UPLOAD": "false",
-                    "BUCK2_RUNTIME_THREADS": "8",
-                    "BUCK2_MAX_BLOCKING_THREADS": "8",
-                    # Cap jemalloc arenas: the default (4*ncpu) arenas each retain
-                    # dirty pages rounded up to aarch64's 64KB page, inflating the
-                    # buck2 daemon's DICE-graph RSS ~5x vs x86 (4KB pages). Cuts ARM
-                    # peak ~68% to x86 parity, no x86 regression. See T286274456.
-                    "MALLOC_CONF": "narenas:4,dirty_decay_ms:0,muzzy_decay_ms:0",
-                    "_RJEM_MALLOC_CONF": "narenas:4,dirty_decay_ms:0,muzzy_decay_ms:0",
-                },
+                env=_GRAPH_ENV,
             )
-            if expect_failure_msg == "":
-                await bxl_call
-            else:
-                await expect_failure(bxl_call, stderr_regex=expect_failure_msg)
 
     else:
         raise Exception(f"Found unknown test flavor: {FLAVOR}")

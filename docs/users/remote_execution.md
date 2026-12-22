@@ -128,10 +128,11 @@ CommandExecutorConfig(
 )
 ```
 
-A local result is uploaded only when the platform sets `allow_cache_uploads`
-and the action allows it: through its own `allow_cache_upload` argument, or
-through `buck2.default_allow_cache_upload` when it doesn't set one. Without
-uploads the cache is read-only, which suits a shared cache that CI fills.
+The result of a run action is uploaded only when the platform sets
+`allow_cache_uploads` and the action allows it: through its own
+`allow_cache_upload` argument, or through `buck2.default_allow_cache_upload`
+when it doesn't set one. To only read from the cache, for example when CI fills
+a shared one, set `allow_cache_uploads = False` in the platform.
 
 Buck2 restarts its daemon when `[buck2_re_client]` changes in `.buckconfig` or
 `.buckconfig.local`. If you change it in a file that one of those includes, run

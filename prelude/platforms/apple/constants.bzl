@@ -35,8 +35,6 @@ IPHONEOS_ARM64E = "iphoneos-arm64e"
 
 IPHONESIMULATOR_ARM64 = "iphonesimulator-arm64"
 
-IPHONESIMULATOR_X86_64 = "iphonesimulator-x86_64"
-
 # Mac Catalyst Platforms/Flavors
 
 MACCATALYST_ARM64 = "maccatalyst-arm64"
@@ -87,7 +85,6 @@ ios_platforms = struct(
     IPHONEOS_ARM64 = IPHONEOS_ARM64,
     IPHONEOS_ARM64E = IPHONEOS_ARM64E,
     IPHONESIMULATOR_ARM64 = IPHONESIMULATOR_ARM64,
-    IPHONESIMULATOR_X86_64 = IPHONESIMULATOR_X86_64,
 )
 
 mac_catalyst_platforms = struct(

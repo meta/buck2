@@ -138,7 +138,7 @@ pub struct SystemWarningConfig {
     pub memory_pressure_threshold_percent: Option<u64>,
     /// A threshold that is used to determine remaining disk space buck2 uses to display disk space warnings.
     /// If None, we don't warn the user.
-    /// The corresponding buckconfig is `buck2_system_warning.remaining_disk_space_threshold`.
+    /// The corresponding buckconfig is `buck2_system_warning.remaining_disk_space_threshold_gb`.
     pub remaining_disk_space_threshold_gb: Option<u64>,
     /// Minimum number of bytes downloaded to measure average download speed.
     /// If None, we don't warn the user.

@@ -425,6 +425,9 @@ enum WaitFor {
     Ready,
 }
 
+/// How many values share one entry of [`HeapMetadata::slot_positions`].
+const SLOT_STRIDE: usize = 16;
+
 /// Metadata + init state — lazily parsed from the recipe on first
 /// `try_claim`.
 #[derive(Allocative)]
@@ -434,9 +437,10 @@ pub(crate) struct HeapMetadata {
     /// Where the table of value offsets starts in the heap's data. A claim
     /// reads its value's entry from there.
     offset_table_start: PagableCursor,
-    /// Where each value's type and size start in the heap's data, as a byte
-    /// offset from `offset_table_start`. They follow the offset table in value
-    /// order and their width varies, so a claim needs this to find its value's.
+    /// Where the type and size of every `SLOT_STRIDE`th value start in the
+    /// heap's data, as a byte offset from `offset_table_start`. They follow the
+    /// offset table in value order and their width varies, so a claim reaches
+    /// its value's by skipping from the nearest of these before it.
     slot_positions: Box<[u32]>,
     /// Absolute cursor position of value data start (base for relative offsets).
     base_pos: PagableCursor,
@@ -480,14 +484,20 @@ impl HeapMetadata {
         de: &mut dyn PagableDeserializer<'_>,
         index: usize,
     ) -> crate::Result<ValueDeserSlot> {
-        // SAFETY: where `parse_metadata` found the value's type and size to
+        // SAFETY: where `parse_metadata` found a value's type and size to
         // start, in a region that holds no arcs.
         unsafe {
             de.seek(PagableCursor {
-                byte_pos: self.offset_table_start.byte_pos + self.slot_positions[index] as usize,
+                byte_pos: self.offset_table_start.byte_pos
+                    + self.slot_positions[index / SLOT_STRIDE] as usize,
                 arc_index: self.offset_table_start.arc_index,
             })
         };
+        // Skip the values between that one and this.
+        for _ in 0..index % SLOT_STRIDE {
+            DeserTypeId::pagable_deserialize(de)?;
+            u32::pagable_deserialize(de)?;
+        }
         let vtable = lookup_vtable(DeserTypeId::pagable_deserialize(de)?)?;
         let alloc_size = NonZeroU32::new(u32::pagable_deserialize(de)?)
             .ok_or(PagableError::ZeroAllocSize { index })?;
@@ -755,8 +765,8 @@ impl HeapDeserializationState {
     /// `drop_value_count`, offset table, per-value metadata. Called
     /// once on first `metadata()`; subsequent calls hit `OnceLock`.
     ///
-    /// Checks every value's type and size and keeps only where they are: a
-    /// claim reads its value's from the recipe.
+    /// Checks every value's type and size and keeps only where every
+    /// `SLOT_STRIDE`th one is: a claim reads its value's from the recipe.
     fn parse_metadata(
         &self,
         storage: &PagableStorageHandle,
@@ -783,15 +793,15 @@ impl HeapDeserializationState {
             last_offset = stream_offset;
         }
 
-        let mut slot_positions = Vec::with_capacity(total_count);
+        let mut slot_positions = Vec::with_capacity(total_count.div_ceil(SLOT_STRIDE));
         let mut value_alloc_bytes = 0u64;
         for i in 0..total_count {
-            let position = de.position().byte_pos - offset_table_start.byte_pos;
-            slot_positions.push(
-                u32::try_from(position).map_err(|_| {
+            if i % SLOT_STRIDE == 0 {
+                let position = de.position().byte_pos - offset_table_start.byte_pos;
+                slot_positions.push(u32::try_from(position).map_err(|_| {
                     anyhow::anyhow!("heap {:?}: metadata exceeds 4 GiB", self.heap_id)
-                })?,
-            );
+                })?);
+            }
             lookup_vtable(DeserTypeId::pagable_deserialize(&mut *de)?)?;
             // A zero alloc_size is never valid (every value occupies at least its
             // header), so a zero here means a corrupt page-out stream.

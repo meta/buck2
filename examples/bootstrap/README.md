@@ -17,17 +17,15 @@ built with the former.
 ### Bootstrap constraint
 
 In order to differentiate between a regular toolchain and a bootstrap toolchain,
-we introduce a new constraint setting `bootstrap//:bootstrap` and a
-corresponding constraint value `bootstrap//:use_bootstrap`.
+we introduce a unified constraint `bootstrap//:bootstrap` and reference the
+opt-in value as `bootstrap//:bootstrap[use]`.
 
 ```python
-constraint_setting(
+constraint(
     name = "bootstrap",
-)
-
-constraint_value(
-    name = "use_bootstrap",
-    constraint_setting = ":bootstrap",
+    default = "unspecified",
+    values = ["use", "unspecified"],
+    visibility = ["PUBLIC"],
 )
 ```
 
@@ -41,7 +39,7 @@ extra `bootstrap` constraint defined above.
 platform(
   name = "bootstrap",
   deps = [":default"],
-  constraint_values = ["bootstrap//:use_bootstrap"],
+  constraint_values = ["bootstrap//:bootstrap[use]"],
 )
 ```
 
@@ -88,13 +86,13 @@ configured_alias(
 ```
 
 Now that we have both toolchains constructed, we can create our final Rust
-toolchain that switches between the two based on the `use_bootstrap` constraint.
+toolchain that switches between the two based on the `bootstrap[use]` constraint.
 
 ```python
 toolchain_alias(
    name = "rust",
    actual = select({
-     "bootstrap//:use_bootstrap": ":rust_bootstrap_toolchain",
+     "bootstrap//:bootstrap[use]": ":rust_bootstrap_toolchain",
      "DEFAULT": ":rust_toolchain_with_compiled_rustc",
    }),
    visibility = ["PUBLIC"],

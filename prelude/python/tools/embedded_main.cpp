@@ -11,6 +11,9 @@
 #include <Python.h>
 #include <stdlib.h>
 #include <sys/time.h>
+#ifdef __linux__
+#include <sys/stat.h>
+#endif
 
 #include <functional>
 #include <optional>
@@ -25,6 +28,74 @@ std::optional<int> MaybeGetExitCode(PyStatus* status, PyConfig* config) {
   PyConfig_Clear(config);
   Py_ExitStatusException(*status);
 }
+
+#if defined(__linux__) && defined(FB_PYTHON_USE_OPENSSL3)
+void MaybeInsertOpenssl3LibDynload() {
+  PyObject* sys_path = PySys_GetObject("path");
+  if (sys_path == nullptr || !PyList_Check(sys_path)) {
+    return;
+  }
+
+  PyObject* sysconfig = PyImport_ImportModule("sysconfig");
+  if (sysconfig == nullptr) {
+    PyErr_Clear();
+    return;
+  }
+  PyObject* py_platstdlib =
+      PyObject_CallMethod(sysconfig, "get_path", "s", "platstdlib");
+  Py_DECREF(sysconfig);
+  if (py_platstdlib == nullptr || !PyUnicode_Check(py_platstdlib)) {
+    Py_XDECREF(py_platstdlib);
+    PyErr_Clear();
+    return;
+  }
+
+  const char* platstdlib = PyUnicode_AsUTF8(py_platstdlib);
+  std::string base = platstdlib != nullptr ? platstdlib : "";
+  Py_DECREF(py_platstdlib);
+  if (base.empty()) {
+    PyErr_Clear();
+    return;
+  }
+
+  const std::string openssl3_dir = base + "/lib-dynload-openssl3";
+  struct stat st{};
+  if (stat(openssl3_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+    return;
+  }
+
+  PyObject* py_openssl3 = PyUnicode_FromStringAndSize(
+      openssl3_dir.data(), static_cast<Py_ssize_t>(openssl3_dir.size()));
+  if (py_openssl3 == nullptr) {
+    PyErr_Clear();
+    return;
+  }
+  if (PySequence_Contains(sys_path, py_openssl3) != 0) {
+    PyErr_Clear();
+    Py_DECREF(py_openssl3);
+    return;
+  }
+
+  // Insert immediately before lib-dynload (not index 0) so live PARs'
+  // `del sys.path[0]` in __run_lpar_main__.py does not remove this entry.
+  const std::string dynload_dir = base + "/lib-dynload";
+  PyObject* py_dynload = PyUnicode_FromStringAndSize(
+      dynload_dir.data(), static_cast<Py_ssize_t>(dynload_dir.size()));
+  Py_ssize_t insert_idx = -1;
+  if (py_dynload != nullptr) {
+    insert_idx = PySequence_Index(sys_path, py_dynload);
+    Py_DECREF(py_dynload);
+  }
+  if (insert_idx < 0) {
+    PyErr_Clear();
+    insert_idx = PyList_Size(sys_path) > 0 ? 1 : 0;
+  }
+  if (PyList_Insert(sys_path, insert_idx, py_openssl3) != 0) {
+    PyErr_Clear();
+  }
+  Py_DECREF(py_openssl3);
+}
+#endif
 
 } // namespace
 
@@ -89,5 +160,8 @@ int main(int argc, char* argv[]) {
   }
 
   PyConfig_Clear(&config);
+#if defined(__linux__) && defined(FB_PYTHON_USE_OPENSSL3)
+  MaybeInsertOpenssl3LibDynload();
+#endif
   return Py_RunMain();
 }

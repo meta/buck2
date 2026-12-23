@@ -316,6 +316,10 @@ BuildLinkGroupsContext = record(
     prefer_stripped = field(bool, False),
     prefer_optimized = field(bool, False),
     transformation_spec_context = field(TransformationSpecContext | None, None),
+    # The `LinkGroupLinkInfo` of every target linked so far, for the link groups
+    # built with this context to share. Keyed by the group's `prefer_compile_flavor`,
+    # the target's, the output style and the target.
+    target_links = field(dict | None, None),
 )
 
 def _transitively_update_shared_linkage(
@@ -586,6 +590,10 @@ def get_filtered_labels_to_links_map(
     link_group_added = set()
     group_srcs = {}
 
+    target_links = build_context.target_links
+    if target_links == None:
+        target_links = {}
+
     def add_link(target: Label, output_style: LibOutputStyle, target_prefer_compile_flavor: TransformationKind | None = None):
         """
         Args:
@@ -597,11 +605,16 @@ def get_filtered_labels_to_links_map(
             everywhere. Otherwise, this will be None and the link group's
             preference will be used.
         """
-        linkable_map[target] = LinkGroupLinkInfo(
-            link_info = _link_info_for_target(build_context, target, output_style, prefer_compile_flavor, target_prefer_compile_flavor),
-            output_style = output_style,
-            link_name = target,
-        )
+        key = (prefer_compile_flavor, target_prefer_compile_flavor, output_style, target)
+        link = target_links.get(key)
+        if link == None:
+            link = LinkGroupLinkInfo(
+                link_info = _link_info_for_target(build_context, target, output_style, prefer_compile_flavor, target_prefer_compile_flavor),
+                output_style = output_style,
+                link_name = target,
+            )
+            target_links[key] = link
+        linkable_map[target] = link
 
     def add_link_group(target: Label, target_group: str):
         link_group_spec = build_context.link_groups.get(target_group, None)
@@ -1315,6 +1328,7 @@ def create_link_groups(
         may_have_match_direct_deps = may_have_match_direct_deps,
         prefer_stripped = prefer_stripped_objects,
         transformation_spec_context = transformation_spec_context,
+        target_links = {},
     )
 
     create_link_group_params = _CreateLinkGroupParams(

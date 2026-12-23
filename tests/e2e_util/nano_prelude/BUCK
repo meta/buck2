@@ -1,9 +1,15 @@
 load("@fbcode_macros//build_defs:native_rules.bzl", "buck_filegroup")
-# @oss-disable[end= ]: load("//buck2/tests/e2e_util/api:visibility.fb.bzl", "visibility")
+# @oss-disable[end= ]: load("//buck2/tests/e2e_util/api:visibility.fb.bzl", _python_visibility = "visibility")
+# @oss-disable[end= ]: load("//buck2/tests/e2e_util/rust:visibility.fb.bzl", _rust_visibility = "visibility")
 
 oncall("build_infra")
 
 visibility = ["PUBLIC"] # @oss-enable
+
+# Both harnesses add the nano prelude to a test that has a data directory, so it is visible to
+# everyone either harness admits. Keeping it on one list would make the other harness's users
+# join that list too, which is the coupling the separate lists exist to avoid.
+# @oss-disable[end= ]: visibility = _python_visibility + [v for v in _rust_visibility if v not in _python_visibility]
 
 buck_filegroup(
     name = "nano_prelude",

@@ -1,16 +1,20 @@
 load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
 load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
+# @oss-disable[end= ]: load(":visibility.fb.bzl", "visibility")
 
 oncall("build_infra")
 
+visibility = ["PUBLIC"] # @oss-enable
+
 # The harness for buck2 e2e tests written in Rust; see `src/lib.rs`. Like the tests, it builds with
-# buck only.
+# buck only. Neither harness is a public API for invoking buck, and this one keeps a visibility
+# list of its own rather than sharing the Python harness's.
 
 rust_library(
     name = "buck2_e2e",
     srcs = glob(["src/**/*.rs"]),
     autocargo = {"ignore_rule": True},
-    visibility = ["PUBLIC"],
+    visibility = visibility,
     deps = [
         "fbsource//third-party/rust:anyhow",
         "fbsource//third-party/rust:futures",
@@ -58,7 +62,7 @@ rust_binary(
     srcs = ["bin/barrier_test_runner.rs"],
     autocargo = {"ignore_rule": True},
     crate_root = "bin/barrier_test_runner.rs",
-    visibility = ["PUBLIC"],
+    visibility = visibility,
     deps = [
         "fbsource//third-party/rust:async-trait",
         "fbsource//third-party/rust:futures",

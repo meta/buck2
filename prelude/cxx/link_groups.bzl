@@ -505,6 +505,47 @@ def collect_linkables(
 def _should_fixup_link_order(link_strategy: LinkStrategy) -> bool:
     return link_strategy == LinkStrategy("shared")
 
+def _link_info_for_target(
+    build_context: BuildLinkGroupsContext,
+    target: Label,
+    output_style: LibOutputStyle,
+    prefer_compile_flavor: TransformationKind | None,
+    target_prefer_compile_flavor: TransformationKind | None,
+) -> LinkInfo:
+    """
+    The `LinkInfo` a link group links `target` with.
+
+    Args:
+      prefer_compile_flavor: The `prefer_compile_flavor` of the link group.
+      target_prefer_compile_flavor: Overrides the link group's preference when set.
+    """
+    infos = build_context.linkable_graph.nodes[target].link_infos[output_style]
+    transformation_kind_match = None
+
+    transformation_spec = build_context.transformation_spec_context
+    if transformation_spec and not transformation_spec.provider.is_empty:
+        transformation_kind_match = transformation_spec.provider.determine_transformation(target, transformation_spec.graph_info)
+        if transformation_kind_match:
+            transformation_link_info = get_link_info_for_kind(infos, transformation_kind_match)
+            if transformation_link_info:
+                return transformation_link_info
+
+    if transformation_kind_match:
+        # target matched a transformation, so do not continue to use the link group's prefer_compile_flavor
+        prefer_compile_flavor_to_use = None
+    elif target_prefer_compile_flavor != None:
+        # A target claimed by another link group uses that group's preference,
+        # so the target is built for a single flavor for all groups.
+        prefer_compile_flavor_to_use = target_prefer_compile_flavor
+    else:
+        prefer_compile_flavor_to_use = prefer_compile_flavor
+
+    if prefer_compile_flavor == TransformationKind("optimized") and output_style == LibOutputStyle("shared_lib"):
+        # disable the prefer_compile_flavor because optimized is only relevant for static libs
+        prefer_compile_flavor_to_use = None
+
+    return get_link_info_from_link_infos(infos, build_context.prefer_stripped, prefer_compile_flavor_to_use)
+
 def get_filtered_labels_to_links_map(
     link_group: str | None,
     linkables: list[Label],
@@ -556,37 +597,8 @@ def get_filtered_labels_to_links_map(
             everywhere. Otherwise, this will be None and the link group's
             preference will be used.
         """
-        infos = build_context.linkable_graph.nodes[target].link_infos[output_style]
-
-        def link_info_for_target() -> LinkInfo:
-            transformation_kind_match = None
-
-            transformation_spec = build_context.transformation_spec_context
-            if transformation_spec and not transformation_spec.provider.is_empty:
-                transformation_kind_match = transformation_spec.provider.determine_transformation(target, transformation_spec.graph_info)
-                if transformation_kind_match:
-                    transformation_link_info = get_link_info_for_kind(infos, transformation_kind_match)
-                    if transformation_link_info:
-                        return transformation_link_info
-
-            if transformation_kind_match:
-                # target matched a transformation, so do not continue to use the link group's prefer_compile_flavor
-                prefer_compile_flavor_to_use = None
-            elif target_prefer_compile_flavor != None:
-                # A target claimed by another link group uses that group's preference,
-                # so the target is built for a single flavor for all groups.
-                prefer_compile_flavor_to_use = target_prefer_compile_flavor
-            else:
-                prefer_compile_flavor_to_use = prefer_compile_flavor
-
-            if prefer_compile_flavor == TransformationKind("optimized") and output_style == LibOutputStyle("shared_lib"):
-                # disable the prefer_compile_flavor because optimized is only relevant for static libs
-                prefer_compile_flavor_to_use = None
-
-            return get_link_info_from_link_infos(infos, build_context.prefer_stripped, prefer_compile_flavor_to_use)
-
         linkable_map[target] = LinkGroupLinkInfo(
-            link_info = link_info_for_target(),
+            link_info = _link_info_for_target(build_context, target, output_style, prefer_compile_flavor, target_prefer_compile_flavor),
             output_style = output_style,
             link_name = target,
         )

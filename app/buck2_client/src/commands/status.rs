@@ -158,10 +158,16 @@ pub(crate) fn process_status(status: StatusResponse) -> buck2_error::Result<serd
         }
     };
 
+    let mut process_info = serde_json::to_value(status.process_info)?;
+    if let Some(info) = process_info.as_object_mut() {
+        // Status output is logged and pasted around; the daemon's auth secret must not go with it.
+        info.remove("auth_token");
+    }
+
     let mut value = serde_json::json!({
         "start_time": timestamp,
         "uptime": uptime,
-        "process_info": serde_json::to_value(status.process_info)?,
+        "process_info": process_info,
         "daemon_constraints": serde_json::to_value(status.daemon_constraints)?,
         "snapshot": serde_json::to_value(status.snapshot)?,
         "project_root": status.project_root,
@@ -193,7 +199,11 @@ pub(crate) fn process_status(status: StatusResponse) -> buck2_error::Result<serd
 mod tests {
     use std::time::Duration;
 
+    use buck2_cli_proto::DaemonProcessInfo;
+    use buck2_cli_proto::StatusResponse;
+
     use crate::commands::status::duration_to_string;
+    use crate::commands::status::process_status;
     use crate::commands::status::timestamp_to_string;
 
     #[test]
@@ -210,6 +220,30 @@ mod tests {
         assert_eq!(
             "1h 2m 3s",
             duration_to_string(Duration::new(3600 + 120 + 3, 123456789))
+        );
+    }
+
+    #[test]
+    fn test_process_status_omits_auth_token() {
+        let status = StatusResponse {
+            process_info: Some(DaemonProcessInfo {
+                pid: 123,
+                endpoint: "tcp:1".to_owned(),
+                version: "version".to_owned(),
+                auth_token: "secret-token".to_owned(),
+                pid_start_time: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let value = process_status(status).unwrap();
+
+        assert_eq!(value["process_info"]["pid"], 123);
+        assert!(
+            value["process_info"].get("auth_token").is_none(),
+            "status output must not contain the daemon auth token: {}",
+            value["process_info"]
         );
     }
 }

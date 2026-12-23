@@ -32,6 +32,13 @@ async fn test_target_set_syntax(buck: &Buck) -> anyhow::Result<()> {
 }
 
 #[buck_test]
+async fn test_action(buck: &Buck) -> anyhow::Result<()> {
+    buck.bxl(&["//bxl/check_type_names_and_symbols.bxl:action"])
+        .await?;
+    Ok(())
+}
+
+#[buck_test]
 async fn test_target_set_unsupported_node_type(buck: &Buck) {
     let result = buck
         .bxl(&["//bxl/check_type_names_and_symbols.bxl:target_set_unsupported_node_type"])

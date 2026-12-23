@@ -68,6 +68,18 @@ target_set_syntax = bxl_main(
     cli_args = {},
 )
 
+def _first_action(actions: list[bxl.Action]) -> bxl.Action | None:
+    return actions[0] if actions else None
+
+def _check_action(_ctx: bxl.Context):
+    _assert_eq(str(bxl.Action), "bxl.Action")
+    _assert_eq(_first_action([]), None)
+
+action = bxl_main(
+    impl = _check_action,
+    cli_args = {},
+)
+
 def _target_set_of_int(ctx: bxl.Context):
     ctx.output.print(bxl.TargetSet[int])
 

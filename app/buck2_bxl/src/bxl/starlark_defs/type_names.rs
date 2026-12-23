@@ -15,6 +15,7 @@ use buck2_node::nodes::unconfigured::TargetNode;
 use starlark::environment::GlobalsBuilder;
 use starlark::starlark_module;
 
+use super::nodes::action::StarlarkAction;
 use super::nodes::action::StarlarkActionQueryNode;
 use crate::bxl::starlark_defs::analysis_result::StarlarkAnalysisResult;
 use crate::bxl::starlark_defs::aquery::StarlarkAQueryCtx;
@@ -68,6 +69,7 @@ pub(crate) fn register_bxl_type_names_in_bxl_namespace(globals: &mut GlobalsBuil
     globals.type_symbol::<StarlarkAnalysisResult>();
     globals.type_symbol::<EnsuredArtifact>();
     globals.type_symbol::<StarlarkFileNode>();
+    globals.type_symbol::<StarlarkAction>();
     globals.type_symbol::<StarlarkActionQueryNode>();
     globals.type_symbol::<StarlarkTargetNode>();
     globals.type_symbol::<StarlarkConfiguredTargetNode>();

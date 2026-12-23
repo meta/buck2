@@ -30,7 +30,6 @@
 
 % elp:ignore WA003 (better_assertions) - Open Source
 -include_lib("stdlib/include/assert.hrl").
--include_lib("common/include/tpx_records.hrl").
 -include_lib("common/include/buck_ct_records.hrl").
 
 all() ->

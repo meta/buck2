@@ -7,12 +7,12 @@
 
 %% @format
 -module(start_line_beam_SUITE).
+-export([all/0, macro_multi/1, plain_one/1]).
+
 % elp:ignore WA003 (better_assertions) - Open Source
 -include_lib("stdlib/include/assert.hrl").
 
 -define(CHECK, done).
-
--export([all/0, macro_multi/1, plain_one/1]).
 
 all() ->
     [macro_multi, plain_one].

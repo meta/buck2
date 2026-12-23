@@ -231,5 +231,4 @@ get_buck2_args_from_env() ->
     Value :: dynamic().
 get_app_env(Key) ->
     _ = application:load(buck2_shell_utils),
-    % elp:ignore W0011 (application_get_env)
     application:get_env(buck2_shell_utils, Key).

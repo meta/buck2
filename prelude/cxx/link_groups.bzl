@@ -405,7 +405,8 @@ def create_debug_linkable_entries(
         )
         entries.append(root_entry)
 
-    for key, link_info in labels_to_links_map.items():
+    for key in labels_to_links_map:
+        link_info = labels_to_links_map[key]
         cache_key = (link_info.link_name, link_info.output_style, prefer_compile_flavor)
         entry = entry_cache.get(cache_key)
         if entry == None:
@@ -813,8 +814,8 @@ def get_filtered_links(labels_to_links_map: dict[Label, LinkGroupLinkInfo], publ
     if public_link_group_nodes == None:
         return [link_group_info.link_info for link_group_info in labels_to_links_map.values()]
     infos = []
-    for label, link_group_info in labels_to_links_map.items():
-        info = link_group_info.link_info
+    for label in labels_to_links_map:
+        info = labels_to_links_map[label].link_info
         if label in public_link_group_nodes:
             infos.append(set_link_info_link_whole(info))
         else:
@@ -1349,8 +1350,9 @@ def create_link_groups(
             ),
         )
 
-        for linked_target, link_info in created_link_group.labels_to_links.map.items():
-            if link_info.output_style != LibOutputStyle("shared_lib"):
+        labels_to_links_map = created_link_group.labels_to_links.map
+        for linked_target in labels_to_links_map:
+            if labels_to_links_map[linked_target].output_style != LibOutputStyle("shared_lib"):
                 # Remember all targets that were statically linked into link group
                 targets_consumed_by_link_groups[linked_target] = link_group_spec.group.name
 

@@ -2156,11 +2156,12 @@ public class RokokoKosabiShadowRunnerTest {
     AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
     Path kotlincOut = prepareMinimalSampleOutputs(root);
     Path startedMarker = root.resolve("sat_started.marker").getPath();
+    Path releaseMarker = root.resolve("sat_release.marker").getPath();
 
     Path slowWorker =
         writePythonWorkerScript(
             "fake_kosabi_saturate.py",
-            "import json, shutil, sys, time\n"
+            "import json, os, shutil, sys, time\n"
                 + "src_out = "
                 + quotePy(kotlincOut.toString())
                 + "\n"
@@ -2173,7 +2174,11 @@ public class RokokoKosabiShadowRunnerTest {
                 + "  out_dir = args[args.index('-d') + 1]\n"
                 + "  with open(marker, 'w', encoding='utf-8') as f:\n"
                 + "    f.write('started')\n"
-                + "  time.sleep(0.5)\n"
+                + "  until = time.monotonic() + 8\n"
+                + "  while not os.path.exists("
+                + quotePy(releaseMarker.toString())
+                + ") and time.monotonic() < until:\n"
+                + "    time.sleep(0.005)\n"
                 + "  shutil.copytree(src_out, out_dir, dirs_exist_ok=True)\n"
                 + "  sys.stdout.write(json.dumps({'id': req['id'], 'exit_code': 0, 'stderr': ''}) +"
                 + " '\\n"
@@ -2195,13 +2200,24 @@ public class RokokoKosabiShadowRunnerTest {
       }
       assertTrue("Holder worker should be active", Files.exists(startedMarker));
 
-      RokokoKosabiShadowRunner.ShadowResult saturated =
-          shortRunner.run(simpleShadowRequest(root, slowWorker, "waiter"));
-      assertEquals(RokokoKosabiShadowRunner.Status.ERROR, saturated.getStatus());
-      assertTrue(
-          "Expected pool saturation error, got: " + saturated.getRefusal(),
-          saturated.getRefusal().contains("worker pool saturated"));
+      try {
+        RokokoKosabiShadowRunner.ShadowResult saturated =
+            shortRunner.run(simpleShadowRequest(root, slowWorker, "waiter"));
+        assertEquals(RokokoKosabiShadowRunner.Status.ERROR, saturated.getStatus());
+        assertTrue(
+            "Expected pool saturation error, got: " + saturated.getRefusal(),
+            saturated.getRefusal().contains("worker pool saturated"));
 
+        JsonNode row = telemetry(saturated);
+        assertEquals("error", row.path("status").asText());
+        assertEquals("worker_pool_saturated", row.path("refusal_code").asText());
+        assertEquals("worker", row.path("route").asText());
+        assertEquals(0L, row.path("nk_ms").asLong());
+        assertTrue(row.path("exit_code").isNull());
+        assertTrue(saturated.formatExtras().startsWith("status=ERROR;nk_ms=0;"));
+      } finally {
+        Files.writeString(releaseMarker, "");
+      }
       assertEquals(RokokoKosabiShadowRunner.Status.EXACT, holder.get().getStatus());
     } finally {
       exec.shutdownNow();

@@ -170,6 +170,7 @@ public class RokokoKosabiShadowRunner {
     LOWERING_ERRORS("lowering_errors"),
     UNSUPPORTED("unsupported"),
     PROJECTION("projection"),
+    WORKER_POOL_SATURATED("worker_pool_saturated"),
     UNKNOWN("unknown");
 
     final String value;
@@ -334,7 +335,9 @@ public class RokokoKosabiShadowRunner {
 
     private String formatTelemetry(int jsonBudget) {
       String typedStatus =
-          status == Status.ERROR && exitCode == null
+          status == Status.ERROR
+                  && exitCode == null
+                  && refusalCode != RefusalCode.WORKER_POOL_SATURATED
               ? "unknown"
               : status.name().toLowerCase(Locale.ROOT);
       if (Integer.valueOf(1).equals(exitCode)) {
@@ -699,6 +702,8 @@ public class RokokoKosabiShadowRunner {
       } else if (workerOutcome.kind != RokokoKosabiWorkerPool.ExecutionOutcome.Kind.COMPLETED) {
         boolean timedOut =
             workerOutcome.kind == RokokoKosabiWorkerPool.ExecutionOutcome.Kind.TIMEOUT;
+        boolean saturated =
+            workerOutcome.kind == RokokoKosabiWorkerPool.ExecutionOutcome.Kind.PERMIT_TIMEOUT;
         return new ShadowResult(
             timedOut ? Status.TIMEOUT : Status.ERROR,
             workerOutcome.roundTripMs,
@@ -707,7 +712,7 @@ public class RokokoKosabiShadowRunner {
             config,
             route,
             timedOut ? revision : null,
-            null,
+            saturated ? RefusalCode.WORKER_POOL_SATURATED : null,
             null,
             null,
             workerOutcome.errorMessage);

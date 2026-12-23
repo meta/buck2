@@ -50,6 +50,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -155,6 +156,7 @@ final class RokokoKosabiWorkerPool implements AutoCloseable {
       FALLBACK_TO_ONE_SHOT,
       TIMEOUT,
       INTERRUPTED,
+      PERMIT_TIMEOUT,
       ERROR
     }
 
@@ -188,6 +190,10 @@ final class RokokoKosabiWorkerPool implements AutoCloseable {
     static ExecutionOutcome interrupted(long roundTripMs) {
       return new ExecutionOutcome(
           Kind.INTERRUPTED, -1, "", roundTripMs, "interrupted while waiting for rokoko-kosabi");
+    }
+
+    static ExecutionOutcome permitTimeout(String message) {
+      return new ExecutionOutcome(Kind.PERMIT_TIMEOUT, -1, "", 0L, message);
     }
 
     static ExecutionOutcome error(long roundTripMs, String message) {
@@ -250,45 +256,40 @@ final class RokokoKosabiWorkerPool implements AutoCloseable {
       }
     }
 
+    Optional<String> exchange(String payload) throws IOException {
+      stdin.write(payload);
+      stdin.write('\n');
+      stdin.flush();
+      return Optional.ofNullable(stdout.readLine());
+    }
+
     void destroyQuietly(boolean graceful) {
       if (!destroyed.compareAndSet(false, true)) {
         return;
       }
       try {
-        stdin.close();
-      } catch (IOException ignored) {
-        // Best-effort close.
-      }
-      boolean exited = false;
-      if (graceful) {
-        try {
-          exited = process.waitFor(GRACEFUL_EXIT_WAIT_MS, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
+        if (graceful) {
+          // Only idle workers or workers whose exchange finished can close stdin synchronously.
+          try {
+            stdin.close();
+          } catch (IOException ignored) {
+            // Best-effort close.
+          }
+          if (process.waitFor(GRACEFUL_EXIT_WAIT_MS, TimeUnit.MILLISECONDS)) {
+            return;
+          }
         }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
       }
-      if (!exited) {
-        try {
-          process.destroyForcibly();
-          process.waitFor(FORCE_EXIT_WAIT_MS, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-        } catch (Throwable ignored) {
-          // Best-effort process cleanup.
-        }
-      }
+      // Process.destroyForcibly also closes the JDK pipe streams, which can be locked by
+      // a blocked exchange. Signal via the handle and let the process reaper close them.
+      ProcessHandle handle = Objects.requireNonNull(process.toHandle());
+      handle.destroyForcibly();
       try {
-        stdout.close();
-      } catch (IOException ignored) {
-        // Best-effort close.
-      }
-      try {
-        @Nullable InputStream errorStream = process.getErrorStream();
-        if (errorStream != null) {
-          errorStream.close();
-        }
-      } catch (IOException ignored) {
-        // Best-effort close.
+        process.waitFor(FORCE_EXIT_WAIT_MS, TimeUnit.MILLISECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
       }
     }
 
@@ -320,6 +321,7 @@ final class RokokoKosabiWorkerPool implements AutoCloseable {
       Objects.requireNonNull(ConcurrentHashMap.newKeySet());
   private final AtomicLong nextRequestId = new AtomicLong(0L);
   private final AtomicBoolean closed = new AtomicBoolean(false);
+  private final LongSupplier nanoTime;
   private final ExecutorService ioExecutor;
   private final ScheduledExecutorService idleReaper;
   private final @Nullable Thread shutdownHook;
@@ -337,6 +339,24 @@ final class RokokoKosabiWorkerPool implements AutoCloseable {
       long idleTimeoutMs,
       int maxBinaryKeys,
       boolean registerShutdownHook) {
+    this(
+        maxPoolSize,
+        maxRequestsPerWorker,
+        idleTimeoutMs,
+        maxBinaryKeys,
+        registerShutdownHook,
+        System::nanoTime);
+  }
+
+  @VisibleForTesting
+  RokokoKosabiWorkerPool(
+      int maxPoolSize,
+      int maxRequestsPerWorker,
+      long idleTimeoutMs,
+      int maxBinaryKeys,
+      boolean registerShutdownHook,
+      LongSupplier nanoTime) {
+    this.nanoTime = nanoTime;
     this.maxPoolSize = Math.max(1, maxPoolSize);
     this.maxRequestsPerWorker = Math.max(1, maxRequestsPerWorker);
     this.idleTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(Math.max(1L, idleTimeoutMs));
@@ -400,7 +420,7 @@ final class RokokoKosabiWorkerPool implements AutoCloseable {
     }
 
     long boundedTimeoutMs = Math.max(1L, timeoutMs);
-    long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(boundedTimeoutMs);
+    long permitStartNanos = nanoTime.getAsLong();
     boolean acquired;
     try {
       acquired = entry.permits.tryAcquire(boundedTimeoutMs, TimeUnit.MILLISECONDS);
@@ -408,31 +428,34 @@ final class RokokoKosabiWorkerPool implements AutoCloseable {
       Thread.currentThread().interrupt();
       return ExecutionOutcome.interrupted(0L);
     }
+    long permitWaitMs = elapsedMs(permitStartNanos);
     if (!acquired) {
-      return ExecutionOutcome.error(
-          0L, "rokoko-kosabi worker pool saturated after " + boundedTimeoutMs + "ms");
+      return ExecutionOutcome.permitTimeout(
+          "rokoko-kosabi worker pool saturated: permit wait timeout"
+              + timeoutBudgets(permitWaitMs, boundedTimeoutMs));
     }
 
     try {
       if (closed.get() || entry.evicted.get() || entry.capability.get() == Capability.UNSUPPORTED) {
         return ExecutionOutcome.fallbackToOneShot();
       }
-      return executeWithPermit(entry, args, boundedTimeoutMs, deadlineNanos);
+      return executeWithPermit(entry, args, boundedTimeoutMs, permitWaitMs);
     } finally {
       entry.permits.release();
     }
   }
 
   private ExecutionOutcome executeWithPermit(
-      PoolEntry entry, ImmutableList<String> args, long timeoutMs, long deadlineNanos) {
+      PoolEntry entry, ImmutableList<String> args, long compileBudgetMs, long permitWaitMs) {
+    long compileBudgetNanos = TimeUnit.MILLISECONDS.toNanos(compileBudgetMs);
+    long compileStartNanos = 0L;
+    long compileDeadlineNanos = 0L;
     for (int attempt = 0; attempt < 2; attempt++) {
       if (closed.get() || entry.evicted.get()) {
         return ExecutionOutcome.fallbackToOneShot();
       }
-      long remainingBeforeSendMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime());
-      if (remainingBeforeSendMs <= 0L) {
-        return ExecutionOutcome.error(
-            0L, "rokoko-kosabi worker pool saturated after " + timeoutMs + "ms");
+      if (attempt > 0 && compileDeadlineNanos - nanoTime.getAsLong() <= 0L) {
+        return compileTimeout(elapsedMs(compileStartNanos), permitWaitMs, compileBudgetMs);
       }
 
       WorkerProcess worker = borrowIdleWorker(entry);
@@ -452,65 +475,62 @@ final class RokokoKosabiWorkerPool implements AutoCloseable {
       }
 
       worker.clearStderrSnapshot();
-      long roundTripStartNanos = System.nanoTime();
+      if (attempt == 0) {
+        // Permit contention and initial worker startup do not consume the compile budget.
+        compileStartNanos = nanoTime.getAsLong();
+        compileDeadlineNanos = compileStartNanos + compileBudgetNanos;
+      } else if (compileDeadlineNanos - nanoTime.getAsLong() <= 0L) {
+        long compileMs = elapsedMs(compileStartNanos);
+        destroyWorker(entry, worker, false);
+        return compileTimeout(compileMs, permitWaitMs, compileBudgetMs);
+      }
       long requestId = nextRequestId.incrementAndGet();
       String payload = encodeRequest(requestId, args);
 
+      long attemptStartNanos = attempt == 0 ? compileStartNanos : nanoTime.getAsLong();
       @Nullable String responseLine = null;
       @Nullable String failureDetail = null;
-      boolean timedOut = false;
-      boolean interrupted = false;
-
+      WorkerProcess requestWorker = worker;
+      Future<Optional<String>> exchange;
       try {
-        worker.stdin.write(payload);
-        worker.stdin.write('\n');
-        worker.stdin.flush();
-
-        long readBudgetMs =
-            Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
-        BufferedReader stdout = worker.stdout;
-        Future<Optional<String>> readFuture;
-        try {
-          readFuture = ioExecutor.submit(() -> Optional.ofNullable(stdout.readLine()));
-        } catch (RejectedExecutionException e) {
-          destroyWorker(entry, worker, false);
-          return ExecutionOutcome.fallbackToOneShot();
+        exchange = ioExecutor.submit(() -> requestWorker.exchange(payload));
+      } catch (RejectedExecutionException e) {
+        destroyWorker(entry, worker, false);
+        return ExecutionOutcome.fallbackToOneShot();
+      }
+      try {
+        long remainingNanos = compileDeadlineNanos - nanoTime.getAsLong();
+        if (remainingNanos <= 0L) {
+          throw new TimeoutException();
         }
-        try {
-          Optional<String> maybeLine = readFuture.get(readBudgetMs, TimeUnit.MILLISECONDS);
-          responseLine = maybeLine.orElse(null);
-          if (responseLine == null) {
-            failureDetail = "unexpected EOF from rokoko-kosabi --worker";
-          }
-        } catch (TimeoutException e) {
-          timedOut = true;
-          destroyWorker(entry, worker, false);
-          readFuture.cancel(true);
-        } catch (InterruptedException e) {
-          interrupted = true;
-          Thread.currentThread().interrupt();
-          destroyWorker(entry, worker, false);
-          readFuture.cancel(true);
-        } catch (ExecutionException e) {
-          Throwable cause = e.getCause() != null ? e.getCause() : e;
-          failureDetail =
-              "worker read error: "
-                  + cause.getClass().getSimpleName()
-                  + (cause.getMessage() != null ? ": " + cause.getMessage() : "");
+        Optional<String> reply = exchange.get(remainingNanos, TimeUnit.NANOSECONDS);
+        if (compileDeadlineNanos - nanoTime.getAsLong() <= 0L) {
+          throw new TimeoutException();
         }
-      } catch (IOException e) {
+        responseLine = reply.orElse(null);
+        if (responseLine == null) {
+          failureDetail = "unexpected EOF from rokoko-kosabi --worker";
+        }
+      } catch (TimeoutException e) {
+        long compileMs = elapsedMs(compileStartNanos);
+        destroyWorker(entry, worker, false);
+        exchange.cancel(true);
+        return compileTimeout(compileMs, permitWaitMs, compileBudgetMs);
+      } catch (InterruptedException e) {
+        long compileMs = elapsedMs(compileStartNanos);
+        destroyWorker(entry, worker, false);
+        exchange.cancel(true);
+        Thread.currentThread().interrupt();
+        return ExecutionOutcome.interrupted(compileMs);
+      } catch (ExecutionException e) {
+        Throwable cause = e.getCause() != null ? e.getCause() : e;
         failureDetail =
-            "worker write error: "
-                + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+            "worker exchange error: "
+                + cause.getClass().getSimpleName()
+                + (cause.getMessage() != null ? ": " + cause.getMessage() : "");
       }
 
-      long roundTripMs = elapsedMs(roundTripStartNanos);
-      if (timedOut) {
-        return ExecutionOutcome.timeout(roundTripMs, "timeout after " + timeoutMs + "ms");
-      }
-      if (interrupted) {
-        return ExecutionOutcome.interrupted(roundTripMs);
-      }
+      long roundTripMs = elapsedMs(attemptStartNanos);
 
       @Nullable WorkerResponse parsed = null;
       if (failureDetail == null && responseLine != null) {
@@ -568,6 +588,17 @@ final class RokokoKosabiWorkerPool implements AutoCloseable {
     }
 
     return ExecutionOutcome.error(0L, "rokoko-kosabi --worker failed after retry");
+  }
+
+  private static ExecutionOutcome compileTimeout(
+      long compileMs, long permitWaitMs, long compileBudgetMs) {
+    return ExecutionOutcome.timeout(
+        compileMs,
+        "rokoko-kosabi worker compile timeout" + timeoutBudgets(permitWaitMs, compileBudgetMs));
+  }
+
+  private static String timeoutBudgets(long permitWaitMs, long compileBudgetMs) {
+    return " (permit_wait_ms=" + permitWaitMs + ", compile_budget_ms=" + compileBudgetMs + ")";
   }
 
   private PoolEntry getOrCreateEntry(BinaryKey key) {
@@ -655,7 +686,7 @@ final class RokokoKosabiWorkerPool implements AutoCloseable {
   private void destroyAllWorkers(PoolEntry entry, boolean graceful) {
     destroyIdleWorkers(entry, graceful);
     for (WorkerProcess live : new ArrayList<>(entry.liveWorkers)) {
-      destroyWorker(entry, live, graceful);
+      destroyWorker(entry, live, false);
     }
   }
 
@@ -724,7 +755,7 @@ final class RokokoKosabiWorkerPool implements AutoCloseable {
     pools.clear();
     for (WorkerProcess live : new ArrayList<>(allLiveWorkers)) {
       allLiveWorkers.remove(live);
-      live.destroyQuietly(true);
+      live.destroyQuietly(false);
     }
     ioExecutor.shutdownNow();
     if (shutdownHook != null) {
@@ -736,8 +767,8 @@ final class RokokoKosabiWorkerPool implements AutoCloseable {
     }
   }
 
-  private static long elapsedMs(long startNanos) {
-    return TimeUnit.NANOSECONDS.toMillis(Math.max(0L, System.nanoTime() - startNanos));
+  private long elapsedMs(long startNanos) {
+    return TimeUnit.NANOSECONDS.toMillis(Math.max(0L, nanoTime.getAsLong() - startNanos));
   }
 
   /**

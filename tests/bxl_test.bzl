@@ -16,6 +16,7 @@ load("@fbsource//tools/target_determinator/macros:ci_hint.bzl", "ci_hint")
 load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
 load(":e2e_common.bzl", "BUCK2_NON_ISOLATED_CI_SRCS", "e2e_flavor", _remove_ci_labels = "remove_ci_labels")
 
+# buildifier: disable=unused-variable
 def bxl_e2e_test(
     name,
     srcs,
@@ -51,6 +52,7 @@ def bxl_e2e_test(
     `fbcode//buck2/tests/e2e_util/api:api`. Adding these tests anywhere in the
     repo therefore doesn't require visibility changes in `fbcode/buck2`.
     """
+    _ = (use_buck_api, meta_only)
     if not is_full_meta_repo():
         return
 

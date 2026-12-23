@@ -319,7 +319,6 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::Hyper => rank!(tier0),
         ErrorTag::Nix => rank!(tier0),
         ErrorTag::Prost => rank!(tier0),
-        ErrorTag::Regex => rank!(tier0),
         ErrorTag::Rusqlite => rank!(tier0),
         ErrorTag::Uuid => rank!(tier0),
         ErrorTag::SerdeJson => rank!(tier0),
@@ -481,6 +480,8 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // Input errors
         ErrorTag::AgentAdviceBlocked => rank!(input),
         ErrorTag::ClapMatch => rank!(input),
+        // Buck2's own regexes are constants, so a malformed one came from the user.
+        ErrorTag::Regex => rank!(input),
         ErrorTag::CopyOutputs => rank!(input),
         ErrorTag::ReFailedPrecondition => rank!(input),
         // FIXME(JakobDegen): Make this bad experience once that's available. Usually when this

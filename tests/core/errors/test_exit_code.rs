@@ -47,6 +47,15 @@ async fn test_exit_code_audit_output_of_target_label(buck: &Buck) {
         .assert_exit_code(ExitCode::UserError);
 }
 
+#[buck_test]
+async fn test_exit_code_malformed_regex(buck: &Buck) {
+    buck.uquery(&["filter('(', //:build_success)"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("Opening parenthesis without closing parenthesis")
+        .assert_exit_code(ExitCode::UserError);
+}
+
 // Deliberately cause a daemon connection failure.
 // This test case spawns a loose daemon that we can't connect to. On windows
 // this loose daemon will keep holding onto buck-out files after test case finishes

@@ -31,4 +31,5 @@ mod replace_binary;
 mod runtime;
 mod type_annot;
 mod uncategorized;
+mod unpack;
 pub(crate) mod util;

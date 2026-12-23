@@ -85,6 +85,8 @@ use crate::values::string::interpolation::percent_s_one;
 use crate::values::types::any_array::AnyArray;
 use crate::values::types::known_methods::KnownMethod;
 use crate::values::types::list::value::ListData;
+use crate::values::types::list::value::ListRepr;
+use crate::values::types::tuple::value::Tuple;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
 
 /// Instructions which either fail or proceed to the following instruction,
@@ -290,33 +292,65 @@ impl<'v> InstrNoFlowImpl<'v> for InstrUnpackImpl {
         (source, target): &(BcSlotIn, ValueTyped<'v, AnyArray<BcSlotOut>>),
     ) -> crate::Result<()> {
         let v = frame.get_bc_slot(*source);
-        let nvl = v.length()?;
-        if nvl != target.len() as i32 {
-            return Err(crate::Error::new_other(
-                AssignError::IncorrectNumberOfValueToUnpack(target.len() as i32, nvl),
-            ));
+        let items = match Tuple::from_value(v) {
+            Some(tuple) => tuple.content(),
+            None => match ListRepr::of_value(v) {
+                // SAFETY: the items are copied to the frame before anything else runs.
+                Some(list) => unsafe { list.content() },
+                None => return unpack_iterable(eval, frame, v, target),
+            },
+        };
+        if items.len() != target.len() {
+            return Err(unpack_wrong_length(target.len(), items.len() as i32));
         }
-        let mut i = 0;
-        for item in v.iterate(eval.heap())? {
-            if i >= target.len() {
-                return Err(internal_error!(
-                    "iterate() produced more items than length() reported (expected {}, got at least {})",
-                    target.len(),
-                    i + 1
-                ));
-            }
-            frame.set_bc_slot(target[i], item);
-            i += 1;
-        }
-        if i != target.len() {
-            return Err(internal_error!(
-                "iterate() produced fewer items than length() reported (expected {}, got {})",
-                target.len(),
-                i
-            ));
+        for (slot, item) in target.iter().zip(items) {
+            frame.set_bc_slot(*slot, *item);
         }
         Ok(())
     }
+}
+
+#[cold]
+#[inline(never)]
+fn unpack_wrong_length(expected: usize, got: i32) -> crate::Error {
+    crate::Error::new_other(AssignError::IncorrectNumberOfValueToUnpack(
+        expected as i32,
+        got,
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn unpack_iterable<'v>(
+    eval: &mut Evaluator<'v, '_, '_>,
+    frame: BcFramePtr<'v>,
+    v: Value<'v>,
+    target: &[BcSlotOut],
+) -> crate::Result<()> {
+    let nvl = v.length()?;
+    if nvl != target.len() as i32 {
+        return Err(unpack_wrong_length(target.len(), nvl));
+    }
+    let mut i = 0;
+    for item in v.iterate(eval.heap())? {
+        if i >= target.len() {
+            return Err(internal_error!(
+                "iterate() produced more items than length() reported (expected {}, got at least {})",
+                target.len(),
+                i + 1
+            ));
+        }
+        frame.set_bc_slot(target[i], item);
+        i += 1;
+    }
+    if i != target.len() {
+        return Err(internal_error!(
+            "iterate() produced fewer items than length() reported (expected {}, got {})",
+            target.len(),
+            i
+        ));
+    }
+    Ok(())
 }
 
 impl<'v> InstrNoFlowImpl<'v> for InstrArrayIndexImpl {

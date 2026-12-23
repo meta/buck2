@@ -37,3 +37,19 @@ fn test_for_continue() {
         "def test(x):\n  for i in x:\n    if i: continue\n    noop(i)",
     );
 }
+
+#[test]
+fn test_for_unpack() {
+    bc_golden_test(
+        "for_unpack",
+        "def test(x):\n  for k, v in x:\n    noop(k, v)",
+    );
+}
+
+#[test]
+fn test_for_unpack_nested() {
+    bc_golden_test(
+        "for_unpack_nested",
+        "def test(x):\n  for a, (b, c) in x:\n    noop(a, b, c)",
+    );
+}

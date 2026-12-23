@@ -152,7 +152,7 @@ impl ErrorTagExtra for ErrorTag {
         let tag_name = self.as_str_name();
         if tag_name.starts_with("IO_EDEN") {
             ErrorSourceArea::Eden
-        } else if tag_name.starts_with("RE") {
+        } else if tag_name.starts_with("RE_") {
             ErrorSourceArea::Re
         } else if tag_name.starts_with("WATCHMAN") {
             ErrorSourceArea::Watchman
@@ -852,5 +852,13 @@ mod tests {
             ErrorTag::TestExecutor.source_area(),
             ErrorSourceArea::TestExecutor
         );
+        for tag in [ErrorTag::Regex, ErrorTag::RelativePath] {
+            assert_eq!(
+                tag.source_area(),
+                ErrorSourceArea::Buck2,
+                "`{}` only shares a prefix with the Remote Execution tags",
+                tag.as_str_name()
+            );
+        }
     }
 }

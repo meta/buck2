@@ -188,6 +188,16 @@ def loop():
 loop()"#,
         "mutates an iterable",
     );
+    assert::fail(
+        r#"
+def modify_iterated_list():
+    a = ['a','b','c']
+    for x in a:
+        a.append('d')
+    return a
+modify_iterated_list()"#,
+        "mutates an iterable",
+    );
 }
 
 #[test]
@@ -725,6 +735,47 @@ fn test_module_level_did_you_mean() {
     assert::fail(
         "_x = 1; print(x)",
         "Variable `x` not found, did you mean `_x`?",
+    );
+}
+
+#[test]
+fn test_dict_iterators() {
+    // The spec makes it a dynamic error to mutate a dict while iterating over
+    // it, and that includes assigning to an existing key.
+    //
+    // Note that starlark also _requires_ that the dict keys be returned in the
+    // order they are added, we should probably have a test for that, too.
+    assert::fail(
+        r#"
+def modify_iterated_dict_value():
+    d = {'a': 0,'b': 0,'c': 0}
+    for k in d:
+        d[k] = 1
+    return d
+modify_iterated_dict_value()"#,
+        "mutates an iterable",
+    );
+
+    assert::fail(
+        r#"
+def modify_iterated_dict_addkey():
+    d = {'a': 0,'b': 0,'c': 0}
+    for k in d:
+        d['d'] = 0
+    return d
+modify_iterated_dict_addkey()"#,
+        "mutates an iterable",
+    );
+
+    assert::fail(
+        r#"
+def modify_iterated_dict_orequals():
+    d = {'a': 0,'b': 0,'c': 0}
+    for k in d:
+        d |= {'d': 0}
+    return d
+modify_iterated_dict_orequals()"#,
+        "mutates an iterable",
     );
 }
 

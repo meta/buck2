@@ -27,6 +27,7 @@ import org.jetbrains.kotlin.psi.KtAnnotationEntry
 import org.jetbrains.kotlin.psi.KtCallExpression
 import org.jetbrains.kotlin.psi.KtClass
 import org.jetbrains.kotlin.psi.KtClassBody
+import org.jetbrains.kotlin.psi.KtClassLiteralExpression
 import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtDelegatedSuperTypeEntry
 import org.jetbrains.kotlin.psi.KtFile
@@ -342,8 +343,11 @@ class GenerationContext {
       // superCall -> callExpr -> class ordering so the last-key-wins toMap is unchanged.
       val annotations = mutableListOf<KtAnnotationEntry>()
       val aliasNames = mutableSetOf<String>()
+      // The qualified names of the module's top-level typealiases.
+      val moduleAliasSegments = HashSet<List<String>>()
       val paramNames = mutableSetOf<String>()
       val usedTypes = mutableSetOf<KtUserType>()
+      val classLiteralNames = mutableListOf<Pair<KtFile, String>>()
       val multiSegByFile = mutableMapOf<KtFile, MutableList<List<String>>>()
       val interfaceUserTypes = mutableListOf<KtUserType>()
       val ambiguousInterfaceUserTypes = mutableSetOf<KtUserType>()
@@ -366,6 +370,13 @@ class GenerationContext {
                   element.name?.let {
                     aliasNames.add(it)
                     fileClassifierNames.add(it)
+                    if (element.parent is KtFile) {
+                      moduleAliasSegments.add(
+                          ktFile.packageFqName.pathSegments().map { segment ->
+                            segment.asString()
+                          } + it,
+                      )
+                    }
                   }
                 }
                 if (element is KtTypeParameter) {
@@ -376,6 +387,14 @@ class GenerationContext {
                 }
                 if (element is KtUserType && element.calculateQualifierList().size == 1) {
                   usedTypes.add(element)
+                }
+                if (
+                    element is KtClassLiteralExpression &&
+                        element.getStrictParentOfType<KtAnnotationEntry>() != null
+                ) {
+                  (element.receiverExpression as? KtNameReferenceExpression)
+                      ?.getReferencedName()
+                      ?.let { classLiteralNames.add(ktFile to it) }
                 }
                 if (element is KtTypeReference) {
                   element.userTypeForQualifier()?.calculateQualifierList()?.let { qualifier ->
@@ -450,6 +469,11 @@ class GenerationContext {
         val name = userType.referencedName ?: continue
         provenUsedNamesByFile.getOrPut(userType.containingKtFile) { HashSet() }.add(name)
       }
+      // A class literal of an annotation argument (`@A(lower_type::class)`) names a class too;
+      // elsewhere a class literal can take a value (`value::class`).
+      for ((file, name) in classLiteralNames) {
+        provenUsedNamesByFile.getOrPut(file) { HashSet() }.add(name)
+      }
       // Compute shadowed/colliding callable imports before proven-import matching so an import
       // shadowed by a known class under the same local name is never proven as a type.
       fun isKnownClassImport(q: FullTypeQualifier): Boolean {
@@ -484,11 +508,46 @@ class GenerationContext {
         }
       }
       this.shadowedCallableImports = collidingCallableImports
+      // A member-only import (no capitalized segment: `a.b.OTA`, or a lower-case-initial class
+      // such as `a.b.nme_benefits_platform_Tier`) and a lower-case nested member (`a.B.inner`)
+      // name a class only when a file uses the bound local name in type position.
       fun canProveAsTypeImport(q: FullTypeQualifier): Boolean {
         if (q in collidingCallableImports) return false
         val member = q.member ?: return q.names.isNotEmpty()
         val first = member.firstOrNull() ?: return false
-        return if (q.names.isEmpty()) first.isUpperCase() else first.isLowerCase()
+        return q.names.isEmpty() || first.isLowerCase()
+      }
+      // kotlinc reads a file's explicit simple imports before its package and its star imports
+      // (`computeImportingScopes`, ImportingScopes.kt at kotlin-2.4.21). A class stub for a
+      // member-only import would then shadow, in a file that uses the bound name as a type, a
+      // classifier of that name the file sees through its package or a star import: a class or
+      // typealias the module declares or the classpath provides there. Such an import is never
+      // proven a class.
+      val declaredSegments = declaredTypes.mapTo(HashSet()) { it.segments }
+      fun seesOtherClassifier(file: KtFile, simpleName: String, imported: List<String>): Boolean {
+        val ownPackage = file.packageFqName.asString().split(".").filter { it.isNotEmpty() }
+        return (listOf(ownPackage) + starImportPrefixesByFile[file].orEmpty()).any { scope ->
+          val candidate = scope + simpleName
+          candidate != imported &&
+              (candidate in declaredSegments ||
+                  candidate in moduleAliasSegments ||
+                  kotlinClasspathDeclarations.hasTypeAlias(scope, simpleName) ||
+                  kotlinClasspathDeclarations
+                      .binaryNamesOfOneName(candidate.joinToString("."))
+                      .isNotEmpty())
+        }
+      }
+      val shadowingSegments = HashSet<List<String>>()
+      for ((file, imports) in explicitByFile) {
+        val fileUsedNames = provenUsedNamesByFile[file] ?: continue
+        for (directive in imports) {
+          val q = directive.toImportedClass() ?: continue
+          if (q.member == null || q.names.isNotEmpty()) continue
+          val localName = directive.aliasName ?: directive.plainName() ?: continue
+          if (localName in fileUsedNames && seesOtherClassifier(file, localName, q.segments)) {
+            shadowingSegments.add(q.segments)
+          }
+        }
       }
       val provenSegments = HashSet<List<String>>()
       val importedLowercaseTypeNamesByFile = HashMap<KtFile, MutableSet<String>>()
@@ -496,7 +555,7 @@ class GenerationContext {
         val fileUsedNames = provenUsedNamesByFile[file] ?: continue
         for (directive in imports) {
           val q = directive.toImportedClass() ?: continue
-          if (!canProveAsTypeImport(q)) continue
+          if (!canProveAsTypeImport(q) || q.segments in shadowingSegments) continue
           val localName = directive.aliasName ?: directive.plainName() ?: continue
           if (localName in fileUsedNames) {
             provenSegments.add(q.segments)
@@ -743,17 +802,20 @@ class GenerationContext {
   }
 
   /**
-   * A member-only import (`import a.b.OTA`, or `import a.b.OTA as Alias`) whose bound local name in
-   * an importing file is used in type position in that file names a class: an all-caps simple name
-   * parses as a static-const member, so the import carries no class name until usage proves it. A
-   * member never used as a type stays a declaration (a top-level const or fun).
+   * A member-only import (`import a.b.OTA`, `import a.b.lower_Name`, or either `as Alias`) whose
+   * bound local name in an importing file is used in type position in that file names a class: an
+   * all-caps simple name parses as a static-const member and a lower-case-initial one as a
+   * top-level function, so the import carries no class name until usage proves it. A member never
+   * used as a type stays a declaration (a top-level const or fun).
    */
   fun isProvenClassImport(imp: FullTypeQualifier): Boolean {
     if (imp in shadowedCallableImports) return false
-    val member = imp.member ?: return false
-    if (imp.names.isNotEmpty() || !member.first().isUpperCase()) return false
+    if (imp.member == null || imp.names.isNotEmpty()) return false
     return imp.segments in provenTypeImportSegments
   }
+
+  /** True when [segments] (`a.b.Name`) are those of an import that type-position usage proves. */
+  fun isProvenTypeImport(segments: List<String>): Boolean = segments in provenTypeImportSegments
 
   /**
    * A lowercase trailing segment parses as a static-method member, so the import carries no nested

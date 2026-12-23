@@ -48,12 +48,17 @@ class PrimitiveStubsGenerator(private val postfixToSkip: String?) : StubsGenerat
           // phantom stub first on the abi-gen classpath shadows the real declaration.
           context.kotlinClasspathDeclarations.isProvided(imp.pkg, imp.names.first())
         }
-        .map { imp -> imp.pkgAsString() to imp.names.first() }
-        .filterNot { (pkg, name) ->
-          postfixToSkip != null && pkg == context.packageName() && name.endsWith(postfixToSkip)
+        .filterNot { imp ->
+          postfixToSkip != null &&
+              imp.pkgAsString() == context.packageName() &&
+              imp.names.first().endsWith(postfixToSkip)
         }
-        .forEach { (pkg, name) ->
-          if (name.first().isUpperCase() && context.stubsContainer.find(pkg, name) == null) {
+        .forEach { imp ->
+          val pkg = imp.pkgAsString()
+          val name = imp.names.first()
+          // A lower-case-initial class name is stubbed only when usage proved its import a type.
+          val isClassName = name.first().isUpperCase() || context.isProvenTypeImport(imp.pkg + name)
+          if (isClassName && context.stubsContainer.find(pkg, name) == null) {
             context.stubsContainer.add(KStub(pkg, name))
           }
         }

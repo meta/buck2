@@ -17,8 +17,6 @@
 
 //! Compile assignment lhs.
 
-use starlark_syntax::slice_vec_ext::SliceExt;
-
 use crate::collections::symbol::symbol::Symbol;
 use crate::eval::bc::compiler::expr::write_n_exprs;
 use crate::eval::bc::instr_impl::InstrSetArrayIndex;
@@ -30,6 +28,7 @@ use crate::eval::bc::stack_ptr::BcSlotOut;
 use crate::eval::bc::writer::BcWriter;
 use crate::eval::compiler::span::IrSpanned;
 use crate::eval::compiler::stmt::AssignCompiledValue;
+use crate::eval::runtime::slots::LocalSlotId;
 
 impl<'f> AssignCompiledValue<'f> {
     /// After evaluation of `(x, y[z]) = ...`, variables `x`, `y` and `z` as definitely assigned.
@@ -57,6 +56,17 @@ impl<'f> AssignCompiledValue<'f> {
     }
 }
 
+impl<'f> AssignCompiledValue<'f> {
+    fn may_touch_local(&self, local: LocalSlotId) -> bool {
+        match self {
+            AssignCompiledValue::Dot(..) | AssignCompiledValue::Index(..) => true,
+            AssignCompiledValue::Tuple(xs) => xs.iter().any(|x| x.may_touch_local(local)),
+            AssignCompiledValue::Local(slot) => *slot == local,
+            AssignCompiledValue::LocalCaptured(..) | AssignCompiledValue::Module(..) => false,
+        }
+    }
+}
+
 impl<'f> IrSpanned<'f, AssignCompiledValue<'f>> {
     pub(crate) fn write_bc(&self, value: BcSlotIn, bc: &mut BcWriter<'f>) {
         let span = self.span;
@@ -73,32 +83,36 @@ impl<'f> IrSpanned<'f, AssignCompiledValue<'f>> {
                 });
             }
             AssignCompiledValue::Tuple(ref xs) => {
-                // All assignments are to local variables, e. g.
-                // ```
-                // (x, y, z) = ...
-                // ```
-                // so we can avoid using intermediate register.
-                let all_local = xs
-                    .try_map(|x| {
-                        x.as_local_non_captured()
-                            .map(|l| l.to_bc_slot().to_out())
-                            .ok_or(())
-                    })
-                    .ok();
-                if let Some(all_local) = all_local {
-                    let args = bc.heap.alloc_any_array_value(&all_local);
-                    bc.write_instr::<InstrUnpack>(span, (value, args));
-                } else {
-                    bc.alloc_slots(xs.len() as u32, |slots, bc| {
-                        let args: Vec<BcSlotOut> = slots.iter().map(|s| s.to_out()).collect();
-                        let args = bc.heap.alloc_any_array_value(&args);
-                        bc.write_instr::<InstrUnpack>(span, (value, args));
-
-                        for (x, slot) in xs.iter().zip(slots.iter()) {
-                            x.write_bc(slot.to_in(), bc);
-                        }
+                let mut direct: Vec<Option<LocalSlotId>> = Vec::with_capacity(xs.len());
+                for (i, x) in xs.iter().enumerate() {
+                    let local = x.as_local_non_captured().filter(|local| {
+                        xs[..i]
+                            .iter()
+                            .zip(&direct)
+                            .all(|(earlier, d)| d.is_some() || !earlier.may_touch_local(*local))
                     });
+                    direct.push(local);
                 }
+                let temps = direct.iter().filter(|d| d.is_none()).count() as u32;
+                bc.alloc_slots(temps, |slots, bc| {
+                    let mut temp = slots.iter();
+                    let args: Vec<BcSlotOut> = direct
+                        .iter()
+                        .map(|d| match d {
+                            Some(local) => local.to_bc_slot().to_out(),
+                            None => temp.next().unwrap().to_out(),
+                        })
+                        .collect();
+                    let args = bc.heap.alloc_any_array_value(&args);
+                    bc.write_instr::<InstrUnpack>(span, (value, args));
+
+                    let mut temp = slots.iter();
+                    for (x, d) in xs.iter().zip(&direct) {
+                        if d.is_none() {
+                            x.write_bc(temp.next().unwrap().to_in(), bc);
+                        }
+                    }
+                });
             }
             AssignCompiledValue::Local(slot) => {
                 bc.write_mov(span, value, slot.to_bc_slot().to_out());

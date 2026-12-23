@@ -12,12 +12,11 @@ def test(x):
 
 Max stack size: 2
 Instructions:
-        # instrs.star.bzl:2:3-16
-    0: Unpack &x AnyArray([BcSlotOut(BcSlot(4)), BcSlotOut(BcSlot(5))])
-   24: Mov &4 ->&a
-   40: Unpack &5 AnyArray([BcSlotOut(BcSlot(2)), BcSlotOut(BcSlot(3))])
-        # instrs.star.bzl:3:3-19
-   64: Add &a &b ->&5
-   80: Add &5 &c ->&4
-   96: Return &4
-  104: End
+       # instrs.star.bzl:2:3-16
+   0: Unpack &x AnyArray([BcSlotOut(BcSlot(1)), BcSlotOut(BcSlot(4))])
+  24: Unpack &4 AnyArray([BcSlotOut(BcSlot(2)), BcSlotOut(BcSlot(3))])
+       # instrs.star.bzl:3:3-19
+  48: Add &a &b ->&5
+  64: Add &5 &c ->&4
+  80: Return &4
+  88: End

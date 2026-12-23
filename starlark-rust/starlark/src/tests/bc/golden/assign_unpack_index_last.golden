@@ -10,13 +10,12 @@ def test(x, y):
 
 # Bytecode:
 
-Max stack size: 3
+Max stack size: 2
 Instructions:
        # instrs.star.bzl:2:3-14
-   0: Unpack &x AnyArray([BcSlotOut(BcSlot(3)), BcSlotOut(BcSlot(4))])
-  24: Mov &3 ->&a
-  40: Const 0 ->&5
-  64: SetArrayIndex &4 &y &5
+   0: Unpack &x AnyArray([BcSlotOut(BcSlot(2)), BcSlotOut(BcSlot(3))])
+  24: Const 0 ->&4
+  48: SetArrayIndex &3 &y &4
        # instrs.star.bzl:3:3-11
-  80: Return &a
-  88: End
+  64: Return &a
+  72: End

@@ -233,3 +233,15 @@ analysis_label_test = bxl_main(
     impl = _impl_analysis_label_test,
     cli_args = {},
 )
+
+def _impl_deps_filter(ctx):
+    query = "deps(//:test, 1, all_outputs(first_order_deps()))"
+    result = ctx.aquery().deps("//:test", 1, "all_outputs(first_order_deps())")
+    _assert_eq(result, ctx.aquery().eval(query))
+    _assert_eq(len(result), 3)
+    _assert_eq(len(ctx.aquery().deps("//:test", 1)), 4)
+
+deps_filter = bxl_main(
+    impl = _impl_deps_filter,
+    cli_args = {},
+)

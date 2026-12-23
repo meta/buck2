@@ -30,7 +30,6 @@ use buck2_query::query::syntax::simple::eval::set::TargetSet;
 use buck2_query::query::syntax::simple::eval::values::QueryValue;
 use buck2_query::query::syntax::simple::eval::values::QueryValueDepth;
 use buck2_query::query::syntax::simple::functions::DefaultQueryFunctions;
-use buck2_query::query::syntax::simple::functions::DefaultQueryFunctionsModule;
 use buck2_query::query::syntax::simple::functions::helpers::CapturedExpr;
 use buck2_util::future::try_join_all;
 use dice::DiceComputations;
@@ -41,6 +40,7 @@ use itertools::Either;
 
 use crate::aquery::environment::AqueryDelegate;
 use crate::aquery::environment::AqueryEnvironment;
+use crate::aquery::functions;
 use crate::aquery::functions::AqueryFunctions;
 use crate::dice::DiceQueryData;
 use crate::dice::DiceQueryDelegate;
@@ -110,7 +110,7 @@ impl BxlAqueryFunctions for BxlAqueryFunctionsImpl {
                 Ok(aquery_functions()
                     .allpaths(
                         &self.aquery_env(&self.aquery_delegate(dice).await?).await?,
-                        &DefaultQueryFunctionsModule::new(),
+                        &functions::aquery_functions(),
                         from,
                         to,
                         captured_expr,
@@ -133,7 +133,7 @@ impl BxlAqueryFunctions for BxlAqueryFunctionsImpl {
                 Ok(aquery_functions()
                     .somepath(
                         &self.aquery_env(&self.aquery_delegate(dice).await?).await?,
-                        &DefaultQueryFunctionsModule::new(),
+                        &functions::aquery_functions(),
                         from,
                         to,
                         captured_expr,
@@ -157,7 +157,7 @@ impl BxlAqueryFunctions for BxlAqueryFunctionsImpl {
                     aquery_functions()
                         .deps(
                             &self.aquery_env(&self.aquery_delegate(dice).await?).await?,
-                            &DefaultQueryFunctionsModule::new(),
+                            &functions::aquery_functions(),
                             targets,
                             depth,
                             captured_expr,
@@ -182,7 +182,7 @@ impl BxlAqueryFunctions for BxlAqueryFunctionsImpl {
                     aquery_functions()
                         .rdeps(
                             &self.aquery_env(&self.aquery_delegate(dice).await?).await?,
-                            &DefaultQueryFunctionsModule::new(),
+                            &functions::aquery_functions(),
                             universe,
                             targets,
                             depth,

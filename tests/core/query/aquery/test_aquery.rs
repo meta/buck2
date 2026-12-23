@@ -195,6 +195,12 @@ async fn test_bxl_aquery_deps(buck: &Buck) -> anyhow::Result<()> {
 }
 
 #[buck_test]
+async fn test_bxl_aquery_deps_filter(buck: &Buck) -> anyhow::Result<()> {
+    buck.bxl(&["//:aquery.bxl:deps_filter"]).await?;
+    Ok(())
+}
+
+#[buck_test]
 async fn test_bxl_aquery_eval(buck: &Buck) -> anyhow::Result<()> {
     let stdout = buck.bxl(&["//:aquery.bxl:eval"]).await?.stdout;
 

@@ -25,11 +25,11 @@ mod classpath;
 mod common;
 mod config;
 mod configurations;
-pub mod deferred_materializer;
 mod dep_files;
 mod execution_platform_resolution;
 mod file_package;
 mod includes;
+pub mod materializer;
 pub mod output;
 mod package_values;
 mod perf;
@@ -97,7 +97,7 @@ impl AuditCommandExt for AuditCommand {
             AuditCommand::ExecutionPlatformResolution(cmd) => cmd,
             AuditCommand::Starlark(cmd) => cmd,
             AuditCommand::DepFiles(cmd) => cmd,
-            AuditCommand::DeferredMaterializer(cmd) => cmd,
+            AuditCommand::Materializer(cmd) => cmd,
             AuditCommand::Visibility(cmd) => cmd,
             AuditCommand::Output(cmd) => cmd,
             AuditCommand::Parse(cmd) => cmd,

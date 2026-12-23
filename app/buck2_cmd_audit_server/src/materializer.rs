@@ -12,8 +12,8 @@ use std::io::Write;
 
 use async_trait::async_trait;
 use buck2_cli_proto::ClientContext;
-use buck2_cmd_audit_client::deferred_materializer::DeferredMaterializerCommand;
-use buck2_cmd_audit_client::deferred_materializer::DeferredMaterializerSubcommand;
+use buck2_cmd_audit_client::materializer::MaterializerCommand;
+use buck2_cmd_audit_client::materializer::MaterializerSubcommand;
 use buck2_error::BuckErrorContext;
 use buck2_execute::materialize::materializer::MaterializerIterItem;
 use buck2_server_ctx::ctx::ServerCommandContextTrait;
@@ -23,7 +23,7 @@ use futures::stream::StreamExt;
 use crate::ServerAuditSubcommand;
 
 #[async_trait]
-impl ServerAuditSubcommand for DeferredMaterializerCommand {
+impl ServerAuditSubcommand for MaterializerCommand {
     async fn server_execute(
         &self,
         server_ctx: &dyn ServerCommandContextTrait,
@@ -32,29 +32,24 @@ impl ServerAuditSubcommand for DeferredMaterializerCommand {
     ) -> buck2_error::Result<()> {
         let mut stdout = stdout.as_writer();
 
-        let deferred_materializer = server_ctx.materializer();
+        let materializer = server_ctx.materializer();
 
         match self.subcommand {
-            DeferredMaterializerSubcommand::List => {
-                let mut stream = deferred_materializer
+            MaterializerSubcommand::List => {
+                let mut stream = materializer
                     .iterate()
                     .buck_error_context("Failed to start iterating")?;
 
                 while let Some(MaterializerIterItem {
                     artifact_path,
                     artifact_display,
-                    deps,
                 }) = stream.next().await
                 {
                     writeln!(stdout, "{artifact_path}\t{artifact_display}")?;
-                    writeln!(stdout, "  deps: {}", deps.len())?;
-                    for (dep_path, dep_kind) in deps {
-                        writeln!(stdout, "    {dep_path} {dep_kind}")?;
-                    }
                 }
             }
-            DeferredMaterializerSubcommand::Fsck => {
-                let mut stream = deferred_materializer
+            MaterializerSubcommand::Fsck => {
+                let mut stream = materializer
                     .fsck()
                     .buck_error_context("Failed to start iterating")?;
 
@@ -68,16 +63,16 @@ impl ServerAuditSubcommand for DeferredMaterializerCommand {
                 let mut stderr = server_ctx.stderr()?;
                 writeln!(&mut stderr, "total errors: {n}")?;
             }
-            DeferredMaterializerSubcommand::TestIter { count } => {
-                let text = deferred_materializer
+            MaterializerSubcommand::TestIter { count } => {
+                let text = materializer
                     .test_iter(count)
                     .await
                     .buck_error_context("Failed to test_iter")?;
 
                 write!(stdout, "{text}")?;
             }
-            DeferredMaterializerSubcommand::FlushAccessTimes => {
-                let text = deferred_materializer
+            MaterializerSubcommand::FlushAccessTimes => {
+                let text = materializer
                     .flush_all_access_times()
                     .await
                     .buck_error_context("Failed to flush all access times")?;

@@ -411,7 +411,7 @@ async fn prepare_persisted_dep_file_input_after_clean(
         "{kinds:?}"
     );
 
-    let entries = buck.audit(&["deferred-materializer", "list"]).await?.stdout;
+    let entries = buck.audit(&["materializer", "list"]).await?.stdout;
     fn path_of(entry: &str) -> &str {
         entry.split_once('\t').map_or(entry, |(path, _)| path)
     }

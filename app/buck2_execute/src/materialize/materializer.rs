@@ -736,7 +736,6 @@ pub trait MaterializerEntry: Send + Sync + std::fmt::Display {}
 pub struct MaterializerIterItem {
     pub artifact_path: ProjectRelativePathBuf,
     pub artifact_display: Box<dyn MaterializerEntry>,
-    pub deps: Vec<(ProjectRelativePathBuf, &'static str)>,
 }
 
 #[derive(Debug, Clone)]

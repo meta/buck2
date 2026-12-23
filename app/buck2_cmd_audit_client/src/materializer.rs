@@ -16,12 +16,13 @@ use crate::AuditSubcommand;
 
 #[derive(Debug, clap::Parser, serde::Serialize, serde::Deserialize)]
 #[clap(
-    name = "deferred-materializer",
-    about = "Access and interact with the deferred materializer"
+    name = "materializer",
+    alias = "deferred-materializer",
+    about = "Inspect and interact with the materializer"
 )]
-pub struct DeferredMaterializerCommand {
+pub struct MaterializerCommand {
     #[clap(subcommand)]
-    pub subcommand: DeferredMaterializerSubcommand,
+    pub subcommand: MaterializerSubcommand,
 
     /// Command doesn't need these flags, but they are used in mode files, so we need to keep them.
     #[clap(flatten)]
@@ -32,7 +33,7 @@ pub struct DeferredMaterializerCommand {
 }
 
 #[derive(Debug, clap::Subcommand, serde::Serialize, serde::Deserialize)]
-pub enum DeferredMaterializerSubcommand {
+pub enum MaterializerSubcommand {
     List,
     Fsck,
     TestIter {
@@ -43,7 +44,7 @@ pub enum DeferredMaterializerSubcommand {
 }
 
 #[async_trait]
-impl AuditSubcommand for DeferredMaterializerCommand {
+impl AuditSubcommand for MaterializerCommand {
     fn common_opts(&self) -> &CommonCommandOptions {
         &self.common_opts
     }

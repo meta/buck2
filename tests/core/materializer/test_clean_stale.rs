@@ -101,7 +101,7 @@ async fn test_artifact_access_time(buck: &Buck) -> anyhow::Result<()> {
     // `tracked`; both carry the access time the same way.
     async fn audit_materialized(buck: &Buck) -> anyhow::Result<Vec<String>> {
         Ok(buck
-            .audit(&["deferred-materializer", "list"])
+            .audit(&["materializer", "list"])
             .await?
             .stdout
             .trim()

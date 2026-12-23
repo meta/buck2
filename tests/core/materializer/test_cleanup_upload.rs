@@ -44,7 +44,7 @@ async fn unmaterialize_payload(buck: &Buck, payload: &Path) -> anyhow::Result<()
     );
     assert_eq!(stats["unmaterialized_only_artifact_count"], 1, "{stats}");
     assert!(!payload.exists());
-    let audit = buck.audit(&["deferred-materializer", "list"]).await?.stdout;
+    let audit = buck.audit(&["materializer", "list"]).await?.stdout;
     assert!(!audit.contains("/payload.txt"), "{audit}");
     Ok(())
 }
@@ -62,7 +62,7 @@ async fn local_consumer_after_cleanup(buck: &Buck, cleanup: bool) -> anyhow::Res
         "{commands:?}"
     );
 
-    let audit = buck.audit(&["deferred-materializer", "list"]).await?.stdout;
+    let audit = buck.audit(&["materializer", "list"]).await?.stdout;
     let paths: Vec<PathBuf> = audit
         .lines()
         .filter_map(|line| line.split_once('\t'))

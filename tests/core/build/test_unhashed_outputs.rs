@@ -79,7 +79,7 @@ async fn test_materializer_managed_unhashed_output(buck: &Buck) -> anyhow::Resul
     );
     assert!(p.is_symlink());
 
-    let materializer_state = buck.audit(&["deferred-materializer", "list"]).await?;
+    let materializer_state = buck.audit(&["materializer", "list"]).await?;
     assert!(
         materializer_state
             .stdout
@@ -93,7 +93,7 @@ async fn test_materializer_managed_unhashed_output(buck: &Buck) -> anyhow::Resul
         .await?;
     assert!(p.is_symlink());
     assert!(p.is_file());
-    let materializer_state = buck.audit(&["deferred-materializer", "list"]).await?;
+    let materializer_state = buck.audit(&["materializer", "list"]).await?;
     assert!(
         materializer_state
             .stdout

@@ -159,7 +159,7 @@ async fn incremental_lines(buck: &Buck) -> anyhow::Result<usize> {
 
 /// The paths the materializer has a record of.
 async fn materializer_paths(buck: &Buck) -> anyhow::Result<Vec<String>> {
-    let list = buck.audit(&["deferred-materializer", "list"]).await?;
+    let list = buck.audit(&["materializer", "list"]).await?;
     Ok(list
         .stdout
         .lines()

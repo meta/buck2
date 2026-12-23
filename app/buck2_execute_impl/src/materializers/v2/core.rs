@@ -993,7 +993,6 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
                         last_access_time: tracked.last_access_time,
                         size: tracked.size(),
                     }),
-                    deps: Vec::new(),
                 })
                 .collect();
             let _ignored = reply.send(items);

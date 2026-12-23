@@ -28,11 +28,11 @@ use crate::analysis_queries::AuditAnalysisQueriesCommand;
 use crate::cell::AuditCellCommand;
 use crate::config::AuditConfigCommand;
 use crate::configurations::AuditConfigurationsCommand;
-use crate::deferred_materializer::DeferredMaterializerCommand;
 use crate::dep_files::AuditDepFilesCommand;
 use crate::execution_platform_resolution::AuditExecutionPlatformResolutionCommand;
 use crate::file_package::AuditFilePackageCommand;
 use crate::includes::AuditIncludesCommand;
+use crate::materializer::MaterializerCommand;
 use crate::output::command::AuditOutputCommand;
 use crate::output::parse::AuditParseCommand;
 use crate::package_values::PackageValuesCommand;
@@ -49,11 +49,11 @@ pub mod cell;
 pub mod classpath;
 pub mod config;
 pub mod configurations;
-pub mod deferred_materializer;
 pub mod dep_files;
 pub mod execution_platform_resolution;
 pub mod file_package;
 pub mod includes;
+pub mod materializer;
 pub mod output;
 pub mod package_values;
 pub mod perf;
@@ -82,7 +82,7 @@ pub enum AuditCommand {
     #[clap(subcommand)]
     Starlark(StarlarkCommand),
     DepFiles(AuditDepFilesCommand),
-    DeferredMaterializer(DeferredMaterializerCommand),
+    Materializer(MaterializerCommand),
     Output(AuditOutputCommand),
     Parse(AuditParseCommand),
     PackageValues(PackageValuesCommand),
@@ -120,7 +120,7 @@ impl AuditCommand {
             AuditCommand::ExecutionPlatformResolution(cmd) => cmd,
             AuditCommand::Starlark(cmd) => cmd,
             AuditCommand::DepFiles(cmd) => cmd,
-            AuditCommand::DeferredMaterializer(cmd) => cmd,
+            AuditCommand::Materializer(cmd) => cmd,
             AuditCommand::Visibility(cmd) => cmd,
             AuditCommand::Output(cmd) => cmd,
             AuditCommand::Parse(cmd) => cmd,

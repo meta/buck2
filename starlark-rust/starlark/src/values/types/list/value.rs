@@ -374,6 +374,12 @@ impl<'v> ListData<'v> {
         self.content.get().len()
     }
 
+    /// How many items the list holds without growing.
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.content.get().capacity()
+    }
+
     /// The items as they are now, as a slice that does not keep the list from changing.
     ///
     /// # Safety

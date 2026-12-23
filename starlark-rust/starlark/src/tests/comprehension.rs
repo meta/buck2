@@ -24,6 +24,7 @@ use crate::eval::Evaluator;
 use crate::syntax::AstModule;
 use crate::syntax::Dialect;
 use crate::values::dict::DictRef;
+use crate::values::types::list::value::ListData;
 
 // comprehensions should work whether they are at the root, or under a def
 // but these are actually quite different locations semantically, so test both
@@ -240,6 +241,58 @@ fn test_dict_one_for_large_range_grows_on_demand() {
     assert_eq!(1024, dict_compr_room_with_key("range(1024)", "1"));
     // With one distinct key, the map needs only its first allocation.
     assert_eq!(4, dict_compr_room_with_key("range(1025)", "1"));
+}
+
+/// The room of the list a comprehension over `xs` makes, which is `over`.
+fn list_compr_room_of(over: &str, compr: &str) -> usize {
+    Module::with_temp_heap(|module| {
+        let mut eval = Evaluator::new(&module);
+        let program = format!("xs = {over}\n{compr}");
+        let ast = AstModule::parse("a.star", program, &Dialect::AllOptionsInternal).unwrap();
+        let list = eval
+            .eval_module(ast, &Globals::extended_internal())
+            .unwrap();
+        ListData::from_value_mut(list).unwrap().capacity()
+    })
+}
+
+/// One `for` and no `if`: the list is made with room for what is iterated over.
+#[test]
+fn test_list_one_for() {
+    check_comp(&["xs = [1, 2, 3]", "[x * x for x in xs] == [1, 4, 9]"]);
+    check_comp(&["xs = []", "[x for x in xs] == []"]);
+    check_comp(&["[c for c in 'abc'.elems()] == ['a', 'b', 'c']"]);
+    check_comp(&[
+        "xs = [x for x in range(5)]",
+        "xs.append(5)",
+        "xs == [0, 1, 2, 3, 4, 5]",
+    ]);
+    assert::fail(
+        "xs = [1, 2]\n[xs.append(x) for x in xs]",
+        "mutates an iterable",
+    );
+
+    for (room, over) in [
+        (3, "[1, 2, 3]"),
+        (5, "(1, 2, 3, 4, 5)"),
+        (2, "{1: 2, 3: 4}"),
+        (3, "set([1, 2, 3])"),
+        (100, "range(100)"),
+        (0, "[]"),
+        // No count to go by: the list grows as it is filled.
+        (4, "'abc'.elems()"),
+        // A long range gets no room up front.
+        (1024, "range(1024)"),
+        (2048, "range(1025)"),
+    ] {
+        assert_eq!(room, list_compr_room_of(over, "[x for x in xs]"), "{over}");
+    }
+    // With an `if` or a second `for` the list grows as it is filled.
+    assert_eq!(4, list_compr_room_of("[1, 2, 3]", "[x for x in xs if x]"));
+    assert_eq!(
+        4,
+        list_compr_room_of("[[1], [2], [3]]", "[x for y in xs for x in y]")
+    );
 }
 
 #[test]

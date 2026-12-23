@@ -86,6 +86,7 @@ pub(crate) enum BcOpcode {
     IsInstance,
     TupleNPop,
     ListNew,
+    ListNewSized,
     ListNPop,
     ListOfConsts,
     DictNew,

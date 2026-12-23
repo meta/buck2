@@ -66,6 +66,7 @@ Opcode,Count,Count / Total
 "TypeIs",0,"0.000"
 "IsInstance",0,"0.000"
 "TupleNPop",0,"0.000"
+"ListNewSized",0,"0.000"
 "ListNPop",0,"0.000"
 "DictNew",0,"0.000"
 "DictNewSized",0,"0.000"

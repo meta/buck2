@@ -29,6 +29,7 @@ use crate::eval::bc::instr_impl::InstrComprListAppend;
 use crate::eval::bc::instr_impl::InstrDictNew;
 use crate::eval::bc::instr_impl::InstrDictNewSized;
 use crate::eval::bc::instr_impl::InstrListNew;
+use crate::eval::bc::instr_impl::InstrListNewSized;
 use crate::eval::bc::stack_ptr::BcSlotOut;
 use crate::eval::bc::writer::BcWriter;
 use crate::eval::compiler::compr::ClauseCompiled;
@@ -77,16 +78,31 @@ impl<'f> ComprCompiled<'f> {
         bc.alloc_slot(|temp, bc| {
             match self {
                 ComprCompiled::List(expr, clauses) => {
-                    bc.write_instr::<InstrListNew>(span, temp.to_out());
-                    let (first, rem) = clauses.split_last();
-                    first.write_bc(bc, rem, |bc| {
+                    let append = |bc: &mut BcWriter<'f>| {
                         expr.write_bc_cb(bc, |expr_slot, bc| {
                             bc.write_instr::<InstrComprListAppend>(
                                 expr.span,
                                 (temp.to_in(), expr_slot),
                             )
                         });
-                    });
+                    };
+                    let (first, rem) = clauses.split_last();
+                    if rem.is_empty() && first.ifs.is_empty() {
+                        // One item per item iterated over.
+                        write_for_with_over(
+                            &first.over,
+                            &first.var,
+                            first.over.span,
+                            bc,
+                            |over, bc| {
+                                bc.write_instr::<InstrListNewSized>(span, (over, temp.to_out()))
+                            },
+                            append,
+                        );
+                    } else {
+                        bc.write_instr::<InstrListNew>(span, temp.to_out());
+                        first.write_bc(bc, rem, append);
+                    }
                 }
                 ComprCompiled::Dict(k_v, clauses) => {
                     let (k, v) = &**k_v;

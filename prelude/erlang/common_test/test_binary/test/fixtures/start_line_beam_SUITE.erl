@@ -7,7 +7,7 @@
 
 %% @format
 -module(start_line_beam_SUITE).
-
+% elp:ignore WA003 (better_assertions) - Open Source
 -include_lib("stdlib/include/assert.hrl").
 
 -define(CHECK, done).

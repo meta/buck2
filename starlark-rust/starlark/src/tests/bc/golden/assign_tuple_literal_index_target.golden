@@ -1,0 +1,22 @@
+# @generated
+# To regenerate, run:
+# ```
+# STARLARK_RUST_REGENERATE_GOLDEN_TESTS=1 cargo test -p starlark --lib
+# ```
+
+def test(x, y, b):
+  y[b], b = x, x
+  return b
+
+# Bytecode:
+
+Max stack size: 2
+Instructions:
+       # instrs.star.bzl:2:3-17
+   0: Mov &x ->&3
+  16: Mov &x ->&4
+  32: SetArrayIndex &3 &y &b
+  48: Mov &4 ->&b
+       # instrs.star.bzl:3:3-11
+  64: Return &b
+  72: End

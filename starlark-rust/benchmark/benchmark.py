@@ -209,4 +209,21 @@ def benchmark_for_dict_items():
     return y
 
 
+def benchmark_assign_tuple_literal_swap():
+    a = 1
+    b = 2
+    for _x in range(REPEAT_100M):
+        a, b = b, a
+    return a + b
+
+
+def benchmark_assign_tuple_literal_calls():
+    xs = [1]
+    a = 0
+    b = 0
+    for _x in range(REPEAT_100M):
+        a, b = len(xs), len(xs)
+    return a + b
+
+
 print(benchmark_call_def_1name())

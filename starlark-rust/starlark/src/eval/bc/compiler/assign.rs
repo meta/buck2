@@ -57,7 +57,7 @@ impl<'f> AssignCompiledValue<'f> {
 }
 
 impl<'f> AssignCompiledValue<'f> {
-    fn may_touch_local(&self, local: LocalSlotId) -> bool {
+    pub(crate) fn may_touch_local(&self, local: LocalSlotId) -> bool {
         match self {
             AssignCompiledValue::Dot(..) | AssignCompiledValue::Index(..) => true,
             AssignCompiledValue::Tuple(xs) => xs.iter().any(|x| x.may_touch_local(local)),

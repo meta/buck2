@@ -64,3 +64,43 @@ fn test_assign_unpack_same_local_twice() {
         "def test(x):\n  (a, b), a = x\n  return a + b",
     );
 }
+
+#[test]
+fn test_assign_tuple_literal_swap() {
+    bc_golden_test(
+        "assign_tuple_literal_swap",
+        "def test(a, b):\n  a, b = b, a\n  return a",
+    );
+}
+
+#[test]
+fn test_assign_tuple_literal_calls() {
+    bc_golden_test(
+        "assign_tuple_literal_calls",
+        "def test(x):\n  a, b = noop(x), noop(x)\n  return a + b",
+    );
+}
+
+#[test]
+fn test_assign_tuple_literal_index_target() {
+    bc_golden_test(
+        "assign_tuple_literal_index_target",
+        "def test(x, y, b):\n  y[b], b = x, x\n  return b",
+    );
+}
+
+#[test]
+fn test_assign_tuple_literal_same_local_twice() {
+    bc_golden_test(
+        "assign_tuple_literal_same_local_twice",
+        "def test(x, y):\n  a, a = x, y\n  return a",
+    );
+}
+
+#[test]
+fn test_assign_tuple_literal_length_mismatch() {
+    bc_golden_test(
+        "assign_tuple_literal_length_mismatch",
+        "def test(x, y):\n  a, b = x, y, x\n  return a",
+    );
+}

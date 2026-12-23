@@ -148,3 +148,69 @@ f([(1, (2, 3)), [4, [5, 6]]]) == [[1, 2, 3], [4, 5, 6]]
         "Unpacked 3 values but expected 2",
     );
 }
+
+#[test]
+fn test_assign_tuple_literal() {
+    assert::is_true(
+        r#"
+def f(a, b):
+    a, b = b, a
+    return [a, b]
+f(1, 2) == [2, 1]
+"#,
+    );
+    assert::is_true(
+        r#"
+def f(a, b, c):
+    a, b, c = b, c, a
+    return [a, b, c]
+f(1, 2, 3) == [2, 3, 1]
+"#,
+    );
+    assert::is_true(
+        r#"
+def f(a, b):
+    a, b = a + b, a - b
+    return [a, b]
+f(5, 3) == [8, 2]
+"#,
+    );
+    assert::is_true(
+        r#"
+def f(x, y):
+    a, a = x, y
+    return a
+f(1, 2) == 2
+"#,
+    );
+    assert::is_true(
+        r#"
+def f(b):
+    y = [0, 0]
+    y[b], b = 7, 1
+    return [y, b]
+f(0) == [[7, 0], 1]
+"#,
+    );
+    assert::is_true(
+        r#"
+def f(b):
+    y = [0, 0]
+    b, y[b] = 1, 7
+    return [y, b]
+f(0) == [[0, 7], 1]
+"#,
+    );
+    assert::is_true(
+        r#"
+def f(x):
+    (a, b), c = (x, x + 1), x + 2
+    return [a, b, c]
+f(1) == [1, 2, 3]
+"#,
+    );
+    assert::fail(
+        "def f(x):\n    a, b = x, x, x\nf(1)",
+        "Unpacked 3 values but expected 2",
+    );
+}

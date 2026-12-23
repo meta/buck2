@@ -239,6 +239,34 @@ impl<'f> IrSpanned<'f, StmtCompiled<'f>> {
                     // Write expression directly to local slot.
                     rhs.write_bc(local.to_bc_slot().to_out(), bc);
                     check_type(ty, local.to_bc_slot().to_in(), bc);
+                } else if let (
+                    None,
+                    AssignCompiledValue::Tuple(targets),
+                    ExprCompiled::Tuple(values),
+                ) = (ty, &lhs.node, &rhs.node)
+                    && targets.len() == values.len()
+                    && let Some((last_target, earlier_targets)) = targets.split_last()
+                    && let Some((last_value, earlier_values)) = values.split_last()
+                {
+                    let last_local = last_target
+                        .as_local_non_captured()
+                        .filter(|local| !earlier_targets.iter().any(|t| t.may_touch_local(*local)));
+                    let through_slots = match last_local {
+                        Some(_) => earlier_values,
+                        None => values.as_slice(),
+                    };
+                    bc.alloc_slots_for_exprs(
+                        through_slots,
+                        |slot, value, bc| value.write_bc(slot.to_out(), bc),
+                        |slots, bc| {
+                            if let Some(local) = last_local {
+                                last_value.write_bc(local.to_bc_slot().to_out(), bc);
+                            }
+                            for (target, slot) in targets.iter().zip(slots.iter()) {
+                                target.write_bc(slot, bc);
+                            }
+                        },
+                    );
                 } else {
                     rhs.write_bc_cb(bc, |slot, bc| {
                         check_type(ty, slot, bc);

@@ -181,16 +181,6 @@ pub trait BxlAqueryFunctions: Send {
         depth: QueryValueDepth,
         captured_expr: Option<&CapturedExpr>,
     ) -> buck2_error::Result<TargetSet<ActionQueryNode>>;
-    async fn testsof(
-        &self,
-        dice: &mut DiceComputations<'_>,
-        targets: &TargetSet<ActionQueryNode>,
-    ) -> buck2_error::Result<TargetSet<ActionQueryNode>>;
-    async fn owner(
-        &self,
-        dice: &mut DiceComputations<'_>,
-        file_set: &FileSet,
-    ) -> buck2_error::Result<TargetSet<ActionQueryNode>>;
     async fn get_target_set(
         &self,
         dice: &mut DiceComputations<'_>,

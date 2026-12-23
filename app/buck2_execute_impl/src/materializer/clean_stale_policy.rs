@@ -53,9 +53,9 @@ use dupe::Dupe;
 use jiff::SignedDuration;
 use jiff::Timestamp;
 
-use crate::materializers::v2::core::MaterializerSizeStats;
-use crate::materializers::v2::entry::ArtifactClassification;
-use crate::materializers::v2::io_handler::IoHandler;
+use crate::materializer::core::MaterializerSizeStats;
+use crate::materializer::entry::ArtifactClassification;
+use crate::materializer::io_handler::IoHandler;
 
 pub const DEFAULT_CLEAN_STALE_TTL_DAYS: u64 = 7;
 
@@ -1735,26 +1735,26 @@ mod tests {
     use buck2_fs::symlink::symlink_inferring_kind;
     use jiff::Timestamp;
 
-    use crate::materializers::v2::clean_stale_policy::AdaptiveLowDiskParams;
-    use crate::materializers::v2::clean_stale_policy::AdaptiveRounds;
-    use crate::materializers::v2::clean_stale_policy::CleanDiskSpace;
-    use crate::materializers::v2::clean_stale_policy::CleanFailure;
-    use crate::materializers::v2::clean_stale_policy::CleanFailurePhase;
-    use crate::materializers::v2::clean_stale_policy::CleanResult;
-    use crate::materializers::v2::clean_stale_policy::CleanStaleStatsExt;
-    use crate::materializers::v2::clean_stale_policy::DEFAULT_MAX_ADAPTIVE_ROUNDS;
-    use crate::materializers::v2::clean_stale_policy::FoundPath;
-    use crate::materializers::v2::clean_stale_policy::StaleOrigin;
-    use crate::materializers::v2::clean_stale_policy::TrackedState;
-    use crate::materializers::v2::clean_stale_policy::UnmaterializationEligibility;
-    use crate::materializers::v2::clean_stale_policy::UnmaterializationIneligibilityReason;
-    use crate::materializers::v2::clean_stale_policy::apply_adaptive_low_disk;
-    use crate::materializers::v2::clean_stale_policy::create_result;
-    use crate::materializers::v2::clean_stale_policy::duration_from_config_hours;
-    use crate::materializers::v2::clean_stale_policy::percentage_from_config;
-    use crate::materializers::v2::clean_stale_policy::record_used_disk_space;
-    use crate::materializers::v2::clean_stale_policy::unmaterialization_threshold_from_config;
-    use crate::materializers::v2::entry::ArtifactClassification;
+    use crate::materializer::clean_stale_policy::AdaptiveLowDiskParams;
+    use crate::materializer::clean_stale_policy::AdaptiveRounds;
+    use crate::materializer::clean_stale_policy::CleanDiskSpace;
+    use crate::materializer::clean_stale_policy::CleanFailure;
+    use crate::materializer::clean_stale_policy::CleanFailurePhase;
+    use crate::materializer::clean_stale_policy::CleanResult;
+    use crate::materializer::clean_stale_policy::CleanStaleStatsExt;
+    use crate::materializer::clean_stale_policy::DEFAULT_MAX_ADAPTIVE_ROUNDS;
+    use crate::materializer::clean_stale_policy::FoundPath;
+    use crate::materializer::clean_stale_policy::StaleOrigin;
+    use crate::materializer::clean_stale_policy::TrackedState;
+    use crate::materializer::clean_stale_policy::UnmaterializationEligibility;
+    use crate::materializer::clean_stale_policy::UnmaterializationIneligibilityReason;
+    use crate::materializer::clean_stale_policy::apply_adaptive_low_disk;
+    use crate::materializer::clean_stale_policy::create_result;
+    use crate::materializer::clean_stale_policy::duration_from_config_hours;
+    use crate::materializer::clean_stale_policy::percentage_from_config;
+    use crate::materializer::clean_stale_policy::record_used_disk_space;
+    use crate::materializer::clean_stale_policy::unmaterialization_threshold_from_config;
+    use crate::materializer::entry::ArtifactClassification;
 
     #[test]
     fn test_used_disk_space_outcomes() {
@@ -2604,7 +2604,7 @@ mod tests {
     fn get_size_does_not_follow_symlinks() {
         use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 
-        use crate::materializers::v2::clean_stale_policy::get_size;
+        use crate::materializer::clean_stale_policy::get_size;
 
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("big"), vec![0u8; 4096]).unwrap();

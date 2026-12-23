@@ -58,13 +58,13 @@ use jiff::Timestamp;
 use tokio::time::sleep;
 use tokio::time::timeout;
 
-use crate::materializers::v2::clean_stale_policy::CleanStaleConfig;
-use crate::materializers::v2::config::AccessTimesUpdates;
-use crate::materializers::v2::config::MaterializerConfigs;
-use crate::materializers::v2::core::DiskStateMaterializer;
-use crate::materializers::v2::entry::ArtifactClassification;
-use crate::materializers::v2::io_stub::Op;
-use crate::materializers::v2::io_stub::StubIoHandler;
+use crate::materializer::clean_stale_policy::CleanStaleConfig;
+use crate::materializer::config::AccessTimesUpdates;
+use crate::materializer::config::MaterializerConfigs;
+use crate::materializer::core::DiskStateMaterializer;
+use crate::materializer::entry::ArtifactClassification;
+use crate::materializer::io_stub::Op;
+use crate::materializer::io_stub::StubIoHandler;
 use crate::sqlite::materializer_db::MaterializerStateSqliteDb;
 use crate::sqlite::materializer_db::testing_materializer_state_sqlite_db;
 
@@ -1447,10 +1447,10 @@ async fn test_clean_stale_dry_run_deletes_nothing() -> buck2_error::Result<()> {
 
 #[tokio::test]
 async fn test_an_active_root_stays_when_its_upload_fails() -> buck2_error::Result<()> {
-    use crate::materializers::v2::clean_stale_policy::DEFAULT_MAX_ADAPTIVE_ROUNDS;
-    use crate::materializers::v2::clean_stale_policy::LowDiskCleanConfig;
-    use crate::materializers::v2::clean_stale_policy::LowDiskCleanMode;
-    use crate::materializers::v2::clean_stale_policy::UnmaterializationUploadConfig;
+    use crate::materializer::clean_stale_policy::DEFAULT_MAX_ADAPTIVE_ROUNDS;
+    use crate::materializer::clean_stale_policy::LowDiskCleanConfig;
+    use crate::materializer::clean_stale_policy::LowDiskCleanMode;
+    use crate::materializer::clean_stale_policy::UnmaterializationUploadConfig;
 
     ignore_stack_overflow_checks_for_future(async {
         let temp = ProjectRootTemp::new()?;
@@ -1510,8 +1510,8 @@ async fn test_an_active_root_stays_when_its_upload_fails() -> buck2_error::Resul
 /// measurement must not rewrite the outcome and shortfall.
 #[tokio::test]
 async fn test_interrupted_second_round_skips_finish() -> buck2_error::Result<()> {
-    use crate::materializers::v2::clean_stale_policy::LowDiskCleanConfig;
-    use crate::materializers::v2::clean_stale_policy::LowDiskCleanMode;
+    use crate::materializer::clean_stale_policy::LowDiskCleanConfig;
+    use crate::materializer::clean_stale_policy::LowDiskCleanMode;
 
     ignore_stack_overflow_checks_for_future(async {
         let temp = ProjectRootTemp::new()?;

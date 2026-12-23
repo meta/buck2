@@ -56,9 +56,9 @@ use remote_execution::TCode;
 use remote_execution::TDigest;
 use tracing::instrument;
 
-use crate::materializers::v2::clean_stale_policy::CleanInvalidatedPathRequest;
-use crate::materializers::v2::symlink_targets::PlannedRoots;
-use crate::materializers::v2::tree_structure::MaterializeTreeStructure;
+use crate::materializer::clean_stale_policy::CleanInvalidatedPathRequest;
+use crate::materializer::symlink_targets::PlannedRoots;
+use crate::materializer::tree_structure::MaterializeTreeStructure;
 
 #[derive(Allocative)]
 pub struct DefaultIoHandler {

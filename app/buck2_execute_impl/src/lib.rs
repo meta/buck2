@@ -12,7 +12,7 @@
 #![feature(try_trait_v2)]
 
 pub mod executors;
-pub mod materializers;
+pub mod materializer;
 pub mod re;
 pub mod sqlite;
 mod storage_resource_exhausted;

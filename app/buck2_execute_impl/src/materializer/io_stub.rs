@@ -36,10 +36,10 @@ use parking_lot::Mutex;
 use tokio::time::Duration as TokioDuration;
 use tokio::time::sleep;
 
-use crate::materializers::v2::clean_stale_policy::CleanInvalidatedPathRequest;
-use crate::materializers::v2::io_handler::IoHandler;
-use crate::materializers::v2::io_handler::MaterializeEntryError;
-use crate::materializers::v2::symlink_targets::PlannedRoots;
+use crate::materializer::clean_stale_policy::CleanInvalidatedPathRequest;
+use crate::materializer::io_handler::IoHandler;
+use crate::materializer::io_handler::MaterializeEntryError;
+use crate::materializer::symlink_targets::PlannedRoots;
 
 #[derive(Debug, Eq, PartialEq, Allocative)]
 pub(crate) enum Op {

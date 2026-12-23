@@ -8,9 +8,11 @@
  * above-listed licenses.
  */
 
-//! The materializer implementation that tracks disk state only: its state is what is on disk,
-//! its synchronization is path leases, and content it does not hold locally comes from the CAS.
+//! The materializer tracks artifacts on disk and coordinates access to their paths in buck-out.
+//! Readers request specific contents. If those contents are missing, the materializer retrieves
+//! them from another tracked path, the blob store, or the CAS.
 
+pub mod artifact_type;
 pub(crate) mod children;
 pub(crate) mod clean_stale;
 pub mod clean_stale_policy;

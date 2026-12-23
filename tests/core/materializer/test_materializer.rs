@@ -135,7 +135,7 @@ async fn test_download_file_not_repeated_after_restart(buck: &Buck) -> anyhow::R
 
 #[buck_test(
     data_dir = "deferred_materializer_matching_artifact_optimization",
-    env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace")],
+    env = [("BUCK_LOG", "buck2_execute_impl::materializer=trace")],
 )]
 async fn test_sqlite_materializer_state_buckconfig_version_change(
     buck: &Buck,

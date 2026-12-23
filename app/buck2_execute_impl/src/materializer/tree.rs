@@ -57,12 +57,12 @@ use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use dupe::Dupe;
 use jiff::Timestamp;
 
-use crate::materializers::v2::children::Children;
-use crate::materializers::v2::entry::ArtifactClassification;
-use crate::materializers::v2::entry::ArtifactMetadata;
-use crate::materializers::v2::entry::DiskEntry;
-use crate::materializers::v2::symlink_targets::LinkTypes;
-use crate::materializers::v2::task::Task;
+use crate::materializer::children::Children;
+use crate::materializer::entry::ArtifactClassification;
+use crate::materializer::entry::ArtifactMetadata;
+use crate::materializer::entry::DiskEntry;
+use crate::materializer::symlink_targets::LinkTypes;
+use crate::materializer::task::Task;
 
 /// One tracked root. Its entry holds plain digests (`entry.rs`): the tree keeps nothing alive in
 /// the interner.
@@ -1619,8 +1619,8 @@ mod tests {
     use futures::FutureExt;
 
     use super::*;
-    use crate::materializers::v2::entry::artifact_metadata_matches_entry;
-    use crate::materializers::v2::symlink_targets::LinkType;
+    use crate::materializer::entry::artifact_metadata_matches_entry;
+    use crate::materializer::symlink_targets::LinkType;
 
     /// The reply handle in these tests is a label the test picks for the request.
     type Tree = DiskTree<u32>;

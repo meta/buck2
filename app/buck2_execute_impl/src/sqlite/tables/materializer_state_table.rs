@@ -44,15 +44,15 @@ use rusqlite::types::ToSqlOutput;
 use rusqlite::types::Value;
 use rusqlite::types::ValueRef;
 
-use crate::materializers::artifact_type::ARTIFACT_TYPE_DIRECTORY;
-use crate::materializers::artifact_type::ARTIFACT_TYPE_EXTERNAL_SYMLINK;
-use crate::materializers::artifact_type::ARTIFACT_TYPE_FILE;
-use crate::materializers::artifact_type::ARTIFACT_TYPE_SYMLINK;
-use crate::materializers::artifact_type::ArtifactType;
-use crate::materializers::v2::entry::ArtifactClassification;
-use crate::materializers::v2::entry::DiskEntry;
-use crate::materializers::v2::symlink_targets::LinkType;
-use crate::materializers::v2::symlink_targets::LinkTypes;
+use crate::materializer::artifact_type::ARTIFACT_TYPE_DIRECTORY;
+use crate::materializer::artifact_type::ARTIFACT_TYPE_EXTERNAL_SYMLINK;
+use crate::materializer::artifact_type::ARTIFACT_TYPE_FILE;
+use crate::materializer::artifact_type::ARTIFACT_TYPE_SYMLINK;
+use crate::materializer::artifact_type::ArtifactType;
+use crate::materializer::entry::ArtifactClassification;
+use crate::materializer::entry::DiskEntry;
+use crate::materializer::symlink_targets::LinkType;
+use crate::materializer::symlink_targets::LinkTypes;
 use crate::sqlite::materializer_db::MaterializerState;
 use crate::sqlite::materializer_db::MaterializerStateEntry;
 
@@ -756,7 +756,7 @@ mod tests {
     use dupe::Dupe;
 
     use super::*;
-    use crate::materializers::v2::entry::ArtifactMetadata;
+    use crate::materializer::entry::ArtifactMetadata;
 
     fn artifact_metadata_eq(a: &ArtifactMetadata, b: &ArtifactMetadata) -> bool {
         match (a, b) {

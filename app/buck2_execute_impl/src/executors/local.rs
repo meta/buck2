@@ -1957,7 +1957,7 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::*;
-    use crate::materializers::v2::core::DiskStateMaterializer;
+    use crate::materializer::core::DiskStateMaterializer;
 
     fn artifact_fs(project_fs: ProjectRoot) -> ArtifactFs {
         ArtifactFs::new(

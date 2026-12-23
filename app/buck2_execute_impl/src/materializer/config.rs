@@ -10,7 +10,7 @@
 
 use dupe::Dupe;
 
-use crate::materializers::v2::clean_stale_policy::CleanStaleConfig;
+use crate::materializer::clean_stale_policy::CleanStaleConfig;
 
 pub struct MaterializerConfigs {
     /// Whether final outputs that are not required get materialized at all.

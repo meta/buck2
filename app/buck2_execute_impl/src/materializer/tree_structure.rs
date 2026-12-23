@@ -26,8 +26,8 @@ use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::symlink;
 
-use crate::materializers::v2::symlink_targets::LinkType;
-use crate::materializers::v2::symlink_targets::PlannedRoots;
+use crate::materializer::symlink_targets::LinkType;
+use crate::materializer::symlink_targets::PlannedRoots;
 
 pub struct MaterializeTreeStructure {
     pub path: ProjectRelativePathBuf,
@@ -146,7 +146,7 @@ mod tests {
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 
     use super::*;
-    use crate::materializers::v2::entry::ArtifactMetadata;
+    use crate::materializer::entry::ArtifactMetadata;
 
     fn file(content: &str) -> ArtifactMetadata {
         DirectoryEntry::Leaf(ActionDirectoryMember::File(FileMetadata {

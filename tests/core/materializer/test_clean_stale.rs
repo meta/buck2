@@ -89,7 +89,7 @@ fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
     unimplemented!("permission bits are Unix-only")
 }
 
-#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace")])]
+#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializer=trace")])]
 async fn test_artifact_access_time(buck: &Buck) -> anyhow::Result<()> {
     // drop microseconds to match 1s precision from materializer
     let start = Timestamp::from_second(Timestamp::now().as_second())?;
@@ -144,7 +144,7 @@ async fn test_artifact_access_time(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace"), ("BUCK_ACCESS_TIME_UPDATE_MAX_BUFFER_SIZE", "0")])]
+#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializer=trace"), ("BUCK_ACCESS_TIME_UPDATE_MAX_BUFFER_SIZE", "0")])]
 async fn test_clean_stale_artifacts(buck: &Buck) -> anyhow::Result<()> {
     let target_1 = "root//:copy";
     let result_1 = buck.build(&[target_1]).await?;
@@ -191,7 +191,7 @@ async fn test_clean_stale_artifacts(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace")])]
+#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializer=trace")])]
 async fn test_clean_stale_artifact_dir(buck: &Buck) -> anyhow::Result<()> {
     let target_1 = "root//:copy";
     let result_1 = buck.build(&[target_1]).await?;
@@ -220,7 +220,7 @@ async fn test_clean_stale_buck_out_empty(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace"), ("BUCK_ACCESS_TIME_UPDATE_MAX_BUFFER_SIZE", "0")])]
+#[buck_test(env = [("BUCK_LOG", "buck2_execute_impl::materializer=trace"), ("BUCK_ACCESS_TIME_UPDATE_MAX_BUFFER_SIZE", "0")])]
 async fn test_clean_stale_actions(buck: &Buck) -> anyhow::Result<()> {
     let query_res = buck.cquery(&["root//..."]).await?;
     let targets: Vec<&str> = query_res

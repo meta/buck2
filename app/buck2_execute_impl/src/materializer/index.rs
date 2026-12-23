@@ -22,8 +22,8 @@ use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_hash::BuckDashMap;
 use dupe::Dupe;
 
-use crate::materializers::v2::entry::DiskEntry;
-use crate::materializers::v2::tree::TreeChange;
+use crate::materializer::entry::DiskEntry;
+use crate::materializer::tree::TreeChange;
 
 #[derive(Default, Allocative)]
 pub(crate) struct DigestIndex {

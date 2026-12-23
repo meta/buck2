@@ -121,35 +121,35 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::materializers::v2::clean_stale::Cleaner;
-use crate::materializers::v2::clean_stale_policy::CleanStaleConfig;
-use crate::materializers::v2::config::AccessTimesUpdates;
-use crate::materializers::v2::config::MaterializerConfigs;
-use crate::materializers::v2::entry::ArtifactClassification;
-use crate::materializers::v2::entry::ArtifactMetadata;
-use crate::materializers::v2::entry::DiskEntry;
-use crate::materializers::v2::entry::artifact_metadata_matches_entry;
-use crate::materializers::v2::index::DigestIndex;
-use crate::materializers::v2::io_handler::DefaultIoHandler;
-use crate::materializers::v2::io_handler::IoHandler;
-use crate::materializers::v2::io_handler::NoCasIoHandler;
-use crate::materializers::v2::symlink_targets::LinkTypes;
-use crate::materializers::v2::symlink_targets::PlannedRoots;
-use crate::materializers::v2::symlink_targets::Root;
-use crate::materializers::v2::task::Outcome;
-use crate::materializers::v2::task::SharedMaterializingError;
-use crate::materializers::v2::task::Task;
-use crate::materializers::v2::tree::DiskTree;
-use crate::materializers::v2::tree::Effects;
-use crate::materializers::v2::tree::Expect;
-use crate::materializers::v2::tree::Hold;
-use crate::materializers::v2::tree::Lookup;
-use crate::materializers::v2::tree::ReadHold;
-use crate::materializers::v2::tree::RequestId;
-use crate::materializers::v2::tree::Tracked;
-use crate::materializers::v2::tree::TreeChange;
-use crate::materializers::v2::tree::Want;
-use crate::materializers::v2::tree::WriteHold;
+use crate::materializer::clean_stale::Cleaner;
+use crate::materializer::clean_stale_policy::CleanStaleConfig;
+use crate::materializer::config::AccessTimesUpdates;
+use crate::materializer::config::MaterializerConfigs;
+use crate::materializer::entry::ArtifactClassification;
+use crate::materializer::entry::ArtifactMetadata;
+use crate::materializer::entry::DiskEntry;
+use crate::materializer::entry::artifact_metadata_matches_entry;
+use crate::materializer::index::DigestIndex;
+use crate::materializer::io_handler::DefaultIoHandler;
+use crate::materializer::io_handler::IoHandler;
+use crate::materializer::io_handler::NoCasIoHandler;
+use crate::materializer::symlink_targets::LinkTypes;
+use crate::materializer::symlink_targets::PlannedRoots;
+use crate::materializer::symlink_targets::Root;
+use crate::materializer::task::Outcome;
+use crate::materializer::task::SharedMaterializingError;
+use crate::materializer::task::Task;
+use crate::materializer::tree::DiskTree;
+use crate::materializer::tree::Effects;
+use crate::materializer::tree::Expect;
+use crate::materializer::tree::Hold;
+use crate::materializer::tree::Lookup;
+use crate::materializer::tree::ReadHold;
+use crate::materializer::tree::RequestId;
+use crate::materializer::tree::Tracked;
+use crate::materializer::tree::TreeChange;
+use crate::materializer::tree::Want;
+use crate::materializer::tree::WriteHold;
 use crate::sqlite::materializer_db::MaterializerState;
 use crate::sqlite::materializer_db::MaterializerStateSqliteDb;
 
@@ -2250,7 +2250,7 @@ impl Processor {
     }
 
     /// A grant as the requester gets it.
-    fn granted(&self, grant: crate::materializers::v2::tree::Grant) -> Granted {
+    fn granted(&self, grant: crate::materializer::tree::Grant) -> Granted {
         Granted {
             held: Held {
                 guard: Some(RootGuard {
@@ -2386,8 +2386,8 @@ mod tests {
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 
     use super::*;
-    use crate::materializers::v2::symlink_targets::LinkType;
-    use crate::materializers::v2::tree_structure::materialize_dirs_and_syms;
+    use crate::materializer::symlink_targets::LinkType;
+    use crate::materializer::tree_structure::materialize_dirs_and_syms;
 
     fn path(s: &str) -> ProjectRelativePathBuf {
         ProjectRelativePathBuf::unchecked_new(s.to_owned())

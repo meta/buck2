@@ -23,9 +23,9 @@ use dice_futures::spawner::TokioSpawner;
 use dupe::Dupe;
 use futures::future::BoxFuture;
 
-use crate::materializers::v2::entry::ArtifactMetadata;
-use crate::materializers::v2::io_handler::MaterializeEntryError;
-use crate::materializers::v2::symlink_targets::LinkTypes;
+use crate::materializer::entry::ArtifactMetadata;
+use crate::materializer::io_handler::MaterializeEntryError;
+use crate::materializer::symlink_targets::LinkTypes;
 
 /// The IO that puts one root on disk, running in a task of its own so that it outlives the
 /// request that started it. A holder that goes away while its task runs hands the task back with

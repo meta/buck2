@@ -86,7 +86,7 @@ mod tests {
 
     use dupe::Dupe;
 
-    use crate::materializers::v2::cleanup_gate::BackgroundCleanupGate;
+    use crate::materializer::cleanup_gate::BackgroundCleanupGate;
 
     #[tokio::test]
     async fn test_background_cleanup_gate() {

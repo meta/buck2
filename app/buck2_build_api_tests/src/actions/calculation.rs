@@ -92,7 +92,7 @@ use buck2_execute::materialize::materializer::SetMaterializer;
 use buck2_execute::re::invocation_re_settings::InvocationReSettings;
 use buck2_execute::re::invocation_re_settings::SetInvocationReSettings;
 use buck2_execute::re::manager::UnconfiguredRemoteExecutionClient;
-use buck2_execute_impl::materializers::v2::core::DiskStateMaterializer;
+use buck2_execute_impl::materializer::core::DiskStateMaterializer;
 use buck2_file_watcher::dep_files::SetDepFileCache;
 use buck2_file_watcher::dep_files::create_dep_file_cache;
 use buck2_file_watcher::mergebase::SetMergebase;

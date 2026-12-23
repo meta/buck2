@@ -46,7 +46,7 @@ use futures::future::Shared;
 use remote_execution::NamedDigest;
 use remote_execution::NamedDigestWithPermissions;
 
-use crate::materializers::v2::tree_structure::MaterializeTreeStructure;
+use crate::materializer::tree_structure::MaterializeTreeStructure;
 
 /// Download eagerly from RE, without taking a claim until the files are on disk.
 #[derive(Allocative, Dupe, Clone)]

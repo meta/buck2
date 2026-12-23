@@ -36,7 +36,7 @@ buck2 kill
 BUCK_LOG=module_name=trace buck2 <command>
 # Example
 BUCK_LOG=starlark=trace buck2 uquery cell//path/to:target
-BUCK_LOG=buck2_execute_impl::materializers=trace buck2 build cell//path/to:target
+BUCK_LOG=buck2_execute_impl::materializer=trace buck2 build cell//path/to:target
 ```
 
 Or use `./buck2.py` instead of `buck2` to run local changes

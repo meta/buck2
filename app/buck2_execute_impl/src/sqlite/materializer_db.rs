@@ -25,9 +25,9 @@ use buck2_hash::IntentionallyStdHashMap;
 use dupe::Dupe;
 use jiff::Timestamp;
 
-use crate::materializers::v2::entry::ArtifactClassification;
-use crate::materializers::v2::entry::ArtifactMetadata;
-use crate::materializers::v2::symlink_targets::LinkTypes;
+use crate::materializer::entry::ArtifactClassification;
+use crate::materializer::entry::ArtifactMetadata;
+use crate::materializer::symlink_targets::LinkTypes;
 use crate::sqlite::tables::materializer_state_table::MaterializerStateSqliteTable;
 
 /// Hand-maintained schema version for the materializer state sqlite db.
@@ -217,7 +217,7 @@ mod tests {
     use rusqlite::Connection;
 
     use super::*;
-    use crate::materializers::v2::entry::DiskEntry;
+    use crate::materializer::entry::DiskEntry;
 
     fn artifact_metadata_eq(a: &ArtifactMetadata, b: &ArtifactMetadata) -> bool {
         match (a, b) {

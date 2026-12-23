@@ -31,7 +31,7 @@ use buck2_execute::directory::ActionDirectoryMember;
 use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 
-use crate::materializers::artifact_type::ArtifactType;
+use crate::materializer::artifact_type::ArtifactType;
 
 /// The columns, in the order `StoredOutputColumns::read` expects them, for a table's `INSERT` and
 /// `SELECT`.

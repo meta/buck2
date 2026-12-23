@@ -1385,16 +1385,17 @@ def try_create_rokoko_kosabi_abi_jar(
     else:
         mode = parse_kosabi_mode(kotlin_toolchain.rokoko_kosabi_mode)
 
+    split_ksp2_runner = kotlin_toolchain.rokoko_split_ksp2_abi_runner
+    split_stubgen = kotlin_toolchain.rokoko_stubgen_cli
+    has_split_ksp2_tools = split_ksp2_runner != None and split_stubgen != None
     if tier == KosabiTier("tier2_ksp2"):
         # Tier 2 serving (`mode=shadow` overlay or `ksp2_fallback`) stays fail-closed
         # on `kotlincd` until standalone `stubgen_binary` is wired and proven on a
         # real KSP processor fixture (kotlincd runs stubgen before KSP2).
         if is_shadow_overlay or mode == KosabiMode("ksp2_fallback"):
             return None
-        if (
-            mode != KosabiMode("ksp2_native")
-            or kotlin_toolchain.rokoko_kosabi_ksp2_launcher_runtime == None
-            or kotlin_toolchain.rokoko_kosabi_ksp2_runner == None
+        if mode != KosabiMode("ksp2_native") or (
+            not has_split_ksp2_tools and (kotlin_toolchain.rokoko_kosabi_ksp2_launcher_runtime == None or kotlin_toolchain.rokoko_kosabi_ksp2_runner == None)
         ):
             return None
 
@@ -1440,6 +1441,8 @@ def try_create_rokoko_kosabi_abi_jar(
             kotlin_toolchain.rokoko_kosabi_ksp2_runner[DefaultInfo].default_outputs[0] if kotlin_toolchain.rokoko_kosabi_ksp2_runner != None else None
         ),
         ksp2_aot_cache = kotlin_toolchain.rokoko_kosabi_ksp2_aot_cache,
+        split_ksp2_runner = split_ksp2_runner[RunInfo] if has_split_ksp2_tools else None,
+        split_stubgen = split_stubgen[RunInfo] if has_split_ksp2_tools else None,
         source_only_abi_ksp_options = kotlin_toolchain.source_only_abi_ksp_options,
         bootclasspath_entries = bootclasspath_entries,
         friend_jars = source_only_friend_abis,

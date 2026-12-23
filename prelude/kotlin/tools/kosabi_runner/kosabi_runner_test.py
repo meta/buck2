@@ -6,6 +6,7 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+import contextlib
 import json
 import os
 import pathlib
@@ -799,6 +800,128 @@ for idx, tok in enumerate(args):
                 )
             finally:
                 os.chdir(orig_cwd)
+
+    def test_split_ksp2_handoff_keeps_native_dep_file_independent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            root = pathlib.Path(tmp)
+            out_jar = root / "abi.jar"
+            dep_file = root / "dep-file.txt"
+            generated = root / "generated.src.zip"
+            with zipfile.ZipFile(generated, "w") as zf:
+                zf.writestr("Generated.kt", "class Generated\n")
+            classes = root / "classes"
+            classes.mkdir()
+            (classes / "resource.txt").write_bytes(b"resource")
+            usage = root / "ksp-usage.txt"
+            usage.write_text("jar:file:///ksp-only.jar!/KspOnly.class\n")
+            mock = _write_script(
+                root / "mock_kosabi.py",
+                """
+import pathlib, sys, zipfile
+args = pathlib.Path(sys.argv[1][1:]).read_text().splitlines()
+assert any(a.endswith("/Generated.kt") for a in args), args
+classes = next(pathlib.Path(a.split("=", 1)[1]) for a in args if a.startswith("--extra-output-dir="))
+assert next(a for a in args if a.startswith("-classpath=")).split("=", 1)[1].split(":")[0] == str(classes)
+with zipfile.ZipFile(args[args.index("-d") + 1], "w") as out:
+    out.write(classes / "resource.txt", "resource.txt")
+usage = next(pathlib.Path(a.split("=", 1)[1]) for a in args if a.startswith("plugin:buck_deps_tracker:out="))
+usage.write_text("jar:file://" + str(pathlib.Path.cwd() / "art/native.jar") + "!/Native.class\\n")
+""",
+            )
+            cmd = root / "cmd.json"
+            cmd.write_text(json.dumps([sys.executable, str(mock)]))
+            argfile = root / "kosabi.argfile"
+            argfile.write_text(f"-d\n{out_jar}\n-classpath=art/native.jar\nMain.kt\n")
+            native_dir = root / "art/native-dir"
+            native_dir.mkdir(parents=True)
+            (native_dir / "Native.class").write_bytes(b"class")
+            with zipfile.ZipFile(root / "art/native.jar", "w") as jar:
+                jar.writestr("Native.class", b"class")
+            jar_map = root / "jar-map.txt"
+            jar_map.write_text("art/native.jar art/native-dir\n")
+            argv = [
+                "--kosabi-cmd-file",
+                str(cmd),
+                "--kosabi-argfile",
+                str(argfile),
+                "--output-jar",
+                str(out_jar),
+                "--dep-file",
+                str(dep_file),
+                "--jar-to-jar-dir-map",
+                str(jar_map),
+                "--prepared-ksp2-sources",
+                str(generated),
+                "--prepared-ksp2-classes",
+                str(classes),
+                "--prepared-ksp2-usage",
+                str(usage),
+            ]
+            self.assertEqual(kosabi_runner.run(argv), 0)
+            self.assertEqual(dep_file.read_text(), "art/native-dir/Native.class\n")
+            with zipfile.ZipFile(out_jar) as zf:
+                self.assertEqual(zf.read("resource.txt"), b"resource")
+            out_jar.unlink()
+            usage.unlink()
+            self.assertNotEqual(kosabi_runner.run(argv), 0)
+            self.assertFalse(out_jar.exists())
+
+    def test_native_absence_guard_pins_whole_jar_but_keeps_other_selectors(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for name in ("guarded", "precise"):
+                with zipfile.ZipFile(root / f"{name}.jar", "w") as jar:
+                    jar.writestr("Present.class", b"class")
+                tree = root / f"{name}-dir"
+                tree.mkdir()
+                (tree / "Present.class").write_bytes(b"class")
+            report = root / "usage.txt"
+            report.write_text(
+                f"jar:file://{root}/guarded.jar!/Present.class\n"
+                f"jar:file://{root}/guarded.jar!/Absent.class\n"
+                f"jar:file://{root}/precise.jar!/Present.class\n"
+            )
+            jar_map = root / "jar-map.json"
+            jar_map.write_text(
+                json.dumps(["guarded.jar", "guarded-dir", "precise.jar", "precise-dir"])
+            )
+            depfile = root / "dep-file.txt"
+            with self.assertRaisesRegex(ValueError, "missing abi_dir entry"):
+                kosabi_runner.write_dep_file([report], jar_map, depfile, None, root)
+            kosabi_runner.write_dep_file(
+                [report], jar_map, depfile, None, root, native_absence_guards=True
+            )
+            self.assertEqual(
+                depfile.read_text(),
+                "guarded-dir/Present.class\nguarded.jar\nprecise-dir/Present.class\n",
+            )
+
+            # A class present in the JAR but missing from the exploded ABI is corruption,
+            # not a negative guard. Do not turn this into a successful action.
+            with zipfile.ZipFile(root / "guarded.jar", "a") as jar:
+                jar.writestr("Absent.class", b"class")
+            with self.assertRaisesRegex(ValueError, "missing abi_dir entry"):
+                kosabi_runner.write_dep_file(
+                    [report], jar_map, depfile, None, root, native_absence_guards=True
+                )
+
+    def test_split_requires_materialized_mapped_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            report = root / "usage.txt"
+            report.write_text(f"jar:file://{root}/missing.jar!/Present.class\n")
+            jar_map = root / "jar-map.txt"
+            jar_map.write_text("missing.jar missing-dir\n")
+            depfile = root / "dep-file.txt"
+            with self.assertRaisesRegex(ValueError, "mapped ABI JAR.*does not exist"):
+                kosabi_runner.write_dep_file(
+                    [report], jar_map, depfile, None, root, native_absence_guards=True
+                )
+            self.assertFalse(depfile.exists())
+            kosabi_runner.write_dep_file([report], jar_map, depfile, None, root)
+            self.assertEqual(depfile.read_text(), "missing-dir/Present.class\n")
 
     def test_crc_corruption_zip_slip_and_duplicate_entries_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:

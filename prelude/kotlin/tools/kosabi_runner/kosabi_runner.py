@@ -260,6 +260,8 @@ def write_dep_file(
     used_classes_json_output: Optional[pathlib.Path],
     project_root: pathlib.Path,
     declared_classpath: Optional[Set[str]] = None,
+    *,
+    native_absence_guards: bool = False,
 ) -> None:
     """Writes Buck2 `dep-file.txt` (matching `DepFileUtils.usedClassesToDepFile`) and optional JSON."""
     used_classes = parse_usage_report(report_paths, project_root)
@@ -292,27 +294,61 @@ def write_dep_file(
         if jar_dir is None or not classes:
             all_used_paths.add(rel_jar)
         else:
-            jar_dir_path = project_root / jar_dir
-            verify_entries = jar_dir_path.exists() or (project_root / rel_jar).exists()
-            if verify_entries and not jar_dir_path.is_dir():
-                raise ValueError(
-                    f"usage report mapped abi_dir does not exist: {jar_dir!r}"
+            all_used_paths.update(
+                _mapped_usage_selectors(
+                    project_root, rel_jar, jar_dir, classes, native_absence_guards
                 )
-            for used_class in classes:
-                selector = os.path.normpath(f"{jar_dir}/{used_class}").replace(
-                    "\\", "/"
-                )
-                safe_selector = _validate_safe_rel_path(selector, "dep-file")
-                if verify_entries and not (project_root / safe_selector).is_file():
-                    raise ValueError(
-                        f"usage report references missing abi_dir entry: {safe_selector!r}"
-                    )
-                all_used_paths.add(safe_selector)
+            )
 
     dep_file_output.parent.mkdir(parents=True, exist_ok=True)
     lines = sorted(all_used_paths)
     content = ("\n".join(lines) + "\n") if lines else ""
     dep_file_output.write_text(content, encoding="utf-8")
+
+
+def _mapped_usage_selectors(
+    project_root: pathlib.Path,
+    rel_jar: str,
+    jar_dir: str,
+    classes: set[str],
+    native_absence_guards: bool,
+) -> set[str]:
+    jar_path = project_root / rel_jar
+    jar_dir_path = project_root / jar_dir
+    if native_absence_guards and not jar_path.is_file():
+        raise ValueError(f"usage report mapped ABI JAR does not exist: {rel_jar!r}")
+    verify_entries = jar_dir_path.exists() or jar_path.exists()
+    if verify_entries and not jar_dir_path.is_dir():
+        raise ValueError(f"usage report mapped abi_dir does not exist: {jar_dir!r}")
+    selectors = set()
+    missing = {}
+    for used_class in classes:
+        selector = _validate_safe_rel_path(
+            os.path.normpath(f"{jar_dir}/{used_class}").replace("\\", "/"), "dep-file"
+        )
+        if verify_entries and not (project_root / selector).is_file():
+            missing[used_class] = selector
+        else:
+            selectors.add(selector)
+    if not missing:
+        return selectors
+    if not native_absence_guards or not jar_path.is_file():
+        raise ValueError(
+            f"usage report references missing abi_dir entry: {min(missing.values())!r}"
+        )
+    # Native usage also records negative reads (including earlier classpath roots).
+    # Keep the whole JAR digest for those roots so adding a class invalidates the cache.
+    # Never hide an inconsistent exploded ABI when the class actually exists in its JAR.
+    try:
+        with zipfile.ZipFile(jar_path) as jar:
+            for entry, selector in sorted(missing.items()):
+                if entry in jar.NameToInfo:
+                    raise ValueError(
+                        f"usage report references missing abi_dir entry: {selector!r}"
+                    )
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"invalid mapped ABI JAR: {rel_jar!r}") from exc
+    return selectors | {rel_jar}
 
 
 def _is_ignored_kosabi_stub(entry_name: str) -> bool:
@@ -765,7 +801,25 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--ksp2-env-file", default=None)
     parser.add_argument("--ksp2-classpath-file", default=None)
     parser.add_argument("--ksp2-fallback-exit-codes", default="")
-    return parser.parse_args(argv)
+    parser.add_argument("--prepared-ksp2-sources")
+    parser.add_argument("--prepared-ksp2-classes")
+    parser.add_argument("--prepared-ksp2-usage")
+    args = parser.parse_args(argv)
+    handoff = (
+        args.prepared_ksp2_sources,
+        args.prepared_ksp2_classes,
+        args.prepared_ksp2_usage,
+    )
+    if any(handoff) and (
+        not all(handoff)
+        or args.stubgen_cmd_file
+        or args.ksp2_cmd_file
+        or args.fallback_cmd_file
+    ):
+        parser.error(
+            "prepared KSP2 requires sources, classes and usage, without embedded stages or fallback"
+        )
+    return args
 
 
 def _maybe_fallback(
@@ -920,6 +974,7 @@ def _run_kosabi_and_promote(
         output_dir=output_dir,
         dep_file=dep_file,
         used_classes_json=used_classes_json,
+        native_absence_guards=args.prepared_ksp2_sources is not None,
     )
 
 
@@ -935,6 +990,7 @@ def _validate_and_promote_nk_outputs(
     output_dir: Optional[pathlib.Path],
     dep_file: Optional[pathlib.Path],
     used_classes_json: Optional[pathlib.Path],
+    native_absence_guards: bool = False,
 ) -> int:
     try:
         _validate_jar(scratch_jar)
@@ -971,6 +1027,7 @@ def _validate_and_promote_nk_outputs(
                 used_classes_json_output=scratch_used_json,
                 project_root=project_root,
                 declared_classpath=declared_classpath if declared_classpath else None,
+                native_absence_guards=native_absence_guards,
             )
         file_pairs: List[Tuple[pathlib.Path, pathlib.Path]] = [
             (scratch_jar, output_jar)
@@ -1268,6 +1325,20 @@ def _validate_and_publish_fallback_outputs(
     _publish_staged_outputs(file_pairs, dir_pair)
 
 
+def _read_prepared_ksp2(
+    args: argparse.Namespace, work_dir: pathlib.Path
+) -> tuple[list[str], pathlib.Path]:
+    sources = pathlib.Path(args.prepared_ksp2_sources)
+    classes = pathlib.Path(args.prepared_ksp2_classes)
+    usage = pathlib.Path(args.prepared_ksp2_usage)
+    if not sources.is_file() or not classes.is_dir() or not usage.is_file():
+        raise ValueError(
+            "missing prepared KSP2 sources, classes/resources, or usage output"
+        )
+    # The KSP report is a full-digest input, not a source of native dep-file paths.
+    return _extract_generated_sources(sources, work_dir / "ksp_extracted_srcs"), classes
+
+
 def run(argv: Sequence[str]) -> int:
     args = _parse_args(argv)
     project_root = pathlib.Path.cwd()
@@ -1299,6 +1370,15 @@ def run(argv: Sequence[str]) -> int:
         extra_sources: List[str] = []
         ksp_classes_res_dir = work_dir / "ksp_classes_and_resources"
         stubs_dir: Optional[pathlib.Path] = None
+
+        if args.prepared_ksp2_sources:
+            try:
+                extra_sources, ksp_classes_res_dir = _read_prepared_ksp2(args, work_dir)
+            except (ValueError, OSError) as exc:
+                sys.stderr.write(
+                    f"kosabi_runner: invalid prepared KSP2 handoff: {exc}\n"
+                )
+                return 2
 
         if args.stubgen_cmd_file:
             stubs_dir = work_dir / "stubs"

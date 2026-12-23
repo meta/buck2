@@ -8,8 +8,12 @@ source_listing()
 buck_kotlin_test(
     name = "runner",
     srcs = glob(["*Test.kt"]),
+    env = {
+        "SPLIT_KSP2_ABI_RUNNER_JAR": "$(location prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/ksp/runner:split_ksp2_abi_runner)",
+    },
     deps = [
         "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/ksp/runner:runner",
+        "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/ksp/runner:split_ksp2_abi",
         "prelude//toolchains/android/third-party:junit",
         "prelude//toolchains/android/third-party:symbol-processing-api",
     ],

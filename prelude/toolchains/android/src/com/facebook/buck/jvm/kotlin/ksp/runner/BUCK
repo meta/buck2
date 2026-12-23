@@ -27,3 +27,19 @@ buck_java_binary(
     visibility = ["PUBLIC"],
     deps = [":runner"],
 )
+
+buck_kotlin_library(
+    name = "split_ksp2_abi",
+    srcs = ["SplitKsp2AbiRunner.kt"],
+    visibility = [
+        "prelude//toolchains/android/test/com/facebook/buck/jvm/kotlin/ksp/runner/...",
+    ],
+    deps = [":runner"],
+)
+
+buck_java_binary(
+    name = "split_ksp2_abi_runner",
+    main_class = "com.facebook.buck.jvm.kotlin.ksp.runner.SplitKsp2AbiRunner",
+    visibility = ["PUBLIC"],
+    deps = [":split_ksp2_abi"],
+)

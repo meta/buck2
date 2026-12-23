@@ -35,6 +35,7 @@ use std::fmt::Display;
 use std::fmt::Write;
 
 use allocative::Allocative;
+use dupe::Dupe;
 use erased_serde::Serialize;
 use starlark_derive::starlark_internal_vtable;
 use starlark_map::StarlarkHashValue;
@@ -78,7 +79,78 @@ use crate::values::predicate::AnyRepresentation;
 use crate::values::predicate::Membership;
 use crate::values::predicate::Memberships;
 use crate::values::predicate::Predicate;
+use crate::values::types::tuple::value::Tuple;
 use crate::values::typing::TypeInstanceId;
+
+/// What [`StarlarkType::iter_next_pair`] yields.
+#[derive(Clone, Copy, Dupe)]
+pub struct IterNextPair<'v> {
+    first: Option<Value<'v>>,
+    second: Option<Value<'v>>,
+}
+
+#[expect(
+    dead_code,
+    reason = "the fields are read by the loop instruction of D69204289"
+)]
+pub(crate) enum IterNextPairKind<'v> {
+    Pair(Value<'v>, Value<'v>),
+    Item(Value<'v>),
+    Stop,
+}
+
+impl<'v> IterNextPair<'v> {
+    /// The iteration is over.
+    #[inline]
+    pub fn stop() -> Self {
+        IterNextPair {
+            first: None,
+            second: None,
+        }
+    }
+
+    /// The next item is a sequence of these two elements.
+    #[inline]
+    pub fn pair(first: Value<'v>, second: Value<'v>) -> Self {
+        IterNextPair {
+            first: Some(first),
+            second: Some(second),
+        }
+    }
+
+    /// The next item, which the caller unpacks.
+    #[inline]
+    pub fn item(item: Value<'v>) -> Self {
+        IterNextPair {
+            first: Some(item),
+            second: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_item(item: Option<Value<'v>>) -> Self {
+        match item {
+            None => Self::stop(),
+            Some(item) => match Tuple::from_value(item) {
+                Some(tuple) if tuple.len() == 2 => {
+                    let content = tuple.content();
+                    Self::pair(content[0], content[1])
+                }
+                _ => Self::item(item),
+            },
+        }
+    }
+
+    #[inline]
+    #[expect(dead_code, reason = "the caller is the loop instruction of D69204289")]
+    pub(crate) fn kind(self) -> IterNextPairKind<'v> {
+        match (self.first, self.second) {
+            (Some(first), Some(second)) => IterNextPairKind::Pair(first, second),
+            (Some(item), None) => IterNextPairKind::Item(item),
+            (None, _) => IterNextPairKind::Stop,
+        }
+    }
+}
 
 /// A trait for values which are more complex - because they are either mutable
 /// (e.g. using [`RefCell`](std::cell::RefCell)), or contain references to other values.
@@ -742,6 +814,14 @@ pub trait StarlarkType<'v>:
             "iter_next called on non-iterable value of type {}",
             Self::TYPE
         )
+    }
+
+    /// Yield the next item of the iterator to a loop that assigns each item to two targets.
+    ///
+    /// Called in place of [`iter_next`](Self::iter_next), under the same contract.
+    /// An iterator that holds its items as two values can yield them without allocating a tuple.
+    unsafe fn iter_next_pair(this: Self::Get, index: usize, heap: Heap<'v>) -> IterNextPair<'v> {
+        IterNextPair::from_item(unsafe { Self::iter_next(this, index, heap) })
     }
 
     /// Indicate that the iteration is finished.

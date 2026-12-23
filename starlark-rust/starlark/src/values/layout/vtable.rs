@@ -60,6 +60,7 @@ use crate::values::layout::heap::repr::AValueHeader;
 use crate::values::layout::heap::repr::AValueRepr;
 use crate::values::layout::value_alloc_size::ValueAllocSize;
 use crate::values::starlark_type_id::StarlarkTypeId;
+use crate::values::traits::IterNextPair;
 use crate::values::traits::StarlarkValueVTable;
 use crate::values::traits::StarlarkValueVTableGet;
 use crate::values::types::type_instance_id::TypeInstanceId;
@@ -618,6 +619,12 @@ impl<'v> AValueDynFull<'v> {
     #[inline]
     pub(crate) fn iter_next(self, index: usize, heap: Heap<'v>) -> Option<Value<'v>> {
         (self.avalue.vtable.starlark_value.iter_next)(self.value, index, heap)
+    }
+
+    #[inline]
+    #[expect(dead_code, reason = "the caller is the loop instruction of D69204289")]
+    pub(crate) fn iter_next_pair(self, index: usize, heap: Heap<'v>) -> IterNextPair<'v> {
+        (self.avalue.vtable.starlark_value.iter_next_pair)(self.value, index, heap)
     }
 
     #[inline]

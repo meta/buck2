@@ -93,6 +93,7 @@ async def buck_fixture(  # noqa C901 : "too complex"
     # a test runs are not run by that daemon's actions and must not be nested in it.
     env.pop("BUCK2_DAEMON_UUID", None)
     env.pop("BUCK2_DAEMON_USER_VERSION", None)
+    env.pop("BUCK2_DAEMON_TENANT_INSTANCE_ID", None)
     env.pop("BUCK2_TEST_UNIDAEMON_EVICTION_GATE", None)
     env.pop("BUCK2_TEST_PROXY_BEFORE_EVICT", None)
     env.pop("BUCK2_TEST_PROXY_CLOSE_LIVENESS", None)

@@ -210,6 +210,36 @@ async fn test_user_version_mismatch(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Builds run by an action in an isolation dir other than the action's own are not nested in the
+/// daemon they reach: where they differ in state they take turns.
+async fn check_different_states_in_another_isolation_dir(buck: &Buck) -> anyhow::Result<()> {
+    let result = buck
+        .build(&[
+            "root//:nested_other_isolation_dir",
+            "-c",
+            &nested_buck2_path(buck),
+        ])
+        .env("SANDCASTLE_ID", "")
+        .await;
+    let mut nested = buck.clone();
+    nested.set_isolation_prefix("nested");
+    nested.kill().await?;
+    result?;
+    Ok(())
+}
+
+#[buck_test(allow_soft_errors = true)]
+async fn test_different_states_in_another_isolation_dir(buck: &Buck) -> anyhow::Result<()> {
+    check_different_states_in_another_isolation_dir(buck).await
+}
+
+#[buck_test(allow_soft_errors = true, skip_for_os = ["windows", "darwin"], share_daemon = true)]
+async fn test_different_states_in_another_isolation_dir_under_sharing(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    check_different_states_in_another_isolation_dir(buck).await
+}
+
 #[buck_test(allow_soft_errors = true, skip_for_os = ["windows", "darwin"], share_daemon = true)]
 async fn test_same_state_under_sharing(buck: &Buck) -> anyhow::Result<()> {
     // A buck2 run by an action reads the same user-level config as its parent, so under a

@@ -1,4 +1,13 @@
-load(":defs.bzl", "nested_daemon_dir", "nested_unreachable_daemon", "normal_nested_invocation", "platforms_without_network", "trace_nested_invocation")
+load(
+    ":defs.bzl",
+    "nested_daemon_dir",
+    "nested_other_isolation_dir",
+    "nested_unreachable_daemon",
+    "normal_nested_invocation",
+    "platforms_without_network",
+    "slow_build",
+    "trace_nested_invocation",
+)
 
 trivial_build(name = "trivial")
 
@@ -21,5 +30,12 @@ nested_unreachable_daemon(
     name = "nested_unreachable_daemon",
     buck2_path = read_root_config("nested", "buck2_path"),
 )
+
+nested_other_isolation_dir(
+    name = "nested_other_isolation_dir",
+    buck2_path = read_root_config("nested", "buck2_path"),
+)
+
+slow_build(name = "slow")
 
 platforms_without_network(name = "platforms_without_network")

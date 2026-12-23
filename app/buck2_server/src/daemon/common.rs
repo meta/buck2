@@ -108,6 +108,7 @@ pub struct CommandExecutorFactory {
     output_trees_download_config: OutputTreesDownloadConfig,
     daemon_id: DaemonId,
     user_version: Option<String>,
+    tenant_instance_id: String,
 }
 
 impl CommandExecutorFactory {
@@ -137,6 +138,7 @@ impl CommandExecutorFactory {
         output_trees_download_config: OutputTreesDownloadConfig,
         daemon_id: DaemonId,
         user_version: Option<String>,
+        tenant_instance_id: String,
     ) -> Self {
         let cache_upload_permission_checker = Arc::new(ActionCacheUploadPermissionChecker::new());
         let revision = Arc::new(LazyVcsRevision::new(project_root.root().to_owned()));
@@ -170,6 +172,7 @@ impl CommandExecutorFactory {
             output_trees_download_config,
             daemon_id,
             user_version,
+            tenant_instance_id,
         }
     }
 
@@ -228,6 +231,7 @@ impl HasCommandExecutor for CommandExecutorFactory {
                 self.memory_tracker.dupe(),
                 self.daemon_id.dupe(),
                 self.user_version.clone(),
+                self.tenant_instance_id.clone(),
                 self.invocation_re_use_case,
             )
         };

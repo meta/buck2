@@ -385,6 +385,7 @@ impl BuckTest {
         // clients a test runs are not run by that daemon's actions and must not be nested in it.
         env.remove(OsStr::new("BUCK2_DAEMON_UUID"));
         env.remove(OsStr::new("BUCK2_DAEMON_USER_VERSION"));
+        env.remove(OsStr::new("BUCK2_DAEMON_TENANT_INSTANCE_ID"));
         // Windows uses blocking threads for subprocess I/O, so buck2 gets no limit.
         env.remove(OsStr::new("BUCK2_MAX_BLOCKING_THREADS"))
             .context("`BUCK2_MAX_BLOCKING_THREADS` is not set; the buck e2e test macros set it")?;

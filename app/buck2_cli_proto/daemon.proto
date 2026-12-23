@@ -258,6 +258,11 @@ message ClientContext {
   optional string coding_agent_metadata = 31;
 
   CommandOrigin command_origin = 34;
+
+  // The tenant instance whose action ran this client, as the daemon in
+  // `daemon_uuid` exported it to that action. Absent when that daemon exported
+  // none.
+  optional string daemon_tenant_instance_id = 35;
 }
 
 // Whether a command runs on a person's behalf, and what decided it, as the

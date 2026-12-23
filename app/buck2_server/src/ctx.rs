@@ -323,6 +323,9 @@ pub struct ServerCommandContext<'a> {
     /// Daemon uuid passed in from the client side to detect nested invocation.
     pub(crate) daemon_uuid_from_client: Option<String>,
 
+    /// The tenant instance whose action ran the client, when that daemon reported one.
+    daemon_tenant_instance_id_from_client: Option<String>,
+
     /// Command named passed from the CLI
     pub(crate) command_name: String,
 
@@ -492,6 +495,7 @@ impl<'a> ServerCommandContext<'a> {
             heartbeat_guard_handle: Some(heartbeat_guard_handle),
             paging_manager,
             daemon_uuid_from_client: client_context.daemon_uuid.clone(),
+            daemon_tenant_instance_id_from_client: client_context.daemon_tenant_instance_id.clone(),
             command_name: client_context.command_name.clone(),
             sanitized_argv: client_context.sanitized_argv.clone(),
             agent_context: client_context.agent_context.clone(),
@@ -755,10 +759,25 @@ async fn check_project_ignore(
 }
 
 impl ServerCommandContext<'_> {
+    /// Whether an action of a command on this tenant instance ran the client. A daemon serves
+    /// several tenants under one id, and a command run by another tenant's action waits here
+    /// like any other client.
     fn is_nested_invocation(&self) -> bool {
         self.daemon_uuid_from_client
             .as_ref()
             .is_some_and(|uuid| uuid == &self.base_context.daemon.daemon_id.to_string())
+            && self
+                .daemon_tenant_instance_id_from_client
+                .as_ref()
+                .is_none_or(|instance| {
+                    let generation = &self.base_context.tenant.generation;
+                    instance
+                        == &tenant_instance_id(
+                            &self.base_context.daemon.daemon_id.to_string(),
+                            &generation.key().telemetry_id(),
+                            generation.number(),
+                        )
+                })
     }
 
     pub(crate) async fn with_command_lock<Fut: Future + Send>(
@@ -1297,6 +1316,17 @@ impl DiceCommandUpdater<'_, '_> {
             output_trees_download_config.dupe(),
             self.cmd_ctx.base_context.daemon.daemon_id.dupe(),
             self.cmd_ctx.base_context.daemon.user_version.clone(),
+            tenant_instance_id(
+                &self.cmd_ctx.base_context.daemon.daemon_id.to_string(),
+                &self
+                    .cmd_ctx
+                    .base_context
+                    .tenant
+                    .generation
+                    .key()
+                    .telemetry_id(),
+                self.cmd_ctx.base_context.tenant.generation.number(),
+            ),
         )));
         data.set_blocking_executor(self.cmd_ctx.base_context.repo().blocking_executor.dupe());
         data.set_http_client(self.cmd_ctx.base_context.daemon.http_client.dupe());

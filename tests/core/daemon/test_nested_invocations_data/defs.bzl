@@ -114,6 +114,57 @@ with open(sys.argv[2], "w") as out:
     )
     return [DefaultInfo(default_output = out)]
 
+def _nested_build_python():
+    return "fbpython" if host_info().os.is_windows else "python3"
+
+def _other_isolation_dir_impl(ctx):
+    out = ctx.actions.declare_output("nested.txt", has_content_based_path = False)
+    script = ctx.actions.write(
+        "nested.py",
+        """
+import subprocess
+import sys
+
+builds = [
+    subprocess.Popen(
+        [
+            sys.argv[1],
+            "--isolation-dir",
+            "nested",
+            "build",
+            "root//:slow",
+            "-c",
+            "nested.buck2_path=" + sys.argv[1],
+            "-c",
+            "nested.value=" + value,
+        ]
+    )
+    for value in ["a", "b"]
+]
+exit_codes = [build.wait() for build in builds]
+with open(sys.argv[2], "w") as out:
+    out.write(f"exit codes: {exit_codes}\\n")
+sys.exit(max(exit_codes))
+    """,
+        has_content_based_path = False,
+    )
+    ctx.actions.run(
+        [_nested_build_python(), script, ctx.attrs.buck2_path, out.as_output()],
+        env = {"SANDCASTLE_ID": ""},
+        local_only = True,
+        category = "other_isolation_dir",
+    )
+    return [DefaultInfo(default_output = out)]
+
+def _slow_impl(ctx):
+    out = ctx.actions.declare_output("slow.txt", has_content_based_path = False)
+    ctx.actions.run(
+        [_nested_build_python(), "-c", "import sys, time; time.sleep(3); open(sys.argv[1], 'w').close()", out.as_output()],
+        local_only = True,
+        category = "slow",
+    )
+    return [DefaultInfo(default_output = out)]
+
 def _platforms_without_network_impl(ctx):
     return [
         DefaultInfo(),
@@ -143,6 +194,20 @@ nested_unreachable_daemon = rule(
 # Actions run in a network namespace of their own, where the daemon's port cannot be reached.
 platforms_without_network = rule(
     impl = _platforms_without_network_impl,
+    attrs = {},
+)
+
+# Runs two builds of `root//:slow` at once in another isolation dir, each with its own config.
+nested_other_isolation_dir = rule(
+    impl = _other_isolation_dir_impl,
+    attrs = {
+        "buck2_path": attrs.string(),
+    },
+)
+
+# Takes long enough to build that two builds of it started together overlap.
+slow_build = rule(
+    impl = _slow_impl,
     attrs = {},
 )
 

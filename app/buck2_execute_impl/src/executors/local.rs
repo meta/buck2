@@ -151,6 +151,8 @@ pub struct LocalExecutor {
     memory_tracker: Option<MemoryTrackerHandle>,
     daemon_id: DaemonId,
     user_version: Option<String>,
+    /// Identifies the tenant instance whose actions this executor runs.
+    tenant_instance_id: String,
     /// Attributed with the CAS traffic that materializing this executor's inputs causes. The
     /// buck2 invocation's, not that of any RE work the action's configuration involves.
     invocation_re_use_case: RemoteExecutorUseCase,
@@ -170,6 +172,7 @@ impl LocalExecutor {
         memory_tracker: Option<MemoryTrackerHandle>,
         daemon_id: DaemonId,
         user_version: Option<String>,
+        tenant_instance_id: String,
         invocation_re_use_case: RemoteExecutorUseCase,
     ) -> Self {
         Self {
@@ -185,6 +188,7 @@ impl LocalExecutor {
             memory_tracker,
             daemon_id,
             user_version,
+            tenant_instance_id,
             invocation_re_use_case,
         }
     }
@@ -762,6 +766,10 @@ impl LocalExecutor {
                     StrOrOsStr::from(user_version.as_str()),
                 ));
             }
+            env.push((
+                "BUCK2_DAEMON_TENANT_INSTANCE_ID",
+                StrOrOsStr::from(self.tenant_instance_id.as_str()),
+            ));
             env.push(("BUCK_BUILD_ID", StrOrOsStr::from(build_id)));
 
             let liveliness_observer = manager.inner.liveliness_observer.dupe().and(cancellation);
@@ -1993,6 +2001,7 @@ mod tests {
             None,
             DaemonId::new(),
             None,
+            "tenant".to_owned(),
             RemoteExecutorUseCase::buck2_default(),
         );
 

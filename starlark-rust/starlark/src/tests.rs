@@ -23,6 +23,7 @@ mod comprehension;
 mod def;
 mod derive;
 mod for_loop;
+mod for_pair;
 mod freeze_access_value;
 mod fstring;
 mod go;

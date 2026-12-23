@@ -82,6 +82,7 @@ use crate::values::layout::value_not_special::ValueNotSpecial;
 use crate::values::range::Range;
 use crate::values::string::dot_format::format_one;
 use crate::values::string::interpolation::percent_s_one;
+use crate::values::traits::IterNextPairKind;
 use crate::values::types::any_array::AnyArray;
 use crate::values::types::known_methods::KnownMethod;
 use crate::values::types::list::value::ListData;
@@ -308,6 +309,29 @@ impl<'v> InstrNoFlowImpl<'v> for InstrUnpackImpl {
         }
         Ok(())
     }
+}
+
+#[cold]
+#[inline(never)]
+fn unpack_pair_item<'v>(
+    eval: &mut Evaluator<'v, '_, '_>,
+    frame: BcFramePtr<'v>,
+    item: Value<'v>,
+    targets: &[BcSlotOut; 2],
+    span: &FrameSpan<'v>,
+) -> crate::Result<()> {
+    if let Some(list) = ListRepr::of_value(item)
+        // SAFETY: the items are copied to the frame before anything else runs.
+        && let [first, second] = unsafe { list.content() }
+    {
+        frame.set_bc_slot(targets[0], *first);
+        frame.set_bc_slot(targets[1], *second);
+        return Ok(());
+    }
+    unpack_iterable(eval, frame, item, targets).map_err(|mut e| {
+        e.set_span(span.span.span(), &span.span.file().as_ref().0);
+        e
+    })
 }
 
 #[cold]
@@ -1332,6 +1356,8 @@ impl<'v> BcInstr<'v> for InstrIfNotBr {
 pub(crate) struct InstrIter;
 /// `continue` statement.
 pub(crate) struct InstrContinue;
+pub(crate) struct InstrIterPair;
+pub(crate) struct InstrContinuePair;
 /// `break` statement.
 pub(crate) struct InstrBreak;
 /// Stop all the iterations to release mutation locks before `return`.
@@ -1408,6 +1434,113 @@ impl<'v> BcInstr<'v> for InstrContinue {
                 InstrControl::Next(ip.add_rel_neg(*begin))
             }
             None => {
+                iter.get_ref().iter_stop();
+                InstrControl::Next(ip.add_rel(*end))
+            }
+        }
+    }
+}
+
+type PairSpan<'v> = ValueTyped<'v, StarlarkAnyComplex<FrameSpan<'v>>>;
+
+impl<'v> BcInstr<'v> for InstrIterPair {
+    type Arg = (
+        BcSlotIn,
+        LoopDepth,
+        BcSlotOut,
+        [BcSlotOut; 2],
+        PairSpan<'v>,
+        BcAddrOffset,
+    );
+
+    #[inline(always)]
+    fn run<'b>(
+        eval: &mut Evaluator<'v, '_, '_>,
+        frame: BcFramePtr<'v>,
+        ip: BcPtrAddr<'b>,
+        (over, loop_depth, iter_slot, targets, span, end): &(
+            BcSlotIn,
+            LoopDepth,
+            BcSlotOut,
+            [BcSlotOut; 2],
+            PairSpan<'v>,
+            BcAddrOffset,
+        ),
+    ) -> InstrControl<'v, 'b> {
+        let over = frame.get_bc_slot(*over);
+        let iter = match over.get_ref().iterate(eval.heap()) {
+            Ok(iter) => iter,
+            Err(e) => return InstrControl::Err(e),
+        };
+        match iter.get_ref().iter_next_pair(0, eval.heap()).kind() {
+            IterNextPairKind::Pair(first, second) => {
+                frame.set_bc_slot(*iter_slot, iter);
+                frame.set_bc_slot(targets[0], first);
+                frame.set_bc_slot(targets[1], second);
+                frame.set_iter_index(*loop_depth, 1);
+                InstrControl::Next(ip.add_instr::<Self>())
+            }
+            IterNextPairKind::Item(item) => {
+                frame.set_bc_slot(*iter_slot, iter);
+                frame.set_iter_index(*loop_depth, 1);
+                match unpack_pair_item(eval, frame, item, targets, &span.as_ref().value) {
+                    Ok(()) => InstrControl::Next(ip.add_instr::<Self>()),
+                    Err(e) => InstrControl::Err(e),
+                }
+            }
+            IterNextPairKind::Stop => {
+                iter.get_ref().iter_stop();
+                InstrControl::Next(ip.add_rel(*end))
+            }
+        }
+    }
+}
+
+impl<'v> BcInstr<'v> for InstrContinuePair {
+    type Arg = (
+        BcSlotIn,
+        LoopDepth,
+        [BcSlotOut; 2],
+        PairSpan<'v>,
+        BcAddrOffsetNeg,
+        BcAddrOffset,
+    );
+
+    #[inline(always)]
+    fn run<'b>(
+        eval: &mut Evaluator<'v, '_, '_>,
+        frame: BcFramePtr<'v>,
+        ip: BcPtrAddr<'b>,
+        (iter, loop_depth, targets, span, begin, end): &(
+            BcSlotIn,
+            LoopDepth,
+            [BcSlotOut; 2],
+            PairSpan<'v>,
+            BcAddrOffsetNeg,
+            BcAddrOffset,
+        ),
+    ) -> InstrControl<'v, 'b> {
+        if let Err(e) = eval.report_forward_progress() {
+            return InstrControl::Err(e);
+        }
+        let iter = frame.get_bc_slot(*iter);
+        let loop_depth = *loop_depth;
+        let i = frame.get_iter_index(loop_depth);
+        match iter.get_ref().iter_next_pair(i, eval.heap()).kind() {
+            IterNextPairKind::Pair(first, second) => {
+                frame.set_iter_index(loop_depth, i + 1);
+                frame.set_bc_slot(targets[0], first);
+                frame.set_bc_slot(targets[1], second);
+                InstrControl::Next(ip.add_rel_neg(*begin))
+            }
+            IterNextPairKind::Item(item) => {
+                frame.set_iter_index(loop_depth, i + 1);
+                match unpack_pair_item(eval, frame, item, targets, &span.as_ref().value) {
+                    Ok(()) => InstrControl::Next(ip.add_rel_neg(*begin)),
+                    Err(e) => InstrControl::Err(e),
+                }
+            }
+            IterNextPairKind::Stop => {
                 iter.get_ref().iter_stop();
                 InstrControl::Next(ip.add_rel(*end))
             }

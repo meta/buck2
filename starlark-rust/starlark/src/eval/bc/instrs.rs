@@ -40,6 +40,7 @@ use crate::eval::bc::addr::BcPtrAddr;
 use crate::eval::bc::instr::BcInstr;
 use crate::eval::bc::instr_impl::InstrEnd;
 use crate::eval::bc::instr_impl::InstrIter;
+use crate::eval::bc::instr_impl::InstrIterPair;
 use crate::eval::bc::opcode::BcOpcode;
 use crate::eval::bc::opcode::BcOpcodeHandler;
 use crate::eval::bc::repr::BC_INSTR_ALIGN;
@@ -451,6 +452,9 @@ impl<'v> BcInstrs<'v> {
             if opcode == BcOpcode::Iter {
                 let for_loop = ptr.get_instr::<'v, InstrIter>();
                 loop_ends.push(ip.offset(for_loop.arg.4));
+            } else if opcode == BcOpcode::IterPair {
+                let for_loop = ptr.get_instr::<'v, InstrIterPair>();
+                loop_ends.push(ip.offset(for_loop.arg.5));
             }
         }
         Ok(())

@@ -34,9 +34,11 @@ use crate::eval::bc::instr_impl::InstrBr;
 use crate::eval::bc::instr_impl::InstrBreak;
 use crate::eval::bc::instr_impl::InstrConst;
 use crate::eval::bc::instr_impl::InstrContinue;
+use crate::eval::bc::instr_impl::InstrContinuePair;
 use crate::eval::bc::instr_impl::InstrIfBr;
 use crate::eval::bc::instr_impl::InstrIfNotBr;
 use crate::eval::bc::instr_impl::InstrIter;
+use crate::eval::bc::instr_impl::InstrIterPair;
 use crate::eval::bc::instr_impl::InstrIterStop;
 use crate::eval::bc::instr_impl::InstrLoadLocal;
 use crate::eval::bc::instr_impl::InstrLoadLocalCaptured;
@@ -145,11 +147,20 @@ impl<'v> BcStatementLocations<'v> {
 }
 
 /// For loop during bytecode write.
-struct BcWriterForLoop {
+#[derive(Clone, Copy)]
+enum BcWriterForVar<'f> {
+    Item(BcSlotOut),
+    Pair(
+        [BcSlotOut; 2],
+        ValueTyped<'f, StarlarkAnyComplex<FrameSpan<'f>>>,
+    ),
+}
+
+struct BcWriterForLoop<'f> {
     /// Iterator variable.
     iter: BcSlotIn,
     /// Variable to store the next value in.
-    var: BcSlotOut,
+    var: BcWriterForVar<'f>,
     /// Address of the first instruction in the loop body.
     inner_addr: BcAddr,
     /// Addresses to patch with the address of the instruction after the loop.
@@ -176,7 +187,7 @@ pub(crate) struct BcWriter<'f> {
     /// Max observed stack size.
     max_stack_size: u32,
     /// Current loop depth.
-    for_loops: Vec<BcWriterForLoop>,
+    for_loops: Vec<BcWriterForLoop<'f>>,
     /// Max observed loop depth.
     max_loop_depth: LoopDepth,
 
@@ -453,18 +464,30 @@ impl<'f> BcWriter<'f> {
         let loop_depth = LoopDepth(self.for_loops.len().checked_sub(1).unwrap() as u32);
         let for_loop = self.for_loops.last().unwrap();
         let jump_back = self.ip().offset_from(for_loop.inner_addr).neg();
-        let var = for_loop.var;
-        let (addr, arg) = self.write_instr_ret_arg::<InstrContinue>(
-            span,
-            (
-                for_loop.iter,
-                loop_depth,
-                var,
-                jump_back,
-                BcAddrOffset::FORWARD,
-            ),
-        );
-        let end_patch = self.instrs.addr_to_patch(addr, unsafe { &(*arg).4 });
+        let iter = for_loop.iter;
+        let end_patch = match for_loop.var {
+            BcWriterForVar::Item(var) => {
+                let (addr, arg) = self.write_instr_ret_arg::<InstrContinue>(
+                    span,
+                    (iter, loop_depth, var, jump_back, BcAddrOffset::FORWARD),
+                );
+                self.instrs.addr_to_patch(addr, unsafe { &(*arg).4 })
+            }
+            BcWriterForVar::Pair(targets, targets_span) => {
+                let (addr, arg) = self.write_instr_ret_arg::<InstrContinuePair>(
+                    span,
+                    (
+                        iter,
+                        loop_depth,
+                        targets,
+                        targets_span,
+                        jump_back,
+                        BcAddrOffset::FORWARD,
+                    ),
+                );
+                self.instrs.addr_to_patch(addr, unsafe { &(*arg).5 })
+            }
+        };
         let for_loop = self.for_loops.last_mut().unwrap();
         for_loop.end_addrs_to_patch.push(end_patch);
     }
@@ -486,6 +509,33 @@ impl<'f> BcWriter<'f> {
         span: FrameSpan<'f>,
         body: impl FnOnce(&mut BcWriter<'f>),
     ) {
+        self.write_for_impl(over, BcWriterForVar::Item(var), span, body)
+    }
+
+    pub(crate) fn write_for_pair(
+        &mut self,
+        over: BcSlotIn,
+        targets: [BcSlotOut; 2],
+        targets_span: FrameSpan<'f>,
+        span: FrameSpan<'f>,
+        body: impl FnOnce(&mut BcWriter<'f>),
+    ) {
+        let targets_span = self.alloc_file_span(targets_span);
+        self.write_for_impl(
+            over,
+            BcWriterForVar::Pair(targets, targets_span),
+            span,
+            body,
+        )
+    }
+
+    fn write_for_impl(
+        &mut self,
+        over: BcSlotIn,
+        var: BcWriterForVar<'f>,
+        span: FrameSpan<'f>,
+        body: impl FnOnce(&mut BcWriter<'f>),
+    ) {
         // Allocate a slot to store the iterator.
         self.alloc_slot(|iter, bc| {
             // Definitely assigned save/restore is redundant here, it is performed more precisely
@@ -493,11 +543,29 @@ impl<'f> BcWriter<'f> {
             let definitely_assigned = bc.save_definitely_assigned();
 
             let loop_depth = LoopDepth(bc.for_loops.len() as u32);
-            let (addr, arg) = bc.write_instr_ret_arg::<InstrIter>(
-                span,
-                (over, loop_depth, iter.to_out(), var, BcAddrOffset::FORWARD),
-            );
-            let end_patch = bc.instrs.addr_to_patch(addr, unsafe { &(*arg).4 });
+            let end_patch = match var {
+                BcWriterForVar::Item(var) => {
+                    let (addr, arg) = bc.write_instr_ret_arg::<InstrIter>(
+                        span,
+                        (over, loop_depth, iter.to_out(), var, BcAddrOffset::FORWARD),
+                    );
+                    bc.instrs.addr_to_patch(addr, unsafe { &(*arg).4 })
+                }
+                BcWriterForVar::Pair(targets, targets_span) => {
+                    let (addr, arg) = bc.write_instr_ret_arg::<InstrIterPair>(
+                        span,
+                        (
+                            over,
+                            loop_depth,
+                            iter.to_out(),
+                            targets,
+                            targets_span,
+                            BcAddrOffset::FORWARD,
+                        ),
+                    );
+                    bc.instrs.addr_to_patch(addr, unsafe { &(*arg).5 })
+                }
+            };
             bc.for_loops.push(BcWriterForLoop {
                 inner_addr: bc.ip(),
                 end_addrs_to_patch: vec![end_patch],

@@ -1,0 +1,27 @@
+# @generated
+# To regenerate, run:
+# ```
+# STARLARK_RUST_REGENERATE_GOLDEN_TESTS=1 cargo test -p starlark --lib
+# ```
+
+def test(x):
+  for k, v in x:
+    if k: continue
+    noop(v)
+
+# Bytecode:
+
+Max stack size: 2
+Instructions:
+        # instrs.star.bzl:2:3-4:12
+     0: IterPair &x 0 ->&3 ->&k ->&v instrs.star.bzl:2:7-11 184
+          # instrs.star.bzl:3:5-4:1
+  >   40: IfNotBr &k 96
+          # instrs.star.bzl:3:11-19
+      56: ContinuePair &3 0 ->&k ->&v instrs.star.bzl:2:7-11 40 184
+          # instrs.star.bzl:4:5-12
+  >   96: CallFrozenNativePos noop &2..&3 instrs.star.bzl:4:5-12 ->&4
+          # instrs.star.bzl:4:5-12
+     144: ContinuePair &3 0 ->&k ->&v instrs.star.bzl:2:7-11 40 184
+  >184: ReturnConst None
+   200: End

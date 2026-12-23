@@ -622,7 +622,6 @@ impl<'v> AValueDynFull<'v> {
     }
 
     #[inline]
-    #[expect(dead_code, reason = "the caller is the loop instruction of D69204289")]
     pub(crate) fn iter_next_pair(self, index: usize, heap: Heap<'v>) -> IterNextPair<'v> {
         (self.avalue.vtable.starlark_value.iter_next_pair)(self.value, index, heap)
     }

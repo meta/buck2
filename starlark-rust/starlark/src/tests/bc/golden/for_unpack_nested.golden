@@ -13,12 +13,11 @@ def test(x):
 Max stack size: 3
 Instructions:
         # instrs.star.bzl:2:3-3:18
-     0: Iter &x 0 ->&5 ->&4 144
-  >   24: Unpack &4 AnyArray([BcSlotOut(BcSlot(1)), BcSlotOut(BcSlot(6))])
-      48: Unpack &6 AnyArray([BcSlotOut(BcSlot(2)), BcSlotOut(BcSlot(3))])
+     0: IterPair &x 0 ->&5 ->&a ->&4 instrs.star.bzl:2:7-16 152
+  >   40: Unpack &4 AnyArray([BcSlotOut(BcSlot(2)), BcSlotOut(BcSlot(3))])
           # instrs.star.bzl:3:5-18
-      72: CallFrozenNativePos noop &1..&4 instrs.star.bzl:3:5-18 ->&6
+      64: CallFrozenNativePos noop &1..&4 instrs.star.bzl:3:5-18 ->&6
           # instrs.star.bzl:3:5-18
-     120: Continue &5 0 ->&4 24 144
-  >144: ReturnConst None
-   160: End
+     112: ContinuePair &5 0 ->&a ->&4 instrs.star.bzl:2:7-16 40 152
+  >152: ReturnConst None
+   168: End

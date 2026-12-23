@@ -89,10 +89,6 @@ pub struct IterNextPair<'v> {
     second: Option<Value<'v>>,
 }
 
-#[expect(
-    dead_code,
-    reason = "the fields are read by the loop instruction of D69204289"
-)]
 pub(crate) enum IterNextPairKind<'v> {
     Pair(Value<'v>, Value<'v>),
     Item(Value<'v>),
@@ -142,7 +138,6 @@ impl<'v> IterNextPair<'v> {
     }
 
     #[inline]
-    #[expect(dead_code, reason = "the caller is the loop instruction of D69204289")]
     pub(crate) fn kind(self) -> IterNextPairKind<'v> {
         match (self.first, self.second) {
             (Some(first), Some(second)) => IterNextPairKind::Pair(first, second),

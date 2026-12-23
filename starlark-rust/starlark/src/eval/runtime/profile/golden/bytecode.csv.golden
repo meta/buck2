@@ -78,6 +78,8 @@ Opcode,Count,Count / Total
 "CheckType",0,"0.000"
 "Br",0,"0.000"
 "IfBr",0,"0.000"
+"IterPair",0,"0.000"
+"ContinuePair",0,"0.000"
 "Break",0,"0.000"
 "IterStop",0,"0.000"
 "ReturnCheckType",0,"0.000"

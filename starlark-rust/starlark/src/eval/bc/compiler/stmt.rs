@@ -33,6 +33,7 @@ use crate::eval::compiler::stmt::StmtCompileContext;
 use crate::eval::compiler::stmt::StmtCompiled;
 use crate::eval::compiler::stmt::StmtsCompiled;
 use crate::eval::runtime::frame_span::FrameSpan;
+use crate::eval::runtime::slots::LocalSlotId;
 use crate::values::FrozenHeap;
 use crate::values::StringValue;
 use crate::values::Value;
@@ -68,6 +69,39 @@ pub(crate) fn write_for_with_over<'f>(
             bc.write_for(over, var.to_bc_slot().to_out(), span, |bc| {
                 bc.mark_definitely_assigned(var);
                 body(bc);
+            })
+        } else if let AssignCompiledValue::Tuple(targets) = &var.node
+            && let [first, second] = targets.as_slice()
+        {
+            let first_local = first.as_local_non_captured();
+            let second_local = second
+                .as_local_non_captured()
+                .filter(|local| first_local.is_some() || !first.may_touch_local(*local));
+            let temps = first_local.is_none() as u32 + second_local.is_none() as u32;
+            bc.alloc_slots(temps, |slots, bc| {
+                let mut temp = slots.iter();
+                let mut slot = |local: Option<LocalSlotId>| match local {
+                    Some(local) => local.to_bc_slot(),
+                    None => temp.next().unwrap(),
+                };
+                let first_slot = slot(first_local);
+                let second_slot = slot(second_local);
+                bc.write_for_pair(
+                    over,
+                    [first_slot.to_out(), second_slot.to_out()],
+                    var.span,
+                    span,
+                    |bc| {
+                        if first_local.is_none() {
+                            first.write_bc(first_slot.to_in(), bc);
+                        }
+                        if second_local.is_none() {
+                            second.write_bc(second_slot.to_in(), bc);
+                        }
+                        var.mark_definitely_assigned_after(bc);
+                        body(bc);
+                    },
+                )
             })
         } else {
             // General case, e. g. `for (x, y[0]) in ...: ...`,

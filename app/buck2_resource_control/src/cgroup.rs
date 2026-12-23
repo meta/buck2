@@ -119,6 +119,19 @@ pub(crate) struct EffectiveResourceConstraints {
 pub(crate) struct EnabledControllers(Arc<[String]>);
 
 impl EnabledControllers {
+    /// The controllers buck2 enables below a cgroup whose `cgroup.controllers` reads
+    /// `available`. Nothing in buck2 uses `cpuset`, so buck2 leaves that controller to whoever
+    /// owns the parent cgroup instead of claiming it for its whole tree.
+    fn to_enable(available: &str) -> Self {
+        Self(
+            available
+                .split_whitespace()
+                .filter(|controller| *controller != "cpuset")
+                .map(|controller| format!("+{}", controller))
+                .collect(),
+        )
+    }
+
     pub(crate) fn contains(&self, controller: &str) -> bool {
         self.0.iter().any(|c| &c[1..] == controller)
     }
@@ -191,7 +204,9 @@ impl<M: MemoryMonitoring, K: CgroupKind> Cgroup<M, K> {
         &self.dir
     }
 
-    pub(crate) async fn read_enabled_controllers(&self) -> buck2_error::Result<EnabledControllers> {
+    pub(crate) async fn read_controllers_to_enable(
+        &self,
+    ) -> buck2_error::Result<EnabledControllers> {
         let controllers_file = CgroupFile::open(
             self.dir.dupe(),
             FileNameBuf::unchecked_new("cgroup.controllers"),
@@ -199,12 +214,7 @@ impl<M: MemoryMonitoring, K: CgroupKind> Cgroup<M, K> {
         )
         .await?;
         let controllers = controllers_file.read_to_string().await?;
-        Ok(EnabledControllers(
-            controllers
-                .split_whitespace()
-                .map(|s| format!("+{}", s))
-                .collect(),
-        ))
+        Ok(EnabledControllers::to_enable(&controllers))
     }
 
     /// Set the memory.high limit for this cgroup
@@ -240,22 +250,6 @@ impl<M: MemoryMonitoring, K: CgroupKind> Cgroup<M, K> {
         )
         .await?
         .write(memory_swap_max.to_owned())
-        .await
-    }
-
-    /// Set the cpuset.cpus value for this cgroup, restricting which CPU cores
-    /// processes in this cgroup can run on.
-    ///
-    /// `value` is a comma/range list of CPU IDs (e.g., `"0-3"` or `"0,1,2,3"`).
-    /// An empty string clears the value and the leaf inherits from its parent.
-    pub async fn set_cpuset_cpus(&self, value: &str) -> buck2_error::Result<()> {
-        CgroupFile::open(
-            self.dir.dupe(),
-            FileNameBuf::unchecked_new("cpuset.cpus"),
-            CgroupFileMode::ReadWrite,
-        )
-        .await?
-        .write(value.to_owned())
         .await
     }
 
@@ -892,7 +886,7 @@ impl CgroupMinimal {
         // At this point the one process in that cgroup is dead, so it's ok to treat it as a minimal
         // one again
         let cgroup = Self::try_from_path(path.to_buf()).await.unwrap();
-        let controllers = cgroup.read_enabled_controllers().await.unwrap();
+        let controllers = cgroup.read_controllers_to_enable().await.unwrap();
         let parent = cgroup
             .enable_subtree_control_and_into_internal(controllers)
             .await
@@ -966,7 +960,7 @@ impl Cgroup<NoMemoryMonitoring, CgroupKindLeaf> {
 impl Cgroup<NoMemoryMonitoring, CgroupKindInternal> {
     pub(crate) async fn create_internal_for_test() -> Option<Self> {
         let cgroup = Cgroup::create_minimal_for_test().await?;
-        let controllers = cgroup.read_enabled_controllers().await.unwrap();
+        let controllers = cgroup.read_controllers_to_enable().await.unwrap();
         Some(
             cgroup
                 .enable_subtree_control_and_into_internal(controllers)
@@ -988,6 +982,7 @@ mod tests {
     use buck2_util::process::background_command;
     use dupe::Dupe;
 
+    use super::EnabledControllers;
     use super::is_process_gone_error;
     use super::orphans_among;
     use super::process_name;
@@ -1007,6 +1002,16 @@ mod tests {
         assert!(!is_process_gone_error(&std::io::Error::from_raw_os_error(
             nix::libc::EPERM,
         )));
+    }
+
+    #[test]
+    fn test_controllers_to_enable_excludes_cpuset() {
+        let controllers = EnabledControllers::to_enable("cpuset cpu io memory pids\n");
+        assert_eq!(
+            controllers.0.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["+cpu", "+io", "+memory", "+pids"]
+        );
+        assert!(!controllers.contains("cpuset"));
     }
 
     #[tokio::test]
@@ -1205,7 +1210,7 @@ mod tests {
         let Some(cgroup) = Cgroup::create_minimal_for_test().await else {
             return;
         };
-        let controllers = cgroup.read_enabled_controllers().await.unwrap();
+        let controllers = cgroup.read_controllers_to_enable().await.unwrap();
         let parent = cgroup
             .enable_subtree_control_and_into_internal(controllers)
             .await

@@ -75,21 +75,6 @@ jobs:
     - name: Let LLDB attach to a running process
       run: sudo sysctl -w kernel.yama.ptrace_scope=0
       shell: bash
-    # With resource control on, buck2 runs its daemon in a scope of the user's
-    # systemd session and expects the cpuset controller there. systemd gives a
-    # session the controllers its `Delegate` names, and the user manager has to
-    # start again to get them. The step fails if a scope still has no cpuset.
-    - name: Give the user's systemd session the cpuset controller
-      run: |
-        sudo mkdir -p /etc/systemd/system/user@.service.d
-        printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf
-        sudo systemctl daemon-reload
-        sudo systemctl restart "user@$(id -u).service"
-        controllers=$(systemd-run --user --scope --quiet --collect --property=Delegate=yes --slice=buck2 \
-          sh -c 'cut -d: -f3 /proc/self/cgroup | sed "s|.*|/sys/fs/cgroup&/cgroup.controllers|" | xargs cat')
-        echo "A scope of the session has: $controllers"
-        [[ " $controllers " == *" cpuset "* ]]
-      shell: bash
     # The open source test runner runs each test target's binary once, with all
     # its test cases: buck2 runs a binary per core, each with 4 test cases at a
     # time, and gives a binary 30 minutes. The script runs a test target that

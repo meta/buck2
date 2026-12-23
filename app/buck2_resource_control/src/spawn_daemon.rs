@@ -86,7 +86,7 @@ async fn get_daemon_spawner(init: &ResourceControlInit) -> buck2_error::Result<D
 
             let path = CgroupPathBuf::new_in_cgroup_fs(path);
             let parent = CgroupMinimal::try_from_path(path).await?;
-            let controllers = parent.read_enabled_controllers().await?;
+            let controllers = parent.read_controllers_to_enable().await?;
             for controller in ["memory", "cpu"] {
                 if !controllers.contains(controller) {
                     return Err(buck2_error::buck2_error!(

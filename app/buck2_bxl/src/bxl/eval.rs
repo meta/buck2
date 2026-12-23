@@ -378,7 +378,7 @@ pub(crate) fn get_bxl_callable(
     let callable = bxl_module
         .env()
         .get_any_visibility(&spec.name)
-        .map_err(|e| from_any_with_tag(e, buck2_error::ErrorTag::Tier0))?
+        .map_err(|e| from_any_with_tag(e, buck2_error::ErrorTag::Input))?
         .0;
 
     Ok(callable.downcast_starlark::<FrozenBxlFunction<'static>>()?)

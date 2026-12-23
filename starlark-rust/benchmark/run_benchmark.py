@@ -106,6 +106,12 @@ def main():
         help="Path to a prebuilt starlark binary; skips the cargo build",
     )
     parser.add_argument(
+        "--baseline",
+        default=None,
+        type=str,
+        help="Path to a prebuilt starlark binary to compare against, instead of python3",
+    )
+    parser.add_argument(
         "benchmarks",
         nargs="*",
         type=str,
@@ -119,6 +125,16 @@ def main():
         for name, file in benchmarks.items():
             if len(args.benchmarks) == 0 or name in args.benchmarks:
                 print("Benchmarking: " + name + " ", end="", flush=True)
+                if args.baseline is not None:
+                    (base, st) = absh(
+                        (args.baseline, file), (starlark, file), repeat=args.repeat
+                    )
+                    print(
+                        "Baseline {:.2f}s, Starlark Rust {:.2f}s  Starlark/Baseline {:.2f}%".format(
+                            base, st, (st / base) * 100
+                        )
+                    )
+                    continue
                 (py, st) = absh(("python3", file), (starlark, file), repeat=args.repeat)
                 print(
                     "Python3 {:.2f}s, Starlark Rust {:.2f}s  Starlark/Python {:.2f}%".format(

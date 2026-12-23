@@ -82,17 +82,23 @@ impl FileWatcherEvent {
     }
 }
 
-/// The values at `path` in the events of the last command's event log, for each event that has
-/// one, reading the log in `rel_cwd` if given.
+/// The values at `path` in the events of the event log of the command `trace_id`, for each event
+/// that has one, reading the log in `rel_cwd` if given.
+///
+/// Not the most recent log: on EdenFS logs have no creation time, so `log show` orders them by
+/// name, which only has the second the command started.
 async fn filter_events(
     buck: &Buck,
     path: &[&str],
     rel_cwd: Option<&Path>,
+    trace_id: &str,
 ) -> anyhow::Result<Vec<Value>> {
-    let log = match rel_cwd {
-        Some(rel_cwd) => buck.log(&["show"]).rel_cwd(rel_cwd).await?,
-        None => buck.log(&["show"]).await?,
-    };
+    let trace_id = format!("--trace-id={trace_id}");
+    let mut log = buck.log(&["show", &trace_id, "--no-remote"]);
+    if let Some(rel_cwd) = rel_cwd {
+        log = log.rel_cwd(rel_cwd);
+    }
+    let log = log.await?;
     log.stdout
         .trim()
         .lines()
@@ -118,10 +124,15 @@ pub async fn get_file_watcher_events_for(
     target_pattern: &str,
     rel_cwd: Option<&Path>,
 ) -> anyhow::Result<(bool, Vec<FileWatcherEvent>)> {
-    match rel_cwd {
-        Some(rel_cwd) => buck.targets(&[target_pattern]).rel_cwd(rel_cwd).await?,
-        None => buck.targets(&[target_pattern]).await?,
-    };
+    let build_id_file = buck.cwd().with_extension("build-id");
+    let write_build_id = format!("--write-build-id={}", build_id_file.display());
+    let mut targets = buck.targets(&[target_pattern, &write_build_id]);
+    if let Some(rel_cwd) = rel_cwd {
+        targets = targets.rel_cwd(rel_cwd);
+    }
+    targets.await?;
+    let trace_id = tokio::fs::read_to_string(&build_id_file).await?;
+    let trace_id = trace_id.trim();
     let filtered_events = filter_events(
         buck,
         &[
@@ -134,6 +145,7 @@ pub async fn get_file_watcher_events_for(
             "events",
         ],
         rel_cwd,
+        trace_id,
     )
     .await?;
     let file_watcher_events = parse_events(&filtered_events)?;
@@ -150,6 +162,7 @@ pub async fn get_file_watcher_events_for(
             "fresh_instance",
         ],
         rel_cwd,
+        trace_id,
     )
     .await?;
     let fresh_instance = fresh_instance

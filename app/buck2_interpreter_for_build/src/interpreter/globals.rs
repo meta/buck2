@@ -14,6 +14,7 @@ use buck2_interpreter::downstream_crate_starlark_defs::REGISTER_BUCK2_BUILD_API_
 use buck2_interpreter::downstream_crate_starlark_defs::REGISTER_BUCK2_BUILD_API_INTERNALS;
 use buck2_interpreter::downstream_crate_starlark_defs::REGISTER_BUCK2_BXL_GLOBALS;
 use buck2_interpreter::downstream_crate_starlark_defs::REGISTER_BUCK2_CFG_CONSTRUCTOR_GLOBALS;
+use buck2_interpreter::downstream_crate_starlark_defs::REGISTER_BUCK2_CFG_CONSTRUCTOR_INTERNALS;
 use buck2_interpreter::downstream_crate_starlark_defs::REGISTER_BUCK2_TRANSITION_GLOBALS;
 use buck2_interpreter::starlark_promise::register_promise;
 use buck2_interpreter::types::cell_path::register_cell_path;
@@ -135,6 +136,7 @@ fn register_all_natives(builder: &mut GlobalsBuilder) {
 fn register_all_internals(builder: &mut GlobalsBuilder) {
     register_internals(builder);
     from_late_binding(&REGISTER_BUCK2_BUILD_API_INTERNALS, builder);
+    from_late_binding(&REGISTER_BUCK2_CFG_CONSTRUCTOR_INTERNALS, builder);
     register_select_internal(builder);
     register_xml(builder);
 }

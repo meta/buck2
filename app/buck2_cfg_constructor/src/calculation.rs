@@ -222,4 +222,14 @@ impl CfgConstructorCalculationImpl for CfgConstructorCalculationInstance {
         };
         Ok(ctx.compute(&key).await?.dupe()?)
     }
+
+    async fn named_constraint_settings(
+        &self,
+        ctx: &mut DiceComputations<'_>,
+    ) -> buck2_error::Result<Option<Arc<Vec<TargetLabel>>>> {
+        Ok(get_cfg_constructor(ctx)
+            .await?
+            .as_ref()
+            .and_then(|cfg_constructor| cfg_constructor.named_constraint_settings().duped()))
+    }
 }

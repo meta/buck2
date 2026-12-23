@@ -1,0 +1,55 @@
+load(":defs.bzl", "parent_rule", "test_rule")
+
+constraint(
+    name = "build_mode",
+    default = "debug",
+    values = [
+        "debug",
+        "release",
+    ],
+)
+
+constraint_setting(name = "os")
+
+constraint_value(
+    name = "linux",
+    constraint_setting = ":os",
+)
+
+constraint(
+    name = "plumbing",
+    default = "off",
+    values = [
+        "off",
+        "on",
+    ],
+)
+
+platform(
+    name = "my_platform",
+    constraint_values = [
+        ":build_mode[debug]",
+        ":linux",
+        ":plumbing[off]",
+    ],
+)
+
+test_rule(
+    name = "plain",
+    default_target_platform = ":my_platform",
+    modifiers = [
+        "root//:build_mode[release]",
+        "root//:plumbing[on]",
+    ],
+)
+
+test_rule(
+    name = "child",
+    default_target_platform = ":my_platform",
+)
+
+parent_rule(
+    name = "parent",
+    default_target_platform = ":my_platform",
+    dep = ":child",
+)

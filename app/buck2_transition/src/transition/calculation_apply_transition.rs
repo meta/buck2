@@ -35,6 +35,8 @@ use buck2_interpreter::print_handler::EventDispatcherPrintHandler;
 use buck2_interpreter::soft_error::Buck2StarlarkSoftErrorHandler;
 use buck2_node::attrs::configured_attr::ConfiguredAttr;
 use buck2_node::attrs::display::AttrDisplayWithContextExt;
+use buck2_node::cfg_constructor::CFG_CONSTRUCTOR_CALCULATION_IMPL;
+use buck2_node::cfg_constructor::NamedConstraintSettings;
 use derive_more::Display;
 use dice::DiceComputations;
 use dice::EqualityBehavior;
@@ -157,12 +159,19 @@ async fn do_apply_transition(
         let provider_collection_value = ctx.fetch_transition_function_reference(t).await?;
         refs.push((s, provider_collection_value));
     }
+    let named_constraint_settings = NamedConstraintSettings(
+        CFG_CONSTRUCTOR_CALCULATION_IMPL
+            .get()?
+            .named_constraint_settings(ctx)
+            .await?,
+    );
     let print = EventDispatcherPrintHandler(get_dispatcher());
     let eval_kind = StarlarkEvalKind::Transition(Arc::new(transition_id.clone()));
     let provider = StarlarkEvaluatorProvider::new(ctx, eval_kind).await?;
     BuckStarlarkModule::with_profiling(|module| {
         let (finished_eval, res) =
             provider.with_evaluator(&module, cancellation.into(), |eval, _| {
+                eval.extra = Some(&named_constraint_settings);
                 eval.set_print_handler(&print);
                 eval.set_soft_error_handler(&Buck2StarlarkSoftErrorHandler);
                 let refs = module

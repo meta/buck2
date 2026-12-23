@@ -42,6 +42,24 @@ def cfg_name(cfg: ConfigurationInfo) -> str:
 
     name_list = []
     constraints = {str(key): value for key, value in cfg.constraints.items()}
+
+    # A project that lists its own settings in `set_cfg_constructor` gets exactly those, in
+    # that order. Core hands the list to the cfg constructor and to transitions alike, since
+    # the label is part of a configuration's identity and the two have to agree.
+    # The deployed buck2 loading this prelude can predate the internal, and it also
+    # predates the `set_cfg_constructor` argument, so no project list can be in play.
+    get_named_constraint_settings = getattr(__internal__, "named_constraint_settings", None)
+    named_constraint_settings = get_named_constraint_settings() if get_named_constraint_settings else None
+    if named_constraint_settings != None:
+        for constraint_setting in named_constraint_settings:
+            if constraint_setting in constraints:
+                label = constraints[constraint_setting].label
+
+                # With the unified `constraint()` rule the target name is the setting itself,
+                # so the value is the subtarget, as in `:build_mode[release]`.
+                name_list.append(str(label.sub_target[0]) if label.sub_target else str(label.name))
+        return _CFG_PREFIX + "-".join(name_list) if name_list else _EMPTY_CFG_NAME
+
     for constraint_setting, transform in NAMED_CONSTRAINT_SETTINGS.items():
         constraint_name = None
         if constraint_setting in constraints:

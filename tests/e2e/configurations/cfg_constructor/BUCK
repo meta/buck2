@@ -35,3 +35,9 @@ rust_library(
     autocargo = {"ignore_rule": True},
     deps = ["fbcode//buck2/tests/e2e_util/rust:buck2_e2e"],
 )
+
+buck2_e2e_test(
+    name = "test_named_constraint_settings",
+    srcs = ["test_named_constraint_settings.rs"],
+    data_dir = "test_named_constraint_settings_data",
+)

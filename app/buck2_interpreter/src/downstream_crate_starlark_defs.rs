@@ -39,3 +39,7 @@ pub static REGISTER_BUCK2_BXL_GLOBALS: LateBinding<fn(&mut GlobalsBuilder)> =
 /// Globals defined in `buck2_cfg_constructor` crate.
 pub static REGISTER_BUCK2_CFG_CONSTRUCTOR_GLOBALS: LateBinding<fn(&mut GlobalsBuilder)> =
     LateBinding::new("REGISTER_BUCK2_CFG_CONSTRUCTOR_GLOBALS");
+
+/// `__internal__`s defined in `buck2_cfg_constructor` crate.
+pub static REGISTER_BUCK2_CFG_CONSTRUCTOR_INTERNALS: LateBinding<fn(&mut GlobalsBuilder)> =
+    LateBinding::new("REGISTER_BUCK2_CFG_CONSTRUCTOR_INTERNALS");

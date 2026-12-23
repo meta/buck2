@@ -14,6 +14,7 @@ pub(crate) mod registration;
 use std::borrow::Borrow;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -23,6 +24,7 @@ use buck2_common::dice::cells::HasCellResolver;
 use buck2_configuration_providers::platform_info::PlatformInfo;
 use buck2_core::configuration::data::ConfigurationData;
 use buck2_core::provider::label::ProvidersLabel;
+use buck2_core::target::label::label::TargetLabel;
 use buck2_core::unsafe_send_future::UnsafeSendFuture;
 use buck2_events::dispatch::get_dispatcher;
 use buck2_hash::BuckMutInsertionMap;
@@ -34,6 +36,7 @@ use buck2_interpreter::print_handler::EventDispatcherPrintHandler;
 use buck2_interpreter::soft_error::Buck2StarlarkSoftErrorHandler;
 use buck2_node::cfg_constructor::CFG_CONSTRUCTOR_CALCULATION_IMPL;
 use buck2_node::cfg_constructor::CfgConstructorImpl;
+use buck2_node::cfg_constructor::NamedConstraintSettings;
 use buck2_node::metadata::key::MetadataKey;
 use buck2_node::metadata::key::MetadataKeyRef;
 use buck2_node::modifiers::CfgModifiers;
@@ -74,6 +77,7 @@ pub(crate) struct CfgConstructor {
     pub(crate) key: MetadataKey,
     pub(crate) aliases: Option<OwnedFrozen<Value<'static>>>,
     pub(crate) extra_data: Option<OwnedFrozen<Value<'static>>>,
+    pub(crate) named_constraint_settings: Option<Arc<Vec<TargetLabel>>>,
 }
 
 async fn eval_pre_constraint_analysis<'v, 'a>(
@@ -87,9 +91,11 @@ async fn eval_pre_constraint_analysis<'v, 'a>(
     aliases: Option<Value<'v>>,
     extra_data: Option<Value<'v>>,
     configuring_exec_dep: bool,
+    named_constraint_settings: &'a NamedConstraintSettings,
     print: &'a EventDispatcherPrintHandler,
 ) -> buck2_error::Result<(Vec<String>, Value<'v>)> {
     reentrant_eval.with_evaluator(|eval| {
+        eval.extra = Some(named_constraint_settings);
         eval.set_print_handler(print);
         eval.set_soft_error_handler(&Buck2StarlarkSoftErrorHandler);
 
@@ -188,13 +194,15 @@ async fn analyze_constraints(
     Ok(res.into_iter().collect())
 }
 
-fn eval_post_constraint_analysis<'v>(
+fn eval_post_constraint_analysis<'v, 'a>(
     cfg_constructor_post_constraint_analysis: Value<'v>,
     params: Value<'v>,
-    eval: &mut ReentrantStarlarkEvaluator<'v, '_, '_>,
+    eval: &mut ReentrantStarlarkEvaluator<'v, 'a, '_>,
     refs_providers_map: BuckMutInsertionMap<String, FrozenProviderCollectionValue>,
+    named_constraint_settings: &'a NamedConstraintSettings,
 ) -> buck2_error::Result<&'v PlatformInfo<'v>> {
     eval.with_evaluator(|eval| {
+        eval.extra = Some(named_constraint_settings);
         let post_constraint_analysis_args = vec![
             (
                 "refs",
@@ -240,6 +248,8 @@ async fn eval_underlying(
 
     let eval_kind = StarlarkEvalKind::Unknown("constraint-analysis invocation".into());
     let provider = StarlarkEvaluatorProvider::new(ctx, eval_kind).await?;
+    let named_constraint_settings =
+        NamedConstraintSettings(cfg_constructor.named_constraint_settings.dupe());
 
     BuckStarlarkModule::with_profiling_async(async move |module| {
         let mut reentrant_eval = provider.make_reentrant_evaluator(&module, cancellation.into())?;
@@ -264,6 +274,7 @@ async fn eval_underlying(
             aliases,
             extra_data,
             configuring_exec_dep,
+            &named_constraint_settings,
             &print,
         )
         .await?;
@@ -277,6 +288,7 @@ async fn eval_underlying(
             params,
             &mut reentrant_eval,
             refs_providers_map,
+            &named_constraint_settings,
         )?
         .to_configuration(cfg.exec_marking().dupe())?;
 
@@ -322,6 +334,10 @@ impl CfgConstructorImpl for CfgConstructor {
 
     fn key(&self) -> &MetadataKeyRef {
         self.key.borrow()
+    }
+
+    fn named_constraint_settings(&self) -> Option<&Arc<Vec<TargetLabel>>> {
+        self.named_constraint_settings.as_ref()
     }
 }
 

@@ -48,6 +48,8 @@ and modifiers into its configuration:
 - `key` takes the prelude's `MODIFIER_METADATA_KEY`.
 - `aliases` gives short names to modifiers, for use on the command line.
 - `extra_data` is passed on to the functions. The prelude's need nothing in it.
+- `named_constraint_settings`, below, chooses which constraints name a
+  configuration. It can be left out.
 
 `set_cfg_constructor` can be called once, and only in the root `PACKAGE` file
 of the project.
@@ -83,10 +85,24 @@ native.set_cfg_constructor(
         release = "root//config:build_mode[release]",
     ),
     extra_data = struct(),
+    named_constraint_settings = [
+        "root//config:build_mode",
+        "prelude//os/constraints:os",
+        "prelude//cpu/constraints:cpu",
+    ],
 )
 ```
 
 An alias can also stand for a list of modifiers.
+
+`named_constraint_settings` lists the constraint settings whose values go
+into the name of a configuration, in the order they should appear. The name
+is a summary for people to read, so list the constraints that tell your
+configurations apart and leave the rest out. Buck2 uses the same list when a
+transition produces a configuration, so a configuration keeps its name
+however Buck2 reached it. Without the list, the prelude has no way to know
+which of a project's constraints matter, so they don't appear in names
+at all.
 
 A constraint changes a build once something `select`s on it. Usually that is a
 toolchain that the project declares itself: the demo toolchains that
@@ -123,10 +139,10 @@ To check which configuration a target gets:
 
 ```sh
 $ buck2 ctargets //app:server -m release
-root//app:server (cfg:<empty>#952593b9488909b5)
+root//app:server (cfg:release-linux-x86_64#<hash>)
 
-$ buck2 audit configurations 'cfg:<empty>#952593b9488909b5'
-cfg:<empty>#952593b9488909b5:
+$ buck2 audit configurations 'cfg:release-linux-x86_64#<hash>'
+cfg:release-linux-x86_64#<hash>:
   prelude//cpu/constraints:cpu[x86_64]       (prelude//cpu/constraints:cpu)
   prelude//os/constraints:os[linux]          (prelude//os/constraints:os)
   root//config:build_mode[release]           (root//config:build_mode)

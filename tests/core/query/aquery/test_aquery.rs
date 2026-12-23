@@ -201,6 +201,24 @@ async fn test_bxl_aquery_deps_filter(buck: &Buck) -> anyhow::Result<()> {
 }
 
 #[buck_test]
+async fn test_bxl_aquery_rdeps(buck: &Buck) -> anyhow::Result<()> {
+    buck.bxl(&["//:aquery.bxl:rdeps"]).await?;
+    Ok(())
+}
+
+#[buck_test]
+async fn test_bxl_aquery_allpaths(buck: &Buck) -> anyhow::Result<()> {
+    buck.bxl(&["//:aquery.bxl:allpaths"]).await?;
+    Ok(())
+}
+
+#[buck_test]
+async fn test_bxl_aquery_somepath(buck: &Buck) -> anyhow::Result<()> {
+    buck.bxl(&["//:aquery.bxl:somepath"]).await?;
+    Ok(())
+}
+
+#[buck_test]
 async fn test_bxl_aquery_eval(buck: &Buck) -> anyhow::Result<()> {
     let stdout = buck.bxl(&["//:aquery.bxl:eval"]).await?.stdout;
 

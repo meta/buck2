@@ -131,6 +131,136 @@ impl<'v> StarlarkValue<'v> for StarlarkAQueryCtx<'v> {
         Ok(eval.heap().alloc(set))
     }
 
+    /// The rdeps query for finding the transitive closure of reverse dependencies.
+    ///
+    /// `universe` and `from` take what `deps` takes; a single action or node goes in a list. A
+    /// target as `universe` stands for the actions of its default outputs and what they depend
+    /// on. With a `filter`, pass actions as `universe`, not a target.
+    ///
+    /// Sample usage:
+    /// ```python
+    /// def _impl_rdeps(ctx):
+    ///     actions = ctx.aquery().all_actions("root//bin:the_binary")
+    ///     compiles = ctx.aquery().attrfilter("category", "cxx_compile", actions)
+    ///     result = ctx.aquery().rdeps("root//bin:the_binary", compiles, 1)
+    ///     ctx.output.print(result)
+    /// ```
+    #[starlark(method)]
+    fn rdeps(
+        this: &StarlarkAQueryCtx<'v>,
+        #[starlark(require = pos)] universe: UnpackActionNodes<'v>,
+        #[starlark(require = pos)] from: UnpackActionNodes<'v>,
+        #[starlark(default = NoneType)] depth: NoneOr<i32>,
+        #[starlark(require = named, default = NoneType)] filter: NoneOr<&'v str>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
+        let set = this
+            .ctx
+            .via_dice(eval, |dice| {
+                dice.via(|dice| {
+                    async {
+                        let filter = filter
+                            .into_option()
+                            .map(buck2_query_parser::parse_expr)
+                            .transpose()?;
+                        let universe = unpack_action_nodes(this, dice, universe).await?;
+                        let targets = unpack_action_nodes(this, dice, from).await?;
+                        get_aquery_env(&this.ctx, &this.global_cfg_options_override)
+                            .await?
+                            .rdeps(
+                                dice,
+                                &universe,
+                                &targets,
+                                depth.into_option().into(),
+                                filter.as_ref().map(|expr| CapturedExpr { expr }).as_ref(),
+                            )
+                            .await
+                    }
+                    .boxed_local()
+                })
+            })
+            .map(StarlarkTargetSet::from)?;
+        Ok(eval.heap().alloc(set))
+    }
+
+    /// The `allpaths` query for computing all dependency paths from the actions of `from` to the
+    /// actions of `to`.
+    ///
+    /// With a `filter`, pass actions as `from`, not a target.
+    #[starlark(method)]
+    fn allpaths(
+        this: &StarlarkAQueryCtx<'v>,
+        #[starlark(require = pos)] from: UnpackActionNodes<'v>,
+        #[starlark(require = pos)] to: UnpackActionNodes<'v>,
+        #[starlark(require = named, default = NoneType)] filter: NoneOr<&'v str>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
+        let set = this
+            .ctx
+            .via_dice(eval, |dice| {
+                dice.via(|dice| {
+                    async {
+                        let filter = filter
+                            .into_option()
+                            .map(buck2_query_parser::parse_expr)
+                            .transpose()?;
+                        let from = unpack_action_nodes(this, dice, from).await?;
+                        let to = unpack_action_nodes(this, dice, to).await?;
+                        get_aquery_env(&this.ctx, &this.global_cfg_options_override)
+                            .await?
+                            .allpaths(
+                                dice,
+                                &from,
+                                &to,
+                                filter.as_ref().map(|expr| CapturedExpr { expr }).as_ref(),
+                            )
+                            .await
+                    }
+                    .boxed_local()
+                })
+            })
+            .map(StarlarkTargetSet::from)?;
+        Ok(eval.heap().alloc(set))
+    }
+
+    /// The somepath query, which returns the actions on one dependency path from `from` to `to`,
+    /// or an empty set when `from` does not depend on `to`.
+    #[starlark(method)]
+    fn somepath(
+        this: &StarlarkAQueryCtx<'v>,
+        #[starlark(require = pos)] from: UnpackActionNodes<'v>,
+        #[starlark(require = pos)] to: UnpackActionNodes<'v>,
+        #[starlark(require = named, default = NoneType)] filter: NoneOr<&'v str>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
+        let set = this
+            .ctx
+            .via_dice(eval, |dice| {
+                dice.via(|dice| {
+                    async {
+                        let filter = filter
+                            .into_option()
+                            .map(buck2_query_parser::parse_expr)
+                            .transpose()?;
+                        let from = unpack_action_nodes(this, dice, from).await?;
+                        let to = unpack_action_nodes(this, dice, to).await?;
+                        get_aquery_env(&this.ctx, &this.global_cfg_options_override)
+                            .await?
+                            .somepath(
+                                dice,
+                                &from,
+                                &to,
+                                filter.as_ref().map(|expr| CapturedExpr { expr }).as_ref(),
+                            )
+                            .await
+                    }
+                    .boxed_local()
+                })
+            })
+            .map(StarlarkTargetSet::from)?;
+        Ok(eval.heap().alloc(set))
+    }
+
     /// Obtain all the actions declared within the analysis of a given target.
     ///
     /// This operation only makes sense on a target literal (it is a simple passthrough when passed

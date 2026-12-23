@@ -245,3 +245,118 @@ deps_filter = bxl_main(
     impl = _impl_deps_filter,
     cli_args = {},
 )
+
+def _identifiers(nodes):
+    return [str(node.attrs.identifier) for node in nodes]
+
+def _chain_actions(ctx, identifier):
+    all_actions = ctx.aquery().all_actions("//:chain")
+    return ctx.aquery().attrfilter("identifier", identifier, all_actions)
+
+# Follows only the dependencies that are copy actions: of the edges of `//:chain`, the ones
+# from `top` and `extra` to `mid`.
+_COPY_DEPS = "kind(copy, first_order_deps())"
+
+def _impl_rdeps(ctx):
+    aquery = ctx.aquery()
+    all_actions = aquery.all_actions("//:chain")
+    leaf = _chain_actions(ctx, "leaf")
+    mid = _chain_actions(ctx, "mid")
+    leaf_query = "attrfilter(identifier, leaf, all_actions(//:chain))"
+
+    result = aquery.rdeps("//:chain", leaf)
+    _assert_eq(result, aquery.eval("rdeps(//:chain, {})".format(leaf_query)))
+    _assert_eq(sorted(_identifiers(result)), ["leaf", "mid", "top"])
+
+    # `extra` is in the universe only when the universe is every action of the target
+    result = aquery.rdeps(all_actions, [leaf[0].action()])
+    _assert_eq(result, aquery.eval("rdeps(all_actions(//:chain), {})".format(leaf_query)))
+    _assert_eq(sorted(_identifiers(result)), ["extra", "leaf", "mid", "top"])
+
+    result = aquery.rdeps("//:chain", leaf, 1)
+    _assert_eq(result, aquery.eval("rdeps(//:chain, {}, 1)".format(leaf_query)))
+    _assert_eq(sorted(_identifiers(result)), ["leaf", "mid"])
+    _assert_eq(sorted(_identifiers(aquery.rdeps("//:chain", leaf, depth = 0))), ["leaf"])
+
+    # A query string takes a filter only after a depth
+    result = aquery.rdeps(all_actions, mid, filter = _COPY_DEPS)
+    _assert_eq(
+        result,
+        aquery.eval("rdeps(all_actions(//:chain), attrfilter(identifier, mid, all_actions(//:chain)), 9, {})".format(_COPY_DEPS)),
+    )
+    _assert_eq(sorted(_identifiers(result)), ["extra", "mid", "top"])
+    _assert_eq(sorted(_identifiers(aquery.rdeps(all_actions, leaf, 9, filter = _COPY_DEPS))), ["leaf"])
+
+    result = aquery.rdeps(all_actions, leaf, 1, filter = "all_actions(first_order_deps())")
+    _assert_eq(sorted(_identifiers(result)), ["leaf", "mid"])
+
+rdeps = bxl_main(
+    impl = _impl_rdeps,
+    cli_args = {},
+)
+
+def _impl_allpaths(ctx):
+    aquery = ctx.aquery()
+    leaf = _chain_actions(ctx, "leaf")
+    mid = _chain_actions(ctx, "mid")
+    top = _chain_actions(ctx, "top")
+    leaf_query = "attrfilter(identifier, leaf, all_actions(//:chain))"
+
+    result = aquery.allpaths("//:chain", leaf)
+    _assert_eq(result, aquery.eval("allpaths(//:chain, {})".format(leaf_query)))
+    _assert_eq(sorted(_identifiers(result)), ["leaf", "mid", "top"])
+
+    result = aquery.allpaths([top[0].action()], [mid[0].action()])
+    _assert_eq(sorted(_identifiers(result)), ["mid", "top"])
+
+    # Both paths, where `somepath` returns one
+    side = _chain_actions(ctx, "side")
+    result = aquery.allpaths(top, leaf + side)
+    _assert_eq(sorted(_identifiers(result)), ["leaf", "mid", "side", "top"])
+    _assert_eq(len(aquery.somepath(top, leaf + side)), 2)
+
+    result = aquery.allpaths(top, mid, filter = _COPY_DEPS)
+    _assert_eq(
+        result,
+        aquery.eval("allpaths(attrfilter(identifier, top, all_actions(//:chain)), attrfilter(identifier, mid, all_actions(//:chain)), {})".format(_COPY_DEPS)),
+    )
+    _assert_eq(sorted(_identifiers(result)), ["mid", "top"])
+    _assert_eq(len(aquery.allpaths(top, leaf, filter = _COPY_DEPS)), 0)
+
+    result = aquery.allpaths(top, leaf, filter = "all_actions(first_order_deps())")
+    _assert_eq(sorted(_identifiers(result)), ["leaf", "mid", "top"])
+
+allpaths = bxl_main(
+    impl = _impl_allpaths,
+    cli_args = {},
+)
+
+def _impl_somepath(ctx):
+    aquery = ctx.aquery()
+    leaf = _chain_actions(ctx, "leaf")
+    mid = _chain_actions(ctx, "mid")
+    top = _chain_actions(ctx, "top")
+    leaf_query = "attrfilter(identifier, leaf, all_actions(//:chain))"
+
+    result = aquery.somepath("//:chain", leaf)
+    _assert_eq(result, aquery.eval("somepath(//:chain, {})".format(leaf_query)))
+    _assert_eq(_identifiers(result), ["top", "mid", "leaf"])
+
+    result = aquery.somepath([top[0].action()], [leaf[0].action()])
+    _assert_eq(_identifiers(result), ["top", "mid", "leaf"])
+
+    result = aquery.somepath("//:chain", mid, filter = _COPY_DEPS)
+    _assert_eq(
+        result,
+        aquery.eval("somepath(//:chain, attrfilter(identifier, mid, all_actions(//:chain)), {})".format(_COPY_DEPS)),
+    )
+    _assert_eq(_identifiers(result), ["top", "mid"])
+    _assert_eq(len(aquery.somepath("//:chain", leaf, filter = _COPY_DEPS)), 0)
+
+    result = aquery.somepath(top, leaf, filter = "all_actions(first_order_deps())")
+    _assert_eq(_identifiers(result), ["top", "mid", "leaf"])
+
+somepath = bxl_main(
+    impl = _impl_somepath,
+    cli_args = {},
+)

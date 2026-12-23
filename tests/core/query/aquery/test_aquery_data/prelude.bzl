@@ -34,3 +34,16 @@ def _test(ctx: AnalysisContext):
     ]
 
 test = rule(impl = _test, attrs = {})
+
+def _chain(ctx: AnalysisContext):
+    leaf = ctx.actions.write("leaf", "", has_content_based_path = False)
+    mid = ctx.actions.copy_file("mid", leaf, has_content_based_path = False)
+    side = ctx.actions.write("side", "", has_content_based_path = False)
+    top = ctx.actions.symlinked_dir("top", {"mid": mid, "side": side}, has_content_based_path = False)
+
+    # Depends on `mid`, and `top` does not depend on it
+    ctx.actions.copy_file("extra", mid, has_content_based_path = False)
+
+    return [DefaultInfo(default_outputs = [top])]
+
+chain = rule(impl = _chain, attrs = {})

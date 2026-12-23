@@ -62,6 +62,17 @@ def benchmark_call_def_1pos():
     return y
 
 
+def op9(x) -> int:
+    return x
+
+
+def benchmark_call_def_return_type():
+    y = 0
+    for x in range(REPEAT_100M):
+        y = op9(x)
+    return y
+
+
 def op5(_a, _b, _c, _d, _e, _f, _g, _h):
     pass
 

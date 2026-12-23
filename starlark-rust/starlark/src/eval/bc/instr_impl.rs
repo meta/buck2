@@ -1481,20 +1481,25 @@ impl<'v> BcInstr<'v> for InstrReturn {
 }
 
 impl<'v> BcInstr<'v> for InstrReturnCheckType {
-    type Arg = BcSlotIn;
+    type Arg = (BcSlotIn, TypeCompiled<'v>);
 
     #[inline(always)]
     fn run<'b>(
         eval: &mut Evaluator<'v, '_, '_>,
         frame: BcFramePtr<'v>,
         _ip: BcPtrAddr<'b>,
-        &slot: &BcSlotIn,
+        (slot, return_type): &(BcSlotIn, TypeCompiled<'v>),
     ) -> InstrControl<'v, 'b> {
-        let v = frame.get_bc_slot(slot);
-        if let Err(e) = eval.check_return_type(v) {
-            return InstrControl::Err(e);
+        let v = frame.get_bc_slot(*slot);
+        let res = if eval.typecheck_profile.enabled {
+            eval.check_return_type(v)
+        } else {
+            return_type.check_type(v, None)
+        };
+        match res {
+            Ok(()) => InstrControl::Return(v),
+            Err(e) => InstrControl::Err(e),
         }
-        InstrControl::Return(v)
     }
 }
 

@@ -113,7 +113,7 @@ impl<'v, 'fm> Compiler<'v, '_, '_, '_, 'fm> {
         let stmt = self
             .module_top_level_stmt(stmt)
             .map_err(|e| e.into_eval_exception())?;
-        let bc = stmt.as_bc(&self.compile_context(false), local_names, 0, self.fh);
+        let bc = stmt.as_bc(&self.compile_context(None), local_names, 0, self.fh);
         // The compiler's products cross to the evaluator's heap here, once per statement.
         let bc: &Bc<'v> = self.edge.rebrand_ref(&bc);
         // We don't preserve locals between top level statements.

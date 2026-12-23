@@ -464,7 +464,7 @@ pub(crate) struct DefInfo<'f> {
     body_stmts: StmtsCompiled<'f>,
     /// How to compile the statement on freeze.
     #[allocative(skip)]
-    stmt_compile_context: StmtCompileContext,
+    stmt_compile_context: StmtCompileContext<'f>,
     /// Function can be inlined.
     #[allocative(skip)]
     pub(crate) inline_def_body: Option<InlineDefBody<'f>>,
@@ -598,7 +598,7 @@ impl<'fm> Compiler<'_, '_, '_, '_, 'fm> {
 
         let used: Box<[StringValue<'fm>]> = scope_names.used.clone().into_boxed_slice();
         let stmt_compiled = body.as_bc(
-            &self.compile_context(return_type.is_some()),
+            &self.compile_context(return_type),
             &used,
             param_count,
             self.fh,
@@ -616,7 +616,7 @@ impl<'fm> Compiler<'_, '_, '_, '_, 'fm> {
             stmt_compiled,
             body_stmts: body,
             inline_def_body,
-            stmt_compile_context: self.compile_context(return_type.is_some()),
+            stmt_compile_context: self.compile_context(return_type),
             globals: self.globals,
         }));
         let info = FrozenValueTyped::from_typed(info).expect("allocated in a frozen heap");

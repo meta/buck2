@@ -87,7 +87,7 @@ pub(crate) fn write_for_with_over<'f>(
 }
 
 impl<'f> StmtsCompiled<'f> {
-    pub(crate) fn write_bc(&self, compiler: &StmtCompileContext, bc: &mut BcWriter<'f>) {
+    pub(crate) fn write_bc(&self, compiler: &StmtCompileContext<'f>, bc: &mut BcWriter<'f>) {
         for stmt in self.stmts() {
             stmt.write_bc(compiler, bc);
         }
@@ -147,18 +147,18 @@ impl<'f> StmtCompiled<'f> {
 }
 
 impl<'f> IrSpanned<'f, StmtCompiled<'f>> {
-    fn write_bc(&self, compiler: &StmtCompileContext, bc: &mut BcWriter<'f>) {
+    fn write_bc(&self, compiler: &StmtCompileContext<'f>, bc: &mut BcWriter<'f>) {
         bc.mark_before_stmt(self.span);
         self.write_bc_inner(compiler, bc);
         self.mark_definitely_assigned_after(bc);
     }
 
     fn write_if_then(
-        compiler: &StmtCompileContext,
+        compiler: &StmtCompileContext<'f>,
         bc: &mut BcWriter<'f>,
         c: &IrSpanned<'f, ExprCompiled<'f>>,
         maybe_not: MaybeNot,
-        t: &dyn Fn(&StmtCompileContext, &mut BcWriter<'f>),
+        t: &dyn Fn(&StmtCompileContext<'f>, &mut BcWriter<'f>),
     ) {
         write_if_then(
             c,
@@ -174,7 +174,7 @@ impl<'f> IrSpanned<'f, StmtCompiled<'f>> {
         c: &IrSpanned<'f, ExprCompiled<'f>>,
         t: &StmtsCompiled<'f>,
         f: &StmtsCompiled<'f>,
-        compiler: &StmtCompileContext,
+        compiler: &StmtCompileContext<'f>,
         bc: &mut BcWriter<'f>,
     ) {
         assert!(!t.is_empty() || !f.is_empty());
@@ -199,13 +199,13 @@ impl<'f> IrSpanned<'f, StmtCompiled<'f>> {
     fn write_return(
         span: FrameSpan<'f>,
         expr: &IrSpanned<'f, ExprCompiled<'f>>,
-        compiler: &StmtCompileContext,
+        compiler: &StmtCompileContext<'f>,
         bc: &mut BcWriter<'f>,
     ) {
         bc.write_iter_stop(span);
-        if compiler.has_return_type {
+        if let Some(return_type) = compiler.return_type {
             expr.write_bc_cb(bc, |slot, bc| {
-                bc.write_instr::<InstrReturnCheckType>(span, slot);
+                bc.write_instr::<InstrReturnCheckType>(span, (slot, return_type));
             });
         } else if let Some(value) = expr.as_value() {
             bc.write_instr::<InstrReturnConst>(span, value);
@@ -216,7 +216,7 @@ impl<'f> IrSpanned<'f, StmtCompiled<'f>> {
         }
     }
 
-    fn write_bc_inner(&self, compiler: &StmtCompileContext, bc: &mut BcWriter<'f>) {
+    fn write_bc_inner(&self, compiler: &StmtCompileContext<'f>, bc: &mut BcWriter<'f>) {
         let span = self.span;
         match &self.node {
             StmtCompiled::PossibleGc => bc.write_instr::<InstrPossibleGc>(span, ()),
@@ -298,7 +298,7 @@ impl<'f> IrSpanned<'f, StmtCompiled<'f>> {
 impl<'f> StmtsCompiled<'f> {
     pub(crate) fn as_bc(
         &self,
-        compiler: &StmtCompileContext,
+        compiler: &StmtCompileContext<'f>,
         local_names: &[StringValue<'f>],
         param_count: u32,
         heap: FrozenHeap<'f>,
@@ -310,10 +310,10 @@ impl<'f> StmtsCompiled<'f> {
         // we do not need to write another return.
         if !matches!(self.last().map(|s| &s.node), Some(StmtCompiled::Return(..))) {
             let span = self.last().map(|s| s.span.end_span()).unwrap_or_default();
-            if compiler.has_return_type {
+            if let Some(return_type) = compiler.return_type {
                 bc.alloc_slot(|slot, bc| {
                     bc.write_const(span, Value::new_none(), slot.to_out());
-                    bc.write_instr::<InstrReturnCheckType>(span, slot.to_in());
+                    bc.write_instr::<InstrReturnCheckType>(span, (slot.to_in(), return_type));
                 });
             } else {
                 bc.write_instr::<InstrReturnConst>(span, Value::new_none());

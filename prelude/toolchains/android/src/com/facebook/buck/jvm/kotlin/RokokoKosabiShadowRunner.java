@@ -37,11 +37,13 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -53,6 +55,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.jar.Attributes;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -115,7 +118,32 @@ public class RokokoKosabiShadowRunner {
   private static final String JAR_ENTRY_SEPARATOR = "!/";
   private static final String KOTLIN_METADATA_DESCRIPTOR = "Lkotlin/Metadata;";
   @VisibleForTesting static final int MAX_FIELD_LEN = 200;
+  @VisibleForTesting static final int MAX_EXTRAS_BYTES = 4096;
+  private static final int MAX_DIAGNOSTIC_CHARS = 8192;
   private static final int MAX_DIFF_SAMPLES = 3;
+  private static final String TELEMETRY_SEPARATOR = ";v2=";
+  private static final Pattern VERSION_FLAG_VALUE = Pattern.compile("[0-9]{1,4}\\.[0-9]{1,4}");
+  private static final Pattern COMPILER_VERSION_VALUE =
+      Pattern.compile("[0-9]{1,4}\\.[0-9]{1,4}(?:\\.[0-9]{1,4})?(?:[-+][A-Za-z0-9.+-]{1,48})?");
+  private static final String CAS_SHA256_TAG = ".cas-sha256-";
+  private static final Pattern CAS_SHA256_SUFFIX =
+      Pattern.compile(Pattern.quote(CAS_SHA256_TAG) + "([0-9a-f]{64})\\z");
+
+  private static @Nullable String binaryRevision(Path binary) {
+    Path name = binary.getFileName();
+    if (name == null) {
+      return null;
+    }
+    // The CAS pin's smoke test verifies this SHA-256 against the materialized bytes.
+    String basename = name.toString();
+    int start = basename.length() - CAS_SHA256_TAG.length() - 64;
+    if (start <= 0) {
+      return null;
+    }
+    var suffix = CAS_SHA256_SUFFIX.matcher(basename);
+    suffix.region(start, basename.length());
+    return suffix.matches() ? suffix.group(1) : null;
+  }
 
   static final RokokoKosabiShadowRunner DEFAULT =
       new RokokoKosabiShadowRunner(DEFAULT_TIMEOUT_MS, () -> System.getProperty("java.home"));
@@ -125,7 +153,97 @@ public class RokokoKosabiShadowRunner {
     MISMATCH,
     REFUSED,
     ERROR,
-    TIMEOUT
+    TIMEOUT,
+    NO_SHADOW
+  }
+
+  private enum Route {
+    NONE,
+    WORKER,
+    ONE_SHOT,
+    UNKNOWN
+  }
+
+  private enum RefusalCode {
+    FRONTEND_ERRORS("01_frontend_errors"),
+    INFERRED_DECL("02_inferred_decl"),
+    LOWERING_ERRORS("lowering_errors"),
+    UNSUPPORTED("unsupported"),
+    PROJECTION("projection"),
+    UNKNOWN("unknown");
+
+    final String value;
+
+    RefusalCode(String value) {
+      this.value = value;
+    }
+
+    static RefusalCode classify(String diagnostic) {
+      if (diagnostic.startsWith("frontend errors:")) {
+        return FRONTEND_ERRORS;
+      }
+      if (diagnostic.startsWith("lowering errors:")) {
+        return LOWERING_ERRORS;
+      }
+      if (diagnostic.startsWith("cannot project ")) {
+        return PROJECTION;
+      }
+      String prefix = "not supported by the native ABI yet: ";
+      int unsupported = diagnostic.startsWith(prefix) ? 0 : diagnostic.indexOf(": " + prefix);
+      if (unsupported >= 0) {
+        return diagnostic.contains(", whose type kotlinc infers from code with errors")
+            ? INFERRED_DECL
+            : UNSUPPORTED;
+      }
+      return UNKNOWN;
+    }
+  }
+
+  private enum MismatchKind {
+    ABI,
+    CLASS_USAGE,
+    ABI_AND_CLASS_USAGE
+  }
+
+  private static final class ShadowConfig {
+    final @Nullable String compiler;
+    final @Nullable String lv;
+    final @Nullable String api;
+    final boolean classUsage;
+
+    ShadowConfig(
+        @Nullable String compiler, @Nullable String lv, @Nullable String api, boolean classUsage) {
+      this.compiler = compiler;
+      this.lv = lv;
+      this.api = api;
+      this.classUsage = classUsage;
+    }
+
+    static ShadowConfig from(ShadowRequest request) {
+      String lv = request.languageVersion.getValueForLogs();
+      if (lv != null && !VERSION_FLAG_VALUE.matcher(lv).matches()) {
+        lv = null;
+      }
+      String compiler = request.observedKotlincVersion;
+      return new ShadowConfig(
+          compiler != null && COMPILER_VERSION_VALUE.matcher(compiler).matches() ? compiler : null,
+          lv,
+          apiVersion(request.extraArguments, lv),
+          request.trackClassUsage && request.depTrackerPath.isPresent());
+    }
+
+    private static @Nullable String apiVersion(ImmutableList<String> args, @Nullable String lv) {
+      String api = lv;
+      for (int i = 0; i < args.size(); i++) {
+        String arg = args.get(i);
+        if (arg.startsWith("-api-version=")) {
+          api = arg.substring("-api-version=".length());
+        } else if (arg.equals("-api-version")) {
+          api = i + 1 < args.size() ? args.get(++i) : null;
+        }
+      }
+      return api != null && VERSION_FLAG_VALUE.matcher(api).matches() ? api : null;
+    }
   }
 
   public static final class ShadowResult {
@@ -134,11 +252,52 @@ public class RokokoKosabiShadowRunner {
     private final String refusal;
     private final String diff;
 
+    private final @Nullable ShadowConfig config;
+    private final Route route;
+    private final @Nullable String revision;
+    private final @Nullable RefusalCode refusalCode;
+    private final @Nullable MismatchKind mismatchKind;
+    private final @Nullable Integer exitCode;
+    private final String diagnostic;
+
     public ShadowResult(Status status, long nkMs, String refusal, String diff) {
+      this(
+          status,
+          nkMs,
+          refusal,
+          diff,
+          null,
+          Route.UNKNOWN,
+          null,
+          null,
+          null,
+          null,
+          status == Status.MISMATCH ? diff : refusal);
+    }
+
+    private ShadowResult(
+        Status status,
+        long nkMs,
+        String refusal,
+        String diff,
+        @Nullable ShadowConfig config,
+        Route route,
+        @Nullable String revision,
+        @Nullable RefusalCode refusalCode,
+        @Nullable MismatchKind mismatchKind,
+        @Nullable Integer exitCode,
+        String diagnostic) {
       this.status = status;
       this.nkMs = Math.max(0L, nkMs);
       this.refusal = sanitize(refusal);
       this.diff = sanitize(diff);
+      this.config = config;
+      this.route = route;
+      this.revision = revision;
+      this.refusalCode = refusalCode;
+      this.mismatchKind = mismatchKind;
+      this.exitCode = exitCode;
+      this.diagnostic = diagnostic;
     }
 
     public Status getStatus() {
@@ -157,11 +316,105 @@ public class RokokoKosabiShadowRunner {
       return diff;
     }
 
-    /**
-     * Formats as {@code status=...;nk_ms=...;refusal=...;diff=...}, JSON-safe for logger extras.
-     */
+    /** The daily dashboard reads the legacy fields and expects {@code diff} to be last. */
     public String formatExtras() {
-      return "status=" + status.name() + ";nk_ms=" + nkMs + ";refusal=" + refusal + ";diff=" + diff;
+      Status legacyStatus = status == Status.NO_SHADOW ? Status.REFUSED : status;
+      String prefix = "status=" + legacyStatus.name() + ";nk_ms=" + nkMs;
+      String suffix = ";refusal=" + refusal + ";diff=" + diff;
+      // The old KotlinCD logger interpolates extras values without JSON escaping.
+      int encodedBudget =
+          MAX_EXTRAS_BYTES - utf8Size(prefix + suffix) - TELEMETRY_SEPARATOR.length();
+      int jsonBudget = (encodedBudget / 4) * 3;
+      return prefix
+          + TELEMETRY_SEPARATOR
+          + Base64.getEncoder()
+              .encodeToString(formatTelemetry(jsonBudget).getBytes(StandardCharsets.UTF_8))
+          + suffix;
+    }
+
+    private String formatTelemetry(int jsonBudget) {
+      String typedStatus =
+          status == Status.ERROR && exitCode == null
+              ? "unknown"
+              : status.name().toLowerCase(Locale.ROOT);
+      if (Integer.valueOf(1).equals(exitCode)) {
+        typedStatus = "error";
+      }
+      StringBuilder json = new StringBuilder("{\"schema_v\":2,\"status\":");
+      json.append('"').append(typedStatus).append('"');
+      json.append(",\"nk_ms\":").append(status == Status.NO_SHADOW ? 0L : nkMs);
+      appendJsonField(json, "rev", revision);
+      appendJsonField(json, "rev_algo", revision == null ? null : "sha256");
+      appendJsonField(json, "compiler", config == null ? null : config.compiler);
+      appendJsonField(json, "lv", config == null ? null : config.lv);
+      appendJsonField(json, "api", config == null ? null : config.api);
+      appendJsonField(json, "mode", "shadow");
+      appendJsonField(json, "route", route.name().toLowerCase(Locale.ROOT));
+      json.append(",\"class_usage\":")
+          .append(config == null ? "null" : Boolean.toString(config.classUsage));
+      json.append(",\"exit_code\":").append(exitCode);
+      appendJsonField(json, "refusal_code", refusalCode == null ? null : refusalCode.value);
+      appendJsonField(
+          json,
+          "mismatch_kind",
+          mismatchKind == null ? null : mismatchKind.name().toLowerCase(Locale.ROOT));
+      // Reserve the larger spelling of the flag, both quotes, and the closing brace.
+      int budget =
+          jsonBudget
+              - utf8Size(json.toString())
+              - ",\"diagnostic_truncated\":false,\"diagnostic_summary\":\"\"}".length();
+      StringBuilder escaped = new StringBuilder();
+      int offset = 0;
+      while (offset < diagnostic.length()) {
+        int cp = diagnostic.codePointAt(offset);
+        int chars = Character.charCount(cp);
+        int mark = escaped.length();
+        for (int i = 0; i < chars; i++) {
+          appendJsonChar(escaped, diagnostic.charAt(offset + i));
+        }
+        int appended = escaped.length() - mark;
+        // Escapes (including surrogate pairs) are ASCII. Any unescaped char here is BMP.
+        int bytes = appended > 1 || cp < 0x80 ? appended : cp < 0x800 ? 2 : 3;
+        if (bytes > budget) {
+          escaped.setLength(mark);
+          break;
+        }
+        budget -= bytes;
+        offset += chars;
+      }
+      json.append(",\"diagnostic_truncated\":").append(offset < diagnostic.length());
+      return json.append(",\"diagnostic_summary\":\"").append(escaped).append("\"}").toString();
+    }
+  }
+
+  private static int utf8Size(String value) {
+    return value.getBytes(StandardCharsets.UTF_8).length;
+  }
+
+  private static void appendJsonField(StringBuilder out, String key, @Nullable String value) {
+    out.append(",\"").append(key).append("\":");
+    if (value == null) {
+      out.append("null");
+      return;
+    }
+    out.append('"');
+    for (int i = 0; i < value.length(); i++) {
+      appendJsonChar(out, value.charAt(i));
+    }
+    out.append('"');
+  }
+
+  private static void appendJsonChar(StringBuilder out, char c) {
+    if (c == '"' || c == '\\') {
+      out.append('\\').append(c);
+    } else if (c < 0x20 || Character.isSurrogate(c)) {
+      out.append("\\u")
+          .append(Character.forDigit(c >>> 12, 16))
+          .append(Character.forDigit((c >>> 8) & 0xf, 16))
+          .append(Character.forDigit((c >>> 4) & 0xf, 16))
+          .append(Character.forDigit(c & 0xf, 16));
+    } else {
+      out.append(c);
     }
   }
 
@@ -179,6 +432,7 @@ public class RokokoKosabiShadowRunner {
     final Optional<AbsPath> depTrackerPath;
     final RelPath reportDirPath;
     final String kotlincVersion;
+    final @Nullable String observedKotlincVersion;
 
     public ShadowRequest(
         AbsPath rokokoKosabiBin,
@@ -206,7 +460,7 @@ public class RokokoKosabiShadowRunner {
           trackClassUsage,
           depTrackerPath,
           reportDirPath,
-          DEFAULT_KOTLINC_VERSION);
+          "");
     }
 
     public ShadowRequest(
@@ -235,6 +489,7 @@ public class RokokoKosabiShadowRunner {
       this.trackClassUsage = trackClassUsage;
       this.depTrackerPath = depTrackerPath;
       this.reportDirPath = reportDirPath;
+      this.observedKotlincVersion = kotlincVersion.isEmpty() ? null : kotlincVersion;
       this.kotlincVersion = kotlincVersion.isEmpty() ? DEFAULT_KOTLINC_VERSION : kotlincVersion;
     }
   }
@@ -243,13 +498,14 @@ public class RokokoKosabiShadowRunner {
    * Resolves the active kotlinc release version (for example {@code "2.4.21"} or {@code "2.5.0"})
    * from {@code kotlinHomeLibraries} by reading {@code META-INF/compiler.version} (or {@code
    * Implementation-Version} in {@code META-INF/MANIFEST.MF}) from the compiler JAR, falling back to
-   * parsing the compiler JAR filename and finally {@link #DEFAULT_KOTLINC_VERSION}.
+   * parsing the compiler JAR filename. Returns an empty string when the toolchain version is
+   * unknown.
    */
   @VisibleForTesting
   static String resolveKotlincVersion(ImmutableList<AbsPath> kotlinHomeLibraries) {
     @Nullable Path compilerJar = findKotlinCompilerJar(kotlinHomeLibraries);
     if (compilerJar == null) {
-      return DEFAULT_KOTLINC_VERSION;
+      return "";
     }
     if (Files.isRegularFile(compilerJar)) {
       @Nullable String fromJar = readCompilerVersionFromJar(compilerJar);
@@ -264,7 +520,7 @@ public class RokokoKosabiShadowRunner {
         return fromFileName;
       }
     }
-    return DEFAULT_KOTLINC_VERSION;
+    return "";
   }
 
   private static @Nullable Path findKotlinCompilerJar(ImmutableList<AbsPath> kotlinHomeLibraries) {
@@ -371,7 +627,10 @@ public class RokokoKosabiShadowRunner {
   public ShadowResult run(ShadowRequest request) {
     long startNanos = System.nanoTime();
     @Nullable Path tempDir = null;
+    @Nullable ShadowConfig config = null;
+    Route route = Route.NONE;
     try {
+      config = ShadowConfig.from(request);
       tempDir = Files.createTempDirectory("rokoko-kosabi-shadow-");
       Path nkOutDir = tempDir.resolve("nk_out");
       @Nullable Path nkDepFile =
@@ -386,9 +645,20 @@ public class RokokoKosabiShadowRunner {
               request.ruleCellRoot, request.sourceFilePaths, tempDir.resolve("extracted_srcs"));
       if (preparedSources.kotlinSources.isEmpty()) {
         return new ShadowResult(
-            Status.REFUSED, elapsedMs(startNanos), "no non-stubgen Kotlin sources", "");
+            Status.NO_SHADOW,
+            elapsedMs(startNanos),
+            "no non-stubgen Kotlin sources",
+            "",
+            config,
+            route,
+            null,
+            null,
+            null,
+            null,
+            "no non-stubgen Kotlin sources");
       }
 
+      String revision = binaryRevision(request.rokokoKosabiBin.getPath());
       ImmutableList<String> args =
           buildArguments(
               request,
@@ -399,69 +669,113 @@ public class RokokoKosabiShadowRunner {
               nkDepFile,
               jdkHomeSupplier.get());
 
+      route = Route.WORKER;
       RokokoKosabiWorkerPool.ExecutionOutcome workerOutcome =
           workerPool.execute(request.rokokoKosabiBin, args, timeoutMs);
 
       long nkMs;
       int exitCode;
-      String diagnosticLine;
+      CapturedDiagnostic diagnostic;
       if (workerOutcome.kind == RokokoKosabiWorkerPool.ExecutionOutcome.Kind.FALLBACK_TO_ONE_SHOT) {
+        route = Route.ONE_SHOT;
         OneShotOutcome oneShot = runOneShot(request, args, tempDir);
-        if (oneShot.earlyResult != null) {
-          return oneShot.earlyResult;
+        if (oneShot.status != null) {
+          return new ShadowResult(
+              oneShot.status,
+              oneShot.nkMs,
+              oneShot.diagnostic.legacyLine,
+              "",
+              config,
+              route,
+              revision,
+              null,
+              null,
+              null,
+              oneShot.diagnostic.summary);
         }
         nkMs = oneShot.nkMs;
         exitCode = oneShot.exitCode;
-        diagnosticLine = oneShot.diagnosticLine;
-      } else if (workerOutcome.kind == RokokoKosabiWorkerPool.ExecutionOutcome.Kind.TIMEOUT) {
+        diagnostic = oneShot.diagnostic;
+      } else if (workerOutcome.kind != RokokoKosabiWorkerPool.ExecutionOutcome.Kind.COMPLETED) {
+        boolean timedOut =
+            workerOutcome.kind == RokokoKosabiWorkerPool.ExecutionOutcome.Kind.TIMEOUT;
         return new ShadowResult(
-            Status.TIMEOUT, workerOutcome.roundTripMs, workerOutcome.errorMessage, "");
-      } else if (workerOutcome.kind == RokokoKosabiWorkerPool.ExecutionOutcome.Kind.INTERRUPTED
-          || workerOutcome.kind == RokokoKosabiWorkerPool.ExecutionOutcome.Kind.ERROR) {
-        return new ShadowResult(
-            Status.ERROR, workerOutcome.roundTripMs, workerOutcome.errorMessage, "");
+            timedOut ? Status.TIMEOUT : Status.ERROR,
+            workerOutcome.roundTripMs,
+            workerOutcome.errorMessage,
+            "",
+            config,
+            route,
+            timedOut ? revision : null,
+            null,
+            null,
+            null,
+            workerOutcome.errorMessage);
       } else {
         nkMs = workerOutcome.roundTripMs;
         exitCode = workerOutcome.exitCode;
-        diagnosticLine = firstMeaningfulLineFromText(workerOutcome.stderr);
+        diagnostic = exitCode == 0 ? CapturedDiagnostic.EMPTY : captureText(workerOutcome.stderr);
       }
 
-      if (exitCode == EXIT_REFUSAL || exitCode == 1) {
-        String refusal = diagnosticLine.isEmpty() ? "exit=" + exitCode : diagnosticLine;
-        return new ShadowResult(Status.REFUSED, nkMs, refusal, "");
-      }
       if (exitCode != 0) {
-        String refusal =
-            diagnosticLine.isEmpty()
-                ? "exit=" + exitCode
-                : "exit=" + exitCode + ": " + diagnosticLine;
-        return new ShadowResult(Status.ERROR, nkMs, refusal, "");
+        // Keep legacy display and buckets; classify independently of the display truncation.
+        String line = diagnostic.legacyLine;
+        boolean refused = exitCode == EXIT_REFUSAL || exitCode == 1;
+        String message = line.isEmpty() ? "exit=" + exitCode : line;
+        if (!refused && !line.isEmpty()) {
+          message = "exit=" + exitCode + ": " + line;
+        }
+        return new ShadowResult(
+            refused ? Status.REFUSED : Status.ERROR,
+            nkMs,
+            message,
+            "",
+            config,
+            route,
+            revision,
+            refused ? diagnostic.refusalCode : null,
+            null,
+            exitCode,
+            diagnostic.summary.isBlank() ? message : diagnostic.summary);
       }
 
       Path kotlincOutDir = request.ruleCellRoot.resolve(request.kotlincOutputDirectory).getPath();
-      List<String> diffs = new ArrayList<>();
       String abiDiff = compareAbiOutputs(kotlincOutDir, nkOutDir);
-      if (!abiDiff.isEmpty()) {
-        diffs.add(abiDiff);
-      }
-
+      String usageDiff = "";
       if (nkDepFile != null) {
         Path kotlincDepFile =
             request.ruleCellRoot.resolve(getKotlinTempDepFilePath(request.reportDirPath)).getPath();
-        String usageDiff = compareClassUsageSuperset(kotlincDepFile, nkDepFile, filteredClasspath);
-        if (!usageDiff.isEmpty()) {
-          diffs.add(usageDiff);
-        }
+        usageDiff = compareClassUsageSuperset(kotlincDepFile, nkDepFile, filteredClasspath);
       }
-
-      if (diffs.isEmpty()) {
-        return new ShadowResult(Status.EXACT, nkMs, "", "");
+      if (abiDiff.isEmpty() && usageDiff.isEmpty()) {
+        return new ShadowResult(
+            Status.EXACT, nkMs, "", "", config, route, revision, null, null, exitCode, "");
       }
-      return new ShadowResult(Status.MISMATCH, nkMs, "", Joiner.on(", ").join(diffs));
+      MismatchKind mismatchKind =
+          abiDiff.isEmpty()
+              ? MismatchKind.CLASS_USAGE
+              : usageDiff.isEmpty() ? MismatchKind.ABI : MismatchKind.ABI_AND_CLASS_USAGE;
+      String diff =
+          abiDiff.isEmpty()
+              ? usageDiff
+              : usageDiff.isEmpty() ? abiDiff : abiDiff + ", " + usageDiff;
+      return new ShadowResult(
+          Status.MISMATCH,
+          nkMs,
+          "",
+          diff,
+          config,
+          route,
+          revision,
+          null,
+          mismatchKind,
+          exitCode,
+          diff);
     } catch (Throwable t) {
       String msg =
           t.getClass().getSimpleName() + (t.getMessage() != null ? ": " + t.getMessage() : "");
-      return new ShadowResult(Status.ERROR, elapsedMs(startNanos), msg, "");
+      return new ShadowResult(
+          Status.ERROR, elapsedMs(startNanos), msg, "", config, route, null, null, null, null, msg);
     } finally {
       if (tempDir != null) {
         deleteRecursivelyQuietly(tempDir);
@@ -470,17 +784,17 @@ public class RokokoKosabiShadowRunner {
   }
 
   private static final class OneShotOutcome {
-    final @Nullable ShadowResult earlyResult;
+    final @Nullable Status status;
     final long nkMs;
     final int exitCode;
-    final String diagnosticLine;
+    final CapturedDiagnostic diagnostic;
 
-    private OneShotOutcome(
-        @Nullable ShadowResult earlyResult, long nkMs, int exitCode, String diagnosticLine) {
-      this.earlyResult = earlyResult;
+    OneShotOutcome(
+        @Nullable Status status, long nkMs, int exitCode, CapturedDiagnostic diagnostic) {
+      this.status = status;
       this.nkMs = nkMs;
       this.exitCode = exitCode;
-      this.diagnosticLine = diagnosticLine;
+      this.diagnostic = diagnostic;
     }
   }
 
@@ -504,30 +818,29 @@ public class RokokoKosabiShadowRunner {
       Thread.currentThread().interrupt();
       destroyQuietly(process);
       return new OneShotOutcome(
-          new ShadowResult(
-              Status.ERROR,
-              elapsedMs(oneShotStartNanos),
-              "interrupted while waiting for rokoko-kosabi",
-              ""),
-          0L,
+          Status.ERROR,
+          elapsedMs(oneShotStartNanos),
           -1,
-          "");
+          CapturedDiagnostic.forMessage("interrupted while waiting for rokoko-kosabi"));
     }
 
     long nkMs = elapsedMs(oneShotStartNanos);
     if (!finished) {
       destroyQuietly(process);
       return new OneShotOutcome(
-          new ShadowResult(Status.TIMEOUT, nkMs, "timeout after " + timeoutMs + "ms", ""),
+          Status.TIMEOUT,
           nkMs,
           -1,
-          "");
+          CapturedDiagnostic.forMessage("timeout after " + timeoutMs + "ms"));
     }
 
     int exitCode = process.exitValue();
-    String diagnosticLine =
-        exitCode == 0 ? "" : readFirstDiagnosticLine(stderrFile, stdoutFile, "");
-    return new OneShotOutcome(null, nkMs, exitCode, diagnosticLine);
+    CapturedDiagnostic diagnostic =
+        exitCode == 0 ? CapturedDiagnostic.EMPTY : readDiagnostic(stderrFile);
+    if (exitCode != 0 && diagnostic.legacyLine.isEmpty()) {
+      diagnostic = readDiagnostic(stdoutFile);
+    }
+    return new OneShotOutcome(null, nkMs, exitCode, diagnostic);
   }
 
   @VisibleForTesting
@@ -1436,76 +1749,124 @@ public class RokokoKosabiShadowRunner {
     return sb.toString();
   }
 
-  private static String readFirstDiagnosticLine(Path stderrFile, Path stdoutFile, String fallback) {
-    String line = firstMeaningfulLine(stderrFile);
-    if (!line.isEmpty()) {
-      return line;
+  private static final class CapturedDiagnostic {
+    static final CapturedDiagnostic EMPTY = forMessage("");
+    final String legacyLine;
+    final String summary;
+    final RefusalCode refusalCode;
+
+    CapturedDiagnostic(String legacyLine, String summary, RefusalCode refusalCode) {
+      this.legacyLine = legacyLine;
+      this.summary = summary;
+      this.refusalCode = refusalCode;
     }
-    line = firstMeaningfulLine(stdoutFile);
-    return line.isEmpty() ? fallback : line;
+
+    static CapturedDiagnostic forMessage(String message) {
+      return new CapturedDiagnostic(message, message, RefusalCode.UNKNOWN);
+    }
+  }
+
+  private static CapturedDiagnostic readDiagnostic(Path file) {
+    DiagnosticCapture capture = new DiagnosticCapture();
+    try (var reader =
+        new BufferedReader(
+            new InputStreamReader(Files.newInputStream(file), StandardCharsets.UTF_8))) {
+      String line;
+      while ((line = reader.readLine()) != null) {
+        capture.add(line);
+      }
+      return capture.result();
+    } catch (IOException ignored) {
+      return CapturedDiagnostic.EMPTY;
+    }
+  }
+
+  private static CapturedDiagnostic captureText(String text) {
+    DiagnosticCapture capture = new DiagnosticCapture();
+    for (String line : text.split("\\R")) {
+      capture.add(line);
+    }
+    return capture.result();
+  }
+
+  private static final class DiagnosticCapture {
+    private final LegacyDiagnostic legacy = new LegacyDiagnostic();
+    private final StringBuilder summary = new StringBuilder();
+    private boolean foundError;
+    private RefusalCode code = RefusalCode.UNKNOWN;
+
+    void add(String line) {
+      String trimmed = line.trim();
+      legacy.add(trimmed);
+      if (code == RefusalCode.UNKNOWN && !trimmed.startsWith("warning:")) {
+        code = RefusalCode.classify(withoutErrorPrefix(trimmed));
+      }
+      if (!foundError && trimmed.startsWith("error:")) {
+        // The first typed error replaces leading context, not the legacy first line.
+        foundError = true;
+        summary.setLength(0);
+      }
+      int room = MAX_DIAGNOSTIC_CHARS - summary.length();
+      if (room > 0) {
+        int end = Math.min(room, line.length());
+        if (end < line.length() && Character.isHighSurrogate(line.charAt(end - 1))) {
+          end--;
+        }
+        summary.append(line, 0, end);
+        summary.append('\n');
+      }
+    }
+
+    CapturedDiagnostic result() {
+      return new CapturedDiagnostic(legacy.result(), summary.toString(), code);
+    }
   }
 
   static String firstMeaningfulLineFromText(@Nullable String text) {
     if (text == null || text.isEmpty()) {
       return "";
     }
-    return firstMeaningfulLine(Arrays.asList(text.split("\\R")));
+    LegacyDiagnostic legacy = new LegacyDiagnostic();
+    for (String line : text.split("\\R")) {
+      legacy.add(line.trim());
+    }
+    return legacy.result();
   }
 
-  private static String firstMeaningfulLine(Path file) {
-    if (!Files.exists(file)) {
-      return "";
-    }
-    try {
-      return firstMeaningfulLine(Files.readAllLines(file, StandardCharsets.UTF_8));
-    } catch (IOException e) {
-      return "";
-    }
+  private static String withoutErrorPrefix(String line) {
+    return line.startsWith("error: ") ? line.substring("error: ".length()) : line;
   }
 
-  private static String firstMeaningfulLine(List<String> lines) {
-    String firstNonBlank = "";
-    for (int i = 0; i < lines.size(); i++) {
-      String trimmed = lines.get(i).trim();
-      if (trimmed.isEmpty()) {
-        continue;
+  private static final class LegacyDiagnostic {
+    private String firstNonBlank = "";
+    private @Nullable String primary;
+    private boolean needsDetail;
+
+    void add(String line) {
+      if (line.isEmpty()) {
+        return;
       }
       if (firstNonBlank.isEmpty()) {
-        firstNonBlank = trimmed;
+        firstNonBlank = line;
       }
-      if (trimmed.startsWith("warning:")) {
-        continue;
+      if (line.startsWith("warning:")) {
+        return;
       }
-      if (trimmed.startsWith("error: ")) {
-        String errorText = trimmed.substring("error: ".length());
-        if (errorText.endsWith(":")) {
-          String detail = nextMeaningfulDetailLine(lines, i + 1);
-          if (!detail.isEmpty()) {
-            return errorText + " " + detail;
-          }
+      if (primary == null) {
+        primary = withoutErrorPrefix(line);
+        needsDetail = line.startsWith("error: ") && primary.endsWith(":");
+      } else if (needsDetail && !line.equals("error:")) {
+        String detail = withoutErrorPrefix(line).trim();
+        if (!detail.isEmpty()) {
+          primary += " " + detail;
+          needsDetail = false;
         }
-        return errorText;
       }
-      return trimmed;
     }
-    return firstNonBlank;
-  }
 
-  private static String nextMeaningfulDetailLine(List<String> lines, int startIndex) {
-    for (int i = startIndex; i < lines.size(); i++) {
-      String trimmed = lines.get(i).trim();
-      if (trimmed.isEmpty() || trimmed.startsWith("warning:") || trimmed.equals("error:")) {
-        continue;
-      }
-      if (trimmed.startsWith("error: ")) {
-        trimmed = trimmed.substring("error: ".length()).trim();
-        if (trimmed.isEmpty()) {
-          continue;
-        }
-      }
-      return trimmed;
+    String result() {
+      return primary == null ? firstNonBlank : primary;
     }
-    return "";
   }
 
   private static long elapsedMs(long startNanos) {

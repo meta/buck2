@@ -23,7 +23,7 @@ load("@prelude//utils:lazy.bzl", "lazy")
 load("@prelude//utils:utils.bzl", "value_or")
 
 _HEADER_PREFIX_MAP_SOURCE_ROOT = read_string("cxx", "header_prefix_map_source_root", "false", root_cell = True) == "true"
-_NATIVE_HMAP = read_string("buck2", "native_hmap", "false", root_cell = True) == "true"
+_NATIVE_HMAP = read_string("buck2", "native_hmap", "true", root_cell = True) == "true"
 TRACK_HEADER_MAP_LAYOUT_IN_DEP_FILES = read_string("cxx", "track_header_map_layout_in_dep_files", "false", root_cell = True) == "true"
 
 # Defines the varying bits of implementation affecting on how the end user

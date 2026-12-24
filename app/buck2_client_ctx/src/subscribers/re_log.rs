@@ -97,8 +97,9 @@ async fn log_upload_impl(
 
     let mut buck = buck2_util::process::async_background_command(std::env::current_exe()?);
     let command = buck
-        .arg("--isolation-dir")
-        .arg(isolation_dir.as_str())
+        .arg(buck2_wrapper_common::isolation_dir_arg(
+            isolation_dir.as_str(),
+        ))
         .arg("debug")
         .arg("upload-re-logs")
         .arg("--session-id")

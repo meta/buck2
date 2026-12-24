@@ -135,3 +135,19 @@ async fn test_invalid_isolation_dir_warns_and_logs(buck: &mut Buck) -> anyhow::R
     );
     Ok(())
 }
+
+#[buck_test]
+async fn test_isolation_dir_starting_with_dash(buck: &mut Buck) -> anyhow::Result<()> {
+    buck.set_isolation_prefix("-dash");
+    buck.build(&["//:local_action"]).await?;
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows", "darwin"], share_daemon = true)]
+async fn test_isolation_dir_starting_with_dash_under_sharing(
+    buck: &mut Buck,
+) -> anyhow::Result<()> {
+    buck.set_isolation_prefix("-dash");
+    buck.build(&["//:local_action"]).await?;
+    Ok(())
+}

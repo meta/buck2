@@ -69,7 +69,7 @@ fn denial_message(
         "buck2 kill && buck2 server".to_owned()
     } else {
         format!(
-            "buck2 --isolation-dir {isolation} kill && buck2 --isolation-dir {isolation} server"
+            "buck2 --isolation-dir={isolation} kill && buck2 --isolation-dir={isolation} server"
         )
     };
 

@@ -25,12 +25,13 @@ pub async fn launch_forkserver(
     let state_dir = paths.forkserver_state_dir()?;
     let exe = buck2_wrapper_common::current_exe_for_exec()
         .buck_error_context("Cannot access current_exe")?;
+    let isolation_dir_arg = buck2_wrapper_common::isolation_dir_arg(isolation_dir.as_str());
     Ok(ForkserverAccess::Client(
         buck2_forkserver::launch::launch_forkserver(
             exe,
             // `--isolation-dir` is not read by the forkserver itself; it is carried on the
             // command line so that `buck2 killall --isolation-dir` can attribute the process.
-            &["forkserver", "--isolation-dir", isolation_dir.as_str()],
+            &["forkserver", isolation_dir_arg.as_str()],
             &state_dir,
             cgroup_tree,
         )

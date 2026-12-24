@@ -14,6 +14,7 @@ use std::env::VarError;
 use std::io;
 use std::io::Cursor;
 use std::num::NonZeroUsize;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -80,7 +81,6 @@ use tokio::fs::OpenOptions;
 use tokio::io::AsyncBufRead;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
-use tokio::io::AsyncSeekExt;
 use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
 use tokio_stream::wrappers::ReceiverStream;
@@ -92,6 +92,9 @@ use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
 
 use crate::digest::ServerFunctions;
+use crate::download_verification::DownloadDigestMismatch;
+use crate::download_verification::new_download_file;
+use crate::download_verification::read_verified;
 use crate::error::*;
 use crate::metadata::*;
 use crate::names::BlobNames;
@@ -676,6 +679,9 @@ fn grpc_status<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a t
 /// Non-transient transport errors (TLS handshake, invalid URI) do not have
 /// an `io::Error` source, so they correctly do not retry.
 fn is_retryable(err: &anyhow::Error) -> bool {
+    if err.is::<DownloadDigestMismatch>() {
+        return true;
+    }
     for cause in err.chain() {
         if let Some(status) = grpc_status(cause) {
             match status.code() {
@@ -746,7 +752,7 @@ where
         .map(|(_, value)| value)
 }
 
-async fn retry_with_state<S, F, Fut, T>(mut state: S, f: F) -> anyhow::Result<(S, T)>
+pub(crate) async fn retry_with_state<S, F, Fut, T>(mut state: S, f: F) -> anyhow::Result<(S, T)>
 where
     F: Fn(S) -> Fut,
     Fut: Future<Output = (S, anyhow::Result<T>)>,
@@ -2004,19 +2010,14 @@ where
     let mut inlined_blobs = vec![];
     for digest in inlined_digests {
         let data = if digest.size_in_bytes as usize >= max_total_batch_size {
-            let digest = &digest;
-            let (accum, ()) = retry_with_state(Vec::new(), |mut accum: Vec<u8>| async move {
-                let result = async {
-                    // The ByteStream offset counts uncompressed bytes, even for a compressed read.
-                    let mut reader = bystream_fut(digest, accum.len() as i64).await?;
-                    tokio::io::copy(&mut reader, &mut accum).await?;
-                    anyhow::Ok(())
-                }
-                .await;
-                (accum, result)
-            })
-            .await?;
-            accum
+            read_verified(
+                &digest,
+                names,
+                || std::future::ready(Ok((Vec::new(), ()))),
+                |offset| bystream_fut(&digest, offset),
+            )
+            .await?
+            .0
         } else {
             get(&digest)?
         };
@@ -2053,26 +2054,22 @@ where
             })
             .await
         } else {
-            retry_with_state(None, |mut file: Option<tokio::fs::File>| async move {
-                let result = async {
-                    let (file, offset) = match &mut file {
-                        Some(file) => {
-                            let offset = file.stream_position().await?.try_into()?;
-                            (file, offset)
-                        }
-                        slot @ None => (slot.insert(open().await?), 0),
-                    };
-                    let mut reader = bystream_fut(digest, offset).await?;
-                    tokio::io::copy(&mut reader, file)
-                        .await
-                        .with_context(|| format!("Error writing chunk of: {digest}"))?;
-                    file.flush().await.context("Error flushing")
-                }
-                .await;
-                (file, result)
-            })
+            async {
+                let path = Path::new(path);
+                let (file, temp) = read_verified(
+                    digest,
+                    names,
+                    || new_download_file(path, req.is_executable),
+                    |offset| bystream_fut(digest, offset),
+                )
+                .await?;
+                drop(file);
+                let path = path.to_owned();
+                tokio::task::spawn_blocking(move || temp.persist(path))
+                    .await?
+                    .context("Publishing verified ByteStream download")
+            }
             .await
-            .map(|_| ())
         };
         result.with_context(|| format!("Error downloading digest `{digest}` to `{path}`"))
     });
@@ -3294,7 +3291,7 @@ mod tests {
         ];
 
         let digest2 = TDigest {
-            hash: "xl".to_owned(),
+            hash: "f26e2267ceff42c09cd56180cc0353a28a9ec5affbd29b1bbff0d6f4547c5ad0".to_owned(),
             size_in_bytes: 18,
             ..Default::default()
         };
@@ -3360,7 +3357,10 @@ mod tests {
                 let read_response1 = read_response1.clone();
                 let read_response2 = read_response2.clone();
                 async move {
-                    assert_eq!(req.resource_name, "blobs/xl/18");
+                    assert_eq!(
+                        req.resource_name,
+                        "blobs/f26e2267ceff42c09cd56180cc0353a28a9ec5affbd29b1bbff0d6f4547c5ad0/18"
+                    );
                     anyhow::Ok(Box::pin(futures::stream::iter(vec![
                         Ok(read_response1),
                         Ok(read_response2),
@@ -3554,7 +3554,7 @@ mod tests {
         };
 
         let digest2 = &TDigest {
-            hash: "xl".to_owned(),
+            hash: "f26e2267ceff42c09cd56180cc0353a28a9ec5affbd29b1bbff0d6f4547c5ad0".to_owned(),
             size_in_bytes: 18,
             ..Default::default()
         };
@@ -3605,7 +3605,10 @@ mod tests {
                 let read_response1 = read_response1.clone();
                 let read_response2 = read_response2.clone();
                 async move {
-                    assert_eq!(req.resource_name, "blobs/xl/18");
+                    assert_eq!(
+                        req.resource_name,
+                        "blobs/f26e2267ceff42c09cd56180cc0353a28a9ec5affbd29b1bbff0d6f4547c5ad0/18"
+                    );
                     anyhow::Ok(Box::pin(futures::stream::iter(vec![
                         Ok(read_response1),
                         Ok(read_response2),
@@ -3673,7 +3676,7 @@ mod tests {
     #[tokio::test]
     async fn test_download_resource_name() -> anyhow::Result<()> {
         let digest1 = &TDigest {
-            hash: "aa".to_owned(),
+            hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_owned(),
             size_in_bytes: 0,
             ..Default::default()
         };
@@ -3691,7 +3694,7 @@ mod tests {
             0,
             |_req| async { panic!("not called") },
             |req| async move {
-                assert_eq!(req.resource_name, "instance/blobs/aa/0");
+                assert_eq!(req.resource_name, "instance/blobs/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855/0");
                 anyhow::Ok(Box::pin(futures::stream::iter(vec![])))
             },
         )
@@ -4448,7 +4451,7 @@ async fn test_download_compressed() -> anyhow::Result<()> {
         &BlobNames::sha256(None),
         DownloadRequest {
             inlined_digests: Some(vec![TDigest {
-                hash: "aa".to_owned(),
+                hash: "5a648d8015900d89664e00e125df179636301a2d8fa191c1aa2bd9358ea53a69".to_owned(),
                 size_in_bytes: blob_data.len() as i64,
                 ..Default::default()
             }]),
@@ -4492,7 +4495,7 @@ async fn test_download_compressed_resumes_at_uncompressed_offset() -> anyhow::Re
         &BlobNames::sha256(None),
         DownloadRequest {
             inlined_digests: Some(vec![TDigest {
-                hash: "aa".to_owned(),
+                hash: "2ddfe0faea440b60d8945f30cee07b2a1eae8d5cab910494889fbc263c524ffe".to_owned(),
                 size_in_bytes: 1024,
                 ..Default::default()
             }]),
@@ -4523,5 +4526,73 @@ async fn test_download_compressed_resumes_at_uncompressed_offset() -> anyhow::Re
         response.inlined_blobs.unwrap()[0].blob,
         [[1; 512], [2; 512]].concat()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_download_compressed_file_rejects_corrupt_resumed_suffix() -> anyhow::Result<()> {
+    async fn compress(data: &[u8]) -> io::Result<Vec<u8>> {
+        let mut frame = Vec::new();
+        ZstdEncoder::new(Cursor::new(data))
+            .read_to_end(&mut frame)
+            .await?;
+        Ok(frame)
+    }
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("output");
+    let data = [[1; 512], [2; 512]].concat();
+    let prefix = compress(&data[..512]).await?;
+    let wrong_suffix = compress(&[3; 512]).await?;
+    let complete = compress(&data).await?;
+    let offsets = Mutex::new(Vec::new());
+    let (prefix, wrong_suffix, complete, offsets) = (&prefix, &wrong_suffix, &complete, &offsets);
+
+    download_impl(
+        &tests::test_re_runtime_opts(),
+        &BlobNames::sha256(None),
+        DownloadRequest {
+            file_digests: Some(vec![NamedDigestWithPermissions {
+                named_digest: NamedDigest {
+                    name: path.to_str().unwrap().to_owned(),
+                    digest: crate::testing::digest_of(DigestFunction::Sha256, &data),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }]),
+            ..Default::default()
+        },
+        Some(Compressor::Zstd),
+        10,
+        |_req| async { panic!("not called") },
+        |req| async move {
+            let attempt = {
+                let mut offsets = offsets.lock().unwrap();
+                offsets.push(req.read_offset);
+                offsets.len()
+            };
+            let (frame, error) = match (attempt, req.read_offset) {
+                (1, 0) => (prefix, Some(tonic::Status::unavailable("interrupted"))),
+                (2, 512) => (wrong_suffix, None),
+                (3, 0) => (complete, None),
+                other => panic!("unexpected attempt and offset: {other:?}"),
+            };
+            let chunks = futures::stream::iter([Ok(ReadResponse {
+                data: frame.to_vec(),
+            })]);
+            let trailers = futures::stream::iter(error).then(|error| async {
+                tokio::task::yield_now().await;
+                Err(error)
+            });
+            Ok(Box::pin(chunks.chain(trailers)))
+        },
+    )
+    .await?;
+
+    assert!(
+        std::fs::read(path)? == data,
+        "published an unverified compressed suffix"
+    );
+    assert_eq!(*offsets.lock().unwrap(), [0, 512, 0]);
     Ok(())
 }

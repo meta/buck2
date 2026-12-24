@@ -10,6 +10,7 @@
 
 mod client;
 mod digest;
+mod download_verification;
 mod error;
 mod grpc;
 mod metadata;

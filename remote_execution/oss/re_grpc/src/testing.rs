@@ -115,6 +115,7 @@ struct State {
     /// The messages of the requests so far, encoded, with the name of their call.
     requests: Vec<(&'static str, Vec<u8>)>,
     read_failures: VecDeque<(usize, tonic::Status)>,
+    read_replies: VecDeque<(Vec<u8>, Option<tonic::Status>)>,
 }
 
 #[derive(Clone)]
@@ -167,6 +168,13 @@ impl FakeServer {
         failures: impl IntoIterator<Item = (usize, tonic::Status)>,
     ) {
         self.state.lock().unwrap().read_failures.extend(failures);
+    }
+
+    pub(crate) fn reply_to_reads(
+        &self,
+        replies: impl IntoIterator<Item = (Vec<u8>, Option<tonic::Status>)>,
+    ) {
+        self.state.lock().unwrap().read_replies.extend(replies);
     }
 
     /// The server as one that is a cache and does not execute.
@@ -507,6 +515,10 @@ impl ByteStream for FakeServer {
             .ok()
             .filter(|offset| *offset <= data.len())
             .ok_or_else(|| tonic::Status::out_of_range("Read offset outside blob"))?;
+        if let Some((data, status)) = self.state.lock().unwrap().read_replies.pop_front() {
+            let responses = std::iter::once(Ok(ReadResponse { data })).chain(status.map(Err));
+            return Ok(Response::new(futures::stream::iter(responses).boxed()));
+        }
         let data = &data[offset..];
         let failure = self.state.lock().unwrap().read_failures.pop_front();
         let size = failure.as_ref().map_or(data.len(), |(size, _)| *size);

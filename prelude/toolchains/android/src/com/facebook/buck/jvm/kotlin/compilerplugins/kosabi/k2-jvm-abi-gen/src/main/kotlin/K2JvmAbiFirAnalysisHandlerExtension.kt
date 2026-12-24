@@ -1895,7 +1895,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
                           deferred = if (sessionDeferred != null) standIns.paths else emptySet(),
                           scopeSession = scopeSession,
                           bodyReturnTypeCalculator = sessionDeferred?.returnTypeCalculator,
-                          keepComposableBodies = composeEmu,
+                          keepComposableBodies = composeEmu && COMPOSE_APPLIER_INFERENCE_SUPPORTED,
                           lazySkeletons = lazySkeletons,
                       )
                   if (lazySkeletons != null && javacReadJavaRoots.isNotEmpty()) {

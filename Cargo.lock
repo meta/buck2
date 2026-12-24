@@ -1011,6 +1011,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "buck2_buck_out_layout"
+version = "0.1.0"
+
+[[package]]
 name = "buck2_build_api"
 version = "0.1.0"
 dependencies = [
@@ -3570,6 +3574,7 @@ name = "buck2_wrapper_common"
 version = "0.1.0"
 dependencies = [
  "allocative",
+ "buck2_buck_out_layout",
  "buck2_error",
  "buck2_hash",
  "derive_more 2.1.1",

@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 allocative.workspace = true
+buck2_buck_out_layout.workspace = true
 buck2_error.workspace = true
 buck2_hash.workspace = true
 derive_more.workspace = true

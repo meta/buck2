@@ -54,6 +54,7 @@ members = [
   "app/buck2_analysis",
   "app/buck2_anon_target",
   "app/buck2_artifact",
+  "app/buck2_buck_out_layout",
   "app/buck2_build_api",
   "app/buck2_build_api_derive",
   "app/buck2_build_api_tests",
@@ -238,6 +239,7 @@ buck2_agent_interactive = { path = "app/buck2_agent_interactive" }
 buck2_analysis = { path = "app/buck2_analysis" }
 buck2_anon_target = { path = "app/buck2_anon_target" }
 buck2_artifact = { path = "app/buck2_artifact" }
+buck2_buck_out_layout = { path = "app/buck2_buck_out_layout" }
 buck2_build_api = { path = "app/buck2_build_api" }
 buck2_build_api_derive = { path = "app/buck2_build_api_derive" }
 buck2_build_info = { path = "app/buck2_build_info" }

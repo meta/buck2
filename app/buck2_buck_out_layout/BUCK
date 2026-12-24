@@ -1,0 +1,8 @@
+load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
+
+oncall("build_infra")
+
+rust_library(
+    name = "buck2_buck_out_layout",
+    srcs = glob(["src/**/*.rs"]),
+)

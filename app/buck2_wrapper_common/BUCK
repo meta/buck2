@@ -28,6 +28,7 @@ rust_library(
         "fbsource//third-party/rust:tokio",
         "fbsource//third-party/rust:uuid",
         "//buck2/allocative/allocative:allocative",
+        "//buck2/app/buck2_buck_out_layout:buck2_buck_out_layout",
         "//buck2/app/buck2_error:buck2_error",
         "//buck2/app/buck2_hash:buck2_hash",
         "//buck2/gazebo/dupe:dupe",

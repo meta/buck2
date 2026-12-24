@@ -73,7 +73,7 @@ const BUCK2_TEST_HOME_DIR_ENV_VAR: &str = "BUCK2_TEST_HOME_DIR";
 /// Default buck2 isolation dir. Must match the `--isolation-dir` clap
 /// `default_value` in `app/buck2/src/lib.rs`; the default-isolation golden test
 /// (`denied.golden.stderr`) catches drift.
-pub const DEFAULT_ISOLATION_DIR: &str = "v2";
+pub use buck2_buck_out_layout::DEFAULT_ISOLATION_DIR;
 pub const CLEAN_STALE_HELP: &str =
     "Delete artifacts from buck-out using the configured clean-stale policy";
 pub const EXPERIMENTS_FILENAME: &str = "experiments_from_buck_start";

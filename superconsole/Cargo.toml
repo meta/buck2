@@ -21,7 +21,7 @@ futures = "0.3.34"
 itertools = "0.16.0"
 pin-project = "1.2.0"
 take_mut = "0.2"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["io-util", "rt", "sync"] }
 tokio-stream = "0.1.19"
 tokio-util = { version = "0.7.20", features = ["io"] }

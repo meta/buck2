@@ -301,12 +301,11 @@ impl Action for AssembledDirAction {
         ctx: &mut dyn ActionExecutionCtx,
         waiting_data: WaitingData,
     ) -> Result<(ActionOutputs, ActionExecutionMetadata), ExecuteError> {
-        let fs = ctx.fs().fs();
         let temp_output = ctx.fs().resolve_build(
             self.output().get_path(),
             Some(&ContentBasedPathHash::for_output_artifact()),
         )?;
-        let mut builder = ArtifactValueBuilder::new(fs, ctx.digest_config());
+        let mut builder = ArtifactValueBuilder::new(ctx.digest_config());
         let mut source_files = Vec::new();
 
         for (group, relative_dest, copy) in &self.args {

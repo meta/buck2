@@ -102,7 +102,7 @@ async fn create_unhashed_outputs_via_materializer_impl(
 
     for (unhashed, hashed_set) in unhashed_to_hashed {
         if let Ok((hashed, (value, projected_path))) = hashed_set.iter().exactly_one() {
-            let mut builder = ArtifactValueBuilder::new(artifact_fs.fs(), digest_config);
+            let mut builder = ArtifactValueBuilder::new(digest_config);
             // The symlink's target goes into the value as a dep, with what is there, so that
             // the materializer puts the output at the target. A projection knows only its part
             // of the output, which is the dep it carries, at the part's own path under the

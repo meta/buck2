@@ -10,12 +10,10 @@
 
 use std::sync::Arc;
 
-use buck2_core::fs::project::ProjectRoot;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_directory::directory::entry::DirectoryEntry;
 use buck2_error::BuckErrorOptionContext;
-use buck2_fs::paths::PathResultExt;
 use buck2_fs::paths::RelativePathBuf;
 use dupe::Dupe;
 
@@ -33,17 +31,25 @@ use crate::directory::new_relative_symlink;
 use crate::directory::override_executable_bit;
 use crate::directory::relativize_directory;
 
-pub struct ArtifactValueBuilder<'a> {
-    /// Only used to relativize paths; no disk operations performed!
-    project_fs: &'a ProjectRoot,
+pub struct ArtifactValueBuilder {
     builder: ActionDirectoryBuilder,
     digest_config: DigestConfig,
 }
 
-impl<'a> ArtifactValueBuilder<'a> {
-    pub fn new(project_fs: &'a ProjectRoot, digest_config: DigestConfig) -> Self {
+/// The target to put in a symlink at `dest` so that it points at `target`.
+fn symlink_target(target: &ProjectRelativePath, dest: &ProjectRelativePath) -> RelativePathBuf {
+    let dest_dir = dest
+        .parent()
+        .unwrap_or_else(|| ProjectRelativePath::empty());
+    dest_dir
+        .as_forward_relative_path()
+        .as_relative_path()
+        .relative(target.as_forward_relative_path().as_relative_path())
+}
+
+impl ArtifactValueBuilder {
+    pub fn new(digest_config: DigestConfig) -> Self {
         Self {
-            project_fs,
             builder: ActionDirectoryBuilder::empty_non_exhaustive(),
             digest_config,
         }
@@ -68,15 +74,8 @@ impl<'a> ArtifactValueBuilder<'a> {
     }
 
     /// The symlink that, placed at `dest`, points to `src`.
-    fn symlink_to(
-        &self,
-        src: &ProjectRelativePath,
-        dest: &ProjectRelativePath,
-    ) -> buck2_error::Result<ActionDirectoryMember> {
-        let target = self.project_fs.relative_path(src, dest);
-        Ok(new_relative_symlink(
-            RelativePathBuf::from_system_path(target).categorize_internal()?,
-        ))
+    fn symlink_to(src: &ProjectRelativePath, dest: &ProjectRelativePath) -> ActionDirectoryMember {
+        new_relative_symlink(symlink_target(src, dest))
     }
 
     /// Creates a symlink to `src` at `dest`, saying nothing about what is at `src`.
@@ -85,7 +84,7 @@ impl<'a> ArtifactValueBuilder<'a> {
         src: &ProjectRelativePath,
         dest: &ProjectRelativePath,
     ) -> buck2_error::Result<()> {
-        let symlink = self.symlink_to(src, dest)?;
+        let symlink = Self::symlink_to(src, dest);
         self.builder.insert(dest, DirectoryEntry::Leaf(symlink))?;
         Ok(())
     }
@@ -99,7 +98,7 @@ impl<'a> ArtifactValueBuilder<'a> {
         src: ProjectRelativePathBuf,
         dest: &ProjectRelativePath,
     ) -> buck2_error::Result<()> {
-        let symlink = self.symlink_to(&src, dest)?;
+        let symlink = Self::symlink_to(&src, dest);
         insert_artifact(&mut self.builder, src, src_value)?;
         let entry = DirectoryEntry::Leaf(symlink);
         self.builder.insert(dest, entry)?;
@@ -131,13 +130,10 @@ impl<'a> ArtifactValueBuilder<'a> {
                 )
             }
             DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(s)) => {
-                // TODO: This seems like it normally shouldn't need to be normalizing anything.
-                let reldest = self.project_fs.relative_path(
+                let reldest = symlink_target(
                     src.parent().internal_error("Symlink has no dir parent")?,
                     dest,
                 );
-                // RelativePathBuf::from_system_path converts platform-specific path separators.
-                let reldest = RelativePathBuf::from_system_path(&reldest).categorize_internal()?;
                 let s = s.relativized(reldest);
                 DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(Arc::new(s)))
             }
@@ -207,7 +203,6 @@ impl<'a> ArtifactValueBuilder<'a> {
 #[cfg(test)]
 mod tests {
     use buck2_common::file_ops::metadata::Symlink;
-    use buck2_core::fs::project::ProjectRootTemp;
 
     use super::*;
 
@@ -238,8 +233,7 @@ mod tests {
         // | |-target
 
         let entry = {
-            let fs = ProjectRootTemp::new().unwrap();
-            let mut builder = ArtifactValueBuilder::new(fs.path(), DigestConfig::testing_default());
+            let mut builder = ArtifactValueBuilder::new(DigestConfig::testing_default());
             builder.add_copied(
                 &get_symlink_artifact_value("../../../d6/target"),
                 path("d1/d2/d3/d4/link"),

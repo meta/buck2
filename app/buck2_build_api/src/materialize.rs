@@ -131,8 +131,7 @@ async fn materialize_artifact_group(
                                 artifact.get_path(),
                                 Some(&value.content_based_path_hash()),
                             )?;
-                            let mut builder =
-                                ArtifactValueBuilder::new(artifact_fs.fs(), digest_config);
+                            let mut builder = ArtifactValueBuilder::new(digest_config);
                             if projected_path.is_empty() {
                                 builder.add_symlinked(
                                     &value,

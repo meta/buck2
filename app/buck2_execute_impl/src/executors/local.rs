@@ -1566,8 +1566,7 @@ pub async fn materialize_inputs(
                             if artifact.is_projected() {
                                 artifacts.push((content_based_path, artifact_value.dupe()));
                             } else {
-                                let mut builder =
-                                    ArtifactValueBuilder::new(artifact_fs.fs(), digest_config);
+                                let mut builder = ArtifactValueBuilder::new(digest_config);
                                 builder.add_symlinked(
                                     artifact_value,
                                     content_based_path,

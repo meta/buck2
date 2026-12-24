@@ -266,11 +266,23 @@ impl RelativePath {
             return RelativePathBuf::empty();
         }
 
-        let head = lead_from.into_iter().chain(it_from);
+        let parent_dirs = lead_from.into_iter().chain(it_from).count();
+        let tail_rest = it_to.as_relative_path().as_str();
+        let tail_len = lead_to.map_or(0, |c| {
+            c.as_str().len() + usize::from(!tail_rest.is_empty()) + tail_rest.len()
+        });
         let tail = lead_to.into_iter().chain(it_to);
 
-        let mut buf = RelativePathBuf::with_capacity(usize::max(from.0.len(), to.0.len()));
-        for c in head.map(|_| Component::ParentDir).chain(tail) {
+        // Size the buffer from what remains, not from either input. Callers
+        // keep the result in symlink entries, so a long common prefix would
+        // otherwise leave spare capacity in every short target.
+        let parent_dirs_len = (3 * parent_dirs).saturating_sub(1);
+        let separator_len = usize::from(parent_dirs > 0 && tail_len > 0);
+        let mut buf = RelativePathBuf::with_capacity(parent_dirs_len + separator_len + tail_len);
+        for _ in 0..parent_dirs {
+            buf.push(RelativePath::unchecked_new(PARENT_STR));
+        }
+        for c in tail {
             buf.push(RelativePath::unchecked_new(c.as_str()));
         }
         buf
@@ -996,6 +1008,31 @@ mod tests {
                 .normalize()
                 .as_str()
         );
+    }
+
+    #[test]
+    fn relative_sizes_its_buffer_to_the_result() {
+        let cases = [
+            (
+                "buck-out/v2/gen/fbcode/0123456789abcdef/module/include",
+                "buck-out/v2/gen/fbcode/0123456789abcdef/module/headers/foo.h",
+                "../headers/foo.h",
+            ),
+            ("a/b/c/d", "a", "../../.."),
+            ("a", "a/b/c", "b/c"),
+            ("a/b", "a/b", ""),
+            ("x/y", "p/q", "../../p/q"),
+            ("a", "../b", "../../b"),
+        ];
+        for (from, to, expected) in cases {
+            let result = RelativePath::unchecked_new(from).relative(to);
+            assert_eq!(expected, result.as_str(), "{from} -> {to}");
+            assert_eq!(
+                expected.len(),
+                result.0.capacity(),
+                "{from} -> {to} should not keep spare capacity"
+            );
+        }
     }
 
     #[test]

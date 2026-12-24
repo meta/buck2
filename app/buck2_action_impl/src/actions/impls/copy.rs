@@ -187,8 +187,7 @@ impl Action for CopyAction {
         )?;
 
         let value = {
-            let fs = artifact_fs.fs();
-            let mut builder = ArtifactValueBuilder::new(fs, ctx.digest_config());
+            let mut builder = ArtifactValueBuilder::new(ctx.digest_config());
             match self.copy {
                 CopyMode::Copy {
                     executable_bit_override,

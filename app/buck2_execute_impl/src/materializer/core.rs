@@ -2514,13 +2514,11 @@ mod tests {
 
     #[test]
     fn test_link_type_follows_chains_to_a_directory() -> buck2_error::Result<()> {
-        let temp = ProjectRootTemp::new()?;
-        let fs = temp.path();
         let outer = path("buck-out/config/outer");
         let middle = path("buck-out/config/middle");
         let inner = path("buck-out/config/inner");
         let target = path("buck-out/content/out");
-        let mut builder = ArtifactValueBuilder::new(fs, DigestConfig::testing_default());
+        let mut builder = ArtifactValueBuilder::new(DigestConfig::testing_default());
         builder.add_symlink(&middle, &outer)?;
         builder.add_symlink(&inner, &middle)?;
         builder.add_symlinked(

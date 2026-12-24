@@ -564,7 +564,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globa
 winver = "1"
 x509-parser = "0.18.1"
 xattr = "1.7.0"
-zstd = { version = "0.14.5", features = ["experimental", "zstdmt"] }
+zstd = { version = "0.14.6", features = ["experimental", "zstdmt"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

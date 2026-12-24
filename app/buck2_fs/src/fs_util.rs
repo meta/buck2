@@ -210,6 +210,22 @@ pub fn remove_file<P: AsRef<AbsPath>>(path: P) -> Result<(), IoError> {
         .map_err(|e| IoError::new_with_path("remove_file", path, e))
 }
 
+/// Removes the symlink at `path`, never what it points at. Fails if `path` is
+/// anything other than a symlink, so a caller holding a path it believes to be
+/// a link cannot delete a real file or directory by mistake.
+pub fn remove_symlink<P: AsRef<AbsPath>>(path: P) -> Result<(), IoError> {
+    let path = path.as_ref();
+    let metadata = symlink_metadata(path)?;
+    if !metadata.file_type().is_symlink() {
+        return Err(IoError::new_with_path(
+            "remove_symlink",
+            path,
+            io::Error::new(io::ErrorKind::InvalidInput, "not a symlink"),
+        ));
+    }
+    remove_file(path)
+}
+
 #[cfg(unix)]
 fn remove_file_impl(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
@@ -1383,6 +1399,10 @@ pub mod uncategorized {
         super::remove_file_harder(path).uncategorized()
     }
 
+    pub fn remove_symlink<P: AsRef<AbsPath>>(path: P) -> buck2_error::Result<()> {
+        super::remove_symlink(path).uncategorized()
+    }
+
     pub fn copy<P: AsRef<AbsPath>, Q: AsRef<AbsPath>>(from: P, to: Q) -> buck2_error::Result<u64> {
         super::copy(from, to).uncategorized()
     }
@@ -1865,6 +1885,33 @@ mod tests {
             io::ErrorKind::NotFound,
             fs::metadata(&symlink_path).unwrap_err().kind()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn remove_symlink_removes_only_links() -> buck2_error::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let root = AbsPath::new(tempdir.path())?;
+        let dir_path = root.join("dir");
+        let file_path = root.join("file");
+        let link_path = root.join("link");
+        fs_util::create_dir_all(&dir_path)?;
+        fs_util::write(&file_path, b"content")?;
+        symlink_inferring_kind(&dir_path, &link_path).uncategorized()?;
+
+        fs_util::remove_symlink(&link_path)?;
+        assert_eq!(
+            io::ErrorKind::NotFound,
+            fs::symlink_metadata(&link_path).unwrap_err().kind()
+        );
+        // The target is untouched.
+        assert!(fs::metadata(&dir_path)?.is_dir());
+
+        // A real file or directory is refused, not removed.
+        assert!(fs_util::remove_symlink(&file_path).is_err());
+        assert!(fs_util::remove_symlink(&dir_path).is_err());
+        assert_eq!(fs_util::read_to_string(&file_path)?, "content");
+        assert!(fs::metadata(&dir_path)?.is_dir());
         Ok(())
     }
 

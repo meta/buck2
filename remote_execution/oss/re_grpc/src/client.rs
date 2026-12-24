@@ -80,6 +80,7 @@ use tokio::fs::OpenOptions;
 use tokio::io::AsyncBufRead;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
+use tokio::io::AsyncSeekExt;
 use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
 use tokio_stream::wrappers::ReceiverStream;
@@ -650,6 +651,13 @@ fn is_transient_io_error(err: &std::io::Error) -> bool {
     )
 }
 
+fn grpc_status<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a tonic::Status> {
+    cause.downcast_ref::<tonic::Status>().or_else(|| {
+        // `io::Error::source()` skips the wrapped error itself.
+        cause.downcast_ref::<io::Error>()?.get_ref()?.downcast_ref()
+    })
+}
+
 /// Returns true if an error is a transient connection/transport error worth
 /// retrying. Walks the error chain checking for:
 ///   - `tonic::Status` with codes the gRPC retry policy treats as transient
@@ -669,7 +677,7 @@ fn is_transient_io_error(err: &std::io::Error) -> bool {
 /// an `io::Error` source, so they correctly do not retry.
 fn is_retryable(err: &anyhow::Error) -> bool {
     for cause in err.chain() {
-        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
+        if let Some(status) = grpc_status(cause) {
             match status.code() {
                 tonic::Code::Unavailable
                 | tonic::Code::ResourceExhausted
@@ -700,15 +708,7 @@ fn normalize_re_error(err: anyhow::Error) -> anyhow::Error {
     if err.downcast_ref::<REClientError>().is_some() {
         return err;
     }
-    let Some(status) = err.chain().find_map(|cause| {
-        cause.downcast_ref::<tonic::Status>().or_else(|| {
-            // `io::Error::source()` skips the wrapped error itself.
-            cause
-                .downcast_ref::<std::io::Error>()?
-                .get_ref()?
-                .downcast_ref::<tonic::Status>()
-        })
-    }) else {
+    let Some(status) = err.chain().find_map(grpc_status) else {
         return err;
     };
     let re_error = REClientError {
@@ -734,22 +734,31 @@ fn delay_with_jitter(delay: Duration) -> Duration {
 
 /// Retry an RPC on transient connection errors and classify its final error.
 ///
-/// On retryable failure, the closure is called again from scratch — acquiring
-/// a fresh connection from the pool, rebuilding the request, etc. Up to 5
-/// attempts with exponential backoff (100ms, 200ms, 400ms, 800ms — capped at
-/// 5s) plus 0–50ms of jitter to avoid synchronized retry storms across
-/// concurrent in-flight requests.
+/// On retryable failure, call the closure again, up to 5 attempts with
+/// exponential backoff (100ms, 200ms, 400ms, 800ms) and 0–50ms of jitter.
 async fn retry<F, Fut, T>(f: F) -> anyhow::Result<T>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = anyhow::Result<T>>,
 {
+    retry_with_state((), |()| async { ((), f().await) })
+        .await
+        .map(|(_, value)| value)
+}
+
+async fn retry_with_state<S, F, Fut, T>(mut state: S, f: F) -> anyhow::Result<(S, T)>
+where
+    F: Fn(S) -> Fut,
+    Fut: Future<Output = (S, anyhow::Result<T>)>,
+{
     const MAX_ATTEMPTS: u32 = 5;
 
     let mut delay = INITIAL_DELAY;
     for attempt in 1..=MAX_ATTEMPTS {
-        match f().await {
-            Ok(v) => return Ok(v),
+        let (next_state, result) = f(state).await;
+        state = next_state;
+        match result {
+            Ok(v) => return Ok((state, v)),
             Err(e) if is_retryable(&e) && attempt < MAX_ATTEMPTS => {
                 let sleep_for = delay_with_jitter(delay);
                 tracing::debug!(
@@ -1861,42 +1870,45 @@ where
     BytRet: Stream<Item = Result<ReadResponse, tonic::Status>> + Send,
     Cas: Future<Output = anyhow::Result<BatchReadBlobsResponse>>,
 {
-    let bystream_fut = |digest: TDigest| async move {
-        let resource_name = names.read_resource(bystream_compressor, &digest)?;
+    let bystream_fut = |digest: &TDigest, read_offset: i64| {
+        let resource_name = names.read_resource(bystream_compressor, digest);
+        async move {
+            let resource_name = resource_name?;
 
-        bystream_fut(ReadRequest {
-            resource_name: resource_name.clone(),
-            read_offset: 0,
-            read_limit: 0,
-        })
-        .await
-        // adapt the tokio Stream of ReadResponse into a StreamReader
-        .map(|p| {
-            let blob_reader = StreamReader::new(
-                p.map(|r| r.map(|rr| Cursor::new(rr.data)).map_err(io::Error::other)),
-            );
-            let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match bystream_compressor {
-                None => Pin::new(Box::new(blob_reader)),
-                Some(Compressor::Zstd) => {
-                    let mut decoder = ZstdDecoder::new(blob_reader);
-                    decoder.multiple_members(true);
-                    Pin::new(Box::new(decoder))
-                }
-                Some(Compressor::Deflate) => {
-                    let mut decoder = DeflateDecoder::new(blob_reader);
-                    decoder.multiple_members(true);
-                    Pin::new(Box::new(decoder))
-                }
-                Some(Compressor::Brotli) => {
-                    let mut decoder = BrotliDecoder::new(blob_reader);
-                    decoder.multiple_members(true);
-                    Pin::new(Box::new(decoder))
-                }
-            };
+            bystream_fut(ReadRequest {
+                resource_name: resource_name.clone(),
+                read_offset,
+                read_limit: 0,
+            })
+            .await
+            // adapt the tokio Stream of ReadResponse into a StreamReader
+            .map(|p| {
+                let blob_reader = StreamReader::new(
+                    p.map(|r| r.map(|rr| Cursor::new(rr.data)).map_err(io::Error::other)),
+                );
+                let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match bystream_compressor {
+                    None => Pin::new(Box::new(blob_reader)),
+                    Some(Compressor::Zstd) => {
+                        let mut decoder = ZstdDecoder::new(blob_reader);
+                        decoder.multiple_members(true);
+                        Pin::new(Box::new(decoder))
+                    }
+                    Some(Compressor::Deflate) => {
+                        let mut decoder = DeflateDecoder::new(blob_reader);
+                        decoder.multiple_members(true);
+                        Pin::new(Box::new(decoder))
+                    }
+                    Some(Compressor::Brotli) => {
+                        let mut decoder = BrotliDecoder::new(blob_reader);
+                        decoder.multiple_members(true);
+                        Pin::new(Box::new(decoder))
+                    }
+                };
 
-            reader
-        })
-        .with_context(|| format!("Failed to read {resource_name} from Bytestream service"))
+                reader
+            })
+            .with_context(|| format!("Failed to read {resource_name} from Bytestream service"))
+        }
     };
 
     let inlined_digests = request.inlined_digests.unwrap_or_default();
@@ -1992,13 +2004,19 @@ where
     let mut inlined_blobs = vec![];
     for digest in inlined_digests {
         let data = if digest.size_in_bytes as usize >= max_total_batch_size {
-            retry(|| async {
-                let mut accum = vec![];
-                let mut reader = bystream_fut(digest.clone()).await?;
-                tokio::io::copy(&mut reader, &mut accum).await?;
-                Ok(accum)
+            let digest = &digest;
+            let (accum, ()) = retry_with_state(Vec::new(), |mut accum: Vec<u8>| async move {
+                let result = async {
+                    // The ByteStream offset counts uncompressed bytes, even for a compressed read.
+                    let mut reader = bystream_fut(digest, accum.len() as i64).await?;
+                    tokio::io::copy(&mut reader, &mut accum).await?;
+                    anyhow::Ok(())
+                }
+                .await;
+                (accum, result)
             })
-            .await?
+            .await?;
+            accum
         } else {
             get(&digest)?
         };
@@ -2021,38 +2039,42 @@ where
             }
         }
 
-        retry(|| async {
-            let mut file = opts
-                .open(&req.named_digest.name)
-                .await
-                .context("Error opening")?;
+        let path = &req.named_digest.name;
+        let digest = &req.named_digest.digest;
+        let open = || async { opts.open(path).await.context("Error opening") };
 
-            // If the data is small enough to be transferred in a batch
-            // blob update, write it all at once to the file. Otherwise, it'll
-            // be streamed in chunks as the remote responds.
-            if req.named_digest.digest.size_in_bytes < max_total_batch_size as i64 {
-                let data = get(&req.named_digest.digest)?;
-                file.write_all(&data)
+        let result = if digest.size_in_bytes < max_total_batch_size as i64 {
+            retry(|| async {
+                let mut file = open().await?;
+                file.write_all(&get(digest)?)
                     .await
-                    .with_context(|| format!("Error writing: {}", req.named_digest.digest))?;
-            } else {
-                let mut reader = bystream_fut(req.named_digest.digest.clone()).await?;
-                tokio::io::copy(&mut reader, &mut file)
-                    .await
-                    .with_context(|| {
-                        format!("Error writing chunk of: {}", req.named_digest.digest)
-                    })?;
-            }
-            file.flush().await.context("Error flushing")?;
-            anyhow::Ok(())
-        })
-        .await
-        .with_context(|| {
-            format!(
-                "Error downloading digest `{}` to `{}`",
-                req.named_digest.digest, req.named_digest.name,
-            )
-        })
+                    .with_context(|| format!("Error writing: {digest}"))?;
+                file.flush().await.context("Error flushing")
+            })
+            .await
+        } else {
+            retry_with_state(None, |mut file: Option<tokio::fs::File>| async move {
+                let result = async {
+                    let (file, offset) = match &mut file {
+                        Some(file) => {
+                            let offset = file.stream_position().await?.try_into()?;
+                            (file, offset)
+                        }
+                        slot @ None => (slot.insert(open().await?), 0),
+                    };
+                    let mut reader = bystream_fut(digest, offset).await?;
+                    tokio::io::copy(&mut reader, file)
+                        .await
+                        .with_context(|| format!("Error writing chunk of: {digest}"))?;
+                    file.flush().await.context("Error flushing")
+                }
+                .await;
+                (file, result)
+            })
+            .await
+            .map(|_| ())
+        };
+        result.with_context(|| format!("Error downloading digest `{digest}` to `{path}`"))
     });
 
     buck2_util::future::try_join_all(writes).await?;
@@ -4451,5 +4473,55 @@ async fn test_download_compressed() -> anyhow::Result<()> {
         blob_data.len()
     );
     assert_eq!(d_resp.inlined_blobs.unwrap()[0].blob, blob_data);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_download_compressed_resumes_at_uncompressed_offset() -> anyhow::Result<()> {
+    let mut prefix = Vec::new();
+    ZstdEncoder::new(Cursor::new([1; 512]))
+        .read_to_end(&mut prefix)
+        .await?;
+    let mut suffix = Vec::new();
+    ZstdEncoder::new(Cursor::new([2; 512]))
+        .read_to_end(&mut suffix)
+        .await?;
+    let (prefix, suffix) = (&prefix, &suffix);
+    let response = download_impl(
+        &tests::test_re_runtime_opts(),
+        &BlobNames::sha256(None),
+        DownloadRequest {
+            inlined_digests: Some(vec![TDigest {
+                hash: "aa".to_owned(),
+                size_in_bytes: 1024,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        },
+        Some(Compressor::Zstd),
+        10,
+        |_req| async { panic!("not called") },
+        |req| async move {
+            let (data, error) = match req.read_offset {
+                0 => (prefix, Some(tonic::Status::unavailable("interrupted"))),
+                512 => (suffix, None),
+                offset => panic!("unexpected offset: {offset}"),
+            };
+            let chunks = futures::stream::iter([Ok(ReadResponse {
+                data: data.to_vec(),
+            })]);
+            let trailers = futures::stream::iter(error).then(|error| async {
+                // Let the decoder deliver the first frame before the stream fails.
+                tokio::task::yield_now().await;
+                Err(error)
+            });
+            Ok(Box::pin(chunks.chain(trailers)))
+        },
+    )
+    .await?;
+    assert_eq!(
+        response.inlined_blobs.unwrap()[0].blob,
+        [[1; 512], [2; 512]].concat()
+    );
     Ok(())
 }

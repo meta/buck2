@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::Hash;
@@ -24,6 +25,7 @@ use embed::ThinArc;
 use embed::embed;
 use itertools::Itertools;
 use pagable::Pagable;
+use ref_cast::RefCast;
 use strong_hash::StrongHash;
 
 use crate::category::Category;
@@ -32,6 +34,8 @@ use crate::cells::paths::CellRelativePath;
 use crate::content_hash::ContentBasedPathHash;
 use crate::deferred::base_deferred_key::BaseDeferredKey;
 use crate::deferred::key::DeferredHolderKey;
+use crate::fs::action_rel_path::ActionRelativePath;
+use crate::fs::action_rel_path::ActionRelativePathBuf;
 use crate::fs::dynamic_actions_action_key::DynamicActionsActionKey;
 use crate::fs::i_project_rel_path::IProjectRelativePath;
 use crate::fs::project_rel_path::ProjectRelativePath;
@@ -265,6 +269,31 @@ impl BuckOutPathResolver {
     /// Returns the buck-out root.
     pub fn root(&self) -> &ProjectRelativePath {
         &self.buck_out_v2.0
+    }
+
+    /// `path` relative to the action root, which is how the action sees it. This
+    /// and [`Self::project_relative`] are the only crossings between the two
+    /// views. The result is always a view of `path`'s own bytes: the action root
+    /// is the project root, so the two paths are the same.
+    pub fn action_relative<'p>(&self, path: &'p ProjectRelativePath) -> &'p ActionRelativePath {
+        ActionRelativePath::ref_cast(path.as_forward_relative_path())
+    }
+
+    /// [`Self::action_relative`], taking ownership so the buffer is reused when
+    /// the two paths are the same.
+    pub fn into_action_relative(&self, path: ProjectRelativePathBuf) -> ActionRelativePathBuf {
+        ActionRelativePathBuf::from(path.into_forward_relative_path_buf())
+    }
+
+    /// Where a path an action sees lives in the project; the inverse of
+    /// [`Self::action_relative`].
+    pub fn project_relative<'p>(
+        &self,
+        path: &'p ActionRelativePath,
+    ) -> Cow<'p, ProjectRelativePath> {
+        Cow::Borrowed(ProjectRelativePath::ref_cast(
+            path.as_forward_relative_path(),
+        ))
     }
 
     /// Resolves a 'BuckOutPath' into a 'ProjectRelativePath' based on the base
@@ -530,6 +559,21 @@ mod tests {
     use crate::provider::label::ProvidersName;
     use crate::target::label::label::TargetLabel;
     use crate::target::name::TargetNameRef;
+
+    #[test]
+    fn action_relative_is_a_view_of_the_project_path() {
+        let resolver =
+            BuckOutPathResolver::new(ProjectRelativePathBuf::unchecked_new("buck-out/v2".into()));
+        let path = ProjectRelativePathBuf::unchecked_new("buck-out/v2/gen/x".into());
+        let action = resolver.action_relative(&path);
+        assert_eq!(action.as_str(), "buck-out/v2/gen/x");
+        assert!(std::ptr::eq(
+            action.as_str().as_ptr(),
+            path.as_str().as_ptr()
+        ));
+        let back = resolver.project_relative(action);
+        assert!(matches!(back, std::borrow::Cow::Borrowed(_)));
+    }
 
     #[test]
     fn buck_path_resolves() -> buck2_error::Result<()> {

@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+pub mod action_rel_path;
 pub mod artifact_path_resolver;
 pub mod buck_out_path;
 pub mod dynamic_actions_action_key;

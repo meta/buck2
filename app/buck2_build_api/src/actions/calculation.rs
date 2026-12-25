@@ -34,6 +34,7 @@ use buck2_events::dispatch::current_span;
 use buck2_events::dispatch::get_dispatcher;
 use buck2_events::dispatch::span_async;
 use buck2_events::span::SpanId;
+use buck2_execute::execute::request::MappedInputTree;
 use buck2_execute::execute::result::IncludeCommandDetail;
 use buck2_execute::execute::result::IncludeStderr;
 use buck2_execute::execute::result::IncludeStdout;
@@ -83,6 +84,7 @@ use crate::actions::impls::run_action_knobs::HasRunActionKnobs;
 use crate::artifact_groups::ArtifactGroup;
 use crate::artifact_groups::ArtifactGroupValues;
 use crate::artifact_groups::calculation::ensure_artifact_group_staged;
+use crate::artifact_groups::mapped::MappedProjectionKey;
 use crate::build::detailed_aggregated_metrics::dice::HasDetailedAggregatedMetrics;
 use crate::build::detailed_aggregated_metrics::types::ActionExecutionMetrics;
 use crate::deferred::calculation::ActionLookup;
@@ -148,6 +150,19 @@ async fn build_action_no_redirect(
         results
     };
 
+    // Ordinary staging owns dependency failures and the declaration-ordered input map.
+    // Mapped projections are an additional proof, requested only by actions that use it.
+    let projections = action.mapped_input_projections()?;
+    let mapped_inputs = if projections.is_empty() {
+        Vec::new()
+    } else {
+        ctx.compute_join(projections, async |ctx, projection| {
+            MappedProjectionKey::stage(ctx, &projection).await
+        })
+        .boxed()
+        .await
+    };
+
     let executor = ctx
         .get_action_executor(action.execution_config())
         .await
@@ -175,6 +190,7 @@ async fn build_action_no_redirect(
         &executor,
         waiting_data,
         ensured_inputs,
+        mapped_inputs,
         &action,
         target_rule_type_name,
         producers,
@@ -242,6 +258,7 @@ async fn build_action_inner(
     executor: &BuckActionExecutor<'_>,
     waiting_data: WaitingData,
     ensured_inputs: BuckMutInsertionMap<ArtifactGroup, ArtifactGroupValues>,
+    mapped_inputs: Vec<Option<Arc<MappedInputTree>>>,
     action: &Arc<RegisteredAction>,
     target_rule_type_name: Option<String>,
     producers: Option<Box<DirectProducers>>,
@@ -258,7 +275,13 @@ async fn build_action_inner(
         None => buck2_data::ExpectedEligibleForDedupe::UnknownEligibility,
     };
     let (execute_result, command_reports) = executor
-        .execute(waiting_data, ensured_inputs, action, cancellation)
+        .execute(
+            waiting_data,
+            ensured_inputs,
+            mapped_inputs,
+            action,
+            cancellation,
+        )
         .await;
 
     // Consumers look this up only after DICE gives them this action's value, which happens after

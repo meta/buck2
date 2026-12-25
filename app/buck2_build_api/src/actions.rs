@@ -45,6 +45,7 @@ use buck2_core::execution_types::executor_config::CommandExecutorConfig;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_core::fs::buck_out_path::BuildArtifactPath;
+use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_events::dispatch::EventDispatcher;
 use buck2_execute::artifact::fs::ExecutorFs;
 use buck2_execute::dep_file_state::DepFileStore;
@@ -58,6 +59,7 @@ use buck2_execute::execute::manager::CommandExecutionManager;
 use buck2_execute::execute::prepared::PreparedAction;
 use buck2_execute::execute::request::CommandExecutionRequest;
 use buck2_execute::execute::request::ExecutorPreference;
+use buck2_execute::execute::request::MappedInputTree;
 use buck2_execute::execute::result::CommandExecutionResult;
 use buck2_execute::execute::write_action_cache::WriteActionCache;
 use buck2_execute::incremental_state::IncrementalStore;
@@ -67,11 +69,13 @@ use buck2_execute::re::output_trees_download_config::OutputTreesDownloadConfig;
 use buck2_file_watcher::dep_files::DepFileCache;
 use buck2_file_watcher::mergebase::Mergebase;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
+use buck2_hash::BuckFixedInsertionMap;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_hash::BuckMutInsertionSet;
 use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
 use buck2_hash::buck_mut_insertion_map;
+use buck2_hash::index_map::Iter;
 use buck2_http::HttpClient;
 use derivative::Derivative;
 use derive_more::Display;
@@ -92,6 +96,7 @@ use crate::actions::execute::action_executor::ActionOutputs;
 use crate::actions::impls::run_action_knobs::RunActionKnobs;
 use crate::artifact_groups::ArtifactGroup;
 use crate::artifact_groups::ArtifactGroupValues;
+use crate::artifact_groups::TransitiveSetProjectionKey;
 use crate::interpreter::rule_defs::cmd_args::ArtifactPathMapper;
 
 pub mod artifact;
@@ -132,6 +137,11 @@ pub trait Action: PagableTagged + Allocative + Debug + Send + Sync + 'static {
     /// All the input 'Artifact's, both sources and built artifacts, that are required for
     /// executing this artifact. While nothing enforces it, this should be a pure function.
     fn inputs(&self) -> buck2_error::Result<Cow<'_, [ArtifactGroup]>>;
+
+    /// The declared JSON input projections to stage as mapped trees, in request order.
+    fn mapped_input_projections(&self) -> buck2_error::Result<Vec<TransitiveSetProjectionKey>> {
+        Ok(Vec::new())
+    }
 
     /// All the outputs this 'Artifact' will generate. Just like inputs, this should be a pure
     /// function. Note that outputs in action result might be ordered differently.
@@ -289,6 +299,7 @@ pub trait ActionExecutionCtx: Send + Sync {
         re_result: Option<&mut TActionResult2>,
         dep_file_entry: Option<&mut dyn IntoRemoteDepFile>,
         allow_cache_upload: bool,
+        mapped_outputs: Option<&BuckFixedInsertionMap<BuildArtifactPath, ProjectRelativePathBuf>>,
     ) -> buck2_error::Result<CacheUploadResults>;
 
     /// Executes a command
@@ -313,6 +324,16 @@ pub trait ActionExecutionCtx: Send + Sync {
     /// Get the value of an Artifact. This Artifact _must_ have been declared
     /// as an input to the associated action or a panic will be raised.
     fn artifact_values(&self, input: &ArtifactGroup) -> &ArtifactGroupValues;
+
+    /// Borrow the staged inputs in declaration order.
+    fn staged_inputs(&self) -> Iter<'_, ArtifactGroup, ArtifactGroupValues>;
+
+    /// One tree per requested projection, in request order. `None` requires ordinary replay.
+    fn staged_mapped_inputs(&self) -> &[Option<Arc<MappedInputTree>>] {
+        &[]
+    }
+
+    fn has_staged_input(&self, input: &ArtifactGroup) -> bool;
 
     /// Content-based path hashes of the action's inputs, restricted to the groups in
     /// `filter` when given.

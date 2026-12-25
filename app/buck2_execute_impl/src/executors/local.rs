@@ -9,9 +9,13 @@
  */
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::ops::ControlFlow;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +39,9 @@ use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_core::soft_error_or_panic;
 use buck2_core::tag_error;
 use buck2_core::tag_result;
+use buck2_data::local_command::EnvironmentRule;
 use buck2_error::BuckErrorContext;
+use buck2_error::BuckErrorOptionContext;
 use buck2_error::buck2_error;
 use buck2_events::daemon_id::DaemonId;
 use buck2_events::dispatch::EventDispatcher;
@@ -43,6 +49,7 @@ use buck2_events::dispatch::get_dispatcher_opt;
 use buck2_execute::artifact_utils::ArtifactValueBuilder;
 use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::digest_config::DigestConfig;
+use buck2_execute::directory::INTERNER;
 use buck2_execute::directory::extract_artifact_value;
 use buck2_execute::directory::insert_entry;
 use buck2_execute::entry::HashingInfo;
@@ -66,6 +73,7 @@ use buck2_execute::execute::request::CommandExecutionOutputRef;
 use buck2_execute::execute::request::CommandExecutionRequest;
 use buck2_execute::execute::request::ExecutorPreference;
 use buck2_execute::execute::request::NetworkAccess;
+use buck2_execute::execute::request::validate_mapped_entry;
 use buck2_execute::execute::result::CommandCancellationReason;
 use buck2_execute::execute::result::CommandExecutionMetadata;
 use buck2_execute::execute::result::CommandExecutionResult;
@@ -93,6 +101,7 @@ use buck2_fs::async_fs_util;
 use buck2_fs::fs_util;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::abs_path::AbsPath;
+use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_resource_control::ActionFreezeEvent;
 use buck2_resource_control::ActionFreezeEventReceiver;
@@ -115,9 +124,14 @@ use host_sharing::host_sharing::HostSharingGuard;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::info;
 
+use crate::executors::local::mapped::MappedAttempt;
+use crate::executors::local::mapped::output_below;
+use crate::executors::local::mapped::publish_output;
 use crate::executors::worker::WorkerPool;
 use crate::executors::worker::WorkerRequest;
 use crate::sqlite::incremental_state_db::IncrementalDbState;
+
+mod mapped;
 
 #[derive(Debug, buck2_error::Error)]
 #[buck2(input)]
@@ -127,6 +141,14 @@ enum LocalExecutionError {
 
     #[error("Trying to execute a remote-only action on a local executor")]
     RemoteOnlyAction,
+}
+
+struct LocalAttempt {
+    time_span: TimeSpan,
+    start_time: SystemTime,
+    result: CommandResult,
+    manager: CommandExecutionManagerWithClaim,
+    mapped: Option<MappedAttempt>,
 }
 
 #[derive(Clone, Dupe, Allocative)]
@@ -223,7 +245,7 @@ impl LocalExecutor {
         working_directory: &'a ProjectRelativePath,
         timeout: Option<Duration>,
         kill_process: DefaultKillProcess,
-        env_inheritance: Option<&'a EnvironmentInheritance>,
+        launch_mode: LocalLaunchMode<'a>,
         liveliness_observer: impl LivelinessObserver + 'static,
         disable_miniperf: bool,
         cgroup: Option<CgroupPathBuf>,
@@ -244,7 +266,7 @@ impl LocalExecutor {
                         &working_directory,
                         timeout,
                         kill_process,
-                        env_inheritance,
+                        launch_mode,
                         liveliness_observer,
                         self.knobs.enable_miniperf && !disable_miniperf,
                         cgroup,
@@ -256,16 +278,21 @@ impl LocalExecutor {
                 ForkserverAccess::None => {
                     let _disable_miniperf = disable_miniperf;
                     let _network_access = network_access;
-                    let exe = maybe_absolutize_exe(exe, &working_directory)?;
-                    let mut cmd = background_command(exe.as_ref());
+                    let program = if matches!(launch_mode, LocalLaunchMode::Mapped)
+                        && !exe.contains(['/', '\\'])
+                    {
+                        Cow::Borrowed(Path::new(exe))
+                    } else {
+                        maybe_absolutize_exe(exe, &working_directory)?
+                    };
+                    let mut cmd = background_command(program.as_ref());
+                    #[cfg(unix)]
+                    if matches!(launch_mode, LocalLaunchMode::Mapped) {
+                        cmd.arg0(exe);
+                    }
                     cmd.current_dir(working_directory.as_path());
                     cmd.args(args);
-                    apply_local_execution_environment(
-                        &mut cmd,
-                        &working_directory,
-                        env,
-                        env_inheritance,
-                    );
+                    launch_mode.apply_environment(&mut cmd, &working_directory, env);
 
                     let alive = liveliness_observer
                         .while_alive()
@@ -321,38 +348,54 @@ impl LocalExecutor {
         freeze_rx: impl ActionFreezeEventReceiver,
         network_access: Option<NetworkAccess>,
         held: Arc<dyn Any + Send + Sync>,
-    ) -> Result<
-        (
-            TimeSpan,
-            SystemTime,
-            CommandResult,
-            CommandExecutionManagerWithClaim,
-        ),
-        CommandExecutionResult,
-    > {
-        if let Err(e) = executor_stage_async(
+    ) -> Result<LocalAttempt, CommandExecutionResult> {
+        let is_mapped = request.paths().is_mapped();
+        let mapped = match executor_stage_async(
             buck2_data::LocalStage {
                 stage: Some(buck2_data::LocalPrepareOutputDirs {}.into()),
             },
             async {
-                tokio::try_join!(
-                    create_output_dirs(
-                        &self.artifact_fs,
-                        request,
-                        &*self.blocking_executor,
-                        cancellations,
-                    ),
-                    prep_scratch_path(scratch_path, &self.artifact_fs),
-                )
-                .buck_error_context("Error creating output directories")?;
-
-                buck2_error::Ok(())
+                let create = create_output_dirs(
+                    &self.artifact_fs,
+                    request,
+                    &*self.blocking_executor,
+                    cancellations,
+                );
+                if is_mapped {
+                    create.await?;
+                    let attempt = self
+                        .blocking_executor
+                        .execute_io_inline(|| MappedAttempt::prepare(&self.artifact_fs, request))
+                        .await?;
+                    buck2_error::Ok(Some(attempt))
+                } else {
+                    tokio::try_join!(create, prep_scratch_path(scratch_path, &self.artifact_fs))
+                        .buck_error_context("Error creating output directories")?;
+                    Ok(None)
+                }
             },
         )
         .boxed()
         .await
         {
-            return Err(manager.error("prepare_output_dirs_failed", e));
+            Ok(mapped) => mapped,
+            Err(e) => {
+                let e = if is_mapped {
+                    e.context("Error preparing local execution paths")
+                } else {
+                    e
+                };
+                return Err(manager.error("prepare_output_dirs_failed", e));
+            }
+        };
+        let working_directory = mapped.as_ref().map_or(
+            request.working_directory(),
+            MappedAttempt::working_directory,
+        );
+        let launch_mode = if mapped.is_some() {
+            LocalLaunchMode::Mapped
+        } else {
+            LocalLaunchMode::Project(request.local_environment_inheritance())
         };
 
         let (time_span, start_time, res) = executor_stage_async(
@@ -372,7 +415,10 @@ impl LocalExecutor {
                             action_digest: action_digest.to_string(),
                             argv: args.to_vec(),
                             env,
-                            ..Default::default()
+                            context: mapped.as_ref().map(|_| buck2_data::LocalCommandContext {
+                                working_directory: Some(working_directory.to_string()),
+                                environment_rule: EnvironmentRule::Cleared.into(),
+                            }),
                         }),
                     }
                     .into(),
@@ -412,10 +458,10 @@ impl LocalExecutor {
                         &args[0],
                         &args[1..],
                         env,
-                        request.working_directory(),
+                        working_directory,
                         request.timeout(),
                         self.kill_process(request, cgroup.is_some()),
-                        request.local_environment_inheritance(),
+                        launch_mode,
                         liveliness_observer,
                         request.disable_miniperf(),
                         cgroup,
@@ -434,7 +480,13 @@ impl LocalExecutor {
         .await;
 
         match res {
-            Ok(res) => Ok((time_span, start_time, res, manager)),
+            Ok(result) => Ok(LocalAttempt {
+                time_span,
+                start_time,
+                result,
+                manager,
+                mapped,
+            }),
             Err(e) => Err(manager.error("exec_failed", e)),
         }
     }
@@ -453,15 +505,7 @@ impl LocalExecutor {
         env: &[(&str, StrOrOsStr<'_>)],
         network_access: Option<NetworkAccess>,
         held: &Arc<dyn Any + Send + Sync>,
-    ) -> Result<
-        (
-            TimeSpan,
-            SystemTime,
-            CommandResult,
-            CommandExecutionManagerWithClaim,
-        ),
-        CommandExecutionResult,
-    > {
+    ) -> Result<LocalAttempt, CommandExecutionResult> {
         let mut worker = worker;
         let (cgroup_session, mut start_future) =
             if worker.is_some() || request.skip_resource_control() {
@@ -550,16 +594,16 @@ impl LocalExecutor {
                 .await;
 
             let res = match res {
-                Ok((time_span, start_time, status, res_manager)) => {
-                    if matches!(status.status, GatherOutputStatus::Cancelled) {
+                Ok(attempt) => {
+                    if matches!(attempt.result.status, GatherOutputStatus::Cancelled) {
                         let f = retry_future.lock().unwrap().take();
                         if let Some(retry_future) = f {
                             start_future = Some(retry_future);
-                            manager = res_manager;
+                            manager = attempt.manager;
                             continue;
                         }
                     }
-                    Ok((time_span, start_time, status, res_manager))
+                    Ok(attempt)
                 }
                 Err(e) => Err(e),
             };
@@ -570,7 +614,7 @@ impl LocalExecutor {
         if let Some(cgroup_session) = cgroup_session {
             let cgroup_res = cgroup_session.action_finished().await;
             if let Ok(res) = &mut res {
-                res.2.cgroup_result = Some(cgroup_res);
+                res.result.cgroup_result = Some(cgroup_res);
             }
         }
 
@@ -588,10 +632,18 @@ impl LocalExecutor {
         local_resource_holders: &[LocalResourceHolder],
         network_access: Option<NetworkAccess>,
     ) -> CommandExecutionResult {
-        let args = &request.all_args_vec();
-        if args.is_empty() {
+        let Some(executable) = request.all_args().next() else {
             return manager.error("no_args", LocalExecutionError::NoArgs);
+        };
+        let args = request.all_args_vec();
+        let mapped = request.paths().is_mapped();
+        if mapped && (request.worker().is_some() || !request.outputs_cleanup) {
+            return manager.error(
+                "local_prepare",
+                buck2_error::internal_error!("Mapped actions require a fresh non-worker execution"),
+            );
         }
+        let environment_rule = local_environment_rule(request);
 
         // Cancel-before-materialization: a supersede that landed while this action was queued
         // must not pay for input fetch. Skip materialization entirely when the command's own
@@ -601,10 +653,10 @@ impl LocalExecutor {
             return manager.cancel(
                 CommandExecutionKind::Local {
                     digest: action_digest.dupe(),
-                    command: args.to_vec(),
+                    command: args,
                     env: request.env().clone(),
                     working_directory: request.working_directory().to_owned(),
-                    environment_rule: request.local_environment_rule(),
+                    environment_rule,
                 },
                 CommandCancellationReason::NotSpecified,
                 CommandExecutionMetadata::empty(TimeSpan::start_now().end_now()),
@@ -715,7 +767,8 @@ impl LocalExecutor {
                     );
                 }
             };
-            let build_id: &str = &dispatcher.trace_id().to_string();
+            let build_id;
+            let daemon_id;
 
             let mut env = vec![];
 
@@ -750,27 +803,30 @@ impl LocalExecutor {
                     .map(|(k, v)| (k.as_str(), StrOrOsStr::from(v.as_str()))),
             );
 
-            env.extend(local_resource_holders.iter().flat_map(|h| {
-                h.as_ref().0.iter().map(|env_var| {
-                    (
-                        env_var.key.as_str(),
-                        StrOrOsStr::from(env_var.value.as_str()),
-                    )
-                })
-            }));
-            let daemon_id = self.daemon_id.to_string();
-            env.push(("BUCK2_DAEMON_UUID", StrOrOsStr::from(&*daemon_id)));
-            if let Some(user_version) = &self.user_version {
+            if !mapped {
+                env.extend(local_resource_holders.iter().flat_map(|h| {
+                    h.as_ref().0.iter().map(|env_var| {
+                        (
+                            env_var.key.as_str(),
+                            StrOrOsStr::from(env_var.value.as_str()),
+                        )
+                    })
+                }));
+                daemon_id = self.daemon_id.to_string();
+                env.push(("BUCK2_DAEMON_UUID", StrOrOsStr::from(daemon_id.as_str())));
+                if let Some(user_version) = &self.user_version {
+                    env.push((
+                        "BUCK2_DAEMON_USER_VERSION",
+                        StrOrOsStr::from(user_version.as_str()),
+                    ));
+                }
                 env.push((
-                    "BUCK2_DAEMON_USER_VERSION",
-                    StrOrOsStr::from(user_version.as_str()),
+                    "BUCK2_DAEMON_TENANT_INSTANCE_ID",
+                    StrOrOsStr::from(self.tenant_instance_id.as_str()),
                 ));
+                build_id = dispatcher.trace_id().to_string();
+                env.push(("BUCK_BUILD_ID", StrOrOsStr::from(build_id.as_str())));
             }
-            env.push((
-                "BUCK2_DAEMON_TENANT_INSTANCE_ID",
-                StrOrOsStr::from(self.tenant_instance_id.as_str()),
-            ));
-            env.push(("BUCK_BUILD_ID", StrOrOsStr::from(build_id)));
 
             let liveliness_observer = manager.inner.liveliness_observer.dupe().and(cancellation);
 
@@ -779,23 +835,14 @@ impl LocalExecutor {
                 .boxed()
                 .await?;
 
-            let execution_kind = match &worker {
-                None => CommandExecutionKind::Local {
-                    digest: action_digest.dupe(),
-                    command: args.to_vec(),
-                    env: request.env().clone(),
-                    working_directory: request.working_directory().to_owned(),
-                    environment_rule: request.local_environment_rule(),
-                },
-                Some(_) => CommandExecutionKind::LocalWorker {
-                    digest: action_digest.dupe(),
-                    command: request.args().to_vec(),
-                    env: request.env().clone(),
-                    fallback_exe: request.exe().to_vec(),
-                },
-            };
-
-            let (time_span, start_time, res, manager) = match self
+            let use_worker = worker.is_some();
+            let LocalAttempt {
+                time_span,
+                start_time,
+                result: res,
+                manager,
+                mapped,
+            } = match self
                 .exec_with_resource_control(
                     action_digest,
                     request,
@@ -803,7 +850,7 @@ impl LocalExecutor {
                     cancellations,
                     liveliness_observer,
                     &scratch_path,
-                    args,
+                    &args,
                     worker,
                     &env,
                     network_access,
@@ -813,6 +860,29 @@ impl LocalExecutor {
             {
                 Ok(x) => x,
                 Err(e) => return e,
+            };
+
+            let execution_kind = if use_worker {
+                CommandExecutionKind::LocalWorker {
+                    digest: action_digest.dupe(),
+                    command: request.args().to_vec(),
+                    env: request.env().clone(),
+                    fallback_exe: request.exe().to_vec(),
+                }
+            } else {
+                CommandExecutionKind::Local {
+                    digest: action_digest.dupe(),
+                    command: args,
+                    env: request.env().clone(),
+                    working_directory: mapped
+                        .as_ref()
+                        .map_or(
+                            request.working_directory(),
+                            MappedAttempt::working_directory,
+                        )
+                        .to_owned(),
+                    environment_rule,
+                }
             };
 
             let CommandResult {
@@ -853,7 +923,7 @@ impl LocalExecutor {
                     // it, that's detected when BuckActionExecutor.execute validates
                     // that all outputs were actually returned.
                     let (outputs, hashing_time) = match self
-                        .finalize_outputs(request, digest_config, &outputs_lease)
+                        .finalize_outputs(request, digest_config, &outputs_lease, mapped.as_ref())
                         .await
                     {
                         Ok(finalized) => {
@@ -940,8 +1010,7 @@ impl LocalExecutor {
                             CommandStdStreams::Local {
                                 stdout: Default::default(),
                                 stderr: format!(
-                                    "Spawning executable `{}` failed: {}",
-                                    args[0], reason
+                                    "Spawning executable `{executable}` failed: {reason}"
                                 )
                                 .into_bytes(),
                             },
@@ -958,14 +1027,14 @@ impl LocalExecutor {
                         manager.worker_failure(
                             execution_kind,
                             // Could probably use a better error message.
-                            format!("Spawning executable `{}` failed: {}", args[0], reason),
+                            format!("Spawning executable `{executable}` failed: {reason}"),
                             *timing,
                         )
                     }
                 }
                 GatherOutputStatus::TimedOut(duration) => {
                     let (outputs, hashing_time) = match self
-                        .finalize_outputs(request, digest_config, &outputs_lease)
+                        .finalize_outputs(request, digest_config, &outputs_lease, mapped.as_ref())
                         .await
                     {
                         Ok(finalized) => {
@@ -1006,6 +1075,7 @@ impl LocalExecutor {
         request: &CommandExecutionRequest,
         digest_config: DigestConfig,
         outputs_lease: &WriteLease,
+        mapped: Option<&MappedAttempt>,
     ) -> buck2_error::Result<(
         BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>,
         HashingInfo,
@@ -1014,8 +1084,23 @@ impl LocalExecutor {
             buck2_data::LocalStage {
                 stage: Some(buck2_data::LocalFinalizeOutputs {}.into()),
             },
-            self.calculate_and_declare_output_values(request, digest_config, outputs_lease)
-                .boxed(),
+            async {
+                match mapped {
+                    Some(attempt) => {
+                        self.collect_mapped_outputs(request, attempt, digest_config, outputs_lease)
+                            .await
+                    }
+                    None => {
+                        self.calculate_and_declare_output_values(
+                            request,
+                            digest_config,
+                            outputs_lease,
+                        )
+                        .await
+                    }
+                }
+            }
+            .boxed(),
         )
         .await
     }
@@ -1091,6 +1176,79 @@ impl LocalExecutor {
                 hashed_artifacts_count: total_hashed_outputs,
             },
         ))
+    }
+
+    async fn collect_mapped_outputs(
+        &self,
+        request: &CommandExecutionRequest,
+        attempt: &MappedAttempt,
+        digest_config: DigestConfig,
+        outputs_lease: &WriteLease,
+    ) -> buck2_error::Result<(
+        BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>,
+        HashingInfo,
+    )> {
+        let requested_outputs = request.paths().outputs_with_paths();
+        let mut to_declare = Vec::with_capacity(requested_outputs.len());
+        let mut outputs = BuckMutInsertionMap::with_capacity(requested_outputs.len());
+        let mut hashing_info = HashingInfo::default();
+        let project_fs = self.artifact_fs.fs();
+        let buck_out = self.artifact_fs.buck_out_path_resolver().root();
+        let buck_out_abs = project_fs.resolve(buck_out);
+        let working_directory = request.working_directory();
+        for (output, mapped_path) in requested_outputs {
+            let Some(source) = attempt.output_path(working_directory, mapped_path)? else {
+                continue;
+            };
+            let (entry, info) = build_entry_from_disk(
+                source,
+                FileDigestConfig::build(digest_config.cas_digest_config()),
+                self.blocking_executor.as_ref(),
+                project_fs.root(),
+            )
+            .await
+            .with_buck_error_context(|| format!("Collecting mapped output `{mapped_path}`"))?;
+            hashing_info = hashing_info + info;
+            let Some(entry) = entry else {
+                continue;
+            };
+            validate_mapped_entry(mapped_path, &entry)?;
+            let value = ArtifactValue::new(
+                entry.map_dir(|dir| {
+                    dir.fingerprint(digest_config.as_directory_serializer())
+                        .shared(&*INTERNER)
+                }),
+                None,
+            );
+
+            let path = output
+                .resolve(
+                    &self.artifact_fs,
+                    Some(&ContentBasedPathHash::for_output_artifact()),
+                )?
+                .into_path();
+            let source = attempt
+                .output_path(working_directory, mapped_path)?
+                .with_internal_error(|| format!("Mapped output `{mapped_path}` disappeared"))?;
+            let dest = output_below(
+                &buck_out_abs,
+                ForwardRelativePath::empty(),
+                path.strip_prefix(buck_out)?,
+            )?
+            .with_internal_error(|| format!("Parent directory for `{path}` disappeared"))?;
+            self.blocking_executor
+                .execute_io_inline(|| publish_output(&value, source, &dest))
+                .await?;
+            to_declare.push(DeclareArtifactPayload {
+                path,
+                artifact: value.dupe(),
+            });
+            outputs.insert(output.cloned(), value);
+        }
+        self.materializer
+            .declare_existing(outputs_lease, to_declare)
+            .await?;
+        Ok((outputs, hashing_info))
     }
 
     async fn acquire_worker_permit(
@@ -1411,7 +1569,7 @@ impl PreparedCommandExecutor for LocalExecutor {
             command: command.request.all_args_vec(),
             env: command.request.env().clone(),
             working_directory: command.request.working_directory().to_owned(),
-            environment_rule: command.request.local_environment_rule(),
+            environment_rule: local_environment_rule(command.request),
         });
         if command.request.executor_preference().requires_remote() {
             return manager.error("local_prepare", LocalExecutionError::RemoteOnlyAction);
@@ -1539,7 +1697,13 @@ pub async fn materialize_inputs(
     mut outputs: Vec<ProjectRelativePathBuf>,
     purpose: MaterializationPurpose,
 ) -> buck2_error::Result<MaterializedInputPaths> {
-    let mut artifacts = vec![];
+    let mut artifacts = Vec::new();
+    request.paths().visit_mapped_inputs(&mut |input| {
+        if input.requires_materialization {
+            artifacts.push((input.source.clone(), input.value.dupe()));
+        }
+        Ok(())
+    })?;
     let mut scratch = ScratchPath(None);
 
     for input in request.inputs().iter().chain(
@@ -1667,34 +1831,33 @@ async fn check_inputs(
     let res = blocking_executor
         .execute_io_inline(|| {
             let mut missing_materialized_inputs = false;
+            if request.paths().is_mapped() {
+                request.paths().visit_mapped_inputs(&mut |input| {
+                    if input.requires_materialization {
+                        missing_materialized_inputs |= tag_input_error_and_check_missing(
+                            &artifact_fs.fs().resolve(&input.source),
+                        );
+                    }
+                    Ok(())
+                })?;
+                return Ok(missing_materialized_inputs);
+            }
             for input in request.inputs() {
                 match input {
                     CommandExecutionInput::Artifact(group) => {
                         for (artifact, artifact_value) in group.iter() {
                             if artifact.requires_materialization(artifact_fs) {
-                                let path = artifact.resolve_path(artifact_fs,
+                                let path = artifact.resolve_path(
+                                    artifact_fs,
                                     if artifact.has_content_based_path() {
                                         Some(artifact_value.content_based_path_hash())
                                     } else {
                                         None
-                                    }.as_ref())?;
-                                let abs_path = artifact_fs.fs().resolve(&path);
-
-                                let metadata = fs_util::symlink_metadata(&abs_path);
-                                missing_materialized_inputs |= metadata
-                                    .as_ref()
-                                    .is_err_and(|error| {
-                                        error.io_error_kind() == Some(std::io::ErrorKind::NotFound)
-                                    });
-
-                                // We ignore the result here because while we want to tag it, we'd
-                                // prefer to just show the normal error to the user, so we don't
-                                // want to propagate it.
-                                let _ignored = tag_result!(
-                                    "missing_local_inputs",
-                                    metadata.categorize_internal().buck_error_context("Missing input"),
-                                    task: false,
-                                    daemon_materializer_state_is_corrupted: true
+                                    }
+                                    .as_ref(),
+                                )?;
+                                missing_materialized_inputs |= tag_input_error_and_check_missing(
+                                    &artifact_fs.fs().resolve(&path),
                                 );
                             }
                         }
@@ -1721,6 +1884,20 @@ async fn check_inputs(
         }
         Err(err) => ControlFlow::Break(manager.error("local_check_inputs", err)),
     }
+}
+
+fn tag_input_error_and_check_missing(path: &AbsPath) -> bool {
+    let metadata = fs_util::symlink_metadata(path);
+    let missing = metadata
+        .as_ref()
+        .is_err_and(|error| error.io_error_kind() == Some(std::io::ErrorKind::NotFound));
+    let _ignored = tag_result!(
+        "missing_local_inputs",
+        metadata.categorize_internal().buck_error_context("Missing input"),
+        task: false,
+        daemon_materializer_state_is_corrupted: true
+    );
+    missing
 }
 
 /// The command's output paths as `create_output_dirs` prepares them, for the write lease that
@@ -1788,9 +1965,49 @@ pub async fn create_output_dirs(
     Ok(())
 }
 
+enum LocalLaunchMode<'a> {
+    Project(Option<&'a EnvironmentInheritance>),
+    Mapped,
+}
+
+impl LocalLaunchMode<'_> {
+    fn apply_environment(
+        self,
+        builder: &mut impl EnvironmentBuilder,
+        working_directory: &AbsPath,
+        env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
+    ) {
+        match self {
+            Self::Project(inheritance) => {
+                apply_local_execution_environment(builder, working_directory, env, inheritance);
+            }
+            Self::Mapped => {
+                apply_execution_environment(builder, env, Some(&EnvironmentInheritance::empty()));
+            }
+        }
+    }
+}
+
+fn local_environment_rule(request: &CommandExecutionRequest) -> EnvironmentRule {
+    if request.paths().is_mapped() {
+        EnvironmentRule::Cleared
+    } else {
+        request.local_environment_rule()
+    }
+}
+
 pub fn apply_local_execution_environment(
     builder: &mut impl EnvironmentBuilder,
     working_directory: &AbsPath,
+    env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
+    env_inheritance: Option<&EnvironmentInheritance>,
+) {
+    apply_execution_environment(builder, env, env_inheritance);
+    builder.set("PWD", working_directory.as_path());
+}
+
+fn apply_execution_environment(
+    builder: &mut impl EnvironmentBuilder,
     env: impl IntoIterator<Item = (impl AsRef<OsStr>, impl AsRef<OsStr>)>,
     env_inheritance: Option<&EnvironmentInheritance>,
 ) {
@@ -1810,7 +2027,6 @@ pub fn apply_local_execution_environment(
     for (key, val) in env {
         builder.set(key, val);
     }
-    builder.set("PWD", working_directory.as_path());
 }
 
 pub trait EnvironmentBuilder {
@@ -1853,7 +2069,7 @@ mod unix {
 
     use super::*;
 
-    pub async fn exec_via_forkserver(
+    pub(super) async fn exec_via_forkserver(
         forkserver: &buck2_forkserver::client::ForkserverClient,
         exe: impl AsRef<OsStr>,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -1861,7 +2077,7 @@ mod unix {
         working_directory: &AbsPath,
         command_timeout: Option<Duration>,
         kill_process: DefaultKillProcess,
-        env_inheritance: Option<&EnvironmentInheritance>,
+        launch_mode: LocalLaunchMode<'_>,
         liveliness_observer: impl LivelinessObserver + 'static,
         enable_miniperf: bool,
         cgroup_path: Option<CgroupPathBuf>,
@@ -1888,8 +2104,9 @@ mod unix {
             network_access: network_access.map(|n| n.into()),
             timeout_grace_period_s: kill_process.timeout_grace_period_s,
             kill_detached_descendants: Some(kill_process.kill_detached_descendants),
+            mapped_execution: matches!(launch_mode, LocalLaunchMode::Mapped),
         };
-        apply_local_execution_environment(&mut req, working_directory, env, env_inheritance);
+        launch_mode.apply_environment(&mut req, working_directory, env);
         forkserver
             .execute(
                 req,
@@ -1949,6 +2166,8 @@ mod tests {
     use std::cell::Cell;
     use std::str;
 
+    use buck2_artifact::artifact::artifact_type::Artifact;
+    use buck2_artifact::artifact::source_artifact::SourceArtifact;
     use buck2_common::liveliness_observer::LivelinessGuard;
     use buck2_common::liveliness_observer::NoopLivelinessObserver;
     use buck2_core::cells::CellResolver;
@@ -1957,8 +2176,12 @@ mod tests {
     use buck2_core::fs::buck_out_path::BuckOutPathResolver;
     use buck2_core::fs::project::ProjectRoot;
     use buck2_core::fs::project::ProjectRootTemp;
+    use buck2_core::package::source_path::SourcePath;
     use buck2_error::internal_error;
+    use buck2_execute::directory::INTERNER;
     use buck2_execute::execute::blocking::testing::DummyBlockingExecutor;
+    use buck2_execute::execute::request::CommandExecutionPaths;
+    use buck2_execute::execute::request::MappedInputTreeBuilder;
     use buck2_hash::BuckMutMap;
     use host_sharing::HostSharingStrategy;
     use tokio::sync::Semaphore;
@@ -1975,6 +2198,44 @@ mod tests {
             BuckOutPathResolver::new(ProjectRelativePathBuf::unchecked_new("buck_out/v2".into())),
             project_fs,
         )
+    }
+
+    #[test]
+    fn test_shared_mapped_local_attempt_stages_input_in_mapped_cwd() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let fs = artifact_fs(temp.path().dupe());
+        temp.write_file("cell_path/pkg/original", "declared input");
+        let artifact = Artifact::from(SourceArtifact::new(SourcePath::testing_new(
+            "cell//pkg",
+            "original",
+        )));
+        let digest = DigestConfig::testing_default();
+        let value = ArtifactValue::file(FileMetadata::empty(digest.cas_digest_config()));
+        let mapped_path = ProjectRelativePath::new("a/b/input").unwrap();
+        let mut tree = MappedInputTreeBuilder::new();
+        tree.insert(&artifact, mapped_path, &value)?;
+        let paths = CommandExecutionPaths::new_shared_mapped(
+            Arc::new(tree.finish(digest, &INTERNER)?),
+            &fs,
+            Vec::new(),
+            ProjectRelativePath::new("work").unwrap().to_buf(),
+            digest,
+            None,
+        )?;
+        let request =
+            CommandExecutionRequest::new(Vec::new(), Vec::new(), paths, Default::default());
+        assert_eq!(local_environment_rule(&request), EnvironmentRule::Cleared);
+        let attempt = MappedAttempt::prepare(&fs, &request)?;
+        assert!(attempt.working_directory().as_str().ends_with("/work"));
+        assert_eq!(
+            fs_util::read_to_string(
+                fs.fs()
+                    .resolve(attempt.working_directory().join(mapped_path))
+            )
+            .categorize_internal()?,
+            "declared input",
+        );
+        Ok(())
     }
 
     fn test_executor() -> buck2_error::Result<(LocalExecutor, AbsNormPathBuf, ProjectRootTemp)> {
@@ -2020,7 +2281,7 @@ mod tests {
                 ProjectRelativePath::empty(),
                 None,
                 DefaultKillProcess::default(),
-                None,
+                LocalLaunchMode::Project(None),
                 NoopLivelinessObserver::create(),
                 false,
                 None,
@@ -2045,6 +2306,58 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_exec_cmd_exact_environment() -> buck2_error::Result<()> {
+        let (executor, _, _tmpdir) = test_executor()?;
+        let CommandResult { status, stdout, .. } = executor
+            .exec(
+                "/usr/bin/env",
+                std::iter::empty::<&str>(),
+                [("PWD", "from-request")],
+                ProjectRelativePath::empty(),
+                None,
+                DefaultKillProcess::default(),
+                LocalLaunchMode::Mapped,
+                NoopLivelinessObserver::create(),
+                false,
+                None,
+                futures::stream::pending(),
+                None,
+            )
+            .await?;
+        assert_matches!(status, GatherOutputStatus::Finished { exit_code, .. } if exit_code == 0);
+        assert_eq!(stdout, b"PWD=from-request\n");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_exec_cmd_preserves_mapped_argv0() -> buck2_error::Result<()> {
+        let (executor, root, _tmpdir) = test_executor()?;
+        let script = root.join(ForwardRelativePath::unchecked_new("tool"));
+        buck2_fs::symlink::symlink_file("/bin/sh", &script).categorize_internal()?;
+        let CommandResult { status, stdout, .. } = executor
+            .exec(
+                "./tool",
+                ["-c", "printf %s \"$0\""],
+                std::iter::empty::<(&str, &str)>(),
+                ProjectRelativePath::empty(),
+                None,
+                DefaultKillProcess::default(),
+                LocalLaunchMode::Mapped,
+                NoopLivelinessObserver::create(),
+                false,
+                None,
+                futures::stream::pending(),
+                None,
+            )
+            .await?;
+        assert_matches!(status, GatherOutputStatus::Finished { exit_code, .. } if exit_code == 0);
+        assert_eq!(stdout, b"./tool");
+        Ok(())
+    }
+
     #[cfg(fbcode_build)]
     #[tokio::test]
     async fn test_exec_cmd_timeout() -> buck2_error::Result<()> {
@@ -2064,7 +2377,7 @@ mod tests {
                 ProjectRelativePath::empty(),
                 Some(Duration::from_secs(1)),
                 DefaultKillProcess::default(),
-                None,
+                LocalLaunchMode::Project(None),
                 NoopLivelinessObserver::create(),
                 false,
                 None,
@@ -2080,8 +2393,6 @@ mod tests {
     #[cfg(unix)] // TODO: something similar on Windows: T123279320
     #[tokio::test]
     async fn test_exec_cmd_environment_filtering() -> buck2_error::Result<()> {
-        use buck2_execute::execute::environment_inheritance::EnvironmentInheritance;
-
         let (executor, _root, _tmpdir) = test_executor()?;
 
         let CommandResult { status, stdout, .. } = executor
@@ -2092,7 +2403,7 @@ mod tests {
                 ProjectRelativePath::empty(),
                 None,
                 DefaultKillProcess::default(),
-                Some(&EnvironmentInheritance::empty()),
+                LocalLaunchMode::Project(Some(&EnvironmentInheritance::empty())),
                 NoopLivelinessObserver::create(),
                 false,
                 None,

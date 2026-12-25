@@ -374,6 +374,7 @@ impl CommandExecutionResult {
         fs: &'a ArtifactFs,
     ) -> impl Iterator<
         Item = buck2_error::Result<(
+            &'a CommandExecutionOutput,
             ResolvedCommandExecutionOutput,
             ProjectRelativePathBuf,
             &'a ArtifactValue,
@@ -399,7 +400,7 @@ impl CommandExecutionResult {
             } else {
                 resolved.path().to_buf()
             };
-            Ok((resolved, local_path, value))
+            Ok((output, resolved, local_path, value))
         })
     }
 }

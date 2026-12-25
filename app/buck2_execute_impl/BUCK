@@ -43,6 +43,7 @@ rust_library(
     test_deps = [
         "fbsource//third-party/rust:assert_matches",
         "fbsource//third-party/rust:tempfile",
+        "//buck2/app/buck2_artifact:buck2_artifact",
     ],
     deps = [
         "fbsource//third-party/rust:async-trait",

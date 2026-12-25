@@ -51,6 +51,7 @@ use crate::directory::ActionImmutableDirectory;
 use crate::execute::action_digest::ActionDigest;
 use crate::execute::blobs::ActionBlobs;
 use crate::execute::manager::CommandExecutionManager;
+use crate::execute::request::CommandExecutionPaths;
 use crate::knobs::ExecutorGlobalKnobs;
 use crate::materialize::materializer::CasDownloadInfo;
 use crate::materialize::materializer::Materializer;
@@ -63,6 +64,7 @@ use crate::re::presence::CasPresence;
 use crate::re::presence::NegativeCache;
 use crate::re::presence::Presence;
 use crate::re::stats::RemoteExecutionClientStats;
+use crate::re::uploader::UploadDirectory;
 use crate::re::uploader::UploadStats;
 
 /// Lifetime management of the Remote Execution connection (i.e. the RemoteExecutionClient).
@@ -430,18 +432,46 @@ impl ManagedRemoteExecutionClient {
         input_dir: &ActionImmutableDirectory,
         identity: Option<&ReActionIdentity<'_>>,
     ) -> buck2_error::Result<UploadStats> {
+        self.upload_directory(
+            fs,
+            materializer,
+            blobs,
+            UploadDirectory::Project(dir_path, input_dir),
+            identity,
+        )
+        .await
+    }
+
+    pub async fn upload_action(
+        &self,
+        fs: &ProjectRoot,
+        materializer: &dyn Materializer,
+        blobs: &ActionBlobs,
+        paths: &CommandExecutionPaths,
+        identity: Option<&ReActionIdentity<'_>>,
+    ) -> buck2_error::Result<UploadStats> {
+        self.upload_directory(
+            fs,
+            materializer,
+            blobs,
+            UploadDirectory::Action(paths),
+            identity,
+        )
+        .await
+    }
+
+    async fn upload_directory(
+        &self,
+        fs: &ProjectRoot,
+        materializer: &dyn Materializer,
+        blobs: &ActionBlobs,
+        directory: UploadDirectory<'_>,
+        identity: Option<&ReActionIdentity<'_>>,
+    ) -> buck2_error::Result<UploadStats> {
         self.lock()?
             .get()
             .await?
-            .upload(
-                fs,
-                materializer,
-                blobs,
-                dir_path,
-                input_dir,
-                self.use_case,
-                identity,
-            )
+            .upload(fs, materializer, blobs, directory, self.use_case, identity)
             .await
     }
 

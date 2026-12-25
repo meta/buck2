@@ -39,10 +39,10 @@ load(
     "create_link_groups",
     "get_filtered_labels_to_links_map",
     "get_filtered_links",
-    "get_filtered_targets",
     "get_link_group",
     "get_link_group_info",
     "get_link_group_preferred_linkage",
+    "get_linked_labels",
     "get_public_link_group_nodes",
 )
 load(
@@ -401,7 +401,7 @@ RustCxxLinkGroupInfo = record(
     # symbol files args to ensure we export the required symbols
     symbol_files_info = field(LinkInfo),
     # targets to link against
-    filtered_targets = field(set[TargetLabel]),
+    linked_labels = field(set[Label]),
     # information about the link groups
     link_group_info = field(LinkGroupInfo | None),
     # shared libraries created from link groups
@@ -854,7 +854,7 @@ def inherited_rust_cxx_link_group_info(
         symbol_files_info = LinkInfo(
             pre_flags = linked_link_groups.symbol_ldflags,
         ),
-        filtered_targets = get_filtered_targets(labels_to_links.map),
+        linked_labels = get_linked_labels(labels_to_links.map),
         link_group_info = link_group_info,
         link_group_libs = link_group_libs,
         labels_to_links_map = labels_to_links.map,

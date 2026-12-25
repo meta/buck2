@@ -72,6 +72,15 @@ LinkGroupInfo = provider(
     },
 )
 
+# The configured targets chosen to be linked into a link unit: its labels-to-links
+# entries whose output style is not `shared_lib`. The `[link-group-map-database]`
+# JSON lists the same targets as sorted raw targets.
+LinkGroupMapDatabaseInfo = provider(
+    fields = {
+        "linked_labels": provider_field(set[Label]),
+    },
+)
+
 LinkGroupDefinitions = provider(
     fields = {
         # The label is the top-level target

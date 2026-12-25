@@ -40,7 +40,7 @@ load(
     "LINK_GROUP_MAP_DATABASE_SUB_TARGET",
     "LinkGroupContext",
     "build_shared_libs_for_symlink_tree",
-    "get_link_group_map_json",
+    "get_link_group_map_providers",
 )
 load("@prelude//cxx:linker.bzl", "DUMPBIN_SUB_TARGET", "PDB_SUB_TARGET", "get_dumpbin_providers", "get_pdb_providers")
 load("@prelude//cxx:transformation_spec.bzl", "build_transformation_spec_context")
@@ -411,14 +411,14 @@ def _rust_binary_common(
         link_group_preferred_linkage = rust_cxx_link_group_info.link_group_preferred_linkage
         labels_to_links_map = rust_cxx_link_group_info.labels_to_links_map
         targets_consumed_by_link_groups = rust_cxx_link_group_info.targets_consumed_by_link_groups
-        filtered_targets = rust_cxx_link_group_info.filtered_targets
+        linked_labels = rust_cxx_link_group_info.linked_labels
     else:
         link_group_mappings = {}
         link_group_libs = {}
         link_group_preferred_linkage = {}
         labels_to_links_map = {}
         targets_consumed_by_link_groups = {}
-        filtered_targets = set()
+        linked_labels = set()
 
     link_groups_enabled = (
         rust_cxx_link_group_info != None and rust_cxx_link_group_info.link_group_info != None and bool(rust_cxx_link_group_info.link_group_info.groups)
@@ -788,7 +788,7 @@ def _rust_binary_common(
         ]
 
     if rust_cxx_link_group_info:
-        sub_targets[LINK_GROUP_MAP_DATABASE_SUB_TARGET] = [get_link_group_map_json(ctx, filtered_targets)]
+        sub_targets[LINK_GROUP_MAP_DATABASE_SUB_TARGET] = get_link_group_map_providers(ctx, linked_labels)
         readable_mappings = {}
         for node, group in link_group_mappings.items():
             readable_mappings[group] = readable_mappings.get(group, []) + ["{}//{}:{}".format(node.cell, node.package, node.name)]

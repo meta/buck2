@@ -233,12 +233,12 @@ load(
     "collect_linkables",
     "get_filtered_labels_to_links_map",
     "get_filtered_links",
-    "get_filtered_targets",
     "get_link_group",
     "get_link_group_info",
-    "get_link_group_map_json",
+    "get_link_group_map_providers",
     "get_link_group_preferred_linkage",
     "get_link_groups_info_json",
+    "get_linked_labels",
 )
 load(
     ":link_types.bzl",
@@ -806,7 +806,7 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
         link_groups_info_extras = impl_params.generate_sub_targets.xcode_data,
     )
     if impl_params.generate_sub_targets.link_group_map and shared_library_links.link_group_map_database:
-        sub_targets[LINK_GROUP_MAP_DATABASE_SUB_TARGET] = [shared_library_links.link_group_map_database]
+        sub_targets[LINK_GROUP_MAP_DATABASE_SUB_TARGET] = shared_library_links.link_group_map_database
     if shared_library_links.link_groups_info:
         sub_targets[LINK_GROUPS_INFO_SUB_TARGET] = [shared_library_links.link_groups_info]
 
@@ -2248,7 +2248,7 @@ def _strip_objects(
 _SharedLibraryLinks = record(
     link_args = field(LinkArgs),
     # The `[link-group-map-database]` output of a link group-aware link.
-    link_group_map_database = field(DefaultInfo | None),
+    link_group_map_database = field(list[Provider] | None),
     # The `[link-groups-info]` output of a link group-aware link: every
     # linkable of the shared library's link in link order.
     link_groups_info = field(DefaultInfo | None),
@@ -2358,7 +2358,7 @@ def _get_shared_library_links(
         force_static_follows_dependents = force_static_follows_dependents,
     )
     filtered_links = get_filtered_links(filtered_labels_to_links.map)
-    filtered_targets = get_filtered_targets(filtered_labels_to_links.map)
+    linked_labels = get_linked_labels(filtered_labels_to_links.map)
 
     link_execution_preference = get_link_execution_preference(ctx, filtered_labels_to_links.map.keys())
 
@@ -2370,7 +2370,7 @@ def _get_shared_library_links(
 
     return _SharedLibraryLinks(
         link_args = LinkArgs(infos = filtered_links),
-        link_group_map_database = get_link_group_map_json(ctx, filtered_targets),
+        link_group_map_database = get_link_group_map_providers(ctx, linked_labels),
         link_groups_info = get_link_groups_info_json(ctx, filtered_labels_to_links.map, link_groups_info_extras),
         link_execution_preference = link_execution_preference,
     )

@@ -15,6 +15,7 @@ load(
     "@prelude//cxx:link_groups_types.bzl",
     "LinkGroupDefinitions",
     "LinkGroupInfo",
+    "LinkGroupMapDatabaseInfo",
     "LinkGroupsDebugLinkInfo",
     "LinkGroupsDebugLinkableEntry",
     "LinkGroupsDebugLinkableEntryExtras",
@@ -847,19 +848,18 @@ def get_filtered_links(labels_to_links_map: dict[Label, LinkGroupLinkInfo], publ
             infos.append(info)
     return infos
 
-def get_filtered_targets(labels_to_links_map: dict[Label, LinkGroupLinkInfo]) -> set[TargetLabel]:
-    # labels_to_links_map will include entries for shared link group libraries
-    # as well as libraries being statically linked into this link unit.
-    statically_linked_targets = set()
-    for label, info in labels_to_links_map.items():
-        if info.output_style != LibOutputStyle("shared_lib"):
-            statically_linked_targets.add(label.raw_target())
+def get_linked_labels(labels_to_links_map: dict[Label, LinkGroupLinkInfo]) -> set[Label]:
+    # labels_to_links_map also has entries for shared link group libraries; keep
+    # the ones chosen to be linked into this link unit.
+    return set([label for label, info in labels_to_links_map.items() if info.output_style != LibOutputStyle("shared_lib")])
 
-    return statically_linked_targets
-
-def get_link_group_map_json(ctx: AnalysisContext, targets: set[TargetLabel]) -> DefaultInfo:
+def get_link_group_map_providers(ctx: AnalysisContext, labels: set[Label]) -> list[Provider]:
+    targets = set([label.raw_target() for label in labels])
     json_map = ctx.actions.write_json(LINK_GROUP_MAP_DATABASE_FILENAME, sorted(targets), pretty = True, has_content_based_path = False)
-    return DefaultInfo(default_output = json_map)
+    return [
+        DefaultInfo(default_output = json_map),
+        LinkGroupMapDatabaseInfo(linked_labels = labels),
+    ]
 
 def get_link_groups_info_json(ctx: AnalysisContext, labels_to_links_map: dict[Label, LinkGroupLinkInfo], with_extras: bool) -> DefaultInfo:
     """

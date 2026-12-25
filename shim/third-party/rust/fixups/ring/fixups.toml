@@ -37,6 +37,8 @@ fixup_include_paths = ["include"]
 compiler_flags = ["-Wno-error"]
 preferred_linkage = "static"
 
+['cfg(all(version = "=0.17.14", target_arch = "powerpc64", target_os = "linux"))']
+maybe_inapplicable = true
 [['cfg(all(version = "=0.17.14", target_arch = "powerpc64", target_os = "linux"))'.cxx_library]]
 name = "ring-c-asm-elf-powerpc64"
 srcs = ["crypto/**/*.c"]
@@ -46,6 +48,8 @@ fixup_include_paths = ["include"]
 compiler_flags = ["-Wno-error"]
 preferred_linkage = "static"
 
+['cfg(all(version = "=0.17.14", target_arch = "x86_64", target_os = "android"))']
+maybe_inapplicable = true
 [['cfg(all(version = "=0.17.14", target_arch = "x86_64", target_os = "android"))'.cxx_library]]
 name = "ring-c-asm-elf-x86_84"
 srcs = ["crypto/**/*.c", "pregenerated/*x86_64*-elf.S", "third_party/fiat/asm/*.S"]
@@ -55,6 +59,8 @@ fixup_include_paths = ["include"]
 compiler_flags = ["-Wno-error"]
 preferred_linkage = "static"
 
+['cfg(all(version = "=0.17.14", target_arch = "aarch64", target_os = "android"))']
+maybe_inapplicable = true
 [['cfg(all(version = "=0.17.14", target_arch = "aarch64", target_os = "android"))'.cxx_library]]
 name = "ring-c-asm-elf-aarch64"
 srcs = ["crypto/**/*.c", "pregenerated/*armv8*-linux64.S", "pregenerated/*armx*-linux64.S", "third_party/fiat/asm/*.S"]
@@ -82,6 +88,8 @@ fixup_include_paths = ["include"]
 compiler_flags = ["-Wno-error"]
 preferred_linkage = "static"
 
+['cfg(all(version = "=0.17.14", target_arch = "x86_64", target_os = "ios"))']
+maybe_inapplicable = true
 [['cfg(all(version = "=0.17.14", target_arch = "x86_64", target_os = "ios"))'.cxx_library]]
 name = "ring-c-asm-ios-x86_64"
 srcs = ["crypto/**/*.c", "pregenerated/*x86_64*-macosx.S", "third_party/fiat/asm/*.S"]
@@ -91,6 +99,8 @@ fixup_include_paths = ["include"]
 compiler_flags = ["-Wno-error"]
 preferred_linkage = "static"
 
+['cfg(all(version = "=0.17.14", target_arch = "aarch64", target_os = "ios"))']
+maybe_inapplicable = true
 [['cfg(all(version = "=0.17.14", target_arch = "aarch64", target_os = "ios"))'.cxx_library]]
 name = "ring-c-asm-ios-arm64"
 srcs = ["crypto/**/*.c", "pregenerated/*armv8*-ios64.S", "pregenerated/*armx*-ios64.S", "third_party/fiat/asm/*.S"]

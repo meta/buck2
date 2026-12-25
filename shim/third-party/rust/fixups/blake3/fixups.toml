@@ -85,6 +85,8 @@ name = "simd_neon-aarch64"
 srcs = ["c/blake3_neon.c"]
 headers = ["c/*.h"]
 
+['cfg(target_arch = "arm")']
+maybe_inapplicable = true
 [['cfg(target_arch = "arm")'.cxx_library]]
 name = "simd_neon-armv7"
 srcs = ["c/blake3_neon.c"]

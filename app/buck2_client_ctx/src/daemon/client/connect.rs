@@ -360,7 +360,7 @@ pub struct BuckdConnectDaemonOptions {
     /// The normal Unix daemon startup path runs the daemon executable directly:
     ///
     /// ```text
-    /// <daemon-exe> --isolation-dir <dir> daemon ...
+    /// <daemon-exe> --isolation-dir=<dir> daemon ...
     /// ```
     ///
     /// When this is set and the current process certificate has an `agent.id`
@@ -368,7 +368,7 @@ pub struct BuckdConnectDaemonOptions {
     /// it with the wrapper command and the canonical daemon executable:
     ///
     /// ```text
-    /// /usr/local/bin/buck unsandbox-daemon <daemon-exe> --isolation-dir <dir> daemon ...
+    /// /usr/local/bin/buck unsandbox-daemon <daemon-exe> --isolation-dir=<dir> daemon ...
     /// ```
     ///
     /// This _only_ works if the wrapper is installed at `/usr/local/bin/buck`,
@@ -587,7 +587,9 @@ impl<'a> BuckdLifecycle<'a> {
         deadline: &StartupDeadline,
     ) -> buck2_error::Result<()> {
         let constraints = &options.constraints;
-        let mut args = vec!["--isolation-dir", self.paths.isolation.as_str(), "daemon"];
+        let isolation_dir_arg =
+            buck2_wrapper_common::isolation_dir_arg(self.paths.isolation.as_str());
+        let mut args = vec![isolation_dir_arg.as_str(), "daemon"];
 
         let daemon_id = DaemonId::new();
         let daemon_id_s = daemon_id.to_string();

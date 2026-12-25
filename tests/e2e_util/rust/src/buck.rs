@@ -168,7 +168,7 @@ impl Buck {
         self.env.get(key.as_ref()).map(OsString::as_os_str)
     }
 
-    /// Runs every later command with `--isolation-dir prefix`.
+    /// Runs every later command with `--isolation-dir=prefix`.
     pub fn set_isolation_prefix(&mut self, prefix: impl Into<String>) {
         self.isolation_prefix = Some(prefix.into());
     }
@@ -462,7 +462,7 @@ impl<'a> BuckCommand<'a> {
 
         let mut argv = vec![self.buck.executable.clone().into_os_string()];
         if let Some(prefix) = &self.buck.isolation_prefix {
-            argv.extend(["--isolation-dir".into(), prefix.into()]);
+            argv.push(format!("--isolation-dir={prefix}").into());
         }
         argv.extend(args.iter().cloned());
 
@@ -653,13 +653,12 @@ mod tests {
     #[test]
     fn test_subcommands_come_after_the_isolation_dir() {
         let mut buck = buck(false);
-        buck.set_isolation_prefix("iso");
+        buck.set_isolation_prefix("-iso");
         assert_eq!(
             argv(buck.audit_config(&["--style=json"])),
             [
                 "/bin/buck2",
-                "--isolation-dir",
-                "iso",
+                "--isolation-dir=-iso",
                 "audit",
                 "config",
                 "--style=json"

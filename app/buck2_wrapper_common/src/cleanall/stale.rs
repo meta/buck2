@@ -80,8 +80,7 @@ impl CleanallTarget {
             .stderr(Stdio::piped())
             .current_dir(&self.project_root)
             .env(BUCK2_CLEANALL_ENV_VAR, "1")
-            .arg("--isolation-dir")
-            .arg(&self.isolation_dir)
+            .arg(crate::isolation_dir_arg(&self.isolation_dir))
             .args(["clean", "--stale"]);
         command
     }
@@ -115,14 +114,14 @@ impl CleanallTarget {
     async fn clean_stale_inner(&self) -> buck2_error::Result<CleanStaleOutcome> {
         let child = self.command().spawn().with_buck_error_context(|| {
             format!(
-                "Failed to start `buck2 --isolation-dir {} clean --stale` in `{}`",
+                "Failed to start `buck2 --isolation-dir={} clean --stale` in `{}`",
                 self.isolation_dir,
                 self.project_root.display(),
             )
         })?;
         let child_output = child.wait_with_output().await.with_buck_error_context(|| {
             format!(
-                "Failed to wait for `buck2 --isolation-dir {} clean --stale` in `{}`",
+                "Failed to wait for `buck2 --isolation-dir={} clean --stale` in `{}`",
                 self.isolation_dir,
                 self.project_root.display(),
             )
@@ -222,7 +221,7 @@ impl fmt::Display for CleanallErrors {
 #[buck2(tag = Environment)]
 enum CleanallError {
     #[error(
-        "`buck2 --isolation-dir {isolation_dir} clean --stale` failed in `{}` with status {status}\n{output}",
+        "`buck2 --isolation-dir={isolation_dir} clean --stale` failed in `{}` with status {status}\n{output}",
         project_root.display()
     )]
     CleanFailed {
@@ -310,7 +309,7 @@ mod tests {
     #[cfg(unix)]
     const EXPECTED_CLEANALL_ERRORS: &str = concat!(
         "Failed to clean stale Buck2 state:\n",
-        "- `buck2 --isolation-dir v2 clean --stale` failed in `/project` with status exit status: 42\n",
+        "- `buck2 --isolation-dir=v2 clean --stale` failed in `/project` with status exit status: 42\n",
         "  [/project:v2] stdout:\n",
         "  [/project:v2] clean stdout\n",
         "  [/project:v2] second stdout line\n",
@@ -321,7 +320,7 @@ mod tests {
     #[cfg(windows)]
     const EXPECTED_CLEANALL_ERRORS: &str = concat!(
         "Failed to clean stale Buck2 state:\n",
-        "- `buck2 --isolation-dir v2 clean --stale` failed in `/project` with status exit code: 42\n",
+        "- `buck2 --isolation-dir=v2 clean --stale` failed in `/project` with status exit code: 42\n",
         "  [/project:v2] stdout:\n",
         "  [/project:v2] clean stdout\n",
         "  [/project:v2] second stdout line\n",
@@ -363,25 +362,32 @@ mod tests {
 
     #[test]
     fn builds_stale_clean_command() {
-        let target = CleanallTarget {
-            project_root: PathBuf::from("/project"),
-            isolation_dir: String::from("v2"),
-        };
+        for (isolation_dir, isolation_dir_arg) in [
+            ("v2", "--isolation-dir=v2"),
+            ("-dash", "--isolation-dir=-dash"),
+        ] {
+            let target = CleanallTarget {
+                project_root: PathBuf::from("/project"),
+                isolation_dir: String::from(isolation_dir),
+            };
 
-        let command = target.command();
-        let command = command.as_std();
+            let command = target.command();
+            let command = command.as_std();
 
-        assert_eq!(command.get_program(), OsStr::new("buck2"));
-        assert_eq!(command.get_current_dir(), Some(Path::new("/project")));
-        assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            ["--isolation-dir", "v2", "clean", "--stale"].map(OsStr::new)
-        );
-        assert!(
-            command.get_envs().any(|(key, value)| key == BUCK2_CLEANALL_ENV_VAR
-                && value == Some(OsStr::new("1"))),
-            "the spawned clean should be marked as coming from cleanall"
-        );
+            assert_eq!(command.get_program(), OsStr::new("buck2"));
+            assert_eq!(command.get_current_dir(), Some(Path::new("/project")));
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [isolation_dir_arg, "clean", "--stale"].map(OsStr::new)
+            );
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == BUCK2_CLEANALL_ENV_VAR
+                        && value == Some(OsStr::new("1"))),
+                "the spawned clean should be marked as coming from cleanall"
+            );
+        }
     }
 
     #[tokio::test]

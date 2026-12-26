@@ -13,6 +13,7 @@ use std::sync::Arc;
 use allocative::Allocative;
 use async_trait::async_trait;
 use buck2_common::dice::cells::HasCellResolver;
+use buck2_common::legacy_configs::dice::HasLegacyConfigs;
 use buck2_core::cells::CellResolver;
 use buck2_interpreter::dice::starlark_types::GetStarlarkTypes;
 use dice::DiceComputations;
@@ -31,6 +32,7 @@ use starlark::environment::Globals;
 use crate::interpreter::configuror::BuildInterpreterConfiguror;
 use crate::interpreter::context::HasInterpreterContext;
 use crate::interpreter::globals::base_globals;
+use crate::interpreter::load_data::LoadAsAllowlist;
 
 pagable::static_str!(GLOBAL_ENV_HEAP_NAME = concat!(module_path!(), "::global_env"));
 
@@ -52,6 +54,9 @@ pub struct GlobalInterpreterState {
 
     /// Static typechecking for bzl and bxl files.
     pub unstable_typecheck: bool,
+
+    /// Files allowed to use an `?as=` import format override.
+    pub load_as_allowlist: LoadAsAllowlist,
 }
 
 impl GlobalInterpreterState {
@@ -60,6 +65,7 @@ impl GlobalInterpreterState {
         interpreter_configuror: Arc<BuildInterpreterConfiguror>,
         disable_starlark_types: bool,
         unstable_typecheck: bool,
+        load_as_allowlist: LoadAsAllowlist,
     ) -> buck2_error::Result<Self> {
         let global_env = base_globals()
             .with(|g| {
@@ -77,6 +83,7 @@ impl GlobalInterpreterState {
             configuror: interpreter_configuror,
             disable_starlark_types,
             unstable_typecheck,
+            load_as_allowlist,
         })
     }
 
@@ -125,11 +132,15 @@ impl<'d> HasGlobalInterpreterState<'d> for DiceComputations<'d> {
                 let disable_starlark_types = ctx.get_disable_starlark_types().await?;
                 let unstable_typecheck = ctx.get_unstable_typecheck().await?;
 
+                let root_config = ctx.get_legacy_root_config_on_dice().await?;
+                let load_as_allowlist = LoadAsAllowlist::from_buckconfig(root_config.view(ctx))?;
+
                 Ok(Arc::new(GlobalInterpreterState::new(
                     cell_resolver,
                     interpreter_configuror,
                     disable_starlark_types,
                     unstable_typecheck,
+                    load_as_allowlist,
                 )?))
             }
 

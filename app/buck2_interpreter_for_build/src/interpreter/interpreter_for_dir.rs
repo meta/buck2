@@ -38,6 +38,7 @@ use buck2_interpreter::file_type::StarlarkFileType;
 use buck2_interpreter::import_paths::ImplicitImportPaths;
 use buck2_interpreter::parse_import::RelativeImports;
 use buck2_interpreter::parse_import::parse_import;
+use buck2_interpreter::parse_import::strip_format_hint;
 use buck2_interpreter::paths::module::OwnedStarlarkModulePath;
 use buck2_interpreter::paths::module::StarlarkModulePath;
 use buck2_interpreter::paths::package::PackageFilePath;
@@ -176,6 +177,14 @@ enum LoadResolutionError {
         wanted: CellPath,
         location: String,
     },
+    #[error(
+        "`load(\"{path}?as={format}\", ...)` is not allowed: the `?as=` format override may only be used on files matching a glob in `buck2.load_as_allowlist`. Add a filename glob such as `{file_name}` or `*` (all files) to that buckconfig to permit it."
+    )]
+    FormatOverrideNotAllowed {
+        path: CellPath,
+        format: &'static str,
+        file_name: String,
+    },
 }
 
 impl LoadResolver for InterpreterLoadResolver {
@@ -184,13 +193,14 @@ impl LoadResolver for InterpreterLoadResolver {
         path: &str,
         location: Option<&FileSpan>,
     ) -> buck2_error::Result<OwnedStarlarkModulePath> {
+        let (path_str, format_hint) = strip_format_hint(path)?;
         let relative_import_option = RelativeImports::Allow {
             current_dir_with_allowed_relative: &self.config.current_dir_with_allowed_relative_dirs,
         };
         let path = parse_import(
             self.config.cell_info.cell_alias_resolver(),
             relative_import_option,
-            path,
+            path_str,
         )?;
 
         // check for bxl files first before checking for prelude.
@@ -232,7 +242,33 @@ impl LoadResolver for InterpreterLoadResolver {
             }
         }
 
-        Ok(OwnedStarlarkModulePath::for_import(ImportPath::new(path)?))
+        let import_path = ImportPath::new_with_format_hint(path, format_hint)?;
+
+        // A format override needs `buck2.load_as_allowlist` permission. Asking the
+        // constructed path rather than the load string means a hint that
+        // normalized away (`:a.toml?as=toml`) needs none: it is the plain load.
+        if let Some(format) = import_path.format_override() {
+            let file_name = import_path
+                .path()
+                .path()
+                .file_name()
+                .map_or("", |f| f.as_str());
+            if !self
+                .config
+                .global_state
+                .load_as_allowlist
+                .is_allowed(file_name)
+            {
+                return Err(LoadResolutionError::FormatOverrideNotAllowed {
+                    path: *import_path.path(),
+                    format: format.as_str(),
+                    file_name: file_name.to_owned(),
+                }
+                .into());
+            }
+        }
+
+        Ok(OwnedStarlarkModulePath::for_import(import_path))
     }
 }
 

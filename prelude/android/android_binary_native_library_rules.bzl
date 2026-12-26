@@ -43,12 +43,12 @@ load("@prelude//android:voltron.bzl", "ROOT_MODULE", "all_targets_in_root_module
     # @oss-disable[end= ]: "gatorade_allows_shlib_interfaces",
     # @oss-disable[end= ]: "gatorade_deferred_libs",
     # @oss-disable[end= ]: "gatorade_libraries",
+    # @oss-disable[end= ]: "gto_bind_bolted_anchor_map",
+    # @oss-disable[end= ]: "gto_redex_stand_ins",
+    # @oss-disable[end= ]: "gto_whole_app",
+    # @oss-disable[end= ]: "is_gto_whole_app_enabled",
     # @oss-disable[end= ]: "is_late_gatorade_enabled",
-    # @oss-disable[end= ]: "is_monogatorade_enabled",
     # @oss-disable[end= ]: "middle_gatorade_merge_args",
-    # @oss-disable[end= ]: "monogatorade_bind_bolted_anchor_map",
-    # @oss-disable[end= ]: "monogatorade_redex_stand_ins",
-    # @oss-disable[end= ]: "monogatorade_whole_app",
     # @oss-disable[end= ]: "relink_for_native_libs",
 # @oss-disable[end= ]: )
 # @oss-disable[end= ]: load(
@@ -115,9 +115,9 @@ load("@prelude//utils:utils.bzl", "dedupe_by_value")
 _GATORADE_PHASE_ORDER = ["early", "middle", "late"]
 
 # The `native_library_merge_linker_args` entry for every library that merges
-# two or more targets, in place of the entry for its soname: monogatorade's
+# two or more targets, in place of the entry for its soname: GTO's
 # library synthesis names libraries no entry can name in advance, and one that
-# reuses an old soname holds other code than the old library did. Monogatorade
+# reuses an old soname holds other code than the old library did. GTO
 # reads the same entry (`kSynthesizedLibraryArgs`).
 _SYNTHESIZED_LIBRARY_LINKER_ARGS = "<synthesized>"
 
@@ -185,12 +185,12 @@ def _register_empty_relinked_libs(enhance_ctx: EnhancementContext) -> None:
     enhance_ctx.debug_output("relinked_libs", actions.symlinked_dir("relinked_libs", {}, has_content_based_path = False))
     enhance_ctx.debug_output("relinked_libs_manifest", actions.write_json("relinked_libs_manifest.json", [], has_content_based_path = False))
 
-# @oss-disable[end= ]: # [monogatorade_dead_natives] holds the lists of natives that monogatorade's
+# @oss-disable[end= ]: # [gto_dead_natives] holds the lists of natives that GTO's
 # @oss-disable[end= ]: # whole-app step is given (gatorade.bzl registers it when the step runs).
 # @oss-disable[end= ]: # Without the step no list applies, so the directory is empty.
-# @oss-disable[end= ]: def _register_empty_monogatorade_dead_natives(enhance_ctx: EnhancementContext) -> None:
-    # @oss-disable[end= ]: lists = enhance_ctx.ctx.actions.symlinked_dir("monogatorade_dead_natives", {}, has_content_based_path = False)
-    # @oss-disable[end= ]: enhance_ctx.debug_output("monogatorade_dead_natives", lists)
+# @oss-disable[end= ]: def _register_empty_gto_dead_natives(enhance_ctx: EnhancementContext) -> None:
+    # @oss-disable[end= ]: lists = enhance_ctx.ctx.actions.symlinked_dir("gto_dead_natives", {}, has_content_based_path = False)
+    # @oss-disable[end= ]: enhance_ctx.debug_output("gto_dead_natives", lists)
 
 def _register_gatorade_phase_evidence(
     enhance_ctx: EnhancementContext,
@@ -260,8 +260,8 @@ def _materialize_middle_gatorade_products(
 
             # The argsfiles the library's final links read and the stamps that
             # put their inputs on the machine, when the build keeps them
-            # (gator.monogatorade_final_link_argsfiles and
-            # gator.monogatorade_final_link_inputs).
+            # (gator.gto_final_link_argsfiles and
+            # gator.gto_final_link_inputs).
             for kind in ("final-link-argsfiles", "final-link-inputs"):
                 for info in relinked_libraries[soname].extra_outputs.get(kind, []):
                     for kept in info.default_outputs:
@@ -335,7 +335,7 @@ def get_android_binary_native_library_info(
         )
         enhance_ctx.debug_output("relinker_extra_outputs", ctx.actions.symlinked_dir("relinker_extra_outputs", {}, has_content_based_path = False))
         _register_empty_relinked_libs(enhance_ctx)
-        # @oss-disable[end= ]: _register_empty_monogatorade_dead_natives(enhance_ctx)
+        # @oss-disable[end= ]: _register_empty_gto_dead_natives(enhance_ctx)
         return AndroidBinaryNativeLibsInfo(
             prebuilt_native_library_dirs = [],
             shared_libraries = [],
@@ -430,7 +430,7 @@ def get_android_binary_native_library_info(
     #  - early runs at analysis scope: early_gatorade_libraries fills this {relpath: artifact} map,
     #    and early_gatorade_products is built from it below.
     #  - middle reuses middle_gatorade_products, declared below and materialized inside the dynamic
-    #    lambda when the middle phase or monogatorade runs.
+    #    lambda when the middle phase or GTO runs.
     #  - late runs inside the nested Gatorade dynamics, so its dir is declared here, appended to
     #    dynamic_outputs, and bound inside (empty when the phase is off).
     early_gatorade_product_mapping = {}
@@ -486,7 +486,7 @@ def get_android_binary_native_library_info(
 
     middle_gatorade_products = None
     writes_middle_gatorade_products = "middle" in getattr(ctx.attrs, "gatorade_phases", [])
-    # @oss-disable[end= ]: writes_middle_gatorade_products = writes_middle_gatorade_products or is_monogatorade_enabled(ctx)
+    # @oss-disable[end= ]: writes_middle_gatorade_products = writes_middle_gatorade_products or is_gto_whole_app_enabled(ctx)
     if enable_relinker and has_native_merging and writes_middle_gatorade_products:
         middle_gatorade_products = ctx.actions.declare_output(
             "middle_gatorade_products",
@@ -594,13 +594,13 @@ def get_android_binary_native_library_info(
         # @oss-disable[end= ]: enable_relinker,
     # @oss-disable[end= ]: )
 
-    monogatorade_products = None
-    monogatorade_step_commands = {}
-    monogatorade_plans = {}
+    gto_products = None
+    gto_step_commands = {}
+    gto_plans = {}
 
     # What the rule knows that the whole-app step may read, so that a new
     # input of the step needs no change here.
-    # @oss-disable[end= ]: monogatorade_rule_inputs = struct(
+    # @oss-disable[end= ]: gto_rule_inputs = struct(
         # @oss-disable[end= ]: android_packageable_info = android_packageable_info,
         # @oss-disable[end= ]: enhance_ctx = enhance_ctx,
         # @oss-disable[end= ]: java_packaging_deps = java_packaging_deps,
@@ -617,13 +617,13 @@ def get_android_binary_native_library_info(
         )
 
         if False: # @oss-enable
-        # @oss-disable[end= ]: if is_monogatorade_enabled(ctx) and enable_relinker:
-            # Monogatorade's whole-app step decides the merges itself, so
+        # @oss-disable[end= ]: if is_gto_whole_app_enabled(ctx) and enable_relinker:
+            # GTO's whole-app step decides the merges itself, so
             # neither Early Gatorade nor the mergemap tool runs.
             native_library_merge_dir = ctx.actions.declare_output("merge_sequence_output", dir = True, has_content_based_path = False)
             native_library_merge_map = native_library_merge_dir.project("merge.map")
             split_groups_map = native_library_merge_dir.project("split_groups.map")
-            # @oss-disable[end= ]: monogatorade_products = monogatorade_whole_app(
+            # @oss-disable[end= ]: gto_products = gto_whole_app(
                 # @oss-disable[end= ]: ctx,
                 # @oss-disable[end= ]: linkable_nodes_by_platform,
                 # @oss-disable[end= ]: glue_linkables,
@@ -636,9 +636,9 @@ def get_android_binary_native_library_info(
                 # @oss-disable[end= ]: native_library_merge_dir,
                 # @oss-disable[end= ]: native_build_command_entries,
                 # @oss-disable[end= ]: prebuilt_dir_symbols_by_platform,
-                # @oss-disable[end= ]: monogatorade_step_commands,
-                # @oss-disable[end= ]: plans_by_platform = monogatorade_plans,
-                # @oss-disable[end= ]: rule_inputs = monogatorade_rule_inputs,
+                # @oss-disable[end= ]: gto_step_commands,
+                # @oss-disable[end= ]: plans_by_platform = gto_plans,
+                # @oss-disable[end= ]: rule_inputs = gto_rule_inputs,
             # @oss-disable[end= ]: )
         elif not "early" in getattr(ctx.attrs, "gatorade_phases", []):
             mergemap_cmd = cmd_args(ctx.attrs._android_toolchain[AndroidToolchainInfo].mergemap_tool)
@@ -696,16 +696,16 @@ def get_android_binary_native_library_info(
         dynamic_inputs.append(split_groups_map)
 
     elif False: # @oss-enable
-    # @oss-disable[end= ]: elif native_library_merge_map and is_monogatorade_enabled(ctx) and enable_relinker:
+    # @oss-disable[end= ]: elif native_library_merge_map and is_gto_whole_app_enabled(ctx) and enable_relinker:
         # A regex merge map is decided here, so the whole-app step takes the
         # decision instead of making it.
         given_merge_map = ctx.actions.write_json(
-            "monogatorade-merge-map.json",
+            "gto-merge-map.json",
             _merge_map_from_regexes(native_library_merge_map, linkable_nodes_by_platform),
             pretty = True,
             has_content_based_path = False,
         )
-        # @oss-disable[end= ]: monogatorade_products = monogatorade_whole_app(
+        # @oss-disable[end= ]: gto_products = gto_whole_app(
             # @oss-disable[end= ]: ctx,
             # @oss-disable[end= ]: linkable_nodes_by_platform,
             # @oss-disable[end= ]: glue_linkables,
@@ -718,13 +718,13 @@ def get_android_binary_native_library_info(
             # @oss-disable[end= ]: None,
             # @oss-disable[end= ]: native_build_command_entries,
             # @oss-disable[end= ]: prebuilt_dir_symbols_by_platform,
-            # @oss-disable[end= ]: monogatorade_step_commands,
-            # @oss-disable[end= ]: plans_by_platform = monogatorade_plans,
-            # @oss-disable[end= ]: rule_inputs = monogatorade_rule_inputs,
+            # @oss-disable[end= ]: gto_step_commands,
+            # @oss-disable[end= ]: plans_by_platform = gto_plans,
+            # @oss-disable[end= ]: rule_inputs = gto_rule_inputs,
         # @oss-disable[end= ]: )
 
-    # @oss-disable[end= ]: if monogatorade_products == None:
-        # @oss-disable[end= ]: _register_empty_monogatorade_dead_natives(enhance_ctx)
+    # @oss-disable[end= ]: if gto_products == None:
+        # @oss-disable[end= ]: _register_empty_gto_dead_natives(enhance_ctx)
 
     mergemap_gencode_jar = None
 
@@ -851,7 +851,7 @@ def get_android_binary_native_library_info(
             }
 
             # The libraries that ship still link against a dropped library, and
-            # monogatorade's whole-app step linked it like any other.
+            # GTO's whole-app step linked it like any other.
             excluded_shared_libs_by_platform = {
                 platform: {soname: d.lib for soname, d in merged_shared_libs.items() if soname in dropped_by_platform[platform]}
                 for platform, merged_shared_libs in merged_shared_libs_by_platform.items()
@@ -950,11 +950,11 @@ def get_android_binary_native_library_info(
                 final_shared_libs_by_platform,
                 native_cmd_entries,
                 outputs[relink_check_report] if relink_check_report else None,
-                monogatorade_products,
+                gto_products,
                 excluded_shared_libs_by_platform,
                 prebuilt_dir_symbols_by_platform,
-                monogatorade_step_commands,
-                monogatorade_plans = monogatorade_plans,
+                gto_step_commands,
+                gto_plans = gto_plans,
             )
             middle_gatorade_relinked_libraries_by_platform = final_shared_libs_by_platform
             relinked_libs_for_extra_outputs = final_shared_libs_by_platform
@@ -997,11 +997,11 @@ def get_android_binary_native_library_info(
                 final_shared_libs_by_platform,
                 native_cmd_entries,
                 outputs[relink_check_report] if relink_check_report else None,
-                monogatorade_products,
+                gto_products,
                 excluded_shared_libs_by_platform,
                 prebuilt_dir_symbols_by_platform,
-                monogatorade_step_commands,
-                monogatorade_plans = monogatorade_plans,
+                gto_step_commands,
+                gto_plans = gto_plans,
             )
             # This branch deliberately leaves final_shared_libs_by_platform unrelinked for the
             # [unrelinked] subtargets below. Final diagnostic reports must instead reuse the
@@ -1010,14 +1010,14 @@ def get_android_binary_native_library_info(
             middle_gatorade_relinked_libraries_by_platform = relinked_libs_by_platform
             relinked_libs_for_extra_outputs = relinked_libs_by_platform
 
-            # Under monogatorade nothing else reads a merge link, so the APK packages stand-ins
+            # Under GTO nothing else reads a merge link, so the APK packages stand-ins
             # and only the [unrelinked] and [unrelinked_libs] subtargets link the merge links.
-            # @oss-disable[end= ]: if monogatorade_products != None:
-                # @oss-disable[end= ]: deferred_packaged_libs_by_platform = monogatorade_redex_stand_ins(
+            # @oss-disable[end= ]: if gto_products != None:
+                # @oss-disable[end= ]: deferred_packaged_libs_by_platform = gto_redex_stand_ins(
                     # @oss-disable[end= ]: ctx,
                     # @oss-disable[end= ]: final_shared_libs_by_platform,
-                    # @oss-disable[end= ]: monogatorade_products,
-                    # @oss-disable[end= ]: monogatorade_plans,
+                    # @oss-disable[end= ]: gto_products,
+                    # @oss-disable[end= ]: gto_plans,
                 # @oss-disable[end= ]: )
 
             if False: # @oss-enable
@@ -1333,7 +1333,7 @@ def get_android_binary_native_library_info(
     # TARGET[<phase>] Gatorade-phase product sub-targets: building one runs that phase and outputs
     # the artifacts its gatorade invocation(s) produce (a symlinked_dir, like [native_libs]). Early's
     # products were collected at analysis scope; middle/late were bound inside the dynamic lambda.
-    # middle_gatorade_products is only declared when the middle phase or monogatorade runs, so
+    # middle_gatorade_products is only declared when the middle phase or GTO runs, so
     # otherwise the sub-target resolves to an empty dir.
     early_gatorade_products = ctx.actions.symlinked_dir("early_gatorade_products", early_gatorade_product_mapping, has_content_based_path = False)
     gatorade_phase_products = {
@@ -2852,12 +2852,12 @@ def _get_merged_linkables_for_platform(
 
         # A link reads a shared library's dynamic symbols, versions, SONAME and
         # DT_NEEDED, which the stripped library keeps whole, at a fraction of
-        # the size. Monogatorade's whole-app step finds each dependency of a
+        # the size. GTO's whole-app step finds each dependency of a
         # merge link by its full output.
         dependency_lib = shared_lib_result.shared_library_interface
         if dependency_lib == None:
             dependency_lib = shared_lib.lib.output
-            # @oss-disable[end= ]: if getattr(ctx.attrs, "gatorade_phases", []) and not is_monogatorade_enabled(ctx):
+            # @oss-disable[end= ]: if getattr(ctx.attrs, "gatorade_phases", []) and not is_gto_whole_app_enabled(ctx):
                 # @oss-disable[end= ]: dependency_lib = shared_lib.stripped_lib or dependency_lib
 
         link_group_linkable_nodes[group] = LinkGroupLinkableNode(
@@ -3206,7 +3206,7 @@ def _bolt_libraries(
                 native_cmd_entries = native_cmd_entries,
                 platform = platform,
             )
-            # @oss-disable[end= ]: monogatorade_bind_bolted_anchor_map(ctx, cxx_toolchain, platform, original_shared_library, bolted_libraries[soname].lib.output)
+            # @oss-disable[end= ]: gto_bind_bolted_anchor_map(ctx, cxx_toolchain, platform, original_shared_library, bolted_libraries[soname].lib.output)
 
     return bolted_libraries_by_platform, pre_bolt_libraries_by_platform
 
@@ -3372,20 +3372,20 @@ def _relink_for_native_libs(
     libraries_by_platform: dict[str, dict[str, SharedLibrary]],
     native_cmd_entries = None,
     check_report: Artifact | None = None,
-    monogatorade_products: dict[str, Artifact] | None = None,
+    gto_products: dict[str, Artifact] | None = None,
     excluded_libraries_by_platform: dict[str, dict[str, SharedLibrary]] = {},
     prebuilt_dir_symbols_by_platform: dict[str, Artifact] = {},
-    monogatorade_step_commands: dict[str, typing.Any] = {},
-    monogatorade_plans: dict = {},
+    gto_step_commands: dict[str, typing.Any] = {},
+    gto_plans: dict = {},
 ) -> tuple:
     return (relink_libraries(ctx, libraries_by_platform, native_cmd_entries, excluded_libraries_by_platform, prebuilt_dir_symbols_by_platform), {}) # @oss-enable
     # @oss-disable[end= ]: relink = relink_for_native_libs
     # @oss-disable[end= ]: products = (
-        # @oss-disable[end= ]: monogatorade_products,
+        # @oss-disable[end= ]: gto_products,
         # @oss-disable[end= ]: excluded_libraries_by_platform,
         # @oss-disable[end= ]: prebuilt_dir_symbols_by_platform,
-        # @oss-disable[end= ]: monogatorade_step_commands,
-        # @oss-disable[end= ]: monogatorade_plans,
+        # @oss-disable[end= ]: gto_step_commands,
+        # @oss-disable[end= ]: gto_plans,
     # @oss-disable[end= ]: )
     # @oss-disable[end= ]: return relink(ctx, libraries_by_platform, relink_libraries, create_shared_lib, native_cmd_entries, check_report, *products)
 

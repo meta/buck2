@@ -85,6 +85,21 @@ pub struct Test {
         overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     inherit_client_coding_agent_metadata: Option<bool>,
+    /// Whether a test that ran locally and passed writes its result to the
+    /// action cache, where the test supports test execution caching and its
+    /// executor reads the remote cache and allows cache uploads. Only a run
+    /// that was cut off from the network is written: one whose executor
+    /// restricts `network_access`, on Linux, the only platform that isolates
+    /// local commands. Failed, timed out, cancelled and repeated runs are
+    /// never written. Other inputs the action does not declare, such as files
+    /// the test reads outside them or variables it inherits from the machine,
+    /// are not checked: whoever sets this vouches for them.
+    #[setting(
+        internal_default = false,
+        oss_default = false,
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    upload_passing_local_results: Option<bool>,
     /// Whether a run that an AI agent started (an `id` in its agent context)
     /// in which at least one test passed and none failed exits 0 even when
     /// tests were skipped, instead of with the executor's pass-with-warnings

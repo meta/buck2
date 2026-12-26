@@ -11,7 +11,7 @@ rust_library(
     unittests_miri = True,
     deps = [
         "fbsource//third-party/rust:arc-swap",
-        "fbsource//third-party/rust:smallvec",
+        "fbsource//third-party/rust:smallvec-1",
         "fbsource//third-party/rust:triomphe",
         "//buck2/allocative/allocative:allocative",
         "//buck2/gazebo/dupe:dupe",

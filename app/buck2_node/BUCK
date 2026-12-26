@@ -20,7 +20,7 @@ rust_library(
         "fbsource//third-party/rust:ref-cast",
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:serde_json",
-        "fbsource//third-party/rust:smallvec",
+        "fbsource//third-party/rust:smallvec-1",
         "fbsource//third-party/rust:strsim",
         "fbsource//third-party/rust:strum",
         "fbsource//third-party/rust:triomphe",

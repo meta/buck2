@@ -149,7 +149,7 @@ rust_library(
         "fbsource//third-party/rust:prost-types",
         "fbsource//third-party/rust:serde_json",
         "fbsource//third-party/rust:slab",
-        "fbsource//third-party/rust:smallvec",
+        "fbsource//third-party/rust:smallvec-1",
         "fbsource//third-party/rust:sorted_vector_map",
         "fbsource//third-party/rust:triomphe",
         "//buck2/allocative/allocative_derive:allocative_derive",

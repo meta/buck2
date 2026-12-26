@@ -32,7 +32,7 @@ rust_binary(
             "fbsource//third-party/rust:bincode",
             "fbsource//third-party/rust:libc",
             "fbsource//third-party/rust:perf-event",
-            "fbsource//third-party/rust:smallvec",
+            "fbsource//third-party/rust:smallvec-1",
             "fbsource//third-party/rust:thiserror",
             "//buck2/app/buck2_miniperf_proto:buck2_miniperf_proto",
             "//buck2/app/buck2_process_kill:buck2_process_kill",

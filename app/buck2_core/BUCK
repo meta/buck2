@@ -45,7 +45,7 @@ rust_library(
         "fbsource//third-party/rust:regex",
         "fbsource//third-party/rust:sequence_trie",
         "fbsource//third-party/rust:serde",
-        "fbsource//third-party/rust:smallvec",
+        "fbsource//third-party/rust:smallvec-1",
         "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:tokio",
         "fbsource//third-party/rust:tracing",

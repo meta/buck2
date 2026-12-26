@@ -24,7 +24,7 @@ rust_library(
         "fbsource//third-party/rust:serde_json",
         "fbsource//third-party/rust:sha1",
         "fbsource//third-party/rust:sha2",
-        "fbsource//third-party/rust:smallvec",
+        "fbsource//third-party/rust:smallvec-1",
         "fbsource//third-party/rust:toml",
         "fbsource//third-party/rust:twox-hash",
         "//buck2/allocative/allocative:allocative",

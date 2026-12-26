@@ -30,7 +30,7 @@ rust_library(
         "fbsource//third-party/rust:memchr",
         "fbsource//third-party/rust:ref-cast",
         "fbsource//third-party/rust:serde",
-        "fbsource//third-party/rust:smallvec",
+        "fbsource//third-party/rust:smallvec-1",
         "fbsource//third-party/rust:tokio",
         "//buck2/allocative/allocative:allocative",
         "//buck2/app/buck2_env:buck2_env",

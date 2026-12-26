@@ -31,7 +31,7 @@ rust_library(
         # @oss-disable[end= ]: "fbsource//third-party/rust:prost",
         "fbsource//third-party/rust:serde",
         # @oss-disable[end= ]: "fbsource//third-party/rust:serde_json",
-        "fbsource//third-party/rust:smallvec",
+        "fbsource//third-party/rust:smallvec-1",
         "fbsource//third-party/rust:tokio",
         "fbsource//third-party/rust:uuid",
         # @oss-disable[end= ]: "//atlas/whoami/rust:atlas_whoami",

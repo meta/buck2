@@ -52,7 +52,7 @@ rust_library(
         "fbsource//third-party/rust:sha1",
         "fbsource//third-party/rust:sha2",
         "fbsource//third-party/rust:slog",
-        "fbsource//third-party/rust:smallvec",
+        "fbsource//third-party/rust:smallvec-1",
         "fbsource//third-party/rust:tempfile",
         "fbsource//third-party/rust:tokio",
         "fbsource//third-party/rust:tracing",

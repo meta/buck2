@@ -22,6 +22,40 @@ use crate::tests::r;
 use crate::tests::v;
 
 #[test]
+fn retiring_branches_releases_spare_slot_and_history_capacity() {
+    let (mut s, root, _) = leaf_and_dependent();
+    let mut children = Vec::new();
+    for i in 2..=17 {
+        let child = s.fork_checked(v(root, 2));
+        s.assert_at(child, k(0), r(i));
+        let c = cert(k(1), r(i), &[(k(0), r(i))], EpsilonToken::INITIAL);
+        s.write_checked(&c);
+        children.push(child);
+    }
+    let survivor = children.pop().unwrap();
+    let capacities = |s: &State| {
+        (
+            s.slots.get(&k(1)).unwrap().capacity(),
+            s.assertions[&k(0)].capacity(),
+        )
+    };
+    let peak = capacities(&s);
+    assert!(peak.0 >= 17 && peak.1 >= 17);
+
+    for child in children {
+        s.delete_checked(child);
+    }
+    let remaining = capacities(&s);
+    assert!(remaining.0 < peak.0 && remaining.1 < peak.1);
+    assert_eq!(s.valid_at(k(1), v(survivor, 2)), Some(r(17)));
+    assert_eq!(s.valid_at(k(1), v(root, 2)), Some(r(1)));
+
+    s.delete_checked(survivor);
+    assert_eq!(capacities(&s), (2, 2));
+    assert_eq!(s.rdeps(root, k(0)), &[k(1)]);
+}
+
+#[test]
 fn deleting_a_branch_forgets_its_claims_and_histories() {
     let (mut s, root, c1) = leaf_and_dependent();
     let child = s.fork_checked(v(root, 2));

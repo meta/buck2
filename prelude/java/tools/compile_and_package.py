@@ -421,6 +421,7 @@ def main():
                         javac_bootclasspath_file,
                         generated_sources_dir,
                         temp_build_dir,
+                        javac_jvm_args_file,
                     )
 
         _run_jar(

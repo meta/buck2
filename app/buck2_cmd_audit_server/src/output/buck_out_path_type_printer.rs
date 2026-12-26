@@ -70,7 +70,7 @@ impl BuckOutPathTypePrinter {
         // Deterministic order
         let mut attributes = BuckMutInsertionMap::default();
 
-        match path_type {
+        let common_attrs = match path_type {
             BuckOutPathType::BxlOutput {
                 bxl_function_label,
                 common_attrs,
@@ -79,16 +79,7 @@ impl BuckOutPathTypePrinter {
                     "bxl_function_label".to_owned(),
                     bxl_function_label.to_string(),
                 );
-                if let Some(config_hash) = &common_attrs.config_hash {
-                    attributes.insert("config_hash".to_owned(), config_hash.clone());
-                }
-                if let Some(content_hash) = &common_attrs.content_hash {
-                    attributes.insert("content_hash".to_owned(), content_hash.clone());
-                }
-                attributes.insert(
-                    "full_artifact_path_no_hash".to_owned(),
-                    common_attrs.raw_path_to_output.to_string(),
-                );
+                common_attrs
             }
             BuckOutPathType::AnonOutput {
                 path,
@@ -99,16 +90,7 @@ impl BuckOutPathTypePrinter {
                 attributes.insert("cell_path".to_owned(), path.to_string());
                 attributes.insert("target_label".to_owned(), target_label.to_string());
                 attributes.insert("attr_hash".to_owned(), attr_hash.clone());
-                if let Some(config_hash) = &common_attrs.config_hash {
-                    attributes.insert("config_hash".to_owned(), config_hash.clone());
-                }
-                if let Some(content_hash) = &common_attrs.content_hash {
-                    attributes.insert("content_hash".to_owned(), content_hash.clone());
-                }
-                attributes.insert(
-                    "full_artifact_path_no_hash".to_owned(),
-                    common_attrs.raw_path_to_output.to_string(),
-                );
+                common_attrs
             }
             BuckOutPathType::RuleOutput {
                 path,
@@ -119,29 +101,11 @@ impl BuckOutPathTypePrinter {
                 attributes.insert("cell_path".to_owned(), path.to_string());
                 attributes.insert("target_label".to_owned(), target_label.to_string());
                 attributes.insert("short_artifact_path".to_owned(), short_path.to_string());
-                if let Some(config_hash) = &common_attrs.config_hash {
-                    attributes.insert("config_hash".to_owned(), config_hash.clone());
-                }
-                if let Some(content_hash) = &common_attrs.content_hash {
-                    attributes.insert("content_hash".to_owned(), content_hash.clone());
-                }
-                attributes.insert(
-                    "full_artifact_path_no_hash".to_owned(),
-                    common_attrs.raw_path_to_output.to_string(),
-                );
+                common_attrs
             }
             BuckOutPathType::TestOutput { path, common_attrs } => {
                 attributes.insert("cell_path".to_owned(), path.to_string());
-                if let Some(config_hash) = &common_attrs.config_hash {
-                    attributes.insert("config_hash".to_owned(), config_hash.clone());
-                }
-                if let Some(content_hash) = &common_attrs.content_hash {
-                    attributes.insert("content_hash".to_owned(), content_hash.clone());
-                }
-                attributes.insert(
-                    "full_artifact_path_no_hash".to_owned(),
-                    common_attrs.raw_path_to_output.to_string(),
-                );
+                common_attrs
             }
             BuckOutPathType::TmpOutput {
                 path,
@@ -150,18 +114,24 @@ impl BuckOutPathTypePrinter {
             } => {
                 attributes.insert("cell_path".to_owned(), path.to_string());
                 attributes.insert("target_label".to_owned(), target_label.to_string());
-                if let Some(config_hash) = &common_attrs.config_hash {
-                    attributes.insert("config_hash".to_owned(), config_hash.clone());
-                }
-                if let Some(content_hash) = &common_attrs.content_hash {
-                    attributes.insert("content_hash".to_owned(), content_hash.clone());
-                }
-                attributes.insert(
-                    "full_artifact_path_no_hash".to_owned(),
-                    common_attrs.raw_path_to_output.to_string(),
-                );
+                common_attrs
             }
+        };
+
+        if let Some(config_hash) = &common_attrs.config_hash {
+            attributes.insert("config_hash".to_owned(), config_hash.clone());
         }
+        if let Some(exec_cfg_hash) = &common_attrs.exec_cfg_hash {
+            // Not `exec_config_hash`: `--output-attribute config_hash` would match that too.
+            attributes.insert("exec_cfg_hash".to_owned(), exec_cfg_hash.clone());
+        }
+        if let Some(content_hash) = &common_attrs.content_hash {
+            attributes.insert("content_hash".to_owned(), content_hash.clone());
+        }
+        attributes.insert(
+            "full_artifact_path_no_hash".to_owned(),
+            common_attrs.raw_path_to_output.to_string(),
+        );
 
         attributes
     }

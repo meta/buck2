@@ -173,6 +173,50 @@ async fn test_audit_parse(buck: &Buck) -> anyhow::Result<()> {
 }
 
 #[buck_test]
+async fn test_audit_parse_toolchain(buck: &Buck) -> anyhow::Result<()> {
+    // random config hashes
+    let config_hash = "3f794b0267173c8e";
+    let exec_cfg_hash = "aaaabbbbccccdddd";
+    let path = format!(
+        "buck-out/v2/art/root/{config_hash}-{exec_cfg_hash}/path/to/target/__target_name__/output"
+    );
+
+    // json
+    let result = buck.audit(&["parse", &path, "--json"]).await?;
+
+    let result: Value = serde_json::from_str(&result.stdout)?;
+    assert_eq!(result["cell_path"], "root//path/to/target");
+    assert_eq!(result["target_label"], "root//path/to/target:target_name");
+    assert_eq!(result["short_artifact_path"], "output");
+    assert_eq!(result["config_hash"], config_hash);
+    assert_eq!(result["exec_cfg_hash"], exec_cfg_hash);
+    assert!(!has_key(&result, "content_hash"));
+    assert_eq!(
+        result["full_artifact_path_no_hash"],
+        "root/path/to/target/__target_name__/output"
+    );
+
+    // not json
+    let result = buck.audit(&["parse", &path]).await?;
+
+    let result: Vec<&str> = result.stdout.lines().collect();
+    assert_eq!(result[0], "root//path/to/target");
+    assert_eq!(result[1], "root//path/to/target:target_name");
+    assert_eq!(result[2], "output");
+    assert_eq!(result[3], config_hash);
+    assert_eq!(result[4], exec_cfg_hash);
+    assert_eq!(result[5], "root/path/to/target/__target_name__/output");
+
+    // output attribute
+    let result = buck
+        .audit(&["parse", &path, "--output-attribute", "config_hash"])
+        .await?;
+
+    assert_eq!(result.stdout.trim(), config_hash);
+    Ok(())
+}
+
+#[buck_test]
 async fn test_audit_parse_content_based(buck: &Buck) -> anyhow::Result<()> {
     // random content hash
     let content_hash = "aaaabbbbccccdddd";

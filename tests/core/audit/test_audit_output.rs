@@ -300,3 +300,73 @@ async fn test_content_based_output_directory(buck: &Buck) -> anyhow::Result<()> 
     assert_eq!(result.stdout.trim(), target);
     Ok(())
 }
+
+#[buck_test]
+async fn test_toolchain_output(buck: &Buck) -> anyhow::Result<()> {
+    let target = "root//toolchain:toolchain";
+    // `<config hash>-<config hash of the execution platform>`
+    let config_hashes = get_config_hash(buck, target, &[]).await?;
+    let result = buck
+        .audit_output(&[
+            &format!("buck-out/v2/art/root/{config_hashes}/toolchain/__toolchain__/tool.txt"),
+            "--output-all-attributes",
+        ])
+        .await?;
+
+    let action_key = single_action_key(&result.stdout)?;
+    assert!(action_key.contains(target));
+    Ok(())
+}
+
+#[buck_test]
+async fn test_toolchain_output_with_execution_platforms(buck: &Buck) -> anyhow::Result<()> {
+    let execution_platforms = "build.execution_platforms=root//toolchain:execution_platforms";
+    // The output of all of these is that of the toolchain, which runs on the execution platform of
+    // the target that uses it.
+    for (target, execution_platform) in [
+        ("root//toolchain:toolchain", "root//toolchain:haiku_exec"),
+        (
+            "root//toolchain:runs_on_minix",
+            "root//toolchain:minix_exec",
+        ),
+        (
+            "root//toolchain:runs_on_sunos",
+            "root//toolchain:sunos_exec",
+        ),
+    ] {
+        let config_hashes = get_config_hash(buck, target, &["-c", execution_platforms]).await?;
+        let result = buck
+            .audit_output(&[
+                &format!("buck-out/v2/art/root/{config_hashes}/toolchain/__toolchain__/tool.txt"),
+                "--output-all-attributes",
+                "-c",
+                execution_platforms,
+            ])
+            .await?;
+
+        let action_key = single_action_key(&result.stdout)?;
+        assert!(action_key.contains("root//toolchain:toolchain"));
+        assert!(action_key.contains(execution_platform), "{action_key}");
+    }
+    Ok(())
+}
+
+#[buck_test]
+async fn test_toolchain_output_wrong_exec_cfg_hash(buck: &Buck) -> anyhow::Result<()> {
+    let target = "root//toolchain:toolchain";
+    let config_hashes = get_config_hash(buck, target, &[]).await?;
+    let (config_hash, _) = config_hashes
+        .split_once('-')
+        .context("No config hash of the execution platform")?;
+    let result = buck
+        .audit_output(&[&format!(
+            "buck-out/v2/art/root/{config_hash}-aaaabbbbccccdddd/toolchain/__toolchain__/tool.txt"
+        )])
+        .await?;
+
+    // Should return the unconfigured target label
+    let output = &result.stdout;
+    assert!(output.contains("did not match"));
+    assert!(output.trim_end().ends_with(target));
+    Ok(())
+}

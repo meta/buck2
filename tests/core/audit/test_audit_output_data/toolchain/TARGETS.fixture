@@ -1,0 +1,80 @@
+load(":defs.bzl", "execution_platforms_with_fallback", "toolchain", "uses_toolchain")
+
+constraint_setting(name = "os")
+
+constraint_value(
+    name = "haiku",
+    constraint_setting = ":os",
+)
+
+constraint_value(
+    name = "minix",
+    constraint_setting = ":os",
+)
+
+constraint_value(
+    name = "sunos",
+    constraint_setting = ":os",
+)
+
+platform(
+    name = "haiku_platform",
+    constraint_values = [":haiku"],
+)
+
+platform(
+    name = "minix_platform",
+    constraint_values = [":minix"],
+)
+
+platform(
+    name = "sunos_platform",
+    constraint_values = [":sunos"],
+)
+
+execution_platform(
+    name = "haiku_exec",
+    platform = ":haiku_platform",
+)
+
+execution_platform(
+    name = "minix_exec",
+    platform = ":minix_platform",
+)
+
+execution_platform(
+    name = "sunos_exec",
+    platform = ":sunos_platform",
+)
+
+execution_platforms_with_fallback(
+    name = "execution_platforms",
+    fallback = ":sunos_exec",
+    platforms = [
+        ":haiku_exec",
+        ":minix_exec",
+    ],
+)
+
+platform(name = "target_platform")
+
+# By itself, this resolves to `haiku_exec`, the first of the execution platforms.
+toolchain(
+    name = "toolchain",
+    default_target_platform = ":target_platform",
+)
+
+uses_toolchain(
+    name = "runs_on_minix",
+    default_target_platform = ":target_platform",
+    exec_compatible_with = [":minix"],
+    toolchain = ":toolchain",
+)
+
+# None of the execution platforms is compatible, so this gets the fallback.
+uses_toolchain(
+    name = "runs_on_sunos",
+    default_target_platform = ":target_platform",
+    exec_compatible_with = [":sunos"],
+    toolchain = ":toolchain",
+)

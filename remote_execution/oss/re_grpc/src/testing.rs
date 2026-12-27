@@ -42,6 +42,7 @@ use re_grpc_proto::build::bazel::remote::execution::v2::GetTreeRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::GetTreeResponse;
 use re_grpc_proto::build::bazel::remote::execution::v2::RegisterChunkMappingRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::RegisterChunkMappingResponse;
+use re_grpc_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use re_grpc_proto::build::bazel::remote::execution::v2::ServerCapabilities;
 use re_grpc_proto::build::bazel::remote::execution::v2::SpliceBlobRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::SpliceBlobResponse;
@@ -113,6 +114,8 @@ struct State {
     action_results: HashMap<(DigestFunction, String), ActionResult>,
     /// The messages of the requests so far, encoded, with the name of their call.
     requests: Vec<(&'static str, Vec<u8>)>,
+    /// The `RequestMetadata` of the calls so far, with the name of their call.
+    request_metadata: Vec<(&'static str, Option<RequestMetadata>)>,
 }
 
 #[derive(Clone)]
@@ -121,6 +124,7 @@ pub(crate) struct FakeServer {
     functions: Vec<DigestFunction>,
     capabilities: ServerCapabilities,
     keeps_its_capabilities_to_itself: bool,
+    resumes_execution: bool,
 }
 
 impl FakeServer {
@@ -157,6 +161,7 @@ impl FakeServer {
             functions: functions.to_vec(),
             capabilities,
             keeps_its_capabilities_to_itself: false,
+            resumes_execution: false,
         }
     }
 
@@ -181,6 +186,13 @@ impl FakeServer {
     /// The server as one that never answers when asked for its capabilities.
     pub(crate) fn keeping_its_capabilities_to_itself(mut self) -> Self {
         self.keeps_its_capabilities_to_itself = true;
+        self
+    }
+
+    /// The server as one that names the operation of an action and leaves it to
+    /// `WaitExecution`.
+    pub(crate) fn resuming_execution(mut self) -> Self {
+        self.resumes_execution = true;
         self
     }
 
@@ -298,12 +310,35 @@ impl FakeServer {
             .collect()
     }
 
+    /// The `RequestMetadata` of the calls of `call` so far, in the order they came in: one
+    /// for each call, where `requests` has one for each message of a stream.
+    pub(crate) fn request_metadata(&self, call: &str) -> Vec<Option<RequestMetadata>> {
+        let state = self.state.lock().unwrap();
+        state
+            .request_metadata
+            .iter()
+            .filter(|(name, _)| *name == call)
+            .map(|(_, metadata)| metadata.clone())
+            .collect()
+    }
+
     fn keep(&self, call: &'static str, message: &impl Message) {
         let mut state = self.state.lock().unwrap();
         state.requests.push((call, message.encode_to_vec()));
     }
 
+    fn keep_metadata<T>(&self, call: &'static str, request: &Request<T>) {
+        let metadata = request
+            .metadata()
+            .get_bin("build.bazel.remote.execution.v2.requestmetadata-bin")
+            .and_then(|header| header.to_bytes().ok())
+            .and_then(|encoded| RequestMetadata::decode(encoded).ok());
+        let mut state = self.state.lock().unwrap();
+        state.request_metadata.push((call, metadata));
+    }
+
     fn unary<T: Message>(&self, call: &'static str, request: Request<T>) -> T {
+        self.keep_metadata(call, &request);
         let message = request.into_inner();
         self.keep(call, &message);
         message
@@ -352,6 +387,25 @@ fn to_status(result: Result<(), tonic::Status>) -> Option<Status> {
 fn empty_action_result() -> ActionResult {
     ActionResult {
         execution_metadata: Some(ExecutedActionMetadata::default()),
+        ..Default::default()
+    }
+}
+
+/// The name the server gives the operation of an action.
+const OPERATION: &str = "operations/1";
+
+fn done_operation() -> Operation {
+    let response = ExecuteResponse {
+        result: Some(empty_action_result()),
+        ..Default::default()
+    };
+    Operation {
+        name: OPERATION.to_owned(),
+        done: true,
+        result: Some(operation::Result::Response(prost_types::Any {
+            type_url: String::new(),
+            value: response.encode_to_vec(),
+        })),
         ..Default::default()
     }
 }
@@ -502,6 +556,7 @@ impl ByteStream for FakeServer {
         &self,
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, tonic::Status> {
+        self.keep_metadata("Write", &request);
         let requests: Vec<WriteRequest> = request.into_inner().try_collect().await?;
         requests
             .iter()
@@ -567,7 +622,7 @@ impl Execution for FakeServer {
     type WaitExecutionStream = BoxStream<'static, Result<Operation, tonic::Status>>;
 
     /// Runs an action that is in the CAS under the function of the request: it is done by
-    /// the time it is asked for.
+    /// the time it is asked for, unless the server resumes execution.
     async fn execute(
         &self,
         request: Request<ExecuteRequest>,
@@ -580,26 +635,35 @@ impl Execution for FakeServer {
                 "The action is not in the CAS",
             ));
         }
-        let response = ExecuteResponse {
-            result: Some(empty_action_result()),
-            ..Default::default()
+        let operation = if self.resumes_execution {
+            Operation {
+                name: OPERATION.to_owned(),
+                ..Default::default()
+            }
+        } else {
+            done_operation()
         };
-        let done = Operation {
-            name: "operations/1".to_owned(),
-            done: true,
-            result: Some(operation::Result::Response(prost_types::Any {
-                type_url: String::new(),
-                value: response.encode_to_vec(),
-            })),
-            ..Default::default()
-        };
-        Ok(Response::new(futures::stream::iter([Ok(done)]).boxed()))
+        Ok(Response::new(
+            futures::stream::iter([Ok(operation)]).boxed(),
+        ))
     }
 
     async fn wait_execution(
         &self,
-        _request: Request<WaitExecutionRequest>,
+        request: Request<WaitExecutionRequest>,
     ) -> Result<Response<Self::WaitExecutionStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented("WaitExecution"))
+        let request = self.unary("WaitExecution", request);
+        if !self.resumes_execution {
+            return Err(tonic::Status::unimplemented("WaitExecution"));
+        }
+        if request.name != OPERATION {
+            return Err(tonic::Status::not_found(format!(
+                "No such operation: {}",
+                request.name
+            )));
+        }
+        Ok(Response::new(
+            futures::stream::iter([Ok(done_operation())]).boxed(),
+        ))
     }
 }

@@ -8999,6 +8999,7 @@ dependencies = [
  "anyhow",
  "async-compression",
  "blake3",
+ "buck2_build_info",
  "buck2_re_configuration",
  "buck2_util",
  "dupe",

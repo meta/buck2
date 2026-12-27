@@ -269,6 +269,7 @@ impl REClientBuilder {
                 interceptor: &interceptor,
                 names: &names,
                 max_decoding_message_size: opts.max_decoding_message_size,
+                use_fbcode_metadata: opts.use_fbcode_metadata,
             };
             let capabilities = server.get_capabilities(engine_address).await?;
             let servers = server
@@ -408,6 +409,7 @@ struct ServerOfCapabilities<'a> {
     interceptor: &'a InjectHeadersInterceptor,
     names: &'a BlobNames,
     max_decoding_message_size: Option<usize>,
+    use_fbcode_metadata: bool,
 }
 
 impl ServerOfCapabilities<'_> {
@@ -420,8 +422,15 @@ impl ServerOfCapabilities<'_> {
             client = client.max_decoding_message_size(max_decoding_message_size);
         }
 
+        let request = if self.use_fbcode_metadata {
+            // The metadata of the internal API carries the use case, and a client asks a
+            // server what it can do before it has one.
+            tonic::Request::new(self.names.get_capabilities())
+        } else {
+            with_oss_re_metadata(self.names.get_capabilities(), None)
+        };
         let response = client
-            .get_capabilities(self.names.get_capabilities())
+            .get_capabilities(request)
             .await
             .context("Failed to query capabilities of remote")
             .map_err(normalize_re_error)?;
@@ -2326,6 +2335,10 @@ where
     Ok(UploadResponse {})
 }
 
+fn tool_version() -> &'static str {
+    buck2_build_info::revision().unwrap_or("unstamped")
+}
+
 fn with_re_metadata<T>(
     t: T,
     metadata: &RemoteExecutionMetadata,
@@ -2349,8 +2362,6 @@ fn with_re_metadata<T>(
     // could test the OSS Bazel API in the upstream GitHub CI, but doing it this
     // way is only a little ugly, it's hidden, and it helps ensure the internal
     // Meta builds catch those issues earlier.
-
-    let mut msg = tonic::Request::new(t);
 
     if use_fbcode_metadata {
         // This is pretty ugly, but the protobuf spec that defines this is
@@ -2376,34 +2387,45 @@ fn with_re_metadata<T>(
         .encode(&mut encoded)
         .expect("Encoding into a Vec cannot not fail");
 
+        let mut msg = tonic::Request::new(t);
         msg.metadata_mut()
             .insert_bin("re-metadata-bin", MetadataValue::from_bytes(&encoded));
+        msg
     } else {
-        let mut encoded = Vec::new();
-        RequestMetadata {
-            tool_details: Some(ToolDetails {
-                tool_name: "buck2".to_owned(),
-                // TODO(#503): Pull the BuckVersion::get_unique_id() from BuckDaemon
-                tool_version: "0.1.0".to_owned(),
-            }),
-            action_id: "".to_owned(),
-            tool_invocation_id: metadata
+        with_oss_re_metadata(
+            t,
+            metadata
                 .buck_info
                 .as_ref()
-                .map_or(String::new(), |buck_info| buck_info.build_id.clone()),
-            correlated_invocations_id: "".to_owned(),
-            action_mnemonic: "".to_owned(),
-            target_id: "".to_owned(),
-            configuration_id: "".to_owned(),
-        }
-        .encode(&mut encoded)
-        .expect("Encoding into a Vec cannot not fail");
+                .map(|buck_info| buck_info.build_id.as_str()),
+        )
+    }
+}
 
-        msg.metadata_mut().insert_bin(
-            "build.bazel.remote.execution.v2.requestmetadata-bin",
-            MetadataValue::from_bytes(&encoded),
-        );
-    };
+/// `t` as a request that carries the `RequestMetadata` of the OSS API: the tool that makes
+/// the request, and the invocation it belongs to, where it has one.
+fn with_oss_re_metadata<T>(t: T, tool_invocation_id: Option<&str>) -> tonic::Request<T> {
+    let mut encoded = Vec::new();
+    RequestMetadata {
+        tool_details: Some(ToolDetails {
+            tool_name: "buck2".to_owned(),
+            tool_version: tool_version().to_owned(),
+        }),
+        action_id: "".to_owned(),
+        tool_invocation_id: tool_invocation_id.unwrap_or_default().to_owned(),
+        correlated_invocations_id: "".to_owned(),
+        action_mnemonic: "".to_owned(),
+        target_id: "".to_owned(),
+        configuration_id: "".to_owned(),
+    }
+    .encode(&mut encoded)
+    .expect("Encoding into a Vec cannot not fail");
+
+    let mut msg = tonic::Request::new(t);
+    msg.metadata_mut().insert_bin(
+        "build.bazel.remote.execution.v2.requestmetadata-bin",
+        MetadataValue::from_bytes(&encoded),
+    );
     msg
 }
 

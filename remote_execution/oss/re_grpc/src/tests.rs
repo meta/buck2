@@ -10,9 +10,15 @@
 
 //! Tests of the client against a server, over gRPC.
 
+use std::collections::BTreeSet;
 use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::process::Command;
 use std::time::Duration;
 
+use buck2_build_info::BUCK2_BUILD_INFO;
+use buck2_build_info::Buck2BuildInfo;
 use buck2_re_configuration::Buck2OssReConfiguration;
 use futures::TryStreamExt;
 use prost::Message;
@@ -22,6 +28,7 @@ use re_grpc_proto::build::bazel::remote::execution::v2::Digest;
 use re_grpc_proto::build::bazel::remote::execution::v2::ExecuteRequest as GExecuteRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::FindMissingBlobsRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::GetActionResultRequest;
+use re_grpc_proto::build::bazel::remote::execution::v2::ToolDetails;
 use re_grpc_proto::build::bazel::remote::execution::v2::UpdateActionResultRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::digest_function;
 use re_grpc_proto::google::bytestream::ReadRequest;
@@ -601,5 +608,129 @@ async fn test_a_cache_that_does_not_give_its_capabilities_is_not_waited_for() ->
         count::<BatchUpdateBlobsRequest>(&cache, "BatchUpdateBlobs"),
         1
     );
+    Ok(())
+}
+
+/// A version as a release build stamps it into the binary: the release, then the commit it
+/// was cut from.
+const RELEASE: &str = "2026-12-14-5dfdf1e344924cf034eeb3ef0352ad3ae6659022";
+
+/// Tells the child process of the test below to run the test itself. A process is stamped
+/// once, so the build that stamped a release is tried in a process of its own.
+const STAMPED_CHILD: &str = "BUCK2_RE_GRPC_TEST_STAMPED_CHILD";
+
+const STAMPED_TEST: &str = "tests::test_every_call_names_the_release_this_binary_was_built_from";
+
+/// Names the file in which the child process writes [`HELD_TO_THE_RELEASE`], once it has
+/// held calls of its own to the release. A successful exit says nothing by itself: a runner
+/// that matches no test of that name runs nothing and exits successfully.
+const STAMPED_SENTINEL: &str = "BUCK2_RE_GRPC_TEST_STAMPED_SENTINEL";
+
+/// What the child writes there, once it has made its assertions.
+const HELD_TO_THE_RELEASE: &str = "every call named the release this binary was built from";
+
+/// The tool that each call of `call` named, as the service reads it off the call. A call the
+/// server did not get, or one that named no tool, fails the test.
+fn tools_named(server: &FakeServer, call: &str) -> Vec<ToolDetails> {
+    let metadata = server.request_metadata(call);
+    assert!(!metadata.is_empty(), "No {call} call");
+    metadata
+        .into_iter()
+        .map(|metadata| {
+            let metadata =
+                metadata.unwrap_or_else(|| panic!("A {call} call carries no request metadata"));
+            metadata
+                .tool_details
+                .unwrap_or_else(|| panic!("A {call} call names no tool"))
+        })
+        .collect()
+}
+
+/// Every call that this client makes names the release the binary was built from, so that
+/// the service's record of a call tells the clients of one release from the clients of
+/// another. The calls held to it are every call the client makes: the test fails if it made
+/// one that is not in the list.
+#[tokio::test]
+async fn test_every_call_names_the_release_this_binary_was_built_from() -> anyhow::Result<()> {
+    if env::var_os(STAMPED_CHILD).is_none() {
+        let kept = tempfile::tempdir()?;
+        let sentinel = kept.path().join("held-to-the-release");
+        // ast-grep-ignore: rust/buck2-no-command-new
+        let child = Command::new(env::current_exe()?)
+            .args([STAMPED_TEST, "--exact"])
+            .env(STAMPED_CHILD, "1")
+            .env(STAMPED_SENTINEL, &sentinel)
+            .output()?;
+        assert!(
+            child.status.success(),
+            "{STAMPED_TEST} failed in its own process\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+        assert_eq!(
+            fs::read_to_string(&sentinel).unwrap_or_default(),
+            HELD_TO_THE_RELEASE,
+            "{STAMPED_TEST} made no assertion in its own process"
+        );
+        return Ok(());
+    }
+
+    BUCK2_BUILD_INFO.init(Buck2BuildInfo {
+        revision: Some(RELEASE),
+        win_internal_version: None,
+        release_timestamp: None,
+    });
+    let function = DigestFunction::Sha256;
+    // A server that leaves the action to `WaitExecution`, so that this call, which builds
+    // its metadata on its own rather than with the call that started the action, is made
+    // here too.
+    let server = FakeServer::new(&[function]).resuming_execution();
+    let client = connect(&server, [function]).await?;
+    make_every_call(&server, &client, function).await?;
+
+    let held_to_the_release = [
+        "GetCapabilities",
+        "FindMissingBlobs",
+        "BatchUpdateBlobs",
+        "BatchReadBlobs",
+        "Write",
+        "Read",
+        "GetActionResult",
+        "UpdateActionResult",
+        "Execute",
+        "WaitExecution",
+    ];
+    for call in held_to_the_release {
+        for tool in tools_named(&server, call) {
+            assert_eq!(tool.tool_name, "buck2", "{call}");
+            assert_eq!(tool.tool_version, RELEASE, "{call}");
+        }
+    }
+    let made: BTreeSet<&str> = server.calls().into_iter().collect();
+    assert_eq!(
+        made,
+        BTreeSet::from(held_to_the_release),
+        "a call was made that nothing holds to the release"
+    );
+    fs::write(env::var(STAMPED_SENTINEL)?, HELD_TO_THE_RELEASE)?;
+    Ok(())
+}
+
+/// A build that stamped no revision sends `unstamped` on the wire: the record of its calls
+/// says that it names no release, and never a version that every build would share. Nothing
+/// stamps this process, which is such a build.
+#[tokio::test]
+async fn test_a_build_that_stamped_no_revision_sends_unstamped() -> anyhow::Result<()> {
+    let function = DigestFunction::Sha256;
+    let server = FakeServer::new(&[function]);
+    let client = connect(&server, [function]).await?;
+    missing(&client, &[&digest_of(function, b"blob")]).await?;
+
+    for call in ["GetCapabilities", "FindMissingBlobs"] {
+        for tool in tools_named(&server, call) {
+            assert_eq!(tool.tool_name, "buck2", "{call}");
+            assert_eq!(tool.tool_version, "unstamped", "{call}");
+        }
+    }
     Ok(())
 }

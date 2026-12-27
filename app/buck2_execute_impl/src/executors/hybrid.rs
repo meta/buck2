@@ -200,7 +200,9 @@ where
             manager.inner.liveliness_observer.dupe(),
             manager.inner.waiting_data.clone(),
         )
-        .with_intend_to_fallback_on_failure(fallback_on_failure)
+        .with_intend_to_fallback_on_failure(
+            fallback_on_failure && !executor_preference.requires_remote(),
+        )
         .with_pending_local_fallback(has_pending_local_fallback);
         let was_result_delayed = remote_manager.inner.was_result_delayed.dupe();
         let remote_result = self.remote_exec_cmd(command, remote_manager, cancellations);

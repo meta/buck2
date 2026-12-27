@@ -20,7 +20,16 @@ from typing import Any, IO, NamedTuple, Optional
 
 
 IS_WINDOWS: bool = os.name == "nt"
-TOOL_CWD: str = os.path.join(os.getcwd(), "")
+
+
+def normalize_path(path: str) -> str:
+    """On Windows, resolve 8.3 short names to long names."""
+    if IS_WINDOWS:
+        return os.path.realpath(path)
+    return path
+
+
+TOOL_CWD: str = normalize_path(os.path.join(os.getcwd(), ""))
 
 # Sentinel used to mark OUT_DIR-relative paths emitted by buildscripts.
 # We later replace this sentinel with the actual content-addressed path, once that is known.
@@ -265,14 +274,15 @@ def main() -> None:  # noqa: C901
     cargo_rustc_link_search_pattern = re.compile(
         "^cargo::?rustc-link-search=([a-z]+=)?(.+)"
     )
-    out_dir_abs = env["OUT_DIR"]
+    out_dir_abs = normalize_path(env["OUT_DIR"])
 
     # Rewrite a path inside OUT_DIR to OUT_DIR_SENTINEL; None if it is elsewhere.
     def reanchor_out_dir(path: str) -> Optional[str]:
-        if path == out_dir_abs:
+        path_norm = normalize_path(path)
+        if path_norm == out_dir_abs:
             return OUT_DIR_SENTINEL
-        if path.startswith(out_dir_abs + os.sep):
-            return OUT_DIR_SENTINEL + path[len(out_dir_abs) :]
+        if path_norm.startswith(out_dir_abs + os.sep):
+            return OUT_DIR_SENTINEL + path_norm[len(out_dir_abs) :]
         return None
 
     flags = ""
@@ -300,11 +310,13 @@ def main() -> None:  # noqa: C901
             reanchored = reanchor_out_dir(value)
             if reanchored is not None:
                 flags += f"--env-set={key}={reanchored}\n"
-            elif value.startswith(TOOL_CWD):
-                relative_path = value[len(TOOL_CWD) :]
-                flags += f"--env-set={key}=$(abspath {relative_path})\n"
             else:
-                flags += f"--env-set={key}={value}\n"
+                value_norm = normalize_path(value)
+                if value_norm.startswith(TOOL_CWD):
+                    relative_path = value_norm[len(TOOL_CWD) :]
+                    flags += f"--env-set={key}=$(abspath {relative_path})\n"
+                else:
+                    flags += f"--env-set={key}={value}\n"
             continue
         cargo_rustc_link_lib_match = cargo_rustc_link_lib_pattern.match(directive)
         if args.rustc_link_lib and cargo_rustc_link_lib_match:
@@ -318,12 +330,12 @@ def main() -> None:  # noqa: C901
             reanchored = reanchor_out_dir(path)
             if reanchored is not None:
                 flags += f"-L{kind}{reanchored}\n"
-            elif path.startswith(TOOL_CWD):
-                relative_path = path[len(TOOL_CWD) :]
-                flags += f"-L{kind}$(abspath {relative_path})\n"
             else:
-                # Disregard link search not located within the build script's out dir.
-                pass
+                path_norm = normalize_path(path)
+                if path_norm.startswith(TOOL_CWD):
+                    relative_path = path_norm[len(TOOL_CWD) :]
+                    flags += f"-L{kind}$(abspath {relative_path})\n"
+                # else: disregard link search not in OUT_DIR or TOOL_CWD
             continue
         print(line, end="\n")
     args.outfile.write(flags)

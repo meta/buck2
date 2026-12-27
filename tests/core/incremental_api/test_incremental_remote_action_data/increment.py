@@ -22,6 +22,11 @@ def parse_args():
         action="store_true",
     )
     parser.add_argument(
+        "--fail",
+        action="store_true",
+        help="exit with status 1 after writing the output",
+    )
+    parser.add_argument(
         "--out",
         type=str,
         required=True,
@@ -88,6 +93,9 @@ def main() -> None:
 
     with open(file_path, "w") as f:
         f.write(f"{content}")
+
+    if args.fail:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,9 @@
 def _china_impl(ctx) -> list[Provider]:
     out = ctx.actions.declare_output("out", has_content_based_path = False)
     ctx.actions.run(
-        cmd_args(["fbpython", ctx.attrs.increment] + (["--dir"] if ctx.attrs.dir else []) + ["--out", out.as_output()]),
+        cmd_args(
+            ["fbpython", ctx.attrs.increment] + (["--dir"] if ctx.attrs.dir else []) + (["--fail"] if ctx.attrs.fail else []) + ["--out", out.as_output()]
+        ),
         category = "increment",
         no_outputs_cleanup = True,
         incremental_remote_outputs = True,
@@ -25,6 +27,7 @@ china = rule(
     impl = _china_impl,
     attrs = {
         "dir": attrs.bool(default = False),
+        "fail": attrs.bool(default = False),
         "increment": attrs.source(),
         "invalidate": attrs.string(),
     },

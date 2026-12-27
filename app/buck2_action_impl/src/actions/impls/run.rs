@@ -1303,6 +1303,10 @@ impl RunAction {
         let mut outputs = Vec::new();
         for output in &self.outputs {
             let Some(recorded) = recorded.get(output.get_path().path()) else {
+                tracing::debug!(
+                    missing_output = %output.get_path(),
+                    "Starting incremental remote run clean, since its record lacks an output"
+                );
                 return Ok(Vec::new());
             };
             // No content-based path here: `incremental_remote_outputs` rejects them at analysis.

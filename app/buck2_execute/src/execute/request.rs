@@ -290,6 +290,10 @@ impl CommandExecutionPaths {
         Self::new(inputs, outputs, fs, digest_config, interner)
     }
 
+    pub fn inputs(&self) -> &[CommandExecutionInput] {
+        &self.inputs
+    }
+
     pub fn input_directory(&self) -> &ActionImmutableDirectory {
         &self.input_directory
     }

@@ -2783,6 +2783,7 @@ class InlineBodyKeepability(
                   true ||
                   isOptInMarker(element) ||
                   isOptInArgumentMarker(element) ||
+                  isTypedefAnnotation(element) ||
                   (composableBodies &&
                       annotationFqn(element) == COMPOSABLE &&
                       (isComposable(function) || hasComposableLambda(function))) ||
@@ -2861,6 +2862,27 @@ class InlineBodyKeepability(
       if (classId.asSingleFqName().asString() in pluginTriggerAnnotations) return false
       val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId) ?: return false
       return REQUIRES_OPT_IN in symbol.resolvedAnnotationClassIds
+    }
+
+    // An Android Lint typedef annotation (`@IntDef`, `@LongDef`, `@StringDef`) only validates
+    // constant arguments in Android Lint; no compiler plugin rewrites the code it annotates.
+    // A stub of a dependency's typedef carries no meta-annotation, so it stays rejected.
+    // Plugin triggers, banned compiler-plugin packages, and annotations carrying compiler-plugin
+    // or compile-time-reader meta-annotations stay rejected.
+    private fun isTypedefAnnotation(element: FirAnnotation): Boolean {
+      val classId = element.annotationTypeRef.coneTypeOrNull?.classId ?: return false
+      val fqName = classId.asSingleFqName().asString()
+      if (
+          fqName in pluginTriggerAnnotations ||
+              isComposeAnnotation(element) ||
+              TYPEDEF_BANNED_ANNOTATION_PACKAGES.any { fqName == it || fqName.startsWith("$it.") }
+      ) {
+        return false
+      }
+      val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId) ?: return false
+      val metaAnnotations = symbol.resolvedAnnotationClassIds
+      if (metaAnnotations.any { it in TYPEDEF_BANNED_META_ANNOTATIONS }) return false
+      return metaAnnotations.any { it in ANDROID_TYPEDEF_META_ANNOTATIONS }
     }
 
     // A marker's stub carries no `@RequiresOptIn`; the compilation's `-opt-in` naming it says the
@@ -3088,6 +3110,21 @@ class InlineBodyKeepability(
   companion object {
     val SYNTHETIC_PACKAGE = FqName("_synthetic")
     private val REQUIRES_OPT_IN = ClassId.topLevel(FqName("kotlin.RequiresOptIn"))
+    private val ANDROID_TYPEDEF_META_ANNOTATIONS = setOf(
+        ClassId.topLevel(FqName("androidx.annotation.IntDef")),
+        ClassId.topLevel(FqName("androidx.annotation.LongDef")),
+        ClassId.topLevel(FqName("androidx.annotation.StringDef")),
+    )
+    private val TYPEDEF_BANNED_ANNOTATION_PACKAGES = setOf(
+        "androidx.compose",
+        "kotlinx.serialization",
+        "kotlinx.parcelize",
+    )
+    private val TYPEDEF_BANNED_META_ANNOTATIONS = setOf(
+        ClassId.topLevel(FqName("androidx.compose.runtime.StableMarker")),
+        ClassId.topLevel(FqName("kotlinx.serialization.MetaSerializable")),
+        ClassId.topLevel(FqName("com.facebook.kosabi.CompileTimeRead")),
+    )
     val ENUM_ENTRIES_FUNCTION = FqName("kotlin.enums.enumEntries")
 
     // The built-in members that the JVM backend maps to differently named Java members, by name,

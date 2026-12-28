@@ -23,8 +23,12 @@ IS_WINDOWS: bool = os.name == "nt"
 
 
 def normalize_path(path: str) -> str:
-    """On Windows, resolve 8.3 short names to long names."""
-    if IS_WINDOWS:
+    """On Windows, resolve 8.3 short names in an absolute path to long names.
+
+    Any other value is returned as is: `realpath` would resolve a
+    `cargo:rustc-env` value such as `x86_64` against the current directory.
+    """
+    if IS_WINDOWS and os.path.isabs(path):
         return os.path.realpath(path)
     return path
 

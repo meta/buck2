@@ -7,6 +7,7 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+import contextlib
 import io
 import os
 import pathlib
@@ -84,6 +85,49 @@ class BuildscriptRunTest(unittest.TestCase):
             ),
             ["--env-set=TRAIL=v", "--cfg=feature_x", "--cfg=y"],
         )
+
+    def as_on_windows(self) -> contextlib.ExitStack:
+        """Path handling as on Windows, where `TOOL_CWD` is the resolved cwd."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch("buildscript_run.IS_WINDOWS", True))
+        stack.enter_context(
+            mock.patch(
+                "buildscript_run.TOOL_CWD",
+                os.path.join(os.path.realpath(os.getcwd()), ""),
+            )
+        )
+        return stack
+
+    def test_an_env_value_that_is_not_a_path_is_kept_on_windows(self) -> None:
+        # The standard library's build script sets `STD_ENV_ARCH`, which
+        # becomes `std::env::consts::ARCH`. A word must not be resolved
+        # against the current directory into a path.
+        with self.as_on_windows():
+            self.assertEqual(
+                self.rustc_flags_for(
+                    [
+                        "cargo:rustc-env=STD_ENV_ARCH=x86_64",
+                        "cargo:rustc-env=VERSION=1.2.3",
+                    ]
+                ),
+                ["--env-set=STD_ENV_ARCH=x86_64", "--env-set=VERSION=1.2.3"],
+            )
+
+    def test_an_absolute_env_path_in_the_tool_cwd_is_made_relative_on_windows(
+        self,
+    ) -> None:
+        generated = os.path.join(
+            os.path.realpath(os.getcwd()), "generated", "bindings.rs"
+        )
+        with self.as_on_windows():
+            self.assertEqual(
+                self.rustc_flags_for([f"cargo:rustc-env=BINDINGS={generated}"]),
+                [
+                    "--env-set=BINDINGS=$(abspath "
+                    + os.path.join("generated", "bindings.rs")
+                    + ")"
+                ],
+            )
 
     def test_output_that_is_not_utf8(self) -> None:
         # cc-rs forwards the C compiler's output byte for byte as `cargo:warning=`

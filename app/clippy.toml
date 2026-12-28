@@ -60,3 +60,8 @@ disallowed-types = [
     { path = "starlark_map::small_map::SmallMap", reason = "Starlark's dict storage; in buck2 use `buck2_hash::BuckMutInsertionMap`, the same map with an ordered `==`" },
     { path = "starlark_map::small_set::SmallSet", reason = "Starlark's set storage; in buck2 use `buck2_hash::BuckMutInsertionSet`" },
 ]
+
+# Tests may print diagnostics directly. Production crates that opt into
+# `clippy::print_stdout` and `clippy::print_stderr` in their PACKAGE files
+# must handle stdio errors instead, since the standard macros panic.
+allow-print-in-tests = true

@@ -23,6 +23,8 @@ mod cycle_readiness;
 #[cfg(all(fbcode_build, not(miri)))]
 mod listed_arcs;
 
+use std::io;
+use std::io::Write;
 use std::sync::Arc;
 
 use allocative::Allocative;
@@ -5991,7 +5993,8 @@ struct BenchResult {
 
 impl BenchResult {
     fn print(&self) {
-        eprintln!(
+        let _ignored = writeln!(
+            io::stderr().lock(),
             "  {:<30} n={:<6} ser={:>8}µs ({:>6}µs/v)  deser={:>8}µs ({:>6}µs/v)  bytes={:>8} ({:>4}B/v)",
             self.label,
             self.count,

@@ -11,13 +11,14 @@
 use std::env;
 use std::ffi::OsString;
 use std::io;
+use std::io::Write;
 use std::path::Path;
 #[cfg(not(buck_build))]
 use std::path::PathBuf;
 
-fn get_env(key: &str) -> Option<OsString> {
-    println!("cargo:rerun-if-env-changed={key}");
-    env::var_os(key)
+fn get_env(key: &str) -> io::Result<Option<OsString>> {
+    writeln!(io::stdout().lock(), "cargo:rerun-if-env-changed={key}")?;
+    Ok(env::var_os(key))
 }
 
 #[cfg(not(buck_build))]
@@ -142,15 +143,19 @@ impl Builder {
 
         // Buck likes to set $OUT in a genrule, while Cargo likes to set $OUT_DIR.
         // If we have $OUT set only, move it into the config
-        if get_env("OUT_DIR").is_none() {
-            if let Some(out) = get_env("OUT") {
+        if get_env("OUT_DIR")?.is_none() {
+            if let Some(out) = get_env("OUT")? {
                 tonic = tonic.out_dir(out);
             }
         }
 
         // Tell Cargo that if the given file changes, to rerun this build script.
         for proto_file in protos {
-            println!("cargo:rerun-if-changed={}", proto_file.as_ref().display());
+            writeln!(
+                io::stdout().lock(),
+                "cargo:rerun-if-changed={}",
+                proto_file.as_ref().display()
+            )?;
         }
 
         tonic.compile_protos(protos, includes)

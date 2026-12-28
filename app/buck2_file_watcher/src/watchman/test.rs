@@ -11,6 +11,8 @@
 use std::assert_matches;
 use std::fs;
 use std::fs::File;
+use std::io;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -133,20 +135,39 @@ impl Drop for WatchmanInstance {
 
         // If we get here, something went wrong and we didn't stop Watchman properly. Log debug
         // info.
-        eprintln!("WatchmanInstance did not exit cleanly!");
+        let _ignored = writeln!(
+            io::stderr().lock(),
+            "WatchmanInstance did not exit cleanly!"
+        );
         let log = std::fs::read_to_string(&self.log).with_buck_error_context(|| {
             format!("Failed to read log file at {}", self.log.display())
         });
         match log {
-            Ok(log) => eprintln!("Watchman logs follow\n{log}"),
-            Err(e) => eprintln!("Failed to read logs: {e:#}"),
+            Ok(log) => {
+                let _ignored = writeln!(io::stderr().lock(), "Watchman logs follow\n{log}");
+            }
+            Err(e) => {
+                let _ignored = writeln!(io::stderr().lock(), "Failed to read logs: {e:#}");
+            }
         };
 
         // Try to see if Watchman had exited or not.
         match child.try_wait() {
-            Ok(Some(status)) => eprintln!("Watchman had exited with status {status:?}"),
-            Ok(None) => eprintln!("Watchan is still running"),
-            Err(e) => eprintln!("Failed to access Watchman status: {e:#}"),
+            Ok(Some(status)) => {
+                let _ignored = writeln!(
+                    io::stderr().lock(),
+                    "Watchman had exited with status {status:?}"
+                );
+            }
+            Ok(None) => {
+                let _ignored = writeln!(io::stderr().lock(), "Watchan is still running");
+            }
+            Err(e) => {
+                let _ignored = writeln!(
+                    io::stderr().lock(),
+                    "Failed to access Watchman status: {e:#}"
+                );
+            }
         }
     }
 }

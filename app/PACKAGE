@@ -10,3 +10,15 @@ set_cfg_modifiers(
 
 # The app crates get the stricter `app/clippy.toml`; the file says why it is separate.
 rust_package_local.set_clippy_configuration("//buck2/app:clippy_config", overwrite = True)
+
+# Rust's standard print macros panic when stdout or stderr cannot be written.
+# Production app code must use an explicit write and decide whether to return
+# or drop the error; `allow-print-in-tests` keeps test diagnostics usable.
+rust_package_local.set_rustc_flags(
+    (read_parent_package_value("rust.rustc_flags") or [])
+    + [
+        "-Dclippy::print_stdout",
+        "-Dclippy::print_stderr",
+    ],
+    overwrite = True,
+)

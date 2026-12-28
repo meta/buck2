@@ -1,0 +1,14 @@
+load("@fbsource//tools/build_defs:rust_package_local.bzl", "rust_package_local")
+
+# This library is linked into Buck2. Rust's standard print macros panic when
+# stdout or stderr cannot be written, so production code must use an explicit
+# write and decide whether to return or drop the error. The root Clippy
+# configuration allows direct printing in tests.
+rust_package_local.set_rustc_flags(
+    (read_parent_package_value("rust.rustc_flags") or [])
+    + [
+        "-Dclippy::print_stdout",
+        "-Dclippy::print_stderr",
+    ],
+    overwrite = True,
+)

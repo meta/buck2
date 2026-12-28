@@ -76,7 +76,7 @@ class PathMatcher:
         return not self.omit(path)
 
 
-class DebugWipeFinder(PathFinder):
+class DebugWipeFinder:
     """
     PEP 302 finder that uses a DebugWipeLoader for all files which do not need
     coverage
@@ -86,7 +86,7 @@ class DebugWipeFinder(PathFinder):
         self.matcher = matcher
 
     def find_spec(self, fullname, path=None, target=None):
-        spec = super().find_spec(fullname, path=path, target=target)
+        spec = PathFinder.find_spec(fullname, path=path, target=target)
         if spec is None or spec.origin is None:
             return None
         if not spec.origin.endswith(".py"):

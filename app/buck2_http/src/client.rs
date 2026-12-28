@@ -1183,8 +1183,6 @@ mod tests {
 // TODO(skarlage, T160529958): Debug why these tests fail on CircleCI
 #[cfg(all(test, fbcode_build))]
 mod proxy_tests {
-    use std::io;
-    use std::io::Write;
     use std::net::ToSocketAddrs;
     use std::time::Duration;
 
@@ -1229,7 +1227,7 @@ mod proxy_tests {
             let proxy_server_addr = listener.local_addr()?;
 
             let handle: JoinHandle<()> = tokio::task::spawn(async move {
-                let _ignored = writeln!(io::stdout().lock(), "started proxy server");
+                println!("started proxy server");
                 loop {
                     let (stream, _) = listener.accept().await.expect("Couldn't accept connection");
                     let io = TokioIo::new(stream);
@@ -1248,8 +1246,7 @@ mod proxy_tests {
                                 http::header::VIA,
                                 http::HeaderValue::from_static("testing-proxy-server"),
                             );
-                            let _ignored =
-                                writeln!(io::stdout().lock(), "Proxying request: {req:?}");
+                            println!("Proxying request: {req:?}");
                             client.request(req).await
                         });
 

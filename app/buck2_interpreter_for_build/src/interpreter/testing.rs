@@ -8,8 +8,6 @@
  * above-listed licenses.
  */
 
-use std::io;
-use std::io::Write;
 use std::sync::Arc;
 
 use allocative::Allocative;
@@ -140,17 +138,13 @@ pub fn cells(extra_root_config: Option<&str>) -> buck2_error::Result<CellsData> 
 pub fn expect_error<T>(result: buck2_error::Result<T>, content: &str, expected: &str) {
     match result {
         Ok(_) => {
-            let _ignored = writeln!(
-                io::stderr().lock(),
-                "Expected starlark failure, got success.\nCode contents:\n{content}"
-            );
+            eprintln!("Expected starlark failure, got success.\nCode contents:\n{content}");
             panic!();
         }
         Err(e) => {
             let returned = format!("{e:?}");
             if !returned.contains(expected) {
-                let _ignored = writeln!(
-                    io::stderr().lock(),
+                eprintln!(
                     "Could not find expected error string.\nExpected:\n{expected}\n\nError:\n{returned}\n\nCode contents:\n{content}"
                 );
                 panic!();

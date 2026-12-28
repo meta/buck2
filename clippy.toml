@@ -41,8 +41,3 @@ disallowed-methods = [
     { path = "std::time::Duration::mul_f64", reason = "panics on negative/NaN/overflowing values; use `Duration::try_from_secs_f64`" },
     { path = "std::time::Duration::div_f64", reason = "panics on negative/NaN/overflowing values; use `Duration::try_from_secs_f64`" },
 ]
-
-# Tests may print diagnostics directly. Production crates that opt into
-# `clippy::print_stdout` and `clippy::print_stderr` in their PACKAGE files
-# must handle stdio errors instead, since the standard macros panic.
-allow-print-in-tests = true

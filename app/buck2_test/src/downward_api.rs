@@ -8,6 +8,9 @@
  * above-listed licenses.
  */
 
+use std::io;
+use std::io::Write;
+
 use async_trait::async_trait;
 use buck2_downward_api::DownwardApi;
 use buck2_hash::BuckMutMap;
@@ -19,7 +22,7 @@ pub struct BuckTestDownwardApi;
 impl DownwardApi for BuckTestDownwardApi {
     async fn console(&self, _level: Level, msg: String) -> buck2_error::Result<()> {
         // TODO(brasselsprouts): use the level and hook it up with our superconsole
-        eprintln!("{}", msg);
+        writeln!(io::stderr().lock(), "{}", msg)?;
         Ok(())
     }
 

@@ -265,7 +265,7 @@ impl DaemonShutdown {
         // The daemon's stderr is `buckd.stderr`, which the client tails into the console and the
         // invocation record and `rage` collects: it is where a daemon's last words are looked
         // for, so the reason goes there directly.
-        eprintln!("triggered shutdown: {}", reason.reason);
+        let _ignored = writeln!(io::stderr().lock(), "triggered shutdown: {}", reason.reason);
         crate::active_commands::broadcast_shutdown(&reason);
 
         let timeout = timeout.unwrap_or(DEFAULT_KILL_TIMEOUT);
@@ -1103,14 +1103,20 @@ impl BuckdServer {
                 .await
                 .is_err()
         {
-            eprintln!("timed out reporting the daemon's shutdown");
+            let _ignored = writeln!(
+                io::stderr().lock(),
+                "timed out reporting the daemon's shutdown"
+            );
         }
         end_logs(shutdown_deadline).await;
         if timeout_at(shutdown_deadline, daemon_state.data().wait_for_dice_idle())
             .await
             .is_err()
         {
-            eprintln!("timed out waiting for DICE tasks to finish during shutdown");
+            let _ignored = writeln!(
+                io::stderr().lock(),
+                "timed out waiting for DICE tasks to finish during shutdown"
+            );
         }
 
         server_result?;
@@ -3167,7 +3173,7 @@ fn spawn_shutdown_watchdog(in_process: bool, deadline: tokio::time::Instant) {
 
         // Clients read `buckd.stderr` to explain why the daemon went away, so make sure the
         // reason is on disk before we go.
-        eprintln!("Shutdown deadline exceeded, exiting");
+        let _ignored = writeln!(io::stderr().lock(), "Shutdown deadline exceeded, exiting");
         let _ignored = io::stderr().flush();
         buck2_util::pgo::flush_pgo_profile();
 
@@ -3197,7 +3203,7 @@ async fn inactivity_timeout(
     };
 
     let reason = format!("inactivity timeout elapsed ({duration:?})");
-    eprintln!("{reason}, shutting down server");
+    let _ignored = writeln!(io::stderr().lock(), "{reason}, shutting down server");
     Some(buck2_data::DaemonShutdown {
         reason,
         callers: Vec::new(),

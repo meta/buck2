@@ -16,6 +16,8 @@
  */
 
 use std::fmt;
+use std::io;
+use std::io::Write;
 
 use itertools::Itertools;
 use starlark_derive::starlark_module;
@@ -126,7 +128,7 @@ pub(crate) struct StderrPrintHandler;
 
 impl PrintHandler for StderrPrintHandler {
     fn println(&self, text: &str) -> crate::Result<()> {
-        eprintln!("{text}");
+        writeln!(io::stderr().lock(), "{text}").map_err(anyhow::Error::from)?;
         Ok(())
     }
 }

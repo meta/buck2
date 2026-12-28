@@ -2287,7 +2287,10 @@ impl BuckSubcommand for ChromeTraceCommand {
 
             let manifold_filename =
                 format!("flat/{trace_id}_{username}_{timestamp}.chrome_trace.gz");
-            println!("Uploading {manifold_filename}...");
+            buck2_client_ctx::println!(
+                "Uploading {manifold_filename}...",
+                manifold_filename = manifold_filename
+            )?;
             let client = buck2_common::manifold::ManifoldClient::new().await?;
             let explorer_url = client
                 .upload_file(
@@ -2304,14 +2307,14 @@ impl BuckSubcommand for ChromeTraceCommand {
                 format!("{ESCURL}{url}{ESCSEP}{text}{ESCURL}{ESCSEP}")
             }
             let download_url = bucket.intern_url(manifold_filename.as_str());
-            println!(
+            buck2_client_ctx::println!(
                 "Uploaded generated trace: {}",
                 ansi_url(&explorer_url, &explorer_url)
-            );
-            println!(
+            )?;
+            buck2_client_ctx::println!(
                 "Direct download: {}",
                 ansi_url(&download_url, &download_url)
-            );
+            )?;
 
             const PERFETTO_URL: &str = "https://www.internalfb.com/intern/perfetto/open_trace/";
             let mut query_string = form_urlencoded::Serializer::new(String::new());
@@ -2319,7 +2322,7 @@ impl BuckSubcommand for ChromeTraceCommand {
             let query_string = query_string.finish();
             let perfetto_url = format!("{PERFETTO_URL}?{query_string}");
 
-            println!("Perfetto: {}", ansi_url(&perfetto_url, &perfetto_url));
+            buck2_client_ctx::println!("Perfetto: {}", ansi_url(&perfetto_url, &perfetto_url))?;
         }
 
         ExitResult::success()

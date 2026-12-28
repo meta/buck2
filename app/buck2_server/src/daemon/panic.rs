@@ -13,6 +13,8 @@
 //! This module sets up a panic hook to send the panic message to open CLIs.
 
 use std::env::temp_dir;
+use std::io;
+use std::io::Write;
 use std::panic;
 use std::panic::PanicHookInfo;
 use std::path::Path;
@@ -93,14 +95,22 @@ fn maybe_dice_dump(
         .is_some_and(|loc| loc.file().split(&['/', '\\']).any(|x| x == "dice"));
     if is_dice_panic {
         let dice_dump_folder = get_panic_dump_dir().join(format!("dice-dump-{panic_id}"));
-        eprintln!(
+        // The dump can wait on the panicking thread itself. If stderr is already failing,
+        // let the original panic finish instead of risking that wait with no way to say so.
+        if writeln!(
+            io::stderr().lock(),
             "Buck2 panicked and DICE may be responsible. Please be patient as we try to dump DICE graph to `{dice_dump_folder:?}` and create an archive file"
-        );
+        )
+        .is_err()
+        {
+            return;
+        }
         if let Err(e) = daemon_state.dice_dump(&dice_dump_folder, DiceDumpFormat::Tsv) {
-            eprintln!("Failed to dump DICE graph: {e:#}");
+            let _ignored = writeln!(io::stderr().lock(), "Failed to dump DICE graph: {e:#}");
         } else {
             if let Err(e) = tar_dice_dump(&dice_dump_folder) {
-                eprintln!(
+                let _ignored = writeln!(
+                    io::stderr().lock(),
                     "Failed to create an archive file of DICE dump. You can try manually creating it using `tar -zcf {}.tar.gz {}`. Error: {:#}",
                     dice_dump_folder.display(),
                     dice_dump_folder.display(),
@@ -116,7 +126,8 @@ fn maybe_dice_dump(
             } else {
                 "".to_owned()
             };
-            eprintln!(
+            let _ignored = writeln!(
+                io::stderr().lock(),
                 "DICE graph dumped to `{dice_dump_folder:?}`. {maybe_report_msg}DICE dumps can take up a lot of disk space, you should delete the dump after reporting."
             );
         }

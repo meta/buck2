@@ -11,6 +11,8 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Debug;
+use std::io;
+use std::io::Write;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -311,7 +313,11 @@ async fn get_template_info_provider_artifacts(
 
     match providers.await? {
         MaybeCompatible::Incompatible(reason) => {
-            eprintln!("{}", reason.skipping_message(configured_label));
+            let _ignored = writeln!(
+                io::stderr().lock(),
+                "{}",
+                reason.skipping_message(configured_label)
+            );
         }
         MaybeCompatible::Compatible(providers) => {
             let providers_collection = providers.provider_collection();

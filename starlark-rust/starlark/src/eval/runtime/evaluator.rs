@@ -16,6 +16,8 @@
  */
 
 use std::collections::HashSet;
+use std::io;
+use std::io::Write;
 use std::mem;
 use std::mem::MaybeUninit;
 
@@ -817,7 +819,8 @@ impl<'v, 'a, 'e: 'a> Evaluator<'v, 'a, 'e> {
     pub unsafe fn garbage_collect(&mut self) {
         unsafe {
             if self.verbose_gc {
-                eprintln!(
+                let _ignored = writeln!(
+                    io::stderr().lock(),
                     "Starlark: allocated bytes: {}, starting GC...",
                     self.heap().allocated_bytes()
                 );
@@ -857,7 +860,8 @@ impl<'v, 'a, 'e: 'a> Evaluator<'v, 'a, 'e> {
             self.time_flame_profile.record_call_exit();
 
             if self.verbose_gc {
-                eprintln!(
+                let _ignored = writeln!(
+                    io::stderr().lock(),
                     "Starlark: GC complete. Allocated bytes: {}.",
                     self.heap().allocated_bytes()
                 );

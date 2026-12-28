@@ -16,6 +16,8 @@
  */
 
 use std::fmt;
+use std::io;
+use std::io::Write;
 use std::mem;
 
 use crate::call_stack::CallStack;
@@ -167,9 +169,9 @@ impl Error {
         if self.has_diagnostic() {
             let mut stderr = String::new();
             diagnostic_display(&self.0, true, &mut stderr, true).unwrap();
-            eprint!("{stderr}");
+            let _ignored = write!(io::stderr().lock(), "{stderr}");
         } else {
-            eprintln!("{self:#}")
+            let _ignored = writeln!(io::stderr().lock(), "{self:#}");
         }
     }
 

@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+use std::io;
+use std::io::Write;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 
@@ -38,7 +40,7 @@ static BREAKPOINT_MUTEX: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(St
 pub(crate) trait BreakpointConsole {
     /// Return `None` on EOF.
     fn read_line(&mut self) -> anyhow::Result<Option<String>>;
-    fn println(&mut self, line: &str);
+    fn println(&mut self, line: &str) -> anyhow::Result<()>;
 }
 
 /// Breakpoint handler implemented with `rustyline`.
@@ -51,8 +53,9 @@ impl BreakpointConsole for RealBreakpointConsole {
         self.read_line.read_line("$> ")
     }
 
-    fn println(&mut self, line: &str) {
-        eprintln!("{line}");
+    fn println(&mut self, line: &str) -> anyhow::Result<()> {
+        writeln!(io::stderr().lock(), "{line}")?;
+        Ok(())
     }
 }
 
@@ -83,7 +86,7 @@ enum Next {
 
 fn cmd_help(_eval: &mut Evaluator, rl: &mut dyn BreakpointConsole) -> anyhow::Result<Next> {
     for (name, msg, _) in COMMANDS {
-        rl.println(&format!("* :{}, {}", name[0], msg))
+        rl.println(&format!("* :{}, {}", name[0], msg))?;
     }
     Ok(Next::Again)
 }
@@ -98,14 +101,14 @@ fn cmd_variables(eval: &mut Evaluator, rl: &mut dyn BreakpointConsole) -> anyhow
     }
 
     for (name, value) in eval.local_variables() {
-        rl.println(&format!("* {} = {}", name, truncate(value.to_string(), 80)))
+        rl.println(&format!("* {} = {}", name, truncate(value.to_string(), 80)))?;
     }
     Ok(Next::Again)
 }
 
 fn cmd_stack(eval: &mut Evaluator, rl: &mut dyn BreakpointConsole) -> anyhow::Result<Next> {
     for line in eval.call_stack().to_string().lines() {
-        rl.println(line)
+        rl.println(line)?;
     }
     Ok(Next::Again)
 }
@@ -133,14 +136,16 @@ const COMMANDS: &[(
 fn pick_command(
     x: &str,
     rl: &mut dyn BreakpointConsole,
-) -> Option<fn(eval: &mut Evaluator, &mut dyn BreakpointConsole) -> anyhow::Result<Next>> {
+) -> anyhow::Result<
+    Option<fn(eval: &mut Evaluator, &mut dyn BreakpointConsole) -> anyhow::Result<Next>>,
+> {
     // If we can find a command that matches perfectly, do that
     // Otherwise return the longest match, but if they are multiple, show a warning
     let mut poss = Vec::new();
     for (names, _, cmd) in COMMANDS {
         for n in *names {
             if *n == x {
-                return Some(*cmd);
+                return Ok(Some(*cmd));
             }
             if n.starts_with(x) {
                 poss.push((n, cmd));
@@ -149,14 +154,14 @@ fn pick_command(
         }
     }
     match poss.as_slice() {
-        [] => rl.println("Unrecognised command, type :help for all commands"),
-        [x] => return Some(*x.1),
+        [] => rl.println("Unrecognised command, type :help for all commands")?,
+        [x] => return Ok(Some(*x.1)),
         xs => rl.println(&format!(
             "Ambiguous command, could have been any of: {}",
             xs.iter().map(|x| x.0).join(" ")
-        )),
+        ))?,
     }
-    None
+    Ok(None)
 }
 
 fn breakpoint_loop(
@@ -168,7 +173,7 @@ fn breakpoint_loop(
         match readline {
             Some(line) => {
                 if let Some(line) = line.strip_prefix(':') {
-                    if let Some(cmd) = pick_command(line.trim_end(), &mut *rl) {
+                    if let Some(cmd) = pick_command(line.trim_end(), &mut *rl)? {
                         match cmd(eval, &mut *rl)? {
                             Next::Again => {}
                             Next::Resume => return Ok(State::Allow),
@@ -182,11 +187,11 @@ fn breakpoint_loop(
                     let res = ast.and_then(|ast| eval.eval_statements(ast));
                     match res {
                         Err(e) => {
-                            rl.println(&format!("{e:#}"));
+                            rl.println(&format!("{e:#}"))?;
                         }
                         Ok(v) => {
                             if !v.is_none() {
-                                rl.println(&v.to_string())
+                                rl.println(&v.to_string())?;
                             }
                         }
                     }
@@ -216,7 +221,7 @@ pub fn global(builder: &mut GlobalsBuilder) {
                     Some(rl) => rl()?,
                     None => return Err(BreakpointError::NoHandler.into()),
                 };
-                rl.println(BREAKPOINT_HIT_MESSAGE);
+                rl.println(BREAKPOINT_HIT_MESSAGE)?;
                 *guard = breakpoint_loop(eval, rl)?;
             }
         }
@@ -292,8 +297,9 @@ mod tests {
                         }
                     }
 
-                    fn println(&mut self, line: &str) {
+                    fn println(&mut self, line: &str) -> anyhow::Result<()> {
                         self.printed_lines.borrow_mut().push(line.to_owned());
+                        Ok(())
                     }
                 }
 

@@ -9,6 +9,7 @@
  */
 
 use std::fs::File;
+use std::io;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process;
@@ -612,7 +613,8 @@ impl DaemonCommand {
                 }
                 reason = shutdown_future => {
                     let reason = reason.as_deref().unwrap_or("no reason available");
-                    eprintln!("server forced shutdown: {}", reason);
+                    let _ignored =
+                        writeln!(io::stderr().lock(), "server forced shutdown: {}", reason);
                     Ok(())
                 },
             }

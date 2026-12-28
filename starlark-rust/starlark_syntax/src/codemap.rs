@@ -30,6 +30,8 @@ use std::fmt::Debug;
 use std::fmt::Display;
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::io;
+use std::io::Write;
 use std::ops::Add;
 use std::ops::AddAssign;
 use std::ops::Deref;
@@ -354,7 +356,9 @@ pub(crate) fn report_corrupt_span(message: std::fmt::Arguments<'_>) {
     );
     match CORRUPT_SPAN_REPORTER.get() {
         Some(reporter) => reporter(&message),
-        None => eprintln!("starlark: {message}"),
+        None => {
+            let _ignored = writeln!(io::stderr().lock(), "starlark: {message}");
+        }
     }
 }
 

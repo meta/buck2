@@ -15,6 +15,9 @@
  * limitations under the License.
  */
 
+use std::io;
+use std::io::Write;
+
 /// Deprecation handler provided by a user.
 pub trait SoftErrorHandler {
     /// Handle deprecation error. If this function returns `Ok`, error will be ignored,
@@ -65,7 +68,7 @@ pub(crate) fn global_soft_error(category: &str, error: crate::Error) {
             static REPORTED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!("starlark: {category}: {error}");
+                let _ignored = writeln!(io::stderr().lock(), "starlark: {category}: {error}");
             }
         }
     }

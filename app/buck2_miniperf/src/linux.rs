@@ -11,6 +11,7 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs::File;
+use std::io;
 use std::io::Read;
 use std::io::Write;
 use std::mem::MaybeUninit;
@@ -79,9 +80,10 @@ fn install_sigterm_forwarding() -> bool {
     // returned, which `sigaction` allows.
     let installed = unsafe { libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut()) == 0 };
     if !installed {
-        eprintln!(
+        let _ignored = writeln!(
+            io::stderr().lock(),
             "miniperf: failed to forward SIGTERM: {}",
-            std::io::Error::last_os_error()
+            io::Error::last_os_error()
         );
     }
     installed

@@ -9,6 +9,8 @@
  */
 
 use std::fmt;
+use std::io;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::process::Stdio;
@@ -264,7 +266,8 @@ async fn run_stale_clean_commands(targets: Vec<CleanallTarget>) -> Vec<buck2_err
                 detail,
             }) => {
                 skipped += 1;
-                eprintln!(
+                let _ignored = writeln!(
+                    io::stderr().lock(),
                     "Skipped `{}` (`{isolation_dir}`): {detail}",
                     project_root.display()
                 );
@@ -273,7 +276,11 @@ async fn run_stale_clean_commands(targets: Vec<CleanallTarget>) -> Vec<buck2_err
         }
     }
 
-    eprintln!("{}", format_summary(succeeded, errors.len(), skipped));
+    let _ignored = writeln!(
+        io::stderr().lock(),
+        "{}",
+        format_summary(succeeded, errors.len(), skipped)
+    );
     errors
 }
 

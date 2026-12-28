@@ -10,6 +10,8 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::io;
+use std::io::Write;
 
 use crate::efm::MultiLineType;
 use crate::efm::ParseEfmError;
@@ -332,9 +334,11 @@ impl ParseMode for SingleLineState {
                 _ => {
                     // Unsupported format specifier in single line state
                     // Log the issue for debugging but don't panic
-                    eprintln!(
+                    let _ignored = writeln!(
+                        io::stderr().lock(),
                         "Warning: Unsupported format specifier {:?} in SingleLineState for line: {}",
-                        efm.format_specifier, line
+                        efm.format_specifier,
+                        line
                     );
                     (self as Box<dyn ParseMode>, ParseLineResult::NoMatch(None))
                 }
@@ -473,7 +477,8 @@ impl ParseMode for MultiLineState {
                 _ => {
                     // Unsupported format specifier in multi-line state
                     // Log the issue for debugging but don't panic
-                    eprintln!(
+                    let _ignored = writeln!(
+                        io::stderr().lock(),
                         "Warning: Unsupported format specifier {:?} in MultiLineState",
                         efm.format_specifier
                     );

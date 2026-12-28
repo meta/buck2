@@ -14,6 +14,8 @@
 
 use std::cell::OnceCell;
 use std::cell::RefCell;
+use std::io;
+use std::io::Write;
 use std::sync::Arc;
 
 use allocative::Allocative;
@@ -263,7 +265,7 @@ impl InterpreterForDir {
         if ignore_attrs_for_profiling {
             // This messages is printed in each run once per cell.
             // Somewhat inconvenient, but it is safe.
-            eprintln!("Ignoring rule attributes");
+            let _ignored = writeln!(io::stderr().lock(), "Ignoring rule attributes");
         }
         Ok(ignore_attrs_for_profiling)
     }

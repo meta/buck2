@@ -151,11 +151,12 @@ fn init_logging() -> buck2_error::Result<Arc<dyn LogConfigurationReloadHandle>> 
 // Therefore, if we are using cargo, warn strongly.
 fn check_cargo() {
     if !cfg!(fbcode_build) && !buck2_core::is_open_source() {
-        eprintln!("=====================================================================");
-        eprintln!("WARNING: You are using Buck v2 compiled with `cargo`, not `buck`.");
-        eprintln!("         Some operations may go slower and logging may be impaired.");
-        eprintln!("=====================================================================");
-        eprintln!();
+        let _ignored = buck2_client_ctx::eprint!(concat!(
+            "=====================================================================\n",
+            "WARNING: You are using Buck v2 compiled with `cargo`, not `buck`.\n",
+            "         Some operations may go slower and logging may be impaired.\n",
+            "=====================================================================\n\n",
+        ));
     }
 }
 

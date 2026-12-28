@@ -27,6 +27,10 @@
 //! See LLVM's profile runtime documentation:
 //! <https://clang.llvm.org/docs/SourceBasedCodeCoverage.html>
 
+#[cfg(unix)]
+use std::io;
+#[cfg(unix)]
+use std::io::Write;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
@@ -68,7 +72,8 @@ pub fn flush_pgo_profile() -> bool {
             return false;
         }
         if ret != 0 {
-            eprintln!(
+            let _ignored = writeln!(
+                io::stderr().lock(),
                 "Warning: __llvm_profile_write_file returned {} (profile flush may have failed)",
                 ret
             );

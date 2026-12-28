@@ -8,6 +8,8 @@
  * above-listed licenses.
  */
 
+use std::io;
+use std::io::Write;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
@@ -79,7 +81,11 @@ struct AppState {
 /// Reads the log, binds, prints the URLs, and serves until Ctrl-C.
 pub async fn serve(cfg: ServeConfig) -> buck2_error::Result<()> {
     let assets = bundle::load()?;
-    eprintln!("trailcam: reading {}", cfg.log.path().display());
+    writeln!(
+        io::stderr().lock(),
+        "trailcam: reading {}",
+        cfg.log.path().display()
+    )?;
     let loaded = invocation::load(&cfg.log).await?;
     let state = Arc::new(AppState { assets, loaded });
 
@@ -103,9 +109,15 @@ pub async fn serve(cfg: ServeConfig) -> buck2_error::Result<()> {
         .local_addr()
         .buck_error_context("Reading bound address")?
         .port();
-    eprintln!("trailcam: open http://localhost:{port}/ (Ctrl-C to stop)");
+    writeln!(
+        io::stderr().lock(),
+        "trailcam: open http://localhost:{port}/ (Ctrl-C to stop)"
+    )?;
     if let Some(host) = &external_host {
-        eprintln!("trailcam: from a laptop with the VPNless WWW extension: http://{host}:{port}/");
+        writeln!(
+            io::stderr().lock(),
+            "trailcam: from a laptop with the VPNless WWW extension: http://{host}:{port}/"
+        )?;
     }
 
     axum::serve(listener, app)

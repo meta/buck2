@@ -21,6 +21,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
+use std::io;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr as _;
@@ -1302,14 +1304,14 @@ pub enum LspServerError {
 /// Instantiate an LSP server that reads on stdin, and writes to stdout
 pub fn stdio_server<T: LspContext>(context: T) -> Result<(), LspServerError> {
     // Note that  we must have our logging only write out to stderr.
-    eprintln!("Starting Rust Starlark server");
+    let _ignored = writeln!(io::stderr().lock(), "Starting Rust Starlark server");
 
     let (connection, io_threads) = Connection::stdio();
     server_with_connection(connection, context)?;
     // Make sure that the io threads stop properly too.
     io_threads.join().map_err(LspServerError::Stdio)?;
 
-    eprintln!("Stopping Rust Starlark server");
+    let _ignored = writeln!(io::stderr().lock(), "Stopping Rust Starlark server");
     Ok(())
 }
 

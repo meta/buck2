@@ -23,8 +23,10 @@
 mod imp {
     use std::env;
     use std::ffi::CString;
+    use std::io;
     use std::io::BufWriter;
     use std::io::IntoInnerError;
+    use std::io::Write;
     use std::marker::PhantomData;
     use std::path::Path;
 
@@ -64,7 +66,7 @@ mod imp {
 
         let path = CString::new(filename)
             .map_err(|e| from_any_with_tag(e, buck2_error::ErrorTag::Input))?;
-        eprintln!("dumping heap to: {filename:?}");
+        let _ignored = writeln!(io::stderr().lock(), "dumping heap to: {filename:?}");
         allocator_stats::mallctl_write(c"prof.dump", path.as_c_str())
             .map_err(|e| from_any_with_tag(e, buck2_error::ErrorTag::Mallctl))?;
         Ok(())
@@ -108,7 +110,10 @@ mod imp {
             ));
         }
 
-        eprintln!("dumping recent allocations to: {filename:?}");
+        let _ignored = writeln!(
+            io::stderr().lock(),
+            "dumping recent allocations to: {filename:?}"
+        );
         // Dump into a temporary file next to the destination and only move it into place once it
         // is complete, so that a failed dump never leaves a truncated file at `filename`.
         // A bare filename's parent is `Some("")`, which `NamedTempFile::new_in` rejects.

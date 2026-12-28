@@ -1,4 +1,4 @@
-load(":rules.bzl", "argsfile_test")
+load(":rules.bzl", "argsfile_test", "gtest_flagfile_test")
 
 argsfile_test(
     name = "argsfile",
@@ -13,3 +13,5 @@ argsfile_test(
 )
 
 argsfile_test(name = "inline")
+
+gtest_flagfile_test(name = "gtest_flagfile")

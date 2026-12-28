@@ -77,3 +77,53 @@ argsfile_test = rule(
     },
     impl = _argsfile_test_impl,
 )
+
+# Emulates GoogleTest's listing and report formats but refuses a widened or partial filter.
+# The real GoogleTest and coverage wrapper are exercised separately against the Flux reproducer.
+gtest_script = """
+import json
+import os
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+args = sys.argv[1:]
+suite = 'LargeSuite'
+selected = [f'Keep{i:04d}_' + 'x' * 72 for i in range(1600)]
+eligible = selected + ['Other']
+listing_filter = '--gtest_filter=LargeSuite.*-LargeSuite.Excluded'
+if '--gtest_list_tests' in args:
+    assert listing_filter in args, args
+    output = next(arg.removeprefix('--gtest_output=json:') for arg in args if arg.startswith('--gtest_output=json:'))
+    Path(output).write_text(json.dumps({'testsuites': [{'name': suite, 'testsuite': [{'name': name} for name in eligible]}]}))
+    sys.exit(0)
+
+assert listing_filter not in args, args
+assert os.environ['GTEST_FILTER'] == ''
+assert args[-2] == '--gtest_filter=', args
+assert args[-1].startswith('--gtest_flagfile='), args
+contents = Path(args[-1].removeprefix('--gtest_flagfile=')).read_text()
+assert contents.startswith('--gtest_filter=') and contents.count('\\n') == 1
+filter_value = contents.removeprefix('--gtest_filter=').removesuffix('\\n')
+assert len(filter_value.encode()) > 128 * 1024
+assert set(filter_value.split(':')) == {f'{suite}.{name}' for name in selected}
+assert len(filter_value.split(':')) == len(selected)
+
+suites = ET.Element('testsuites')
+result = ET.SubElement(suites, 'testsuite', name=suite)
+for name in selected:
+    ET.SubElement(result, 'testcase', name=name, classname=suite, status='run', result='completed', time='0')
+ET.ElementTree(suites).write(os.environ['GTEST_OUTPUT'].removeprefix('xml:'))
+"""
+
+def _gtest_flagfile_test_impl(_ctx):
+    return [
+        DefaultInfo(),
+        ExternalRunnerTestInfo(
+            command = ["fbpython", "-c", gtest_script, "--gtest_filter=LargeSuite.*-LargeSuite.Excluded"],
+            type = "gtest",
+            labels = ["run_as_bundle"],
+        ),
+    ]
+
+gtest_flagfile_test = rule(attrs = {}, impl = _gtest_flagfile_test_impl)

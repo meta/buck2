@@ -53,7 +53,7 @@ use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
 use buck2_data::ToProtoMessage;
 use buck2_events::dispatch::EventDispatcher;
 use buck2_events::dispatch::instant_event;
-use buck2_events::dispatch::with_dispatcher_async;
+use buck2_events::dispatch::with_dispatcher;
 use buck2_events::span::SpanId;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
@@ -64,6 +64,7 @@ use buck2_interpreter_for_build::interpreter::calculation::InterpreterResultsKey
 use buck2_interpreter_for_build::interpreter::calculation::InterpreterResultsKeyActivationData;
 use buck2_util::early_command_timing::EarlyCommandTiming;
 use buck2_util::size_assert;
+use buck2_util::threads::thread_spawn;
 use buck2_util::time_span::TimeSpan;
 use dice::ActivationData;
 use dice::ActivationTracker;
@@ -74,9 +75,7 @@ use ref_cast::RefCast;
 use smallvec::SmallVec;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::task::JoinHandle;
-use tokio_stream::StreamExt;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio::sync::oneshot;
 use variant_name::VariantName;
 
 use crate::backend::backend::BuildListenerBackend;
@@ -871,7 +870,7 @@ impl DeferredBuildSignals for DeferredBuildSignalsImpl {
         backend: CriticalPathBackendName,
         ctx: BuildSignalsContext,
     ) -> Box<dyn FinishBuildSignals> {
-        let handle = match backend {
+        let result = match backend {
             CriticalPathBackendName::LongestPathGraph => {
                 start_backend(events, self.receiver, LongestPathGraphBackend::new(), ctx)
             }
@@ -885,14 +884,14 @@ impl DeferredBuildSignals for DeferredBuildSignalsImpl {
 
         Box::new(FinishBuildSignalsImpl {
             sender: self.sender,
-            handle,
+            result,
         }) as _
     }
 }
 
 pub(crate) struct FinishBuildSignalsImpl {
     sender: Arc<BuildSignalSender>,
-    handle: JoinHandle<Result<(), CriticalPathError>>,
+    result: oneshot::Receiver<Result<(), CriticalPathError>>,
 }
 
 #[async_trait]
@@ -900,7 +899,9 @@ impl FinishBuildSignals for FinishBuildSignalsImpl {
     async fn finish(self: Box<Self>) -> Result<(), CriticalPathError> {
         let _ignored = self.sender.sender.send(BuildSignal::BuildFinished);
 
-        self.handle.await.map_err(CriticalPathError::JoinError)?
+        self.result
+            .await
+            .map_err(|_| CriticalPathError::ThreadStopped)?
     }
 }
 
@@ -909,15 +910,17 @@ fn start_backend(
     receiver: UnboundedReceiver<BuildSignal>,
     backend: impl BuildListenerBackend + Send + 'static,
     ctx: BuildSignalsContext,
-) -> JoinHandle<Result<(), CriticalPathError>> {
+) -> oneshot::Receiver<Result<(), CriticalPathError>> {
     let listener = BuildSignalReceiver::new(receiver, backend);
-    tokio::spawn(with_dispatcher_async(events.dupe(), async move {
-        listener.run_and_log(ctx).await
-    }))
+    let (result_sender, result) = oneshot::channel();
+    let _ignored = thread_spawn("buck2-build-signals", move || {
+        let _ignored = result_sender.send(with_dispatcher(events, || listener.run_and_log(ctx)));
+    });
+    result
 }
 
 struct BuildSignalReceiver<T> {
-    receiver: UnboundedReceiverStream<BuildSignal>,
+    receiver: UnboundedReceiver<BuildSignal>,
     // Discovered package load -> the package load credited with discovering it, and when;
     // applied as discovery edges in finish(). See `record_load_discovery`.
     first_requester_for_load: BuckMutMap<NodeKey, (NodeKey, Instant)>,
@@ -951,7 +954,7 @@ where
 {
     fn new(receiver: UnboundedReceiver<BuildSignal>, backend: T) -> Self {
         Self {
-            receiver: UnboundedReceiverStream::new(receiver),
+            receiver,
             backend,
             first_requester_for_load: BuckMutMap::default(),
             discoveries_awaiting_package: BuckMutMap::default(),
@@ -964,11 +967,8 @@ where
         }
     }
 
-    pub(crate) async fn run_and_log(
-        mut self,
-        ctx: BuildSignalsContext,
-    ) -> Result<(), CriticalPathError> {
-        while let Some(event) = self.receiver.next().await {
+    pub(crate) fn run_and_log(mut self, ctx: BuildSignalsContext) -> Result<(), CriticalPathError> {
+        while let Some(event) = self.receiver.blocking_recv() {
             match event {
                 BuildSignal::Evaluation(eval) => self.process_evaluation(eval),
                 BuildSignal::TopLevelTarget(top_level) => self.process_top_level_target(top_level),

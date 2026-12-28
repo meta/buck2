@@ -32,7 +32,6 @@ serde.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
 tracing.workspace = true
 variant_name.workspace = true
 

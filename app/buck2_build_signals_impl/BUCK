@@ -15,7 +15,6 @@ rust_library(
         "fbsource//third-party/rust:serde_json",
         "fbsource//third-party/rust:smallvec-1",
         "fbsource//third-party/rust:tokio",
-        "fbsource//third-party/rust:tokio-stream",
         "fbsource//third-party/rust:tracing",
         "//buck2/app/buck2_analysis:buck2_analysis",
         "//buck2/app/buck2_artifact:buck2_artifact",

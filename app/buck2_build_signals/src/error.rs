@@ -8,8 +8,6 @@
  * above-listed licenses.
  */
 
-use tokio::task::JoinError;
-
 /// We consider buck's critical path computation to be a core feature of buck and so
 /// treat failures severely, but logically the command results don't really depend on it and
 /// so failing a build on a spurious critical path computation failure is a high cost.
@@ -23,6 +21,6 @@ pub enum CriticalPathError {
     GraphBuildOverflow,
     #[error("Critical path graph has a cycle: {0}")]
     CycleDetected(String),
-    #[error("Critical path task was cancelled (e.g. daemon shutdown or command preemption): {0:?}")]
-    JoinError(JoinError),
+    #[error("Critical path thread did not start, or stopped without a result")]
+    ThreadStopped,
 }

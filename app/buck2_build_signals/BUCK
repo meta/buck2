@@ -9,7 +9,6 @@ rust_library(
     deps = [
         "fbsource//third-party/rust:async-trait",
         "fbsource//third-party/rust:derive_more",
-        "fbsource//third-party/rust:tokio",
         "//buck2/allocative/allocative:allocative",
         "//buck2/app/buck2_core:buck2_core",
         "//buck2/app/buck2_data:buck2_data",

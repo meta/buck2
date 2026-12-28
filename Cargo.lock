@@ -1160,7 +1160,6 @@ dependencies = [
  "derive_more 2.1.1",
  "dice",
  "dupe",
- "tokio",
  "variant_name",
 ]
 
@@ -1192,7 +1191,6 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tokio",
- "tokio-stream",
  "tracing",
  "variant_name",
 ]

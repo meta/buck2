@@ -59,6 +59,7 @@ use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckDashMap;
 use buck2_hash::BuckDashSet;
+use buck2_hash::BuckMutInsertionSet;
 use buck2_hash::BuckMutMap;
 use buck2_interpreter_for_build::interpreter::calculation::InterpreterResultsKey;
 use buck2_interpreter_for_build::interpreter::calculation::InterpreterResultsKeyActivationData;
@@ -926,7 +927,7 @@ struct BuildSignalReceiver<T> {
     first_requester_for_load: BuckMutMap<NodeKey, (NodeKey, Instant)>,
     // Loads made by a computation with no target of its own, until a packaged dependent
     // claims them. See `record_load_discovery`.
-    discoveries_awaiting_package: BuckMutMap<NodeKey, SmallVec<[PackageLabel; 4]>>,
+    discoveries_awaiting_package: BuckMutMap<NodeKey, BuckMutInsertionSet<PackageLabel>>,
     // Span of each package load this command evaluated.
     load_spans: BuckMutMap<PackageLabel, TimeSpan>,
     // Maps an anon target NodeKey to the analysis Part 1 NodeKey that discovered it
@@ -1179,19 +1180,15 @@ where
     fn record_load_discovery(&mut self, evaluation: &Evaluation) {
         let end = evaluation.duration.total.end();
         let from_pkg = evaluation.key.package();
-        let mut discovered: SmallVec<[PackageLabel; 4]> = SmallVec::new();
+        let mut discovered: BuckMutInsertionSet<PackageLabel> = BuckMutInsertionSet::default();
         for dep in &evaluation.dep_keys {
             if let Some(pkg) = dep.package() {
-                if !discovered.contains(&pkg) {
-                    discovered.push(pkg);
-                }
+                discovered.insert(pkg);
             } else if from_pkg.is_some()
                 && let Some(awaiting) = self.discoveries_awaiting_package.get(dep)
             {
                 for pkg in awaiting {
-                    if !discovered.contains(pkg) {
-                        discovered.push(pkg.dupe());
-                    }
+                    discovered.insert(pkg.dupe());
                 }
             }
         }

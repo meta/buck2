@@ -61,7 +61,9 @@ def _check_dependencies_test(name, target, contacts, env, labels: list[str], dep
         srcs = {"fbcode//buck2/tests/e2e_util:test_bxl_check_dependencies_template.py": "test_bxl_check_dependencies_template.py"},
         env = env,
         heavyweight_threads = "8",
-        labels = labels,
+        # Tells CI that this test checks only the target graph, so it can skip the test on
+        # diffs that edit only source files.
+        labels = labels + ["graph_only_test"],
         # Declare the audited target via `ci_deps` (which emits a `ci_hint`) rather than a
         # never-matching `select` dep, so configured target filtering keeps the test when the
         # audited target changes without configuring it for the test's platform.

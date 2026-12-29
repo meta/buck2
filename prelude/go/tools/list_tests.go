@@ -23,6 +23,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"flag"
 	"fmt"
 	"go/ast"
@@ -32,6 +33,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -142,9 +144,10 @@ func collectNames(f *ast.File) []string {
 			}
 		}
 	}
-	// Examples via go/doc — same filter testmaingen applies: skip examples
-	// without expected output unless they were declared with empty output.
-	for _, e := range doc.Examples(f) {
+	// go/doc sorts by name, but testmaingen registers examples in source order.
+	ex := doc.Examples(f)
+	slices.SortFunc(ex, func(a, b *doc.Example) int { return cmp.Compare(a.Order, b.Order) })
+	for _, e := range ex {
 		if e.Output == "" && !e.EmptyOutput {
 			continue
 		}

@@ -109,6 +109,14 @@ prelude.go_test(
 )
 
 prelude.go_test(
+    name = "list_tests_test",
+    srcs = [
+        "list_tests.go",
+        "list_tests_test.go",
+    ],
+)
+
+prelude.go_test(
     name = "pkg_analyzer_test",
     srcs = [
         "pkg_analyzer.go",

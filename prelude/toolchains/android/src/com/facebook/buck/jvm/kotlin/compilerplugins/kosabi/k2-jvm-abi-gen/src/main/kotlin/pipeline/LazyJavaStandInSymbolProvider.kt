@@ -429,8 +429,8 @@ internal class LazyJavaStandInSymbolProvider(
             val ctor = indexedClassFileCtor ?: return fromDelegate
             val (vf, rootVf) = resolveStandInVirtualFile(classId) ?: return fromDelegate
             val indexed =
-                runCatching { ctor.newInstance(vf, JavaRoot(rootVf, JavaRoot.RootType.SOURCE)) }
-                    .getOrNull() ?: return fromDelegate
+                runCatching { ctor.newInstance(vf, standInSourceRootCompat(rootVf)) }.getOrNull()
+                    ?: return fromDelegate
             if (filter != null && !matchesClassFileFilter(filter, indexed)) return fromDelegate
             return listOf(indexed)
           }
@@ -441,11 +441,11 @@ internal class LazyJavaStandInSymbolProvider(
             val acceptedRootTypes = args[1] as Set<JavaRoot.RootType>
             val continueSearch = args[2] as (VirtualFile, JavaRoot.RootType) -> Boolean
             var keepGoing = true
-            delegate.traverseDirectoriesInPackage(packageFqName, acceptedRootTypes) { vf, rootType
-              ->
+            val tracking: (VirtualFile, JavaRoot.RootType) -> Boolean = { vf, rootType ->
               keepGoing = continueSearch(vf, rootType)
               keepGoing
             }
+            invokeDelegate(method, arrayOf(packageFqName, acceptedRootTypes, tracking))
             if (!keepGoing || bypassStandIn) return Unit
             if (JavaRoot.RootType.SOURCE !in acceptedRootTypes) return Unit
             val dirPath =
@@ -455,6 +455,21 @@ internal class LazyJavaStandInSymbolProvider(
             val dirVf = lookupVf(dirPath) ?: return Unit
             continueSearch(dirVf, JavaRoot.RootType.SOURCE)
             return Unit
+          }
+        }
+        // Kotlin 2.5.20's file manager asks this instead of traversing package directories.
+        "hasPackage" -> {
+          if (args != null && args.size == 2) {
+            if (invokeDelegate(method, args) == true) return true
+            if (bypassStandIn) return false
+            val packageFqName = args[0] as FqName
+            val acceptedRootTypes = args[1] as Set<JavaRoot.RootType>
+            if (JavaRoot.RootType.SOURCE !in acceptedRootTypes) return false
+            val dirPath =
+                standInIndex.javaDirectoryForPackage(packageFqName)
+                    ?: standInIndex.kotlinDirectoryForPackage(packageFqName)
+                    ?: return false
+            return lookupVf(dirPath) != null
           }
         }
       }
@@ -508,15 +523,17 @@ internal class LazyJavaStandInSymbolProvider(
       }
     }
 
+    // The index's entry for a file and its root: `IndexedClassFile` before Kotlin 2.5.20,
+    // `VfsClassFileHandle` from 2.5.20 on.
     private val indexedClassFileClass: Class<*>? by lazy {
-      runCatching {
-        Class.forName(
-            "org.jetbrains.kotlin.cli.jvm.index.IndexedClassFile",
-            false,
-            JvmDependenciesIndex::class.java.classLoader,
-        )
-      }
-          .getOrNull()
+      listOf(
+          "org.jetbrains.kotlin.cli.jvm.index.IndexedClassFile",
+          "org.jetbrains.kotlin.cli.jvm.index.VfsClassFileHandle",
+      )
+          .firstNotNullOfOrNull { name ->
+            runCatching { Class.forName(name, false, JvmDependenciesIndex::class.java.classLoader) }
+                .getOrNull()
+          }
     }
 
     private val indexedClassFileCtor: Constructor<*>? by lazy {
@@ -529,6 +546,7 @@ internal class LazyJavaStandInSymbolProvider(
     private val indexedClassFileGetFile: Method? by lazy {
       indexedClassFileClass?.let { cls ->
         runCatching { cls.getMethod("getFile") }.getOrNull()
+            ?: runCatching { cls.getMethod("getVirtualFile") }.getOrNull()
       }
     }
 

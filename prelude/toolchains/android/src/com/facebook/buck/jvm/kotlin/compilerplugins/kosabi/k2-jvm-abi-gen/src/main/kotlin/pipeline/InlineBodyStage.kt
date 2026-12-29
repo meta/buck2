@@ -137,7 +137,6 @@ import org.jetbrains.kotlin.ir.symbols.IrConstructorSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.IrTypeParameterSymbol
-import org.jetbrains.kotlin.ir.symbols.impl.IrFakeOverrideSymbolBase
 import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.IrTypeProjection
@@ -1914,12 +1913,15 @@ internal class InlineBodyStage : AbiGenStage {
   private fun inheritedByExpectClass(
       symbol: IrSimpleFunctionSymbol,
   ): Pair<IrClass, IrSimpleFunction>? {
-    if (symbol.isBound || symbol !is IrFakeOverrideSymbolBase<*, *, *>) return null
-    val receiverClass = symbol.containingClassSymbol.takeIf { it.isBound }?.owner ?: return null
+    if (symbol.isBound) return null
+    val receiverClass =
+        symbol.fakeOverrideContainingClassCompat()?.takeIf { it.isBound }?.owner ?: return null
     var original: IrSymbol = symbol
     val seen = HashSet<IrSymbol>()
-    while (original is IrFakeOverrideSymbolBase<*, *, *> && seen.add(original)) {
-      original = original.originalSymbol
+    while (true) {
+      val next = original.fakeOverrideOriginalSymbolCompat() ?: break
+      if (!seen.add(original)) break
+      original = next
     }
     val member = (original as? IrSimpleFunctionSymbol)?.takeIf { it.isBound }?.owner ?: return null
     if (!receiverClass.isExpect && expectFunction(member.symbol) == null) return null

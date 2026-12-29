@@ -60,7 +60,6 @@ import org.jetbrains.kotlin.fir.declarations.FirEnumEntry
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
 import org.jetbrains.kotlin.fir.declarations.FirTypeAlias
-import org.jetbrains.kotlin.fir.declarations.impl.FirResolvedDeclarationStatusImpl
 import org.jetbrains.kotlin.fir.declarations.utils.isConst
 import org.jetbrains.kotlin.fir.declarations.utils.isFromLibrary
 import org.jetbrains.kotlin.fir.expressions.FirAnonymousObjectExpression
@@ -2065,13 +2064,11 @@ class MissingConstantDeclarationGenerationExtension(
     }
 
     val createdClass = createTopLevelClass(classId, JvmAbiGenPlugin, ClassKind.OBJECT)
-    createdClass.replaceStatus(
-        FirResolvedDeclarationStatusImpl(
-            Visibilities.Public,
-            Modality.FINAL,
-            EffectiveVisibility.Public,
-        )
-            .apply { isStatic = true },
+    createdClass.replaceWithResolvedStatusCompat(
+        Visibilities.Public,
+        Modality.FINAL,
+        EffectiveVisibility.Public,
+        isStatic = true,
     )
     return createdClass.symbol
   }
@@ -2286,12 +2283,10 @@ class MissingConstantDeclarationGenerationExtension(
           methodInfo.modality == Modality.ABSTRACT -> Modality.OPEN
           else -> methodInfo.modality
         }
-    function.replaceStatus(
-        FirResolvedDeclarationStatusImpl(
-            Visibilities.Public,
-            modality,
-            EffectiveVisibility.Public,
-        ),
+    function.replaceWithResolvedStatusCompat(
+        Visibilities.Public,
+        modality,
+        EffectiveVisibility.Public,
     )
 
     return listOf(function.symbol)
@@ -2334,13 +2329,11 @@ class MissingConstantDeclarationGenerationExtension(
         Name.identifier(constantName),
         hint?.coneType(session) ?: session.builtinTypes.stringType.coneType,
     )
-    property.replaceStatus(
-        FirResolvedDeclarationStatusImpl(
-            Visibilities.Public,
-            Modality.FINAL,
-            EffectiveVisibility.Public,
-        )
-            .apply { isConst = true },
+    property.replaceWithResolvedStatusCompat(
+        Visibilities.Public,
+        Modality.FINAL,
+        EffectiveVisibility.Public,
+        isConst = true,
     )
     property.replaceInitializer(
         buildLiteralExpression(

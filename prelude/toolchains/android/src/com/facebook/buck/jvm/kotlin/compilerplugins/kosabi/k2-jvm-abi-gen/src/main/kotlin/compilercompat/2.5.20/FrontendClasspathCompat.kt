@@ -21,6 +21,7 @@ import org.jetbrains.kotlin.KtSourceFile
 import org.jetbrains.kotlin.cli.common.GroupedKtSources
 import org.jetbrains.kotlin.cli.jvm.compiler.VfsBasedProjectEnvironment
 import org.jetbrains.kotlin.cli.jvm.compiler.prepareIncrementalCompilationContextAndLibrariesClasspath
+import org.jetbrains.kotlin.cli.parseTreeKind
 import org.jetbrains.kotlin.cli.pipeline.jvm.JvmFrontendPipelinePhase
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.fir.FirSession
@@ -29,6 +30,7 @@ import org.jetbrains.kotlin.jvm.environment.JvmClasspath
 import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.hmppModuleName
+import org.jetbrains.kotlin.syntax.PsiParseTreeKind
 
 fun prepareLibrariesScopeAndIncrementalContextCompat(
     projectEnvironment: VfsBasedProjectEnvironment,
@@ -57,10 +59,13 @@ fun prepareJvmSessionsCompat(
               .groupBy({ it.hmppModuleName!! }, { KtPsiSourceFile(it) as KtSourceFile })
               .mapValues { it.value.toSet() },
   )
+  // Kotlin 2.5.20 gives each source session the syntax component of the configured parse tree
+  // kind, which must match the raw FIR builder of its sources; these sources are PSI.
+  val psiConfiguration = configuration.copy().apply { parseTreeKind = PsiParseTreeKind }
   return JvmFrontendPipelinePhase.prepareJvmSessions(
           sources,
           Name.special("<$rootModuleName>"),
-          configuration,
+          psiConfiguration,
           projectEnvironment,
           librariesScope,
           libraryList,

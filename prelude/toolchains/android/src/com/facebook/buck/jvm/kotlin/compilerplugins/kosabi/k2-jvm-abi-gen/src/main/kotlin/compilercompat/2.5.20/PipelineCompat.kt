@@ -117,7 +117,6 @@ fun generateCodeFromIrCompat(
   replaceErrorTypesForMetadata(irInput.irModuleFragment, draft)
   val generationState = GenerationState(
       VirtualFileFinder.getInstance(environment.projectEnvironment.project),
-      irInput.irModuleFragment.descriptor,
       irInput.configuration,
       ClassBuilderFactories.BINARIES,
       targetId = irInput.targetId,

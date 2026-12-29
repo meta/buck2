@@ -46,7 +46,6 @@ import org.jetbrains.kotlin.fir.resolve.providers.symbolProvider
 import org.jetbrains.kotlin.fir.resolve.transformers.FirGlobalResolveProcessor
 import org.jetbrains.kotlin.fir.resolve.transformers.FirTransformerBasedResolveProcessor
 import org.jetbrains.kotlin.fir.resolve.transformers.createCompilerProcessorByPhase
-import org.jetbrains.kotlin.fir.session.sourcesToPathsMapper
 import org.jetbrains.kotlin.fir.symbols.impl.FirCallableSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirClassLikeSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirClassSymbol
@@ -661,9 +660,10 @@ internal class LazySkeletonSymbolProvider(
           else -> runCatching { Files.readString(Path.of(path)) }.getOrNull() ?: return null
         }
     val sourceFile = KtInMemoryTextSourceFile(fileName, entry.rawPath, text)
-    val firFile = builder.buildFirFile(text, sourceFile, text.toSourceLinesMapping())
+    val linesMapping = text.toSourceLinesMapping()
+    val firFile = builder.buildFirFile(text, sourceFile, linesMapping)
     provider.recordFile(firFile)
-    firFile.source?.let { session.sourcesToPathsMapper.registerFileSource(it, entry.rawPath) }
+    firFile.source?.let { session.registerFileSourceCompat(it, entry.rawPath, linesMapping) }
     return firFile
   }
 

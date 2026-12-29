@@ -109,11 +109,8 @@ def run_lazy_imports_cached_analysis(
     for db in source_dbs:
         cmd.add("--source-db", db.default_outputs[0])
 
-    cache_args = cmd_args()
-    for cache in dep_caches:
-        cache_args.add(cache)
     cmd.add("--cache-manifest")
-    cmd.add(argfile(actions = ctx.actions, name = "safer_lazy_imports/cache-manifest.txt", args = cache_args, allow_args = True))
+    cmd.add(argfile(actions = ctx.actions, name = "safer_lazy_imports/cache-manifest.txt", args = cmd_args(dep_caches), allow_args = True))
     cmd.add("--sorted-output")
     _add_python_version_arg(ctx, cmd)
 

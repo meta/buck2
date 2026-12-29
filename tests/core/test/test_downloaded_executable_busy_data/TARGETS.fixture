@@ -1,0 +1,5 @@
+load(":defs.bzl", "ok_test", "run_downloaded")
+
+run_downloaded(name = "run_downloaded", src = "src.txt")
+
+ok_test(name = "ok")

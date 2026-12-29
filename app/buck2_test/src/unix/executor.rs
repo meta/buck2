@@ -8,10 +8,12 @@
  * above-listed licenses.
  */
 
+use std::ffi::CString;
 use std::io;
 use std::os::unix::io::AsRawFd as _;
 use std::process::Stdio;
 
+use buck2_core::buck2_env;
 use buck2_error::BuckErrorContext as _;
 use buck2_events::metadata::username;
 use tokio::net::UnixStream;
@@ -22,6 +24,22 @@ use crate::executor_launcher::ExecutorProgram;
 /// Environment variable used to pass the actual username from Buck2 client to the test executor.
 /// This is necessary because in some scenarios buck2d may run as a different user than the user who invoked `buck2 test`.
 const BUCK2_TEST_EXECUTOR_USER_ENV_VAR: &str = "BUCK2_TEST_EXECUTOR_USER";
+
+/// The markers a test can use to hold the executor between `fork` and `exec`.
+///
+/// With `BUCK2_TEST_EXECUTOR_FORK_GATE` set to a path, the child creates
+/// `<path>.started` and waits for `<path>.release`. Forking a large daemon
+/// holds a child in that window on its own, copying page tables, and a test
+/// of what the child inherits there should not need a large daemon.
+fn fork_gate() -> buck2_error::Result<Option<(CString, CString)>> {
+    let Some(gate) = buck2_env!("BUCK2_TEST_EXECUTOR_FORK_GATE", applicability = testing)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        CString::new(format!("{gate}.started"))?,
+        CString::new(format!("{gate}.release"))?,
+    )))
+}
 
 pub(crate) async fn spawn(
     executable: &ExecutorProgram,
@@ -64,6 +82,7 @@ pub(crate) async fn spawn(
         command.env(BUCK2_TEST_EXECUTOR_USER_ENV_VAR, user);
     }
 
+    let gate = fork_gate()?;
     let fds = [
         executor_server_io.as_raw_fd(),
         orchestrator_client_io.as_raw_fd(),
@@ -84,6 +103,29 @@ pub(crate) async fn spawn(
                 if libc::fcntl(*fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                     return Err(io::Error::last_os_error());
                 }
+            }
+
+            if let Some((started, release)) = &gate {
+                // Only async-signal-safe calls may run here, so the paths were
+                // built before the fork and this polls with `access`.
+                let fd = libc::open(started.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                libc::close(fd);
+                let pause = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 10_000_000,
+                };
+                // A test that never releases the gate gets a failed launch
+                // after two minutes rather than a wedged daemon.
+                for _ in 0..12_000 {
+                    if libc::access(release.as_ptr(), libc::F_OK) == 0 {
+                        return Ok(());
+                    }
+                    libc::nanosleep(&pause, std::ptr::null_mut());
+                }
+                return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
             }
 
             Ok(())

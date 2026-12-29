@@ -54,9 +54,9 @@ def create_dbg_source_db(ctx: AnalysisContext, output: Artifact, srcs: [Manifest
 
     return DefaultInfo(default_output = output, other_outputs = artifacts)
 
-def create_source_db_no_deps(ctx: AnalysisContext, srcs: [dict[str, Artifact], None]) -> DefaultInfo:
+def create_source_db_no_deps(ctx: AnalysisContext, srcs: [dict[str, Artifact], None], name: str = "db_no_deps.json") -> DefaultInfo:
     content = {} if srcs == None else srcs
-    output = ctx.actions.write_json("db_no_deps.json", content, has_content_based_path = True)
+    output = ctx.actions.write_json(name, content, has_content_based_path = True)
     return DefaultInfo(default_output = output, other_outputs = content.values())
 
 def create_source_db_no_deps_from_manifest(ctx: AnalysisContext, srcs: ManifestInfo) -> DefaultInfo:

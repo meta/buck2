@@ -31,7 +31,8 @@ def get_lazy_imports_analyzer(ctx: AnalysisContext) -> RunInfo | None:
     python_toolchain = ctx.attrs._python_toolchain[PythonToolchainInfo]
     return python_toolchain.lazy_imports_analyzer
 
-def _get_main_module(ctx: AnalysisContext) -> str | None:
+def get_lazy_imports_main_module(ctx: AnalysisContext) -> str | None:
+    """The `--main-module` the analyzer gets, if any: empty for a `main_function` binary."""
     main_module = getattr(ctx.attrs, "main_module", None)
     if main_module != None:
         # A leading dot marks a par-root entry (python_binary derives ".<name>"
@@ -60,7 +61,7 @@ def run_lazy_imports_analyzer(ctx: AnalysisContext, resources, output: Artifact,
     cmd.add("--sorted-output")
     _add_python_version_arg(ctx, cmd)
 
-    main_module = _get_main_module(ctx)
+    main_module = get_lazy_imports_main_module(ctx)
     if main_module != None:
         cmd.add("--main-module")
         cmd.add(main_module)
@@ -93,16 +94,20 @@ def run_lazy_imports_library_analyzer(ctx: AnalysisContext, analyzer: RunInfo, o
 
     return DefaultInfo(default_output = output)
 
-def run_lazy_imports_cached_analysis(ctx: AnalysisContext, analyzer: RunInfo, output: Artifact, dep_caches: list[Artifact]) -> DefaultInfo:
+def run_lazy_imports_cached_analysis(
+    ctx: AnalysisContext, analyzer: RunInfo, output: Artifact, dep_caches: list[Artifact], source_dbs: list[DefaultInfo]
+) -> DefaultInfo:
     """
-    Run analyze_binary: assemble the final Lifeguard .msgpack from cached
-    library outputs. No per-file analysis happens here.
+    Run analyze_binary: assemble the final Lifeguard .msgpack from cached library
+    outputs, analyzing the libraries in `source_dbs` in the same action.
     """
     python_toolchain = ctx.attrs._python_toolchain[PythonToolchainInfo]
-    cmd = cmd_args(analyzer)
+    cmd = cmd_args(analyzer, hidden = [db.other_outputs for db in source_dbs])
     cmd.add("analyze-binary")
     cmd.add(output.as_output())  # <OUTPUT_PATH>
     cmd.add("--output-format", "msgpack")
+    for db in source_dbs:
+        cmd.add("--source-db", db.default_outputs[0])
 
     cache_args = cmd_args()
     for cache in dep_caches:
@@ -112,7 +117,7 @@ def run_lazy_imports_cached_analysis(ctx: AnalysisContext, analyzer: RunInfo, ou
     cmd.add("--sorted-output")
     _add_python_version_arg(ctx, cmd)
 
-    main_module = _get_main_module(ctx)
+    main_module = get_lazy_imports_main_module(ctx)
     if main_module != None:
         cmd.add("--main-module")
         cmd.add(main_module)

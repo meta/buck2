@@ -63,7 +63,15 @@ load(
     "create_manifest_for_source_map",
 )
 load(":needed_coverage.bzl", "PythonNeededCoverageInfo")
-load(":python.bzl", "LazyImportsCacheTSet", "NativeDepsInfoTSet", "PythonLibraryInfo", "PythonLibraryManifests", "PythonLibraryManifestsTSet")
+load(
+    ":python.bzl",
+    "LazyImportsCacheTSet",
+    "LazyImportsLibrary",
+    "NativeDepsInfoTSet",
+    "PythonLibraryInfo",
+    "PythonLibraryManifests",
+    "PythonLibraryManifestsTSet",
+)
 load(":source_db.bzl", "create_python_source_db_info", "create_source_db_no_deps")
 load(":toolchain.bzl", "PythonToolchainInfo")
 load(":typing.bzl", "create_per_target_type_check", "create_type_check_validation")
@@ -130,7 +138,7 @@ def create_python_library_info(
     extension_shared_libraries: list[SharedLibraryInfo] = [],
     par_style: str | None = None,
     package_style: str | None = None,
-    lazy_imports_cache: [Artifact, None] = None,
+    lazy_imports_library: LazyImportsLibrary | None = None,
     inplace_bytecode: [ManifestInfo, None] = None,
 ):
     """
@@ -173,8 +181,8 @@ def create_python_library_info(
     )
 
     dep_cache_children = [dep.lazy_imports_caches for dep in deps if dep.lazy_imports_caches != None]
-    if lazy_imports_cache != None:
-        lazy_imports_caches = actions.tset(LazyImportsCacheTSet, value = lazy_imports_cache, children = dep_cache_children)
+    if lazy_imports_library != None:
+        lazy_imports_caches = actions.tset(LazyImportsCacheTSet, value = lazy_imports_library.cache, children = dep_cache_children)
     elif dep_cache_children:
         lazy_imports_caches = actions.tset(LazyImportsCacheTSet, children = dep_cache_children)
     else:
@@ -186,6 +194,7 @@ def create_python_library_info(
         extension_shared_libraries = new_extension_shared_libraries,
         is_native_dep = is_native_dep,
         lazy_imports_caches = lazy_imports_caches,
+        lazy_imports_library = lazy_imports_library,
         native_deps = native_deps,
         par_style = par_style,
         package_style = package_style,
@@ -410,10 +419,14 @@ def python_library_impl(ctx: AnalysisContext) -> list[Provider]:
     native_deps = merge_native_deps(ctx, raw_deps, shared_deps = raw_deps)
 
     lazy_imports_analyzer = get_lazy_imports_analyzer(ctx)
-    lazy_imports_cache_output = None
+    lazy_imports_library = None
     if lazy_imports_analyzer != None and _has_lifeguard_sources(qualified_srcs):
-        # The action only runs when an incrementally analyzed binary reads the cache.
-        lazy_imports_cache_output = ctx.actions.declare_output("safer_lazy_imports/library-cache.bin")
+        # The analyzer reads `.py` sources, not the `.pyi` stubs `src_types` prefers.
+        # The cache's action only runs when an incrementally analyzed binary reads it.
+        lazy_imports_library = LazyImportsLibrary(
+            cache = ctx.actions.declare_output("safer_lazy_imports/library-cache.bin"),
+            source_db = create_source_db_no_deps(ctx, qualified_srcs, "safer_lazy_imports/db_no_deps.json"),
+        )
 
     library_info = create_python_library_info(
         ctx.actions,
@@ -429,7 +442,7 @@ def python_library_impl(ctx: AnalysisContext) -> list[Provider]:
         shared_libraries = shared_libraries,
         native_deps = native_deps,
         is_native_dep = False,
-        lazy_imports_cache = lazy_imports_cache_output,
+        lazy_imports_library = lazy_imports_library,
     )
     providers.append(library_info)
     providers.append(
@@ -486,20 +499,14 @@ def python_library_impl(ctx: AnalysisContext) -> list[Provider]:
     source_db_no_deps = create_source_db_no_deps(ctx, src_types)
     sub_targets["source-db-no-deps"] = [source_db_no_deps, create_python_source_db_info(library_info.manifests)]
 
-    # Lazy imports library cache (action scheduling — output was declared above).
-    # Use qualified_srcs (.py files) not src_types (.pyi stubs override .py),
-    # because the lifeguard analyzer needs the actual Python source, not type stubs.
-    if lazy_imports_cache_output != None:
-        lazy_srcs = qualified_srcs or {}
-        lazy_db_output = ctx.actions.write_json("safer_lazy_imports/db_no_deps.json", lazy_srcs, has_content_based_path = True)
-        lazy_imports_source_db = DefaultInfo(default_output = lazy_db_output, other_outputs = lazy_srcs.values())
+    if lazy_imports_library != None:
         run_lazy_imports_library_analyzer(
             ctx,
             lazy_imports_analyzer,
-            lazy_imports_cache_output,
-            lazy_imports_source_db,
+            lazy_imports_library.cache,
+            lazy_imports_library.source_db,
         )
-        sub_targets["lazy-import-cache"] = [DefaultInfo(default_output = lazy_imports_cache_output)]
+        sub_targets["lazy-import-cache"] = [DefaultInfo(default_output = lazy_imports_library.cache)]
 
     # Type check
     typing_enabled = ctx.attrs.typing != None and ctx.attrs.typing != False

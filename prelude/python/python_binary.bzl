@@ -69,7 +69,13 @@ load(
     "EntryPointKind",
 )
 load(":internal_tools.bzl", "PythonInternalToolsInfo")
-load(":lazy_imports.bzl", "run_lazy_imports_analyzer", "run_lazy_imports_cached_analysis", "run_lazy_imports_library_analyzer")
+load(
+    ":lazy_imports.bzl",
+    "get_lazy_imports_main_module",
+    "run_lazy_imports_analyzer",
+    "run_lazy_imports_cached_analysis",
+    "run_lazy_imports_library_analyzer",
+)
 load(":make_py_package.bzl", "LateBuildInfoPatch", "PexModules", "PexProviders", "make_py_package")
 load(
     ":manifest.bzl",
@@ -77,7 +83,12 @@ load(
     "create_manifest_for_extensions",
     "create_manifest_for_source_map",
 )
-load(":python.bzl", "PythonLibraryInfo", "manifests_to_interface")
+load(
+    ":python.bzl",
+    "LazyImportsLibrary",  # @unused Used as a type
+    "PythonLibraryInfo",
+    "manifests_to_interface",
+)
 load(
     ":python_library.bzl",
     "create_python_library_info",
@@ -292,6 +303,7 @@ def _add_executable_subtargets(
 def _compute_pex_providers(
     ctx,
     src_manifest: ManifestInfo | None,
+    deps: list[Dependency],
     python_deps: list[PythonLibraryInfo],
     source_db_no_deps: DefaultInfo,
     main: EntryPoint,
@@ -329,30 +341,42 @@ def _compute_pex_providers(
     # Incremental mode reduces per-library caches; otherwise analyze dbg-db.json.
     # Only the binary's own attr enables analysis; libraries fall back to the toolchain's analyzer.
     analyzer_attr = getattr(ctx.attrs, "lazy_imports_analyzer", None)
+    lazy_import_reduce_inputs = None
     if analyzer_attr != None:
         lazy_import_analysis_output = ctx.actions.declare_output("safer_lazy_imports/lazy-import-analysis.msgpack", has_content_based_path = False)
         if getattr(ctx.attrs, "use_lifeguard_incremental", False):
-            lazy_imports_analyzer = analyzer_attr[RunInfo]
-            if library.lazy_imports_caches != None:
-                dep_caches = list(library.lazy_imports_caches.traverse())
+            dep_caches = list(library.lazy_imports_caches.traverse()) if library.lazy_imports_caches != None else []
+            if python_toolchain.lazy_imports_reduce_source_dbs:
+                # The reduce analyzes the binary's own sources (a test's include its test
+                # library's) and its companion library itself: those are what an edit usually
+                # touches, and a separate map action for them would run before the reduce.
+                source_dbs = [source_db_no_deps]
+                companion = _macro_companion_library(ctx.label, deps)
+                if companion != None:
+                    source_dbs.append(companion.source_db)
+                    dep_caches = [cache for cache in dep_caches if cache != companion.cache]
             else:
-                dep_caches = []
+                source_dbs = []
+                binary_lib_cache = ctx.actions.declare_output("safer_lazy_imports/binary-library-cache.bin")
+                run_lazy_imports_library_analyzer(ctx, analyzer_attr[RunInfo], binary_lib_cache, source_db_no_deps)
+                dep_caches.append(binary_lib_cache)
 
-            binary_lib_cache = ctx.actions.declare_output("safer_lazy_imports/binary-library-cache.bin")
-            # This first call pulls in the hidden __par__ modules
-            run_lazy_imports_library_analyzer(
-                ctx,
-                lazy_imports_analyzer,
-                binary_lib_cache,
-                source_db_no_deps,
-            )
-
-            # This call builds the Lifeguard output file
             run_lazy_imports_cached_analysis(
                 ctx,
-                lazy_imports_analyzer,
+                analyzer_attr[RunInfo],
                 lazy_import_analysis_output,
-                dep_caches + [binary_lib_cache],
+                dep_caches,
+                source_dbs,
+            )
+
+            # What the reduce reads, so a coverage check or benchmark sees exactly these inputs.
+            source_db_files = [db.default_outputs[0] for db in source_dbs]
+            lazy_import_reduce_inputs = DefaultInfo(
+                default_output = ctx.actions.write_json(
+                    "safer_lazy_imports/reduce-inputs.json",
+                    {"caches": dep_caches, "main_module": get_lazy_imports_main_module(ctx), "source_dbs": source_db_files},
+                ),
+                other_outputs = dep_caches + source_db_files + [src for db in source_dbs for src in db.other_outputs],
             )
         else:
             run_lazy_imports_analyzer(ctx, dbg_source_db.other_outputs, lazy_import_analysis_output, dbg_source_db_output)
@@ -506,6 +530,9 @@ def _compute_pex_providers(
     if native_runtime_files:
         pex.other_outputs.extend(native_runtime_files)
 
+    if lazy_import_reduce_inputs != None:
+        pex.sub_targets["lazy-import-reduce-inputs"] = [lazy_import_reduce_inputs]
+
     if linker_map_data != None:
         pex.sub_targets["linker-map"] = [
             DefaultInfo(
@@ -611,6 +638,7 @@ def _compute_pex_providers_from_anon(
     ctx: AnalysisContext,
     providers,
     src_manifest: ManifestInfo | None,
+    deps: list[Dependency],
     python_deps: list[PythonLibraryInfo],
     source_db_no_deps: DefaultInfo,
     main: EntryPoint,
@@ -642,6 +670,7 @@ def _compute_pex_providers_from_anon(
     return _compute_pex_providers(
         ctx,
         src_manifest,
+        deps,
         python_deps,
         source_db_no_deps,
         main,
@@ -751,6 +780,20 @@ def _restamp_executable(ctx: AnalysisContext, exe: Artifact, build_info_json: Ar
     )
     return stamped
 
+def _macro_companion_library(binary: Label, deps: list[Dependency]) -> LazyImportsLibrary | None:
+    """
+    The `<name>-library` dep the fbcode macros put a binary's own sources in, labelled
+    `companion-library`. Matched by name, since an attr would change every Python
+    executable's target hash. A miss costs a map action; a false hit (a large hand-written
+    `<name>-library`) makes every reduce re-analyze it. Neither changes the output.
+    """
+    name = binary.name + "-library"
+    for dep in deps:
+        label = dep.label
+        if label.cell == binary.cell and label.package == binary.package and label.name == name and PythonLibraryInfo in dep:
+            return dep[PythonLibraryInfo].lazy_imports_library
+    return None
+
 def _convert_python_library_to_executable(
     ctx: AnalysisContext,
     main: EntryPoint,
@@ -820,6 +863,7 @@ def _convert_python_library_to_executable(
                     ctx,
                     providers,
                     src_manifest,
+                    deps,
                     python_deps,
                     source_db_no_deps,
                     main,
@@ -899,6 +943,7 @@ def _convert_python_library_to_executable(
     return _compute_pex_providers(
         ctx,
         src_manifest,
+        deps,
         python_deps,
         source_db_no_deps,
         main,

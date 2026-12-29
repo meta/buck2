@@ -118,6 +118,13 @@ PythonLibraryManifestsTSet = transitive_set(
 
 LazyImportsCacheTSet = transitive_set()
 
+# A library's own Lifeguard cache and the source DB it is built from, so a binary's
+# reduce can analyze the library itself instead of waiting on its cache.
+LazyImportsLibrary = record(
+    cache = Artifact,
+    source_db = DefaultInfo,
+)
+
 PythonLibraryInfo = provider(
     fields = {
         # Shared libraries coming from cxx_python_extension targets
@@ -125,6 +132,8 @@ PythonLibraryInfo = provider(
         "is_native_dep": provider_field(bool),
         # Transitive lazy imports caches for incremental analysis
         "lazy_imports_caches": provider_field(LazyImportsCacheTSet | None, default = None),
+        # This library's own cache and source DB, when it has one
+        "lazy_imports_library": provider_field(LazyImportsLibrary | None, default = None),
         # See the docs for PythonLibraryManifestsInterface
         "manifests": provider_field(PythonLibraryManifestsTSet),
         # Native deps

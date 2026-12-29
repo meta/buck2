@@ -44,7 +44,7 @@ load("@prelude//unix:providers.bzl", "UnixEnv", "create_unix_env_info")
 load(":compile.bzl", "compile_manifests")
 load(":lazy_imports.bzl", "get_lazy_imports_analyzer", "run_lazy_imports_library_analyzer")
 load(":manifest.bzl", "create_manifest_for_source_dir", "new_manifest_info")
-load(":python.bzl", "NativeDepsInfo", "NativeDepsInfoTSet")
+load(":python.bzl", "LazyImportsLibrary", "NativeDepsInfo", "NativeDepsInfoTSet")
 load(
     ":python_library.bzl",
     "create_python_library_info",
@@ -109,11 +109,16 @@ def prebuilt_python_library_impl(ctx: AnalysisContext) -> list[Provider]:
     if ctx.attrs._python_toolchain[PythonToolchainInfo].pyc_compilation_enabled:
         bytecode = compile_manifests(ctx, [src_manifest])
 
+    source_db_no_deps = create_source_db_no_deps_from_manifest(ctx, src_manifest)
+
     lazy_imports_analyzer = get_lazy_imports_analyzer(ctx)
-    lazy_imports_cache_output = None
+    lazy_imports_library = None
     if lazy_imports_analyzer != None:
         # Declared for every library; the action only runs when an incrementally analyzed binary reads it.
-        lazy_imports_cache_output = ctx.actions.declare_output("safer_lazy_imports/library-cache.bin")
+        lazy_imports_library = LazyImportsLibrary(
+            cache = ctx.actions.declare_output("safer_lazy_imports/library-cache.bin"),
+            source_db = source_db_no_deps,
+        )
 
     library_info = create_python_library_info(
         ctx.actions,
@@ -129,7 +134,7 @@ def prebuilt_python_library_impl(ctx: AnalysisContext) -> list[Provider]:
             children = [],
         ),
         is_native_dep = False,
-        lazy_imports_cache = lazy_imports_cache_output,
+        lazy_imports_library = lazy_imports_library,
     )
     providers.append(library_info)
 
@@ -150,17 +155,16 @@ def prebuilt_python_library_impl(ctx: AnalysisContext) -> list[Provider]:
     )
     providers.append(linkable_graph)
 
-    source_db_no_deps = create_source_db_no_deps_from_manifest(ctx, src_manifest)
     sub_targets = {"source-db-no-deps": [source_db_no_deps, create_python_source_db_info(library_info.manifests)]}
 
-    if lazy_imports_cache_output != None:
+    if lazy_imports_library != None:
         run_lazy_imports_library_analyzer(
             ctx,
             lazy_imports_analyzer,
-            lazy_imports_cache_output,
-            source_db_no_deps,
+            lazy_imports_library.cache,
+            lazy_imports_library.source_db,
         )
-        sub_targets["lazy-import-cache"] = [DefaultInfo(default_output = lazy_imports_cache_output)]
+        sub_targets["lazy-import-cache"] = [DefaultInfo(default_output = lazy_imports_library.cache)]
     providers.append(DefaultInfo(default_output = source, sub_targets = sub_targets))
 
     # C++ resources.

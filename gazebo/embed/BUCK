@@ -45,7 +45,7 @@ rust_library(
         "strong_hash",
     ],
     modifiers = [
-        # @oss-disable[end= ]: "ovr_config//rust:panic_unwind",
+        # @oss-disable[end= ]: "ovr_config//rust:panic[unwind]",
     ],
     unittests_miri = True,
     deps = [

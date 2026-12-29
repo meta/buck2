@@ -32,7 +32,7 @@ rust_library(
     # the monorepo are not made to take the dependency.
     features = ["pagable_dep"],
     modifiers = [
-        # @oss-disable[end= ]: "ovr_config//rust:panic_unwind",
+        # @oss-disable[end= ]: "ovr_config//rust:panic[unwind]",
     ],
     rustc_flags = [
         "--cfg=rust_nightly",

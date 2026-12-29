@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use std::io;
 use std::time::Duration;
 
 use buck2_cli_proto::StatusResponse;
@@ -50,8 +51,18 @@ impl StatusCommand {
                 let root = ctx.paths()?.roots.common_buckd_dir()?;
                 let walker = WalkDir::new(&root).follow_links(false).into_iter();
                 for entry in walker {
-                    let entry =
-                        entry.map_err(|e| from_any_with_tag(e, buck2_error::ErrorTag::Tier0))?;
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        // The directory is created by the first daemon, and a daemon's files go
+                        // away as it exits, so a missing path means there is no daemon there.
+                        Err(e)
+                            if e.io_error()
+                                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+                        {
+                            continue;
+                        }
+                        Err(e) => return Err(from_any_with_tag(e, buck2_error::ErrorTag::Tier0)),
+                    };
                     if entry.file_type().is_dir() {
                         let dir = DaemonDir {
                             path: entry.into_path().try_into()?,

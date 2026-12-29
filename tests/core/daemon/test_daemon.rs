@@ -641,6 +641,20 @@ async fn test_status_all(buck: &Buck) -> anyhow::Result<()> {
     )
 }
 
+#[buck_test]
+async fn test_status_all_before_any_daemon(buck: &mut Buck, tmp_path: &Path) -> anyhow::Result<()> {
+    // No daemon has started under this home, so the directory daemons are created in does not
+    // exist.
+    buck.set_env("BUCK2_TEST_HOME_DIR", tmp_path.join("home"));
+    let status_all: Vec<Value> = serde_json::from_str(&buck.status(&["--all"]).await?.stdout)?;
+    assert!(
+        status_all.is_empty(),
+        "Expected no daemons: {}",
+        serde_json::to_string_pretty(&status_all)?
+    );
+    Ok(())
+}
+
 #[buck_test(env = [("BUCK_LOG", "buck2_client_ctx::daemon::client::kill=debug")])]
 async fn test_no_buckd_kills_existing_daemon(buck: &Buck) -> anyhow::Result<()> {
     buck.audit(&["cell"]).await?; // Start the daemon

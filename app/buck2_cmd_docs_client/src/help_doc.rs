@@ -195,8 +195,13 @@ fn cmd_content_markdown(
     // The text is written out directly rather than through a clap help template, which would
     // treat every `{...}` in the help text as a template tag.
     let name = cmd.get_display_name().unwrap_or_else(|| cmd.get_name());
-    let usage = cmd.clone().render_usage().to_string();
-    let usage = usage.strip_prefix("Usage: ").unwrap_or(&usage).to_owned();
+    // Let clap qualify generated usage without prepending the path to an override.
+    let usage = cmd
+        .clone()
+        .bin_name(format!("{prefix} {}", cmd.get_name()))
+        .render_usage()
+        .to_string();
+    let usage = usage.strip_prefix("Usage: ").unwrap_or(&usage);
 
     // header
     writeln!(
@@ -206,7 +211,7 @@ fn cmd_content_markdown(
 
 {about}
 
-**Usage**: `{prefix} {usage}`
+**Usage**: `{usage}`
 "
     )?;
 

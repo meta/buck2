@@ -152,7 +152,7 @@ proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 prost = { version = "0.14.6", default-features = false }
 prost-types = { version = "0.14.4", features = ["std"], default-features = false }
 protoc-bin-vendored = "3.3.0"
-psutil = "5.4.0"
+psutil = "5.4.1"
 ptyprocess = "0.5.0"
 quick-xml = { version = "0.43.0", features = ["overlapped-lists", "serialize"] }
 quickcheck = "1.1"

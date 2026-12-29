@@ -8612,9 +8612,9 @@ dependencies = [
 
 [[package]]
 name = "psutil"
-version = "5.4.0"
+version = "5.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e544b9b9436e4bc389214d2a0a7c36a92eef2fd7693a8933b364f1ca21906d87"
+checksum = "a46166449c5c92a88b622cd7a0a3b299462aecf484041ca0b56e4ad0201a60c0"
 dependencies = [
  "cfg-if",
  "darwin-libproc",

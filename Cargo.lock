@@ -323,7 +323,7 @@ dependencies = [
  "nom 7.1.3",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
 ]
 
@@ -758,7 +758,7 @@ dependencies = [
  "once_cell",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -2156,7 +2156,7 @@ dependencies = [
  "smallvec",
  "starlark_syntax",
  "superconsole",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "toml",
  "tonic",
@@ -2870,7 +2870,7 @@ dependencies = [
  "libc",
  "perf-event",
  "smallvec",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -3885,7 +3885,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -4562,7 +4562,7 @@ dependencies = [
  "smallvec",
  "static_assertions",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tracing",
  "variant_name",
@@ -4608,7 +4608,7 @@ dependencies = [
  "allocative",
  "cmp_any",
  "dupe",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -4621,7 +4621,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "pin-project",
  "smallvec",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
 ]
 
@@ -4887,7 +4887,7 @@ dependencies = [
  "epaint",
  "log",
  "profiling",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "type-map",
  "web-time",
  "wgpu",
@@ -5801,7 +5801,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "log",
  "presser",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "windows 0.62.2",
 ]
 
@@ -5976,7 +5976,7 @@ version = "0.1.0"
 dependencies = [
  "hashbrown 0.17.2",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -7202,7 +7202,7 @@ dependencies = [
  "once_cell",
  "rustc-hash 1.1.0",
  "spirv",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "unicode-ident",
 ]
 
@@ -7215,7 +7215,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
  "rustc-hash 1.1.0",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -7999,7 +7999,7 @@ dependencies = [
  "static_interner",
  "strong_hash",
  "take_mut",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "triomphe",
 ]
@@ -8625,7 +8625,7 @@ dependencies = [
  "num_cpus",
  "once_cell",
  "platforms",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "unescape",
 ]
 
@@ -8939,7 +8939,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -9018,7 +9018,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-stream",
  "tokio-util 0.7.20",
@@ -9070,7 +9070,7 @@ dependencies = [
  "serde_json",
  "sha1 0.11.0",
  "tempfile",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "toml",
  "toml_edit",
@@ -9134,7 +9134,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
 dependencies = [
  "hashbrown 0.16.1",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -9193,7 +9193,7 @@ dependencies = [
  "salsa",
  "similar",
  "supports-hyperlinks",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tracing",
  "ty_static",
  "web-time",
@@ -9265,7 +9265,7 @@ dependencies = [
  "ruff_text_size",
  "serde",
  "serde_json",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "uuid",
 ]
 
@@ -9290,7 +9290,7 @@ dependencies = [
  "rustc-hash 2.1.5",
  "serde",
  "thin-vec",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -9319,7 +9319,7 @@ dependencies = [
  "serde",
  "smallvec",
  "static_assertions",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tracing",
 ]
 
@@ -10113,7 +10113,7 @@ dependencies = [
  "log",
  "memmap2",
  "rustix 1.1.7",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "wayland-backend",
  "wayland-client",
  "wayland-csd-frame",
@@ -10269,7 +10269,7 @@ dependencies = [
  "strong_hash",
  "strsim",
  "textwrap",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "triomphe",
 ]
@@ -10291,7 +10291,7 @@ dependencies = [
  "serde_json",
  "starlark",
  "starlark_lsp",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tower-lsp-server",
  "walkdir 3.1.1",
 ]
@@ -10361,7 +10361,7 @@ dependencies = [
  "starlark",
  "starlark_syntax",
  "textwrap",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tower-lsp-server",
 ]
 
@@ -10399,7 +10399,7 @@ dependencies = [
  "serde_json",
  "starlark_map",
  "strum",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -10506,7 +10506,7 @@ dependencies = [
  "nix 0.32.0",
  "pin-project",
  "take_mut",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "tokio",
  "tokio-stream",
  "tokio-util 0.7.20",
@@ -10657,7 +10657,7 @@ dependencies = [
  "lazy-regex",
  "minimad",
  "serde",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "unicode-width 0.1.14",
 ]
 
@@ -10799,11 +10799,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
- "thiserror-impl 2.0.24",
+ "thiserror-impl 2.0.27",
 ]
 
 [[package]]
@@ -10819,13 +10819,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.24"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.12",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -10850,7 +10851,7 @@ dependencies = [
 name = "three_billion_instructions"
 version = "0.1.0"
 dependencies = [
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -11533,7 +11534,7 @@ dependencies = [
  "log",
  "peniko",
  "smallvec",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -11942,7 +11943,7 @@ dependencies = [
  "log",
  "ordered-float 4.6.0",
  "strsim",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "wezterm-dynamic-derive",
 ]
 
@@ -11970,7 +11971,7 @@ dependencies = [
  "num-traits",
  "ordered-float 4.6.0",
  "serde",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "vtparse",
  "wezterm-blob-leases",
  "wezterm-color-types",
@@ -12066,7 +12067,7 @@ dependencies = [
  "raw-window-handle",
  "rustc-hash 1.1.0",
  "smallvec",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
  "wgpu-core-deps-wasm",
@@ -12157,7 +12158,7 @@ dependencies = [
  "renderdoc-sys",
  "smallvec",
  "static_assertions",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "wasm-bindgen",
  "wayland-sys",
  "web-sys",
@@ -12713,7 +12714,7 @@ dependencies = [
  "oid-registry",
  "ring",
  "rusticata-macros",
- "thiserror 2.0.24",
+ "thiserror 2.0.27",
  "time",
 ]
 

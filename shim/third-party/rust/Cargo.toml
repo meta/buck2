@@ -148,7 +148,7 @@ pin-project = "1.2.0"
 plist = "1.11.0"
 postcard = { version = "1.2.0", features = ["use-crc", "use-std"] }
 pretty_assertions = { version = "1.4.1", features = ["alloc"], default-features = false }
-proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+proc-macro2 = { version = "1.0.113", features = ["span-locations"] }
 prost = { version = "0.14.6", default-features = false }
 prost-types = { version = "0.14.4", features = ["std"], default-features = false }
 protoc-bin-vendored = "3.3.0"

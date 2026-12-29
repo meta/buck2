@@ -273,7 +273,8 @@ pub enum ArgValueContent {
     ExternalRunnerSpecValue(ExternalRunnerSpecValue),
     DeclaredOutput(OutputName),
     /// An argsfile the test runner has already encoded, standing in for the arguments it holds.
-    /// Buck materializes it as an input to the test and expands this argument to `@<path>`.
+    /// Buck materializes it as a test input and formats its path as `@{}` by default.
+    /// A caller can supply `ArgValue::format` for a framework-specific flagfile argument.
     ArgsfileContents(Vec<u8>),
 }
 

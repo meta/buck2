@@ -1913,8 +1913,8 @@ impl BuckTestOrchestrator<'_> {
         })
     }
 
-    /// Replaces each argument carrying argsfile contents with `@<path>`, and returns the files as
-    /// action inputs.
+    /// Replaces each argument carrying argsfile contents with a formatted path (default `@<path>`)
+    /// and returns the files as action inputs.
     ///
     /// Writing them here, before an executor is chosen, makes each file an input of the action,
     /// so it is hashed into the action digest and reaches remote execution, local execution and
@@ -1935,12 +1935,6 @@ impl BuckTestOrchestrator<'_> {
                 expanded.push(ExpandableArg::Value(arg));
                 continue;
             };
-            if arg.format.is_some() {
-                return Err(internal_error!(
-                    "Argsfile contents do not support a format string"
-                ));
-            }
-
             let digest =
                 TrackedFileDigest::from_content(&contents, digest_config.cas_digest_config());
             let content_hash = ContentBasedPathHash::new(digest.raw_digest().as_bytes())?;
@@ -1972,7 +1966,10 @@ impl BuckTestOrchestrator<'_> {
             .await
             .buck_error_context("Failed to write test argsfile")?;
 
-            expanded.push(ExpandableArg::Argsfile(project_rel_path));
+            expanded.push(ExpandableArg::Argsfile {
+                path: project_rel_path,
+                format: arg.format.unwrap_or_else(|| "@{}".to_owned()),
+            });
             inputs.push(CommandExecutionInput::ActionMetadata(ActionMetadataBlob {
                 digest,
                 path,
@@ -2524,15 +2521,18 @@ impl Drop for BuckTestOrchestrator<'_> {
 enum ExpandableArg {
     Value(ArgValue),
     /// An argsfile the runner supplied, already written and part of the action's inputs.
-    Argsfile(ProjectRelativePathBuf),
+    Argsfile {
+        path: ProjectRelativePathBuf,
+        format: String,
+    },
 }
 
-/// Renders an argsfile argument as `@<path>`.
-fn push_argsfile_arg(
-    fmt: &mut CommandLineBuilder<'_, '_>,
+fn push_argsfile_arg<'v>(
+    fmt: &mut CommandLineBuilder<'v, '_>,
     path: ProjectRelativePathBuf,
+    format: &'v str,
 ) -> buck2_error::Result<()> {
-    fmt.push_scope_format("@{}");
+    fmt.push_scope_format(format);
     fmt.push_project_path(path)?;
     fmt.pop_scope();
     Ok(())
@@ -2696,7 +2696,9 @@ impl<'a> Execute2RequestExpander<'a> {
         );
         for var in cmd.iter() {
             match var {
-                ExpandableArg::Argsfile(path) => push_argsfile_arg(&mut cmd_fmt, path.clone())?,
+                ExpandableArg::Argsfile { path, format } => {
+                    push_argsfile_arg(&mut cmd_fmt, path.clone(), format)?;
+                }
                 ExpandableArg::Value(var) => Self::expand_arg_value(
                     &mut cmd_fmt,
                     declared_outputs,

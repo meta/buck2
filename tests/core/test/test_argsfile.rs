@@ -64,24 +64,21 @@ async fn test_runner_argsfile_reaches_the_test_locally(buck: &Buck) -> anyhow::R
 }
 
 #[buck_test(meta_only = "tpx")]
-async fn oversized_gtest_filter_exceeds_the_local_exec_limit(buck: &Buck) -> anyhow::Result<()> {
+async fn oversized_gtest_filter_reaches_the_local_binary(buck: &Buck) -> anyhow::Result<()> {
     if !cfg!(target_os = "linux") {
         return Ok(());
     }
-    let output = buck
-        .test(&[
-            "-c",
-            "test.local_enabled=true",
-            "-c",
-            "test.remote_enabled=false",
-            "//:gtest_flagfile",
-            "--",
-            "--regex",
-            r"LargeSuite\.Keep",
-        ])
-        .await
-        .expect_failure();
-    output.assert_stderr_matches("Argument list too long|E2BIG|os error 7");
+    buck.test(&[
+        "-c",
+        "test.local_enabled=true",
+        "-c",
+        "test.remote_enabled=false",
+        "//:gtest_flagfile",
+        "--",
+        "--regex",
+        r"LargeSuite\.Keep",
+    ])
+    .await?;
     Ok(())
 }
 

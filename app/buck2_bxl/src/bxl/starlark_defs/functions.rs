@@ -201,7 +201,7 @@ pub(crate) fn register_artifact_function(builder: &mut GlobalsBuilder) {
     /// def _impl_get_paths_without_materialization(ctx):
     ///     node = ctx.configured_targets("root//bin:the_binary")
     ///     providers = ctx.analysis(node).providers()
-    ///     path = get_paths_without_materialization(providers[RunInfo], abs=True) # Note this artifact is NOT ensured or materialized
+    ///     path = get_paths_without_materialization(providers[RunInfo], ctx, abs=True) # Note this artifact is NOT ensured or materialized
     ///     ctx.output.print(path)
     /// ```
     fn get_paths_without_materialization<'v>(

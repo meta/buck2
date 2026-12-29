@@ -226,7 +226,7 @@ async-condvar-fair = { version = "1.0.1", features = ["parking_lot_0_12", "tokio
 async-recursion = "1.2.0"
 async-scoped = { version = "0.9", features = ["use-tokio"] }
 async-stream = "0.3"
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 backtrace = "0.3.77"
 base64 = { version = "0.23.1", features = ["alloc"] }
 bincode = { version = "2", features = ["serde"] }

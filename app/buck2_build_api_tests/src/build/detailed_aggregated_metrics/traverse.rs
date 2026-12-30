@@ -182,7 +182,6 @@ mod tests {
             let idx = key.action_index().0;
             let output = self.artifact_for_key(&key);
             let action = RegisteredAction::new(
-                key.dupe(),
                 Box::new(SimpleAction::new(
                     inputs.into_iter().duped().collect(),
                     buck_mut_insertion_set! {output.dupe()},

@@ -625,10 +625,8 @@ mod tests {
         index: u32,
         inputs: Vec<&ArtifactGroup>,
     ) -> (ActionKey, BuildArtifact, Arc<RegisteredAction>) {
-        let action_key = ActionKey::new(holder_key.dupe(), ActionIndex::new(index));
         let output = create_build_artifact(holder_key, index);
         let action = Arc::new(RegisteredAction::new(
-            action_key.dupe(),
             Box::new(MockAction::new(
                 inputs.into_iter().cloned().collect(),
                 BuckMutInsertionSet::from([output.dupe()]),
@@ -636,7 +634,7 @@ mod tests {
             )),
             CommandExecutorConfig::testing_local(),
         ));
-        (action_key, output, action)
+        (output.key().dupe(), output, action)
     }
 
     #[test]
@@ -758,7 +756,6 @@ mod tests {
 
         let producer_key = ActionKey::new(holder_key.dupe(), ActionIndex::new(2));
         let producer_action = Arc::new(RegisteredAction::new(
-            producer_key.dupe(),
             Box::new(MockAction {
                 count_inputs_calls: true,
                 ..MockAction::new(

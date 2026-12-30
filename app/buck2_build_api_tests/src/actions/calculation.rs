@@ -14,13 +14,11 @@ use std::sync::Mutex;
 
 use buck2_analysis::analysis::calculation::AnalysisKey;
 use buck2_artifact::actions::key::ActionIndex;
-use buck2_artifact::actions::key::ActionKey;
 use buck2_artifact::artifact::artifact_type::Artifact;
 use buck2_artifact::artifact::artifact_type::testing::BuildArtifactTestingExt;
 use buck2_artifact::artifact::build_artifact::BuildArtifact;
 use buck2_artifact::artifact::output_type::OutputType;
 use buck2_artifact::artifact::source_artifact::SourceArtifact;
-use buck2_build_api::actions::Action;
 use buck2_build_api::actions::RegisteredAction;
 use buck2_build_api::actions::calculation::ActionCalculation;
 use buck2_build_api::actions::execute::dice_data::CommandExecutorResponse;
@@ -113,32 +111,30 @@ fn create_test_configured_target_label() -> ConfiguredTargetLabel {
     TargetLabel::testing_parse("cell//pkg:foo").configure(ConfigurationData::testing_new())
 }
 
-fn create_test_build_artifact() -> BuildArtifact {
-    let configured_target_label = create_test_configured_target_label();
-    let deferred_id = ActionIndex::new(0);
-    BuildArtifact::testing_new(configured_target_label, "bar.out", deferred_id)
-}
-
 fn create_test_source_artifact(package_label: &str, target_name: &str) -> SourceArtifact {
     SourceArtifact::new(SourcePath::testing_new(package_label, target_name))
 }
 
-fn registered_action(
-    build_artifact: BuildArtifact,
-    action: Box<dyn Action>,
-) -> Arc<RegisteredAction> {
-    let registered_action = RegisteredAction::new(
-        build_artifact.key().dupe(),
-        action,
-        CommandExecutorConfig::testing_local(),
+fn test_action(cmd: Vec<String>) -> (BuildArtifact, Arc<RegisteredAction>) {
+    let output = BuildArtifact::testing_new(
+        create_test_configured_target_label(),
+        "bar.out",
+        ActionIndex::new(0),
     );
-    Arc::new(registered_action)
+    let action = SimpleAction::new(
+        buck_mut_insertion_set![],
+        buck_mut_insertion_set![output.dupe()],
+        cmd,
+        Category::new("fake_action").unwrap(),
+        None,
+    );
+    let action = RegisteredAction::new(Box::new(action), CommandExecutorConfig::testing_local());
+    (output, Arc::new(action))
 }
 
 fn mock_analysis_for_action_resolution(
     dice_builder: DiceBuilder,
-    action_key: &ActionKey,
-    registered_action_arc: Arc<RegisteredAction>,
+    action: Arc<RegisteredAction>,
 ) -> DiceBuilder {
     let configured_target_label = create_test_configured_target_label();
     let node = ConfiguredTargetNode::testing_new(
@@ -149,13 +145,14 @@ fn mock_analysis_for_action_resolution(
         None,
     );
 
+    let holder_key = action.key().holder_key().dupe();
     assert_eq!(
-        &DeferredHolderKey::Base(BaseDeferredKey::TargetLabel(configured_target_label.dupe())),
-        action_key.holder_key()
+        DeferredHolderKey::Base(BaseDeferredKey::TargetLabel(configured_target_label.dupe())),
+        holder_key
     );
 
     let mut actions = RecordedActions::new(1);
-    actions.insert(action_key.dupe(), registered_action_arc);
+    actions.insert(action.key().dupe(), action);
 
     // Action execution must obtain telemetry from its analysis holder. Leave the
     // configured-node key unmocked so an accidental graph lookup fails this test.
@@ -163,11 +160,7 @@ fn mock_analysis_for_action_resolution(
         AnalysisKey(configured_target_label.dupe()),
         ResultMaybeCompatible::Compatible(
             AnalysisResult::new(
-                RecordedAnalysisValues::testing_new(
-                    action_key.holder_key().dupe(),
-                    Vec::new(),
-                    actions,
-                ),
+                RecordedAnalysisValues::testing_new(holder_key, Vec::new(), actions),
                 None,
                 BuckFixedSortedMap::default(),
                 0,
@@ -183,7 +176,7 @@ fn mock_analysis_for_action_resolution(
 async fn make_default_dice_state(
     dry_run_tracker: Arc<Mutex<Vec<DryRunEntry>>>,
     temp_fs: &ProjectRootTemp,
-    mocks: Vec<Box<dyn FnOnce(DiceBuilder) -> DiceBuilder>>,
+    action: Arc<RegisteredAction>,
 ) -> buck2_error::Result<DiceTransaction> {
     let fs = temp_fs.path().dupe();
 
@@ -193,17 +186,14 @@ async fn make_default_dice_state(
     );
     let output_path = ProjectRelativePathBuf::unchecked_new("buck-out/v2".into());
 
-    let mut dice_builder = DiceBuilder::new();
-    dice_builder = dice_builder.set_data(|data| {
+    let dice_builder = DiceBuilder::new().set_data(|data| {
         data.set_testing_io_provider(temp_fs);
         data.set_digest_config(DigestConfig::testing_default());
         data.set_invalidation_tracking_config(true);
         data.set_detailed_aggregated_metrics_handle(DetailedAggregatedMetricsHandle::new());
     });
 
-    for mock in mocks.into_iter() {
-        dice_builder = mock(dice_builder);
-    }
+    let dice_builder = mock_analysis_for_action_resolution(dice_builder, action);
 
     let mut extra = UserComputationData::new();
     extra.set_keep_going(true);
@@ -271,30 +261,15 @@ async fn make_default_dice_state(
 #[tokio::test]
 async fn test_get_action_for_artifact() -> buck2_error::Result<()> {
     buck2_certs::certs::maybe_setup_cryptography();
-    let build_artifact = create_test_build_artifact();
-    let registered_action = registered_action(
-        build_artifact.dupe(),
-        Box::new(SimpleAction::new(
-            buck_mut_insertion_set![],
-            buck_mut_insertion_set![build_artifact.dupe()],
-            vec![],
-            Category::new("fake_action").unwrap(),
-            None,
-        )),
-    );
+    let (build_artifact, registered_action) = test_action(vec![]);
 
-    let mut dice_builder = DiceBuilder::new();
-    dice_builder = mock_analysis_for_action_resolution(
-        dice_builder,
-        build_artifact.key(),
-        registered_action.dupe(),
-    );
-    let dice_computations = dice_builder
-        .build(UserComputationData::new())
-        .await
-        .unwrap()
-        .commit()
-        .await;
+    let dice_computations =
+        mock_analysis_for_action_resolution(DiceBuilder::new(), registered_action.dupe())
+            .build(UserComputationData::new())
+            .await
+            .unwrap()
+            .commit()
+            .await;
 
     let result = with_dispatcher_async(
         EventDispatcher::null(),
@@ -309,31 +284,11 @@ async fn test_get_action_for_artifact() -> buck2_error::Result<()> {
 async fn test_build_action() -> buck2_error::Result<()> {
     buck2_certs::certs::maybe_setup_cryptography();
     let temp_fs = ProjectRootTemp::new()?;
-    let build_artifact = create_test_build_artifact();
-    let registered_action = registered_action(
-        build_artifact.dupe(),
-        Box::new(SimpleAction::new(
-            buck_mut_insertion_set![],
-            buck_mut_insertion_set![build_artifact.dupe()],
-            vec!["foo".to_owned(), "cmd".to_owned()],
-            Category::new("fake_action").unwrap(),
-            None,
-        )),
-    );
+    let (build_artifact, registered_action) = test_action(vec!["foo".into(), "cmd".into()]);
 
     let dry_run_tracker = Arc::new(Mutex::new(vec![]));
-    let dice_computations = make_default_dice_state(
-        dry_run_tracker.dupe(),
-        &temp_fs,
-        vec![{
-            let action = registered_action.dupe();
-            let action_key = build_artifact.key().dupe();
-            Box::new(move |builder| {
-                mock_analysis_for_action_resolution(builder, &action_key, action)
-            })
-        }],
-    )
-    .await?;
+    let dice_computations =
+        make_default_dice_state(dry_run_tracker.dupe(), &temp_fs, registered_action.dupe()).await?;
 
     let result =
         ActionCalculation::build_action(&mut dice_computations.ctx(), registered_action.key())
@@ -360,27 +315,11 @@ async fn test_build_action() -> buck2_error::Result<()> {
 async fn test_build_artifact() -> buck2_error::Result<()> {
     buck2_certs::certs::maybe_setup_cryptography();
     let temp_fs = ProjectRootTemp::new()?;
-    let build_artifact = create_test_build_artifact();
-    let registered_action = registered_action(
-        build_artifact.dupe(),
-        Box::new(SimpleAction::new(
-            buck_mut_insertion_set![],
-            buck_mut_insertion_set![build_artifact.dupe()],
-            vec!["bar".to_owned(), "cmd".to_owned()],
-            Category::new("fake_action").unwrap(),
-            None,
-        )),
-    );
+    let (build_artifact, registered_action) = test_action(vec!["bar".into(), "cmd".into()]);
 
     let dry_run_tracker = Arc::new(Mutex::new(vec![]));
-    let dice_computations = make_default_dice_state(dry_run_tracker.dupe(), &temp_fs, {
-        let registered_action = registered_action.dupe();
-        let action_key = build_artifact.key().dupe();
-        vec![Box::new(move |builder| {
-            mock_analysis_for_action_resolution(builder, &action_key, registered_action)
-        })]
-    })
-    .await?;
+    let dice_computations =
+        make_default_dice_state(dry_run_tracker.dupe(), &temp_fs, registered_action).await?;
 
     let result = with_dispatcher_async(
         EventDispatcher::null(),
@@ -408,27 +347,11 @@ async fn test_build_artifact() -> buck2_error::Result<()> {
 async fn test_ensure_artifact_build_artifact() -> buck2_error::Result<()> {
     buck2_certs::certs::maybe_setup_cryptography();
     let temp_fs = ProjectRootTemp::new()?;
-    let build_artifact = create_test_build_artifact();
-    let registered_action = registered_action(
-        build_artifact.dupe(),
-        Box::new(SimpleAction::new(
-            buck_mut_insertion_set![],
-            buck_mut_insertion_set![build_artifact.dupe()],
-            vec!["ensure".to_owned(), "cmd".to_owned()],
-            Category::new("fake_action").unwrap(),
-            None,
-        )),
-    );
+    let (build_artifact, registered_action) = test_action(vec!["ensure".into(), "cmd".into()]);
 
     let dry_run_tracker = Arc::new(Mutex::new(vec![]));
-    let dice_computations = make_default_dice_state(dry_run_tracker.dupe(), &temp_fs, {
-        let registered_action = registered_action.dupe();
-        let action_key = build_artifact.key().dupe();
-        vec![Box::new(move |builder| {
-            mock_analysis_for_action_resolution(builder, &action_key, registered_action)
-        })]
-    })
-    .await?;
+    let dice_computations =
+        make_default_dice_state(dry_run_tracker.dupe(), &temp_fs, registered_action).await?;
 
     let result = with_dispatcher_async(
         EventDispatcher::null(),

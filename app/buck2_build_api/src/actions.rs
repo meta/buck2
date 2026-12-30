@@ -26,6 +26,8 @@
 
 use std::borrow::Cow;
 use std::fmt::Debug;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::ops::ControlFlow;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -73,7 +75,6 @@ use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
 use buck2_hash::buck_mut_insertion_map;
 use buck2_http::HttpClient;
-use derivative::Derivative;
 use derive_more::Display;
 use dice_futures::cancellation::CancellationContext;
 use pagable::Pagable;
@@ -427,44 +428,44 @@ pub struct ActionName {
     pub identifier: Option<String>,
 }
 
-#[derive(Derivative, Debug, Display, Allocative, Pagable)]
-#[derivative(Eq, Hash, PartialEq)]
-#[display("Action(key={}, name={})", key, action.name())]
+#[derive(Debug, Display, Allocative, Pagable)]
+#[display("Action(key={}, name={})", action.first_output().key(), action.name())]
 pub struct RegisteredAction {
-    /// The key uniquely identifies a registered action.
-    /// The key to the action is a one to one mapping.
-    key: ActionKey,
-    #[derivative(Hash = "ignore", PartialEq = "ignore")]
     action: Box<dyn Action>,
-    #[derivative(Hash = "ignore", PartialEq = "ignore")]
     executor_config: Arc<CommandExecutorConfig>,
     /// For actions of rules that declare named execution groups, the execution group whose
     /// platform `executor_config` comes from; `None` for rules without named groups. Boxed so the
     /// field is one word: only actions of rules with named groups allocate.
-    #[derivative(Hash = "ignore", PartialEq = "ignore")]
     execution_group: Option<Box<ExecutionGroup>>,
 }
 
-// One word for the group keeps the `Arc` allocation in the same allocator size class.
-buck2_util::size_assert::words_of_type!(RegisteredAction, 8);
+buck2_util::size_assert::words_of_type!(RegisteredAction, 4);
+
+impl PartialEq for RegisteredAction {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for RegisteredAction {}
+
+impl Hash for RegisteredAction {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
+}
 
 impl RegisteredAction {
-    pub fn new(
-        key: ActionKey,
-        action: Box<dyn Action>,
-        executor_config: Arc<CommandExecutorConfig>,
-    ) -> Self {
-        Self::new_in_group(key, action, executor_config, None)
+    pub fn new(action: Box<dyn Action>, executor_config: Arc<CommandExecutorConfig>) -> Self {
+        Self::new_in_group(action, executor_config, None)
     }
 
     pub fn new_in_group(
-        key: ActionKey,
         action: Box<dyn Action>,
         executor_config: Arc<CommandExecutorConfig>,
         execution_group: Option<ExecutionGroup>,
     ) -> Self {
         Self {
-            key,
             action,
             executor_config,
             execution_group: execution_group.map(Box::new),
@@ -477,7 +478,7 @@ impl RegisteredAction {
 
     /// Gets the target label to the rule that created this action.
     pub fn owner(&self) -> &BaseDeferredKey {
-        self.key.owner()
+        self.key().owner()
     }
 
     /// Gets the action key, uniquely identifying this action in a target.
@@ -496,7 +497,7 @@ impl RegisteredAction {
     }
 
     pub fn key(&self) -> &ActionKey {
-        &self.key
+        self.action.first_output().key()
     }
 
     pub(crate) fn execution_config(&self) -> &CommandExecutorConfig {

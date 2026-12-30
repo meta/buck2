@@ -290,28 +290,42 @@ fn duplicate_category_identifier() {
 fn category_identifier_test(
     action_names: &[(&'static str, Option<&'static str>)],
 ) -> buck2_error::Result<()> {
-    let base = DeferredHolderKey::testing_new("cell//pkg:foo");
-    let mut actions = ActionsRegistry::new(
-        base.dupe(),
-        ExecutionPlatformResolution::new_for_testing(
-            Some(ExecutionPlatform::legacy_execution_platform(
-                CommandExecutorConfig::testing_local(),
-                ConfigurationNoExec::testing_new(),
-            )),
-            Vec::new(),
-        ),
-    );
-    for (category, identifier) in action_names {
-        let unregistered_action = SimpleUnregisteredAction::new(
-            buck_mut_insertion_set![],
-            vec![],
-            Category::new(category).unwrap(),
-            identifier.map(|i| i.to_owned()),
+    Heap::temp(|heap| {
+        let base = DeferredHolderKey::testing_new("cell//pkg:foo");
+        let mut actions = ActionsRegistry::new(
+            base.dupe(),
+            ExecutionPlatformResolution::new_for_testing(
+                Some(ExecutionPlatform::legacy_execution_platform(
+                    CommandExecutorConfig::testing_local(),
+                    ConfigurationNoExec::testing_new(),
+                )),
+                Vec::new(),
+            ),
         );
+        for (i, (category, identifier)) in action_names.iter().enumerate() {
+            let output = actions.declare_artifact(
+                None,
+                ForwardRelativePathBuf::unchecked_new(format!("out-{i}")),
+                OutputType::File,
+                None,
+                BuckOutPathKind::default(),
+                heap,
+            )?;
+            let unregistered_action = SimpleUnregisteredAction::new(
+                buck_mut_insertion_set![],
+                vec![],
+                Category::new(category).unwrap(),
+                identifier.map(|i| i.to_owned()),
+            );
 
-        actions.register(&base, buck_mut_insertion_set![], unregistered_action)?;
-    }
+            actions.register(
+                &base,
+                buck_mut_insertion_set![output.as_output()],
+                unregistered_action,
+            )?;
+        }
 
-    (actions.finalize()?)(&AnalysisValueFetcher::testing_new(base))?;
-    Ok(())
+        (actions.finalize()?)(&AnalysisValueFetcher::testing_new(base))?;
+        Ok(())
+    })
 }

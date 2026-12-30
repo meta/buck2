@@ -347,9 +347,8 @@ impl<'v> ActionsRegistry<'v> {
                 }
 
                 actions.insert(
-                    key.dupe(),
+                    key,
                     Arc::new(RegisteredAction::new_in_group(
-                        key,
                         action,
                         executor_config,
                         execution_group,
@@ -424,6 +423,7 @@ impl RecordedActions {
     }
 
     pub fn insert(&mut self, key: ActionKey, action: Arc<RegisteredAction>) {
+        debug_assert_eq!(&key, action.key());
         self.insert_action_lookup(
             key,
             RecordedActionLookup::Action(DeferredRegisteredAction(DeferredValue::new(action))),

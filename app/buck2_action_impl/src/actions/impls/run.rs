@@ -319,13 +319,16 @@ pub(crate) struct UnregisteredRunAction {
     pub(crate) allow_offline_output_cache: bool,
     pub(crate) force_full_hybrid_if_capable: bool,
     pub(crate) unique_input_inodes: bool,
+    pub(crate) expected_eligible_for_dedupe: Option<bool>,
+    pub(crate) execution_options: Option<Box<RunActionExecutionOptions>>,
+}
+
+#[derive(Debug, Allocative, Pagable)]
+pub(crate) struct RunActionExecutionOptions {
     pub(crate) remote_execution_dependencies: MiniBoxSlice<RemoteExecutorDependency>,
     pub(crate) re_gang_workers: MiniBoxSlice<ReGangWorker>,
-    // Since this is usually None, use a Box to avoid using memory that is the size
-    // of RemoteExecutorCustomImage.
     pub(crate) remote_execution_custom_image: Option<Box<RemoteExecutorCustomImage>>,
     pub(crate) meta_internal_extra_params: Arc<MetaInternalExtraParams>,
-    pub(crate) expected_eligible_for_dedupe: Option<bool>,
     pub(crate) timeout: Option<Duration>,
 }
 
@@ -1344,16 +1347,19 @@ impl RunAction {
             .with_local_environment_inheritance(EnvironmentInheritance::local_command_exclusions())
             .with_force_full_hybrid_if_capable(self.inner.force_full_hybrid_if_capable)
             .with_unique_input_inodes(self.inner.unique_input_inodes)
-            .with_remote_execution_dependencies(self.inner.remote_execution_dependencies.to_vec())
-            .with_re_gang_workers(self.inner.re_gang_workers.to_vec())
-            .with_remote_execution_custom_image(
-                self.inner.remote_execution_custom_image.clone().map(|s| *s),
-            )
-            .with_meta_internal_extra_params(self.inner.meta_internal_extra_params.clone())
             .with_outputs_for_error_handler(outputs_for_error_handler);
 
-        if let Some(timeout) = self.inner.timeout {
-            req = req.with_timeout(timeout);
+        if let Some(options) = &self.inner.execution_options {
+            req = req
+                .with_remote_execution_dependencies(options.remote_execution_dependencies.to_vec())
+                .with_re_gang_workers(options.re_gang_workers.to_vec())
+                .with_remote_execution_custom_image(
+                    options.remote_execution_custom_image.as_deref().cloned(),
+                )
+                .with_meta_internal_extra_params(options.meta_internal_extra_params.dupe());
+            if let Some(timeout) = options.timeout {
+                req = req.with_timeout(timeout);
+            }
         }
 
         if self.inner.no_outputs_cleanup || self.inner.incremental_remote_outputs {

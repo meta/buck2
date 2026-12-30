@@ -66,6 +66,7 @@ use starlark_map::small_map;
 
 use crate::actions::impls::dep_file_fingerprint::StarlarkDepFileFingerprint;
 use crate::actions::impls::run::MetadataParameter;
+use crate::actions::impls::run::RunActionExecutionOptions;
 use crate::actions::impls::run::StarlarkRunActionValues;
 use crate::actions::impls::run::UnregisteredRunAction;
 use crate::actions::impls::run::dep_files::RunActionDepFiles;
@@ -632,8 +633,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
 
         let re_custom_image = parse_custom_re_image(remote_execution_dynamic_image.into_option())?;
 
-        let extra_params =
-            parse_meta_internal_extra_params(meta_internal_extra_params.into_option())?;
+        let extra_params = meta_internal_extra_params.into_option();
 
         let timeout = match timeout_seconds.into_option() {
             Some(t) => {
@@ -658,6 +658,23 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             }
         }
 
+        let execution_options = if re_dependencies.is_empty()
+            && re_gang_workers.is_empty()
+            && re_custom_image.is_none()
+            && extra_params.is_none_or(StarlarkDict::is_empty)
+            && timeout.is_none()
+        {
+            None
+        } else {
+            Some(Box::new(RunActionExecutionOptions {
+                remote_execution_dependencies: re_dependencies,
+                re_gang_workers,
+                remote_execution_custom_image: re_custom_image,
+                meta_internal_extra_params: parse_meta_internal_extra_params(extra_params)?,
+                timeout,
+            }))
+        };
+
         let action = UnregisteredRunAction {
             category: action_category,
             executor_preference,
@@ -675,12 +692,8 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             allow_offline_output_cache,
             force_full_hybrid_if_capable,
             unique_input_inodes,
-            remote_execution_dependencies: re_dependencies,
-            re_gang_workers,
-            remote_execution_custom_image: re_custom_image,
-            meta_internal_extra_params: extra_params,
+            execution_options,
             expected_eligible_for_dedupe: expect_eligible_for_dedupe.into_option(),
-            timeout,
         };
 
         let expect_eligible_for_dedupe = expect_eligible_for_dedupe.into_option().unwrap_or(false);

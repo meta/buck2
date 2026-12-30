@@ -11,3 +11,10 @@ git_fetch(
     rev = read_config("test_git_fetch", "rev"),
     sub_targets = ["subdir"],
 )
+
+git_fetch(
+    name = "submodules.git",
+    repo = read_config("test_git_fetch", "repo"),
+    rev = read_config("test_git_fetch", "rev"),
+    update_submodules = True,
+)

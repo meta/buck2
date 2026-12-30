@@ -816,7 +816,11 @@ def ocaml_binary_impl(ctx: AnalysisContext) -> list[Provider]:
     cmd_nat.add("-cclib", "-lpthread")
     cmd_nat.add("-o", binary_nat.as_output())
     local_only = link_cxx_binary_locally(ctx)
-    ctx.actions.run(cmd_nat, category = "ocaml_link_native", local_only = local_only)
+
+    # An OCaml link runs the cxx linker over the same kind of corpus as a cxx
+    # binary link, so it takes the same local-slot weight.
+    link_weight = cxx_toolchain.linker_info.link_weight
+    ctx.actions.run(cmd_nat, category = "ocaml_link_native", local_only = local_only, weight = link_weight)
 
     cmxs_order, stbs_byt, _objs, cmis_byt, cmos, _cmxs, cmts_byt, cmtis_byt, _, _ = _compile_result_to_tuple(_compile(ctx, ocamlc, BuildMode("bytecode")))
     cmd_byt.add(stbs_byt, "-args", cmxs_order)
@@ -830,7 +834,7 @@ def ocaml_binary_impl(ctx: AnalysisContext) -> list[Provider]:
     cmd_byt.add("-cclib", "-lpthread")
     cmd_byt.add("-o", binary_byt.as_output())
     local_only = link_cxx_binary_locally(ctx)
-    ctx.actions.run(cmd_byt, category = "ocaml_link_bytecode", local_only = local_only)
+    ctx.actions.run(cmd_byt, category = "ocaml_link_bytecode", local_only = local_only, weight = link_weight)
 
     other_outputs = {
         "bytecode": cmis_byt + cmos,
@@ -913,9 +917,8 @@ def ocaml_object_impl(ctx: AnalysisContext) -> list[Provider]:
     cmd.add("-output-complete-obj")
     cmd.add("-o", obj.as_output())
     local_only = link_cxx_binary_locally(ctx)
-    ctx.actions.run(cmd, category = "ocaml_complete_obj_link", local_only = local_only)
+    ctx.actions.run(cmd, category = "ocaml_complete_obj_link", local_only = local_only, weight = cxx_toolchain.linker_info.link_weight)
 
-    cxx_toolchain = get_cxx_toolchain_info(ctx)
     ocaml_toolchain_runtime_deps = ocaml_toolchain.runtime_dep_link_extras
     linker_type = cxx_toolchain.linker_info.type
     link_infos = {}
@@ -1028,7 +1031,7 @@ def ocaml_shared_impl(ctx: AnalysisContext) -> list[Provider]:
     cmd_nat.add("-shared")
     cmd_nat.add("-o", binary_nat.as_output())
     local_only = link_cxx_binary_locally(ctx)
-    ctx.actions.run(cmd_nat, category = "ocaml_shared_link", local_only = local_only)
+    ctx.actions.run(cmd_nat, category = "ocaml_shared_link", local_only = local_only, weight = cxx_toolchain.linker_info.link_weight)
 
     other_outputs = {
         "bytecode": [],

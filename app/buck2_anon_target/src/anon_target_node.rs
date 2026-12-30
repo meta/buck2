@@ -631,7 +631,7 @@ mod tests {
             target.pagable_serialize(&mut serializer)?;
             let (bytes, arcs) = serializer.finish();
             let key = storage
-                .page_out_item(bytes, arcs, &ArcSerCache::new(), storage.storage_context())
+                .page_out_item(bytes, arcs, &ArcSerCache::new())
                 .map_err(|error| pagable::anyhow!("page out: {error:?}"))?;
             // So that an arc read from storage is a new allocation.
             storage.arc_cache().clear();

@@ -195,7 +195,7 @@ fn test_threads_read_a_list_with_starlark_values_below_it_on_helper_threads() ->
             .map_err(crate::Error::new_other)?;
         let (data, arcs) = ser.finish();
         let key = storage
-            .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+            .page_out_item(data, arcs, &ArcSerCache::new())
             .map_err(crate::Error::new_other)?;
         storage.flush().map_err(crate::Error::new_other)?;
         drop(listed);

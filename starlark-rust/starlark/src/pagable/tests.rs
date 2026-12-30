@@ -431,7 +431,7 @@ a.append(a)
     let top_key = {
         let finished = ArcSerCache::new();
         storage
-            .page_out_item(data, arcs, &finished, storage_ctx)
+            .page_out_item(data, arcs, &finished)
             .map_err(|e| match e {
                 PageOutError::Failed(e) => crate::Error::new_other(e),
                 PageOutError::Cancelled => panic!("unexpected Cancelled"),
@@ -2958,7 +2958,7 @@ fn page_in_heap_with_a_failed_slot() -> crate::Result<(
         .map_err(crate::Error::new_other)?;
     let (data, arcs) = ser.finish();
     let key = storage
-        .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+        .page_out_item(data, arcs, &ArcSerCache::new())
         .map_err(crate::Error::new_other)?;
     storage.flush().map_err(crate::Error::new_other)?;
     drop((good_root, bad_root));
@@ -3060,7 +3060,7 @@ fn test_serialization_index_keeps_up_with_concurrent_claims() -> crate::Result<(
     }
     let (data, arcs) = ser.finish();
     let key = storage
-        .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+        .page_out_item(data, arcs, &ArcSerCache::new())
         .map_err(crate::Error::new_other)?;
     storage.flush().map_err(crate::Error::new_other)?;
     drop(roots);
@@ -3401,7 +3401,7 @@ fn test_walks_over_a_slot_still_being_deserialized() -> crate::Result<()> {
         .map_err(crate::Error::new_other)?;
     let (data, arcs) = ser.finish();
     let key = storage
-        .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+        .page_out_item(data, arcs, &ArcSerCache::new())
         .map_err(crate::Error::new_other)?;
     storage.flush().map_err(crate::Error::new_other)?;
     drop((plain_root, parked_root, later_root));
@@ -3560,7 +3560,7 @@ fn round_trip_owned_pagable_ser_de_impl(
     let top_key = {
         let finished = ArcSerCache::new();
         storage
-            .page_out_item(data, arcs, &finished, storage_ctx)
+            .page_out_item(data, arcs, &finished)
             .map_err(crate::Error::new_other)?
     };
     drop(owned);
@@ -3987,7 +3987,7 @@ fn test_scope_cache_hit_retains_unlisted_target_in_each_owner() -> crate::Result
     }
     let (data, arcs) = ser.finish();
     let key = storage
-        .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+        .page_out_item(data, arcs, &ArcSerCache::new())
         .map_err(crate::Error::new_other)?;
     storage.flush().map_err(crate::Error::new_other)?;
     drop(target_owned);
@@ -4817,7 +4817,7 @@ fn ser_owned_frozen_value_into_storage(
     let (data, arcs) = ser.finish();
     let finished = ArcSerCache::new();
     let key = storage
-        .page_out_item(data, arcs, &finished, storage_ctx)
+        .page_out_item(data, arcs, &finished)
         .map_err(crate::Error::new_other)?;
     Ok(key)
 }
@@ -5053,7 +5053,7 @@ fn test_two_heaps_sealed_under_one_name_page_in_together() -> crate::Result<()> 
         .map_err(crate::Error::new_other)?;
     let (data, arcs) = ser.finish();
     let key = storage
-        .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+        .page_out_item(data, arcs, &ArcSerCache::new())
         .map_err(crate::Error::new_other)?;
     storage.flush().map_err(crate::Error::new_other)?;
     drop(root0);
@@ -5928,7 +5928,7 @@ b.append(a)
         let (data, arcs) = ser.finish();
         let finished = ArcSerCache::new();
         storage
-            .page_out_item(data, arcs, &finished, storage_ctx)
+            .page_out_item(data, arcs, &finished)
             .map_err(crate::Error::new_other)
     };
     let key_a = ser_one(&ofv_a).unwrap();
@@ -6038,7 +6038,7 @@ fn bench_owned_frozen_value_round_trip(
     let top_key = {
         let finished = ArcSerCache::new();
         storage
-            .page_out_item(data, arcs, &finished, storage_ctx)
+            .page_out_item(data, arcs, &finished)
             .map_err(crate::Error::new_other)?
     };
 
@@ -6171,7 +6171,7 @@ fn bench_pagable_ser_deser_by_value_type() -> crate::Result<()> {
         let top_key = {
             let finished = ArcSerCache::new();
             storage
-                .page_out_item(data, arcs, &finished, storage_ctx)
+                .page_out_item(data, arcs, &finished)
                 .map_err(crate::Error::new_other)?
         };
 
@@ -6349,9 +6349,7 @@ fn test_concurrent_page_in_waits_for_in_progress_key() {
         ofv.pagable_serialize(&mut ser).unwrap();
         let (data, arcs) = ser.finish();
         let finished = ArcSerCache::new();
-        storage
-            .page_out_item(data, arcs, &finished, storage_ctx)
-            .unwrap()
+        storage.page_out_item(data, arcs, &finished).unwrap()
     };
     let key_data = ser_one(&ofv_key);
     let map_data = ser_one(&ofv_map);
@@ -6446,7 +6444,7 @@ fn page_out_in_module(
     let top_key = {
         let finished = ArcSerCache::new();
         storage
-            .page_out_item(data, arcs, &finished, storage_ctx)
+            .page_out_item(data, arcs, &finished)
             .map_err(crate::Error::new_other)?
     };
 

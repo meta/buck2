@@ -812,11 +812,10 @@ pub trait PagableStorage: Send + Sync + 'static {
     /// Stores a previously-serialized item (and its transitively reachable arcs)
     /// to storage and returns its content-addressable [`DataKey`].
     ///
-    /// The caller is responsible for the initial serialization: obtain
-    /// `storage_context()`, build a [`SerializerForPaging`], serialize the value,
-    /// `.finish()` to obtain `(item_data, item_arcs)`, then pass them in here
-    /// along with the same `&StorageContext` (this method uses it to
-    /// recursively serialize nested arcs).
+    /// The caller is responsible for the initial serialization: build a
+    /// [`SerializerForPaging`] over this storage's `storage_context()`, serialize
+    /// the value, and `.finish()` to obtain `(item_data, item_arcs)`. Nested arcs
+    /// are serialized over the same context.
     ///
     /// `finished` is a cache of arc serialization identity → `ArcSerSlot` shared
     /// across workers to prevent duplicate serialization.
@@ -830,12 +829,9 @@ pub trait PagableStorage: Send + Sync + 'static {
         item_data: Vec<u8>,
         item_arcs: Vec<Box<dyn ArcEraseDyn>>,
         finished: &ArcSerCache,
-        storage_context: &StorageContext,
     ) -> Result<DataKey, PageOutError> {
         let (key, _ticket, _rows) =
-            self.page_out_item_ticketed(item_data, item_arcs, finished, storage_context, &|| {
-                false
-            })?;
+            self.page_out_item_ticketed(item_data, item_arcs, finished, &|| false)?;
         finished.bind_covered(self, &self.commit_frontier());
         Ok(key)
     }
@@ -865,7 +861,6 @@ pub trait PagableStorage: Send + Sync + 'static {
         item_data: Vec<u8>,
         item_arcs: Vec<Box<dyn ArcEraseDyn>>,
         finished: &ArcSerCache,
-        storage_context: &StorageContext,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(DataKey, WriteTicket, usize), PageOutError> {
         let mut cache = ArcSerCacheLocal::new(finished);
@@ -894,7 +889,7 @@ pub trait PagableStorage: Send + Sync + 'static {
         // worker can run out of tasks before its item is written. It then takes tasks that
         // others hand over, or parks until there is one or the item is written.
         let written = loop {
-            let ran = run_tasks(self, &mut tasks, &mut cache, storage_context, cancelled);
+            let ran = run_tasks(self, &mut tasks, &mut cache, cancelled);
             let written = item.written.get();
             if ran == Ran::Cancelled {
                 // The idle workers are unparked whether or not this one leaves tasks: after
@@ -1110,7 +1105,6 @@ fn run_tasks<S: PagableStorage + ?Sized>(
     storage: &S,
     tasks: &mut Vec<Task>,
     cache: &mut ArcSerCacheLocal<'_>,
-    storage_context: &StorageContext,
     cancelled: &dyn Fn() -> bool,
 ) -> Ran {
     let finished = cache.shared;
@@ -1139,7 +1133,7 @@ fn run_tasks<S: PagableStorage + ?Sized>(
                     continue;
                 }
 
-                let mut serializer = SerializerForPaging::new(storage_context);
+                let mut serializer = SerializerForPaging::new(storage.storage_context());
                 let (data, arcs) = match arc.serialize(&mut serializer) {
                     Ok(ArcSerializeOutcome::Serialized) => serializer.finish(),
                     Ok(ArcSerializeOutcome::ReuseDataKey(key)) => {

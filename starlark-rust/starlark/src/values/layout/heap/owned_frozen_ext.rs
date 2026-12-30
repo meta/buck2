@@ -1169,7 +1169,7 @@ mod tests {
             source.pagable_serialize(&mut ser).unwrap();
             let (bytes, arcs) = ser.finish();
             let key = storage
-                .page_out_item(bytes, arcs, &ArcSerCache::new(), storage.storage_context())
+                .page_out_item(bytes, arcs, &ArcSerCache::new())
                 .unwrap();
             storage.flush().unwrap();
             drop(source);
@@ -1184,7 +1184,7 @@ mod tests {
             root.pagable_serialize(&mut ser).unwrap();
             let (bytes, arcs) = ser.finish();
             let copied = storage
-                .page_out_item(bytes, arcs, &ArcSerCache::new(), storage.storage_context())
+                .page_out_item(bytes, arcs, &ArcSerCache::new())
                 .unwrap();
             assert_eq!(
                 key, copied,

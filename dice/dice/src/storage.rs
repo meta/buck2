@@ -1098,13 +1098,9 @@ impl DiceStorage {
     ) -> Result<(DataKey, u64, WriteTicket, usize), PageOutError> {
         let (data, arcs) = serializer.finish();
         let serialized_bytes = data.len() as u64;
-        let (data_key, ticket, rows) = self.storage.page_out_item_ticketed(
-            data,
-            arcs,
-            finished,
-            self.storage.storage_context(),
-            &cancelled,
-        )?;
+        let (data_key, ticket, rows) = self
+            .storage
+            .page_out_item_ticketed(data, arcs, finished, &cancelled)?;
         Ok((data_key, serialized_bytes, ticket, rows))
     }
 
@@ -2143,7 +2139,7 @@ mod tests {
         nested.pagable_serialize(&mut serializer)?;
         let (data, arcs) = serializer.finish();
         let parent_key = storage
-            .page_out_item(data, arcs, &ArcSerCache::new(), storage_context)
+            .page_out_item(data, arcs, &ArcSerCache::new())
             .map_err(anyhow::Error::from)?;
         storage.flush()?;
 

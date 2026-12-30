@@ -133,12 +133,7 @@ impl Probe {
             .map_err(probe_error)?;
         let (bytes, arcs) = serializer.finish();
         self.storage
-            .page_out_item(
-                bytes,
-                arcs,
-                &ArcSerCache::new(),
-                self.storage.storage_context(),
-            )
+            .page_out_item(bytes, arcs, &ArcSerCache::new())
             .map_err(|error| probe_error(pagable::anyhow!("page out: {error:?}")))
     }
 

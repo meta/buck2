@@ -701,7 +701,7 @@ mod tests {
         value.pagable_serialize(&mut serializer)?;
         let (data, arcs) = serializer.finish();
         let key = storage
-            .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+            .page_out_item(data, arcs, &ArcSerCache::new())
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let handle = PagableStorageHandle::new(storage.clone());
         let row = storage.fetch_data_blocking(&key)?;
@@ -737,7 +737,7 @@ mod tests {
             field.pagable_serialize(&mut serializer)?;
             let (data, arcs) = serializer.finish();
             let key = storage
-                .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+                .page_out_item(data, arcs, &ArcSerCache::new())
                 .map_err(|e| anyhow::anyhow!("{e:?}"))?;
             storage.arc_cache().clear();
             let handle = PagableStorageHandle::new(storage.clone());
@@ -864,7 +864,7 @@ mod tests {
         value.pagable_serialize(&mut serializer)?;
         let (data, arcs) = serializer.finish();
         let key = storage
-            .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+            .page_out_item(data, arcs, &ArcSerCache::new())
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         drop(value);
         storage.arc_cache().clear();

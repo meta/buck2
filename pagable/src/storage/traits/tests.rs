@@ -336,7 +336,7 @@ fn serialize_shared_arc_items(
         let (data, arcs) = ser.finish();
         keys.push(
             storage
-                .page_out_item(data, arcs, &finished, storage_context)
+                .page_out_item(data, arcs, &finished)
                 .map_err(|e| match e {
                     PageOutError::Failed(e) => e,
                     PageOutError::Cancelled => panic!("unexpected Cancelled"),
@@ -442,8 +442,7 @@ fn try_page_out_item_with_rows(
             .map_err(PageOutError::Failed)?;
     }
     let (data, arcs) = serializer.finish();
-    let (key, _ticket, rows) =
-        storage.page_out_item_ticketed(data, arcs, finished, storage_context, cancelled)?;
+    let (key, _ticket, rows) = storage.page_out_item_ticketed(data, arcs, finished, cancelled)?;
     Ok((key, rows))
 }
 
@@ -921,7 +920,7 @@ fn page_out_paused_lookup_arc(
     arc.pagable_serialize(&mut serializer)?;
     let (data, arcs) = serializer.finish();
     storage
-        .page_out_item(data, arcs, &ArcSerCache::new(), storage_context)
+        .page_out_item(data, arcs, &ArcSerCache::new())
         .map_err(|error| match error {
             PageOutError::Failed(error) => error,
             PageOutError::Cancelled => panic!("unexpected Cancelled"),
@@ -956,7 +955,7 @@ fn check_concrete_and_dyn_arc_views(dyn_first: bool) -> anyhow::Result<()> {
     }
     let (data, arcs) = ser.finish();
     let root_key = storage
-        .page_out_item(data, arcs, &finished, storage_context)
+        .page_out_item(data, arcs, &finished)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
             PageOutError::Cancelled => panic!("unexpected Cancelled"),
@@ -1276,7 +1275,7 @@ fn unread_native_field_serializes_to_another_storage() -> anyhow::Result<()> {
     deferred.pagable_serialize(&mut serializer)?;
     let (bytes, arcs) = serializer.finish();
     let key = target
-        .page_out_item(bytes, arcs, &ArcSerCache::new(), context)
+        .page_out_item(bytes, arcs, &ArcSerCache::new())
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
             PageOutError::Cancelled => panic!("unexpected Cancelled"),
@@ -1397,7 +1396,7 @@ async fn page_out_does_not_duplicate_arc_serialization() -> anyhow::Result<()> {
                 shared_arc.pagable_serialize(&mut ser)?;
                 let (data, arcs) = ser.finish();
                 storage
-                    .page_out_item(data, arcs, &finished, storage_context)
+                    .page_out_item(data, arcs, &finished)
                     .map_err(|e| match e {
                         PageOutError::Failed(e) => e,
                         PageOutError::Cancelled => panic!("unexpected Cancelled"),
@@ -1465,13 +1464,14 @@ fn page_out_reuses_data_key_recorded_during_deserialization() -> anyhow::Result<
     1u8.pagable_serialize(&mut ser)?;
     original.pagable_serialize(&mut ser)?;
     let (data, arcs) = ser.finish();
-    let first_parent_key = storage
-        .page_out_item(data, arcs, &first_finished, storage_context)
-        .map_err(|e| match e {
-            PageOutError::Failed(e) => e,
-            PageOutError::Cancelled => panic!("unexpected Cancelled"),
-            PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
-        })?;
+    let first_parent_key =
+        storage
+            .page_out_item(data, arcs, &first_finished)
+            .map_err(|e| match e {
+                PageOutError::Failed(e) => e,
+                PageOutError::Cancelled => panic!("unexpected Cancelled"),
+                PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
+            })?;
     storage.flush()?;
     drop(original);
 
@@ -1490,7 +1490,7 @@ fn page_out_reuses_data_key_recorded_during_deserialization() -> anyhow::Result<
     restored.pagable_serialize(&mut ser)?;
     let (data, arcs) = ser.finish();
     let second_parent_key = storage
-        .page_out_item(data, arcs, &second_finished, storage_context)
+        .page_out_item(data, arcs, &second_finished)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
             PageOutError::Cancelled => panic!("unexpected Cancelled"),
@@ -2038,7 +2038,7 @@ fn concurrent_page_ins_of_one_key_deserialize_once() -> anyhow::Result<()> {
     original.pagable_serialize(&mut ser)?;
     let (data, arcs) = ser.finish();
     let parent_key = storage
-        .page_out_item(data, arcs, &finished, storage_context)
+        .page_out_item(data, arcs, &finished)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
             PageOutError::Cancelled => panic!("unexpected Cancelled"),
@@ -2095,7 +2095,7 @@ async fn page_in_reuses_pagable_arc_identity_without_pinning_it() -> anyhow::Res
     original.pagable_serialize(&mut ser)?;
     let (data, arcs) = ser.finish();
     let parent_key = storage
-        .page_out_item(data, arcs, &finished, storage_context)
+        .page_out_item(data, arcs, &finished)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
             PageOutError::Cancelled => panic!("unexpected Cancelled"),
@@ -2136,7 +2136,7 @@ async fn page_in_of_pinned_pagable_arc_does_not_pin_it_through_the_cache() -> an
     original.pagable_serialize(&mut ser)?;
     let (data, arcs) = ser.finish();
     let parent_key = storage
-        .page_out_item(data, arcs, &finished, storage_context)
+        .page_out_item(data, arcs, &finished)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
             PageOutError::Cancelled => panic!("unexpected Cancelled"),
@@ -2182,7 +2182,7 @@ fn page_in_reuses_arc_still_resident_after_page_out() -> anyhow::Result<()> {
     original.pagable_serialize(&mut ser)?;
     let (data, arcs) = ser.finish();
     let parent_key = storage
-        .page_out_item(data, arcs, &finished, storage_context)
+        .page_out_item(data, arcs, &finished)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
             PageOutError::Cancelled => panic!("unexpected Cancelled"),
@@ -2251,7 +2251,7 @@ fn page_out_propagates_nested_arc_serialization_failure() -> anyhow::Result<()> 
     failing_arc.pagable_serialize(&mut ser)?;
     let (data, arcs) = ser.finish();
 
-    let result = storage.page_out_item(data, arcs, &finished, storage_context);
+    let result = storage.page_out_item(data, arcs, &finished);
     let err = match result {
         Err(PageOutError::Failed(e)) => e,
         other => panic!("expected Failed, got {:?}", other.is_ok()),
@@ -2304,9 +2304,7 @@ fn page_out_arc(
     let mut ser = SerializerForPaging::new(storage_context);
     arc.pagable_serialize(&mut ser).unwrap();
     let (data, arcs) = ser.finish();
-    storage
-        .page_out_item(data, arcs, finished, storage_context)
-        .unwrap()
+    storage.page_out_item(data, arcs, finished).unwrap()
 }
 
 fn read_back_bytes(storage: &Arc<dyn PagableStorage>, key: DataKey) -> Vec<u8> {
@@ -2449,7 +2447,7 @@ fn page_out_listed_arcs(
         .pagable_serialize(&mut ser)?;
     let (data, arcs) = ser.finish();
     let key = storage
-        .page_out_item(data, arcs, &ArcSerCache::new(), storage_context)
+        .page_out_item(data, arcs, &ArcSerCache::new())
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
             PageOutError::Cancelled => panic!("unexpected Cancelled"),

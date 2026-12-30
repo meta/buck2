@@ -84,7 +84,6 @@ impl SledBackedPagableStorage {
         &self,
         roots: Vec<Box<dyn ArcEraseDyn>>,
         finished: &mut HashMap<usize, DataKey>,
-        storage_context: &StorageContext,
     ) -> anyhow::Result<()> {
         enum Task {
             Start(Box<dyn ArcEraseDyn>),
@@ -106,7 +105,7 @@ impl SledBackedPagableStorage {
                         continue;
                     }
 
-                    let mut serializer = SerializerForPaging::new(storage_context);
+                    let mut serializer = SerializerForPaging::new(&self.storage_context);
                     v.serialize(&mut serializer)?;
                     let (data, arcs) = serializer.finish();
 
@@ -162,7 +161,7 @@ impl SledBackedPagableStorage {
             match item {
                 Some(v) if v.needs_paging_out() => {
                     let mut finished: HashMap<usize, DataKey> = HashMap::new();
-                    self.serialize_arcs(vec![v], &mut finished, &self.storage_context)?;
+                    self.serialize_arcs(vec![v], &mut finished)?;
                 }
                 Some(_) => continue,
                 None => break,

@@ -349,7 +349,7 @@ pub fn page_out_roots(
             .expect("the root should serialize");
         let (data, arcs) = serializer.finish();
         let key = storage
-            .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+            .page_out_item(data, arcs, &ArcSerCache::new())
             .unwrap_or_else(|e| panic!("the row should be written: {e:?}"));
         root.committed(key);
     }

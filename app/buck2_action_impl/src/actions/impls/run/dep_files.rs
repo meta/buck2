@@ -3370,7 +3370,7 @@ mod tests {
             .expect("the entry serializes");
         let (data, arcs) = serializer.finish();
         let key = storage
-            .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+            .page_out_item(data, arcs, &ArcSerCache::new())
             .unwrap_or_else(|e| panic!("the row should be written: {e:?}"));
         PagableStorageHandle::new(storage)
             .deserialize_pagable_data(&key)
@@ -3561,7 +3561,7 @@ mod tests {
         // The page-out's row commits.
         let (data, arcs) = serializer.finish();
         let key = storage
-            .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+            .page_out_item(data, arcs, &ArcSerCache::new())
             .unwrap_or_else(|e| panic!("the row should be written: {e:?}"));
         root.committed(key);
 

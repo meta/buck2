@@ -402,8 +402,10 @@ pub struct RecordedActions {
 #[derive(Debug, Allocative, Pagable)]
 enum RecordedActionLookup {
     Action(DeferredRegisteredAction),
-    Deferred(ActionKey),
+    Deferred(Box<ActionKey>),
 }
+
+buck2_util::size_assert::words_of_type!(RecordedActionLookup, 2);
 
 /// The index remains resident without restoring the action payload behind every entry.
 #[derive(Debug, Clone, Allocative, Pagable)]
@@ -439,15 +441,11 @@ impl RecordedActions {
     pub fn insert_dynamic_output(&mut self, key: ActionKey, bound_to_key: ActionKey) {
         // TODO(cjhopman): This doesn't seem to work the way it's intended. We won't ever hit the Some case because we insert all
         // the dynamic_output "outputs" first before inserting the actual registered actions.
-        match self.actions.get(bound_to_key.action_index().0 as usize) {
-            Some(RecordedActionLookup::Action(v)) => {
-                // indicates that a dynamic_output "outputs" has been bound to an action it created
-                self.insert_action_lookup(key, RecordedActionLookup::Action(v.clone()));
-            }
-            _ => {
-                self.insert_action_lookup(key, RecordedActionLookup::Deferred(bound_to_key));
-            }
-        }
+        let lookup = match self.actions.get(bound_to_key.action_index().0 as usize) {
+            Some(RecordedActionLookup::Action(v)) => RecordedActionLookup::Action(v.clone()),
+            _ => RecordedActionLookup::Deferred(Box::new(bound_to_key)),
+        };
+        self.insert_action_lookup(key, lookup);
     }
 
     pub fn lookup(&self, key: &ActionKey) -> buck2_error::Result<ActionLookup> {
@@ -457,7 +455,7 @@ impl RecordedActions {
             .with_internal_error(|| format!("action key missing in recorded actions {key}"))?;
         Ok(match entry {
             RecordedActionLookup::Action(action) => ActionLookup::Action(action.read()?.dupe()),
-            RecordedActionLookup::Deferred(key) => ActionLookup::Deferred(key.dupe()),
+            RecordedActionLookup::Deferred(key) => ActionLookup::Deferred(key.as_ref().dupe()),
         })
     }
 

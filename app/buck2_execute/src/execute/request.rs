@@ -31,6 +31,7 @@ use buck2_data::local_command::EnvironmentRule;
 use buck2_directory::directory::dashmap_directory_interner::DashMapDirectoryInterner;
 use buck2_directory::directory::fingerprinted_directory::FingerprintedDirectory;
 use buck2_error::buck2_error;
+use buck2_error::internal_error;
 use buck2_hash::BuckFixedSortedMap;
 use buck2_hash::BuckFixedSortedSet;
 use buck2_hash::BuckMutInsertionSet;
@@ -45,12 +46,27 @@ use remote_execution as RE;
 use super::dep_file_digest::DepFileDigest;
 use crate::artifact::group::artifact_group_values_dyn::ArtifactGroupValuesDyn;
 use crate::digest_config::DigestConfig;
+use crate::directory::ActionDirectoryBuilder;
 use crate::directory::ActionDirectoryEntry;
 use crate::directory::ActionDirectoryMember;
 use crate::directory::ActionImmutableDirectory;
 use crate::directory::ActionSharedDirectory;
 use crate::execute::environment_inheritance::EnvironmentInheritance;
 use crate::execute::inputs_directory::inputs_directory;
+
+mod mapped;
+mod mapped_inputs;
+
+pub use mapped::MappedCommandInput;
+use mapped::MappedCommandLayout;
+pub use mapped::parse_mapped_path;
+pub use mapped::resolve_mapped_input_source;
+pub use mapped::validate_mapped_entry;
+pub use mapped::validate_mapped_paths;
+pub use mapped_inputs::MappedDirectoryInterner;
+pub use mapped_inputs::MappedInputBinding;
+pub use mapped_inputs::MappedInputTree;
+pub use mapped_inputs::MappedInputTreeBuilder;
 
 /// What protobuf messages can be stored in the action metadata blobs.
 pub trait ActionMetadataBlobMessage: Message {}
@@ -205,13 +221,18 @@ impl ExecutorPreference {
     }
 }
 
+struct CommandOutputPath {
+    output: CommandExecutionOutput,
+    resolved: ResolvedCommandExecutionOutput,
+}
+
 pub struct CommandExecutionPaths {
     inputs: Vec<CommandExecutionInput>,
-    outputs: BuckMutInsertionSet<CommandExecutionOutput>,
+    outputs: Vec<CommandOutputPath>,
 
     input_directory: ActionImmutableDirectory,
-    output_paths: Vec<(ProjectRelativePathBuf, OutputType)>,
 
+    mapped_layout: Option<Box<MappedCommandLayout>>,
     /// Total size of input files.
     input_files_bytes: u64,
 }
@@ -224,36 +245,54 @@ impl CommandExecutionPaths {
         digest_config: DigestConfig,
         interner: Option<&DashMapDirectoryInterner<ActionDirectoryMember, TrackedFileDigest>>,
     ) -> buck2_error::Result<Self> {
-        let mut builder = inputs_directory(&inputs, digest_config, fs)?;
+        let builder = inputs_directory(&inputs, digest_config, fs)?;
 
         // RE spec requires outputs to be sorted:
         // https://github.com/bazelbuild/remote-apis/blob/1f36c310b28d762b258ea577ed08e8203274efae/build/bazel/remote/execution/v2/remote_execution.proto#L667-L669
         // We sort early here and not when we create RE action in order for local and remote actions to be in-sync.
-        let outputs: BuckMutInsertionSet<_> = outputs
+        let mut outputs = outputs
             .into_iter()
-            .sorted_by_key(|e| {
-                let resolved = e
-                    .as_ref()
-                    .resolve(fs, Some(&ContentBasedPathHash::for_output_artifact()))
-                    .expect("Failed to resolve output path");
-                resolved.into_path()
-            })
-            .collect();
-
-        let output_paths = outputs
-            .iter()
-            .map(|o| {
-                let resolved = o
+            .map(|output| {
+                let resolved = output
                     .as_ref()
                     .resolve(fs, Some(&ContentBasedPathHash::for_output_artifact()))?;
-                if let Some(dir) = resolved.path_to_create() {
-                    builder.mkdir(dir)?;
-                }
-                let output_type = resolved.output_type;
-                Ok((resolved.into_path(), output_type))
+                Ok(CommandOutputPath { output, resolved })
             })
             .collect::<buck2_error::Result<Vec<_>>>()?;
+        outputs.sort_by(|a, b| a.resolved.path.cmp(&b.resolved.path));
+        Self::finish_unmapped(inputs, outputs, builder, digest_config, interner)
+    }
 
+    fn finish_unmapped(
+        inputs: Vec<CommandExecutionInput>,
+        outputs: Vec<CommandOutputPath>,
+        mut builder: ActionDirectoryBuilder,
+        digest_config: DigestConfig,
+        interner: Option<&DashMapDirectoryInterner<ActionDirectoryMember, TrackedFileDigest>>,
+    ) -> buck2_error::Result<Self> {
+        for output in &outputs {
+            if let Some(dir) = output.resolved.path_to_create() {
+                builder.mkdir(dir)?;
+            }
+        }
+        Ok(Self::finish(
+            inputs,
+            outputs,
+            builder,
+            None,
+            digest_config,
+            interner,
+        ))
+    }
+
+    fn finish(
+        inputs: Vec<CommandExecutionInput>,
+        outputs: Vec<CommandOutputPath>,
+        builder: ActionDirectoryBuilder,
+        mapped_layout: Option<Box<MappedCommandLayout>>,
+        digest_config: DigestConfig,
+        interner: Option<&DashMapDirectoryInterner<ActionDirectoryMember, TrackedFileDigest>>,
+    ) -> Self {
         let input_directory = builder.fingerprint(digest_config.as_directory_serializer());
 
         let input_directory = match interner {
@@ -263,13 +302,13 @@ impl CommandExecutionPaths {
 
         let input_files_bytes = input_directory.size();
 
-        Ok(Self {
+        Self {
             inputs,
             outputs,
             input_directory,
-            output_paths,
+            mapped_layout,
             input_files_bytes,
-        })
+        }
     }
 
     pub fn add_outputs_as_inputs(
@@ -279,23 +318,42 @@ impl CommandExecutionPaths {
         digest_config: DigestConfig,
         interner: Option<&DashMapDirectoryInterner<ActionDirectoryMember, TrackedFileDigest>>,
     ) -> buck2_error::Result<Self> {
+        if self.is_mapped() {
+            return Err(internal_error!(
+                "Mapped actions cannot reuse earlier outputs as inputs"
+            ));
+        }
         let Self {
             mut inputs,
             outputs,
             input_directory: _,
-            output_paths: _,
+            mapped_layout: _,
             input_files_bytes: _,
         } = self;
         inputs.extend(output_paths);
-        Self::new(inputs, outputs, fs, digest_config, interner)
+        let builder = inputs_directory(&inputs, digest_config, fs)?;
+        Self::finish_unmapped(inputs, outputs, builder, digest_config, interner)
     }
 
     pub fn input_directory(&self) -> &ActionImmutableDirectory {
         &self.input_directory
     }
 
-    pub fn output_paths(&self) -> &[(ProjectRelativePathBuf, OutputType)] {
-        &self.output_paths
+    pub fn output_paths(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&ProjectRelativePath, OutputType)> + Clone + '_ {
+        self.outputs
+            .iter()
+            .map(|output| (output.resolved.path(), output.resolved.output_type))
+    }
+
+    pub fn outputs_with_paths(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (CommandExecutionOutputRef<'_>, &ProjectRelativePath)> + '_
+    {
+        self.outputs
+            .iter()
+            .map(|output| (output.output.as_ref(), output.resolved.path()))
     }
 
     pub fn input_files_bytes(&self) -> u64 {
@@ -517,6 +575,10 @@ impl CommandExecutionRequest {
     }
 
     pub fn with_working_directory(mut self, working_directory: ProjectRelativePathBuf) -> Self {
+        assert!(
+            !self.paths.is_mapped(),
+            "The working directory is fixed by the action layout"
+        );
         self.working_directory = working_directory;
         self
     }
@@ -587,7 +649,7 @@ impl CommandExecutionRequest {
     }
 
     pub fn outputs(&self) -> impl Iterator<Item = CommandExecutionOutputRef<'_>> + '_ {
-        self.paths.outputs.iter().map(|output| output.as_ref())
+        self.paths.outputs_with_paths().map(|(output, _)| output)
     }
 
     pub fn env(&self) -> &BuckFixedSortedMap<String, String> {
@@ -615,7 +677,9 @@ impl CommandExecutionRequest {
     }
 
     pub fn working_directory(&self) -> &ProjectRelativePath {
-        &self.working_directory
+        self.paths
+            .mapped_working_directory()
+            .unwrap_or(&self.working_directory)
     }
 
     pub fn with_local_environment_inheritance(

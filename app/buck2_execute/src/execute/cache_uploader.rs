@@ -13,6 +13,9 @@ use buck2_action_metadata_proto::RemoteDepFile;
 use buck2_core::buck2_env;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
+use buck2_core::fs::buck_out_path::BuildArtifactPath;
+use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
+use buck2_hash::BuckFixedInsertionMap;
 use remote_execution::TActionResult2;
 use remote_execution::TCode;
 use tracing::info;
@@ -33,6 +36,8 @@ pub struct CacheUploadInfo<'a> {
     /// Whether locally produced results may be published. Results that came from RE
     /// (remote executions and action-cache hits) are already published.
     pub allow_cache_upload: bool,
+    pub mapped_outputs:
+        Option<&'a BuckFixedInsertionMap<BuildArtifactPath, ProjectRelativePathBuf>>,
 }
 
 #[async_trait]

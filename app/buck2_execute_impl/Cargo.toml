@@ -51,6 +51,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 assert_matches.workspace = true
+buck2_artifact.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

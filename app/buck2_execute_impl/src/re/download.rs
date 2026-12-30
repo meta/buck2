@@ -46,6 +46,7 @@ use buck2_execute::execute::request::CommandExecutionOutput;
 use buck2_execute::execute::request::CommandExecutionOutputRef;
 use buck2_execute::execute::request::CommandExecutionPaths;
 use buck2_execute::execute::request::CommandExecutionRequest;
+use buck2_execute::execute::request::validate_mapped_entry;
 use buck2_execute::execute::result::CommandExecutionErrorType;
 use buck2_execute::execute::result::CommandExecutionMetadata;
 use buck2_execute::execute::result::CommandExecutionResult;
@@ -77,7 +78,7 @@ use crate::executors::local::materialize_inputs;
 use crate::re::paranoid_download::ParanoidDownloader;
 use crate::storage_resource_exhausted::is_storage_resource_exhausted;
 
-pub async fn download_action_results<'a>(
+pub async fn download_action_results(
     request: &CommandExecutionRequest,
     execution_time: AnchoredTimeSpanBuilder,
     materializer: &dyn Materializer,
@@ -87,8 +88,6 @@ pub async fn download_action_results<'a>(
     manager: CommandExecutionManager,
     identity: &ReActionIdentity<'_>,
     stage: buck2_data::executor_stage_start::Stage,
-    paths: &CommandExecutionPaths,
-    requested_outputs: impl IntoIterator<Item = CommandExecutionOutputRef<'a>>,
     details: RemoteCommandExecutionDetails,
     response: &dyn RemoteActionResult,
     paranoid: Option<&ParanoidDownloader>,
@@ -145,8 +144,7 @@ pub async fn download_action_results<'a>(
         manager,
         identity,
         stage,
-        paths,
-        requested_outputs,
+        request.paths(),
         response,
         &details,
         cancellations,
@@ -346,14 +344,13 @@ impl DownloadPhases {
 }
 
 impl CasDownloader<'_> {
-    async fn download<'a>(
+    async fn download(
         &self,
         artifact_fs: &ArtifactFs,
         manager: CommandExecutionManager,
         identity: &ReActionIdentity<'_>,
         stage: buck2_data::executor_stage_start::Stage,
         paths: &CommandExecutionPaths,
-        requested_outputs: impl IntoIterator<Item = CommandExecutionOutputRef<'a>>,
         output_spec: &dyn RemoteActionResult,
         details: &RemoteCommandExecutionDetails,
         cancellations: &CancellationContext,
@@ -376,7 +373,6 @@ impl CasDownloader<'_> {
                         manager,
                         identity,
                         paths,
-                        requested_outputs,
                         output_spec,
                         details,
                         cancellations,
@@ -393,13 +389,12 @@ impl CasDownloader<'_> {
         .await
     }
 
-    async fn download_inner<'a>(
+    async fn download_inner(
         &self,
         artifact_fs: &ArtifactFs,
         manager: CommandExecutionManager,
         identity: &ReActionIdentity<'_>,
         paths: &CommandExecutionPaths,
-        requested_outputs: impl IntoIterator<Item = CommandExecutionOutputRef<'a>>,
         output_spec: &dyn RemoteActionResult,
         details: &RemoteCommandExecutionDetails,
         cancellations: &CancellationContext,
@@ -423,15 +418,7 @@ impl CasDownloader<'_> {
             ttl,
         );
         let outputs = self
-            .extract_artifacts(
-                identity,
-                paths,
-                requested_outputs,
-                output_spec,
-                expires,
-                &info,
-                phases,
-            )
+            .extract_artifacts(identity, paths, output_spec, expires, &info, phases)
             .await;
 
         let outputs = match outputs {
@@ -484,25 +471,33 @@ impl CasDownloader<'_> {
         ControlFlow::Continue((manager, outputs))
     }
 
-    async fn extract_artifacts<'a>(
+    async fn extract_artifacts(
         &self,
         identity: &ReActionIdentity<'_>,
         paths: &CommandExecutionPaths,
-        requested_outputs: impl IntoIterator<Item = CommandExecutionOutputRef<'a>>,
         output_spec: &dyn RemoteActionResult,
         expires: Timestamp,
         info: &CasDownloadInfo,
         phases: &mut DownloadPhases,
     ) -> buck2_error::Result<BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>> {
-        // Download process:
-        // 1. merges all the outputs (files and trees) into the inputs structure
-        // 2. computes the ArtifactValue for all outputs from that merged structure
-        // 3. pass those new ArtifactValue to the materializer
         phases.tree_count = output_spec.output_directories().len() as u64;
         let mut start = Instant::now();
-        let input_dir = paths.input_directory();
-        let output_paths = paths.output_paths();
-        let mut input_dir = input_dir.clone().into_builder();
+        let mapped = paths.is_mapped();
+        let mut output_tree = if mapped {
+            ActionDirectoryBuilder::empty_non_exhaustive()
+        } else {
+            paths.input_directory().clone().into_builder()
+        };
+        let mut seen = BuckMutSet::default();
+        let mut parse_path = |name| {
+            let path = re_forward_path(name)?;
+            if mapped && (!paths.contains_mapped_output(path) || !seen.insert(path)) {
+                return Err(buck2_error::internal_error!(
+                    "Unexpected or duplicate mapped output `{path}`"
+                ));
+            }
+            Ok(path)
+        };
 
         for x in output_spec.output_files() {
             let digest = FileDigest::from_re(&x.digest.digest, self.digest_config)?;
@@ -517,16 +512,23 @@ impl CasDownloader<'_> {
                 is_executable: x.executable,
             }));
 
-            input_dir.insert(re_forward_path(x.name.as_str())?, entry)?;
+            output_tree.insert(parse_path(x.name.as_str())?, entry)?;
         }
 
         for x in output_spec.output_symlinks() {
+            if mapped {
+                return Err(buck2_error::buck2_error!(
+                    buck2_error::ErrorTag::Input,
+                    "Cannot relocate standalone symlink at `{}`",
+                    x.name
+                ));
+            }
             let entry =
                 DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(Arc::new(Symlink::new(
                     RelativePathBuf::from_system_path(Path::new(&x.target))
                         .categorize_internal()?,
                 ))));
-            input_dir.insert(re_forward_path(x.name.as_str())?, entry)?;
+            output_tree.insert(parse_path(x.name.as_str())?, entry)?;
         }
         *phases.local_bookkeeping.get_or_insert_default() += Instant::now() - start;
 
@@ -588,17 +590,20 @@ impl CasDownloader<'_> {
                 })?;
                 re_tree_to_directory(&tree, &expires, self.digest_config)?
             };
-            input_dir.insert(
-                re_forward_path(dir.path.as_str())?,
-                DirectoryEntry::Dir(entry),
-            )?;
+            let path = parse_path(dir.path.as_str())?;
+            let entry = DirectoryEntry::Dir(entry);
+            if mapped {
+                validate_mapped_entry(path.into(), &entry)?;
+            }
+            output_tree.insert(path, entry)?;
         }
         drop(tree_permit);
 
-        let mut outputs = BuckMutInsertionMap::with_capacity(output_paths.len());
+        let requested_outputs = paths.outputs_with_paths();
+        let mut outputs = BuckMutInsertionMap::with_capacity(requested_outputs.len());
 
-        for (requested, (path, _)) in requested_outputs.into_iter().zip(output_paths.iter()) {
-            let value = extract_artifact_value(&input_dir, path, self.digest_config)?;
+        for (requested, path) in requested_outputs {
+            let value = extract_artifact_value(&output_tree, path, self.digest_config)?;
             if let Some(value) = value {
                 outputs.insert(requested.cloned(), value);
             }
@@ -681,5 +686,275 @@ mod tests {
             },
             "each phase goes to its own field, and an unmeasured one stays unset"
         );
+    }
+}
+
+#[cfg(test)]
+mod mapped_result_tests {
+    use buck2_artifact::artifact::output_type::OutputType;
+    use buck2_core::configuration::data::ConfigurationData;
+    use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
+    use buck2_core::fs::buck_out_path::BuckOutPathKind;
+    use buck2_core::fs::project::ProjectRootTemp;
+    use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
+    use buck2_events::dispatch::EventDispatcher;
+    use buck2_events::dispatch::with_dispatcher;
+    use buck2_execute::digest::CasDigestToReExt;
+    use buck2_execute::execute::target::CommandExecutionTarget;
+    use buck2_execute::re::manager::UnconfiguredRemoteExecutionClient;
+    use buck2_execute::re::remote_action_result::ActionCacheResult;
+    use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
+    use prost::Message;
+
+    use super::*;
+    use crate::materializer::core::DiskStateMaterializer;
+
+    #[derive(Debug)]
+    struct MappedResultTarget;
+
+    impl CommandExecutionTarget for MappedResultTarget {
+        fn re_action_key(&self) -> String {
+            "mapped-result".to_owned()
+        }
+
+        fn re_affinity_key(&self) -> String {
+            String::new()
+        }
+
+        fn as_proto_action_key(&self) -> buck2_data::ActionKey {
+            buck2_data::ActionKey::default()
+        }
+
+        fn as_proto_action_name(&self) -> buck2_data::ActionName {
+            buck2_data::ActionName::default()
+        }
+    }
+
+    fn build_output(name: &str, output_type: OutputType) -> CommandExecutionOutput {
+        let owner = BaseDeferredKey::TargetLabel(ConfiguredTargetLabel::testing_parse(
+            "root//pkg:owner",
+            ConfigurationData::testing_new(),
+        ));
+        CommandExecutionOutput::BuildArtifact {
+            path: BuildArtifactPath::new(
+                owner,
+                ForwardRelativePathBuf::unchecked_new(name.to_owned()),
+                BuckOutPathKind::Configuration,
+            ),
+            output_type,
+        }
+    }
+
+    fn file_digest(content: &[u8]) -> FileDigest {
+        FileDigest::from_content(content, DigestConfig::testing_default().cas_digest_config())
+    }
+
+    fn output_file(name: &str, digest: &FileDigest) -> RE::TFile {
+        RE::TFile {
+            name: name.to_owned(),
+            digest: RE::DigestWithStatus {
+                digest: digest.to_re(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    async fn extract_mapped_result(
+        outputs: impl IntoIterator<Item = (CommandExecutionOutput, &'static str)>,
+        action_result: RE::TActionResult2,
+    ) -> buck2_error::Result<BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>> {
+        let digest_config = DigestConfig::testing_default();
+        let paths = CommandExecutionPaths::new_mapped(
+            Vec::new(),
+            outputs
+                .into_iter()
+                .map(|(output, name)| {
+                    (
+                        output,
+                        ProjectRelativePathBuf::unchecked_new(name.to_owned()),
+                    )
+                })
+                .collect(),
+            ProjectRelativePathBuf::default(),
+            digest_config,
+            None,
+        )
+        .expect("valid mapped output declarations");
+        let target = MappedResultTarget;
+        let identity = with_dispatcher(EventDispatcher::null(), || {
+            ReActionIdentity::new(&target, None, &paths)
+        });
+        let use_case = RemoteExecutorUseCase::buck2_default();
+        let re_client =
+            UnconfiguredRemoteExecutionClient::testing_new_dummy().with_use_case(use_case);
+        let temp = ProjectRootTemp::new().unwrap();
+        let materializer = DiskStateMaterializer::testing_new(temp.path().dupe()).unwrap();
+        let response = ActionCacheResult(
+            RE::ActionResultResponse {
+                action_result,
+                ..Default::default()
+            },
+            buck2_data::CacheType::ActionCache,
+        );
+
+        CasDownloader {
+            materializer: &materializer,
+            re_client: &re_client,
+            digest_config,
+            paranoid: None,
+            output_trees_download_config: &OutputTreesDownloadConfig::new(None),
+        }
+        .extract_artifacts(
+            &identity,
+            &paths,
+            &response,
+            Timestamp::UNIX_EPOCH,
+            &CasDownloadInfo::new_test_artifact(use_case),
+            &mut DownloadPhases::default(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn test_mapped_result_files_bind_to_buck_artifacts_by_path() {
+        let a = build_output("buck-a.txt", OutputType::File);
+        let z = build_output("buck-z.txt", OutputType::File);
+        let a_digest = file_digest(b"artifact a");
+        let z_digest = file_digest(b"artifact z with different content");
+
+        // Mapped sorting reverses the Buck artifact order. The response reverses it again.
+        let outputs = extract_mapped_result(
+            [
+                (a.as_ref().cloned(), "out/z.txt"),
+                (z.as_ref().cloned(), "out/a.txt"),
+            ],
+            RE::TActionResult2 {
+                output_files: vec![
+                    output_file("out/z.txt", &a_digest),
+                    output_file("out/a.txt", &z_digest),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(
+            outputs.get(&a).and_then(ArtifactValue::digest),
+            Some(&a_digest)
+        );
+        assert_eq!(
+            outputs.get(&z).and_then(ArtifactValue::digest),
+            Some(&z_digest)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mapped_result_rejects_undeclared_file() {
+        let output = build_output("buck-file.txt", OutputType::File);
+        let digest = file_digest(b"file contents");
+        let error = extract_mapped_result(
+            [(output, "out/declared.txt")],
+            RE::TActionResult2 {
+                output_files: vec![
+                    output_file("out/declared.txt", &digest),
+                    output_file("out/extra.txt", &digest),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("the result contains an undeclared file");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("mapped output `out/extra.txt`"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mapped_result_rejects_duplicate_file() {
+        let output = build_output("buck-file.txt", OutputType::File);
+        let error = extract_mapped_result(
+            [(output, "out/file.txt")],
+            RE::TActionResult2 {
+                output_files: vec![
+                    output_file("out/file.txt", &file_digest(b"first file")),
+                    output_file("out/file.txt", &file_digest(b"second file")),
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("the result contains two files at one mapped path");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("mapped output `out/file.txt`"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mapped_result_rejects_standalone_symlink_at_declared_path() {
+        let error = extract_mapped_result(
+            [
+                (build_output("buck-link", OutputType::File), "out/link"),
+                (build_output("buck-target", OutputType::File), "out/target"),
+            ],
+            RE::TActionResult2 {
+                output_symlinks: vec![RE::TSymlink {
+                    name: "out/link".to_owned(),
+                    target: "target".to_owned(),
+                    ..Default::default()
+                }],
+                output_files: vec![output_file("out/target", &file_digest(b"target"))],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("a declared output is a standalone symlink");
+        assert!(error.has_tag(buck2_error::ErrorTag::Input), "{error:#}");
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("standalone symlink at `out/link`"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mapped_result_extracts_empty_directory_without_rpc() {
+        let output = build_output("buck-dir", OutputType::Directory);
+        let tree = RE::Tree {
+            root: Some(RE::Directory::default()),
+            children: Vec::new(),
+        };
+        let outputs = extract_mapped_result(
+            [(output.as_ref().cloned(), "out/dir")],
+            RE::TActionResult2 {
+                output_directories: vec![RE::TDirectory2 {
+                    path: "out/dir".to_owned(),
+                    tree_digest: file_digest(&tree.encode_to_vec()).to_re(),
+                    root_directory_digest: file_digest(&[]).to_re(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let value = outputs
+            .get(&output)
+            .expect("the directory output is present");
+        let DirectoryEntry::Dir(dir) = value.entry() else {
+            panic!("expected a directory, got {value:?}");
+        };
+        assert!(dir.exhaustiveness_hash().is_exhaustive());
+        assert!(dir.entries().into_iter().next().is_none());
     }
 }

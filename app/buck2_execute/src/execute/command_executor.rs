@@ -23,7 +23,6 @@ use buck2_core::execution_types::executor_config::RemoteExecutorCustomImage;
 use buck2_core::execution_types::executor_config::RemoteExecutorDependency;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
-use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_data::NetworkAccess;
 use buck2_directory::directory::fingerprinted_directory::FingerprintedDirectory;
 use buck2_error::BuckErrorContext;
@@ -290,9 +289,9 @@ fn set_persistent_worker_key(platform: &mut RE::Platform, key: String) {
     );
 }
 
-fn re_create_action(
+fn re_create_action<'a>(
     all_args: Vec<String>,
-    outputs: &[(ProjectRelativePathBuf, OutputType)],
+    outputs: impl Iterator<Item = (&'a ProjectRelativePath, OutputType)>,
     working_directory: &ProjectRelativePath,
     environment: &BuckFixedSortedMap<String, String>,
     input_digest: &TrackedFileDigest,
@@ -576,7 +575,7 @@ mod tests {
         };
         let prepared = re_create_action(
             vec!["true".to_owned()],
-            &[],
+            std::iter::empty(),
             ProjectRelativePath::empty(),
             &BuckFixedSortedMap::default(),
             &TrackedFileDigest::empty(digest_config.cas_digest_config()),

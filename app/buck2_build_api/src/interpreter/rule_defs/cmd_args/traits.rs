@@ -101,6 +101,12 @@ pub trait CommandLineArtifactVisitor<'v> {
     fn inputs_for_path_resolution(&self) -> bool {
         false
     }
+
+    /// Visit each projected artifact with its original requirement, instead of visiting the set
+    /// as a single content dependency.
+    fn expand_transitive_set_projections(&self) -> bool {
+        false
+    }
 }
 
 /// A CommandLineArtifactVisitor that gathers inputs and outputs.
@@ -108,6 +114,7 @@ pub struct SimpleCommandLineArtifactVisitor<'v> {
     pub inputs: BuckMutInsertionSet<ArtifactGroup>,
     pub declared_outputs: BuckMutInsertionSet<OutputArtifact<'v>>,
     pub frozen_outputs: BuckMutInsertionSet<Artifact>,
+    pub expand_transitive_set_projections: bool,
 }
 
 impl SimpleCommandLineArtifactVisitor<'_> {
@@ -116,6 +123,7 @@ impl SimpleCommandLineArtifactVisitor<'_> {
             inputs: BuckMutInsertionSet::default(),
             declared_outputs: BuckMutInsertionSet::default(),
             frozen_outputs: BuckMutInsertionSet::default(),
+            expand_transitive_set_projections: false,
         }
     }
 
@@ -148,6 +156,10 @@ impl<'v> CommandLineArtifactVisitor<'v> for SimpleCommandLineArtifactVisitor<'v>
     fn visit_frozen_output(&mut self, artifact: Artifact, _tags: Vec<&ArtifactTag>) {
         self.frozen_outputs.insert(artifact);
     }
+
+    fn expand_transitive_set_projections(&self) -> bool {
+        self.expand_transitive_set_projections
+    }
 }
 
 pub trait WriteToFileMacroVisitor {
@@ -175,6 +187,22 @@ pub trait WriteToFileMacroVisitor {
 /// hash.
 pub trait ArtifactPathMapper {
     fn get(&self, artifact: &Artifact) -> Option<&ContentBasedPathHash>;
+
+    fn mapped_resolver(&self) -> Option<&dyn MappedArtifactPathResolver> {
+        None
+    }
+}
+
+pub trait MappedArtifactPathResolver {
+    /// The working directory, relative to the execution root.
+    fn working_directory(&self) -> &ProjectRelativePath;
+
+    /// A path relative to `working_directory`, or an error for an unmapped artifact.
+    fn resolve(
+        &self,
+        artifact: &Artifact,
+        is_output: bool,
+    ) -> buck2_error::Result<&ProjectRelativePath>;
 }
 
 impl ArtifactPathMapper for BuckMutMap<&Artifact, ContentBasedPathHash> {

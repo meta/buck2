@@ -1,0 +1,128 @@
+load(
+    ":defs.bzl",
+    "argv0",
+    "check_mapped_root",
+    "copy",
+    "copy_projection",
+    "copy_tset",
+    "normal",
+    "pair",
+    "projected",
+    "projection_directory",
+    "projection_replay",
+    "projection_validation",
+    "projection_warm_root",
+)
+
+copy(name = "example", first = "a.txt", second = "b.txt")
+
+normal(name = "default_layout", first = "a.txt", second = "b.txt")
+
+parallel_rendezvous = read_config("fixture", "parallel_rendezvous", "")
+copy(
+    name = "parallel_a",
+    case = "parallel",
+    first = "a.txt",
+    parallel_rendezvous = parallel_rendezvous,
+    parallel_role = "a",
+    second = "b.txt",
+)
+
+copy(
+    name = "parallel_b",
+    case = "parallel",
+    first = "b.txt",
+    parallel_rendezvous = parallel_rendezvous,
+    parallel_role = "b",
+    second = "a.txt",
+)
+
+[
+    copy(name = case, case = case, first = "a.txt", second = "b.txt")
+    for case in [
+        "absolute",
+        "escape",
+        "duplicate",
+        "ancestor",
+        "unmapped",
+        "duplicate_artifact",
+        "missing_output",
+        "wrong_mapping",
+        "injected_scratch",
+    ]
+]
+
+argv0(name = "argv0")
+
+copy_tset(name = "tset", first = "a.txt", second = "b.txt", salted = False)
+
+copy_tset(name = "salted_tset", first = "a.txt", second = "b.txt", salted = True)
+
+pair(name = "pair", first = "a.txt", second = "b.txt")
+
+pair(name = "pair_missing_directory", first = "a.txt", second = "b.txt", missing_directory = True)
+
+copy(name = "path_only", case = "path_only", first = "a.txt", second = "b.txt")
+
+copy(name = "path_and_contents", case = "path_and_contents", first = "a.txt", second = "b.txt")
+
+projected(name = "projected", first = "a.txt", anchor = "b.txt")
+
+check_mapped_root(name = "private_root", mapped = True)
+
+check_mapped_root(name = "project_root_control", mapped = False)
+
+copy_projection(name = "projection_flat", first = "a.txt", second = "b.txt", shared = False)
+
+copy_projection(name = "projection_shared", first = "a.txt", second = "b.txt", shared = True)
+
+copy_projection(name = "projection_overlap_flat", first = "a.txt", overlap = "flat", second = "b.txt", shared = False)
+
+[
+    copy_projection(name = "projection_" + overlap, first = "a.txt", overlap = overlap, second = "b.txt", shared = True)
+    for overlap in ["diamond", "independent_roots", "explicit"]
+]
+
+third_alias = read_config("test", "projection_third_alias", "inputs/alias-before")
+copy_projection(name = "projection_overlap_mutation", first = "a.txt", overlap = "diamond", second = "b.txt", shared = True, third_alias = third_alias)
+copy_projection(name = "projection_overlap_mutation_flat", first = "a.txt", overlap = "flat", second = "b.txt", shared = False, third_alias = third_alias)
+
+projection_directory(name = "projection_directory_shared", data = "descendant.txt", shared = True)
+projection_directory(name = "projection_directory_flat", data = "descendant.txt", shared = False)
+
+projection_warm_root(name = "projection_warm_root", first = "a.txt")
+projection_validation(name = "projection_warm_valid", case = "warm_valid", first = "a.txt", second = "b.txt", warm_root = ":projection_warm_root")
+projection_validation(name = "projection_warm_conflict", case = "warm_conflict", first = "a.txt", second = "b.txt", warm_root = ":projection_warm_root")
+
+[
+    projection_validation(name = "projection_" + case, case = case, first = "a.txt", second = "b.txt")
+    for case in [
+        "absolute",
+        "ancestor",
+        "digest_only",
+        "directory_first",
+        "directory_last",
+        "empty_path",
+        "equal_bytes",
+        "escaping_symlink",
+        "explicit_duplicate",
+        "explicit_duplicate_with_projection",
+        "internal_symlink",
+        "malformed_artifact",
+        "malformed_node",
+        "malformed_path",
+        "malformed_row",
+        "no_outputs",
+        "output_collision",
+        "parent",
+        "path_and_contents",
+        "path_only",
+        "projected_output",
+        "two_paths",
+        "unmapped_input",
+        "unmapped_input_with_escaping_symlink",
+        "unmapped_output",
+    ]
+]
+
+projection_replay(name = "projection_replay", src = "a.txt")

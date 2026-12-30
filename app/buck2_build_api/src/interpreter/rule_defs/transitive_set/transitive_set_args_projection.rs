@@ -95,6 +95,23 @@ impl<'v> TransitiveSetArgsProjection<'v> {
             .as_ref()
             .projection_name(self.projection)
     }
+
+    fn try_for_each_projection(
+        &self,
+        mut f: impl FnMut(Value<'v>) -> buck2_error::Result<()>,
+    ) -> buck2_error::Result<()> {
+        let set = self.transitive_set.as_ref();
+        set.prefetch_children()?;
+        for node in set.iter(self.ordering)?.values() {
+            let node = node?;
+            let projection = node
+                .projections
+                .get(self.projection)
+                .internal_error("Invalid projection id")?;
+            f(*projection)?;
+        }
+        Ok(())
+    }
 }
 
 impl<'v> TransitiveSetArgsProjection<'v> {
@@ -240,18 +257,9 @@ impl<'v> CommandLineArgLike<'v> for TransitiveSetArgsProjection<'v> {
             }
         }
 
-        set.prefetch_children()?;
-        for node in set.iter(self.ordering)?.values() {
-            let node = node?;
-            let projection = node
-                .projections
-                .get(self.projection)
-                .internal_error("Invalid projection id")?;
-
-            TransitiveSetArgsProjection::as_command_line(*projection)?.add_to_command_line(fmt)?;
-        }
-
-        Ok(())
+        self.try_for_each_projection(|projection| {
+            Self::as_command_line(projection)?.add_to_command_line(fmt)
+        })
     }
 
     fn visit_artifacts(
@@ -259,6 +267,14 @@ impl<'v> CommandLineArgLike<'v> for TransitiveSetArgsProjection<'v> {
         visitor: &mut dyn CommandLineArtifactVisitor<'v>,
     ) -> buck2_error::Result<()> {
         let set = self.transitive_set.as_ref();
+        if visitor.expand_transitive_set_projections() {
+            visitor.push_frame()?;
+            let result = self.try_for_each_projection(|projection| {
+                Self::as_command_line(projection)?.visit_artifacts(visitor)
+            });
+            visitor.pop_frame();
+            return result;
+        }
 
         visitor.visit_input(
             ArtifactGroup::TransitiveSetProjection(Arc::new(TransitiveSetProjectionWrapper::new(

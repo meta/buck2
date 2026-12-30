@@ -16,7 +16,6 @@ use buck2_action_metadata_proto::REMOTE_DEP_FILE_KEY;
 use buck2_action_metadata_proto::RemoteDepFile;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
-use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_error::ErrorTag;
 use buck2_events::dispatch::span_async;
 use buck2_execute::execute::action_digest::ActionDigest;
@@ -136,12 +135,11 @@ async fn query_action_cache_and_download_result(
     let identity = None; // TODO(#503): implement this
     if upload_all_actions {
         if let Err(e) = re_client
-            .upload(
+            .upload_action(
                 artifact_fs.fs(),
                 materializer,
                 action_blobs,
-                ProjectRelativePath::empty(),
-                request.paths().input_directory(),
+                request.paths(),
                 identity,
             )
             .await
@@ -218,8 +216,6 @@ async fn query_action_cache_and_download_result(
             cache_type: cache_type.to_proto().into(),
         }
         .into(),
-        request.paths(),
-        request.outputs(),
         details,
         &response,
         paranoid.as_ref(),

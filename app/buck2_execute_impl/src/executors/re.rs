@@ -21,7 +21,6 @@ use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::execution_types::revision::LazyVcsRevision;
 use buck2_core::fs::artifact_path_resolver::ArtifactFs;
 use buck2_core::fs::project::ProjectRoot;
-use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::soft_error_or_panic;
 use buck2_events::dispatch::span_async;
 use buck2_execute::digest_config::DigestConfig;
@@ -113,12 +112,11 @@ impl ReExecutor {
 
         let upload_response = span_async(buck2_data::ReUploadStart {}, async move {
             let res = re_client
-                .upload(
+                .upload_action(
                     &self.project_fs,
                     self.materializer.as_ref(),
                     blobs,
-                    ProjectRelativePath::empty(),
-                    paths.input_directory(),
+                    paths,
                     Some(identity),
                 )
                 .await;
@@ -488,8 +486,6 @@ impl ReExecutor {
                 stage: Some(buck2_data::ReDownload {}.into()),
             }
             .into(),
-            request.paths(),
-            request.outputs(),
             details,
             &response,
             self.paranoid.as_ref(),

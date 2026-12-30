@@ -187,6 +187,7 @@ pub type BuckMutInsertionSet<K> = MiniMutInsertionSet<K>;
 /// The entry API of [`BuckMutInsertionMap`].
 pub mod index_map {
     pub use mini_map::mut_insertion_map::Entry;
+    pub use mini_map::mut_insertion_map::Iter;
     pub use mini_map::mut_insertion_map::OccupiedEntry;
     pub use mini_map::mut_insertion_map::VacantEntry;
 }

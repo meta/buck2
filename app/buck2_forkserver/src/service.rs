@@ -8,7 +8,9 @@
  * above-listed licenses.
  */
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs::File;
 #[cfg(all(fbcode_build, target_os = "linux"))]
 use std::fs::OpenOptions;
@@ -77,6 +79,9 @@ type RunStream =
 
 struct ValidatedCommand {
     exe: PathBuf,
+    argv0: Option<OsString>,
+    #[cfg(all(fbcode_build, target_os = "linux"))]
+    mapped_execution: bool,
     argv: Vec<Vec<u8>>,
     env: Vec<buck2_forkserver_proto::EnvDirective>,
     cwd: PathBuf,
@@ -106,6 +111,7 @@ impl ValidatedCommand {
             network_access,
             timeout_grace_period_s,
             kill_detached_descendants,
+            mapped_execution,
         } = cmd_request;
 
         let exe = OsStr::from_bytes(&exe);
@@ -117,7 +123,12 @@ impl ValidatedCommand {
             .transpose()
             .buck_error_context("Invalid timeout")?;
 
-        let exe = maybe_absolutize_exe(exe, cwd)?;
+        let program = if mapped_execution && !exe.as_bytes().contains(&b'/') {
+            Cow::Borrowed(Path::new(exe))
+        } else {
+            maybe_absolutize_exe(exe, cwd)?
+        };
+        let argv0 = (mapped_execution && program.as_os_str() != exe).then(|| exe.to_owned());
 
         let command_cgroup = command_cgroup.map(|cg| {
             CgroupPathBuf::new(AbsNormPathBuf::new(cg.into()).expect("Set correctly by caller"))
@@ -131,7 +142,10 @@ impl ValidatedCommand {
         });
 
         Ok(ValidatedCommand {
-            exe: exe.into_owned(),
+            exe: program.into_owned(),
+            argv0,
+            #[cfg(all(fbcode_build, target_os = "linux"))]
+            mapped_execution,
             argv,
             env,
             cwd: cwd.to_path_buf(),
@@ -214,7 +228,11 @@ impl UnixForkserverService {
         &self,
         validated_cmd: &ValidatedCommand,
     ) -> buck2_error::Result<(Command, Option<File>)> {
-        let (mut cmd, miniperf_output) = match (validated_cmd.enable_miniperf, &self.miniperf) {
+        // Miniperf takes an executable path but cannot set a different argv[0].
+        let (mut cmd, miniperf_output) = match (
+            validated_cmd.enable_miniperf && validated_cmd.argv0.is_none(),
+            &self.miniperf,
+        ) {
             // Wraps the user command with miniperf for performance monitoring
             (true, Some(miniperf)) => {
                 let output = MiniperfContainer::new_output()?;
@@ -234,7 +252,13 @@ impl UnixForkserverService {
                 (cmd, Some(output))
             }
             // Direct execution of the command
-            _ => (background_command(&validated_cmd.exe), None),
+            _ => {
+                let mut cmd = background_command(&validated_cmd.exe);
+                if let Some(argv0) = &validated_cmd.argv0 {
+                    cmd.arg0(argv0);
+                }
+                (cmd, None)
+            }
         };
 
         cmd.current_dir(&validated_cmd.cwd);
@@ -248,7 +272,7 @@ impl UnixForkserverService {
             .is_some_and(is_restricted_network_access)
         {
             #[cfg(fbcode_build)]
-            {
+            if !validated_cmd.mapped_execution {
                 cmd.env("INSIDE_NETWORK_ISOLATION", "1");
                 cmd.env("DOTSLASH_OFFLINE", "1");
             }

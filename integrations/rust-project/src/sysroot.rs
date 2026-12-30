@@ -48,6 +48,30 @@ pub(crate) enum SysrootSource {
     Deps(PathBuf),
 }
 
+impl SysrootSource {
+    pub(crate) fn resolve(
+        self,
+        buck: &Buck,
+        expanded_and_resolved: &ExpandedAndResolved,
+        aliases: &FxHashMap<Target, AliasedTargetInfo>,
+    ) -> Result<Sysroot, anyhow::Error> {
+        let toolchain_root = expanded_and_resolved.sysroot.root.clone();
+        match self {
+            SysrootSource::Configured(sysroot) => Ok(sysroot),
+            SysrootSource::BuckConfig(sysroot) => Ok(Sysroot {
+                sysroot: toolchain_root.unwrap_or(sysroot.sysroot),
+                ..sysroot
+            }),
+            SysrootSource::Deps(sysroot) => standard_library_sysroot(
+                buck,
+                toolchain_root.unwrap_or(sysroot),
+                expanded_and_resolved,
+                aliases,
+            ),
+        }
+    }
+}
+
 /// Requested targets become rust-analyzer workspace members.
 #[derive(Debug, PartialEq)]
 pub(crate) struct RequestedWorkspaceTargets {
@@ -247,6 +271,58 @@ pub(crate) fn resolve_rustup_sysroot() -> Result<Sysroot, anyhow::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::target::SysrootInfo;
+
+    fn resolve(source: SysrootSource, toolchain_root: Option<&str>) -> Sysroot {
+        let expanded_and_resolved = ExpandedAndResolved {
+            sysroot: SysrootInfo {
+                root: toolchain_root.map(PathBuf::from),
+                standard_library: None,
+            },
+            ..Default::default()
+        };
+        let buck = Buck::new(None, None, None, None);
+        source
+            .resolve(&buck, &expanded_and_resolved, &FxHashMap::default())
+            .expect("resolving a sysroot without a standard library runs no commands")
+    }
+
+    fn sysroot(path: &str) -> Sysroot {
+        Sysroot {
+            sysroot: PathBuf::from(path),
+            sysroot_src: Some(PathBuf::from("/fbsource/library")),
+            sysroot_project: None,
+        }
+    }
+
+    #[test]
+    fn buckconfig_sysroot_uses_the_targets_toolchain() {
+        let pinned = "/fbsource/buck-out/1.99.1/rustup/basic";
+        let resolved = resolve(SysrootSource::BuckConfig(sysroot("/default")), Some(pinned));
+        assert_eq!(resolved, sysroot(pinned));
+    }
+
+    #[test]
+    fn buckconfig_sysroot_falls_back_without_a_toolchain_root() {
+        let resolved = resolve(SysrootSource::BuckConfig(sysroot("/default")), None);
+        assert_eq!(resolved, sysroot("/default"));
+    }
+
+    #[test]
+    fn deps_sysroot_uses_the_targets_toolchain() {
+        let pinned = "/fbsource/buck-out/1.99.1/rustup/basic";
+        let resolved = resolve(SysrootSource::Deps(PathBuf::from("/default")), Some(pinned));
+        assert_eq!(resolved.sysroot, PathBuf::from(pinned));
+    }
+
+    #[test]
+    fn configured_sysroot_ignores_the_targets_toolchain() {
+        let resolved = resolve(
+            SysrootSource::Configured(sysroot("/configured")),
+            Some("/fbsource/buck-out/1.99.1/rustup/basic"),
+        );
+        assert_eq!(resolved, sysroot("/configured"));
+    }
 
     #[test]
     fn requested_workspace_targets() {

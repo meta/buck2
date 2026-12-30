@@ -34,7 +34,6 @@ use crate::sysroot::SysrootConfig;
 use crate::sysroot::SysrootSource;
 use crate::sysroot::resolve_buckconfig_sysroot;
 use crate::sysroot::resolve_rustup_sysroot;
-use crate::sysroot::standard_library_sysroot;
 use crate::target::AliasedTargetInfo;
 use crate::target::Target;
 
@@ -443,20 +442,7 @@ pub(crate) fn develop_with_sysroot(
         None => buck.query_aliased_libraries(&expanded_and_resolved.expanded_targets, &targets)?,
     };
 
-    let toolchain_root = expanded_and_resolved.sysroot.root.clone();
-    let sysroot = match sysroot {
-        SysrootSource::Configured(sysroot) => sysroot,
-        SysrootSource::BuckConfig(sysroot) => Sysroot {
-            sysroot: toolchain_root.unwrap_or(sysroot.sysroot),
-            ..sysroot
-        },
-        SysrootSource::Deps(sysroot) => standard_library_sysroot(
-            buck,
-            toolchain_root.unwrap_or(sysroot),
-            &expanded_and_resolved,
-            &aliased_libraries,
-        )?,
-    };
+    let sysroot = sysroot.resolve(buck, &expanded_and_resolved, &aliased_libraries)?;
 
     info!(kind = "progress", "generating rust-project.json");
     let rust_project = to_project_json(

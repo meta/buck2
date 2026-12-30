@@ -26,6 +26,8 @@ use crate::buck::select_mode;
 use crate::buck::to_project_json;
 use crate::path::safe_canonicalize;
 use crate::project_json::ProjectJson;
+use crate::project_json::Runnable;
+use crate::project_json::RunnableKind;
 use crate::project_json::Sysroot;
 use crate::sysroot::RequestedWorkspaceTargets;
 use crate::sysroot::SysrootConfig;
@@ -353,7 +355,7 @@ impl Develop {
         #[cfg(fbcode_build)]
         let global_extra_cfgs = &["fbcode_build".to_owned()];
 
-        develop_with_sysroot(
+        let mut project = develop_with_sysroot(
             buck,
             project_targets,
             sysroot,
@@ -363,7 +365,13 @@ impl Develop {
             global_extra_cfgs,
             first_party_extra_cfgs,
             rustc_target.as_ref(),
-        )
+        )?;
+        if cfg!(fbcode_build) {
+            project
+                .runnables
+                .push(arc_flycheck_runnable(buck.resolve_project_root()?));
+        }
+        Ok(project)
     }
 
     /// For every Rust file, return the relevant buck targets that should be used to configure rust-analyzer.
@@ -378,6 +386,19 @@ impl Develop {
 
         // We always want the targets that directly own these Rust files.
         self.buck.query_owners(input, max_extra_targets)
+    }
+}
+
+fn arc_flycheck_runnable(project_root: PathBuf) -> Runnable {
+    Runnable {
+        program: "arc".to_owned(),
+        args: vec![
+            "rust-project".to_owned(),
+            "check".to_owned(),
+            "{saved_file}".to_owned(),
+        ],
+        cwd: project_root,
+        kind: RunnableKind::Flycheck,
     }
 }
 

@@ -864,9 +864,13 @@ impl<'a> BuildReportCollector<'a> {
                 }
             });
 
-            errors.extend(result.errors.iter().map(|t| t.inner.clone()));
-            // Collect result errors into all_error_reports for global error categorization
-            all_error_reports.extend(errors.iter().map(ErrorReport::from));
+            // Collect only this label's own errors: `errors` also holds those of the labels
+            // before it, and converting all of them again for each label made the report
+            // quadratic in the number of failed subtargets of one target.
+            for e in result.errors.iter().map(|t| &t.inner) {
+                errors.push(e.dupe());
+                all_error_reports.push(ErrorReport::from(e));
+            }
 
             if let Some(Ok(MaybeCompatible::Compatible(graph_properties))) =
                 &result.graph_properties
@@ -1459,5 +1463,163 @@ pub async fn maybe_stream_build_reports<T>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use allocative::Allocative;
+    use buck2_core::cells::cell_root_path::CellRootPathBuf;
+    use buck2_core::cells::name::CellName;
+    use buck2_core::fs::buck_out_path::BuckOutPathResolver;
+    use buck2_core::provider::label::ProviderName;
+    use buck2_error::ErrorTag;
+    use buck2_error::TypedContext;
+    use buck2_error::buck2_error;
+
+    use super::*;
+    use crate::build::Timed;
+
+    /// How many times an error carrying [`CountsFormatting`] has been formatted in full.
+    static FORMATTED: AtomicUsize = AtomicUsize::new(0);
+
+    /// A context that shows nothing and counts each time the error under it is formatted.
+    #[derive(Allocative)]
+    struct CountsFormatting;
+
+    impl TypedContext for CountsFormatting {
+        fn eq(&self, _other: &dyn TypedContext) -> bool {
+            false
+        }
+
+        fn display(&self) -> Option<String> {
+            FORMATTED.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    fn opts() -> BuildReportOpts {
+        BuildReportOpts {
+            print_unconfigured_section: false,
+            unstable_include_failures_build_report: false,
+            unstable_include_package_project_relative_paths: false,
+            unstable_include_artifact_hash_information: false,
+            unstable_build_report_filename: String::new(),
+            graph_properties_opts: GraphPropertiesOptions::default(),
+            unstable_streaming_build_report_filename: String::new(),
+            unstable_exclude_action_error_diagnostics: false,
+            unstable_truncate_error_content: false,
+        }
+    }
+
+    /// One target whose subtargets all fail on upstream actions, as under `--keep-going` when
+    /// the failures are low in the graph. A failed action's error is formatted with its whole
+    /// stdout and stderr, so the report must format each failed subtarget a bounded number of
+    /// times, not once per subtarget before it.
+    #[test]
+    fn test_failed_subtargets_of_one_target_are_formatted_a_bounded_number_of_times() {
+        const SUBTARGETS: usize = 200;
+        let failure = |tag, action: &'static str| {
+            buck2_error!(tag, "{}", "stderr line\n".repeat(1024))
+                .context(CountsFormatting)
+                .mark_emitted(Arc::new(move |f| write!(f, "Failed to build '{action}'")))
+        };
+        // Even subtargets fail in their output, odd ones outside it.
+        let output_error = failure(ErrorTag::Input, "root//pkg:low");
+        let other_error = failure(ErrorTag::Tier0, "root//pkg:other");
+        let target = ConfiguredTargetLabel::testing_parse(
+            "root//pkg:theory",
+            ConfigurationData::testing_new(),
+        );
+        let configured: BTreeMap<_, _> = (0..SUBTARGETS)
+            .map(|i| {
+                let label = ConfiguredProvidersLabel::new(
+                    target.dupe(),
+                    ProvidersName::Default.push(ProviderName::new_unchecked(format!("M{i}.vok"))),
+                );
+                let (outputs, errors) = if i % 2 == 0 {
+                    let output = Timed {
+                        inner: Err(output_error.dupe()),
+                        elapsed: Duration::ZERO,
+                    };
+                    (vec![output], Vec::new())
+                } else {
+                    let error = Timed {
+                        inner: other_error.dupe(),
+                        elapsed: Duration::ZERO,
+                    };
+                    (Vec::new(), vec![error])
+                };
+                let result = ConfiguredBuildTargetResult {
+                    outputs,
+                    run_info: None,
+                    target_rule_type_name: None,
+                    graph_properties: None,
+                    errors,
+                };
+                (label, Some(result))
+            })
+            .collect();
+        let cell_resolver = CellResolver::testing_with_name_and_path(
+            CellName::testing_new("cell"),
+            CellRootPathBuf::new(ProjectRelativePathBuf::unchecked_new("cell".into())),
+        );
+        let project_root =
+            ProjectRoot::new(AbsNormPathBuf::try_from(std::env::current_dir().unwrap()).unwrap())
+                .unwrap();
+        let artifact_fs = ArtifactFs::new(
+            cell_resolver.dupe(),
+            BuckOutPathResolver::new(ProjectRelativePathBuf::unchecked_new("buck_out".into())),
+            project_root.dupe(),
+        );
+        let opts = opts();
+
+        FORMATTED.store(0, Ordering::Relaxed);
+        let report = BuildReportCollector::convert(
+            &TraceId::new(),
+            &artifact_fs,
+            &cell_resolver,
+            &project_root,
+            &opts,
+            &configured,
+            &BuckMutMap::default(),
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{:?}", e.0));
+        let formatted = FORMATTED.load(Ordering::Relaxed);
+
+        assert!(
+            formatted <= 2 * SUBTARGETS,
+            "{SUBTARGETS} failed subtargets were formatted {formatted} times"
+        );
+        assert!(!report.success);
+        let entry_errors: Vec<usize> = report
+            .results
+            .values()
+            .flat_map(|entry| entry.configured.values())
+            .map(|configured| configured.errors.len())
+            .collect();
+        assert_eq!(
+            entry_errors,
+            vec![2],
+            "the target's entry lists each distinct failure once"
+        );
+        let reports = [
+            ErrorReport::from(&output_error),
+            ErrorReport::from(&other_error),
+        ];
+        assert_eq!(
+            report.error_category,
+            best_error(&reports).map(|e| e.category().to_string()),
+            "the report keeps the category of its most severe error"
+        );
     }
 }

@@ -35,6 +35,7 @@ internal class KotlinCompilationService(
       mode: KotlincMode,
       logger: KotlinLogger? = null,
       classToSourceMap: KotlinClassToSourceMap? = null,
+      observeArguments: ((List<String>) -> Unit)? = null,
   ): CompilationResult {
     val compilerExecutionStrategyConfiguration =
         compilationService.makeCompilerExecutionStrategyConfiguration()
@@ -51,13 +52,16 @@ internal class KotlinCompilationService(
               }
             }
 
+    val compilerArguments =
+        if (classToSourceMap != null) arguments + "-Xreport-output-files" else arguments
+    observeArguments?.invoke(compilerArguments)
     val result =
         compilationService.compileJvm(
             projectId,
             compilerExecutionStrategyConfiguration,
             jvmCompilationConfiguration,
             emptyList(),
-            if (classToSourceMap != null) arguments + "-Xreport-output-files" else arguments,
+            compilerArguments,
         )
     if (result == CompilationResult.COMPILATION_SUCCESS) classToSourceMap?.write()
     return result

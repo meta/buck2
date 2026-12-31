@@ -43,6 +43,7 @@ import com.facebook.buck.jvm.kotlin.cd.workertool.postexecutors.PreviousStateWri
 import com.facebook.buck.jvm.kotlin.cd.workertool.postexecutors.PreviousStateWriterFactory;
 import com.facebook.buck.jvm.kotlin.cd.workertool.postexecutors.SkippedCompilationTracker;
 import com.facebook.buck.jvm.kotlin.cd.workertool.postexecutors.SkippedCompilationTrackerFactory;
+import com.facebook.buck.jvm.kotlin.kotlinc.KotlinCompilerInvocation;
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.IncrementalCompilerInputs;
 import com.facebook.buck.util.zip.ZipScrubber;
 import com.facebook.infer.annotation.Nullsafe;
@@ -70,6 +71,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.jspecify.annotations.Nullable;
@@ -182,6 +184,15 @@ public class KotlinCDCommand implements JvmCDCommand {
 
   public KotlinCDCommand(String[] args, ImmutableMap<String, String> env)
       throws CmdLineException, IOException {
+    this(args, env, null);
+  }
+
+  /** Observes BTA attempts for this command only, before each attempt's result is known. */
+  public KotlinCDCommand(
+      String[] args,
+      ImmutableMap<String, String> env,
+      @Nullable Consumer<KotlinCompilerInvocation> invocationSink)
+      throws CmdLineException, IOException {
     logger = Logger.get(KotlinCDCommand.class.getName());
     CmdLineParser parser = new CmdLineParser(this);
     try {
@@ -239,7 +250,7 @@ public class KotlinCDCommand implements JvmCDCommand {
 
     this.stepsBuilder =
         new KotlinStepsBuilder(
-            this.buildKotlinCommand, generateActionMetadata(), kotlinCDAnalytics);
+            this.buildKotlinCommand, generateActionMetadata(), kotlinCDAnalytics, invocationSink);
   }
 
   private Optional<Path> initCurrentActionMetadataPath(ImmutableMap<String, String> env) {

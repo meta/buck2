@@ -34,6 +34,7 @@ import com.facebook.buck.jvm.java.ResolvedJavac;
 import com.facebook.buck.jvm.java.ResolvedJavacOptions;
 import com.facebook.buck.jvm.java.ResolvedJavacPluginProperties;
 import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDAnalytics;
+import com.facebook.buck.jvm.kotlin.kotlinc.KotlinCompilerInvocation;
 import com.facebook.buck.jvm.kotlin.kotlinc.Kotlinc;
 import com.facebook.buck.step.isolatedsteps.IsolatedStep;
 import com.facebook.buck.step.isolatedsteps.common.CopyIsolatedStep;
@@ -49,6 +50,7 @@ import com.google.common.collect.ImmutableSortedSet;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import org.jspecify.annotations.Nullable;
 
@@ -62,9 +64,17 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
   static final PathMatcher SRC_ZIP_MATCHER = GlobPatternMatcher.of("**.src.zip");
 
   private final KotlinCDAnalytics kotlinCDAnalytics;
+  private final @Nullable Consumer<KotlinCompilerInvocation> invocationSink;
 
   public DaemonKotlincToJarStepFactory(KotlinCDAnalytics kotlinCDAnalytics) {
+    this(kotlinCDAnalytics, null);
+  }
+
+  DaemonKotlincToJarStepFactory(
+      KotlinCDAnalytics kotlinCDAnalytics,
+      @Nullable Consumer<KotlinCompilerInvocation> invocationSink) {
     this.kotlinCDAnalytics = kotlinCDAnalytics;
+    this.invocationSink = invocationSink;
   }
 
   @Override
@@ -86,7 +96,7 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
       @Nullable JarParameters abiJarParameters,
       boolean mixedCompilation) {
 
-    Kotlinc kotlinc = KotlincFactory.create();
+    Kotlinc kotlinc = KotlincFactory.create(invocationSink);
 
     CompilerOutputPaths compilerOutputPaths = parameters.getOutputPaths();
     BuildTargetValueExtraParams buildTargetValueExtraParams =

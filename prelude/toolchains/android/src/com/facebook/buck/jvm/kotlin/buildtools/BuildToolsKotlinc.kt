@@ -17,6 +17,7 @@ import com.facebook.buck.core.util.log.Logger
 import com.facebook.buck.jvm.core.BuildTargetValue
 import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDLoggingContext
 import com.facebook.buck.jvm.kotlin.cd.analytics.SourceTokenCounter
+import com.facebook.buck.jvm.kotlin.kotlinc.KotlinCompilerInvocation
 import com.facebook.buck.jvm.kotlin.kotlinc.Kotlinc
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.ClasspathChanges
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.IncrementalCompilerInputs
@@ -29,6 +30,7 @@ import java.io.PrintStream
 import java.nio.file.Path
 import java.util.Optional
 import java.util.UUID
+import java.util.function.Consumer
 import kotlin.io.path.extension
 import org.jetbrains.kotlin.buildtools.api.CompilationService
 import org.jetbrains.kotlin.buildtools.api.ExperimentalBuildToolsApi
@@ -39,7 +41,11 @@ import org.jetbrains.kotlin.buildtools.api.ProjectId
  * https://github.com/JetBrains/kotlin/blob/master/compiler/build-tools/kotlin-build-tools-api/README.md
  */
 @OptIn(ExperimentalBuildToolsApi::class)
-class BuildToolsKotlinc : Kotlinc {
+class BuildToolsKotlinc
+@JvmOverloads
+constructor(
+    private val invocationSink: Consumer<KotlinCompilerInvocation>? = null,
+) : Kotlinc {
 
   @Volatile private var lastCompilationWasIncremental = false
 
@@ -132,6 +138,18 @@ class BuildToolsKotlinc : Kotlinc {
             effectiveMode,
             logger,
             classToSourceMap,
+            invocationSink?.let { sink ->
+              { argv ->
+                sink.accept(
+                    KotlinCompilerInvocation(
+                        invokingRule,
+                        kotlinCDLoggingContext.step,
+                        argv,
+                        kotlinHomeLibraries,
+                    ),
+                )
+              }
+            },
         )
     lastCompilationWasIncremental =
         effectiveMode is KotlincMode.Incremental &&

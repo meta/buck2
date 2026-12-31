@@ -540,14 +540,18 @@ internal class KotlinCompilationServiceTest {
         "package example; data class Settings(val value: Int); data class Profile(val enabled: Boolean)",
     )
     val output = temporaryFolder.root.resolve("class-to-source.json").path
+    val argv = createCompilerArgs(listOf(models), classesDir)
+    val observed = mutableListOf<List<String>>()
     val result =
         kotlinCompilationService.compile(
             projectId = ProjectId.ProjectUUID(UUID.randomUUID()),
-            arguments = createCompilerArgs(listOf(models), classesDir),
+            arguments = argv,
             mode = KotlincMode.NonIncremental,
             classToSourceMap = KotlinClassToSourceMap(output, classesDir.path, sourcesDir.path),
+            observeArguments = { observed.add(it) },
         )
     assertEquals(CompilationResult.COMPILATION_SUCCESS, result)
+    assertEquals(listOf(argv + "-Xreport-output-files"), observed)
     assertEquals(
         mapOf(
             "example/Settings.class" to setOf("Models.kt"),

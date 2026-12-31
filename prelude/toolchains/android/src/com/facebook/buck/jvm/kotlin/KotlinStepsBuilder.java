@@ -21,10 +21,12 @@ import com.facebook.buck.jvm.cd.command.kotlin.BuildKotlinCommand;
 import com.facebook.buck.jvm.cd.command.kotlin.KotlinExtraParams;
 import com.facebook.buck.jvm.java.ActionMetadata;
 import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDAnalytics;
+import com.facebook.buck.jvm.kotlin.kotlinc.KotlinCompilerInvocation;
 import com.facebook.buck.step.isolatedsteps.IsolatedStep;
 import com.facebook.infer.annotation.Nullsafe;
 import com.google.common.collect.ImmutableList;
 import java.util.Objects;
+import java.util.function.Consumer;
 import org.jspecify.annotations.Nullable;
 
 /** Converts serialized protobuf commands into steps to compile Kotlin targets. */
@@ -37,7 +39,15 @@ public class KotlinStepsBuilder implements BuildCommandStepsBuilder {
       BuildKotlinCommand buildKotlinCommand,
       @Nullable ActionMetadata actionMetadata,
       KotlinCDAnalytics kotlinCDAnalytics) {
-    steps = buildSteps(buildKotlinCommand, actionMetadata, kotlinCDAnalytics);
+    this(buildKotlinCommand, actionMetadata, kotlinCDAnalytics, null);
+  }
+
+  public KotlinStepsBuilder(
+      BuildKotlinCommand buildKotlinCommand,
+      @Nullable ActionMetadata actionMetadata,
+      KotlinCDAnalytics kotlinCDAnalytics,
+      @Nullable Consumer<KotlinCompilerInvocation> invocationSink) {
+    steps = buildSteps(buildKotlinCommand, actionMetadata, kotlinCDAnalytics, invocationSink);
     ruleCellRoot = buildKotlinCommand.getBaseJarCommand().getBuildCellRootPath();
   }
 
@@ -60,9 +70,10 @@ public class KotlinStepsBuilder implements BuildCommandStepsBuilder {
   private ImmutableList<IsolatedStep> buildSteps(
       BuildKotlinCommand buildKotlinCommand,
       @Nullable ActionMetadata actionMetadata,
-      KotlinCDAnalytics kotlinCDAnalytics) {
+      KotlinCDAnalytics kotlinCDAnalytics,
+      @Nullable Consumer<KotlinCompilerInvocation> invocationSink) {
     DaemonKotlincToJarStepFactory kotlincToJarStepFactory =
-        new DaemonKotlincToJarStepFactory(kotlinCDAnalytics);
+        new DaemonKotlincToJarStepFactory(kotlinCDAnalytics, invocationSink);
 
     DefaultCompileStepsBuilderFactory<KotlinExtraParams> stepsBuilderFactory =
         new DefaultCompileStepsBuilderFactory<>(kotlincToJarStepFactory);

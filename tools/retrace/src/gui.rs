@@ -428,7 +428,7 @@ fn compute_analysis_cancellable(
     bundle: Option<&dag::DagBundle>,
     run_id: Option<&str>,
     reports: AnalysisReports,
-    cancel: &dyn Fn() -> bool,
+    cancel: &(dyn Fn() -> bool + Sync),
 ) -> anyhow::Result<Analysis> {
     anyhow::ensure!(!cancel(), "analysis canceled");
     let x = analyses::load_extras_cancellable(tr, cancel)?;

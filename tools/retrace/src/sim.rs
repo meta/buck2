@@ -20,6 +20,11 @@
 //! observed and enough parallelism to run at that floor. It is not a
 //! span prediction: resource limits and scheduling are not modeled.
 
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
 use fxhash::FxHashMap;
 use fxhash::FxHashSet;
 
@@ -31,6 +36,7 @@ use crate::analyses::fmt_dur;
 use crate::dag::Dag;
 use crate::dag::DagBundle;
 use crate::dag::longest_to_each_node;
+use crate::dag::longest_under_each;
 use crate::transfer::TransferBytes;
 use crate::transfer::transfer_delta;
 
@@ -243,17 +249,23 @@ pub(crate) fn w_zero_stage_where_cancellable(
     cancelled: &impl Fn() -> bool,
 ) -> Option<(Vec<i64>, usize)> {
     weights_cancellable(si, cancelled, |i| {
-        if !selected(i) {
-            return si.base[i];
+        if selected(i) {
+            zero_stage_weight(si, i, &pick)
+        } else {
+            si.base[i]
         }
-        si.stages[i].map_or(si.base[i], |stage| {
-            let cut = pick(&stage);
-            if cut > 0 {
-                cut_counter(si, i, cut)
-            } else {
-                si.base[i]
-            }
-        })
+    })
+}
+
+/// Node `i`'s weight with what `pick` takes of its recorded stages removed.
+fn zero_stage_weight(si: &SimInput, i: usize, pick: impl Fn(&Stages) -> i64) -> i64 {
+    si.stages[i].map_or(si.base[i], |stage| {
+        let cut = pick(&stage);
+        if cut > 0 {
+            cut_counter(si, i, cut)
+        } else {
+            si.base[i]
+        }
     })
 }
 
@@ -263,60 +275,53 @@ pub(crate) fn w_zero_permit_wait_cancellable(
     si: &SimInput,
     cancelled: &impl Fn() -> bool,
 ) -> Option<(Vec<i64>, usize)> {
-    weights_cancellable(si, cancelled, |i| {
-        if si.iu_sem_wait[i] > 0 {
-            cut_counter(si, i, si.iu_sem_wait[i])
-        } else {
-            si.base[i]
-        }
-    })
+    weights_cancellable(si, cancelled, |i| zero_permit_wait_weight(si, i))
+}
+
+fn zero_permit_wait_weight(si: &SimInput, i: usize) -> i64 {
+    if si.iu_sem_wait[i] > 0 {
+        cut_counter(si, i, si.iu_sem_wait[i])
+    } else {
+        si.base[i]
+    }
 }
 
 /// Weights with every execution-admission wait removed; request
 /// preparation and connection opening remain.
 pub fn w_free_admission(si: &SimInput) -> (Vec<i64>, usize) {
-    w_free_admission_cancellable(si, &|| false).expect("an uncancelled weight scan completes")
+    weights_cancellable(si, &|| false, |i| free_admission_weight(si, i))
+        .expect("an uncancelled weight scan completes")
 }
 
-fn w_free_admission_cancellable(
-    si: &SimInput,
-    cancelled: &impl Fn() -> bool,
-) -> Option<(Vec<i64>, usize)> {
-    weights_cancellable(si, cancelled, |i| {
-        if si.exec_sem_wait[i] > 0 {
-            cut_counter(si, i, si.exec_sem_wait[i])
-        } else {
-            si.base[i]
-        }
-    })
+fn free_admission_weight(si: &SimInput, i: usize) -> i64 {
+    if si.exec_sem_wait[i] > 0 {
+        cut_counter(si, i, si.exec_sem_wait[i])
+    } else {
+        si.base[i]
+    }
 }
 
 /// Weights with recorded fetch/upload stages replaced by a modeled
 /// transfer at `bps`, replayed over the recorded dependency DAG.
 #[cfg(test)]
 pub fn w_bandwidth(si: &SimInput, bps: i64) -> (Vec<i64>, usize) {
-    w_bandwidth_cancellable(si, bps, &|| false).expect("an uncancelled weight scan completes")
+    weights_cancellable(si, &|| false, |i| bandwidth_weight(si, i, bps))
+        .expect("an uncancelled weight scan completes")
 }
 
-fn w_bandwidth_cancellable(
-    si: &SimInput,
-    bps: i64,
-    cancelled: &impl Fn() -> bool,
-) -> Option<(Vec<i64>, usize)> {
-    weights_cancellable(si, cancelled, |i| {
-        let Some(stage) = si.stages[i] else {
-            return si.base[i];
-        };
-        let bytes = TransferBytes {
-            bytes_in: si.bytes_in[i],
-            bytes_out: si.bytes_out[i],
-            iu_cas_call_us: si.iu_cas_call[i],
-            iu_bytes: si.iu_bytes[i],
-            iu_invalid: si.iu_invalid[i] & (UploadSub::CAS_CALL | UploadSub::BYTES) != 0,
-        };
-        transfer_delta(&stage, bytes, bps as f64).map_or(si.base[i], |delta| {
-            si.base[i].saturating_add(delta).max(execution_floor(si, i))
-        })
+fn bandwidth_weight(si: &SimInput, i: usize, bps: i64) -> i64 {
+    let Some(stage) = si.stages[i] else {
+        return si.base[i];
+    };
+    let bytes = TransferBytes {
+        bytes_in: si.bytes_in[i],
+        bytes_out: si.bytes_out[i],
+        iu_cas_call_us: si.iu_cas_call[i],
+        iu_bytes: si.iu_bytes[i],
+        iu_invalid: si.iu_invalid[i] & (UploadSub::CAS_CALL | UploadSub::BYTES) != 0,
+    };
+    transfer_delta(&stage, bytes, bps as f64).map_or(si.base[i], |delta| {
+        si.base[i].saturating_add(delta).max(execution_floor(si, i))
     })
 }
 
@@ -410,6 +415,29 @@ pub struct WhatIfReport {
     pub rows: Vec<WhatIf>,
 }
 
+/// What a scenario makes of each node's weight.
+type Weight<'a> = dyn Fn(usize) -> i64 + Sync + 'a;
+
+/// A row of the standard set before it is replayed.
+struct Scenario<'a> {
+    label: String,
+    weight: Box<Weight<'a>>,
+    /// How many nodes it changes, where that is not the count of the nodes that `weight`
+    /// gives another weight than the measured one.
+    modified: Option<usize>,
+    basis: ScenarioBasis,
+    coverage: Option<(usize, usize)>,
+    note: String,
+}
+
+impl Scenario<'_> {
+    /// None of the counters it removes was measured: it is not replayed, its path is the
+    /// measured one, and the nodes it changes are only counted.
+    fn unmeasured(&self) -> bool {
+        self.coverage.is_some_and(|(measured, _)| measured == 0)
+    }
+}
+
 /// The standard scenario set the panel and `--json=whatif` share.
 pub fn standard_whatifs(b: &DagBundle, si: &SimInput) -> WhatIfReport {
     standard_whatifs_cancellable(b, si, &|| false)
@@ -419,18 +447,57 @@ pub fn standard_whatifs(b: &DagBundle, si: &SimInput) -> WhatIfReport {
 /// Cancellation reaches weight construction and every graph replay. No
 /// partially computed report is returned. Allocations and standard-library
 /// selection/sort operations are checked before and after, not interrupted.
+/// `cancelled` need say yes only once.
 pub fn standard_whatifs_cancellable(
     b: &DagBundle,
     si: &SimInput,
-    cancelled: &impl Fn() -> bool,
+    cancelled: &(impl Fn() -> bool + Sync),
 ) -> Option<WhatIfReport> {
+    let scenarios = standard_scenarios(b, si, cancelled)?;
+    let dag = &b.dag;
+    let base_cp = dag.cp;
+    let asked: Vec<(&Weight<'_>, bool)> = scenarios
+        .iter()
+        .map(|scenario| (&*scenario.weight, !scenario.unmeasured()))
+        .collect();
+    let worked = replay_each(dag, &si.base, &asked, replay_threads_for(dag), cancelled)?;
+    let rows = scenarios
+        .into_iter()
+        .zip(worked)
+        .map(|(scenario, (replayed, counted))| {
+            let cp_us = replayed.unwrap_or(base_cp);
+            WhatIf {
+                label: scenario.label,
+                cp_us,
+                saved_us: base_cp - cp_us,
+                n_modified: scenario.modified.unwrap_or(counted),
+                basis: scenario.basis,
+                coverage: scenario.coverage,
+                note: scenario.note,
+            }
+        })
+        .collect();
+    Some(WhatIfReport {
+        base_cp_us: base_cp,
+        t1_us: dag.t1,
+        n_action_nodes: si.n_action_nodes,
+        n_with_stages: si.n_with_stages,
+        rows,
+    })
+}
+
+/// The scenarios of the standard set, in the order of the report's rows. None is replayed
+/// here: they do not depend on each other, so [`replay_each`] works them out together.
+fn standard_scenarios<'a>(
+    b: &DagBundle,
+    si: &'a SimInput,
+    cancelled: &impl Fn() -> bool,
+) -> Option<Vec<Scenario<'a>>> {
     if cancelled() {
         return None;
     }
     let dag = &b.dag;
-    let base_cp = dag.cp;
-    let mut rows: Vec<WhatIf> = Vec::new();
-    let mut scratch = ReplayScratch::new(dag.weight_us.len());
+    let mut scenarios: Vec<Scenario<'_>> = Vec::new();
     let mut stage_measured = [0; 5];
     let mut queue_values = Vec::new();
     let mut upload_measured = 0;
@@ -505,127 +572,124 @@ pub fn standard_whatifs_cancellable(
     ] = std::array::from_fn::<_, 5, _>(|i| {
         Some((stage_measured[i], [1, 1, 3, 1, 2][i] * si.n_action_nodes))
     });
-    let mut push = |label: String,
-                    (w, n): (Vec<i64>, usize),
-                    basis,
-                    coverage: Option<(usize, usize)>,
-                    note: &str|
-     -> Option<()> {
-        if cancelled() {
-            return None;
-        }
-        let cp_us = if coverage.is_some_and(|(measured, _)| measured == 0) {
-            base_cp
-        } else {
-            scratch.replay(dag, &w, cancelled)?.cp_us
-        };
-        rows.push(WhatIf {
+    // `weight` gives each node's weight under the scenario. `modified` is how many nodes
+    // it changes: `None` where they are to be counted.
+    let mut push = |label: String, weight, modified, basis, coverage, note: &str| {
+        scenarios.push(Scenario {
             label,
-            cp_us,
-            saved_us: base_cp - cp_us,
-            n_modified: n,
+            weight,
+            modified,
             basis,
             coverage,
             note: note.to_owned(),
         });
-        Some(())
     };
 
     push(
         "RE queue eliminated".into(),
-        w_zero_stage_cancellable(si, |st| st.queue_us.unwrap_or(0), cancelled)?,
+        Box::new(|i| zero_stage_weight(si, i, |st| st.queue_us.unwrap_or(0))),
+        None,
         ScenarioBasis::RecordedCounters,
         queue,
         "every recorded stages.queue_us removed",
-    )?;
+    );
     if let Some(p50) = queue_median {
         push(
             format!("RE queue capped at p50 ({})", fmt_dur(p50)),
-            w_zero_stage_cancellable(si, |st| (st.queue_us.unwrap_or(0) - p50).max(0), cancelled)?,
+            Box::new(move |i| {
+                zero_stage_weight(si, i, |st| (st.queue_us.unwrap_or(0) - p50).max(0))
+            }),
+            None,
             ScenarioBasis::RecordedCounters,
             queue,
             "waits above the median cut to the median",
-        )?;
+        );
     }
     push(
         "input preparation counters removed".into(),
-        w_zero_stage_cancellable(si, |st| st.materialize_us, cancelled)?,
+        Box::new(|i| zero_stage_weight(si, i, |st| st.materialize_us)),
+        None,
         ScenarioBasis::RecordedCounters,
         preparation_coverage,
         "recorded input-preparation duration removed; the capture does not separate \
          network transfer, cache lookup, local materialization or other setup work",
-    )?;
+    );
     push(
         "input uploads eliminated".into(),
-        w_zero_stage_cancellable(si, |st| st.input_upload_us, cancelled)?,
+        Box::new(|i| zero_stage_weight(si, i, |st| st.input_upload_us)),
+        None,
         ScenarioBasis::RecordedCounters,
         input_coverage,
         "the explicit client input-upload counter removed; output upload and ambiguous \
          legacy upload_us remain unchanged",
-    )?;
+    );
     if upload_measured > 0 {
         push(
             "input-upload permit wait eliminated".into(),
-            w_zero_permit_wait_cancellable(si, cancelled)?,
+            Box::new(|i| zero_permit_wait_weight(si, i)),
+            None,
             ScenarioBasis::RecordedCounters,
             upload_phases,
             "the client-side upload-permit wait (instrumented sub-stage) removed; \
              the transfer itself stays",
-        )?;
+        );
     }
     if admission_measured > 0 {
         push(
             "execution admission waits removed".into(),
-            w_free_admission_cancellable(si, cancelled)?,
+            Box::new(|i| free_admission_weight(si, i)),
+            None,
             ScenarioBasis::RecordedCounters,
             Some((admission_measured, si.n_action_nodes)),
             "recorded execution-admission waits removed; request preparation and \
              connection opening remain; this does not predict a changed scheduling limit",
-        )?;
+        );
     }
     push(
         "output and legacy result stages removed".into(),
-        w_zero_stage_cancellable(
-            si,
-            |st| {
+        Box::new(|i| {
+            zero_stage_weight(si, i, |st| {
                 st.upload_us
                     .saturating_add(st.result_wait_us)
                     .saturating_add(st.download_us)
-            },
-            cancelled,
-        )?,
+            })
+        }),
+        None,
         ScenarioBasis::RecordedCounters,
         output_coverage,
         "output upload, legacy result-stage counter and result download removed; legacy \
          result_wait_us may be a worker-upload observation, not a client-processing wait, \
          and legacy upload_us may mix input and output work; coverage counts counter \
          observations across three fields, not actions (legacy/split schemas may omit fields)",
-    )?;
+    );
     push(
         "cache lookups eliminated".into(),
-        w_zero_stage_cancellable(si, |st| st.cache_query_us, cancelled)?,
+        Box::new(|i| zero_stage_weight(si, i, |st| st.cache_query_us)),
+        None,
         ScenarioBasis::RecordedCounters,
         cache_coverage,
         "every recorded stages.cache_query_us removed",
-    )?;
+    );
     push(
         "derived client residual removed".into(),
-        w_zero_stage_cancellable(si, |st| st.rtt_us.saturating_add(st.daemon_us), cancelled)?,
+        Box::new(|i| zero_stage_weight(si, i, |st| st.rtt_us.saturating_add(st.daemon_us))),
+        None,
         ScenarioBasis::DerivedResidual,
         residual_coverage,
         "hypothetical removal of derived client-span residuals (including legacy rtt); \
          these counters establish neither waiting nor daemon CPU work; coverage counts \
          counter observations across two fields, not actions",
-    )?;
+    );
     push(
         "recorded non-execution counters removed".into(),
-        weights_cancellable(si, cancelled, |i| non_execution_weight(si, i))?,
+        Box::new(|i| non_execution_weight(si, i)),
+        None,
         ScenarioBasis::RecordedCounters,
         non_execution,
         "recorded non-execution counters and the submit window removed; current \
          execution is preserved as a floor because counters can overlap; unclassified \
          residual and unmeasured actions remain, so this is not execution-only time",
-    )?;
+    );
     let upload_pricing = upload_pricing_note(
         (input_uploads, recorded_uploads),
         (fetch_priced, preparation),
@@ -633,11 +697,12 @@ pub fn standard_whatifs_cancellable(
     for &(label, bps) in &NETWORK_SCENARIOS {
         push(
             format!("logical input prep + upload at {label}"),
-            w_bandwidth_cancellable(si, bps, cancelled)?,
+            Box::new(move |i| bandwidth_weight(si, i, bps)),
+            None,
             ScenarioBasis::LogicalBytesRate,
             transfer,
             &upload_pricing,
-        )?;
+        );
     }
 
     // structural edits along the observed critical path; nameless nodes
@@ -669,8 +734,7 @@ pub fn standard_whatifs_cancellable(
         if cancelled() {
             return None;
         }
-        let mut w = si.base.clone();
-        w[*node as usize] /= 4;
+        let split = *node as usize;
         let label = if named.iter().filter(|(_, n)| n == name).count() > 1 {
             format!("split 4x: {name} (node {node})")
         } else {
@@ -678,11 +742,18 @@ pub fn standard_whatifs_cancellable(
         };
         push(
             label,
-            (w, 1),
+            Box::new(move |i| {
+                if i == split {
+                    si.base[i] / 4
+                } else {
+                    si.base[i]
+                }
+            }),
+            Some(1),
             ScenarioBasis::StructuralHypothesis,
             None,
             "the action itself sharded 4 ways, repartition cost ignored",
-        )?;
+        );
     }
 
     // shrink critical-path outliers to their category median
@@ -705,7 +776,7 @@ pub fn standard_whatifs_cancellable(
         let mid = crate::analyses::percentile_index(v.len(), 50);
         v.select_nth_unstable(mid);
     }
-    let mut w = si.base.clone();
+    let mut shrunk: FxHashMap<usize, i64> = FxHashMap::default();
     let mut n = 0usize;
     for (step, &node) in dag.cp_path.iter().enumerate() {
         if step.is_multiple_of(4096) && cancelled() {
@@ -721,31 +792,200 @@ pub fn standard_whatifs_cancellable(
         }
         let med = durs[crate::analyses::percentile_index(durs.len(), 50)];
         if si.base[i] > 2 * med {
-            w[i] = med;
+            shrunk.insert(i, med);
             n += 1;
         }
     }
     if n > 0 {
         push(
             format!("critical-path outliers shrunk to category median ({n})"),
-            (w, n),
+            Box::new(move |i| shrunk.get(&i).copied().unwrap_or(si.base[i])),
+            Some(n),
             ScenarioBasis::PeerDuration,
             None,
             "CP steps over 2x the median of their category and cache-hit/execution \
              population set to that median",
-        )?;
+        );
     }
 
     if cancelled() {
         return None;
     }
-    Some(WhatIfReport {
-        base_cp_us: base_cp,
-        t1_us: dag.t1,
-        n_action_nodes: si.n_action_nodes,
-        n_with_stages: si.n_with_stages,
-        rows,
-    })
+    Some(scenarios)
+}
+
+/// How many scenarios share one pass over the graph. Their numbers for a node sit side by
+/// side, so the graph is read once for all of them, and one pass for four is much sooner
+/// done than four passes.
+const LANES: usize = 4;
+
+/// A graph of fewer nodes and edges than this is replayed by the caller alone: its passes
+/// take a few milliseconds each, which a thread is not worth starting for.
+const STEPS_WORTH_A_THREAD: usize = 1 << 20;
+
+/// How many threads may share the replays of a set of scenarios over `dag`.
+fn replay_threads_for(dag: &Dag) -> usize {
+    if dag.weight_us.len() + dag.preds.len() < STEPS_WORTH_A_THREAD {
+        1
+    } else {
+        crate::parallelism::replay_threads()
+    }
+}
+
+/// How many of up to `threads` threads to share `passes` passes among, and a `scan` of
+/// the nodes if there is one: no more than make it sooner. Five passes take two rounds on
+/// three threads as on four. A scan is much shorter than a pass: it is worth a thread
+/// that would have nothing else to do, and never costs the passes one.
+fn threads_worth_starting(passes: usize, scan: bool, threads: usize) -> usize {
+    let worth = |shares: usize| {
+        let rounds = shares.div_ceil(threads.max(1));
+        shares.div_ceil(rounds.max(1))
+    };
+    worth(passes).max(worth(passes + usize::from(scan)))
+}
+
+/// For each of `scenarios`, in their order: the longest path under it, or `None` for one
+/// that is not to be replayed (`false`); and how many nodes it gives another weight than
+/// `base`. The scenarios do not depend on each other: up to [`LANES`] of them share a pass
+/// over the graph, those that are not replayed are counted in one scan of the nodes, and
+/// up to `threads` threads share the passes and the scan, the caller among them. A thread
+/// holds a number for every node and every scenario of its pass, and nothing else is
+/// held: a node's weights are made as the pass reaches it. `None` once `cancelled`, which
+/// every pass asks as often as a replay of one scenario; its first yes stops every thread.
+fn replay_each(
+    dag: &Dag,
+    base: &[i64],
+    scenarios: &[(&Weight<'_>, bool)],
+    threads: usize,
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> Option<Vec<(Option<i64>, usize)>> {
+    if cancelled() {
+        return None;
+    }
+    let stopped = AtomicBool::new(false);
+    let asked = || {
+        if !stopped.load(Ordering::Relaxed) && cancelled() {
+            stopped.store(true, Ordering::Relaxed);
+        }
+        stopped.load(Ordering::Relaxed)
+    };
+    // What there is to do, as the scenarios' places in the list: a pass for each
+    // [`LANES`] that are replayed, then one scan for all that are only counted.
+    let (replayed, counted): (Vec<usize>, Vec<usize>) =
+        (0..scenarios.len()).partition(|&at| scenarios[at].1);
+    let shares: Vec<&[usize]> = replayed
+        .chunks(LANES)
+        .chain(counted.chunks(usize::MAX))
+        .collect();
+    let made: Vec<OnceLock<(Option<i64>, usize)>> =
+        scenarios.iter().map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut longest = Vec::new();
+        while !stopped.load(Ordering::Relaxed) {
+            let Some(&share) = shares.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                return;
+            };
+            let weights: Vec<&Weight<'_>> = share.iter().map(|&at| scenarios[at].0).collect();
+            // a pass is as wide as its scenarios where one or two are left for it
+            let rows = match (scenarios[share[0]].1, share.len()) {
+                (false, _) => count_changed(base, &weights, &asked),
+                (true, 1) => replay_together::<1>(dag, base, &weights, &mut longest, &asked),
+                (true, 2) => replay_together::<2>(dag, base, &weights, &mut longest, &asked),
+                (true, _) => replay_together::<LANES>(dag, base, &weights, &mut longest, &asked),
+            };
+            let Some(rows) = rows else { return };
+            for (&at, row) in share.iter().zip(rows) {
+                made[at].set(row).ok();
+            }
+        }
+    };
+    // The scope ends once every thread has ended: none outlives this call. A thread that
+    // does not start leaves its share to the others.
+    std::thread::scope(|scope| {
+        let passes = replayed.len().div_ceil(LANES);
+        for _ in 1..threads_worth_starting(passes, !counted.is_empty(), threads) {
+            std::thread::Builder::new()
+                .name("retrace-replay".to_owned())
+                .spawn_scoped(scope, work)
+                .ok();
+        }
+        work();
+    });
+    if stopped.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(
+        made.iter()
+            .map(|row| *row.get().expect("should have worked every scenario out"))
+            .collect(),
+    )
+}
+
+/// One pass over the graph for the scenarios of `together`, `K` at most: the longest path
+/// under each, and how many nodes it gives another weight than `base`. `longest` is the
+/// thread's own: `K` numbers a node, made here where it is too short.
+fn replay_together<const K: usize>(
+    dag: &Dag,
+    base: &[i64],
+    together: &[&Weight<'_>],
+    longest: &mut Vec<i64>,
+    cancelled: &impl Fn() -> bool,
+) -> Option<Vec<(Option<i64>, usize)>> {
+    #[cfg(test)]
+    REPLAYS.with(|replays| replays.set(replays.get() + 1));
+    #[cfg(test)]
+    LANES_REPLAYED.with(|lanes| lanes.set(lanes.get() + K));
+    // a lane that no scenario is left for replays the measured weights
+    let measured: &Weight<'_> = &|node| base[node];
+    let lanes: [&Weight<'_>; K] =
+        std::array::from_fn(|lane| together.get(lane).copied().unwrap_or(measured));
+    if longest.len() < K * base.len() {
+        *longest = vec![0; K * base.len()];
+    }
+    let (longest, _) = longest.as_chunks_mut::<K>();
+    let mut modified = [0; K];
+    let cps = longest_under_each(
+        |node| {
+            std::array::from_fn(|lane| {
+                let weight = lanes[lane](node);
+                modified[lane] += usize::from(weight != base[node]);
+                weight
+            })
+        },
+        &dag.pred_off,
+        &dag.preds,
+        &mut longest[..base.len()],
+        cancelled,
+    )?;
+    let rows = cps.into_iter().zip(modified).take(together.len());
+    Some(
+        rows.map(|(cp_us, modified)| (Some(cp_us), modified))
+            .collect(),
+    )
+}
+
+/// How many nodes each of `scenarios` gives another weight than `base`, in one scan of
+/// the nodes and with no weight kept: the rows of scenarios that are not replayed. `None`
+/// once `cancelled`.
+fn count_changed(
+    base: &[i64],
+    scenarios: &[&Weight<'_>],
+    cancelled: &impl Fn() -> bool,
+) -> Option<Vec<(Option<i64>, usize)>> {
+    if cancelled() {
+        return None;
+    }
+    let mut changed = vec![0; scenarios.len()];
+    for (node, &measured) in base.iter().enumerate() {
+        if node.is_multiple_of(4096) && cancelled() {
+            return None;
+        }
+        for (changed, weight) in changed.iter_mut().zip(scenarios) {
+            *changed += usize::from(weight(node) != measured);
+        }
+    }
+    Some(changed.into_iter().map(|changed| (None, changed)).collect())
 }
 
 // ------------------------------------------------------- cp-rank / node sims
@@ -772,6 +1012,9 @@ thread_local! {
     /// How many passes over a whole graph this thread's replays have made, for the tests
     /// of what is worked out without one.
     pub(crate) static REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many scenarios wide this thread's passes for several scenarios were, added up,
+    /// for the test that a pass is no wider than it has to be.
+    static LANES_REPLAYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Reused across a cascade: the DAG's edges are borrowed, never copied,
@@ -1637,27 +1880,23 @@ mod tests {
     fn standard_report_cancels_without_publishing_partial_scenarios() {
         let (b, si) = bundle();
         let original = si.base.clone();
-        let checks = std::cell::Cell::new(0usize);
+        let checks = AtomicUsize::new(0);
         let report = standard_whatifs_cancellable(&b, &si, &|| {
-            checks.set(checks.get() + 1);
+            checks.fetch_add(1, Ordering::Relaxed);
             false
         })
         .unwrap();
-        let total_checks = checks.get();
-        assert!(
-            total_checks > 20,
-            "checks reach the individual scenarios and replays"
-        );
-        for stop_at in [1, 2, total_checks / 2, total_checks] {
-            checks.set(0);
+        let total_checks = checks.load(Ordering::Relaxed);
+        // The question says yes once, at each of its asks in turn.
+        for stop_at in 1..=total_checks {
+            checks.store(0, Ordering::Relaxed);
             assert!(
                 standard_whatifs_cancellable(&b, &si, &|| {
-                    checks.set(checks.get() + 1);
-                    checks.get() >= stop_at
+                    checks.fetch_add(1, Ordering::Relaxed) + 1 == stop_at
                 })
                 .is_none()
             );
-            assert_eq!(checks.get(), stop_at);
+            assert_eq!(checks.load(Ordering::Relaxed), stop_at);
             assert_eq!(si.base, original);
         }
         let resumed = standard_whatifs(&b, &si);
@@ -1687,6 +1926,642 @@ mod tests {
             4096,
             "the rest of the node scan was not performed"
         );
+    }
+
+    /// The weights of made-up scenarios.
+    fn weights_of(scenarios: &[Vec<i64>]) -> Vec<Box<Weight<'_>>> {
+        scenarios
+            .iter()
+            .map(|weights| Box::new(|node: usize| weights[node]) as Box<Weight<'_>>)
+            .collect()
+    }
+
+    /// Weights as [`replay_each`] takes them, each to be replayed.
+    fn replayed<'a>(weights: &'a [Box<Weight<'a>>]) -> Vec<(&'a Weight<'a>, bool)> {
+        weights.iter().map(|weight| (&**weight, true)).collect()
+    }
+
+    /// The longest path under each scenario and how many nodes it changes, by a replay of
+    /// one scenario after another.
+    fn one_after_another(
+        dag: &Dag,
+        base: &[i64],
+        scenarios: &[Vec<i64>],
+    ) -> Vec<(Option<i64>, usize)> {
+        scenarios
+            .iter()
+            .map(|weights| {
+                let modified = weights.iter().zip(base).filter(|(w, b)| w != b).count();
+                (Some(replay(dag, weights).cp_us), modified)
+            })
+            .collect()
+    }
+
+    /// Holds [`replay_each`] to a replay of one scenario after another, for the caller
+    /// alone and for several threads. The scenarios that `only_counted` names are not
+    /// replayed.
+    fn replays_together_as_one_after_another(
+        dag: &Dag,
+        base: &[i64],
+        scenarios: &[Vec<i64>],
+        only_counted: &[usize],
+    ) {
+        let mut expected = one_after_another(dag, base, scenarios);
+        let weights = weights_of(scenarios);
+        let mut asked = replayed(&weights);
+        for &at in only_counted {
+            (expected[at].0, asked[at].1) = (None, false);
+        }
+        for threads in [0, 1, 2, 3, 4, 7] {
+            assert_eq!(
+                replay_each(dag, base, &asked, threads, &|| false).as_ref(),
+                Some(&expected),
+                "{} scenarios, {only_counted:?} only counted, on {threads} threads",
+                scenarios.len()
+            );
+        }
+    }
+
+    /// Actions with these durations and predecessors.
+    fn dag_of(nodes: &[(i64, Vec<u32>)]) -> Dag {
+        let (weights, preds): (Vec<i64>, Vec<Vec<u32>>) = nodes.iter().cloned().unzip();
+        crate::dag::bundle_of_nodes(&weights, &preds, &vec![false; nodes.len()]).dag
+    }
+
+    /// `steps` actions, each waiting for the one before it.
+    fn chain_of(steps: u32) -> Dag {
+        let nodes: Vec<(i64, Vec<u32>)> = (0..steps)
+            .map(|i| (i64::from(i % 7) + 1, i.checked_sub(1).into_iter().collect()))
+            .collect();
+        dag_of(&nodes)
+    }
+
+    /// 70,000 actions that wait for one, and one that waits for them all: more nodes, and
+    /// more predecessors of one node, than a pass goes through between two times it asks
+    /// whether to stop.
+    fn fan() -> Dag {
+        let mut nodes = vec![(10, Vec::new())];
+        nodes.extend((1..=70_000).map(|i| (i % 997, vec![0])));
+        nodes.push((20, (1..=70_000).collect()));
+        dag_of(&nodes)
+    }
+
+    /// `count` scenarios over `base`: each leaves some nodes as they are, takes some
+    /// away, halves some, makes some longer, some as long as weeks, and some negative.
+    fn made_up_scenarios(dice: &mut Dice, base: &[i64], count: usize) -> Vec<Vec<i64>> {
+        (0..count)
+            .map(|_| {
+                base.iter()
+                    .map(|&weight| match dice.roll(8) {
+                        0 => 0,
+                        1 => weight / 2,
+                        2 => weight + dice.roll(50) as i64,
+                        3 => (dice.roll(1 << 31) as i64) << 12,
+                        4 => -(dice.roll(1000) as i64),
+                        _ => weight,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scenarios_replayed_together_have_the_paths_of_one_replay_after_another() {
+        let mut dice = Dice(1223);
+        let apart: Vec<(i64, Vec<u32>)> = (1..=9).map(|weight| (weight, Vec::new())).collect();
+        let (diamond, _) = bundle();
+        let mut graphs = vec![
+            dag_of(&[(7, Vec::new())]),
+            dag_of(&apart),
+            chain_of(100),
+            fan(),
+            diamond.dag,
+        ];
+        for _ in 0..40 {
+            let n = 1 + dice.roll(60) as u32;
+            let one_in = 1 + dice.roll(7);
+            let nodes: Vec<(i64, Vec<u32>)> = (0..n)
+                .map(|i| {
+                    let before = (0..i).filter(|_| dice.roll(one_in) == 0).collect();
+                    (dice.roll(1000) as i64, before)
+                })
+                .collect();
+            graphs.push(dag_of(&nodes));
+        }
+        // None, one, and numbers of scenarios that fill their passes and that do not; and
+        // among them none, two or five that are only counted.
+        for (number, dag) in graphs.iter().enumerate() {
+            for count in [0, 1, 2, 3, 4, 5, 6, 8, 9, 13] {
+                let only_counted = [0, 2, 5][number % 3];
+                let scenarios = made_up_scenarios(&mut dice, &dag.weight_us, count + only_counted);
+                let mut places: Vec<usize> = (0..scenarios.len()).collect();
+                for kept in 0..only_counted {
+                    let other = kept + dice.roll((places.len() - kept) as u64) as usize;
+                    places.swap(kept, other);
+                }
+                let only_counted = &places[..only_counted];
+                replays_together_as_one_after_another(
+                    dag,
+                    &dag.weight_us,
+                    &scenarios,
+                    only_counted,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_too_long_to_count_stays_the_longest_in_a_replay_of_many() {
+        // Three steps in a row, and one action that waits for nothing.
+        let dag = dag_of(&[(1, vec![]), (1, vec![0]), (1, vec![1]), (1, vec![])]);
+        let huge = i64::MAX - 2;
+        let scenarios = vec![
+            vec![huge, 5, 5, 1],
+            vec![1, 1, 1, 1],
+            vec![huge, 0, 0, huge + 1],
+            vec![i64::MAX, i64::MAX, i64::MAX, 0],
+            vec![3, huge, 3, 0],
+        ];
+        let paths: Vec<i64> = one_after_another(&dag, &dag.weight_us, &scenarios)
+            .iter()
+            .filter_map(|&(cp_us, _)| cp_us)
+            .collect();
+        assert_eq!(
+            paths,
+            [i64::MAX, 3, i64::MAX - 1, i64::MAX, i64::MAX],
+            "a sum past the largest number stays the largest number"
+        );
+        replays_together_as_one_after_another(&dag, &dag.weight_us, &scenarios, &[]);
+    }
+
+    /// Holds a thread back until another opens it, for the test that needs two passes
+    /// under way at once.
+    #[derive(Default)]
+    struct Gate {
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn open(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+
+        /// Whether the gate was opened: `false` after half a minute in which it was not.
+        fn wait(&self) -> bool {
+            let closed = self.open.lock().unwrap();
+            let long = std::time::Duration::from_secs(30);
+            let (open, _) = self
+                .opened
+                .wait_timeout_while(closed, long, |open| !*open)
+                .unwrap();
+            *open
+        }
+    }
+
+    #[test]
+    fn passes_are_shared_among_threads_and_the_rows_keep_the_order_of_the_list() {
+        let dag = chain_of(50);
+        let base = &dag.weight_us;
+        let scenarios = made_up_scenarios(&mut Dice(7), base, 3 * LANES);
+        // Three passes. The first waits at its first node until the third has begun,
+        // which only another thread can begin, and only once it has made the second: so
+        // the second pass is the first to end.
+        let (gate, waited_in_vain) = (Gate::default(), AtomicUsize::new(0));
+        let mut weights = weights_of(&scenarios);
+        weights[0] = Box::new(|node| {
+            if node == 0 && !gate.wait() {
+                waited_in_vain.fetch_add(1, Ordering::Relaxed);
+            }
+            scenarios[0][node]
+        });
+        weights[2 * LANES] = Box::new(|node| {
+            gate.open();
+            scenarios[2 * LANES][node]
+        });
+        assert_eq!(
+            replay_each(&dag, base, &replayed(&weights), 2, &|| false),
+            Some(one_after_another(&dag, base, &scenarios))
+        );
+        assert_eq!(
+            waited_in_vain.load(Ordering::Relaxed),
+            0,
+            "no other thread made the later passes while the first one waited"
+        );
+    }
+
+    #[test]
+    fn rows_that_are_only_counted_are_counted_while_the_others_are_replayed() {
+        let dag = chain_of(50);
+        let base = &dag.weight_us;
+        let scenarios = made_up_scenarios(&mut Dice(13), base, LANES + 2);
+        // One pass, and the scan of the two scenarios that are only counted. The pass
+        // waits at its first node until the scan has begun, which only another thread can
+        // begin.
+        let (gate, waited_in_vain) = (Gate::default(), AtomicUsize::new(0));
+        let mut weights = weights_of(&scenarios);
+        weights[0] = Box::new(|node| {
+            if node == 0 && !gate.wait() {
+                waited_in_vain.fetch_add(1, Ordering::Relaxed);
+            }
+            scenarios[0][node]
+        });
+        weights[LANES] = Box::new(|node| {
+            gate.open();
+            scenarios[LANES][node]
+        });
+        let mut asked = replayed(&weights);
+        let mut expected = one_after_another(&dag, base, &scenarios);
+        for at in [LANES, LANES + 1] {
+            (expected[at].0, asked[at].1) = (None, false);
+        }
+        assert_eq!(
+            replay_each(&dag, base, &asked, 2, &|| false),
+            Some(expected)
+        );
+        assert_eq!(
+            waited_in_vain.load(Ordering::Relaxed),
+            0,
+            "no other thread counted while the pass waited"
+        );
+    }
+
+    #[test]
+    fn a_pass_for_one_or_two_scenarios_is_as_wide_as_they_are() {
+        let dag = chain_of(50);
+        let base = &dag.weight_us;
+        // The scenarios replayed, and how wide their passes are in all: passes of four,
+        // and one for what is left.
+        for (count, lanes) in [
+            (1, 1),
+            (2, 2),
+            (3, 4),
+            (4, 4),
+            (5, 4 + 1),
+            (6, 4 + 2),
+            (7, 4 + 4),
+        ] {
+            let scenarios = made_up_scenarios(&mut Dice(9), base, count);
+            let weights = weights_of(&scenarios);
+            let before = LANES_REPLAYED.with(std::cell::Cell::get);
+            assert_eq!(
+                replay_each(&dag, base, &replayed(&weights), 1, &|| false),
+                Some(one_after_another(&dag, base, &scenarios))
+            );
+            assert_eq!(
+                LANES_REPLAYED.with(std::cell::Cell::get) - before,
+                lanes,
+                "{count} scenarios"
+            );
+        }
+    }
+
+    #[test]
+    fn a_question_that_says_yes_only_once_stops_every_thread() {
+        // 20,000 steps in a row: six passes that ask five times each, on three threads.
+        let dag = chain_of(20_000);
+        let base = &dag.weight_us;
+        let scenarios = made_up_scenarios(&mut Dice(17), base, 6 * LANES);
+        let weights = weights_of(&scenarios);
+        let weights = replayed(&weights);
+        for yes_at in [2, 3, 7] {
+            let asks = AtomicUsize::new(0);
+            let once = || asks.fetch_add(1, Ordering::Relaxed) + 1 == yes_at;
+            assert_eq!(replay_each(&dag, base, &weights, 3, &once), None);
+            // Each of the two other threads may have been asking as the yes was said.
+            let asked = asks.load(Ordering::Relaxed);
+            assert!(
+                (yes_at..=yes_at + 2).contains(&asked),
+                "{asked} asks, yes at ask {yes_at}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cancelled_replay_of_many_stops_every_thread_at_its_next_check() {
+        // 20,000 steps in a row: a pass asks five times whether to stop.
+        let dag = chain_of(20_000);
+        let base = &dag.weight_us;
+        let scenarios = made_up_scenarios(&mut Dice(3), base, 3 * LANES);
+        let weights = weights_of(&scenarios);
+        let weights = replayed(&weights);
+        let asks = AtomicUsize::new(0);
+        let replay_until = |stop_at: usize, threads: usize| {
+            asks.store(0, Ordering::Relaxed);
+            let stop = || asks.fetch_add(1, Ordering::Relaxed) + 1 >= stop_at;
+            let replayed = replay_each(&dag, base, &weights, threads, &stop);
+            (replayed, asks.load(Ordering::Relaxed))
+        };
+        // Once before the first pass, then five times in each of the three passes.
+        let (replayed, all) = replay_until(usize::MAX, 3);
+        assert_eq!(replayed, Some(one_after_another(&dag, base, &scenarios)));
+        assert_eq!(all, 1 + 3 * 5);
+        for stop_at in 1..=all {
+            // The caller alone asks no more once it is told to stop.
+            assert_eq!(replay_until(stop_at, 1), (None, stop_at));
+            // Of three threads, each of the two others asks once more at most.
+            let (replayed, asked) = replay_until(stop_at, 3);
+            assert_eq!(replayed, None, "told to stop at {stop_at}");
+            assert!(
+                (stop_at..=stop_at + 2).contains(&asked),
+                "{asked} asks, told to stop at {stop_at}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pass_for_four_scenarios_asks_whether_to_stop_as_often_as_a_replay_of_one() {
+        let dag = fan();
+        let base = &dag.weight_us;
+        let asks = AtomicUsize::new(0);
+        let asked = || {
+            asks.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        // Before the pass; every 4,096 nodes of 70,002; and every 16,384 of the 70,000
+        // predecessors of the last node.
+        assert!(replay_cancellable(&dag, base, &asked).is_some());
+        let for_one = asks.swap(0, Ordering::Relaxed);
+        assert_eq!(for_one, 1 + 18 + 4);
+        // A pass for one scenario, for two, and for four.
+        for together in [1, 2, LANES] {
+            let scenarios = made_up_scenarios(&mut Dice(5), base, together);
+            let weights = weights_of(&scenarios);
+            assert!(replay_each(&dag, base, &replayed(&weights), 1, &asked).is_some());
+            assert_eq!(
+                asks.swap(0, Ordering::Relaxed),
+                for_one,
+                "{together} together"
+            );
+        }
+    }
+
+    #[test]
+    fn no_more_threads_are_started_than_make_the_replays_sooner() {
+        // passes, the threads there may be, the threads that share the passes
+        for (passes, threads, worth_starting) in [
+            (0, 4, 0),
+            (1, 4, 1),
+            (3, 4, 3),
+            (4, 4, 4),
+            (5, 4, 3),
+            (6, 4, 3),
+            (7, 4, 4),
+            (9, 4, 3),
+            (2, 8, 2),
+            (5, 2, 2),
+            (5, 1, 1),
+            (5, 0, 1),
+        ] {
+            assert_eq!(
+                threads_worth_starting(passes, false, threads),
+                worth_starting,
+                "{passes} passes, {threads} threads"
+            );
+        }
+        // and with a scan of the scenarios that are only counted
+        for (passes, threads, worth_starting) in [
+            (0, 4, 1),
+            (1, 4, 2),
+            (1, 1, 1),
+            (3, 4, 4),
+            (4, 4, 4),
+            (5, 4, 3),
+            (8, 4, 4),
+        ] {
+            assert_eq!(
+                threads_worth_starting(passes, true, threads),
+                worth_starting,
+                "{passes} passes and a scan, {threads} threads"
+            );
+        }
+        // A small graph is replayed by the caller alone, whatever the machine has. What
+        // makes a graph large is its nodes and its edges together.
+        let (small, _) = bundle();
+        assert_eq!(replay_threads_for(&small.dag), 1);
+        let threads = crate::parallelism::replay_threads();
+        let many_nodes = dag_of(&vec![(1, Vec::new()); STEPS_WORTH_A_THREAD]);
+        assert_eq!(replay_threads_for(&many_nodes), threads);
+        let many_edges = each_after_all_before().dag;
+        assert!(many_edges.weight_us.len() < STEPS_WORTH_A_THREAD / 500);
+        assert_eq!(replay_threads_for(&many_edges), threads);
+    }
+
+    /// 1,500 actions, each of which waits for all before it: 1,124,250 edges, so a graph
+    /// that is large enough for threads and quick to make.
+    fn each_after_all_before() -> DagBundle {
+        let weights: Vec<i64> = (0..1500).map(|i| i % 7 + 1).collect();
+        let preds: Vec<Vec<u32>> = (0..1500).map(|i| (0..i).collect()).collect();
+        crate::dag::bundle_of_nodes(&weights, &preds, &[false; 1500])
+    }
+
+    #[test]
+    fn the_report_of_a_large_graph_is_worked_out_on_several_threads() {
+        if crate::parallelism::replay_threads() < 2 {
+            // a machine of one core starts none
+            return;
+        }
+        let b = each_after_all_before();
+        let mut si = sim_input(&b, &Extras::default());
+        // Enough is measured for ten scenarios to be replayed: three passes.
+        si.stages[0] = Some(Stages {
+            queue_us: Some(1),
+            materialize_us: 1,
+            input_upload_us: 1,
+            cache_query_us: 1,
+            rtt_us: 1,
+            ..Default::default()
+        });
+        // Once the caller's first pass has begun, it is held at its next ask until
+        // another thread has asked too.
+        let (gate, waited_in_vain) = (Gate::default(), AtomicUsize::new(0));
+        let caller = std::thread::current().id();
+        let passes_before = REPLAYS.with(std::cell::Cell::get);
+        let report = standard_whatifs_cancellable(&b, &si, &|| {
+            if std::thread::current().id() != caller {
+                gate.open();
+            } else if REPLAYS.with(std::cell::Cell::get) > passes_before
+                && waited_in_vain.load(Ordering::Relaxed) == 0
+                && !gate.wait()
+            {
+                waited_in_vain.fetch_add(1, Ordering::Relaxed);
+            }
+            false
+        })
+        .unwrap();
+        assert_eq!(report.rows.iter().filter(|row| row.is_priced()).count(), 10);
+        assert_eq!(
+            waited_in_vain.load(Ordering::Relaxed),
+            0,
+            "no other thread asked while the caller's pass waited"
+        );
+    }
+
+    #[test]
+    fn six_kinds_of_row_have_the_path_and_the_count_worked_out_by_hand() {
+        // Ten steps in a row: nine of 1,000 and a last one of 5,000. The path is 14,000.
+        let weights: Vec<i64> = (0..10).map(|i| if i == 9 { 5000 } else { 1000 }).collect();
+        let preds: Vec<Vec<u32>> = (0..10u32)
+            .map(|i| i.checked_sub(1).into_iter().collect())
+            .collect();
+        let b = crate::dag::bundle_of_nodes(&weights, &preds, &[false; 10]);
+        assert_eq!(b.dag.cp, 14_000);
+        let mut si = sim_input(&b, &Extras::default());
+        // Steps 1, 2 and 3 waited in the queue for 100, 30 and 10: the median is 30.
+        for (step, queue_us) in [(1, 100), (2, 30), (3, 10)] {
+            si.stages[step] = Some(Stages {
+                queue_us: Some(queue_us),
+                ..Default::default()
+            });
+        }
+        si.stages[4] = Some(Stages {
+            cache_query_us: 15,
+            ..Default::default()
+        });
+        si.stages[5] = Some(Stages {
+            rtt_us: 7,
+            daemon_us: 9,
+            ..Default::default()
+        });
+        (si.iu_sem_wait[6], si.iu_cas_call[6]) = (40, Some(5));
+        (si.exec_sem_wait[7], si.admission_recorded[7]) = (25, true);
+        // All of one category, whose median is 1,000: the last step is over twice that.
+        si.cat.fill(Some(0));
+        let report = standard_whatifs(&b, &si);
+        let row = |label: &str| {
+            let row = report.rows.iter().find(|row| row.label.starts_with(label));
+            row.map(|row| (row.cp_us, row.n_modified))
+        };
+        let rows = [
+            "RE queue capped at p50 (30us)",
+            "input-upload permit wait eliminated",
+            "execution admission waits removed",
+            "cache lookups eliminated",
+            "derived client residual removed",
+            "critical-path outliers shrunk to category median (1)",
+        ]
+        .map(|label| (label, row(label)));
+        assert_eq!(
+            rows,
+            [
+                // only step 1 waited longer than the median: 70 less
+                ("RE queue capped at p50 (30us)", Some((13_930, 1))),
+                ("input-upload permit wait eliminated", Some((13_960, 1))),
+                ("execution admission waits removed", Some((13_975, 1))),
+                ("cache lookups eliminated", Some((13_985, 1))),
+                // both residuals of step 5: 16 less
+                ("derived client residual removed", Some((13_984, 1))),
+                // the last step takes 1,000: 4,000 less
+                (
+                    "critical-path outliers shrunk to category median (1)",
+                    Some((10_000, 1))
+                ),
+            ]
+        );
+    }
+
+    /// A report's rows as one replay after another makes them: each scenario's weights
+    /// made whole, then replayed alone.
+    fn rows_one_after_another(b: &DagBundle, si: &SimInput) -> Vec<(String, i64, usize)> {
+        let scenarios = standard_scenarios(b, si, &|| false).unwrap();
+        scenarios
+            .iter()
+            .map(|scenario| {
+                let (weights, counted) =
+                    weights_cancellable(si, &|| false, &*scenario.weight).unwrap();
+                let cp_us = if scenario.unmeasured() {
+                    b.dag.cp
+                } else {
+                    replay(&b.dag, &weights).cp_us
+                };
+                let modified = scenario.modified.unwrap_or(counted);
+                (scenario.label.clone(), cp_us, modified)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_standard_report_has_the_rows_of_one_replay_after_another() {
+        let mut held = vec![bundle()];
+        for name in ["smoke", "chain", "tour", "activity"] {
+            let tr = parse::parse(&crate::testdata(&format!("{name}-trace.json"))).unwrap();
+            let g = load_graph(&crate::testdata(&format!("{name}-graph.jsonl"))).unwrap();
+            let (b, _) = crate::dag::build_full(&tr, &g, None).unwrap();
+            let si = sim_input(&b, &load_extras(&tr));
+            held.push((b, si));
+        }
+        let mut replayed = 0;
+        for (b, si) in &held {
+            let report = standard_whatifs(b, si);
+            let rows: Vec<(String, i64, usize)> = report
+                .rows
+                .iter()
+                .map(|row| {
+                    assert_eq!(row.saved_us, report.base_cp_us - row.cp_us);
+                    replayed += usize::from(row.is_priced());
+                    (row.label.clone(), row.cp_us, row.n_modified)
+                })
+                .collect();
+            assert_eq!(rows, rows_one_after_another(b, si));
+        }
+        assert!(replayed > 40, "{replayed} scenarios replayed");
+    }
+
+    #[test]
+    fn a_split_counts_its_one_node_even_where_the_step_takes_no_time() {
+        // A step that takes no time, and one of 7 that waits for it: both are on the path.
+        let b = crate::dag::bundle_of_nodes(&[0, 7], &[vec![], vec![0]], &[false; 2]);
+        assert_eq!(b.dag.cp_path, [0, 1]);
+        let report = standard_whatifs(&b, &sim_input(&b, &Extras::default()));
+        let splits: Vec<(&str, i64, usize)> = report
+            .rows
+            .iter()
+            .filter(|row| row.label.starts_with("split 4x:"))
+            .map(|row| (&row.label[..], row.saved_us, row.n_modified))
+            .collect();
+        // A quarter of 7 is 1; a quarter of nothing is nothing, and is still one edit.
+        assert_eq!(
+            splits,
+            [("split 4x: action 1", 6, 1), ("split 4x: action 0", 0, 1)]
+        );
+    }
+
+    #[test]
+    fn a_scenario_with_nothing_measured_is_counted_and_takes_no_pass() {
+        let (b, mut si) = bundle();
+        // Step b alone has stages. They say that only its execution was measured, yet
+        // they carry a preparation time: the scenario that removes preparation changes
+        // this node, and none of what it removes was measured.
+        let node = b.dag.cp_path[1] as usize;
+        assert_eq!(si.base[node], 1000);
+        si.stages.fill(None);
+        si.stages[node] = Some(Stages {
+            measured_mask: Stages::EXECUTE,
+            materialize_us: 600,
+            execute_us: 400,
+            ..Default::default()
+        });
+        let passes_before = REPLAYS.with(std::cell::Cell::get);
+        let report = standard_whatifs(&b, &si);
+        let passes = REPLAYS.with(std::cell::Cell::get) - passes_before;
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.label == "input preparation counters removed")
+            .unwrap();
+        assert_eq!(row.coverage, Some((0, 4)));
+        // Replayed, the path would go through c: 100 + 900 + 50.
+        assert_eq!((row.cp_us, row.saved_us, row.n_modified), (1150, 0, 1));
+        // The three splits are all that is replayed, in one pass.
+        let replayed: Vec<&str> = report
+            .rows
+            .iter()
+            .filter(|row| row.is_priced())
+            .map(|row| &row.label[..9])
+            .collect();
+        assert_eq!(replayed, ["split 4x:"; 3]);
+        assert_eq!(passes, 1);
     }
 
     #[test]

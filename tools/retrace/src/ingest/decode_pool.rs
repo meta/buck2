@@ -396,17 +396,25 @@ async fn frame_input(
         }
         let mut eof = false;
         loop {
-            let item = match futures::future::select(&mut cancelled, input.next()).await {
-                Either::Left(_) => {
-                    record_stats! {
-                        stats.fill_ns = stats.fill_ns.saturating_add(elapsed_ns(started));
+            // A frame that is ready is taken as it is. Only a read that has to wait is
+            // raced against the cancellation: to ask after that signal is to leave this
+            // thread's waker with it anew, and nearly every frame is ready. A consumer that
+            // stops while frames are ready is seen where the slab is handed to a decoder.
+            let ready = input.next().now_or_never();
+            let item = match ready {
+                Some(item) => item,
+                None => match futures::future::select(&mut cancelled, input.next()).await {
+                    Either::Left(_) => {
+                        record_stats! {
+                            stats.fill_ns = stats.fill_ns.saturating_add(elapsed_ns(started));
+                        }
+                        record_stats! {
+                            publish(&shared.framer, &stats);
+                        }
+                        return Ok(());
                     }
-                    record_stats! {
-                        publish(&shared.framer, &stats);
-                    }
-                    return Ok(());
-                }
-                Either::Right((item, _)) => item,
+                    Either::Right((item, _)) => item,
+                },
             };
             let Some(item) = item else {
                 eof = true;
@@ -1496,6 +1504,41 @@ mod tests {
         signal.recv_timeout(Duration::from_secs(60)).unwrap();
         drop(pool);
         assert!(dropped.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn frames_that_are_not_ready_yet_are_waited_for_in_their_order() {
+        /// Every third time it is asked, the next frame is not ready yet, and whoever
+        /// asked is woken at once to ask again.
+        struct Halting {
+            next: usize,
+            asked: usize,
+        }
+        impl Stream for Halting {
+            type Item = buck2_error::Result<BytesMut>;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                asking: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                self.asked += 1;
+                if self.asked.is_multiple_of(3) {
+                    asking.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                self.next += 1;
+                Poll::Ready((self.next <= 50).then(|| Ok(frame(self.next))))
+            }
+        }
+        let expected: Vec<_> = (1..=50)
+            .map(|n| observation(protobuf_frame(frame(n))))
+            .collect();
+        // whichever of a slab's frames is the one that is waited for
+        for asked in 0..3 {
+            let input = Halting { next: 0, asked }.boxed();
+            let pool = Pool::new(input, config()).unwrap();
+            let actual: Vec<_> = pool.map(observation).collect();
+            assert_eq!(actual, expected, "asked {asked} times before");
+        }
     }
 
     #[test]

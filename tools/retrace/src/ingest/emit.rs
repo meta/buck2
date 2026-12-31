@@ -25,6 +25,7 @@ use std::io::Write as _;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use buck2_data::local_command::EnvironmentRule;
 use fxhash::FxHashMap;
@@ -37,9 +38,11 @@ use crate::graph::UnwrittenRows;
 use crate::ingest::guard;
 use crate::ingest::guard::RowGuard;
 use crate::ingest::scan::ActionRec;
+use crate::ingest::scan::AliasDef;
 use crate::ingest::scan::Scan;
 use crate::ingest::scan::StageDetails;
 use crate::ingest::scan::StageRec;
+use crate::ingest::scan::StructureDef;
 use crate::ingest::scan::TsetDef;
 use crate::ingest::testrun::Case;
 use crate::ingest::testrun::TestRec;
@@ -62,6 +65,10 @@ pub struct EmitSummary {
     pub lanes: usize,
     pub outcome: Outcome,
     pub dep_capture: CaptureState,
+    /// Whether the graph's rows were worked out by a thread of their own, beside the rows
+    /// of the trace.
+    #[cfg(test)]
+    pub(crate) graph_beside: bool,
 }
 
 const PID: i64 = 1;
@@ -554,6 +561,100 @@ mod execution_tests {
                 assert_eq!(node.name, expected.name);
                 let deps = (node.deps.span_ids, node.deps.keys, node.deps.tsets);
                 assert_eq!(deps, expected.deps, "{}", expected.name);
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_action_of_a_span_or_a_key_stands_for_it_in_the_graph() {
+        let (dir, _scratch) = crate::scratch_dir();
+        // whether the caller makes the tables before the rows itself, or threads make them
+        for (workers, by_key) in [(0, false), (3, false), (0, true), (3, true)] {
+            // two actions of the span 10, and a third that depends on the span
+            let mut scan = scan_with_a_repeated_span(10);
+            let spans: Vec<u64> = scan.actions.iter().map(|action| action.sid).collect();
+            assert_eq!(spans, [10, 10, 20]);
+            assert_eq!(scan.actions[2].dep_span_ids, [10]);
+            if by_key {
+                // the third names what it depends on by the key of the two as well
+                let key = scan.actions[0].key_hash.expect("should have a key");
+                assert_eq!(scan.actions[1].key_hash, Some(key));
+                scan.actions[2].dep_action_keys.push(key);
+            }
+            let first = scan.actions[0].short().to_owned();
+            let second = display_name(scan.actions[1].short(), 2);
+            let third = scan.actions[2].short().to_owned();
+            let options = parallel_emit_options(workers).unwrap_or(ON_THE_CALLER);
+            let emitted = emitted_by(scan, &dir, false, options).unwrap();
+            let graph = emitted.graph.expect("the log has a graph");
+            let rows: Vec<serde_json::Value> = graph
+                .split(|byte| *byte == b'\n')
+                .skip(1)
+                .filter(|row| !row.is_empty())
+                .map(|row| serde_json::from_slice(row).expect("a row should be JSON"))
+                .collect();
+            let targets: Vec<&str> = rows.iter().filter_map(|row| row["t"].as_str()).collect();
+            // which rows depend on the row of that name
+            let depend_on = |name: &str| -> Vec<&str> {
+                let named = |row: &&serde_json::Value| {
+                    let dependencies = row["d"].as_array().expect("a row has dependencies");
+                    dependencies.iter().any(|dependency| dependency == name)
+                };
+                let dependents = rows.iter().filter(named);
+                dependents.filter_map(|row| row["t"].as_str()).collect()
+            };
+            let which = format!("{workers} workers, by key: {by_key}: {targets:?}");
+            // each of the two has a row, and so has the third
+            for name in [&first, &second, &third] {
+                assert!(targets.contains(&name.as_str()), "{name}; {which}");
+            }
+            // The third, and the set that the span is in, depend on the first of the two.
+            // Nothing depends on the second.
+            let on_first = depend_on(&first);
+            assert!(on_first.contains(&third.as_str()), "{on_first:?}; {which}");
+            assert_eq!(on_first.len(), 2, "{on_first:?}; {which}");
+            assert_eq!(depend_on(&second), [""; 0], "{which}");
+        }
+    }
+
+    #[test]
+    fn an_action_gives_up_its_dependencies_once_before_its_row_is_made_or_after() {
+        let channels = |deps: DepRec| (deps.span_ids, deps.keys, deps.tsets);
+        for row_first in [0, 1] {
+            let mut scan = scan_with_a_repeated_span(10);
+            let expected: Vec<_> = scan
+                .actions
+                .iter()
+                .map(|action| {
+                    (
+                        action.dep_span_ids.clone(),
+                        action.dep_action_keys.clone(),
+                        action.dep_tset_ids.clone(),
+                    )
+                })
+                .collect();
+            assert!(expected.iter().any(|deps| !deps.0.is_empty()));
+            let records = Records::take_from(&mut scan);
+            for (idx, expected) in expected.iter().enumerate() {
+                // the row of every other action is made before its dependencies are taken
+                if idx % 2 == row_first {
+                    records.row(idx, &scan, 1, |_, _| ()).unwrap();
+                }
+                assert_eq!(&channels(records.take_deps(idx)), expected, "action {idx}");
+                let again = channels(records.take_deps(idx));
+                assert_eq!(again, Default::default(), "action {idx}, taken twice");
+                if idx % 2 != row_first {
+                    let left = records.row(idx, &scan, 1, |action, _| action.dep_span_ids.len());
+                    assert_eq!(
+                        left.unwrap(),
+                        0,
+                        "action {idx}: its row is made of the rest"
+                    );
+                }
+            }
+            // and the graph is not handed them a second time
+            for node in records.into_graph_nodes(&vec![1; expected.len()]) {
+                assert_eq!(channels(node.deps), Default::default(), "{}", node.name);
             }
         }
     }
@@ -2907,7 +3008,8 @@ struct Records {
     /// One for each action, by its place in the scan. Each is written once, by whichever
     /// worker is given the action's row, while the other workers write theirs: a lock of
     /// its own for each is what lets them do so through a shared reference, with no
-    /// `unsafe`. No worker ever waits for one.
+    /// `unsafe`. No worker waits for another's: one is held besides only for as long as
+    /// it takes to move an action's dependencies out ([`Records::take_deps`]).
     cells: Vec<Mutex<Record>>,
 }
 
@@ -2937,11 +3039,7 @@ impl GraphNode {
         };
         GraphNode {
             name,
-            deps: DepRec {
-                span_ids: std::mem::take(&mut action.dep_span_ids),
-                keys: std::mem::take(&mut action.dep_action_keys),
-                tsets: std::mem::take(&mut action.dep_tset_ids),
-            },
+            deps: DepRec::take_from(action),
         }
     }
 }
@@ -3000,6 +3098,19 @@ impl Records {
         let node = Box::new(GraphNode::of(action, ordinal));
         *cell = Record::RowMade(node);
         Ok(made)
+    }
+
+    /// Takes the dependencies of the action `idx` out of its record, whether its row is
+    /// made yet or not: no row holds them. This is how the graph is worked out by a thread
+    /// of its own while the rows are made.
+    fn take_deps(&self, idx: usize) -> DepRec {
+        let mut cell = self.cells[idx]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match &mut *cell {
+            Record::Whole(action, _) => DepRec::take_from(action),
+            Record::RowMade(node) => std::mem::take(&mut node.deps),
+        }
     }
 
     /// What the graph is worked out from, action by action. `ordinals` are the actions'
@@ -3304,10 +3415,22 @@ fn make_parallel_records<M: Send>(
 
 /// What the graph pass needs from one action once the trace is on
 /// disk: the three dependency channels and nothing else.
+#[derive(Default)]
 struct DepRec {
     span_ids: Vec<u64>,
     keys: Vec<u128>,
     tsets: Vec<u64>,
+}
+
+impl DepRec {
+    /// Takes the three channels out of `action`, which is left with none.
+    fn take_from(action: &mut ActionRec) -> Self {
+        DepRec {
+            span_ids: std::mem::take(&mut action.dep_span_ids),
+            keys: std::mem::take(&mut action.dep_action_keys),
+            tsets: std::mem::take(&mut action.dep_tset_ids),
+        }
+    }
 }
 
 /// Run-level facts stamped into a graph header, plus the join tables
@@ -3324,7 +3447,120 @@ struct GraphCtx<'a> {
     dep_capture: &'a Value,
     by_sid: &'a FxHashMap<u64, usize>,
     key_to_idx: &'a FxHashMap<u128, u32>,
-    names: &'a [&'a str],
+}
+
+/// What the recorder defined beside the actions: the sets of dependencies, the reused
+/// actions that the command did not run, and the keys that stand for another key.
+struct GraphDefs {
+    tsets: FxHashMap<u64, TsetDef>,
+    structures: FxHashMap<u128, StructureDef>,
+    aliases: FxHashMap<u128, AliasDef>,
+}
+
+/// The rows of a graph once they are worked out, by number: all that is left to do is to
+/// hand them on under their names ([`hand_over_graph`]).
+struct ResolvedGraph {
+    /// The header line of a graph file of these rows.
+    header: Vec<u8>,
+    /// How many actions there are. A node's number is its action's place where it is below
+    /// this, and otherwise this more than its key in `joins`.
+    actions: u32,
+    /// The names of the rows that stand for a set, or for a reused action that did not run.
+    joins: FxHashMap<u32, String>,
+    /// Each row as its node, its dependencies and whether it is a join: the actions' and
+    /// the sets' rows first, and then those of the reused actions.
+    rows: Vec<(u32, Vec<u32>, bool)>,
+    structure_rows: Vec<(u32, Vec<u32>, bool)>,
+    /// How many rows there are, and how many dependencies they hold between them.
+    counted: (usize, usize),
+    /// One more than the largest number a node can have, unless that is too many.
+    node_id_space: Option<usize>,
+    /// What there is to say of the graph, in the order it is to be said in.
+    warnings: Vec<String>,
+    /// How many sets the recorder defined: the reused actions are numbered after them.
+    #[cfg(test)]
+    defined_count: usize,
+    /// For each reused action, whether the recorder named it without its inputs.
+    #[cfg(test)]
+    structure_inputs_omitted: Vec<bool>,
+}
+
+/// The rows of a graph once the rows of its trace are made.
+enum GraphRows {
+    /// Worked out beside the trace's rows.
+    Resolved(ResolvedGraph),
+    /// Still to be worked out, from these.
+    Yet(GraphDefs),
+}
+
+/// What `first`, `second` and `third` make. Where `apart` says so, a thread of its own makes
+/// each of the first two while the caller makes the third; otherwise the caller makes all
+/// three, one after the other. A thread that panicked is a refusal of the conversion.
+fn three_at_once<A: Send, B: Send, C>(
+    apart: bool,
+    first: impl FnOnce() -> A + Send,
+    second: impl FnOnce() -> B + Send,
+    third: impl FnOnce() -> C,
+) -> anyhow::Result<(A, B, C)> {
+    if !apart {
+        return Ok((first(), second(), third()));
+    }
+    std::thread::scope(|scope| {
+        let named = || std::thread::Builder::new().name("retrace-emit-tables".to_owned());
+        let first = named().spawn_scoped(scope, first)?;
+        let second = named().spawn_scoped(scope, second)?;
+        let third = third();
+        let panicked = |_| anyhow::anyhow!("a thread that made the tables of the trace panicked");
+        Ok((
+            first.join().map_err(panicked)?,
+            second.join().map_err(panicked)?,
+            third,
+        ))
+    })
+}
+
+/// Whether to go on, asked now and then by what runs beside the rows of a trace.
+type GoOn<'a> = &'a (dyn Fn() -> anyhow::Result<()> + Sync);
+
+/// Makes the rows of a trace with `rows`, on the thread of the caller, while `beside` runs
+/// on a thread of its own, and waits for both. With nothing to run beside them, the rows
+/// are all that is made.
+///
+/// `beside` is given what to ask whether to go on: not once `cancel` says stop, and not
+/// once the rows have failed. Rows that fail are what is said to have failed, whatever the
+/// thread came to, and nothing of it is used. A thread that panicked is a refusal of the
+/// conversion, as a worker of the rows that panicked is.
+fn beside_the_rows<R, G: Send>(
+    beside: Option<impl FnOnce(GoOn<'_>) -> anyhow::Result<G> + Send>,
+    cancel: Option<&AtomicBool>,
+    rows: impl FnOnce() -> anyhow::Result<R>,
+) -> anyhow::Result<(R, Option<G>)> {
+    let Some(beside) = beside else {
+        return Ok((rows()?, None));
+    };
+    let rows_failed = AtomicBool::new(false);
+    let go_on = || {
+        super::check_cancel(cancel)?;
+        anyhow::ensure!(
+            !rows_failed.load(Ordering::Relaxed),
+            "the rows of the trace were not made"
+        );
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("retrace-graph".to_owned())
+            .spawn_scoped(scope, || beside(&go_on))?;
+        let made = rows();
+        if made.is_err() {
+            rows_failed.store(true, Ordering::Relaxed);
+        }
+        let beside = thread.join();
+        let made = made?;
+        let beside = beside
+            .map_err(|_| anyhow::anyhow!("the thread that worked out the graph panicked"))??;
+        Ok((made, Some(beside)))
+    })
 }
 
 /// Where the rows of a graph go once they are worked out. With nothing to take them, the
@@ -3393,7 +3629,6 @@ fn emitted_by(
     options: ParallelEmit,
 ) -> anyhow::Result<Emitted> {
     use std::sync::atomic::AtomicU64;
-    use std::sync::atomic::Ordering;
 
     use crate::conversion::Conversion;
     use crate::conversion::Note;
@@ -3498,57 +3733,114 @@ fn emit_with_options(
     // and no finished name exists yet — the trace builds each name as
     // it writes it, and the 3.9M-entry table the graph needs is not
     // materialised until the records themselves have been freed.
-    let mut name_count: FxHashMap<&str, u32> = FxHashMap::default();
-    let mut by_sid: FxHashMap<u64, usize> = FxHashMap::default();
-    let mut key_to_idx: FxHashMap<u128, u32> = FxHashMap::default();
-    let mut dup_ordinal: Vec<u32> = Vec::with_capacity(scan.actions.len());
-    for (i, a) in scan.actions.iter().enumerate() {
-        let n = name_count.entry(a.short()).or_insert(0);
-        *n += 1;
-        if !scan.ambiguous_spans.contains(&a.sid) {
-            by_sid.entry(a.sid).or_insert(i);
-            if let Some(key) = a.key_hash {
-                key_to_idx.entry(key).or_insert(i as u32);
+    //
+    // Three passes over the actions read nothing of each other: the join tables, the
+    // lanes, and what is counted (the ordinals of the names, the sums of the run's
+    // footer). Where workers make the rows, a thread of its own takes the lanes and
+    // another what is counted, while the caller makes the join tables.
+    let joins = || {
+        let mut by_sid: FxHashMap<u64, usize> = FxHashMap::default();
+        let mut key_to_idx: FxHashMap<u128, u32> = FxHashMap::default();
+        for (i, a) in scan.actions.iter().enumerate() {
+            if !scan.ambiguous_spans.contains(&a.sid) {
+                by_sid.entry(a.sid).or_insert(i);
+                if let Some(key) = a.key_hash {
+                    key_to_idx.entry(key).or_insert(i as u32);
+                }
             }
         }
-        dup_ordinal.push(*n);
-    }
-    drop(name_count);
-
-    let kept_phases: Vec<usize> = if want_phases {
-        (0..scan.phases.len())
-            .filter(|&i| scan.phases[i].dur >= 1_000)
-            .collect()
-    } else {
-        Vec::new()
+        (by_sid, key_to_idx)
     };
+    let in_lanes = || {
+        let kept_phases: Vec<usize> = if want_phases {
+            (0..scan.phases.len())
+                .filter(|&i| scan.phases[i].dur >= 1_000)
+                .collect()
+        } else {
+            Vec::new()
+        };
 
-    let mut slots: Vec<EvSlot> = Vec::with_capacity(scan.actions.len() + kept_phases.len());
-    for (i, a) in scan.actions.iter().enumerate() {
-        slots.push(EvSlot {
-            ts: a.ts,
-            dur: a.dur,
-            kind: SlotKind::Action,
-            idx: i,
-            lane: 0,
-        });
-    }
-    for &i in &kept_phases {
-        slots.push(EvSlot {
-            ts: scan.phases[i].ts,
-            dur: scan.phases[i].dur,
-            kind: SlotKind::Phase,
-            idx: i,
-            lane: 0,
-        });
-    }
+        let mut slots: Vec<EvSlot> = Vec::with_capacity(scan.actions.len() + kept_phases.len());
+        for (i, a) in scan.actions.iter().enumerate() {
+            slots.push(EvSlot {
+                ts: a.ts,
+                dur: a.dur,
+                kind: SlotKind::Action,
+                idx: i,
+                lane: 0,
+            });
+        }
+        for &i in &kept_phases {
+            slots.push(EvSlot {
+                ts: scan.phases[i].ts,
+                dur: scan.phases[i].dur,
+                kind: SlotKind::Phase,
+                idx: i,
+                lane: 0,
+            });
+        }
+        // Packing and file emission use the same stable timestamp order.
+        let (lanes, order) = pack_lanes(&mut slots);
+        (slots, lanes, order)
+    };
+    let counts = || {
+        let mut name_count: FxHashMap<&str, u32> = FxHashMap::default();
+        let mut dup_ordinal: Vec<u32> = Vec::with_capacity(scan.actions.len());
+        for a in &scan.actions {
+            let n = name_count.entry(a.short()).or_insert(0);
+            *n += 1;
+            dup_ordinal.push(*n);
+        }
+        drop(name_count);
+
+        // Aggregates for run_end, computed from the projection so the
+        // record body and the tallies cannot disagree.
+        let n_hits = scan
+            .actions
+            .iter()
+            .filter(|a| CACHE_KINDS.contains(&a.execution_kind))
+            .count();
+        let n_failed = scan
+            .actions
+            .iter()
+            .filter(|a| a.failed || !matches!(exit_sig(a), (None | Some(0), None | Some(0))))
+            .count();
+        let misses = scan
+            .actions
+            .iter()
+            .filter(|a| matches!(a.execution_kind, 1 | 2 | 8 | 11 | 13))
+            .count();
+        let restored_bytes: i64 = scan
+            .actions
+            .iter()
+            .filter(|a| CACHE_KINDS.contains(&a.execution_kind))
+            .fold(0i64, |sum, a| {
+                sum.saturating_add(i64::try_from(a.output_size).unwrap_or(i64::MAX))
+            });
+        let key_us: i64 = scan
+            .actions
+            .iter()
+            .filter(|a| CACHE_KINDS.contains(&a.execution_kind))
+            .filter_map(|a| stage_us(scan.stages.get(&a.sid).unwrap_or(&empty), &["CacheQuery"]))
+            .fold(0i64, i64::saturating_add);
+        (
+            dup_ordinal,
+            n_hits,
+            n_failed,
+            misses,
+            restored_bytes,
+            key_us,
+        )
+    };
+    let (in_lanes, counts, joins) = three_at_once(options.workers != 0, in_lanes, counts, joins)?;
+    let (by_sid, key_to_idx) = joins;
+    let (mut slots, lanes, mut order) = in_lanes;
+    let (dup_ordinal, n_hits, n_failed, misses, restored_bytes, key_us) = counts;
     if slots.is_empty() && scan.tests.rows.is_empty() && !scan.command_profile.has_evidence() {
         anyhow::bail!(
             "{trace_label}: no completed actions or command-profile evidence were recorded"
         );
     }
-    // Packing and file emission use the same stable timestamp order.
-    let (lanes, mut order) = pack_lanes(&mut slots);
     let n_events = slots.len();
     // The tests have lanes of their own after the others', and their rows follow the
     // others': no lane and no place of an action's row depends on the tests of its command.
@@ -3615,37 +3907,7 @@ fn emit_with_options(
         &order,
     );
 
-    // Aggregates for run_end, computed from the projection so the
-    // record body and the tallies cannot disagree.
     let n_recipes = scan.actions.len();
-    let n_hits = scan
-        .actions
-        .iter()
-        .filter(|a| CACHE_KINDS.contains(&a.execution_kind))
-        .count();
-    let n_failed = scan
-        .actions
-        .iter()
-        .filter(|a| a.failed || !matches!(exit_sig(a), (None | Some(0), None | Some(0))))
-        .count();
-    let misses = scan
-        .actions
-        .iter()
-        .filter(|a| matches!(a.execution_kind, 1 | 2 | 8 | 11 | 13))
-        .count();
-    let restored_bytes: i64 = scan
-        .actions
-        .iter()
-        .filter(|a| CACHE_KINDS.contains(&a.execution_kind))
-        .fold(0i64, |sum, a| {
-            sum.saturating_add(i64::try_from(a.output_size).unwrap_or(i64::MAX))
-        });
-    let key_us: i64 = scan
-        .actions
-        .iter()
-        .filter(|a| CACHE_KINDS.contains(&a.execution_kind))
-        .filter_map(|a| stage_us(scan.stages.get(&a.sid).unwrap_or(&empty), &["CacheQuery"]))
-        .fold(0i64, i64::saturating_add);
 
     // run_start / run_end metadata and the snapshot counters.
     let mut sargs = serde_json::Map::new();
@@ -3792,8 +4054,59 @@ fn emit_with_options(
         })
         .collect();
 
+    // Whether the log gives a graph, and what the graph is worked out from beside the
+    // actions' dependencies. No row of the trace reads any of it.
+    let activity_scope = scan.capture_scope == crate::types::CaptureScope::CurrentActionAncestors;
+    let has_structural_graph = activity_scope
+        || (scan
+            .capture_schema
+            .is_some_and(|schema| super::scan::SUPPORTED_CAPTURE_SCHEMAS.contains(&schema))
+            && (!scan.structures.is_empty()
+                || !scan.tset_defs.is_empty()
+                || !scan.aliases.is_empty()));
+    let with_graph = (n_recipes != 0 || has_structural_graph) && scan.capture_started;
+    let mut graph_defs = with_graph.then(|| GraphDefs {
+        tsets: std::mem::take(&mut scan.tset_defs),
+        structures: std::mem::take(&mut scan.structures),
+        aliases: std::mem::take(&mut scan.aliases),
+    });
+
     // From here on each action is freed as its row is made.
     let records = Records::take_from(&mut scan);
+
+    let graph_ctx = GraphCtx {
+        root: &root,
+        trace_id: &scan.trace_id,
+        capture,
+        goals: &scan.build_targets,
+        gap_reason: if scan.incomplete.is_some() {
+            Some("attributable to the truncated stream")
+        } else {
+            match &dep_capture {
+                CaptureState::Started(s) if !s.footer_present => {
+                    Some("attributable to the missing capture footer")
+                }
+                CaptureState::Started(s)
+                    if s.structure
+                        .as_ref()
+                        .is_some_and(|st| st.complete == Some(false)) =>
+                {
+                    Some("attributable to the capture's unfinished definition walk")
+                }
+                CaptureState::Started(s) if s.finality == Finality::Nonfinal => {
+                    Some("attributable to the nonfinal capture footer")
+                }
+                CaptureState::Started(s) if s.finality == Finality::Unknown => {
+                    Some("the capture footer does not establish finality")
+                }
+                _ => None,
+            }
+        },
+        dep_capture: &dep_capture_json,
+        by_sid: &by_sid,
+        key_to_idx: &key_to_idx,
+    };
+    let graph;
 
     // Pass 2: the rows of the trace, each built at the moment it is taken and dropped
     // after. In a file they are line-framed like the converter's, but a closed JSON
@@ -3856,19 +4169,38 @@ fn emit_with_options(
             let bytes = text.len();
             send((read, text), bytes, rows)
         };
-        let taken = &mut |(read, text): (_, Vec<u8>)| memory.take(read, &text);
-        let stats = make_records(order.len(), options, &job, taken, cancel)?;
-        i += stats.records;
-        let mut tail = Vec::new();
-        for c in &counters {
-            put(&mut tail, c, &mut i, total)?;
-        }
-        put(&mut tail, &run_end, &mut i, total)?;
-        writeln!(tail, "]")?;
-        memory.take_text(&tail)?;
-        super::check_cancel(cancel)?;
-        memory.rows_end(&|| super::check_cancel(cancel))?;
+        // The graph's rows are worked out by a thread of its own while workers make the
+        // rows of the trace: the two read nothing of each other. Where the caller makes
+        // the rows itself, the graph waits for them.
+        let beside = graph_defs.take_if(|_| options.workers != 0).map(|defs| {
+            let (ctx, records) = (&graph_ctx, &records);
+            let deps_of = (0..records.cells.len()).map(move |idx| records.take_deps(idx));
+            move |go_on: GoOn<'_>| resolve_graph(ctx, deps_of, defs, &go_on)
+        });
+        // The rows to their end: the trace is being put together by the time the graph's
+        // thread is waited for.
+        let rows = || {
+            let taken = &mut |(read, text): (_, Vec<u8>)| memory.take(read, &text);
+            let stats = make_records(order.len(), options, &job, taken, cancel)?;
+            i += stats.records;
+            let mut tail = Vec::new();
+            for c in &counters {
+                put(&mut tail, c, &mut i, total)?;
+            }
+            put(&mut tail, &run_end, &mut i, total)?;
+            writeln!(tail, "]")?;
+            memory.take_text(&tail)?;
+            super::check_cancel(cancel)?;
+            memory.rows_end(&|| super::check_cancel(cancel))
+        };
+        let ((), resolved) = beside_the_rows(beside, cancel, rows)?;
+        graph = match resolved {
+            Some(resolved) => Some(GraphRows::Resolved(resolved)),
+            None => graph_defs.map(GraphRows::Yet),
+        };
     }
+    #[cfg(test)]
+    let graph_beside = matches!(graph, Some(GraphRows::Resolved(_)));
 
     let mut status_lines = vec![format!(
         "{}: {} actions ({} cache hits), span {:.2}s, {} lanes, {} snapshots, run {}",
@@ -3894,14 +4226,6 @@ fn emit_with_options(
         ));
     }
 
-    let activity_scope = scan.capture_scope == crate::types::CaptureScope::CurrentActionAncestors;
-    let has_structural_graph = activity_scope
-        || (scan
-            .capture_schema
-            .is_some_and(|schema| super::scan::SUPPORTED_CAPTURE_SCHEMAS.contains(&schema))
-            && (!scan.structures.is_empty()
-                || !scan.tset_defs.is_empty()
-                || !scan.aliases.is_empty()));
     if n_recipes == 0 {
         status_lines.push(if activity_scope {
             "No completed actions were recorded; the current-action-ancestors graph can be empty. This is not a full build graph; action timing analyses are unavailable."
@@ -3911,7 +4235,7 @@ fn emit_with_options(
             "Command profile retained; action graph and action analyses are unavailable because no completed actions were recorded."
         }.to_owned());
     }
-    if (n_recipes != 0 || has_structural_graph) && scan.capture_started {
+    if let Some(graph) = graph {
         super::check_cancel(cancel)?;
         // Nothing below reads an action's names, timings or stages, only its three
         // dependency channels. The actions gave the rest up as their rows were made; what
@@ -3922,57 +4246,22 @@ fn emit_with_options(
         scan.stages = FxHashMap::default();
         scan.phases = Vec::new();
         scan.snapshots = Vec::new();
-        let (scan_names, deps_of): (Vec<String>, Vec<DepRec>) = records
-            .into_graph_nodes(&dup_ordinal)
-            .map(|node| (node.name, node.deps))
-            .unzip();
+        let check = || super::check_cancel(cancel);
+        let nodes = records.into_graph_nodes(&dup_ordinal);
+        let (scan_names, resolved) = match graph {
+            GraphRows::Resolved(resolved) => (nodes.map(|node| node.name).collect(), resolved),
+            GraphRows::Yet(defs) => {
+                let (scan_names, deps_of): (Vec<String>, Vec<DepRec>) =
+                    nodes.map(|node| (node.name, node.deps)).unzip();
+                let resolved = resolve_graph(&graph_ctx, deps_of.into_iter(), defs, &check)?;
+                (scan_names, resolved)
+            }
+        };
         drop(dup_ordinal);
-        let tset_defs = std::mem::take(&mut scan.tset_defs);
 
         let names: Vec<&str> = scan_names.iter().map(String::as_str).collect();
-        let ctx = GraphCtx {
-            root: &root,
-            trace_id: &scan.trace_id,
-            capture,
-            goals: &scan.build_targets,
-            gap_reason: if scan.incomplete.is_some() {
-                Some("attributable to the truncated stream")
-            } else {
-                match &dep_capture {
-                    CaptureState::Started(s) if !s.footer_present => {
-                        Some("attributable to the missing capture footer")
-                    }
-                    CaptureState::Started(s)
-                        if s.structure
-                            .as_ref()
-                            .is_some_and(|st| st.complete == Some(false)) =>
-                    {
-                        Some("attributable to the capture's unfinished definition walk")
-                    }
-                    CaptureState::Started(s) if s.finality == Finality::Nonfinal => {
-                        Some("attributable to the nonfinal capture footer")
-                    }
-                    CaptureState::Started(s) if s.finality == Finality::Unknown => {
-                        Some("the capture footer does not establish finality")
-                    }
-                    _ => None,
-                }
-            },
-            dep_capture: &dep_capture_json,
-            by_sid: &by_sid,
-            key_to_idx: &key_to_idx,
-            names: &names,
-        };
-        let (nodes, edges) = write_full_graph(
-            &ctx,
-            deps_of,
-            tset_defs,
-            std::mem::take(&mut scan.structures),
-            std::mem::take(&mut scan.aliases),
-            memory.graph(),
-            &mut warnings,
-            cancel,
-        )?;
+        let (nodes, edges) =
+            hand_over_graph(resolved, &names, memory.graph(), &mut warnings, &check)?;
         // the graph is called what the trace is: one file holds both, or stands for both
         status_lines.push(format!(
             "{}: {} dependency graph, {nodes} nodes, {edges} edges",
@@ -3995,6 +4284,8 @@ fn emit_with_options(
         lanes,
         outcome,
         dep_capture,
+        #[cfg(test)]
+        graph_beside,
     })
 }
 
@@ -4028,16 +4319,22 @@ fn write_graph_row(
 /// independent actions with no edges. This
 /// refuses per the corrupt-log contract: a dangling projection on a
 /// COMPLETE log is corruption; on a truncated one it is counted.
-fn write_full_graph(
+///
+/// `deps_of` gives the dependencies of each action, in the order of the scan. Nothing here
+/// reads a name of an action, so the rows can be worked out while the trace's rows are
+/// made: by a thread of its own, which `check` can stop.
+fn resolve_graph(
     ctx: &GraphCtx<'_>,
-    deps_of: Vec<DepRec>,
-    mut tset_defs: FxHashMap<u64, TsetDef>,
-    mut structures: FxHashMap<u128, crate::ingest::scan::StructureDef>,
-    aliases: FxHashMap<u128, crate::ingest::scan::AliasDef>,
-    to: GraphRowsTo<'_>,
-    warnings: &mut Vec<String>,
-    cancel: Option<&AtomicBool>,
-) -> anyhow::Result<(usize, usize)> {
+    deps_of: impl ExactSizeIterator<Item = DepRec>,
+    defs: GraphDefs,
+    check: &impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<ResolvedGraph> {
+    let GraphDefs {
+        tsets: mut tset_defs,
+        mut structures,
+        aliases,
+    } = defs;
+    let mut warnings = Vec::new();
     // A projection's identity is its command-local integer id: that is
     // what `dep_tset_ids` and `child_ids` join on.  Rows are named
     // `tset:<id>`; the graph reader keys on the `tset:` prefix alone.
@@ -4236,9 +4533,9 @@ fn write_full_graph(
     // Consumed, not borrowed: each record's three channels are freed
     // as its row is built, so the resolved ids replace the raw ones
     // instead of stacking on top of them.
-    for (i, a) in deps_of.into_iter().enumerate() {
+    for (i, a) in deps_of.enumerate() {
         if i & 0xfff == 0 {
-            super::check_cancel(cancel)?;
+            check()?;
         }
         let mut deps: Vec<u32> = Vec::new();
         for s in &a.span_ids {
@@ -4281,10 +4578,7 @@ fn write_full_graph(
                 undefined.insert(kid);
             }
         }
-        if deps.len() > 1 {
-            seen_deps.clear();
-            deps.retain(|dep| seen_deps.insert(*dep));
-        }
+        keep_first_of_each(&mut deps, &mut seen_deps);
         edges += deps.len();
         deps.shrink_to_fit();
         rows.push((i as u32, deps, false));
@@ -4297,7 +4591,7 @@ fn write_full_graph(
     let mut joins = 0usize;
     while let Some(kid) = queue.pop() {
         if joins & 0xfff == 0 {
-            super::check_cancel(cancel)?;
+            check()?;
         }
         joins += 1;
         let m = defs
@@ -4364,9 +4658,8 @@ fn write_full_graph(
             // Several explicit aliases can name the same canonical producer.
             deps.sort_unstable();
             deps.dedup();
-        } else if deps.len() > 1 {
-            seen_deps.clear();
-            deps.retain(|dep| seen_deps.insert(*dep));
+        } else {
+            keep_first_of_each(&mut deps, &mut seen_deps);
         }
         edges += deps.len();
         deps.shrink_to_fit();
@@ -4401,27 +4694,10 @@ fn write_full_graph(
     }
 
     // Resolution is complete. Only the rows, the rendered names and the coverage counts
-    // are handed on: the workspaces of the graph's construction are released first.
+    // are handed on: the workspaces of the graph's construction go with this function.
     let node_id_space = usize::try_from(n_act)
         .ok()
         .and_then(|n| n.checked_add(kid_id.len().max(defined_count + structure_keys.len())));
-    let alias_count = aliases.len();
-    drop(aliases);
-    drop(structure_kids);
-    drop(structure_keys);
-    drop(defs);
-    drop(id_key);
-    drop(kid_id);
-    drop(named_order);
-    drop(queue);
-    drop(seen_deps);
-    let nm = |id: u32| -> &str {
-        if id < n_act {
-            ctx.names[id as usize]
-        } else {
-            tset_name[&(id - n_act)].as_str()
-        }
-    };
 
     let mut header = json!({"graph": {
         "dir": ctx.root, "pid": PID, "makelevel": 0, "goals": ctx.goals,
@@ -4440,10 +4716,56 @@ fn write_full_graph(
     }
     if ctx.dep_capture.get("structure").is_some() {
         header["graph"]["coverage"]["structural_rows"] = json!(structure_rows.len());
-        header["graph"]["coverage"]["canonical_aliases"] = json!(alias_count);
+        header["graph"]["coverage"]["canonical_aliases"] = json!(aliases.len());
     }
-    let counted = (rows.len() + structure_rows.len(), edges);
-    let header = serde_json::to_vec(&header)?;
+    Ok(ResolvedGraph {
+        header: serde_json::to_vec(&header)?,
+        actions: n_act,
+        counted: (rows.len() + structure_rows.len(), edges),
+        joins: tset_name,
+        rows,
+        structure_rows,
+        node_id_space,
+        warnings,
+        #[cfg(test)]
+        defined_count,
+        #[cfg(test)]
+        structure_inputs_omitted,
+    })
+}
+
+/// Hands on the rows of `graph` under their names: `names` are those of the actions, in
+/// the order of the scan. What there is to say of the graph goes to `warnings`. Gives the
+/// number of the rows, and of the dependencies they hold between them.
+fn hand_over_graph(
+    graph: ResolvedGraph,
+    names: &[&str],
+    to: GraphRowsTo<'_>,
+    warnings: &mut Vec<String>,
+    check: &impl Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<(usize, usize)> {
+    let ResolvedGraph {
+        header,
+        actions: n_act,
+        joins: tset_name,
+        rows,
+        structure_rows,
+        counted,
+        node_id_space,
+        warnings: said,
+        #[cfg(test)]
+        defined_count,
+        #[cfg(test)]
+        structure_inputs_omitted,
+    } = graph;
+    warnings.extend(said);
+    let nm = |id: u32| -> &str {
+        if id < n_act {
+            names[id as usize]
+        } else {
+            tset_name[&(id - n_act)].as_str()
+        }
+    };
     #[cfg(test)]
     if let Some(text) = to.text {
         text.extend_from_slice(&header);
@@ -4483,10 +4805,27 @@ fn write_full_graph(
         let names = node_id_space.ok_or_else(|| anyhow::anyhow!("graph node index overflow"))?;
         let mut handed = UnwrittenRows::new(label, header, names, counted);
         let rows = rows.into_iter().chain(structure_rows);
-        hand_over(&mut handed, rows, &nm, cancel)?;
+        hand_over(&mut handed, rows, &nm, check)?;
         *unwritten = Some(handed);
     }
     Ok(counted)
+}
+
+/// Drops from `deps` each dependency that comes a second time, and leaves the first of
+/// each where it is. `seen` is a table for the caller to keep from one row to the next.
+///
+/// Emptying a table writes the whole of it, however little it holds. So one that has
+/// grown for a row of a million dependencies is not kept for the rows of two that follow.
+fn keep_first_of_each(deps: &mut Vec<u32>, seen: &mut FxHashSet<u32>) {
+    if deps.len() < 2 {
+        return;
+    }
+    if seen.capacity() > 4 * deps.len().max(64) {
+        *seen = FxHashSet::default();
+    } else {
+        seen.clear();
+    }
+    deps.retain(|dep| seen.insert(*dep));
 }
 
 /// Gives the loader `rows`, the rows of a graph in the order a file of them holds them.
@@ -4494,11 +4833,11 @@ fn hand_over<'n>(
     handed: &mut UnwrittenRows,
     rows: impl Iterator<Item = (u32, Vec<u32>, bool)>,
     name: &impl Fn(u32) -> &'n str,
-    cancel: Option<&AtomicBool>,
+    check: &impl Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     for (at, (target, dependencies, join)) in rows.enumerate() {
         if at & 0xffff == 0 {
-            super::check_cancel(cancel)?;
+            check()?;
         }
         handed.row(target, &dependencies, join, name)?;
     }
@@ -4508,6 +4847,236 @@ fn hand_over<'n>(
 #[cfg(test)]
 mod parallel_emit_tests {
     use super::*;
+
+    /// Works a graph out and then hands its rows on, as a conversion does where the caller
+    /// makes the rows of the trace itself.
+    fn write_full_graph(
+        ctx: &GraphCtx<'_>,
+        names: &[&str],
+        deps_of: Vec<DepRec>,
+        tsets: FxHashMap<u64, TsetDef>,
+        structures: FxHashMap<u128, StructureDef>,
+        aliases: FxHashMap<u128, AliasDef>,
+        to: GraphRowsTo<'_>,
+        warnings: &mut Vec<String>,
+        cancel: Option<&AtomicBool>,
+    ) -> anyhow::Result<(usize, usize)> {
+        let check = || crate::ingest::check_cancel(cancel);
+        let defs = GraphDefs {
+            tsets,
+            structures,
+            aliases,
+        };
+        let resolved = resolve_graph(ctx, deps_of.into_iter(), defs, &check)?;
+        hand_over_graph(resolved, names, to, warnings, &check)
+    }
+
+    #[test]
+    fn a_row_keeps_the_first_of_each_dependency_whatever_the_rows_before_it_held() {
+        let mut seen = FxHashSet::default();
+        // a row of many dependencies, each of them twice, leaves a large table behind
+        let mut many: Vec<u32> = (0..10_000).chain(0..10_000).collect();
+        keep_first_of_each(&mut many, &mut seen);
+        assert_eq!(many, (0..10_000).collect::<Vec<u32>>());
+        let grown = seen.capacity();
+        assert!(grown >= 10_000);
+        // The row after it is held to nothing of that row, and does not keep a table of
+        // that size, which every later row would empty again.
+        let mut few = vec![7, 3, 7, 7, 9, 3];
+        keep_first_of_each(&mut few, &mut seen);
+        assert_eq!(few, [7, 3, 9]);
+        assert!(
+            seen.capacity() < grown / 4,
+            "{} of {grown}",
+            seen.capacity()
+        );
+        // a table that a row fills well enough is emptied and used again
+        let mut next: Vec<u32> = (0..40).rev().chain(0..40).collect();
+        keep_first_of_each(&mut next, &mut seen);
+        assert_eq!(next, (0..40).rev().collect::<Vec<u32>>());
+        let kept = seen.capacity();
+        let mut after = vec![39, 39, 2];
+        keep_first_of_each(&mut after, &mut seen);
+        assert_eq!((after, seen.capacity()), (vec![39, 2], kept));
+        // a row of the same dependency twice has one to drop
+        let mut twice = vec![5, 5];
+        keep_first_of_each(&mut twice, &mut seen);
+        assert_eq!(twice, [5]);
+        // a row of one dependency has none to drop
+        let mut one = vec![39];
+        keep_first_of_each(&mut one, &mut seen);
+        assert_eq!(one, [39]);
+    }
+
+    #[test]
+    fn three_passes_give_what_each_made_in_their_order_wherever_they_ran() {
+        let caller = std::thread::current().id();
+        let pass = |nth: u32| move || (nth, std::thread::current().id());
+        // the caller makes all three itself
+        let made = three_at_once(false, pass(1), pass(2), pass(3)).unwrap();
+        assert_eq!(made, ((1, caller), (2, caller), (3, caller)));
+        // or the third, while a thread of its own makes each of the first two
+        let (first, second, third) = three_at_once(true, pass(1), pass(2), pass(3)).unwrap();
+        assert_eq!((first.0, second.0, third), (1, 2, (3, caller)));
+        assert!(first.1 != caller && second.1 != caller && first.1 != second.1);
+        // An aborting panic profile ends the whole test process: this needs unwinding.
+        #[cfg(panic = "unwind")]
+        {
+            let panics = || -> u32 { panic!("test panic in a pass") };
+            let error = three_at_once(true, pass(1), panics, pass(3)).unwrap_err();
+            let said = "a thread that made the tables of the trace panicked";
+            assert_eq!(error.to_string(), said);
+        }
+    }
+
+    #[test]
+    fn what_runs_beside_the_rows_has_a_thread_of_its_own_and_is_given_back_with_them() {
+        let caller = std::thread::current().id();
+        let beside = |go_on: GoOn<'_>| go_on().map(|()| std::thread::current().id());
+        let (rows, graph) = beside_the_rows(Some(beside), None, || anyhow::Ok("rows")).unwrap();
+        assert_eq!(rows, "rows");
+        assert!(graph.is_some_and(|thread| thread != caller));
+        // with nothing to run beside them, the rows are made and that is all
+        let nothing = None::<fn(GoOn<'_>) -> anyhow::Result<()>>;
+        let made = beside_the_rows(nothing, None, || anyhow::Ok("rows")).unwrap();
+        assert_eq!(made, ("rows", None));
+    }
+
+    #[test]
+    fn rows_that_fail_are_what_failed_and_stop_the_thread_beside_them() {
+        let told = AtomicBool::new(false);
+        // works until it is told not to go on, as the graph's thread does
+        let beside = |go_on: GoOn<'_>| -> anyhow::Result<()> {
+            let started = std::time::Instant::now();
+            while go_on().is_ok() {
+                anyhow::ensure!(started.elapsed().as_secs() < 60, "never told to stop");
+                std::thread::yield_now();
+            }
+            told.store(true, Ordering::Relaxed);
+            go_on()
+        };
+        let rows = || -> anyhow::Result<()> { anyhow::bail!("the rows broke") };
+        let error = beside_the_rows(Some(beside), None, rows).unwrap_err();
+        assert_eq!(error.to_string(), "the rows broke");
+        assert!(told.load(Ordering::Relaxed), "the thread was told to stop");
+    }
+
+    #[test]
+    fn a_stop_that_comes_while_the_rows_are_made_reaches_the_thread_beside_them() {
+        let stop = AtomicBool::new(false);
+        let (at_work, is_at_work) = std::sync::mpsc::channel();
+        // Works until it is told not to go on, as the graph's thread does, and says so
+        // once it has asked and was told to go on.
+        let beside = move |go_on: GoOn<'_>| -> anyhow::Result<()> {
+            go_on()?;
+            at_work.send(())?;
+            let started = std::time::Instant::now();
+            while go_on().is_ok() {
+                anyhow::ensure!(started.elapsed().as_secs() < 60, "never told to stop");
+                std::thread::yield_now();
+            }
+            go_on()
+        };
+        // the rows are made, all of them: the stop comes as they are, with the thread at work
+        let rows = || {
+            is_at_work.recv()?;
+            stop.store(true, Ordering::Relaxed);
+            anyhow::Ok("rows")
+        };
+        let error = beside_the_rows(Some(beside), Some(&stop), rows).unwrap_err();
+        assert_eq!(error.to_string(), "ingestion cancelled");
+    }
+
+    #[test]
+    fn a_failure_beside_rows_that_were_made_refuses_them_in_its_own_words() {
+        let rows = || anyhow::Ok(());
+        let beside = |_: GoOn<'_>| -> anyhow::Result<()> { anyhow::bail!("the graph broke") };
+        let error = beside_the_rows(Some(beside), None, rows).unwrap_err();
+        assert_eq!(error.to_string(), "the graph broke");
+        // a stop that the rows did not come to see is heeded by what runs beside them
+        let stop = AtomicBool::new(true);
+        let beside = |go_on: GoOn<'_>| go_on();
+        let error = beside_the_rows(Some(beside), Some(&stop), rows).unwrap_err();
+        assert_eq!(error.to_string(), "ingestion cancelled");
+        // An aborting panic profile ends the whole test process: this needs unwinding.
+        #[cfg(panic = "unwind")]
+        {
+            let panics = |_: GoOn<'_>| -> anyhow::Result<()> { panic!("test panic beside rows") };
+            let error = beside_the_rows(Some(panics), None, rows).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "the thread that worked out the graph panicked"
+            );
+            // rows that failed are still what is said to have failed
+            let broke = || -> anyhow::Result<()> { anyhow::bail!("the rows broke") };
+            let error = beside_the_rows(Some(panics), None, broke).unwrap_err();
+            assert_eq!(error.to_string(), "the rows broke");
+        }
+    }
+
+    #[test]
+    fn the_graph_is_worked_out_beside_the_rows_only_where_workers_make_them() {
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
+        let log = crate::ingest::infer(&log).unwrap();
+        let runtime = crate::ingest::testlog::runtime();
+        for workers in [0, 1, 3] {
+            let scan = runtime.block_on(crate::ingest::scan::scan(&log)).unwrap();
+            let options = parallel_emit_options(workers).unwrap_or(ON_THE_CALLER);
+            let emitted = emitted_by(scan, &dir, false, options).unwrap();
+            assert!(emitted.graph.is_some(), "the log has a graph");
+            assert_eq!(
+                emitted.summary.graph_beside,
+                workers != 0,
+                "{workers} workers"
+            );
+        }
+        // a log with no graph has nothing to work out, beside the rows or after them
+        let log = crate::ingest::testlog::cache_hit_log(&dir);
+        let log = crate::ingest::infer(&log).unwrap();
+        let scan = runtime.block_on(crate::ingest::scan::scan(&log)).unwrap();
+        let emitted = emitted_by(scan, &dir, false, options(3, 1, 64)).unwrap();
+        assert!(emitted.graph.is_none() && !emitted.summary.graph_beside);
+    }
+
+    #[test]
+    fn a_refusal_or_a_stop_is_said_alike_beside_the_rows_and_after_them() {
+        let (dir, _scratch) = crate::scratch_dir();
+        // a complete log that does not define a set one of its actions depends on
+        let holed = crate::ingest::testlog::demo_log(&dir, Some(1), false, true);
+        let holed = crate::ingest::infer(&holed).unwrap();
+        let runtime = crate::ingest::testlog::runtime();
+        let said = |workers: usize, stop: bool| {
+            let scan = runtime.block_on(crate::ingest::scan::scan(&holed)).unwrap();
+            let file = crate::conversion::Writer::create(&dir.join("refused.retrace")).unwrap();
+            let mut memory = InMemory::beside(file, "refused", Want::TRACE_ALONE);
+            let options = parallel_emit_options(workers).unwrap_or(ON_THE_CALLER);
+            let stop = AtomicBool::new(stop);
+            let cancel = Some(&stop);
+            let emitted = emit_with_options(
+                scan,
+                &mut memory,
+                false,
+                options,
+                TEST_CAPTURE,
+                None,
+                cancel,
+            );
+            emitted.map(|_| ()).unwrap_err().to_string()
+        };
+        for workers in [0, 1, 4] {
+            let refused = said(workers, false);
+            assert!(
+                refused.ends_with("refusing to emit a silently-holed graph"),
+                "{workers} workers: {refused}"
+            );
+            assert_eq!(
+                said(workers, true),
+                "ingestion cancelled",
+                "{workers} workers"
+            );
+        }
+    }
 
     #[test]
     fn unknown_action_kinds_keep_their_number() {
@@ -4543,8 +5112,8 @@ mod parallel_emit_tests {
             dep_capture: &json!({}),
             by_sid: &by_sid,
             key_to_idx: &key_to_idx,
-            names: &["producer", "other", "consumer"],
         };
+        let names = ["producer", "other", "consumer"];
         // A caller that has said stop is heeded while the graph is worked out: where the
         // actions' dependencies are resolved, and where the sets' are.
         let no_deps = || DepRec {
@@ -4565,24 +5134,26 @@ mod parallel_emit_tests {
         };
         // a capture of structure alone names its sets though no action refers to them
         let structure_alone = json!({"structure": {}});
-        let no_names = GraphCtx {
-            names: &[],
+        let no_actions = GraphCtx {
             dep_capture: &structure_alone,
             ..ctx
         };
-        let sets_only = || (&no_names, Vec::new(), one_set());
+        let sets_only = || (&no_actions, &[][..], Vec::new(), one_set());
         let actions_only = || {
             (
                 &ctx,
+                &names[..],
                 vec![no_deps(), no_deps(), no_deps()],
                 FxHashMap::default(),
             )
         };
         for stopped in [false, true] {
-            for (nth, (ctx, deps, defs)) in [actions_only(), sets_only()].into_iter().enumerate() {
+            let cases = [actions_only(), sets_only()];
+            for (nth, (ctx, names, deps, defs)) in cases.into_iter().enumerate() {
                 let cancel = AtomicBool::new(stopped);
                 let result = write_full_graph(
                     ctx,
+                    names,
                     deps,
                     defs,
                     FxHashMap::default(),
@@ -4657,6 +5228,7 @@ mod parallel_emit_tests {
             let mut warnings = Vec::new();
             let (nodes, edges) = write_full_graph(
                 &ctx,
+                &names,
                 deps,
                 defs,
                 FxHashMap::default(),
@@ -4781,7 +5353,6 @@ mod parallel_emit_tests {
                 },
                 by_sid: &by_sid,
                 key_to_idx: &key_to_idx,
-                names,
             };
             let deps = (0..actions)
                 .map(|i| DepRec {
@@ -4843,6 +5414,7 @@ mod parallel_emit_tests {
             let mut warnings = Vec::new();
             write_full_graph(
                 &ctx,
+                names,
                 deps,
                 tset_defs,
                 structures,

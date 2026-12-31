@@ -331,7 +331,9 @@ Worker counts adapt to available cores. The normal ceilings are four native
 decoders and twelve threads that make the trace's rows; small CPU allocations
 use serial/inline paths. Once a trace and its graph are loaded,
 joining a large trace to its graph uses up to eight threads, and then one
-beside the caller; they are not part of the loading budget. `--threads=N` is
+beside the caller; they are not part of the loading budget. Nor are the up to
+four threads, the caller among them, that work out the what-if scenarios of a
+large build. `--threads=N` is
 an upper bound for the threads that make the rows of `--no-cache`, also capped
 by hardware. `0` means automatic and `1` leaves the rows to the main thread.
 Without `--no-cache` it bounds nothing: a conversion sizes its own pools. It is not

@@ -32,6 +32,7 @@
 mod cache;
 mod compact;
 mod decode_pool;
+mod details;
 pub mod emit;
 pub(crate) mod guard;
 mod normalized;

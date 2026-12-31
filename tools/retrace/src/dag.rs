@@ -886,6 +886,44 @@ pub(crate) fn longest_to_each_node(
     Some((cp, end))
 }
 
+/// [`longest_to_each_node`] under `K` sets of weights in one pass, for a caller that keeps
+/// only how long the longest path is under each: the graph is read once for all of them,
+/// and a node's `K` numbers sit side by side. `weights` gives a node's weight in each set,
+/// and `longest[i]` becomes the lengths of the longest paths that end at node `i`. Returns
+/// the length of the longest path of all under each set; `None` once `cancelled`, which is
+/// asked as often as a pass for one set asks it.
+#[inline]
+pub(crate) fn longest_under_each<const K: usize>(
+    mut weights: impl FnMut(usize) -> [i64; K],
+    pred_off: &[u32],
+    preds: &[u32],
+    longest: &mut [[i64; K]],
+    cancelled: &impl Fn() -> bool,
+) -> Option<[i64; K]> {
+    let mut cp = [0i64; K];
+    for i in 0..longest.len() {
+        if i.is_multiple_of(4096) && cancelled() {
+            return None;
+        }
+        let ps = &preds[pred_off[i] as usize..pred_off[i + 1] as usize];
+        let mut m = [0i64; K];
+        for (k, &j) in ps.iter().enumerate() {
+            if k > 0 && k.is_multiple_of(16384) && cancelled() {
+                return None;
+            }
+            for (most, &ends) in m.iter_mut().zip(&longest[j as usize]) {
+                *most = (*most).max(ends);
+            }
+        }
+        let weight = weights(i);
+        longest[i] = std::array::from_fn(|set| weight[set].saturating_add(m[set]));
+        for (most, &ends) in cp.iter_mut().zip(&longest[i]) {
+            *most = (*most).max(ends);
+        }
+    }
+    Some(cp)
+}
+
 /// The longest path ending at each node and starting at each node, both inclusive of the
 /// node's weight; the critical path's length; and its nodes in build order.
 fn longest_paths(

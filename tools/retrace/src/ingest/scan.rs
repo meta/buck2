@@ -33,14 +33,19 @@
 use std::collections::hash_map::Entry;
 use std::ops::RangeInclusive;
 
+use anyhow::Context as _;
 use buck2_event_log::read::EventLogPathBuf;
 use buck2_event_log::stream_value::StreamValue;
+use futures::FutureExt as _;
 use futures::StreamExt as _;
 use fxhash::FxHashMap;
 use fxhash::FxHashSet;
 
 use super::compact::InstantKind;
 use super::compact::instant_kind;
+use super::details::Details;
+use super::details::Observed;
+use super::details::Written;
 use super::guard;
 use super::normalized;
 use super::testrun;
@@ -902,14 +907,25 @@ async fn scan_with_workers_and_details_cancellable(
                 ..Default::default()
             },
         )?;
-        return scan_input_with_details_cancellable(
-            invocation,
-            ScanInput::Pool(pool),
-            phases,
-            details,
-            cancel,
-        )
-        .await;
+        // The reducer of a pool's batches never waits for the runtime: the pool blocks. So
+        // it is run to its end here, within the scope of the thread that writes what each
+        // action ran while the reducer goes on with the next batch.
+        return std::thread::scope(|scope| {
+            let mut details = details
+                .map(|writer| Details::apart(scope, writer))
+                .transpose()?;
+            let scanned = scan_input_with_details_cancellable(
+                invocation,
+                ScanInput::Pool(pool),
+                phases,
+                details.as_mut(),
+                cancel,
+            )
+            .now_or_never()
+            .context("the scan of a pool's batches waited for the runtime")
+            .and_then(|scanned| scanned);
+            written_first(details, scanned)
+        });
     }
     // Low-core machines and JSON encodings keep the ordinary serial decoder.
     // They use the same post-validation compaction/projection as the workers,
@@ -930,14 +946,50 @@ async fn scan_with_workers_and_details_cancellable(
             })
         })
         .boxed();
-    scan_input_with_details_cancellable(
+    let mut details = details.map(Details::here);
+    let scanned = scan_input_with_details_cancellable(
         invocation,
         ScanInput::Stream(stream),
         phases,
-        details,
+        details.as_mut(),
         cancel,
     )
-    .await
+    .await;
+    written_first(details, scanned)
+}
+
+/// What a scan came to, once what it handed on of each action is written. The store's
+/// records come before the scan's findings in the log: one that could not be written is
+/// what failed, whatever the scan went on to find.
+fn written_first(
+    details: Option<Details<'_>>,
+    scanned: anyhow::Result<Scan>,
+) -> anyhow::Result<Scan> {
+    match details.map(Details::finish) {
+        Some(Err(error)) => Err(error),
+        _ => scanned,
+    }
+}
+
+/// Gives the actions that follow the first `settled` of `actions` what the scan keeps of
+/// their records, now that those are written.
+fn settle(
+    actions: &mut [Box<ActionRec>],
+    settled: &mut usize,
+    written: Vec<Written>,
+) -> anyhow::Result<()> {
+    for Written { reference, argv } in written {
+        let action = actions
+            .get_mut(*settled)
+            .context("more actions were written than the scan has")?;
+        action.execution = Some(reference);
+        // the compatibility argv: that of the last report's command, where it has any
+        if let Some(argv) = argv.filter(|argv| !argv.is_empty()) {
+            action.last.argv = Some(argv);
+        }
+        *settled += 1;
+    }
+    Ok(())
 }
 
 enum LiveActionStart {
@@ -963,41 +1015,6 @@ fn commit_normalized(
     Ok(end.into_action(start, cfg, category))
 }
 
-fn write_action_details(
-    end: &mut normalized::End,
-    observations: Vec<crate::execution::DetailRef>,
-    writer: &mut crate::execution::DetailWriter,
-) -> anyhow::Result<crate::execution::DetailRef> {
-    use crate::execution::ActionManifest;
-    use crate::execution::Record;
-
-    let mut reports = Vec::with_capacity(end.reports.len());
-    for (index, pending) in end.reports.iter_mut().enumerate() {
-        pending.report.index = u32::try_from(index)
-            .map_err(|_| anyhow::anyhow!("too many command reports in action {}", end.sid))?;
-        if let Some(text) = pending.stdout.take() {
-            pending.report.stdout.content = Some(writer.append_text(&text)?);
-        }
-        if let Some(text) = pending.stderr.take() {
-            pending.report.stderr.content = Some(writer.append_text(&text)?);
-        }
-        // Borrow the owned record for serialization; move it back so the
-        // selected compatibility argv can move out after this write, without
-        // copying command strings into a second in-memory representation.
-        let record = Record::Attempt(std::mem::take(&mut pending.report));
-        reports.push(writer.append(&record)?);
-        let Record::Attempt(report) = record else {
-            unreachable!()
-        };
-        pending.report = report;
-    }
-    writer.append(&Record::Action(ActionManifest {
-        span_id: end.sid,
-        reports,
-        observations,
-    }))
-}
-
 #[cfg(test)]
 async fn scan_input(
     invocation: buck2_event_log::utils::Invocation,
@@ -1014,14 +1031,18 @@ async fn scan_input_with_details(
     phases: bool,
     details: Option<&mut crate::execution::DetailWriter>,
 ) -> anyhow::Result<Scan> {
-    scan_input_with_details_cancellable(invocation, input, phases, details, None).await
+    let mut details = details.map(Details::here);
+    let scanned =
+        scan_input_with_details_cancellable(invocation, input, phases, details.as_mut(), None)
+            .await;
+    written_first(details, scanned)
 }
 
 async fn scan_input_with_details_cancellable(
     invocation: buck2_event_log::utils::Invocation,
     mut input: ScanInput,
     phases: bool,
-    mut details: Option<&mut crate::execution::DetailWriter>,
+    mut details: Option<&mut Details<'_>>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<Scan> {
     // A start time at the first of all times, or before it, is none: no command started
@@ -1105,8 +1126,9 @@ async fn scan_input_with_details_cancellable(
     let mut stage_start: FxHashMap<u64, (i64, StageStartKind)> = FxHashMap::default();
     let mut phase_start: FxHashMap<u64, PhaseStart> = FxHashMap::default();
     let mut tests = testrun::Collector::default();
-    let mut command_observations: FxHashMap<u64, Vec<crate::execution::DetailRef>> =
-        FxHashMap::default();
+    let mut command_observations: FxHashMap<u64, Vec<Observed>> = FxHashMap::default();
+    // how many of the actions have been given what the scan keeps of their written records
+    let mut settled = 0;
     let mut records: u64 = 0;
 
     'scan: while let Some(batch) = input.next_batch().await {
@@ -1180,12 +1202,13 @@ async fn scan_input_with_details_cancellable(
                         {
                             out.ambiguous_spans.insert(end.sid);
                         }
-                        let execution = details
-                            .as_deref_mut()
-                            .map(|writer| write_action_details(&mut end, observations, writer))
-                            .transpose()?;
-                        let mut action = commit_normalized(start, *end, &mut interners)?;
-                        action.execution = execution;
+                        // The store takes the reports, and gives the argv of the last one
+                        // back with the place of the action's records.
+                        if let Some(details) = details.as_deref_mut() {
+                            let reports = std::mem::take(&mut end.reports);
+                            details.action(end.sid, reports, observations)?;
+                        }
+                        let action = commit_normalized(start, *end, &mut interners)?;
                         out.actions.push(Box::new(action));
                     } else {
                         out.integrity.orphan_action_ends += 1;
@@ -1412,11 +1435,11 @@ async fn scan_input_with_details_cancellable(
                         Some(buck2_data::span_start_event::Data::ExecutorStage(st)) => {
                             let owner = enclosing_action(&parent, &act_start, &tests, sid);
                             // what a test's command ran is in the test's own row
-                            let writer = owner
+                            let details = owner
                                 .filter(|owner| act_start.contains_key(owner))
                                 .and(details.as_deref_mut());
                             let (kind, reference) =
-                                StageStartKind::executor_observed(st, sid, ts, writer)?;
+                                StageStartKind::executor_observed(st, sid, ts, details)?;
                             if let (Some(owner), Some(reference)) = (owner, reference) {
                                 command_observations
                                     .entry(owner)
@@ -1510,7 +1533,7 @@ async fn scan_input_with_details_cancellable(
                                 {
                                     out.ambiguous_spans.insert(sid);
                                 }
-                                let action = if let Some(writer) = details.as_deref_mut() {
+                                let action = if let Some(details) = details.as_deref_mut() {
                                     let start = match start {
                                         LiveActionStart::Raw(ts, start) => {
                                             normalized::project_start(sid, 0, ts, *start)
@@ -1518,14 +1541,12 @@ async fn scan_input_with_details_cancellable(
                                         LiveActionStart::Normalized(start) => *start,
                                     };
                                     let mut end = normalized::project_end(sid, dur, end);
-                                    let reference = write_action_details(
-                                        &mut end,
+                                    details.action(
+                                        sid,
+                                        std::mem::take(&mut end.reports),
                                         command_observations.remove(&sid).unwrap_or_default(),
-                                        writer,
                                     )?;
-                                    let mut action = commit_normalized(start, end, &mut interners)?;
-                                    action.execution = Some(reference);
-                                    action
+                                    commit_normalized(start, end, &mut interners)?
                                 } else {
                                     match start {
                                         LiveActionStart::Raw(start_ts, start) => project_action(
@@ -1823,9 +1844,25 @@ async fn scan_input_with_details_cancellable(
                 _ => {}
             }
         }
+        if let Some(details) = details.as_deref_mut() {
+            settle(&mut out.actions, &mut settled, details.written()?)?;
+        }
     }
 
     drop(input);
+    if let Some(details) = details {
+        settle(
+            &mut out.actions,
+            &mut settled,
+            details.written_to_the_end()?,
+        )?;
+        anyhow::ensure!(
+            settled == out.actions.len(),
+            "what {} of {} actions ran was written",
+            settled,
+            out.actions.len()
+        );
+    }
     if profile_origin.is_none()
         && let Some(first) = first_event_us
     {
@@ -2514,8 +2551,8 @@ impl StageStartKind {
         st: buck2_data::ExecutorStageStart,
         sid: u64,
         ts: i64,
-        writer: Option<&mut crate::execution::DetailWriter>,
-    ) -> anyhow::Result<(Self, Option<crate::execution::DetailRef>)> {
+        details: Option<&mut Details<'_>>,
+    ) -> anyhow::Result<(Self, Option<Observed>)> {
         use buck2_data::executor_stage_start::Stage;
         use buck2_data::local_stage::Stage as Local;
 
@@ -2560,8 +2597,8 @@ impl StageStartKind {
                 action_digest,
                 command,
             });
-            if let Some(writer) = writer {
-                reference = Some(writer.append(&record)?);
+            if let Some(details) = details {
+                reference = Some(details.observed(&record)?);
             }
             let crate::execution::Record::Command(observation) = record else {
                 unreachable!()
@@ -2840,17 +2877,7 @@ mod execution_tests {
         use buck2_data::local_stage::Stage as Local;
         use buck2_data::span_end_event::Data as End;
         use buck2_data::span_start_event::Data as Start;
-        let execute = || {
-            Start::ExecutorStage(buck2_data::ExecutorStageStart {
-                stage: Some(buck2_data::executor_stage_start::Stage::Local(
-                    buck2_data::LocalStage {
-                        stage: Some(Local::Execute(buck2_data::LocalExecute {
-                            command: Some(local()),
-                        })),
-                    },
-                )),
-            })
-        };
+        let execute = || runs_here(local());
         vec![
             start(0, 10, 0, Start::ActionExecution(Default::default())),
             start(5, 11, 10, execute()),
@@ -2944,13 +2971,19 @@ mod execution_tests {
     }
 
     fn fixture_log(dir: &std::path::Path, broken: bool) -> EventLogPathBuf {
+        log_of(dir, fixture(), broken)
+    }
+
+    /// A log of `items`. One that is `broken` has a frame that cannot be decoded before
+    /// its eighth.
+    fn log_of(dir: &std::path::Path, items: Vec<StreamValue>, broken: bool) -> EventLogPathBuf {
         let mut bytes = buck2_data::Invocation {
             trace_id: Some(crate::ingest::testlog::RUN_ID.to_owned()),
             start_time: Some(testlog::ts(0)),
             ..Default::default()
         }
         .encode_length_delimited_to_vec();
-        for (index, item) in fixture().into_iter().enumerate() {
+        for (index, item) in items.into_iter().enumerate() {
             if broken && index == 7 {
                 // A framed protobuf with an invalid tag; later records must
                 // not be reduced or written even when decoded speculatively.
@@ -2972,6 +3005,210 @@ mod execution_tests {
         let path = dir.join("input.pb");
         std::fs::write(&path, bytes).unwrap();
         crate::ingest::infer(&path).unwrap()
+    }
+
+    /// The start of a stage that runs `command` on this machine: the stage observes it.
+    fn runs_here(command: buck2_data::LocalCommand) -> buck2_data::span_start_event::Data {
+        use buck2_data::local_stage::Stage as Local;
+        buck2_data::span_start_event::Data::ExecutorStage(buck2_data::ExecutorStageStart {
+            stage: Some(buck2_data::executor_stage_start::Stage::Local(
+                buck2_data::LocalStage {
+                    stage: Some(Local::Execute(buck2_data::LocalExecute {
+                        command: Some(command),
+                    })),
+                },
+            )),
+        })
+    }
+
+    /// The report of a command: how it ended, what ran where the report says so, and what
+    /// it printed and printed as errors.
+    fn reported(
+        status: buck2_data::command_execution::Status,
+        command: Option<buck2_data::command_execution_kind::Command>,
+        stdout: &str,
+        stderr: &str,
+    ) -> buck2_data::CommandExecution {
+        buck2_data::CommandExecution {
+            status: Some(status),
+            details: Some(buck2_data::CommandExecutionDetails {
+                command_kind: command.map(|command| buck2_data::CommandExecutionKind {
+                    command: Some(command),
+                }),
+                cmd_stdout: stdout.to_owned(),
+                cmd_stderr: stderr.to_owned(),
+                signed_exit_code: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The end of an action that ran on this machine, with the reports of its commands.
+    fn ran_here(reports: Vec<buck2_data::CommandExecution>) -> buck2_data::span_end_event::Data {
+        let ended = buck2_data::ActionExecutionEnd {
+            commands: reports,
+            execution_kind: buck2_data::ActionExecutionKind::Local as i32,
+            ..Default::default()
+        };
+        buck2_data::span_end_event::Data::ActionExecution(Box::new(ended))
+    }
+
+    /// A log's records of `actions` actions, one after the other, of five kinds by their
+    /// place: one report with a command; two, the last with none; no report; one of a
+    /// command that ran elsewhere; one of a command with no argv. Every other action has
+    /// a command that a stage observed. The `nth` action has the span `1000 + 3 * nth`.
+    fn actions_of_five_kinds(actions: u64) -> Vec<StreamValue> {
+        use buck2_data::command_execution::Status;
+        use buck2_data::command_execution_kind::Command;
+        use buck2_data::span_end_event::Data as End;
+        use buck2_data::span_start_event::Data as Start;
+        let success = || Status::Success(Default::default());
+        let here = |command| Some(Command::LocalCommand(command));
+        let mut items = Vec::new();
+        for nth in 0..actions {
+            let span = 1000 + 3 * nth;
+            let at = 10 * nth as i64;
+            let begun = Start::ActionExecution(Default::default());
+            items.push(start(at, span, 0, begun));
+            if nth.is_multiple_of(2) {
+                items.push(start(at + 1, span + 1, span, runs_here(local())));
+                let ended = End::ExecutorStage(Default::default());
+                items.push(end(at + 2, span + 1, 1, ended));
+            }
+            let (out, err) = (format!("out {nth}\n"), format!("err {nth}\n"));
+            let reports = match nth % 5 {
+                0 => vec![reported(success(), here(local()), &out, "")],
+                1 => {
+                    let failed = Status::Failure(Default::default());
+                    let (out, err) = (format!("first {out}"), format!("first {err}"));
+                    let omitted = buck2_data::OmittedLocalCommand {
+                        action_digest: "local:148".to_owned(),
+                    };
+                    let again = Some(Command::OmittedLocalCommand(omitted));
+                    vec![
+                        reported(failed, here(local()), &out, &err),
+                        reported(success(), again, "", &format!("warning {nth}\n")),
+                    ]
+                }
+                2 => vec![],
+                3 => {
+                    let elsewhere = Command::RemoteCommand(buck2_data::RemoteCommand {
+                        action_digest: format!("remote:{nth}"),
+                        ..Default::default()
+                    });
+                    vec![reported(success(), Some(elsewhere), "", "")]
+                }
+                _ => {
+                    let no_argv = buck2_data::LocalCommand {
+                        argv: Vec::new(),
+                        action_digest: format!("local:{nth}"),
+                        ..Default::default()
+                    };
+                    vec![reported(success(), here(no_argv), "", &err)]
+                }
+            };
+            items.push(end(at + 5, span, 5, ran_here(reports)));
+        }
+        items.push(StreamValue::Result(Box::default()));
+        items
+    }
+
+    /// A log's records of `groups` groups of four actions that are open at once. The four
+    /// start. Then commands are observed for them in turn, none to three for each, so
+    /// that those of one action lie between those of the others. Then the four end, in
+    /// another order than they started in. With them, of each action in the order they
+    /// end: its span, and which of all the observed commands are its own, by their number.
+    fn actions_that_overlap(groups: u64) -> (Vec<StreamValue>, Vec<(u64, Vec<u64>)>) {
+        use buck2_data::command_execution::Status;
+        use buck2_data::command_execution_kind::Command;
+        use buck2_data::span_end_event::Data as End;
+        use buck2_data::span_start_event::Data as Start;
+        let tool = |what: String| buck2_data::LocalCommand {
+            argv: vec!["tool".to_owned(), what],
+            ..Default::default()
+        };
+        let mut items = Vec::new();
+        let mut ended = Vec::new();
+        let mut observed = 0;
+        for group in 0..groups {
+            let at = 100 * group as i64;
+            let span = |member: u64| 1_000_000 + 100 * group + 10 * member;
+            for member in 0..4 {
+                let action = Start::ActionExecution(Default::default());
+                items.push(start(at + member as i64, span(member), 0, action));
+            }
+            // the member `m` of the group has `(group + m) % 4` commands observed, one a turn
+            let mut own = [const { Vec::new() }; 4];
+            for turn in 0..3 {
+                for member in (0..4).filter(|member| (group + member) % 4 > turn) {
+                    observed += 1;
+                    own[member as usize].push(observed);
+                    let stage = span(member) + 1 + turn;
+                    let command = tool(format!("--observed={observed}"));
+                    items.push(start(at + 10, stage, span(member), runs_here(command)));
+                    let over = End::ExecutorStage(Default::default());
+                    items.push(end(at + 11, stage, 1, over));
+                }
+            }
+            for member in [2, 0, 3, 1] {
+                let ran = Command::LocalCommand(tool(format!("--action={}", span(member))));
+                let report = reported(Status::Success(Default::default()), Some(ran), "", "");
+                let after = at + 50 + member as i64;
+                items.push(end(after, span(member), 50, ran_here(vec![report])));
+                ended.push((span(member), std::mem::take(&mut own[member as usize])));
+            }
+        }
+        items.push(StreamValue::Result(Box::default()));
+        (items, ended)
+    }
+
+    /// What a scan keeps of each action once its records are written: its span, where its
+    /// manifest is, and its argv.
+    type Kept = Vec<(u64, Option<execution::DetailRef>, Option<Vec<String>>)>;
+
+    fn kept_of(scan: &Scan) -> Kept {
+        let actions = scan.actions.iter();
+        actions
+            .map(|action| (action.sid, action.execution, action.last.argv.clone()))
+            .collect()
+    }
+
+    /// Scans `log` with `workers` decoders into a store at `path`. Where `room` is given,
+    /// the store takes that many bytes of records and then fails.
+    fn scan_into_a_store(
+        runtime: &tokio::runtime::Runtime,
+        log: &EventLogPathBuf,
+        path: &std::path::Path,
+        workers: usize,
+        room: Option<u64>,
+    ) -> anyhow::Result<(Scan, execution::StoreInfo)> {
+        let mut writer = execution::DetailWriter::in_part(std::fs::File::create(path)?)?;
+        if let Some(room) = room {
+            writer.fail_writes_after(room);
+        }
+        let details = Some(&mut writer);
+        let scan = runtime.block_on(scan_with_workers_and_details(log, false, workers, details))?;
+        Ok((scan, writer.finish()?))
+    }
+
+    /// Holds a pool of one, two and four decoders, with a thread that writes the store, to
+    /// what the scan made of `log` that decoded it and wrote the store itself: the store
+    /// `alone.0`, and what the scan keeps of each action, `alone.1`.
+    fn assert_a_pool_gives(
+        runtime: &tokio::runtime::Runtime,
+        log: &EventLogPathBuf,
+        dir: &std::path::Path,
+        alone: (&[u8], &Kept),
+    ) {
+        for workers in [1, 2, 4] {
+            let at = dir.join("pooled");
+            let (scan, _) = scan_into_a_store(runtime, log, &at, workers, None).unwrap();
+            let store = std::fs::read(&at).unwrap();
+            assert!(store == alone.0, "{workers} decoders: the store differs");
+            let same = kept_of(&scan) == *alone.1;
+            assert!(same, "{workers} decoders: what the scan keeps differs");
+        }
     }
 
     #[test]
@@ -3060,29 +3297,213 @@ mod execution_tests {
     }
 
     #[test]
+    fn the_argv_of_an_actions_last_report_is_the_scans_whoever_writes_the_store() {
+        use buck2_data::command_execution::Status;
+        use buck2_data::command_execution_kind::Command;
+        use buck2_data::span_start_event::Data as Start;
+        let success = || Status::Success(Default::default());
+        // Three actions of one report each. The first report names the command that ran.
+        // The second is of a command that ran here, with no argv. The third is of a
+        // command that ran elsewhere: the scan has an argv of its own to stand for that.
+        let no_argv = buck2_data::LocalCommand {
+            argv: Vec::new(),
+            ..local()
+        };
+        let elsewhere = buck2_data::RemoteCommand {
+            action_digest: "remote:30".to_owned(),
+            ..Default::default()
+        };
+        let commands = [
+            Command::LocalCommand(local()),
+            Command::LocalCommand(no_argv),
+            Command::RemoteCommand(elsewhere),
+        ];
+        let mut items = Vec::new();
+        for (span, command) in [10, 20, 30].into_iter().zip(commands) {
+            let report = reported(success(), Some(command), "", "");
+            let at = 10 * span as i64;
+            let begun = Start::ActionExecution(Default::default());
+            items.push(start(at, span, 0, begun));
+            items.push(end(at + 5, span, 5, ran_here(vec![report])));
+        }
+        items.push(StreamValue::Result(Box::default()));
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = log_of(&dir, items, false);
+        let runtime = testlog::runtime();
+        let argv_of = |scan: &Scan| -> Vec<Option<Vec<String>>> {
+            let actions = scan.actions.iter();
+            actions.map(|action| action.last.argv.clone()).collect()
+        };
+        // With no store to write, the scan takes the argv from the report itself. An
+        // argv of nothing is no argv.
+        let alone = runtime.block_on(scan_with_workers(&log, false, 0)).unwrap();
+        let stands_for_it = vec!["<remote>".to_owned(), "remote:30".to_owned()];
+        let expected = [Some(local().argv), None, Some(stands_for_it)];
+        assert_eq!(argv_of(&alone), expected);
+        let written = alone
+            .actions
+            .iter()
+            .any(|action| action.execution.is_some());
+        assert!(!written, "there is no store");
+        // the store takes the report first, and gives the argv back
+        for workers in [0, 1, 4] {
+            let (scan, _) =
+                scan_into_a_store(&runtime, &log, &dir.join("argv"), workers, None).unwrap();
+            assert_eq!(argv_of(&scan), expected, "{workers} decoders");
+            let written = scan.actions.iter().all(|action| action.execution.is_some());
+            assert!(written, "{workers} decoders");
+        }
+    }
+
+    #[test]
+    fn a_log_of_many_batches_has_one_store_and_one_answer_whoever_writes_the_store() {
+        let (dir, _scratch) = crate::scratch_dir();
+        let actions = 6_000;
+        let items = actions_of_five_kinds(actions);
+        // Many times the records that a pool decodes at once, and more batches than can
+        // wait for the store: what the store is handed, and what comes back of it, is
+        // in nine batches or more.
+        let a_batch = crate::ingest::decode_pool::Config::default().decoded_records;
+        assert!(items.len() > 8 * a_batch, "{} records", items.len());
+        let log = log_of(&dir, items, false);
+        let runtime = testlog::runtime();
+        // the scan decodes the log itself, and writes the store itself
+        let at = dir.join("alone");
+        let (alone, info) = scan_into_a_store(&runtime, &log, &at, 0, None).unwrap();
+        let store = std::fs::read(&at).unwrap();
+        let kept = kept_of(&alone);
+        assert_eq!(kept.len() as u64, actions);
+        // a pool decodes it, and a thread writes the store
+        assert_a_pool_gives(&runtime, &log, &dir, (&store, &kept));
+
+        // each action has the records that the log has of it, and its argv
+        execution::stamp(&at, &alone.trace_id, "test-capture", &info).unwrap();
+        let reader =
+            execution::DetailReader::open(&at, &alone.trace_id, "test-capture", &info).unwrap();
+        for (nth, (span, reference, argv)) in kept.iter().enumerate() {
+            let nth = nth as u64;
+            assert_eq!(*span, 1000 + 3 * nth);
+            let reference = reference.expect("should have a manifest");
+            let loaded = reader.action(reference, *span).unwrap();
+            let statuses: Vec<&str> = loaded.attempts.iter().map(|a| &*a.status).collect();
+            let observed: Vec<u64> = loaded.observations.iter().map(|o| o.span_id).collect();
+            let (reports, ran): (&[&str], _) = match nth % 5 {
+                0 => (&["Success"], Some(local().argv)),
+                1 => (&["Failure", "Success"], None),
+                2 => (&[], None),
+                3 => (
+                    &["Success"],
+                    Some(vec!["<remote>".to_owned(), format!("remote:{nth}")]),
+                ),
+                _ => (&["Success"], None),
+            };
+            assert_eq!((&statuses[..], argv), (reports, &ran), "action {nth}");
+            let stage = if nth.is_multiple_of(2) {
+                vec![span + 1]
+            } else {
+                vec![]
+            };
+            assert_eq!(observed, stage, "action {nth}");
+            if let Some(printed) = loaded.attempts.first().and_then(|a| a.stdout.content) {
+                let printed = reader.preview(printed, 4096).unwrap().text;
+                let expected = if nth.is_multiple_of(5) {
+                    "out"
+                } else {
+                    "first out"
+                };
+                assert_eq!(printed, format!("{expected} {nth}\n"));
+            }
+        }
+
+        // A store that has room for a part of the records is what failed, however far
+        // the scan had read by then: a third of them, or all but the last byte.
+        let records = info.bytes - execution::HEADER_BYTES;
+        for room in [records / 3, records - 1] {
+            for workers in [0, 1, 4] {
+                let full = dir.join("full");
+                let refused = scan_into_a_store(&runtime, &log, &full, workers, Some(room))
+                    .err()
+                    .expect("a store that cannot be written should fail the scan");
+                let which = format!("{workers} decoders, room for {room} bytes");
+                let said = format!("{refused:#}");
+                assert_eq!(said, "injected execution store write failure", "{which}");
+            }
+        }
+    }
+
+    #[test]
+    fn commands_observed_for_actions_that_overlap_are_each_actions_own_in_the_store() {
+        let (dir, _scratch) = crate::scratch_dir();
+        let (items, expected) = actions_that_overlap(250);
+        // more than a pool decodes at once: some are observed in one batch for an action
+        // that ends in the next
+        let a_batch = crate::ingest::decode_pool::Config::default().decoded_records;
+        assert!(items.len() > 2 * a_batch, "{} records", items.len());
+        let log = log_of(&dir, items, false);
+        let runtime = testlog::runtime();
+        // the scan decodes the log itself, and writes the store itself
+        let at = dir.join("alone");
+        let (alone, info) = scan_into_a_store(&runtime, &log, &at, 0, None).unwrap();
+        let store = std::fs::read(&at).unwrap();
+        let kept = kept_of(&alone);
+        // a pool decodes it, and a thread writes the store
+        assert_a_pool_gives(&runtime, &log, &dir, (&store, &kept));
+
+        // The manifest of each action names the commands that were observed for it, in
+        // the order they were, and none that was observed for another.
+        execution::stamp(&at, &alone.trace_id, "test-capture", &info).unwrap();
+        let reader =
+            execution::DetailReader::open(&at, &alone.trace_id, "test-capture", &info).unwrap();
+        assert_eq!(kept.len(), expected.len());
+        let mut most = 0;
+        for ((span, reference, _), (ended, observed)) in kept.iter().zip(&expected) {
+            assert_eq!(span, ended, "the actions are in the order they ended in");
+            let reference = reference.expect("should have a manifest");
+            let loaded = reader.action(reference, *span).unwrap();
+            let seen: Vec<&str> = loaded
+                .observations
+                .iter()
+                .map(|observation| &*observation.command.argv[1])
+                .collect();
+            let named: Vec<String> = observed.iter().map(|n| format!("--observed={n}")).collect();
+            assert_eq!(seen, named, "action {span}");
+            most = most.max(seen.len());
+        }
+        assert_eq!(most, 3, "some have several");
+    }
+
+    #[test]
     fn execution_store_errors_are_fatal_and_input_error_preserves_only_the_prefix() {
         let (dir, _scratch) = crate::scratch_dir();
         let log = fixture_log(&dir, false);
         let runtime = testlog::runtime();
         let staged = crate::ingest::Staged::beside(dir.join("failed.bin"));
-        let mut writer =
-            execution::DetailWriter::in_part(std::fs::File::create(&staged.write_to).unwrap())
-                .unwrap();
-        writer.fail_writes_after(0);
-        let error = runtime
-            .block_on(scan_with_workers_and_details(
-                &log,
-                false,
-                0,
-                Some(&mut writer),
-            ))
-            .err()
-            .expect("store I/O must fail the conversion");
-        assert!(
-            error
-                .to_string()
-                .contains("injected execution store write failure")
-        );
+        let failing = || {
+            let mut writer =
+                execution::DetailWriter::in_part(std::fs::File::create(&staged.write_to).unwrap())
+                    .unwrap();
+            writer.fail_writes_after(0);
+            writer
+        };
+        // whether the scan writes the store itself or a thread of its own does
+        for workers in [0, 1, 4] {
+            let error = runtime
+                .block_on(scan_with_workers_and_details(
+                    &log,
+                    false,
+                    workers,
+                    Some(&mut failing()),
+                ))
+                .err()
+                .expect("store I/O must fail the conversion");
+            assert!(
+                error
+                    .to_string()
+                    .contains("injected execution store write failure"),
+                "{workers} workers: {error}"
+            );
+        }
+        let mut writer = failing();
         // Exercise output/attempt writes as well as the earlier start record.
         let mut projected = normalized::project_end(
             10,
@@ -3098,7 +3519,9 @@ mod execution_tests {
                 ..Default::default()
             }),
         );
-        assert!(write_action_details(&mut projected, Vec::new(), &mut writer).is_err());
+        let reports = std::mem::take(&mut projected.reports);
+        let written = Details::here(&mut writer).action(10, reports, Vec::new());
+        assert!(written.is_err());
 
         let log = fixture_log(&dir, true);
         let mut expected = None;

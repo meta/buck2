@@ -115,7 +115,7 @@ def _build_stdlib_impl(
             ),
         )
 
-    # We use pkgdir artifact testing (and currently for mockgen), but not for compilation/linking
+    # The aggregate directory is for testing. Consumers select individual packages via GoStdlib.
     actions.copied_dir(
         pkgdir,
         {path + ".a": pkg.archive_file for path, pkg in pkgs.items()} | {path + ".x": pkg.export_file for path, pkg in pkgs.items()},

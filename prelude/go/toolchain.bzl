@@ -21,6 +21,7 @@ GoDistrInfo = provider(
         "tool_compile": provider_field(RunInfo),
         "tool_cover": provider_field(RunInfo),
         "tool_cgo": provider_field(RunInfo),
+        "tool_export": provider_field(RunInfo),
         "tool_link": provider_field(RunInfo),
     },
 )
@@ -39,6 +40,7 @@ GoToolchainInfo = provider(
         "compiler_flags": provider_field(typing.Any, default = []),
         "pkg_analyzer": provider_field(RunInfo),
         "cover": provider_field(RunInfo),
+        "exporter": provider_field(RunInfo),
         "env_go_arch": provider_field(str),
         "env_go_os": provider_field(str),
         "env_go_arm": provider_field(str | None, default = None),

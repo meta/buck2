@@ -146,6 +146,7 @@ def _declare_stdlib_package_build(
 ) -> GoPkg:
     out_a = actions.declare_output(params.pkg_import_path + "_non-shared.a", has_content_based_path = True)
     out_x = actions.declare_output(params.pkg_import_path + "_non-shared.x", has_content_based_path = True)
+    out_i = actions.declare_output(params.pkg_import_path + ".i", has_content_based_path = True)
 
     out_a_shared = actions.declare_output(params.pkg_import_path + "_shared.a", has_content_based_path = True)
     out_x_shared = actions.declare_output(params.pkg_import_path + "_shared.x", has_content_based_path = True)
@@ -160,6 +161,7 @@ def _declare_stdlib_package_build(
             params = params,
             out_a = out_a.as_output(),
             out_x = out_x.as_output(),
+            out_i = out_i.as_output(),
             out_a_shared = out_a_shared.as_output(),
             out_x_shared = out_x_shared.as_output(),
         )
@@ -170,6 +172,7 @@ def _declare_stdlib_package_build(
         archive_file_shared = out_a_shared,
         export_file = out_x,
         export_file_shared = out_x_shared,
+        public_export_file = out_i,
         coverage_instrumented = params.coverage_enabled and params.coverage_mode != None,
         dynamic_value = go_pkg_value,
     )
@@ -184,12 +187,14 @@ def _build_stdlib_package_impl(
     params: BuildPackageParams,
     out_a: OutputArtifact,
     out_x: OutputArtifact,
+    out_i: OutputArtifact,
     out_a_shared: OutputArtifact,
     out_x_shared: OutputArtifact,
 ) -> list[Provider]:
     result = build_package(
         actions = actions,
         cgo_gen_dir = actions.declare_output("cgo_gen", dir = True, has_content_based_path = True).as_output(),
+        public_export = out_i,
         target_label = target_label,
         go_toolchain = go_toolchain,
         go_version = go_version_value.providers[GoVersion],
@@ -217,6 +222,7 @@ _build_stdlib_package = dynamic_actions(
         # Outputs
         "out_a": dynattrs.output(),
         "out_x": dynattrs.output(),
+        "out_i": dynattrs.output(),
         "out_a_shared": dynattrs.output(),
         "out_x_shared": dynattrs.output(),
     },

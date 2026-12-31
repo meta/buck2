@@ -64,6 +64,7 @@ def _system_go_toolchain_impl(ctx):
             gen_embedcfg = ctx.attrs.gen_embedcfg[RunInfo],
             compiler = RunInfo(cmd_script(ctx.actions, "compile", cmd_args(go, "tool", "compile"), script_language)),
             cover = RunInfo(cmd_script(ctx.actions, "cover", cmd_args(go, "tool", "cover"), script_language)),
+            exporter = RunInfo(cmd_script(ctx.actions, "export", cmd_args(go, "tool", "export"), script_language)),
             env_go_arch = go_arch,
             env_go_os = go_os,
             env_go_root = go_root,

@@ -58,6 +58,8 @@ GoPkg = record(
     # but we need to produce both to avoid running compilation twice.
     export_file = field(Artifact),
     export_file_shared = field(Artifact),
+    # Go 1.28 separates type information for tools from compiler export data.
+    public_export_file = field(Artifact),
     coverage_instrumented = field(bool),
     dynamic_value = field(DynamicValue),  # GoPkgDynamicValue inside
 )

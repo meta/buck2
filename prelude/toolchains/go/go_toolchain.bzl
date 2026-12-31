@@ -42,6 +42,7 @@ def _go_toolchain_impl(ctx):
             external_linker_flags = ctx.attrs.external_linker_flags,
             go_wrapper = ctx.attrs.go_wrapper[RunInfo],
             cover = go_distr.tool_cover,
+            exporter = go_distr.tool_export,
             go = go_distr.bin_go,
             env_go_arch = ctx.attrs.env_go_arch,
             env_go_os = ctx.attrs.env_go_os,
@@ -103,6 +104,7 @@ def _go_distr_impl(ctx):
             tool_compile = RunInfo(go_root.project(tool_prefix + "/compile" + suffix)),
             tool_cover = RunInfo(go_root.project(tool_prefix + "/cover" + suffix)),
             tool_cgo = RunInfo(go_root.project(tool_prefix + "/cgo" + suffix)),
+            tool_export = RunInfo(go_root.project(tool_prefix + "/export" + suffix)),
             tool_link = RunInfo(go_root.project(tool_prefix + "/link" + suffix)),
         ),
     ]

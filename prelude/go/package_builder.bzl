@@ -78,6 +78,7 @@ def declare_package_build(
 
     out_x = actions.declare_output(paths.basename(pkg_import_path) + "_non-shared.x", has_content_based_path = True)
     out_a = actions.declare_output(paths.basename(pkg_import_path) + "_non-shared.a", has_content_based_path = True)
+    out_i = actions.declare_output(paths.basename(pkg_import_path) + ".i", has_content_based_path = True)
 
     out_shared_x = actions.declare_output(paths.basename(pkg_import_path) + "_shared.x", has_content_based_path = True)
     out_shared_a = actions.declare_output(paths.basename(pkg_import_path) + "_shared.a", has_content_based_path = True)
@@ -113,6 +114,7 @@ def declare_package_build(
             go_list_value = go_list_value,
             cgo_gen_dir = cgo_gen_dir.as_output(),
             out_a = out_a.as_output(),
+            out_i = out_i.as_output(),
             out_shared_a = out_shared_a.as_output(),
             out_shared_x = out_shared_x.as_output(),
             out_x = out_x.as_output(),
@@ -125,11 +127,12 @@ def declare_package_build(
             archive_file_shared = out_shared_a,
             export_file = out_x,
             export_file_shared = out_shared_x,
+            public_export_file = out_i,
             coverage_instrumented = config.coverage_enabled and config.coverage_mode != None,
             dynamic_value = go_pkg_value,
         ),
         GoPkgDriverInfo(
-            build_out = out_x,
+            build_out = out_i,
             cgo_gen_dir = cgo_gen_dir,
             deps = get_inherited_driver_infos(deps),
             label = target_label,
@@ -156,6 +159,7 @@ def _build_package_action_impl(
     go_stdlib_value: ResolvedDynamicValue,
     cgo_gen_dir: OutputArtifact,
     out_a: OutputArtifact,
+    out_i: OutputArtifact,
     out_shared_a: OutputArtifact,
     out_shared_x: OutputArtifact,
     out_x: OutputArtifact,
@@ -174,6 +178,7 @@ def _build_package_action_impl(
     result = build_package(
         actions = actions,
         cgo_gen_dir = cgo_gen_dir,
+        public_export = out_i,
         target_label = target_label,
         go_toolchain = go_toolchain,
         go_version = go_version_value.providers[GoVersion],
@@ -225,6 +230,7 @@ _build_package_action = dynamic_actions(
         # Outputs
         "cgo_gen_dir": dynattrs.output(),
         "out_a": dynattrs.output(),
+        "out_i": dynattrs.output(),
         "out_shared_a": dynattrs.output(),
         "out_shared_x": dynattrs.output(),
         "out_x": dynattrs.output(),
@@ -309,6 +315,7 @@ _incomplete_pkgs_allow_list = set([
 def build_package(
     actions: AnalysisActions,
     cgo_gen_dir: OutputArtifact,
+    public_export: OutputArtifact,
     target_label: Label,
     go_toolchain: GoToolchainInfo,
     go_version: GoVersion,
@@ -391,7 +398,7 @@ def build_package(
     )
 
     def build_variant(shared: bool) -> (Artifact, Artifact):
-        build_variant_id = "shared" if shared else "non-shared"  # use  tomake artifacts and actions unique
+        build_variant_id = "shared" if shared else "non-shared"
 
         importcfg = make_compile_importcfg(
             actions = actions,
@@ -446,12 +453,56 @@ def build_package(
 
     shared_x, shared_a = build_variant(shared = True)
 
+    # Starting with Go 1.28, the compiler's .x format is private, so tools need public export data from cmd/export.
+    # Earlier versions can reuse the .x file.
+    if go_version.minor >= 28:
+        _public_export(actions, go_toolchain, go_version, params, go_files_to_compile, required_imports, public_export)
+    else:
+        actions.copy_file(public_export, non_shared_x)
+
     return BuildPackageResult(
         a_file = non_shared_a,
         x_file = non_shared_x,
         a_file_shared = shared_a,
         x_file_shared = shared_x,
         imports = required_imports,
+    )
+
+def _public_export(
+    actions: AnalysisActions,
+    go_toolchain: GoToolchainInfo,
+    go_version: GoVersion,
+    params: BuildPackageParams,
+    go_files: list[Artifact],
+    imports: set[str],
+    public_export: OutputArtifact,
+):
+    if len(go_files) == 0:
+        actions.write(public_export, "")
+        return
+
+    package_files = {path: params.deps[path].public_export_file for path in imports if path in params.deps}
+
+    # Match cmd/go's buildExportConfig. Buck paths are already relative to the execution root.
+    cfg = actions.write_json(
+        "export.cfg",
+        {
+            "GoFiles": go_files,
+            "GoVersion": "go1.{}".format(go_version.minor),
+            "ImportMap": {path: path for path in package_files} | (params.import_map or {}),
+            "ImportPath": params.pkg_import_path,
+            "Output": public_export,
+            "PackageFile": package_files,
+        },
+        with_inputs = True,
+        has_content_based_path = True,
+    )
+    actions.run(
+        [go_toolchain.exporter, cfg],
+        env = get_toolchain_env_vars(go_toolchain),
+        category = "go_export",
+        identifier = params.pkg_import_path,
+        allow_cache_upload = go_toolchain.allow_cache_upload,
     )
 
 # Keep in sync with https://github.com/golang/go/blob/go1.26.0/src/cmd/go/internal/test/test.go#L941

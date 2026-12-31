@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use super::Ready;
 use super::colors;
 use super::widgets;
+use crate::command_profile;
 use crate::command_profile::CommandProfile;
 use crate::command_profile::CriticalPathEntry;
 use crate::command_profile::ObservedInterval;
@@ -115,7 +116,39 @@ fn duration(us: i64) -> String {
     humanize::dur(us as f64)
 }
 
+/// A time told from the origin of the log, with its sign: a span that starts before the
+/// origin has a minus, and no plus before it.
+fn offset(us: i64) -> String {
+    humanize::offset(us)
+}
+
+/// What a command does as it starts, in the span that would be its wait for a command
+/// that must run alone: every command has that span, and most wait for none in it.
+const CHECKED_ONLY: &str = "check that no command that must run alone is running";
+
+/// Whether a span is [`CHECKED_ONLY`]: the log names no command that it waited for.
+fn checked_only(span: &ObservedInterval) -> bool {
+    let would_wait = span.kind == "ExclusiveCommandWait";
+    would_wait && !command_profile::is_own_work(&span.kind, span.label.as_deref())
+}
+
+/// What a span of the lifecycle is called, wherever the popup names it: the row of the
+/// chart, the pointer over the span, the list and the heading of what is selected. A span
+/// of the command's own work has the name of its bar on the timeline. The span in which a
+/// command would wait for one that must run alone is a wait only where the log names that
+/// command.
+fn span_label(span: &ObservedInterval) -> String {
+    if checked_only(span) {
+        return CHECKED_ONLY.to_owned();
+    }
+    label(&span.kind)
+}
+
 fn label(kind: &str) -> String {
+    // one span has one name: that of its bar, where the timeline has a bar for it
+    if let Some(bar) = command_profile::own_work_name(kind) {
+        return bar.to_owned();
+    }
     match kind {
         "Load" => "Module loading".to_owned(),
         "LoadPackage" => "Package loading".to_owned(),
@@ -128,21 +161,8 @@ fn label(kind: &str) -> String {
         "Waiting" => "Waiting / gap".to_owned(),
         "GenericEntry" => "Buck operation".to_owned(),
         "CommandCritical" => "Command critical section".to_owned(),
-        "FileWatcher" => "File watcher".to_owned(),
-        "DiceStateUpdate" => "DICE state update".to_owned(),
         "DiceCriticalSection" => "DICE critical section".to_owned(),
-        "DiceBlockConcurrentCommand" => "Concurrent-command wait".to_owned(),
         "DiceSynchronizeSection" => "DICE synchronization".to_owned(),
-        "DiceCleanup" => "DICE cleanup".to_owned(),
-        "ExclusiveCommandWait" => "Exclusive-command wait".to_owned(),
-        "ConnectToInstaller" => "Connect to installer".to_owned(),
-        "InstallEventInfo" => "Installer file-ready RPCs".to_owned(),
-        "CreateOutputSymlinks" => "Output symlinks".to_owned(),
-        "SetupLocalResources" => "Local resources set-up".to_owned(),
-        "ReleaseLocalResources" => "Local resources release".to_owned(),
-        "BxlExecution" => "BXL script".to_owned(),
-        "BxlEnsureArtifacts" => "BXL ensure artifacts".to_owned(),
-        "CqueryUniverseBuild" => "Query universe build".to_owned(),
         "AnalysisStage" => "Analysis stages".to_owned(),
         "AnalysisResolveQueries" => "Analysis queries".to_owned(),
         "ComputeCriticalPath" => "Compute critical path".to_owned(),
@@ -265,9 +285,21 @@ fn row(
     let height = ui.spacing().interact_size.y;
     let mut clicked = false;
     ui.horizontal(|ui| {
-        clicked = ui
-            .add_sized([170.0, height], egui::Button::selectable(selected, name))
-            .clicked();
+        // Every row's bars start at one place, under the ruler. A name is cut only in the
+        // one frame in which it is wider than every name before it.
+        let button = egui::Button::selectable(selected, name).truncate();
+        let named = ui.add_sized([names_width(ui), height], button);
+        if let Some(whole) = named.intrinsic_size() {
+            ui.data_mut(|data| {
+                let widest = data.get_temp_mut_or(egui::Id::new(WIDEST_NAME), NAMES_WIDTH);
+                *widest = widest.max(whole.x);
+            });
+            // the next frame has room for it
+            if whole.x > named.rect.width() {
+                ui.ctx().request_repaint();
+            }
+        }
+        clicked = named.clicked();
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), height),
             egui::Sense::hover(),
@@ -282,11 +314,34 @@ fn row(
     clicked
 }
 
+/// How wide the names of the rows of the chart are, at least.
+const NAMES_WIDTH: f32 = 170.0;
+
+/// Where the width of the names of this frame is kept, and the widest name that this
+/// frame has drawn so far.
+const NAMES_WIDTH_NOW: &str = "the width of the names of the command's chart";
+const WIDEST_NAME: &str = "the widest name of the command's chart";
+
+/// How wide the name of each row of the chart is: as wide as the widest name, so that no
+/// name is cut and every row's bars start at one place.
+fn names_width(ui: &egui::Ui) -> f32 {
+    ui.data(|data| data.get_temp(egui::Id::new(NAMES_WIDTH_NOW)))
+        .unwrap_or(NAMES_WIDTH)
+}
+
 fn chart(ui: &mut egui::Ui, profile: &CommandProfile, state: &mut State) {
     let end = extent(profile, state.actions);
+    // the names of this frame are as wide as the widest name of the last one
+    ui.data_mut(|data| {
+        let widest = data.remove_temp(egui::Id::new(WIDEST_NAME));
+        data.insert_temp(
+            egui::Id::new(NAMES_WIDTH_NOW),
+            widest.unwrap_or(NAMES_WIDTH),
+        );
+    });
     if has_positions(profile, state.actions) {
         ui.horizontal(|ui| {
-            ui.add_space(170.0 + ui.spacing().item_spacing.x);
+            ui.add_space(names_width(ui) + ui.spacing().item_spacing.x);
             let (rect, _) = ui.allocate_exact_size(
                 egui::vec2(
                     ui.available_width(),
@@ -427,13 +482,15 @@ fn chart(ui: &mut egui::Ui, profile: &CommandProfile, state: &mut State) {
         // Outer command wrappers are already represented by the recorded-window
         // row. Retain their raw evidence without duplicating almost-full-width
         // bars; concrete startup waits and installer activity remain visible.
-        let mut lifecycle = BTreeMap::<&str, Vec<(usize, &ObservedInterval)>>::new();
+        // a row has the spans of one kind that have one name
+        let mut lifecycle = BTreeMap::<(&str, bool), Vec<(usize, &ObservedInterval)>>::new();
         for (i, span) in profile.lifecycle.iter().enumerate() {
             if !matches!(
                 span.kind.as_str(),
                 "Command" | "CommandCritical" | "DiceCriticalSection"
             ) {
-                lifecycle.entry(&span.kind).or_default().push((i, span));
+                let row = (span.kind.as_str(), checked_only(span));
+                lifecycle.entry(row).or_default().push((i, span));
             }
         }
         enum Lane<'a> {
@@ -442,7 +499,7 @@ fn chart(ui: &mut egui::Ui, profile: &CommandProfile, state: &mut State) {
         }
         let mut lanes: Vec<_> = lifecycle
             .into_iter()
-            .map(|(kind, spans)| Lane::Lifecycle(kind, spans))
+            .map(|((kind, _), spans)| Lane::Lifecycle(kind, spans))
             .chain(
                 profile
                     .phases
@@ -470,7 +527,8 @@ fn chart(ui: &mut egui::Ui, profile: &CommandProfile, state: &mut State) {
                     let selected = spans
                         .iter()
                         .any(|(i, _)| state.selection == Selection::Lifecycle(*i));
-                    if row(ui, &label(kind), selected, |ui, rect| {
+                    let name = span_label(spans[0].1);
+                    if row(ui, &name, selected, |ui, rect| {
                         for &(i, span) in &spans {
                             let r = span_rect(
                                 rect,
@@ -496,9 +554,8 @@ fn chart(ui: &mut egui::Ui, profile: &CommandProfile, state: &mut State) {
                                 .interact(hit, ui.id().with(("lifecycle", i)), egui::Sense::click())
                                 .on_hover_ui(|ui| {
                                     ui.label(format!(
-                                        "{} · +{} · {}{}",
-                                        label(kind),
-                                        duration(span.start_offset_us),
+                                        "{name} · {} · {}{}",
+                                        offset(span.start_offset_us),
                                         duration(span.duration_us),
                                         if span.cancelled { " · canceled" } else { "" }
                                     ));
@@ -664,22 +721,29 @@ fn observed_table(ui: &mut egui::Ui, spans: &[ObservedInterval]) {
                 let span = &spans[i];
                 ui.horizontal(|ui| {
                     for (text, width) in [
-                        (format!("+{}", duration(span.start_offset_us)), 100.0),
+                        (offset(span.start_offset_us), 100.0),
                         (duration(span.duration_us), 100.0),
                         (
                             if span.cancelled {
-                                format!("{} · canceled", label(&span.kind))
+                                format!("{} · canceled", span_label(span))
                             } else {
-                                label(&span.kind)
+                                span_label(span)
                             },
                             180.0,
                         ),
                     ] {
                         ui.add_sized([width, height], egui::Label::new(text).truncate());
                     }
-                    let text = span.label.as_deref().unwrap_or("—");
-                    ui.add(egui::Label::new(text).truncate())
-                        .on_hover_text(text);
+                    // what the log says of it: for a file that an install sent, its name
+                    // and where it is
+                    let said = [span.label.as_deref(), span.path.as_deref()];
+                    let said: Vec<&str> = said.into_iter().flatten().collect();
+                    let text = match said.as_slice() {
+                        [] => "—".to_owned(),
+                        said => said.join(" "),
+                    };
+                    ui.add(egui::Label::new(&text).truncate())
+                        .on_hover_text(&text);
                 });
             }
         });
@@ -691,16 +755,12 @@ fn inspector(ui: &mut egui::Ui, profile: &CommandProfile, state: &State) {
             let Some(span) = profile.lifecycle.get(i) else {
                 return;
             };
-            ui.heading(label(&span.kind));
+            ui.heading(span_label(span));
             egui::Grid::new("lifecycle_facts")
                 .num_columns(2)
                 .striped(true)
                 .show(ui, |ui| {
-                    field(
-                        ui,
-                        "Start (from log origin)",
-                        format!("+{}", duration(span.start_offset_us)),
-                    );
+                    field(ui, "Start (from log origin)", offset(span.start_offset_us));
                     field(ui, "Observed elapsed", duration(span.duration_us));
                     field(
                         ui,
@@ -714,7 +774,13 @@ fn inspector(ui: &mut egui::Ui, profile: &CommandProfile, state: &State) {
                     if let Some(text) = &span.label {
                         field(ui, "Recorded detail", text);
                     }
+                    if let Some(path) = &span.path {
+                        field(ui, "File", path);
+                    }
                 });
+            if checked_only(span) {
+                ui.weak("Every command does this as it starts. The log names no command that this one waited for here.");
+            }
             if span.kind == "InstallEventInfo" {
                 ui.weak("This is an installer file-ready RPC, not total device installation time. Artifact production and installer activity may overlap.");
             }
@@ -943,7 +1009,7 @@ fn path_table(ui: &mut egui::Ui, profile: &CommandProfile, state: &mut State) {
                 let (i, entry) = rows[j];
                 let start = entry
                     .start_offset_us
-                    .map(|s| format!("+{}", duration(s)))
+                    .map(offset)
                     .unwrap_or_else(|| "unpositioned".into());
                 let cost = entry
                     .duration_us
@@ -1360,22 +1426,59 @@ mod tests {
 
     use super::*;
 
+    /// One span has one name: a span of the command's own work is called here what its bar
+    /// on the timeline is called.
     #[test]
-    fn the_spans_of_tests_of_bxl_and_of_queries_have_words_for_names() {
+    fn a_span_of_the_commands_own_work_has_the_name_of_its_bar() {
         for (kind, words) in [
-            ("SetupLocalResources", "Local resources set-up"),
-            ("ReleaseLocalResources", "Local resources release"),
-            ("BxlExecution", "BXL script"),
-            ("BxlEnsureArtifacts", "BXL ensure artifacts"),
-            ("CqueryUniverseBuild", "Query universe build"),
-            // as they were
-            ("FileWatcher", "File watcher"),
-            ("DiceBlockConcurrentCommand", "Concurrent-command wait"),
+            ("SetupLocalResources", "set up local resources for tests"),
+            ("ReleaseLocalResources", "release local resources"),
+            ("BxlExecution", "BXL: run the script"),
+            (
+                "BxlEnsureArtifacts",
+                "BXL: build and fetch what the script asked for",
+            ),
+            ("CqueryUniverseBuild", "build the query universe"),
+            ("FileWatcher", "file watcher sync"),
+            ("DiceBlockConcurrentCommand", "waited for another command"),
+            (
+                "DiceStateUpdate",
+                "apply file changes to buck2's build graph",
+            ),
+            ("DiceCleanup", "wait for the last command's work to stop"),
+            ("InstallEventInfo", "install: send"),
+            ("CreateOutputSymlinks", "create output links"),
         ] {
             assert_eq!(label(kind), words);
+            assert_eq!(command_profile::own_work_name(kind), Some(words));
         }
+        // a span that the timeline has no bar for has the words it had
+        assert_eq!(label("DiceCriticalSection"), "DICE critical section");
+        assert_eq!(label("Load"), "Module loading");
         // a kind with no words of its own keeps its name
         assert_eq!(label("Some_Kind"), "Some Kind");
+
+        // a span that starts before the origin of the log has one sign
+        assert_eq!(offset(5_000_000), "+5.0 s");
+        assert_eq!(offset(0), "+0µs");
+        assert_eq!(offset(-5_000_000), "-5.0 s");
+
+        // Every command checks that no command that must run alone is running. That is a
+        // wait for another command only where the log names the command that it waited for.
+        let gate = |command: Option<&str>| {
+            span_label(&ObservedInterval {
+                kind: "ExclusiveCommandWait".to_owned(),
+                label: command.map(str::to_owned),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            gate(Some("build")),
+            "waited for another command (exclusive)"
+        );
+        let checked = "check that no command that must run alone is running";
+        assert_eq!(gate(None), checked);
+        assert_eq!(gate(Some("")), checked);
     }
 
     #[test]

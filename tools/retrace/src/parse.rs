@@ -614,7 +614,7 @@ impl ChunkOut {
             CLASS_TEST
         } else if step {
             // whatever it is called: the name of a file that it sent says nothing of it
-            CLASS_OTHER
+            CLASS_COMMAND
         } else if hit {
             // A cache served it, whatever it builds: the one sign of that is the row's
             // `cache`, which the count of the cache hits goes by too.
@@ -1298,13 +1298,25 @@ fn trace_from_chunks(
     if min_ts == i64::MAX {
         min_ts = 0;
     }
+    // The clock of the timeline is the command's, from its start to its end, where the
+    // trace has one run that says when it started and no bar starts before that. The end
+    // is the run's, or that of the last bar where the run has none or a bar ends after it.
+    // Any other trace is on the clock of its bars: from the earliest bar to the end of the
+    // last. A time of a run that no bar could have is not a time of the command.
+    let (origin, end) = match runs.as_slice() {
+        [run] if run.start_us().is_some_and(|started| started <= min_ts) => {
+            let ended = run.end_ts.filter(|ended| *ended <= MAX_TIMESTAMP_US);
+            (run.ts, ended.map_or(max_end, |ended| ended.max(max_end)))
+        }
+        _ => (min_ts, max_end),
+    };
     let mut busy = 0i64;
     let mut n_failed = 0;
     let mut n_hits = 0;
     let mut class_count = [0usize; CLASS_NAMES.len()];
     let mut class_time = [0i64; CLASS_NAMES.len()];
     for a in &mut acts {
-        a.ts -= min_ts;
+        a.ts -= origin;
         busy = busy
             .checked_add(a.dur)
             .filter(|n| *n <= i64::MAX / 1000)
@@ -1411,8 +1423,9 @@ fn trace_from_chunks(
         acts,
         names,
         lanes,
-        span: max_end - min_ts,
-        t0_abs: min_ts,
+        at_once: layout.at_once,
+        span: end - origin,
+        t0_abs: origin,
         busy,
         n_failed,
         n_hits,
@@ -1680,7 +1693,8 @@ mod tests {
                 rows.push(invalid.clone());
                 let trace = parse_profile_rows(&rows, 4);
                 assert_eq!(trace.acts.len(), 1);
-                assert_eq!(trace.span, 10);
+                // the one run, from its start to its end
+                assert_eq!(trace.span, 100);
                 assert_eq!(trace.health.dropped, 0);
                 assert!(trace.runs[0].command_profile.is_none());
                 assert!(
@@ -1877,9 +1891,13 @@ mod tests {
         let tr = parse(&p).unwrap();
         assert_eq!(tr.acts.len(), 4);
         assert_eq!(tr.names.len(), 4);
-        // phase row (ts before the first recipe) must not move the origin
-        assert_eq!(tr.t0_abs, 1_000_100);
-        assert_eq!(tr.span, 900);
+        // The timeline is the command's: from the start of its run, 100 us before its first
+        // action, to the end of its run, 500 us after its last action ends.
+        assert_eq!(tr.t0_abs, 1_000_000);
+        assert_eq!(tr.span, 1_500);
+        assert_eq!(tr.origin(), crate::types::Origin::Command);
+        let actions = tr.acts.iter().filter(|act| act.flags & F_NOT_RECIPE == 0);
+        assert_eq!(actions.map(|act| act.ts).min(), Some(100));
         assert_eq!(tr.n_hits, 1);
         assert_eq!(tr.n_failed, 1);
         assert_eq!(tr.busy, 1_800); // all rows, phases included
@@ -2184,7 +2202,7 @@ mod tests {
             (actions.actions, actions.failed, actions.cache_hits),
             (1, 0, 0)
         );
-        assert_eq!((actions.lanes, actions.span_us), (1, 100));
+        assert_eq!((actions.at_once, actions.span_us), (1, 100));
     }
 
     #[test]
@@ -2221,8 +2239,10 @@ mod tests {
             (wait.flags, sent.flags),
             (F_NOT_RECIPE | F_STEP, F_NOT_RECIPE | F_STEP)
         );
-        // of the class of nothing else, whatever the name of the file that was sent
-        assert_eq!((wait.color, sent.color), (CLASS_OTHER, CLASS_OTHER));
+        // of the class of the command's own work, whatever the name of the file that was sent
+        assert_eq!((wait.color, sent.color), (CLASS_COMMAND, CLASS_COMMAND));
+        assert_eq!(CLASS_NAMES[CLASS_COMMAND as usize], "command");
+        assert_eq!(tr.class_count[CLASS_COMMAND as usize], 2);
         assert!(!wait.is_bookkeeping() && !of("a_test (test)").is_bookkeeping());
         assert!(of("a").is_bookkeeping() && !of("compile a").is_bookkeeping());
 
@@ -2241,7 +2261,7 @@ mod tests {
         // and they are not actions
         let actions = tr.selected_summary(None);
         assert_eq!(
-            (actions.actions, actions.lanes, actions.span_us),
+            (actions.actions, actions.at_once, actions.span_us),
             (1, 1, 100)
         );
 
@@ -2338,6 +2358,7 @@ mod tests {
             (CLASS_OTHER, "other"),
             (CLASS_CACHE, "cache"),
             (CLASS_TEST, "test"),
+            (CLASS_COMMAND, "command"),
         ] {
             assert_eq!(CLASS_NAMES[usize::from(kind)], name);
         }
@@ -2687,7 +2708,7 @@ mod tests {
         // a test and a step of the command are of their own classes, whatever their rows say
         let others = [
             ("test", "a_test (test: 2 cases)", CLASS_TEST),
-            ("command", "install: send libx.so", CLASS_OTHER),
+            ("command", "install: send libx.so", CLASS_COMMAND),
         ];
         let text = actions
             .iter()
@@ -2736,5 +2757,274 @@ mod tests {
             serde_json::json!(["iu_sem_wait_us"])
         );
         assert!(value["args"]["re"].get("iu_sem_wait_us").is_none());
+    }
+
+    /// What the footer of a run says of the tests of its command, of buck2's memory-pressure
+    /// scheduler and of the rows of the command's own work is an object each. Anything
+    /// else under one of those keys is ignored, and the run says nothing of it.
+    #[test]
+    fn a_footer_says_of_tests_holds_and_steps_only_what_is_an_object() {
+        use serde_json::json;
+        let read = |key: &str, said: serde_json::Value| {
+            let mut rows = profile_trace_rows();
+            rows[2]["args"][key] = said;
+            let mut trace = parse_profile_rows(&rows, 1);
+            let run = trace.runs.remove(0);
+            match key {
+                "tests" => run.tests,
+                "guard" => run.guard,
+                _ => run.steps,
+            }
+        };
+        for key in ["tests", "guard", "steps"] {
+            let footer = json!({"rows": 3, "left_out": 0});
+            assert_eq!(read(key, footer.clone()), Some(footer), "{key}");
+            assert_eq!(read(key, json!({})), Some(json!({})), "{key}");
+            for other in [
+                json!(5),
+                json!("three"),
+                json!([1, 2]),
+                json!(null),
+                json!(true),
+            ] {
+                assert_eq!(read(key, other.clone()), None, "{key}: {other}");
+            }
+        }
+    }
+
+    /// The count of the summary line is of the build: the most of the selected run's
+    /// actions that were there at one time. A test that keeps an action out of a lane puts
+    /// the actions in more lanes, and the count is what it is without the test.
+    #[test]
+    fn the_summary_counts_the_most_actions_at_one_time_whatever_lanes_they_are_in() {
+        use serde_json::json;
+        let bar = |run: &str, cat: &str, ts: i64, dur: i64| json!({"ph":"X","cat":cat,"name":format!("{cat} of {run}"),"ts":ts,"dur":dur,"args":{"run":run}});
+        let lanes_of_actions = |trace: &Trace| {
+            let actions = trace
+                .acts
+                .iter()
+                .filter(|act| act.flags & F_NOT_RECIPE == 0);
+            let mut lanes: Vec<u32> = actions.map(|act| act.lane).collect();
+            lanes.sort_unstable();
+            lanes.dedup();
+            lanes.len()
+        };
+        // two actions, one after the other, and a test at a time of the first
+        let build = [bar("a", "recipe", 0, 10), bar("a", "recipe", 20, 10)];
+        let alone = parse_profile_rows(&build, 1);
+        assert_eq!(
+            (
+                lanes_of_actions(&alone),
+                alone.selected_summary(None).at_once
+            ),
+            (1, 1)
+        );
+        let tested = [build[0].clone(), build[1].clone(), bar("a", "test", 5, 3)];
+        let tested = parse_profile_rows(&tested, 1);
+        assert_eq!(lanes_of_actions(&tested), 2);
+        assert_eq!(tested.selected_summary(None).at_once, 1);
+        assert_eq!(tested.selected_summary(Some("a")).at_once, 1);
+
+        // Two runs in one trace: three actions at one time, two of them of the first run
+        // and one of the second. A run that the trace does not have has none.
+        let two = [
+            bar("a", "recipe", 0, 10),
+            bar("a", "recipe", 5, 10),
+            bar("b", "recipe", 0, 10),
+            bar("b", "recipe", 20, 5),
+        ];
+        let two = parse_profile_rows(&two, 1);
+        let at_once = |run: Option<&str>| {
+            let summary = two.selected_summary(run);
+            (summary.actions, summary.at_once)
+        };
+        assert_eq!(at_once(None), (4, 3));
+        assert_eq!(at_once(Some("a")), (2, 2));
+        assert_eq!(at_once(Some("b")), (2, 1));
+        assert_eq!(at_once(Some("c")), (0, 0));
+    }
+
+    /// The timeline is the command, from its start to its end, where the trace says them:
+    /// zero on its clock is the start of the command. A trace that does not say when its one
+    /// command started is on the clock of its bars, which starts with the earliest of them.
+    /// So is one whose command has a bar before its start.
+    #[test]
+    fn the_clock_of_the_timeline_is_the_commands_where_the_trace_says_its_start() {
+        use serde_json::json;
+
+        use crate::types::Origin;
+        let start = |run: &str, ts: i64| json!({"ph":"M","cat":"run","name":"run_start","ts":ts,"args":{"run":run}});
+        let end = |run: &str, ts: i64| json!({"ph":"M","cat":"run","name":"run_end","ts":ts,"args":{"run":run,"exit":0}});
+        let bar = |run: &str, ts: i64, dur: i64| json!({"ph":"X","name":"action","ts":ts,"dur":dur,"args":{"run":run}});
+        // what the trace of `rows` has: the time of zero on its clock, how long its axis is,
+        // what the window tells the start of a row from, and where its bars start on the
+        // clock
+        let read = |rows: &[serde_json::Value]| {
+            let trace = parse_profile_rows(rows, 1);
+            let mut starts: Vec<i64> = trace.acts.iter().map(|act| act.ts).collect();
+            starts.sort_unstable();
+            (trace.t0_abs, trace.span, trace.origin(), starts)
+        };
+
+        // One run that says its start and its end: the command, from 100 to 200. Its bars
+        // are 10 and 60 into it, and the time before the first and after the last is blank.
+        let whole = [
+            start("a", 100),
+            bar("a", 110, 10),
+            bar("a", 160, 20),
+            end("a", 200),
+        ];
+        assert_eq!(read(&whole), (100, 100, Origin::Command, vec![10, 60]));
+        // the rows in any order of the file
+        let shuffled = [
+            bar("a", 160, 20),
+            end("a", 200),
+            bar("a", 110, 10),
+            start("a", 100),
+        ];
+        assert_eq!(read(&shuffled), read(&whole));
+        // a bar that starts as the command does
+        let at_once = [start("a", 100), bar("a", 100, 10), end("a", 200)];
+        assert_eq!(read(&at_once), (100, 100, Origin::Command, vec![0]));
+        // A start at the first of all times is none: a log with no start time in its
+        // header was once converted so. The trace is on the clock of its bars.
+        let first = [start("a", 0), bar("a", 10, 10), end("a", 100)];
+        assert_eq!(read(&first), (10, 10, Origin::FirstBar, vec![0]));
+
+        // No end of the run, as a log that is cut short has it: from the start of the
+        // command to the end of its last bar.
+        let torn = [start("a", 100), bar("a", 110, 10), bar("a", 160, 20)];
+        assert_eq!(read(&torn), (100, 80, Origin::Command, vec![10, 60]));
+        // a bar that is still there after the run's end is on the axis all the same
+        let outlasts = [
+            start("a", 100),
+            bar("a", 110, 10),
+            bar("a", 160, 70),
+            end("a", 200),
+        ];
+        assert_eq!(read(&outlasts), (100, 130, Origin::Command, vec![10, 60]));
+        // an end that is before the start, and so before every bar, lengthens nothing
+        let backwards = [
+            start("a", 100),
+            bar("a", 110, 10),
+            bar("a", 160, 20),
+            end("a", 50),
+        ];
+        assert_eq!(read(&backwards), (100, 80, Origin::Command, vec![10, 60]));
+        // and neither does an end at a time that no bar could have
+        let never = [
+            start("a", 100),
+            bar("a", 110, 10),
+            bar("a", 160, 20),
+            end("a", i64::MAX),
+        ];
+        assert_eq!(read(&never), (100, 80, Origin::Command, vec![10, 60]));
+        let latest = [
+            start("a", 100),
+            bar("a", 110, 10),
+            end("a", MAX_TIMESTAMP_US),
+        ];
+        assert_eq!(
+            read(&latest),
+            (100, MAX_TIMESTAMP_US - 100, Origin::Command, vec![10])
+        );
+
+        // From the earliest bar to the end of the last: a trace with no start of a run,
+        let no_start = [bar("a", 110, 10), bar("a", 160, 20), end("a", 200)];
+        assert_eq!(read(&no_start), (110, 70, Origin::FirstBar, vec![0, 50]));
+        // one with no run at all,
+        let no_run = [bar("a", 110, 10), bar("a", 160, 20)];
+        assert_eq!(read(&no_run), (110, 70, Origin::FirstBar, vec![0, 50]));
+        // one with several runs, of which a row is told from the start of its own,
+        let several = [
+            start("a", 100),
+            bar("a", 110, 10),
+            end("a", 200),
+            start("b", 300),
+            bar("b", 310, 10),
+            end("b", 400),
+        ];
+        assert_eq!(
+            read(&several),
+            (110, 210, Origin::SelectedRun, vec![0, 200])
+        );
+        // one with a bar before the start of its run,
+        let early = [
+            start("a", 100),
+            bar("a", 90, 10),
+            bar("a", 160, 20),
+            end("a", 200),
+        ];
+        assert_eq!(read(&early), (90, 90, Origin::Command, vec![0, 70]));
+        // and one whose run starts at a time that no bar could have: that is no start.
+        let before_time = [
+            start("a", -5),
+            bar("a", 110, 10),
+            bar("a", 160, 20),
+            end("a", 200),
+        ];
+        assert_eq!(read(&before_time), (110, 70, Origin::FirstBar, vec![0, 50]));
+        let lowest = [start("a", i64::MIN), bar("a", 110, 10), end("a", 200)];
+        assert_eq!(read(&lowest), (110, 10, Origin::FirstBar, vec![0]));
+
+        // What the start of a row is told from is the time that the words name: the start
+        // of the command where the run says one, and else the start of the first bar. A
+        // run with an end and no start does not say one, and neither does one that starts
+        // at the first of all times.
+        let told_from = |rows: &[serde_json::Value], run: Option<&str>| {
+            parse_profile_rows(rows, 1).run_origin_us(run)
+        };
+        assert_eq!(told_from(&whole, None), 100);
+        assert_eq!(told_from(&early, None), 100);
+        for (rows, first_bar) in [
+            (&no_start[..], 110),
+            (&no_run[..], 110),
+            (&first[..], 10),
+            (&before_time[..], 110),
+        ] {
+            assert_eq!(told_from(rows, None), first_bar);
+            assert_eq!(told_from(rows, Some("a")), first_bar);
+        }
+        assert_eq!(told_from(&several, Some("a")), 100);
+        assert_eq!(told_from(&several, Some("b")), 300);
+        // so the second bar of a run with an end and no start is told from the first
+        const S: i64 = 1_000_000;
+        let no_start = [
+            bar("a", 1_700_000_000 * S, 5 * S),
+            bar("a", 1_700_000_003 * S, 5 * S),
+            end("a", 1_700_000_010 * S),
+        ];
+        let trace = parse_profile_rows(&no_start, 1);
+        let from = trace.t0_abs - trace.run_origin_us(None);
+        let said: Vec<String> = trace
+            .acts
+            .iter()
+            .map(|act| crate::detail::bar_took(act.ts + from, act.dur, trace.origin()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "started with the first bar, took 5.0 s",
+                "started 3.0 s after the first bar, took 5.0 s"
+            ]
+        );
+
+        // the contract says what the start of a command is, and what is no start
+        for contract in crate::with_each_line_end(include_str!("../docs/contract.md")) {
+            let contract = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+            for said in [
+                "A log from before Buck2 wrote that time has none: its command then starts \
+                 with the first event of the log, the first thing that the log has, and \
+                 `run_start` has that time.",
+                "A `run_start` at the first of all times, or before it, is no start",
+                "the first bar where the trace does not say when its command started",
+            ] {
+                assert!(contract.contains(said), "docs/contract.md: {said}");
+            }
+        }
+
+        // a command with no bar has no timeline, and no clock of one
+        let bare = [start("a", 100), end("a", 200)];
+        assert_eq!(read(&bare), (0, 0, Origin::Command, vec![]));
     }
 }

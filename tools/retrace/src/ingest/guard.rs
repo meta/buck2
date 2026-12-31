@@ -11,14 +11,15 @@
 //! What buck2's memory-pressure scheduler did to the commands of a build.
 //!
 //! buck2 watches the memory pressure on the control group of all that it runs. Under
-//! pressure it holds back a command that is about to start, and it stops one that is
-//! running: it freezes the command, or it kills it and runs it again later. It records each
-//! such decision as an instant, `ResourceControlEvent`, and a reading of memory now and
-//! then. The instants name no span. A decision names the digest of the command it is about,
-//! and [`resolve`] finds the row of that command: an action's, or a test's.
+//! pressure it holds back a command that is about to start, and it freezes a command that
+//! is running, or kills it and runs it again later. It records each such decision as an
+//! instant, `ResourceControlEvent`, and a reading of memory now and then. The instants
+//! name no span. A decision names the digest of the command it is about, and [`resolve`]
+//! finds the row of that command: an action's, or a test's.
 //!
 //! Nothing is guessed. A decision that fits no row, or more than one, is counted and given
-//! to none. So is one with no counterpart: a stop with no start again, or the reverse.
+//! to none. So is one with no counterpart: a kill or a freeze with no start again, or the
+//! reverse.
 
 use buck2_data::ResourceControlEventKind;
 use fxhash::FxHashMap;
@@ -60,6 +61,9 @@ impl Decision {
 pub struct Event {
     /// The time the scheduler gives the event, not the time the log took it in.
     pub ts: i64,
+    /// Whether [`Self::ts`] is the event's own time. Where the event gives none, it is
+    /// when the log took the event in, which is later than the decision.
+    pub own_time: bool,
     pub decision: Decision,
     /// The digest of the command the decision is about. Empty where the event names none.
     pub digest: String,
@@ -75,7 +79,7 @@ pub struct Event {
     pub suspended: u64,
 }
 
-/// The tag of an event of a daemon whose scheduler may not stop a command.
+/// The tag of an event of a daemon whose scheduler may not kill or freeze a command.
 pub const SWITCHED_OFF: &str = "suspension:disabled";
 
 /// What the log of a command says of the scheduler.
@@ -97,7 +101,7 @@ pub struct Guard {
     /// How many events of this command there are. Each has a reading of memory, and
     /// [`Self::peak_memory`] is the highest of them.
     pub events: u64,
-    /// Whether an event of this command says that the scheduler may not stop a command:
+    /// Whether an event of this command says that the scheduler may not kill or freeze one:
     /// the daemon's scheduler is switched off, and still records what it reads.
     pub switched_off: bool,
 }
@@ -144,6 +148,7 @@ impl Guard {
                 .time_event_generated
                 .as_ref()
                 .map_or(logged, super::scan::ts_us),
+            own_time: event.time_event_generated.is_some(),
             decision,
             digest: event.action_digest.unwrap_or_default(),
             memory: event.action_cgroup_memory_current,
@@ -169,7 +174,7 @@ pub enum Held {
     /// The scheduler did not let it start.
     DelayedStart,
     /// The scheduler killed it, and started it again later.
-    Stopped,
+    Killed,
     /// The scheduler froze it, and let it run on later.
     Frozen,
 }
@@ -179,7 +184,7 @@ impl Held {
     pub fn name(self) -> &'static str {
         match self {
             Self::DelayedStart => "delayed_start",
-            Self::Stopped => "stopped",
+            Self::Killed => "killed",
             Self::Frozen => "frozen",
         }
     }
@@ -200,8 +205,8 @@ pub struct Decided {
     pub event: u32,
     /// Whether the decision is one end of a hold. One that is not has no counterpart.
     pub in_a_hold: bool,
-    /// For a kill: the run that it stopped, from its start to its end, where the row has
-    /// that run. The run may end after the kill: a command takes time to stop. It starts
+    /// For a kill: the run that it ended, from its start to its end, where the row has
+    /// that run. The run may end after the kill: a command takes time to die. It starts
     /// after the kill where the command was killed before it ran.
     pub run: Option<(i64, i64)>,
 }
@@ -213,7 +218,7 @@ pub struct RowGuard {
     pub decisions: Vec<Decided>,
     /// The holds, in time order.
     pub holds: Vec<Hold>,
-    /// The runs of the command that were stopped and discarded: the start and the end of
+    /// The runs of the command that were killed and discarded: the start and the end of
     /// each.
     pub discarded: Vec<(i64, i64)>,
     /// How long the command was held: the holds, less any time two of them share.
@@ -232,8 +237,9 @@ pub struct RowGuard {
 }
 
 impl RowGuard {
-    /// How many of the decisions have no counterpart: a stop with no start again before the
-    /// row ends, a start again with no stop, or a start while the command was stopped.
+    /// How many of the decisions have no counterpart: a kill or a freeze with no start
+    /// again before the row ends, a start again with neither before it, or a start while
+    /// the command was killed or frozen.
     pub fn unpaired(&self) -> u64 {
         self.decisions.iter().filter(|d| !d.in_a_hold).count() as u64
     }
@@ -299,10 +305,7 @@ fn length(joined: &[(i64, i64)]) -> i64 {
 /// Whether a stage is of the command's attempt on another machine, which the scheduler
 /// does not act on.
 fn is_remote(stage: &StageRec) -> bool {
-    matches!(
-        stage.name,
-        "Re.Queue" | "Re.Execute" | "Re.WorkerDownload" | "Re.WorkerUpload"
-    )
+    crate::activity::is_remote_state(stage.name)
 }
 
 /// How much of `of` lies in `within`. Both are as [`union`] gives them, so one pass over
@@ -327,10 +330,10 @@ fn shared(of: &[(i64, i64)], within: &[(i64, i64)]) -> i64 {
 /// A delayed start at `t` is a hold from the end of the last stage of the row that ended by
 /// `t`, or from the row's start, to `t`: the scheduler records when it let the command go,
 /// not when it took hold of it. A kill and the retry after it are the two ends of a hold,
-/// and so are a freeze and the unfreeze after it. The run that a kill stopped is the run
+/// and so are a freeze and the unfreeze after it. The run that a kill ended is the run
 /// that the kill falls in, or that ended within a second before it. A command that is
 /// killed before it runs may still start a run: the runs that start between such a kill
-/// and its retry are the ones that the kill stopped.
+/// and its retry are the ones that the kill ended.
 ///
 /// The work is that of sorting the decisions and the stages, however many a row has.
 pub fn holds(
@@ -364,9 +367,9 @@ pub fn holds(
     let mut next_run = 0;
 
     let mut row = RowGuard::default();
-    // The stop that no start again has followed yet: its place among the row's decisions,
-    // and the run that it stopped.
-    let mut stopped: Option<(usize, Option<(i64, i64)>)> = None;
+    // The kill or the freeze that no start again has followed yet: its place among the
+    // row's decisions, and the run that a kill ended.
+    let mut waiting: Option<(usize, Option<(i64, i64)>)> = None;
     for &event in &events {
         let at = decisions[event as usize].ts;
         let decision = decisions[event as usize].decision;
@@ -376,7 +379,7 @@ pub fn holds(
             run: None,
         };
         let waits_for =
-            stopped.map(|(place, _)| decisions[row.decisions[place].event as usize].decision);
+            waiting.map(|(place, _)| decisions[row.decisions[place].event as usize].decision);
         match (decision, waits_for) {
             (Decision::DelayedStart, None) => {
                 let before = ends.partition_point(|end| *end <= at);
@@ -388,7 +391,7 @@ pub fn holds(
                     end: at,
                 });
             }
-            // an earlier stop that this one follows has no start again
+            // an earlier kill or freeze that this one follows has no start again
             (Decision::Kill, _) => {
                 while runs.get(next_run).is_some_and(|run| run.0 <= at) {
                     started.push(runs[next_run]);
@@ -401,30 +404,32 @@ pub fn holds(
                     started.pop();
                 }
                 decided.run = started.last().copied();
-                stopped = Some((row.decisions.len(), decided.run));
+                waiting = Some((row.decisions.len(), decided.run));
             }
-            (Decision::Freeze, _) => stopped = Some((row.decisions.len(), None)),
+            (Decision::Freeze, _) => waiting = Some((row.decisions.len(), None)),
             (Decision::Retry, Some(Decision::Kill))
             | (Decision::Unfreeze, Some(Decision::Freeze)) => {
-                let (place, run) = stopped.take().expect("should have the stop it waits for");
-                let stop = decisions[row.decisions[place].event as usize].ts;
+                let (place, run) = waiting.take().expect("should have what it follows");
+                let since = decisions[row.decisions[place].event as usize].ts;
                 row.decisions[place].in_a_hold = true;
                 decided.in_a_hold = true;
                 row.holds.push(Hold {
                     held: if decision == Decision::Retry {
-                        Held::Stopped
+                        Held::Killed
                     } else {
                         Held::Frozen
                     },
-                    start: stop,
+                    start: since,
                     end: at,
                 });
                 // the run is discarded now that the command is run again
                 match run {
                     Some(run) => row.discarded.push(run),
-                    None if decision == Decision::Retry => {
-                        // killed before it ran: what it still started to run did not count
-                        let from = runs.partition_point(|run| run.0 <= stop);
+                    // Killed before it ran: what it still started to run did not count. A
+                    // start again with no time of its own has the log's, which is later:
+                    // the run that counted may have started by then, so none is discarded.
+                    None if decision == Decision::Retry && decisions[event as usize].own_time => {
+                        let from = runs.partition_point(|run| run.0 <= since);
                         let to = runs.partition_point(|run| run.0 < at);
                         row.decisions[place].run = runs[from..to].first().copied();
                         row.discarded.extend(&runs[from..to]);
@@ -432,7 +437,7 @@ pub fn holds(
                     None => {}
                 }
             }
-            // a start with no stop before it, or the start that follows the other stop
+            // a start with nothing before it to follow, or one that follows the other kind
             (Decision::DelayedStart | Decision::Retry | Decision::Unfreeze, _) => {}
         }
         row.decisions.push(decided);
@@ -561,13 +566,13 @@ mod tests {
         }
     }
 
-    /// What the scheduler did to a command whose row lasts from 0 to 100 s and has `stages`,
-    /// each with its start and its end, where it decided `decided` about it.
-    fn row(stages: &[(&'static str, i64, i64)], decided: &[(Decision, i64)]) -> RowGuard {
-        let decisions: Vec<Event> = decided
+    /// The decisions `decided`, each with its time, which is its own.
+    fn events(decided: &[(Decision, i64)]) -> Vec<Event> {
+        decided
             .iter()
             .map(|&(decision, ts)| Event {
                 ts,
+                own_time: true,
                 decision,
                 digest: String::new(),
                 memory: None,
@@ -577,13 +582,23 @@ mod tests {
                 running: 0,
                 suspended: 0,
             })
-            .collect();
+            .collect()
+    }
+
+    /// What the scheduler did to a command whose row lasts from 0 to 100 s and has `stages`,
+    /// each with its start and its end, where its decisions about it are `decisions`.
+    fn held(stages: &[(&'static str, i64, i64)], decisions: &[Event]) -> RowGuard {
         let stages: Vec<StageRec> = stages
             .iter()
             .map(|&(name, from, to)| stage(name, from, to))
             .collect();
         let events: Vec<u32> = (0..decisions.len() as u32).collect();
-        holds(&decisions, &events, 0, 100 * S, &stages)
+        holds(decisions, &events, 0, 100 * S, &stages)
+    }
+
+    /// As [`held`], where it decided `decided` about the command.
+    fn row(stages: &[(&'static str, i64, i64)], decided: &[(Decision, i64)]) -> RowGuard {
+        held(stages, &events(decided))
     }
 
     fn hold(held: Held, start: i64, end: i64) -> Hold {
@@ -658,6 +673,7 @@ mod tests {
             let expected = Event {
                 // the event's own time, not the time that the log took it in
                 ts: 7 * S,
+                own_time: true,
                 decision,
                 digest: "abc:1".to_owned(),
                 memory: Some(30),
@@ -682,6 +698,7 @@ mod tests {
         guard.event(RUN, 999, timeless);
         let kept = guard.decisions.last().expect("should keep a decision");
         assert_eq!((kept.ts, kept.digest.as_str()), (999, ""));
+        assert!(!kept.own_time);
     }
 
     #[test]
@@ -720,7 +737,8 @@ mod tests {
         assert_eq!((guard.peak_memory, guard.peak_cache), (Some(50), 44));
     }
 
-    /// A daemon whose scheduler may not stop a command still records what it reads, and
+    /// A daemon whose scheduler may not kill or freeze a command still records what it
+    /// reads, and
     /// tags each event. The events of another command do not say it of this one.
     #[test]
     fn the_events_of_a_scheduler_that_is_switched_off_say_so() {
@@ -757,7 +775,7 @@ mod tests {
         assert_eq!(held.decisions, [decided]);
         assert_eq!(held.unpaired(), 0);
         assert!(held.was(Held::DelayedStart));
-        assert!(!held.was(Held::Stopped) && !held.was(Held::Frozen));
+        assert!(!held.was(Held::Killed) && !held.was(Held::Frozen));
 
         // A stage that ends as the command is let go is the stage before it. One that is
         // still open then is not, and neither is one whose end is not known.
@@ -772,6 +790,7 @@ mod tests {
         });
         let decision = Event {
             ts: 11 * S,
+            own_time: true,
             decision: Decision::DelayedStart,
             digest: String::new(),
             memory: None,
@@ -799,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn a_kill_and_the_retry_after_it_are_a_hold_and_the_run_that_was_stopped_is_discarded() {
+    fn a_kill_and_the_retry_after_it_are_a_hold_and_the_run_that_was_killed_is_discarded() {
         let stages = [
             ("Local.Execute", 42 * S, 50 * S),
             ("Local.Execute", 70 * S, 88 * S),
@@ -807,7 +826,7 @@ mod tests {
         // the decisions are taken in the order of their times, whatever their order in the log
         let decided = [(Decision::Retry, 70 * S), (Decision::Kill, 50 * S - S / 5)];
         let held = row(&stages, &decided);
-        assert_eq!(held.holds, [hold(Held::Stopped, 50 * S - S / 5, 70 * S)]);
+        assert_eq!(held.holds, [hold(Held::Killed, 50 * S - S / 5, 70 * S)]);
         assert_eq!(held.discarded, [(42 * S, 50 * S)]);
         assert_eq!((held.held_us, held.discarded_us), (20 * S + S / 5, 8 * S));
         // The last fifth of a second of the run is in the hold too. No time is taken out of
@@ -824,10 +843,10 @@ mod tests {
             run: None,
         };
         assert_eq!(held.decisions, [kill, retry]);
-        assert!(held.was(Held::Stopped));
+        assert!(held.was(Held::Killed));
         assert_eq!(held.frozen_us(), 0);
 
-        // The run that a kill stopped is the one that it falls in, or that ended within a
+        // The run that a kill ended is the one that it falls in, or that ended within a
         // second before it, or else one that starts after it and before the retry. A run on
         // a worker of this machine counts; a remote one does not.
         for (name, kill_at, discarded) in [
@@ -842,7 +861,7 @@ mod tests {
             let stages = [(name, 42 * S, 50 * S)];
             let decided = [(Decision::Kill, kill_at), (Decision::Retry, 70 * S)];
             let held = row(&stages, &decided);
-            assert_eq!(held.holds, [hold(Held::Stopped, kill_at, 70 * S)]);
+            assert_eq!(held.holds, [hold(Held::Killed, kill_at, 70 * S)]);
             assert_eq!(
                 held.discarded,
                 Vec::from_iter(discarded),
@@ -883,7 +902,7 @@ mod tests {
         ];
         let decided = [(Decision::Kill, kill), (Decision::Retry, retry)];
         let held = row(&stages, &decided);
-        assert_eq!(held.holds, [hold(Held::Stopped, kill, retry)]);
+        assert_eq!(held.holds, [hold(Held::Killed, kill, retry)]);
         assert_eq!(held.held_us, retry - kill);
         let moment = (10 * S + 725_000, 10 * S + 766_356);
         assert_eq!(held.discarded, [moment]);
@@ -905,10 +924,32 @@ mod tests {
         // a freeze has no run to discard
         let decided = [(Decision::Freeze, 10 * S), (Decision::Unfreeze, 40 * S)];
         assert_eq!(row(&stages, &decided).discarded, []);
-        // a stop and a start again at one instant, a moment before a run: none lies between
+        // a kill and a start again at one instant, a moment before a run: none lies between
         let decided = [(Decision::Kill, 18 * S - 1), (Decision::Retry, 18 * S - 1)];
         let held = row(&[("Local.Execute", 18 * S, 30 * S)], &decided);
         assert_eq!((held.holds.len(), held.discarded.len()), (1, 0));
+    }
+
+    /// The log takes an event in a moment after the scheduler decided. A start again that
+    /// has no time of its own has that later time, by which the run that counted may have
+    /// started: it ends the hold, and no run is taken for one that did not count.
+    #[test]
+    fn a_start_again_with_no_time_of_its_own_discards_no_run() {
+        let stages = [("Local.Execute", 40 * S, 50 * S)];
+        let late = 40 * S + 200_000;
+        let decided = [(Decision::Kill, 10 * S), (Decision::Retry, late)];
+        // were the time the event's own, the run would have started while the command
+        // was killed
+        assert_eq!(row(&stages, &decided).discarded, [(40 * S, 50 * S)]);
+
+        let mut logged = events(&decided);
+        logged[1].own_time = false;
+        let row = held(&stages, &logged);
+        assert_eq!(row.holds, [hold(Held::Killed, 10 * S, late)]);
+        assert_eq!(in_holds(&row), [true, true]);
+        assert_eq!(row.discarded, []);
+        assert_eq!(row.decisions[0].run, None);
+        assert_eq!((row.held_us, row.discarded_us), (late - 10 * S, 0));
     }
 
     /// buck2 can race an action's attempt on another machine against its attempt on this
@@ -968,20 +1009,7 @@ mod tests {
             decided.push((Decision::Kill, from + 8_000));
             decided.push((Decision::Retry, from + 9_000));
         }
-        let decisions: Vec<Event> = decided
-            .iter()
-            .map(|&(decision, ts)| Event {
-                ts,
-                decision,
-                digest: String::new(),
-                memory: None,
-                memory_peak: None,
-                all_memory: 0,
-                pressure: 0,
-                running: 0,
-                suspended: 0,
-            })
-            .collect();
+        let decisions = events(&decided);
         let stages: Vec<StageRec> = stages
             .iter()
             .map(|&(name, from, to)| stage(name, from, to))
@@ -1027,7 +1055,7 @@ mod tests {
         let held = row(&stages, &decided);
         let expected = [
             hold(Held::Frozen, 10 * S, 22 * S),
-            hold(Held::Stopped, 30 * S, 40 * S),
+            hold(Held::Killed, 30 * S, 40 * S),
         ];
         assert_eq!(held.holds, expected);
         assert_eq!((held.held_us, held.frozen_us()), (22 * S, 12 * S));
@@ -1038,32 +1066,33 @@ mod tests {
     #[test]
     fn a_decision_with_no_counterpart_makes_no_hold() {
         let stages = [("Local.Execute", 42 * S, 50 * S)];
-        // a stop with no start again: the hold is not taken to last to the end of the row
-        for stop in [Decision::Kill, Decision::Freeze] {
-            let held = row(&stages, &[(stop, 50 * S)]);
-            assert_eq!((held.holds.len(), held.held_us), (0, 0), "{stop:?}");
+        // A kill or a freeze with no start again: the hold is not taken to last to the end
+        // of the row.
+        for first in [Decision::Kill, Decision::Freeze] {
+            let held = row(&stages, &[(first, 50 * S)]);
+            assert_eq!((held.holds.len(), held.held_us), (0, 0), "{first:?}");
             assert_eq!((held.discarded.len(), held.discarded_us), (0, 0));
             assert_eq!(in_holds(&held), [false]);
             assert_eq!(held.unpaired(), 1);
-            // the run that a kill stopped is still said
-            let run = (stop == Decision::Kill).then_some((42 * S, 50 * S));
+            // the run that a kill ended is still said
+            let run = (first == Decision::Kill).then_some((42 * S, 50 * S));
             assert_eq!(held.decisions[0].run, run);
         }
-        // a start again with no stop
+        // a start again with no kill and no freeze before it
         for start in [Decision::Retry, Decision::Unfreeze] {
             let held = row(&stages, &[(start, 60 * S)]);
             assert_eq!((held.holds.len(), held.unpaired()), (0, 1), "{start:?}");
         }
-        // a start again of the other kind is not the counterpart of a stop
-        for (stop, start) in [
+        // a start again of the other kind is no counterpart
+        for (first, start) in [
             (Decision::Kill, Decision::Unfreeze),
             (Decision::Freeze, Decision::Retry),
         ] {
-            let held = row(&stages, &[(stop, 50 * S), (start, 60 * S)]);
-            assert_eq!((held.holds.len(), held.unpaired()), (0, 2), "{stop:?}");
+            let held = row(&stages, &[(first, 50 * S), (start, 60 * S)]);
+            assert_eq!((held.holds.len(), held.unpaired()), (0, 2), "{first:?}");
             assert_eq!(held.discarded, []);
         }
-        // a start while the command is stopped is out of order, and the stop still has its
+        // a start while the command is killed is out of order, and the kill still has its
         // counterpart after it
         let decided = [
             (Decision::Kill, 50 * S),
@@ -1072,9 +1101,9 @@ mod tests {
             (Decision::Retry, 60 * S),
         ];
         let held = row(&stages, &decided);
-        assert_eq!(held.holds, [hold(Held::Stopped, 50 * S, 60 * S)]);
+        assert_eq!(held.holds, [hold(Held::Killed, 50 * S, 60 * S)]);
         assert_eq!(in_holds(&held), [true, false, false, true]);
-        // of two stops, the later one has the start again
+        // of two kills, the later one has the start again
         let decided = [
             (Decision::Kill, 45 * S),
             (Decision::Freeze, 46 * S),
@@ -1082,7 +1111,7 @@ mod tests {
             (Decision::Retry, 60 * S),
         ];
         let held = row(&stages, &decided);
-        assert_eq!(held.holds, [hold(Held::Stopped, 50 * S, 60 * S)]);
+        assert_eq!(held.holds, [hold(Held::Killed, 50 * S, 60 * S)]);
         assert_eq!(in_holds(&held), [false, false, true, true]);
         assert_eq!(held.unpaired(), 2);
         assert_eq!(held.discarded, [(42 * S, 50 * S)]);
@@ -1107,7 +1136,7 @@ mod tests {
         let stages = [("Local.Execute", 80 * S, 130 * S)];
         let decided = [(Decision::Kill, 90 * S), (Decision::Retry, 120 * S)];
         let held = row(&stages, &decided);
-        assert_eq!(held.holds, [hold(Held::Stopped, 90 * S, 120 * S)]);
+        assert_eq!(held.holds, [hold(Held::Killed, 90 * S, 120 * S)]);
         assert_eq!((held.held_us, held.discarded_us), (10 * S, 20 * S));
         assert_eq!(held.held_elsewhere_us, 10 * S);
     }

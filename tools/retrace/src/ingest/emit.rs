@@ -32,6 +32,7 @@ use fxhash::FxHashSet;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::activity::MAX_ACTIVITY_SPANS;
 use crate::graph::UnwrittenRows;
 use crate::ingest::guard;
 use crate::ingest::guard::RowGuard;
@@ -124,7 +125,8 @@ fn stage_us(stages: &[StageRec], names: &[&str]) -> Option<i64> {
 /// versioned array distinguishes a new capture with no closed observations
 /// from an older conversion that did not export activity at all.
 /// `rejected`, when present, counts invalid/unrepresentable StageRec entries,
-/// not open spans: only recorded normal or cancellation ends reach this list.
+/// and those after the first [`MAX_ACTIVITY_SPANS`], which the list does not have. It
+/// does not count open spans: only recorded normal or cancellation ends reach this list.
 fn action_activity(stages: &[StageRec], start: i64) -> Value {
     let mut spans = Vec::with_capacity(stages.len());
     let mut rejected = 0usize;
@@ -147,6 +149,12 @@ fn action_activity(stages: &[StageRec], start: i64) -> Value {
         }
     }
     spans.sort_unstable_by_key(|&(name, offset, dur, cancelled)| (offset, name, dur, cancelled));
+    // A reader takes this many spans of a row and counts the rest as rejected. A row keeps
+    // no more, so that no command makes a row too large to be read back.
+    if spans.len() > MAX_ACTIVITY_SPANS {
+        rejected += spans.len() - MAX_ACTIVITY_SPANS;
+        spans.truncate(MAX_ACTIVITY_SPANS);
+    }
     let mut activity = serde_json::Map::new();
     activity.insert("version".to_owned(), json!(1));
     activity.insert("spans".to_owned(), json!(spans));
@@ -2126,6 +2134,11 @@ fn action_event(
         "download_us",
         stage_us(stages, &["Re.Download"]).unwrap_or(0),
     );
+    insert_nonzero(
+        &mut st,
+        "local_queue_us",
+        local_queue_us(stages, a.ts, a.dur, None).unwrap_or(0),
+    );
     if a.dur > 0 {
         let covered = merged
             .iter()
@@ -2191,7 +2204,7 @@ fn test_event(
     lane: usize,
 ) -> serde_json::Map<String, Value> {
     let category = [match t.what {
-        What::Listing => "test_listing",
+        What::Listing => crate::types::TEST_LISTING_CATEGORY,
         What::Run => "test_run",
     }
     .to_owned()];
@@ -2262,6 +2275,45 @@ fn test_event(
     obj
 }
 
+/// Whether a stage is a wait for a slot on the build machine that the command then got: in
+/// the local executor's queue, or for a local resource. A wait that was cancelled led to
+/// nothing.
+fn is_local_wait(stage: &StageRec) -> bool {
+    !stage.cancelled && matches!(stage.name, "Local.Queued" | "Local.AcquireLocalResource")
+}
+
+/// How long the command of a row that starts at `start` and lasts `dur` did nothing but
+/// wait for a slot on the build machine. `None` for a row with no such wait.
+///
+/// It is what the waits add to the time that the row's other stages cover, and its holds:
+/// `held` is what buck2's memory-pressure scheduler did to the command. So no stretch is
+/// counted twice. What a hold covers of a wait is the hold's time. And where an attempt of
+/// the command on another machine was in a recorded state while this one waited, the
+/// command was doing that.
+fn local_queue_us(
+    stages: &[StageRec],
+    start: i64,
+    dur: i64,
+    held: Option<&RowGuard>,
+) -> Option<i64> {
+    if !stages.iter().any(is_local_wait) {
+        return None;
+    }
+    let holds = held.map_or(&[][..], |held| &held.holds);
+    let covered = |with_the_waits: bool| {
+        let mut spans: Vec<(i64, i64)> = stages
+            .iter()
+            .filter(|stage| with_the_waits || !is_local_wait(stage))
+            .filter_map(|stage| clipped_stage(stage, start, dur))
+            .chain(holds.iter().map(|hold| (hold.start, hold.end)))
+            .collect();
+        spans.sort_unstable();
+        let covered = merge_intervals(&spans).into_iter();
+        covered.fold(0i64, |sum, (from, to)| sum.saturating_add(to - from))
+    };
+    Some(covered(true) - covered(false))
+}
+
 /// Whether a stage is the test's own command running, here or on a remote worker.
 fn test_ran(stage: &StageRec) -> bool {
     matches!(
@@ -2293,9 +2345,13 @@ fn most_at_once(intervals: &[(i64, i64)]) -> usize {
 /// A test process ran for as long as its own command executed, as the executor's stages
 /// under its span record it: `ran_start_us`, `ran_end_us`, `at_once` and `process_us` are
 /// of those times. A process's span is longer: it starts with the wait for a slot and for
-/// the inputs. A command that was stopped and started again executed twice, and counts
+/// the inputs. A command that was killed and run again executed twice, and counts
 /// both times.
-fn tests_summary(tests: &Tests) -> Option<Value> {
+///
+/// `local_queue_us` is how long the processes waited for a slot on the build machine,
+/// together, as the stage of that name in each of their rows has it: `held` is what
+/// buck2's memory-pressure scheduler did to each test, by its place among the tests.
+fn tests_summary(tests: &Tests, held: &FxHashMap<usize, RowGuard>) -> Option<Value> {
     if tests.rows.is_empty() && tests.unattributed == 0 && tests.whole == 0 && tests.torn == 0 {
         return None;
     }
@@ -2363,6 +2419,16 @@ fn tests_summary(tests: &Tests) -> Option<Value> {
             .fold(0i64, i64::saturating_add);
         put("process_us", json!(process_us));
     }
+    let waited = tests
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.what == What::Run)
+        .filter_map(|(place, t)| local_queue_us(&t.stages, t.rec.ts, t.rec.dur, held.get(&place)))
+        .fold(0i64, i64::saturating_add);
+    if waited != 0 {
+        put("local_queue_us", json!(waited));
+    }
     if let Some(session) = &tests.session {
         put("session", json!(session));
     }
@@ -2375,11 +2441,19 @@ fn tests_summary(tests: &Tests) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+/// The most decisions about one command that its row keeps one by one, and the most holds,
+/// and the most discarded runs: the first of each. The row counts the rest, so that a
+/// command that is killed and run again without end makes no row too large to be read
+/// back.
+const GUARD_KEPT: usize = 1_000;
+
 /// Says in the row of a command what buck2's memory-pressure scheduler did to it: `held`.
 /// The row starts at `ts`, lasts `dur` and has `stages`.
 ///
 /// `args.guard` has the holds, the runs that were discarded and the decisions, each by its
-/// offset from the row's start. `args.stages` gains `memory_hold_us` and `discarded_run_us`,
+/// offset from the row's start: the first [`GUARD_KEPT`] of each, and in `more` how many
+/// more there are and how long they lasted. Every total is of them all.
+/// `args.stages` gains `memory_hold_us` and `discarded_run_us`,
 /// and its residual `daemon_us` is then what neither a stage nor a hold covers. No stretch
 /// is counted by two of the stages: what a discarded run or a remote stage covers of a hold
 /// is the run's or the remote stage's, and the time for which a command was frozen inside
@@ -2399,6 +2473,7 @@ fn say_held(
     let decisions: Vec<Value> = held
         .decisions
         .iter()
+        .take(GUARD_KEPT)
         .map(|decided| {
             let event = &all.decisions[decided.event as usize];
             let mut said = serde_json::Map::new();
@@ -2429,11 +2504,13 @@ fn say_held(
     let holds: Vec<Value> = held
         .holds
         .iter()
+        .take(GUARD_KEPT)
         .map(|hold| json!([hold.held.name(), offset(hold.start), hold.end - hold.start]))
         .collect();
     let discarded: Vec<Value> = held
         .discarded
         .iter()
+        .take(GUARD_KEPT)
         .map(|(start, end)| json!([offset(*start), end - start]))
         .collect();
     let mut guard = serde_json::Map::new();
@@ -2443,6 +2520,32 @@ fn say_held(
         guard.insert("discarded".to_owned(), Value::Array(discarded));
     }
     guard.insert("events".to_owned(), Value::Array(decisions));
+    // what the row does not keep one by one: how many, how long, and from when
+    let more_holds = held.holds.iter().skip(GUARD_KEPT);
+    let more_holds: Vec<(i64, i64)> = more_holds.map(|hold| (hold.start, hold.end)).collect();
+    let more_discarded = held.discarded.get(GUARD_KEPT..).unwrap_or_default();
+    let more_events = held.decisions.len().saturating_sub(GUARD_KEPT);
+    let lasted = |of: &[(i64, i64)]| {
+        of.iter()
+            .fold(0i64, |sum, (start, end)| sum.saturating_add(end - start))
+    };
+    let mut more = serde_json::Map::new();
+    if more_events != 0 {
+        more.insert("events".to_owned(), json!(more_events));
+    }
+    for (key, of) in [("holds", &*more_holds), ("discarded", more_discarded)] {
+        if !of.is_empty() {
+            more.insert(key.to_owned(), json!(of.len()));
+            more.insert(format!("{key}_us"), json!(lasted(of)));
+        }
+    }
+    let starts = more_holds.iter().chain(more_discarded);
+    if let Some(from) = starts.map(|(start, _)| offset(*start)).min() {
+        more.insert("from_us".to_owned(), json!(from));
+    }
+    if !more.is_empty() {
+        guard.insert("more".to_owned(), Value::Object(more));
+    }
     guard.insert("held_us".to_owned(), json!(held.held_us));
     guard.insert("discarded_us".to_owned(), json!(held.discarded_us));
     if held.unpaired() != 0 {
@@ -2506,6 +2609,11 @@ fn say_held(
     if hold_us > 0 {
         st.insert("memory_hold_us".to_owned(), json!(hold_us));
     }
+    // and what a hold covers of the wait for a local slot is the hold's
+    match local_queue_us(stages, ts, dur, Some(held)) {
+        Some(waited) if waited > 0 => st.insert("local_queue_us".to_owned(), json!(waited)),
+        _ => st.remove("local_queue_us"),
+    };
     if !held.discarded.is_empty() {
         st.insert("discarded_run_us".to_owned(), json!(held.discarded_us));
     }
@@ -2561,7 +2669,7 @@ fn guard_summary(all: &guard::Guard, held: &guard::Resolved) -> Option<Value> {
         }
     }
     put("delayed_start", json!(rows(guard::Held::DelayedStart)));
-    put("stopped", json!(rows(guard::Held::Stopped)));
+    put("killed", json!(rows(guard::Held::Killed)));
     put("frozen", json!(rows(guard::Held::Frozen)));
     put("actions", json!(with_a_hold(&held.actions)));
     put("tests", json!(with_a_hold(&held.tests)));
@@ -2582,25 +2690,6 @@ fn guard_summary(all: &guard::Guard, held: &guard::Resolved) -> Option<Value> {
 /// The most steps of a command that its trace has rows for.
 const MAX_STEP_ROWS: usize = 2_000;
 
-/// The spans of a command that the timeline draws as steps of the command itself, by the
-/// kind that the command profile keeps each as, each with what its row is called. The
-/// spans that only enclose others are not among them, and neither are the phases.
-const STEP_KINDS: [(&str, &str); 10] = [
-    ("DiceBlockConcurrentCommand", "waited for another command"),
-    (
-        "ExclusiveCommandWait",
-        "waited for another command (exclusive)",
-    ),
-    ("FileWatcher", "file watcher sync"),
-    ("ConnectToInstaller", "install: connect to the installer"),
-    ("InstallEventInfo", "install: send"),
-    ("CreateOutputSymlinks", "create output links"),
-    ("SetupLocalResources", "set up local resources for tests"),
-    ("ReleaseLocalResources", "release local resources"),
-    ("BxlEnsureArtifacts", "BXL: ensure artifacts"),
-    ("CqueryUniverseBuild", "build the query universe"),
-];
-
 /// A step of the command itself that has a row: a span that the command profile kept.
 struct Step {
     ts: i64,
@@ -2612,24 +2701,23 @@ struct Step {
 }
 
 /// The steps of the command that have a row, in the order of their starts, and how many
-/// more have none. A step is a span of one of [`STEP_KINDS`] that lasted a millisecond or
-/// more. A trace has rows for [`MAX_STEP_ROWS`] at most: of more, the longest have them, so
+/// more have none. A step is a span of one of the kinds of
+/// [`crate::command_profile::OWN_WORK`] that lasted a millisecond or more. A trace has rows for [`MAX_STEP_ROWS`] at most: of more, the longest have them, so
 /// that the timeline is right about where the command's time went.
 ///
 /// Every command takes the daemon's gate, which is an `ExclusiveCommandWait` span. It is a
 /// wait for another command, and a step, only where the log names that command.
 fn command_steps(profile: &crate::command_profile::CommandProfile) -> (Vec<Step>, usize) {
     use std::cmp::Reverse;
-    let waited_for_none = |span: &crate::command_profile::ObservedInterval| {
-        span.kind == "ExclusiveCommandWait" && span.label.as_deref().is_none_or(str::is_empty)
-    };
+
+    use crate::command_profile::is_own_work;
     let mut drawn: Vec<_> = profile
         .lifecycle
         .iter()
-        .filter(|span| span.duration_us >= 1_000 && !waited_for_none(span))
+        .filter(|span| span.duration_us >= 1_000 && is_own_work(&span.kind, span.label.as_deref()))
         .filter_map(|span| {
-            let (_, called) = STEP_KINDS.iter().find(|(kind, _)| *kind == span.kind)?;
-            Some((span, *called, profile.absolute_us(span.start_offset_us)?))
+            let called = crate::command_profile::own_work_name(&span.kind)?;
+            Some((span, called, profile.absolute_us(span.start_offset_us)?))
         })
         .collect();
     let left_out = drawn.len().saturating_sub(MAX_STEP_ROWS);
@@ -2655,18 +2743,17 @@ fn command_steps(profile: &crate::command_profile::CommandProfile) -> (Vec<Step>
             ("ExclusiveCommandWait", Some(command)) => put("command_name", command),
             ("ConnectToInstaller", Some(at)) => put("installer", at),
             ("SetupLocalResources", Some(target)) => put("target", target),
-            // the profile keeps the name of what was sent and its path as one text
-            ("InstallEventInfo", Some(sent)) => {
-                let (artifact, path) = sent.split_once(' ').unwrap_or((sent, ""));
-                if !artifact.is_empty() {
-                    name = format!("{called} {artifact}");
-                    put("artifact", artifact);
-                }
-                if !path.is_empty() {
-                    put("path", path);
-                }
+            // of the script, the log has the name of its function
+            ("BxlExecution", Some(function)) => put("function", function),
+            ("InstallEventInfo", Some(artifact)) => {
+                name = format!("{called} {artifact}");
+                put("artifact", artifact);
             }
             _ => {}
+        }
+        // where the file is that an install sent, whether or not the log names the file
+        if let Some(path) = span.path.as_deref().filter(|path| !path.is_empty()) {
+            put("path", path);
         }
         if span.cancelled {
             facts.insert("cancelled".to_owned(), json!(true));
@@ -3516,9 +3603,9 @@ fn emit_with_options(
             display_name(test.rec.short(), *n)
         })
         .collect();
-    let tests = tests_summary(&scan.tests);
     // what the scheduler did to each row, worked out while the scan still has every row
     let held = guard::resolve(&scan.guard, &scan.actions, &scan.stages, &scan.tests.rows);
+    let tests = tests_summary(&scan.tests, &held.tests);
     let guard_summary = guard_summary(&scan.guard, &held);
     link_reported_path(
         &mut scan.command_profile,
@@ -5288,6 +5375,131 @@ mod test_row_tests {
         }
     }
 
+    /// The header of a log from before buck2 wrote the start time of a command there has
+    /// none. The command of such a log starts with the first thing that its log has, and
+    /// not at the first of all times: its bars are where they are for a log that says the
+    /// start, and the timeline is the command.
+    #[test]
+    fn the_command_of_a_log_with_no_start_time_in_its_header_starts_with_its_first_event() {
+        use crate::types::Origin;
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::test_command_log(&dir, BUILT);
+        // The first event of this log is something that buck2 printed, 40 us after the time
+        // in the header and 60 us before the event that starts the span of the command. It
+        // is no part of the profile of a command.
+        testlog::rewrite(&log, |records| {
+            use buck2_cli_proto::command_progress::Progress;
+            use buck2_data::instant_event::Data as Instant;
+            let mut printed = records[0].clone();
+            let Some(Progress::Event(event)) = &mut printed.progress else {
+                panic!("the first record of the log is an event");
+            };
+            let message = buck2_data::ConsoleMessage {
+                message: "printed".to_owned(),
+            };
+            event.timestamp = Some(testlog::ts(40));
+            event.data = Some(buck2_data::buck_event::Data::Instant(
+                buck2_data::InstantEvent {
+                    data: Some(Instant::ConsoleMessage(message)),
+                },
+            ));
+            (event.span_id, event.parent_id) = (0, 0);
+            records.insert(0, printed);
+        });
+        let says = emitted_of(&log);
+        testlog::drop_start_time(&log);
+        let silent = emitted_of(&log);
+        // when the command starts, what a row is told from, and the axis of the timeline
+        let clock = |emitted: &Emitted| {
+            let starts = emitted.rows.iter().filter(|row| row["name"] == "run_start");
+            let starts: Vec<i64> = starts.filter_map(|row| row["ts"].as_i64()).collect();
+            let read = &emitted.read;
+            (starts, read.origin(), read.t0_abs, read.span)
+        };
+        // the header's time, and the time of the first event of the log, 40 us after it
+        assert_eq!(clock(&says), (vec![T0], Origin::Command, T0, 100 * S));
+        assert_eq!(
+            clock(&silent),
+            (vec![T0 + 40], Origin::Command, T0 + 40, 100 * S - 40)
+        );
+        // every bar is at the time that it is at for the log that says its start
+        let bars = |emitted: &Emitted| -> Vec<(String, i64, i64)> {
+            let read = &emitted.read;
+            let bars = read.acts.iter().map(|act| {
+                let name = read.names[act.name as usize].clone();
+                (name, read.t0_abs + act.ts, act.dur)
+            });
+            let mut bars: Vec<_> = bars.collect();
+            bars.sort();
+            bars
+        };
+        assert!(!bars(&says).is_empty());
+        assert_eq!(bars(&silent), bars(&says));
+        // and the tests ran when they ran
+        let tests = |emitted: &Emitted| {
+            let end = emitted.rows.iter().find(|row| row["name"] == "run_end");
+            let tests = &end.expect("the run ends")["args"]["tests"];
+            (tests["ran_start_us"].clone(), tests["ran_end_us"].clone())
+        };
+        assert_eq!(tests(&silent), tests(&says));
+        assert!(tests(&says).0.is_i64(), "{:?}", tests(&says));
+        // the profile of the command counts from the instant that the command starts at
+        let profile_from = |emitted: &Emitted| {
+            let profile = emitted
+                .rows
+                .iter()
+                .find(|row| row["name"] == "command_profile");
+            profile.expect("the profile of the command")["args"]["profile"]["origin_us"].clone()
+        };
+        assert_eq!(profile_from(&says), T0);
+        assert_eq!(profile_from(&silent), T0 + 40);
+        let notes = |emitted: &Emitted| {
+            let profile = emitted
+                .rows
+                .iter()
+                .find(|row| row["name"] == "command_profile");
+            profile.expect("the profile of the command")["args"]["profile"]["notes"].to_string()
+        };
+        assert!(notes(&silent).contains("Invocation start is absent"));
+        assert!(!notes(&says).contains("Invocation start is absent"));
+
+        // A header that says its command started at the first of all times says no more
+        // than one that says nothing: the trace and the profile are those of the latter.
+        testlog::set_start_time(&log, Some(::prost_types::Timestamp::default()));
+        let at_zero = emitted_of(&log);
+        assert_eq!(clock(&at_zero), clock(&silent));
+        assert_eq!(bars(&at_zero), bars(&says));
+        assert_eq!(profile_from(&at_zero), T0 + 40);
+        assert_eq!(notes(&at_zero), notes(&silent));
+
+        // The first record of a log can be the start of an action, 20 us after the time
+        // that the header had: the command of a log with no start time starts there.
+        testlog::set_start_time(&log, None);
+        testlog::rewrite(&log, |records| {
+            use buck2_cli_proto::command_progress::Progress;
+            use buck2_data::buck_event::Data;
+            use buck2_data::span_start_event::Data as Start;
+            let starts_an_action = |record: &buck2_cli_proto::CommandProgress| {
+                let Some(Progress::Event(event)) = &record.progress else {
+                    return false;
+                };
+                matches!(&event.data, Some(Data::SpanStart(start))
+                    if matches!(start.data, Some(Start::ActionExecution(_))))
+            };
+            let action = records.iter().position(starts_an_action);
+            let mut first = records[action.expect("the log has an action")].clone();
+            let Some(Progress::Event(event)) = &mut first.progress else {
+                panic!("the start of an action is an event");
+            };
+            // an action of its own, which the log does not see end
+            (event.timestamp, event.span_id) = (Some(testlog::ts(20)), 9_999);
+            records.insert(0, first);
+        });
+        let action_first = emitted_of(&log);
+        assert_eq!(clock(&action_first).0, [T0 + 20]);
+        assert_eq!(profile_from(&action_first), T0 + 20);
+    }
+
     /// [`emitted_of`] the log of the test command `case`.
     fn emitted_tests(case: TestCommand) -> Emitted {
         let (dir, _scratch) = crate::scratch_dir();
@@ -5402,7 +5614,7 @@ mod test_row_tests {
             ("sig", json!(0)),
             ("failed", json!(true)),
             ("span_id", json!(30)),
-            ("maxrss", json!(3 << 20)),
+            ("maxrss", json!(10 << 20)),
             ("exec_us", json!(10 * S)),
             ("winner", json!({"status": "Failure", "dur_us": 10 * S})),
             // numbered after the two actions, by the order their spans ended
@@ -5419,11 +5631,12 @@ mod test_row_tests {
                 ["Local.Execute", 5 * S, 10 * S, false],
             ])
         );
+        // its four seconds in the queue for a local slot are a stage of their own
         assert_eq!(
             args["stages"],
             json!({
                 "execute_us": 10 * S, "materialize_us": S, "materialize_source": "client_span",
-                "daemon_us": S,
+                "local_queue_us": 4 * S, "daemon_us": S,
             })
         );
         assert_eq!(
@@ -5767,9 +5980,9 @@ mod test_row_tests {
         let said = value_of(&rows, "Tests").unwrap();
         assert!(
             said.starts_with(
-                "4 test processes ran 6 test cases (3 passed, 1 failed, 1 skipped, 1 with no \
-                 result); 1 test listing. 1 of the processes was served by a cache and did not \
-                 run. Processes ran from "
+                "3 test processes ran and 1 was served by a cache and did not run: 6 test \
+                 cases in all (3 passed, 1 failed, 1 skipped, 1 with no result); 1 test \
+                 listing. Processes ran from "
             ),
             "{said}"
         );
@@ -5807,6 +6020,8 @@ mod test_row_tests {
             // the processes' commands ran from 35 to 45, 40 to 60, 36 to 44 and 71 to 79
             "ran_start_us": T0 + 35 * S, "ran_end_us": T0 + 79 * S,
             "at_once": 3, "process_us": 46 * S,
+            // two of them waited for a local slot, from 30 to 34 and from 31 to 40
+            "local_queue_us": 13 * S,
             "session": "https://example.com/tests/7", "session_id": "7",
             "exit": 32,
         });
@@ -5998,16 +6213,19 @@ mod test_row_tests {
     fn the_overview_says_what_the_tests_were_and_counts_their_time() {
         let Emitted { read, _scratch, .. } = emitted_tests(BUILT);
         let rows = overview(&read);
+        let figure = crate::analyses::TEST_MEMORY_IS;
         assert_eq!(
             value_of(&rows, "Tests"),
-            Some(
+            Some(&*format!(
                 "4 test processes ran 6 test cases (3 passed, 1 failed, 1 skipped, 1 with no \
-                 result); 1 test listing. Processes ran from +35.0s to +79.0s, up to 3 at once. \
-                 They took 46.0s together; the test cases themselves took 25.0s as the test \
-                 framework reports them. 1 more test result (omitted) matched no test process. \
-                 2 results (1 passed, 1 listing succeeded) are of a whole process or listing, \
-                 not of a test case, and are not counted here."
-            )
+                 result); 1 test listing. Processes ran from 35.0s into the command to 79.0s \
+                 into it, up to 3 at once. They ran for 46.0s together; their test cases took \
+                 25.0s. They waited 13.0s for a local slot. Of the 3 test processes whose \
+                 memory the log has, the largest took 20.0 MiB and half of them 10.0 MiB or \
+                 more. {figure} 1 more test result (omitted) matched no test process. 2 \
+                 results (1 passed, 1 listing succeeded) are of a whole process or listing, \
+                 and are not among the test cases above."
+            ))
         );
         assert_eq!(
             value_of(&rows, "Test session"),
@@ -6058,9 +6276,9 @@ mod test_row_tests {
         assert!(
             tests.ends_with(
                 " 2 more test results (1 passed, 1 omitted) matched no test process. 2 results \
-                 (1 passed, 1 listing succeeded) are of a whole process or listing, not of a \
-                 test case, and are not counted here. 5 tests with no recorded end (cancelled, \
-                 or cut short by the log) are left out."
+                 (1 passed, 1 listing succeeded) are of a whole process or listing, and are not \
+                 among the test cases above. 5 tests with no recorded end (cancelled, or cut \
+                 short by the log) are left out."
             ),
             "{tests}"
         );
@@ -6109,11 +6327,11 @@ mod test_row_tests {
         assert_eq!(value_of(&bundle, "Category"), Some("test process"));
         assert_eq!(
             value_of(&bundle, "Started"),
-            Some("+31.00s from selected run origin")
+            Some("31.00s into the command")
         );
         assert_eq!(value_of(&bundle, "Wall time"), Some("30.00s"));
         assert_eq!(value_of(&bundle, "Executor"), Some("local"));
-        assert_eq!(value_of(&bundle, "Resources"), Some("peak memory 3 MiB"));
+        assert_eq!(value_of(&bundle, "Resources"), Some("peak memory 20 MiB"));
         assert!(value_of(&bundle, "Stages").unwrap().contains("20.00s"));
         assert_eq!(value_of(&bundle, "Test target"), Some(TEST_ALPHA));
         let cases: Vec<Vec<&str>> = value_of(&bundle, "Test cases")
@@ -6320,24 +6538,120 @@ mod test_row_tests {
         assert_eq!(run_end(&alone.rows)["args"]["steps"], Value::Null);
         assert_eq!(alone.read.runs[0].steps, None);
 
-        // The steps of a test's local resources and of a BXL script. The script itself has
-        // no row: it only encloses what it does. A second step of one name is numbered, and
-        // one that was cancelled says so.
+        // The steps of a test's local resources and of a BXL script: the script running, and
+        // then the building and fetching of what it asked for. A second step of one name is
+        // numbered, and one that was cancelled says so.
         let (dir, _scratch) = crate::scratch_dir();
         let rows = emitted_of(&testlog::command_steps_log(&dir, CommandSteps::SetUp)).rows;
         let set_up = json!({"what": "SetupLocalResources", "target": "cell//demo:alpha_test"});
         let cancelled = json!({"what": "FileWatcher", "cancelled": true});
         let (ensured, released) = (what("BxlEnsureArtifacts"), what("ReleaseLocalResources"));
+        let script = json!({"what": "BxlExecution", "function": "main"});
+        let asked_for = "BXL: build and fetch what the script asked for";
         assert_eq!(
             steps_of(&rows),
             [
                 ("file watcher sync", S / 2, S, &watched),
                 ("set up local resources for tests", 2 * S, 5 * S, &set_up),
-                ("BXL: ensure artifacts", 9 * S, S, &ensured),
+                ("BXL: run the script", 8 * S, S, &script),
+                (asked_for, 9 * S, S, &ensured),
                 ("release local resources", 12 * S, S, &released),
                 ("file watcher sync ~2", 14 * S, S, &cancelled),
             ]
         );
+    }
+
+    /// A BXL command that built what its script asked for. The script running, and the
+    /// building and fetching of what it asked for, are two bars of the command's own work:
+    /// the second is over the actions that it is the building of, and its name says so.
+    /// Two more kinds of the command's own work enclose no other and have bars: the wait
+    /// for the last command's work to stop, and the taking of the file changes into the
+    /// graph.
+    #[test]
+    fn a_bxl_command_that_built_has_bars_for_its_script_and_for_what_buck2_did_first() {
+        use testlog::CommandSteps;
+
+        use crate::types::CLASS_COMMAND;
+        use crate::types::F_STEP;
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::command_steps_log(&dir, CommandSteps::Scripted);
+        let Emitted { rows, read, .. } = emitted_of(&log);
+        let what = |kind: &str| json!({"what": kind});
+        let (stopped, watched) = (what("DiceCleanup"), what("FileWatcher"));
+        let (updated, built) = (what("DiceStateUpdate"), what("BxlEnsureArtifacts"));
+        let script = json!({"what": "BxlExecution", "function": "main"});
+        let stop = "wait for the last command's work to stop";
+        let update = "apply file changes to buck2's build graph";
+        let asked_for = "BXL: build and fetch what the script asked for";
+        assert_eq!(
+            steps_of(&rows),
+            [
+                (stop, S / 5, S, &stopped),
+                ("file watcher sync", S + S / 2, S / 10, &watched),
+                (update, S + S * 6 / 10, 3 * S, &updated),
+                ("BXL: run the script", 5 * S, 3 * S, &script),
+                (asked_for, 8 * S, 20 * S, &built),
+            ]
+        );
+        // What the log has of the script is the name of its function, and the detail of
+        // the bar calls it that.
+        let ran = detail_of(row_named(&rows, "BXL: run the script"));
+        assert_eq!(value_of(&ran, "Script function"), Some("main"));
+        assert_eq!(value_of(&ran, "Script"), None);
+
+        // The bars of the command's own work are one after another in the first lane, and
+        // of a class of their own. The actions are around the bar that is over them: two
+        // at a time, in the two lanes after it.
+        let row = |name: &str| {
+            let at = read.names.iter().position(|n| n == name).unwrap();
+            *read
+                .acts
+                .iter()
+                .find(|act| act.name as usize == at)
+                .unwrap()
+        };
+        for own in [
+            stop,
+            "file watcher sync",
+            update,
+            "BXL: run the script",
+            asked_for,
+        ] {
+            let bar = row(own);
+            assert_eq!((bar.lane, bar.color), (0, CLASS_COMMAND), "{own}");
+            assert_eq!(bar.flags & F_STEP, F_STEP, "{own}");
+        }
+        let actions = ["t1 (cxx_compile)", "t2 (cxx_compile)", "t3 (cxx_link)"];
+        assert_eq!(actions.map(|action| row(action).lane), [1, 2, 1]);
+        for action in actions {
+            assert_ne!(row(action).color, CLASS_COMMAND, "{action}");
+        }
+        // the building is there from before the first action to after the last
+        let (first, last) = (row("t1 (cxx_compile)"), row("t3 (cxx_link)"));
+        let over = row(asked_for);
+        assert!(over.ts < first.ts && last.ts + last.dur < over.ts + over.dur);
+        // the time axis is the command, of 30 s
+        assert_eq!((read.t0_abs, read.span), (T0, 30 * S));
+
+        // The log of a command that was killed has no end of its command: the run then
+        // ends with the last of its rows, which here is a bar of the command's own work,
+        // a second after the last action ended.
+        testlog::rewrite(&log, |records| {
+            // the result of the command, and the end of its span
+            records.truncate(records.len() - 2);
+        });
+        let cut = emitted_of(&log);
+        assert_eq!(steps_of(&cut.rows).len(), 5);
+        assert_eq!(run_end(&cut.rows)["ts"], T0 + 28 * S);
+        assert_eq!(
+            run_end(&cut.rows)["args"]["steps"],
+            json!({"rows": 5, "left_out": 0})
+        );
+        assert_eq!((cut.read.t0_abs, cut.read.span), (T0, 28 * S));
+        let last_action = cut.rows.iter().filter(|row| row["cat"] == "recipe");
+        let last_action =
+            last_action.map(|row| row["ts"].as_i64().unwrap() + row["dur"].as_i64().unwrap());
+        assert_eq!(last_action.max(), Some(T0 + 27 * S));
     }
 
     #[test]
@@ -6370,11 +6684,11 @@ mod test_row_tests {
             "{said}"
         );
 
-        // the trace as it is read: two bars, from the start of the wait to the end of the
-        // universe's build, one after the other in the first lane
+        // The trace as it is read: two bars, one after the other in the first lane, on the
+        // clock of the command, which took 240 s.
         assert_eq!(read.acts.len(), 2);
-        assert_eq!(read.t0_abs, T0 + 87_168);
-        assert_eq!(read.span, 239 * S + 2 * S / 5 - 87_168);
+        assert_eq!((read.t0_abs, read.span), (T0, 240 * S));
+        assert_eq!(read.acts[0].ts, 87_168);
         let bands: Vec<_> = read
             .bands
             .iter()
@@ -6393,7 +6707,7 @@ mod test_row_tests {
             Some("240.00s  (no action ran)")
         );
         // every step has its row, so the overview has no row about them
-        assert_eq!(value_of(&rows, "Command steps"), None);
+        assert_eq!(value_of(&rows, analyses::OWN_WORK_ROW), None);
     }
 
     /// Adds syncs of the file watcher to the log at `log`: each of `syncs` is when one
@@ -6501,7 +6815,8 @@ mod test_row_tests {
         };
         assert_eq!(lanes_of(&read, false), lanes_of(&before.read, false));
         assert_eq!(lanes_of(&read, true), [("file watcher sync".to_owned(), 0)]);
-        assert_eq!((read.t0_abs, read.span), (T0 + 300_000, 79_700_000));
+        // the timeline is the command, of 100 s
+        assert_eq!((read.t0_abs, read.span), (T0, 100 * S));
     }
 
     /// The rows of the steps are made from what the command profile kept of the command.
@@ -6535,19 +6850,20 @@ mod test_row_tests {
             run_end(&emitted.rows)["args"]["steps"],
             json!({"rows": 2_000, "left_out": 2_094})
         );
-        let said = "The timeline has the 2,000 longest steps of the command, and 2,094 more \
-                    are left out: a trace has rows for 2,000 steps at most. The command \
-                    profile, which the steps are read from, did not keep 109 spans of what the \
-                    command did: a step among them is not on the timeline.";
+        let said = "The timeline has bars for the 2,000 longest parts of the command's own \
+                    work, and 2,094 more are left out: a trace has rows for 2,000 of them at \
+                    most. The command profile, which the bars of the command's own work are \
+                    made from, did not keep 109 things that the command did: if a part of \
+                    the command's own work is among them, it has no bar.";
         let rows = overview(&emitted.read);
-        assert_eq!(value_of(&rows, "Command steps"), Some(said));
+        assert_eq!(value_of(&rows, analyses::OWN_WORK_ROW), Some(said));
 
         let x = analyses::load_extras(&emitted.read);
         let f = analyses::Facts::for_run(&emitted.read, &x, None).unwrap();
         let stats = crate::export::stats_text(&emitted.read, &f, None, None);
         let line = stats
             .lines()
-            .find_map(|line| line.strip_prefix("Command steps"));
+            .find_map(|line| line.strip_prefix(analyses::OWN_WORK_ROW));
         assert_eq!(line.map(str::trim_start), Some(said), "{stats}");
     }
 
@@ -6576,21 +6892,90 @@ mod test_row_tests {
         assert_eq!(steps[1_999].0, "file watcher sync ~1998");
         let footer = json!({"rows": 2_000, "left_out": 7});
         assert_eq!(run_end(&emitted.rows)["args"]["steps"], footer);
-        let said = "The timeline has the 2,000 longest steps of the command, and 7 more are \
-                    left out: a trace has rows for 2,000 steps at most.";
+        let said = "The timeline has bars for the 2,000 longest parts of the command's own \
+                    work, and 7 more are left out: a trace has rows for 2,000 of them at most.";
         let rows = overview(&emitted.read);
-        assert_eq!(value_of(&rows, "Command steps"), Some(said));
+        assert_eq!(value_of(&rows, analyses::OWN_WORK_ROW), Some(said));
         let keys: Vec<&str> = rows.iter().map(|(key, _)| *key).collect();
         let at = keys.iter().position(|key| *key == "Actions run").unwrap();
-        assert_eq!(keys[at + 1], "Command steps");
+        assert_eq!(keys[at + 1], analyses::OWN_WORK_ROW);
 
         let x = analyses::load_extras(&emitted.read);
         let f = analyses::Facts::for_run(&emitted.read, &x, None).unwrap();
         let stats = crate::export::stats_text(&emitted.read, &f, None, None);
         let line = stats
             .lines()
-            .find_map(|line| line.strip_prefix("Command steps"));
+            .find_map(|line| line.strip_prefix(analyses::OWN_WORK_ROW));
         assert_eq!(line.map(str::trim_start), Some(said), "{stats}");
+    }
+
+    /// The log of a command that hung, or that was killed, ends while the command waits.
+    /// The wait has no end and so no bar, which is the very thing that a person opens such
+    /// a log to see: the overview and the report say that it is there and has no bar. So
+    /// they do of a wait whose end has no length that can be used.
+    #[test]
+    fn a_wait_with_no_end_or_no_length_is_said_in_the_overview_and_in_the_report() {
+        use buck2_data::buck_event::Data;
+        use testlog::CommandSteps;
+        let (dir, _scratch) = crate::scratch_dir();
+        // what the overview and the report say of the bars of the command's own work
+        let said = |emitted: &Emitted| {
+            let rows = overview(&emitted.read);
+            let row = value_of(&rows, analyses::OWN_WORK_ROW).map(str::to_owned);
+            let x = analyses::load_extras(&emitted.read);
+            let f = analyses::Facts::for_run(&emitted.read, &x, None).unwrap();
+            let stats = crate::export::stats_text(&emitted.read, &f, None, None);
+            let line = stats
+                .lines()
+                .find_map(|line| line.strip_prefix("Command's own work"));
+            assert_eq!(line.map(str::trim_start), row.as_deref(), "{stats}");
+            row
+        };
+        let counts = |emitted: &Emitted| {
+            let profile = emitted.read.runs[0].command_profile.as_ref().unwrap();
+            (profile.own_work_open_at_eof, profile.own_work_rejected)
+        };
+
+        // the whole log: the wait has its bar, and nothing is said
+        let log = testlog::command_steps_log(&dir, CommandSteps::Waited);
+        let whole = emitted_of(&log);
+        assert_eq!(steps_of(&whole.rows).len(), 2);
+        assert_eq!((counts(&whole), said(&whole)), ((0, 0), None));
+
+        // The log up to its wait: the end of the wait, the build of the query's universe,
+        // the end of the command and its result are lost.
+        testlog::rewrite(&log, |records| records.truncate(records.len() - 5));
+        let hung = emitted_of(&log);
+        assert_eq!(steps_of(&hung.rows), []);
+        assert_eq!(counts(&hung), (1, 0));
+        assert_eq!(
+            said(&hung).as_deref(),
+            Some(
+                "1 part of the command's own work had not ended as the log ended: it has no \
+                 bar."
+            )
+        );
+
+        // the whole log again, with an end of the wait that says no length
+        let log = testlog::command_steps_log(&dir, CommandSteps::Waited);
+        testlog::rewrite_events(&log, |event| {
+            if let Some(Data::SpanEnd(end)) = &mut event.data
+                && event.span_id == 4
+            {
+                end.duration = None;
+            }
+        });
+        let unusable = emitted_of(&log);
+        let names: Vec<&str> = steps_of(&unusable.rows).iter().map(|step| step.0).collect();
+        assert_eq!(names, ["build the query universe"]);
+        assert_eq!(counts(&unusable), (0, 1));
+        assert_eq!(
+            said(&unusable).as_deref(),
+            Some(
+                "The log gives no usable length for 1 part of the command's own work: it has \
+                 no bar."
+            )
+        );
     }
 
     #[test]
@@ -6659,6 +7044,48 @@ mod test_row_tests {
         assert_eq!((steps.len(), left_out), (1, 0));
 
         // what the log says of a step is in its row only where the log says it
+        let mut sent = |label: Option<&str>, path: Option<&str>| {
+            profile.lifecycle = vec![ObservedInterval {
+                label: label.map(str::to_owned),
+                path: path.map(str::to_owned),
+                ..span("InstallEventInfo", 0, 2_000)
+            }];
+            let (mut steps, _) = command_steps(&profile);
+            let step = steps.remove(0);
+            (step.name, Value::Object(step.facts))
+        };
+        // The name of a file that an install sent, and where the file is, are two things
+        // that the log says: each can have a space in it.
+        assert_eq!(
+            sent(Some("My App.app"), Some("out/cell/demo/My App.app")),
+            (
+                "install: send My App.app".to_owned(),
+                json!({
+                    "what": "InstallEventInfo", "artifact": "My App.app",
+                    "path": "out/cell/demo/My App.app",
+                })
+            )
+        );
+        // a file with no name of its own is sent under the step's own name
+        for no_name in [None, Some("")] {
+            assert_eq!(
+                sent(no_name, Some("out/app")),
+                (
+                    "install: send".to_owned(),
+                    json!({"what": "InstallEventInfo", "path": "out/app"})
+                )
+            );
+        }
+        // and one whose path the log does not say has its name alone
+        for no_path in [None, Some("")] {
+            assert_eq!(
+                sent(Some("app.apk"), no_path),
+                (
+                    "install: send app.apk".to_owned(),
+                    json!({"what": "InstallEventInfo", "artifact": "app.apk"})
+                )
+            );
+        }
         let mut said = |kind: &str, label: Option<&str>| {
             profile.lifecycle = vec![ObservedInterval {
                 label: label.map(str::to_owned),
@@ -6691,14 +7118,6 @@ mod test_row_tests {
                 )
             );
         }
-        // a file with no name of its own is sent under the step's own name
-        assert_eq!(
-            said("InstallEventInfo", Some(" out/app")),
-            (
-                "install: send".to_owned(),
-                json!({"what": "InstallEventInfo", "path": "out/app"})
-            )
-        );
         // Every command takes the daemon's gate: it is a wait for another command, and a
         // step, only where the log names that command.
         assert_eq!(
@@ -6744,11 +7163,12 @@ mod test_row_tests {
             let row = rows.iter().find(|row| row["name"] == name);
             detail_of(row.unwrap_or_else(|| panic!("no row is called {name}")))
         };
-        let header = |name: &str, kind: &str, started: &str, took: &str| {
+        // What buck2 calls the span is in the record alone, and the name of the row is the
+        // title of its detail: no row of the detail says either.
+        let header = |started: &str, took: &str| {
             vec![
-                ("Target", name.to_owned()),
-                ("Category", format!("step of the command \u{2014} {kind}")),
-                ("Started", format!("+{started} from selected run origin")),
+                ("Category", detail::OWN_WORK_CATEGORY.to_owned()),
+                ("Started", format!("{started} into the command")),
                 ("Wall time", took.to_owned()),
             ]
         };
@@ -6762,82 +7182,61 @@ mod test_row_tests {
         let exclusive = "waited for another command (exclusive)";
         assert_eq!(
             detail(&rows, exclusive),
-            with(
-                header(exclusive, "ExclusiveCommandWait", "200.0ms", "10.00s"),
-                &[("Other command", "build")]
-            )
+            with(header("200.0ms", "10.00s"), &[("Other command", "build")])
         );
         let connect = "install: connect to the installer";
         assert_eq!(
             detail(&rows, connect),
             with(
-                header(connect, "ConnectToInstaller", "23.00s", "1.00s"),
+                header("23.00s", "1.00s"),
                 &[("Installer", "localhost:4242")]
             )
         );
         assert_eq!(
             detail(&rows, "install: send app.apk"),
             with(
-                header(
-                    "install: send app.apk",
-                    "InstallEventInfo",
-                    "24.00s",
-                    "16.00s"
-                ),
+                header("24.00s", "16.00s"),
                 &[("Sent", "app.apk"), ("File", "out/cell/demo/app.apk")]
             )
         );
-        for (name, kind, started, took) in [
-            ("file watcher sync", "FileWatcher", "10.50s", "2.00s"),
-            (
-                "create output links",
-                "CreateOutputSymlinks",
-                "22.00s",
-                "500.0ms",
-            ),
+        for (name, started, took) in [
+            ("file watcher sync", "10.50s", "2.00s"),
+            ("create output links", "22.00s", "500.0ms"),
         ] {
-            assert_eq!(
-                detail(&rows, name),
-                header(name, kind, started, took),
-                "{name}"
-            );
+            assert_eq!(detail(&rows, name), header(started, took), "{name}");
         }
 
+        // The target that a step of local resources names is the one that provides the
+        // resource, set up once for the tests that need it: it is no test target.
         let rows = rows_of(CommandSteps::SetUp);
         let set_up = "set up local resources for tests";
         assert_eq!(
             detail(&rows, set_up),
             with(
-                header(set_up, "SetupLocalResources", "2.00s", "5.00s"),
-                &[("Test target", "cell//demo:alpha_test")]
+                header("2.00s", "5.00s"),
+                &[("Local resource", "cell//demo:alpha_test")]
             )
         );
         assert_eq!(
             detail(&rows, "file watcher sync ~2"),
             with(
-                header("file watcher sync ~2", "FileWatcher", "14.00s", "1.00s"),
+                header("14.00s", "1.00s"),
                 &[("Ended", "cancelled before it finished")]
             )
         );
-        for (name, kind, started, took) in [
+        assert_eq!(
+            detail(&rows, "BXL: run the script"),
+            with(header("8.00s", "1.00s"), &[("Script function", "main")])
+        );
+        for (name, started, took) in [
             (
-                "BXL: ensure artifacts",
-                "BxlEnsureArtifacts",
+                "BXL: build and fetch what the script asked for",
                 "9.00s",
                 "1.00s",
             ),
-            (
-                "release local resources",
-                "ReleaseLocalResources",
-                "12.00s",
-                "1.00s",
-            ),
+            ("release local resources", "12.00s", "1.00s"),
         ] {
-            assert_eq!(
-                detail(&rows, name),
-                header(name, kind, started, took),
-                "{name}"
-            );
+            assert_eq!(detail(&rows, name), header(started, took), "{name}");
         }
         // the rows say what `args.step` holds, so it is no field that is left over
         assert!(detail::covered_arg_keys().contains(&"step"));
@@ -6851,17 +7250,26 @@ mod test_row_tests {
         );
         assert_eq!(
             value_of(&waited, "Category"),
-            Some("step of the command \u{2014} DiceBlockConcurrentCommand")
+            Some("the command's own work, not an action")
         );
-        assert_eq!(waited.len(), 5);
+        // the detail calls it no target, and no row has buck2's name for its span
+        assert_eq!(value_of(&waited, "Target"), None);
+        assert_eq!(waited.len(), 4);
+        let said: Vec<&str> = waited.iter().map(|(_, value)| value.as_str()).collect();
+        assert!(
+            !said.iter().any(|value| value.contains("DiceBlock")),
+            "{said:?}"
+        );
+        let record = row_named(&rows, "waited for another command");
+        assert_eq!(record["args"]["step"]["what"], "DiceBlockConcurrentCommand");
         let built = detail_of(row_named(&rows, "build the query universe"));
         assert_eq!(
             value_of(&built, "Category"),
-            Some("step of the command \u{2014} CqueryUniverseBuild")
+            Some(detail::OWN_WORK_CATEGORY)
         );
         assert_eq!(
             (value_of(&built, "Wall time"), built.len()),
-            (Some("400.0ms"), 4)
+            (Some("400.0ms"), 3)
         );
     }
 
@@ -6962,15 +7370,15 @@ mod test_row_tests {
         assert_eq!(stages["daemon_us"], 4 * S);
         assert_eq!(staged_us(frozen), 30 * S);
 
-        // A test process that was stopped a fifth of a second before its run ended, and
-        // started again: the run is discarded, and its last fifth of a second is counted
+        // A test process that was killed a fifth of a second before its run ended, and
+        // run again: the run is discarded, and its last fifth of a second is counted
         // as the run's and not as the hold's.
-        let stopped = row_named(&rows, "Alpha.stopped");
+        let retried = row_named(&rows, "Alpha.retried");
         assert_eq!(
-            stopped["args"]["guard"],
+            retried["args"]["guard"],
             json!({
                 "version": 1,
-                "holds": [["stopped", 10 * S - S / 5, 20 * S + S / 5]],
+                "holds": [["killed", 10 * S - S / 5, 20 * S + S / 5]],
                 "discarded": [[2 * S, 8 * S]],
                 "events": [
                     decided(48, json!({
@@ -6983,18 +7391,18 @@ mod test_row_tests {
                 "discarded_us": 8 * S,
             })
         );
-        let stages = &stopped["args"]["stages"];
+        let stages = &retried["args"]["stages"];
         assert_eq!(stages["memory_hold_us"], 20 * S);
         assert_eq!(stages["discarded_run_us"], 8 * S);
         // the run that counted
         assert_eq!(stages["execute_us"], 18 * S);
         assert_eq!(stages["daemon_us"], 4 * S);
-        assert_eq!(staged_us(stopped), 50 * S);
+        assert_eq!(staged_us(retried), 50 * S);
         let gaps =
-            ["gap_pre_us", "gap_inter_us", "gap_post_us"].map(|gap| &stopped["args"]["re"][gap]);
+            ["gap_pre_us", "gap_inter_us", "gap_post_us"].map(|gap| &retried["args"]["re"][gap]);
         assert_eq!(gaps, [&json!(2 * S), &json!(0), &json!(2 * S)]);
 
-        // A test process that was stopped and not started again: the decision is said, no
+        // A test process that was killed and not run again: the decision is said, no
         // hold is made of it, and the stages are what they are without it.
         let killed = row_named(&rows, "Alpha.killed");
         assert_eq!(
@@ -7045,7 +7453,7 @@ mod test_row_tests {
             "other_command": 1,
             "unknown": 1,
             "delayed_start": 1,
-            "stopped": 1,
+            "killed": 1,
             "frozen": 1,
             "actions": 2,
             "tests": 1,
@@ -7091,7 +7499,7 @@ mod test_row_tests {
             "unmatched": 0,
             "unpaired": 0,
             "delayed_start": 0,
-            "stopped": 0,
+            "killed": 0,
             "frozen": 0,
             "actions": 0,
             "tests": 0,
@@ -7130,10 +7538,10 @@ mod test_row_tests {
         assert_eq!(run_end(&rows)["args"]["guard"], Value::Null);
         assert_eq!(read.runs[0].guard, None);
         assert!(rows.iter().all(|row| row["args"]["guard"].is_null()));
-        let stopped = row_named(&rows, "Alpha.stopped");
+        let retried = row_named(&rows, "Alpha.retried");
         // the stretch between the two runs is then time that nothing explains
-        assert_eq!(stopped["args"]["stages"]["daemon_us"], 24 * S);
-        assert_eq!(stopped["args"]["re"]["gap_inter_us"], 20 * S);
+        assert_eq!(retried["args"]["stages"]["daemon_us"], 24 * S);
+        assert_eq!(retried["args"]["re"]["gap_inter_us"], 20 * S);
         let said = overview(&read);
         assert!(value_of(&said, "Tests").is_some());
         assert_eq!(value_of(&said, "Memory holds"), None);
@@ -7146,8 +7554,8 @@ mod test_row_tests {
         assert_eq!(
             value_of(&rows, "Memory holds"),
             Some(
-                "buck2 held back 1 command before it started, stopped 1 that was running, to \
-                 start it again, and froze 1 for 12.0s (memory pressure). They were held for \
+                "buck2 held back 1 command before it started, killed 1 that was running, to \
+                 run it again, and froze 1 for 12.0s (memory pressure). They were held for \
                  40.2s in all; 8.0s of running was discarded. 2 more decisions are about \
                  commands that this log has no row for: another command of the same daemon, \
                  or one with no recorded end. 1 more decision names a command that several \
@@ -7155,7 +7563,7 @@ mod test_row_tests {
                  in the log, and made no hold. 1 event was of another command, and was not \
                  read. 1 event was of a kind that is not known here. The most memory charged \
                  to buck2 and what it ran was 48.0 GiB, of which 12.0 GiB was file cache that \
-                 the kernel can drop (the highest of 13 readings)."
+                 the kernel can drop (the highest in 13 events of the scheduler)."
             )
         );
         let keys: Vec<&str> = rows.iter().map(|(key, _)| *key).collect();
@@ -7198,7 +7606,7 @@ mod test_row_tests {
         assert_eq!(
             said.map(str::trim_start),
             Some(
-                "buck2 stopped 1 test process that was running, to start it again (memory \
+                "buck2 killed 1 test process that was running, to run it again (memory \
                  pressure). It was held for 20.2s in all; 8.0s of running was discarded. 5 \
                  more decisions are about commands that this log has no row for: another \
                  command of the same daemon, or one with no recorded end. 1 more decision \
@@ -7206,8 +7614,8 @@ mod test_row_tests {
                  1 decision has no counterpart in the log, and made no hold. 1 event was of \
                  another command, and was not read. 1 event was of a kind that is not known \
                  here. The most memory charged to buck2 and what it ran was 48.0 GiB, of \
-                 which 12.0 GiB was file cache that the kernel can drop (the highest of 13 \
-                 readings)."
+                 which 12.0 GiB was file cache that the kernel can drop (the highest in 13 \
+                 events of the scheduler)."
             )
         );
     }
@@ -7241,18 +7649,18 @@ mod test_row_tests {
         let (rows, read) = (&cut.rows, &cut.read);
         let guard = &run_end(rows)["args"]["guard"];
         assert_eq!(
-            [&guard["decisions"], &guard["unmatched"], &guard["stopped"]],
+            [&guard["decisions"], &guard["unmatched"], &guard["killed"]],
             [&json!(5), &json!(5), &json!(0)]
         );
         assert_eq!(guard.get("ambiguous"), None);
         assert_eq!(
             value_of(&overview(read), "Memory holds"),
             Some(
-                "buck2's scheduler decided 5 times to hold back, stop or start a command \
+                "buck2's scheduler decided 5 times to hold back, kill, freeze or start a command \
                  again; none is about a command that this log sees end. 1 event was of \
                  another command, and was not read. The most memory charged to buck2 and \
                  what it ran was 48.0 GiB, of which 12.0 GiB was file cache that the kernel \
-                 can drop (the highest of 6 readings)."
+                 can drop (the highest in 6 events of the scheduler)."
             )
         );
 
@@ -7267,8 +7675,8 @@ mod test_row_tests {
                  commands that this log has no row for: another command of the same daemon, \
                  or one with no recorded end. 1 event was of another command, and was not \
                  read. The most memory charged to buck2 and what it ran was 48.0 GiB, of \
-                 which 12.0 GiB was file cache that the kernel can drop (the highest of 6 \
-                 readings)."
+                 which 12.0 GiB was file cache that the kernel can drop (the highest in 6 \
+                 events of the scheduler)."
             )
         );
     }
@@ -7349,9 +7757,9 @@ mod test_row_tests {
         );
         assert_eq!(held["args"]["stages"]["execute_us"], 9 * S);
         // started again 70 ms into its run of eighteen seconds
-        let stopped = row_named(&rows, "Alpha.stopped");
-        assert_eq!(stopped["args"]["stages"]["execute_us"], 18 * S);
-        assert_eq!(stopped["args"]["stages"]["discarded_run_us"], 8 * S);
+        let retried = row_named(&rows, "Alpha.retried");
+        assert_eq!(retried["args"]["stages"]["execute_us"], 18 * S);
+        assert_eq!(retried["args"]["stages"]["discarded_run_us"], 8 * S);
         // a freeze is inside the run, and its twelve seconds are still taken out
         let frozen = row_named(&rows, "t2 (");
         assert_eq!(frozen["args"]["stages"]["execute_us"], 14 * S);
@@ -7426,6 +7834,187 @@ mod test_row_tests {
         );
     }
 
+    /// A command that buck2 killed and ran again without end makes a row that can still be
+    /// read back: the row keeps the first of its decisions, of its holds and of its
+    /// discarded runs, and counts the rest. Every total is of them all.
+    #[test]
+    fn a_row_keeps_the_first_of_very_many_decisions_and_counts_the_rest() {
+        use crate::activity::Activity;
+        use crate::activity::Stretch;
+        use crate::ingest::guard;
+        const PAIRS: i64 = 30_000;
+        let stage = |ts: i64, dur: i64| StageRec {
+            name: "Local.Execute",
+            ts,
+            dur,
+            cancelled: false,
+            details: None,
+            cache_timings_invalid: false,
+        };
+        let event = |decision: guard::Decision, ts: i64| guard::Event {
+            ts,
+            own_time: true,
+            decision,
+            digest: String::new(),
+            memory: None,
+            memory_peak: None,
+            all_memory: 0,
+            pressure: 0,
+            running: 0,
+            suspended: 0,
+        };
+        // a run of 8 ms, a kill at its end and a start again 1 ms later, over and over,
+        // and then the run that counted, of a second
+        let mut stages = Vec::new();
+        let mut decisions = Vec::new();
+        for pair in 0..PAIRS {
+            let from = pair * 10_000;
+            stages.push(stage(from, 8_000));
+            decisions.push(event(guard::Decision::Kill, from + 8_000));
+            decisions.push(event(guard::Decision::Retry, from + 9_000));
+        }
+        stages.push(stage(PAIRS * 10_000, S));
+        let dur = PAIRS * 10_000 + S;
+        let all = guard::Guard {
+            decisions,
+            ..Default::default()
+        };
+        let events: Vec<u32> = (0..all.decisions.len() as u32).collect();
+        let held = guard::holds(&all.decisions, &events, 0, dur, &stages);
+        let mut row = serde_json::Map::new();
+        row.insert("name".to_owned(), json!("t1 (cxx_compile)"));
+        row.insert("ts".to_owned(), json!(0));
+        row.insert("dur".to_owned(), json!(dur));
+        let activity = action_activity(&stages, 0);
+        row.insert(
+            "args".to_owned(),
+            json!({"stages": {"execute_us": S}, "activity": activity}),
+        );
+        say_held(&mut row, &held, &all, 0, dur, &stages);
+        let row = Value::Object(row);
+
+        // the first thousand of each, and the count and the length of the rest
+        let kept = GUARD_KEPT as i64;
+        let said = &row["args"]["guard"];
+        for list in ["events", "holds", "discarded"] {
+            assert_eq!(said[list].as_array().unwrap().len(), GUARD_KEPT, "{list}");
+        }
+        assert_eq!(said["holds"][0], json!(["killed", 8_000, 1_000]));
+        assert_eq!(
+            said["discarded"][GUARD_KEPT - 1],
+            json!([(kept - 1) * 10_000, 8_000])
+        );
+        assert_eq!(
+            said["more"],
+            json!({
+                "events": 2 * PAIRS - kept,
+                "holds": PAIRS - kept, "holds_us": (PAIRS - kept) * 1_000,
+                "discarded": PAIRS - kept, "discarded_us": (PAIRS - kept) * 8_000,
+                // the start of the first run that the row does not keep
+                "from_us": kept * 10_000,
+            })
+        );
+        // every total is of them all
+        assert_eq!(said["held_us"], PAIRS * 1_000);
+        assert_eq!(said["discarded_us"], PAIRS * 8_000);
+        assert_eq!(
+            row["args"]["stages"],
+            json!({
+                "execute_us": S, "memory_hold_us": PAIRS * 1_000,
+                "discarded_run_us": PAIRS * 8_000,
+                // the millisecond between each start again and the run after it
+                "daemon_us": PAIRS * 1_000,
+            })
+        );
+        // of the row's states, as many as a reader takes
+        let activity = &row["args"]["activity"];
+        assert_eq!(
+            activity["spans"].as_array().unwrap().len(),
+            MAX_ACTIVITY_SPANS
+        );
+        assert_eq!(activity["rejected"], PAIRS + 1 - MAX_ACTIVITY_SPANS as i64);
+        // The row is far below the most that a window reads back. With every decision in
+        // it, it would be many times as large.
+        let size = serde_json::to_string(&row).unwrap().len();
+        assert!(size < detail::MAX_DETAIL_RECORD_BYTES / 8, "{size} bytes");
+
+        // What the window makes of the row. A hundred lines, and the number of the rest:
+        let shown = detail_of(&row);
+        let lines: Vec<&str> = value_of(&shown, "Memory hold").unwrap().lines().collect();
+        assert_eq!(lines.len(), 101);
+        assert_eq!(lines[100], "\u{2026} and 59,900 more");
+        // a bar that is drawn as far as the holds that the row keeps, with nothing that
+        // is passed off as work after them;
+        let activity = Activity::from_record(&row);
+        let until = kept * 10_000;
+        assert_eq!(activity.holds_kept_until, Some(until));
+        let stretches = activity.stretches();
+        assert!(stretches.iter().all(|stretch| stretch.1 <= until));
+        let of = |kind: Stretch| stretches.iter().filter(|s| s.2 == kind).count();
+        assert_eq!(
+            (
+                of(Stretch::Held),
+                of(Stretch::Discarded),
+                of(Stretch::Worked)
+            ),
+            (GUARD_KEPT, GUARD_KEPT, 0)
+        );
+        assert!(activity.spans.iter().all(|span| span.start_us < until));
+        assert!(!activity.has_complete_evidence());
+        let why = "buck2 held or killed this command more often than retrace keeps one by one. \
+                   Nothing is listed or drawn after the first 10.00s of its bar";
+        assert!(activity.explanations.iter().any(|said| said.contains(why)));
+        // and the pointer over the bar says so.
+        assert_eq!(
+            detail::bar_has(&row["args"]),
+            [
+                "held 30 s by buck2 for memory",
+                "30,000 runs of 4.0 minutes in all were killed and discarded",
+                "drawn for its first 10 s only: retrace keeps the first 1,000 holds and the \
+                 first 1,000 discarded runs of a bar, and this one has more of each",
+            ]
+        );
+
+        // A command with more discarded runs than decisions: one that was killed before
+        // it ran, and started two thousand runs before it was started again.
+        let runs: Vec<StageRec> = (0..2_000).map(|n| stage(S + n * 1_000, 500)).collect();
+        let all = guard::Guard {
+            decisions: vec![
+                event(guard::Decision::Kill, S / 2),
+                event(guard::Decision::Retry, 4 * S),
+            ],
+            ..Default::default()
+        };
+        let held = guard::holds(&all.decisions, &[0, 1], 0, 5 * S, &runs);
+        let mut row = serde_json::Map::new();
+        row.insert("args".to_owned(), json!({}));
+        say_held(&mut row, &held, &all, 0, 5 * S, &runs);
+        let said = &row["args"]["guard"];
+        assert_eq!(said["events"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            said["more"],
+            json!({"discarded": 1_000, "discarded_us": 500_000, "from_us": 2 * S})
+        );
+        // the row has its one hold: what the bar is cut by is its discarded runs, and the
+        // pointer over it says that
+        assert_eq!(said["holds"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            detail::bar_has(&row["args"]).last().map(String::as_str),
+            Some(
+                "drawn for its first 2.0 s only: retrace keeps the first 1,000 discarded runs of \
+                 a bar, and this one has more"
+            )
+        );
+
+        // a row that keeps everything says nothing of more
+        let few = guard::holds(&all.decisions, &[0, 1], 0, 5 * S, &runs[..10]);
+        let mut row = serde_json::Map::new();
+        row.insert("args".to_owned(), json!({}));
+        say_held(&mut row, &few, &all, 0, 5 * S, &runs[..10]);
+        assert_eq!(row["args"]["guard"].get("more"), None);
+        assert_eq!(action_activity(&runs[..10], 0).get("rejected"), None);
+    }
+
     /// The gaps of a row are of what no stage and no hold covers. Where the holds close
     /// every gap, the row has no key for them, as a row with no gap has none.
     #[test]
@@ -7447,6 +8036,7 @@ mod test_row_tests {
         let all = guard::Guard {
             decisions: vec![guard::Event {
                 ts: 10 * S,
+                own_time: true,
                 decision: guard::Decision::DelayedStart,
                 digest: String::new(),
                 memory: None,
@@ -7519,7 +8109,7 @@ mod test_row_tests {
         let held = detail_of(row_named(&rows, "t1 ("));
         assert_eq!(
             value_of(&held, "Memory hold"),
-            Some("held for 8.0s before it started (until +10.0s)")
+            Some("held for 8.0s before it started, until 11.0s into the command")
         );
         // the row comes after what the action is, and the stages name the hold
         let keys: Vec<&str> = held.iter().map(|(key, _)| *key).collect();
@@ -7536,30 +8126,32 @@ mod test_row_tests {
         assert_eq!(
             value_of(&frozen, "Memory hold"),
             Some(&*format!(
-                "frozen at +8.0s: this command {read}\nran on 12.0s later (at +20.0s)"
+                "frozen 10.0s into the command: this command {read}\nran on 12.0s later (22.0s \
+                 into the command)"
             ))
         );
 
-        let stopped = detail_of(row_named(&rows, "Alpha.stopped"));
+        let retried = detail_of(row_named(&rows, "Alpha.retried"));
         assert_eq!(
-            value_of(&stopped, "Memory hold"),
+            value_of(&retried, "Memory hold"),
             Some(
-                "stopped at +9.8s, 7.8s into its run (which ended at +10.0s): this process \
-                 had 3.0 GiB, buck2 and everything it ran had 48.0 GiB, memory pressure 72%; \
-                 5 commands were running and 2 held\nstarted again 20.2s later (at +30.0s)"
+                "killed 49.8s into the command, 7.8s into its run; the run ended 0.2s later. At \
+                 the kill: this process had 3.0 GiB, buck2 and everything it ran had 48.0 GiB, \
+                 memory pressure 72%; 5 commands were running and 2 held\nstarted again 20.2s \
+                 later (70.0s into the command)"
             )
         );
         // after what only a test has
-        let keys: Vec<&str> = stopped.iter().map(|(key, _)| *key).collect();
+        let keys: Vec<&str> = retried.iter().map(|(key, _)| *key).collect();
         let at = keys.iter().position(|key| *key == "Test time").unwrap();
         assert_eq!(keys[at + 1], "Memory hold");
-        let stages = value_of(&stopped, "Stages").unwrap();
+        let stages = value_of(&retried, "Stages").unwrap();
         assert!(
             stages.contains("held back by buck2 (memory pressure) 20.00s"),
             "{stages}"
         );
         assert!(
-            stages.contains("a run that buck2 stopped and discarded 8.00s"),
+            stages.contains("a run that buck2 killed and discarded 8.00s"),
             "{stages}"
         );
         // where each of the two comes from
@@ -7574,8 +8166,8 @@ mod test_row_tests {
         assert_eq!(
             value_of(&killed, "Memory hold"),
             Some(&*format!(
-                "stopped at +14.0s, 12.0s into its run (which ended at +14.0s): this process \
-                 {read}; no start again is recorded"
+                "killed 55.0s into the command, 12.0s into its run; no start again is recorded. \
+                 At the kill: this process {read}"
             ))
         );
         assert_eq!(
@@ -7588,19 +8180,19 @@ mod test_row_tests {
         // of two holds, a start again is said with the length of the hold that it ends
         let mut twice = row_named(&rows, "t1 (").clone();
         twice["args"]["guard"]["holds"] =
-            json!([["delayed_start", 2 * S, 8 * S], ["stopped", 12 * S, 3 * S]]);
+            json!([["delayed_start", 2 * S, 8 * S], ["killed", 12 * S, 3 * S]]);
         twice["args"]["guard"]["events"] = json!([
             {"kind": "wake_delayed_start", "offset_us": 10 * S},
             {"kind": "suspend_kill", "offset_us": 12 * S, "run_offset_us": 10 * S, "ran_us": 6 * S},
             {"kind": "wake_retry", "offset_us": 15 * S},
         ]);
-        // the run went on for four seconds after it was stopped: a command takes time to end
+        // the run went on for four seconds after it was killed: a command takes time to end
         assert_eq!(
             value_of(&detail_of(&twice), "Memory hold"),
             Some(
-                "held for 8.0s before it started (until +10.0s)\n\
-                 stopped at +12.0s, 2.0s into its run (which ended at +16.0s)\n\
-                 started again 3.0s later (at +15.0s)"
+                "held for 8.0s before it started, until 11.0s into the command\n\
+                 killed 13.0s into the command, 2.0s into its run; the run ended 4.0s later\n\
+                 started again 3.0s later (16.0s into the command)"
             )
         );
         // of two holds that end at one time, a start is said with the length of the first
@@ -7611,9 +8203,9 @@ mod test_row_tests {
         ]);
         assert_eq!(
             value_of(&detail_of(&twins), "Memory hold").and_then(|said| said.lines().next()),
-            Some("held for 8.0s before it started (until +10.0s)")
+            Some("held for 8.0s before it started, until 11.0s into the command")
         );
-        // a command that was stopped before it ran, and still started a run for a moment
+        // a command that was killed before it ran, and still started a run for a moment
         twice["args"]["guard"]["events"][1] = json!({
             "kind": "suspend_kill", "offset_us": 12 * S,
             "run_offset_us": 12 * S + S / 2, "ran_us": S / 10,
@@ -7623,9 +8215,54 @@ mod test_row_tests {
         assert_eq!(
             value_of(&detail_of(&twice), "Memory hold").and_then(|said| said.lines().nth(1)),
             Some(
-                "stopped at +12.0s, before it ran (a run that it still started at +12.5s \
-                 ended at +12.6s)"
+                "killed 13.0s into the command, before it ran; a run that it still started \
+                 0.5s later lasted 0.1s"
             )
+        );
+        // a kill that the log has after the end of the run that it killed
+        twice["args"]["guard"]["events"][1] = json!({
+            "kind": "suspend_kill", "offset_us": 12 * S + S / 2,
+            "run_offset_us": 4 * S, "ran_us": 8 * S,
+        });
+        assert_eq!(
+            value_of(&detail_of(&twice), "Memory hold").and_then(|said| said.lines().nth(1)),
+            Some("killed 13.5s into the command, 0.5s after its run of 8.0s had ended")
+        );
+        // one at the very end of its run is in it
+        twice["args"]["guard"]["events"][1]["offset_us"] = json!(12 * S);
+        assert_eq!(
+            value_of(&detail_of(&twice), "Memory hold").and_then(|said| said.lines().nth(1)),
+            Some("killed 13.0s into the command, 8.0s into its run")
+        );
+
+        // While the command's attempt on another machine was under way, the stages count
+        // the time as that attempt's: the row says how much of each hold that is.
+        let mut raced = twice.clone();
+        raced["args"]["activity"]["spans"] = json!([
+            ["Re.Queue", 3 * S, S, false],
+            ["Re.Execute", 4 * S, 5 * S, false],
+            ["Local.Execute", 10 * S, 2 * S, false],
+            ["Re.WorkerUpload", 14 * S, 4 * S, true],
+        ]);
+        let said = detail_of(&raced);
+        let lines: Vec<&str> = value_of(&said, "Memory hold").unwrap().lines().collect();
+        assert_eq!(
+            [lines[0], lines[2]],
+            [
+                "held for 8.0s before it started, until 11.0s into the command; for 6.0s of \
+                 that its attempt on another machine was under way",
+                "started again 3.0s later (16.0s into the command); for 1.0s of that its \
+                 attempt on another machine was under way",
+            ]
+        );
+        // a moment of it is not worth saying, and neither is what the command did here
+        raced["args"]["activity"]["spans"] = json!([
+            ["Re.Execute", 9 * S + 960_000, S, false],
+            ["Local.MaterializeInputs", 2 * S, 8 * S, false],
+        ]);
+        assert_eq!(
+            value_of(&detail_of(&raced), "Memory hold").and_then(|said| said.lines().next()),
+            Some("held for 8.0s before it started, until 11.0s into the command")
         );
         // what a later version says is not read as if it were this one
         twice["args"]["guard"]["version"] = json!(2);
@@ -7641,12 +8278,15 @@ mod test_row_tests {
         let said = detail_of(&many);
         let lines: Vec<&str> = value_of(&said, "Memory hold").unwrap().lines().collect();
         assert_eq!(lines.len(), 101);
-        assert_eq!(lines[99], "stopped at +99.0s; no start again is recorded");
+        assert_eq!(
+            lines[99],
+            "killed 100.0s into the command; no start again is recorded"
+        );
         assert_eq!(lines[100], "\u{2026} and 150 more");
 
         // what a row says of a decision with no counterpart, and of a row that lacks what
         // a decision is said with
-        let mut odd = row_named(&rows, "Alpha.stopped").clone();
+        let mut odd = row_named(&rows, "Alpha.retried").clone();
         odd["args"]["guard"]["events"] = json!([
             {"kind": "wake_retry", "offset_us": S, "unpaired": true},
             {"kind": "wake_unfreeze", "offset_us": 2 * S, "unpaired": true},
@@ -7660,14 +8300,301 @@ mod test_row_tests {
         assert_eq!(
             value_of(&detail_of(&odd), "Memory hold"),
             Some(
-                "started again at +1.0s; no stop is recorded before it\n\
-                 ran on at +2.0s; no freeze is recorded before it\n\
-                 frozen at +3.0s: memory pressure 9%; no end of the freeze is recorded\n\
-                 let go to start at +4.0s, while it was stopped or frozen: not counted as a \
-                 hold\n\
-                 stopped at +5.0s: 1 command was running and 0 held\n\
-                 stopped at +6.0s; no start again is recorded"
+                "started again 41.0s into the command; no kill is recorded before it\n\
+                 ran on 42.0s into the command; no freeze is recorded before it\n\
+                 frozen 43.0s into the command: memory pressure 9%; no end of the freeze is \
+                 recorded\n\
+                 let go to start 44.0s into the command, while it was killed or frozen: not \
+                 counted as a hold\n\
+                 killed 45.0s into the command: 1 command was running and 0 held\n\
+                 killed 46.0s into the command; no start again is recorded"
             )
         );
+    }
+
+    /// Adds stages of the local executor to the log at `log`. Each of `stages` is the span
+    /// that it is a stage of, what the stage is, when it starts, in microseconds from the
+    /// start of the log, and how long it takes. The log has each record where its time puts
+    /// it, after the records of that instant.
+    fn add_local_stages(
+        log: &std::path::Path,
+        stages: &[(u64, buck2_data::local_stage::Stage, i64, i64)],
+    ) {
+        use buck2_cli_proto::command_progress::Progress;
+        use buck2_data::executor_stage_start::Stage;
+        use buck2_data::span_end_event::Data as End;
+        use buck2_data::span_start_event::Data as Start;
+        let at = |record: &buck2_cli_proto::CommandProgress| match &record.progress {
+            Some(Progress::Event(event)) => {
+                event.timestamp.as_ref().map(crate::ingest::scan::ts_us)
+            }
+            _ => None,
+        };
+        testlog::rewrite(log, |records| {
+            for (n, (parent, stage, from, took)) in stages.iter().enumerate() {
+                let stage = Stage::Local(buck2_data::LocalStage {
+                    stage: Some(stage.clone()),
+                });
+                let start =
+                    Start::ExecutorStage(buck2_data::ExecutorStageStart { stage: Some(stage) });
+                let end = End::ExecutorStage(Default::default());
+                for (off, data) in [
+                    (*from, testlog::span_start(start)),
+                    (from + took, testlog::span_end(*took, end)),
+                ] {
+                    let record = buck2_cli_proto::CommandProgress {
+                        progress: Some(Progress::Event(Box::new(buck2_data::BuckEvent {
+                            timestamp: Some(testlog::ts(off)),
+                            trace_id: testlog::RUN_ID.to_owned(),
+                            span_id: 2_000 + n as u64,
+                            parent_id: *parent,
+                            data: Some(data),
+                        }))),
+                    };
+                    let place = records
+                        .iter()
+                        .position(|other| at(other).is_none_or(|other| other > T0 + off))
+                        .unwrap_or(records.len());
+                    records.insert(place, record);
+                }
+            }
+        });
+    }
+
+    /// A stage of an executor that ended normally.
+    fn stage_of(name: &'static str, ts: i64, dur: i64) -> StageRec {
+        StageRec {
+            name,
+            ts,
+            dur,
+            cancelled: false,
+            details: None,
+            cache_timings_invalid: false,
+        }
+    }
+
+    /// The wait for a local slot is the time for which a command did nothing but wait: its
+    /// waits that ended normally, clipped to its row, less what its other stages and its
+    /// holds cover of them.
+    #[test]
+    fn the_wait_for_a_local_slot_is_the_time_for_which_a_command_did_nothing_else() {
+        use crate::ingest::guard::Held;
+        use crate::ingest::guard::Hold;
+        let cancelled = |stage: StageRec| StageRec {
+            cancelled: true,
+            ..stage
+        };
+        let waited = |stages: &[StageRec]| local_queue_us(stages, 0, 20 * S, None);
+        // a row with no wait has none, whatever else it has
+        assert_eq!(waited(&[stage_of("Local.Execute", 0, 5 * S)]), None);
+        // in the queue from 0 to 4 and waiting for a resource from 3 to 6, then the run
+        let waits = [
+            stage_of("Local.Queued", 0, 4 * S),
+            stage_of("Local.AcquireLocalResource", 3 * S, 3 * S),
+            stage_of("Local.Execute", 6 * S, 14 * S),
+        ];
+        assert_eq!(waited(&waits), Some(6 * S));
+        // clipped to a row that starts a second later
+        assert_eq!(local_queue_us(&waits, S, 19 * S, None), Some(5 * S));
+        // A wait that was cancelled led to nothing: alone it is no wait, and beside one
+        // that ended it adds nothing.
+        let given_up = || cancelled(stage_of("Local.Queued", 8 * S, 4 * S));
+        assert_eq!(waited(&[given_up()]), None);
+        assert_eq!(
+            waited(&[stage_of("Local.Queued", 0, 4 * S), given_up()]),
+            Some(4 * S)
+        );
+
+        // What another state of the command covers of a wait is not the wait's. Waits from
+        // 0 to 4 and from 6 to 10; an upload for the attempt on another machine from 2 to
+        // 5, and a run there, which was cancelled, from 7 to 9.
+        let raced = [
+            stage_of("Local.Queued", 0, 4 * S),
+            stage_of("ReUpload", 2 * S, 3 * S),
+            stage_of("Local.Queued", 6 * S, 4 * S),
+            cancelled(stage_of("Re.Execute", 7 * S, 2 * S)),
+        ];
+        assert_eq!(waited(&raced), Some(4 * S));
+        // Neither is what a hold covers. One from 3 to 8 leaves the first two seconds and
+        // the last.
+        let held = RowGuard {
+            holds: vec![Hold {
+                held: Held::DelayedStart,
+                start: 3 * S,
+                end: 8 * S,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(local_queue_us(&raced, 0, 20 * S, Some(&held)), Some(3 * S));
+    }
+
+    /// A command waits for a slot on the build machine in the local executor's queue, and
+    /// for a local resource. Its row counts the wait as a stage of its own, where no stage
+    /// counted it, and on the timeline its bar is not at work for as long. The footer of a
+    /// run has what the test processes waited, together: a listing and an action wait too,
+    /// and are not test processes.
+    #[test]
+    fn a_row_counts_its_wait_for_a_local_slot_and_the_footer_what_the_processes_waited() {
+        use buck2_data::local_stage::Stage as L;
+
+        use crate::activity::Stretch;
+        fn named<'a>(rows: &'a [Value], name: &str) -> &'a Value {
+            let row = rows.iter().find(|row| row["name"] == name);
+            row.unwrap_or_else(|| panic!("no row is named {name}"))
+        }
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::test_command_log(&dir, BUILT);
+        // The listing, from 10 s to 20 s, waits for a local resource for a second before
+        // its command runs. The action `t1`, from 1 s to 5 s, is in the queue for half a
+        // second.
+        add_local_stages(
+            &log,
+            &[
+                (
+                    20,
+                    L::AcquireLocalResource(Default::default()),
+                    10 * S + S / 2,
+                    S,
+                ),
+                (10, L::Queued(Default::default()), S + S / 4, S / 2),
+            ],
+        );
+        let Emitted {
+            rows,
+            read,
+            _scratch,
+            ..
+        } = emitted_of(&log);
+        let waited = |name: &str| &named(&rows, name)["args"]["stages"]["local_queue_us"];
+        assert_eq!(
+            [
+                "alpha_test (test listing)",
+                "t1 (cxx_compile)",
+                "alpha_test (test: Alpha.fails)",
+                "alpha_test (test: 3 cases)",
+            ]
+            .map(waited),
+            [&json!(S), &json!(S / 2), &json!(4 * S), &json!(9 * S)]
+        );
+        // A process that a remote worker ran waited for no local slot, and neither did one
+        // whose command ran at once.
+        for at_once in [
+            "beta_test (test: Beta.only)",
+            "alpha_test (test: Alpha.fails) ~2",
+        ] {
+            assert_eq!(waited(at_once), &Value::Null, "{at_once}");
+        }
+
+        // The stages of a process that waited count all of its row: the wait is what no
+        // stage counted.
+        let failed = named(&rows, "alpha_test (test: Alpha.fails)");
+        assert_eq!(
+            (staged_us(failed), failed["dur"].as_i64()),
+            (16 * S, Some(16 * S))
+        );
+        // On the timeline its bar is at work from the end of the wait to the end of its
+        // run, a second before the end of the row.
+        assert_eq!(
+            crate::activity::Activity::from_record(failed).stretches(),
+            [
+                (4 * S, 15 * S, Stretch::Worked),
+                (0, 4 * S, Stretch::Waited)
+            ]
+        );
+
+        // the footer has the waits of the two processes, and the overview says so
+        assert_eq!(run_end(&rows)["args"]["tests"]["local_queue_us"], 13 * S);
+        let tests = value_of(&overview(&read), "Tests").map(str::to_owned);
+        let tests = tests.expect("an overview of a command with tests has a row of them");
+        assert!(
+            tests.contains(" They waited 13.0s for a local slot. "),
+            "{tests}"
+        );
+    }
+
+    /// A process that is in the queue for a local slot while buck2's memory-pressure
+    /// scheduler holds it back is held, not waiting: its row has no stage of the wait, and
+    /// the footer of the run does not count it.
+    #[test]
+    fn a_wait_under_a_hold_is_in_no_row_and_not_in_the_footer() {
+        use buck2_data::local_stage::Stage as L;
+        let (dir, _scratch) = crate::scratch_dir();
+        let log = testlog::memory_pressure_log(&dir);
+        // `Alpha.retried` is killed at 49.8 s and run again from 70 s: it is in the queue
+        // from 55 s to 65 s. `Alpha.twin`, which is not held, is in the queue for half a
+        // second before its run at 62 s.
+        add_local_stages(
+            &log,
+            &[
+                (30, L::Queued(Default::default()), 55 * S, 10 * S),
+                (60, L::Queued(Default::default()), 61 * S + S / 5, S / 2),
+            ],
+        );
+        let rows = emitted_of(&log).rows;
+        let retried = row_named(&rows, "Alpha.retried");
+        assert_eq!(
+            retried["args"]["guard"]["holds"],
+            json!([["killed", 9_800_000, 20_200_000]])
+        );
+        assert_eq!(retried["args"]["stages"].get("local_queue_us"), None);
+        // each stretch of the row is counted by one stage still
+        assert_eq!(
+            (staged_us(retried), retried["dur"].as_i64()),
+            (50 * S, Some(50 * S))
+        );
+        assert_eq!(run_end(&rows)["args"]["tests"]["local_queue_us"], S / 2);
+    }
+
+    /// What a hold covers of a wait for a local slot is the hold's time: the stages of the
+    /// row do not count it twice.
+    #[test]
+    fn a_hold_over_a_wait_for_a_local_slot_is_not_counted_twice() {
+        use crate::ingest::guard::Held;
+        use crate::ingest::guard::Hold;
+        // held back from 2 s to 10 s of a row of 20 s
+        let held = RowGuard {
+            holds: vec![Hold {
+                held: Held::DelayedStart,
+                start: 2 * S,
+                end: 10 * S,
+            }],
+            held_us: 8 * S,
+            ..Default::default()
+        };
+        // the wait of a row as it is before what the scheduler did is said of it, the hold
+        // among its stages, and the wait as it is after
+        let said = |stages: &[StageRec]| {
+            let before = local_queue_us(stages, 0, 20 * S, None);
+            let mut row = serde_json::Map::new();
+            row.insert(
+                "args".to_owned(),
+                json!({"stages": {"local_queue_us": before}}),
+            );
+            say_held(&mut row, &held, &guard::Guard::default(), 0, 20 * S, stages);
+            let stages = &row["args"]["stages"];
+            (
+                before,
+                stages["memory_hold_us"].clone(),
+                stages.get("local_queue_us").cloned(),
+            )
+        };
+        // In the queue from 1 s to the run at 12 s, through the hold. The second before the
+        // hold is the inputs', and the wait is the two seconds after it.
+        let through = [
+            stage_of("Local.MaterializeInputs", 0, 2 * S),
+            stage_of("Local.Queued", S, 11 * S),
+            stage_of("Local.Execute", 12 * S, 8 * S),
+        ];
+        assert_eq!(
+            said(&through),
+            (Some(10 * S), json!(8 * S), Some(json!(2 * S)))
+        );
+        // a wait that the hold covers whole is no stage of the row
+        let within = [
+            stage_of("Local.MaterializeInputs", 0, 2 * S),
+            stage_of("Local.Queued", 3 * S, 6 * S),
+            stage_of("Local.Execute", 10 * S, 10 * S),
+        ];
+        assert_eq!(said(&within), (Some(6 * S), json!(8 * S), None));
     }
 }

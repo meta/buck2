@@ -17,6 +17,9 @@
 use fxhash::FxHashMap;
 use serde_json::Value;
 
+use crate::activity::Activity;
+use crate::activity::Interval;
+use crate::activity::shared_us;
 use crate::analyses::about_secs;
 use crate::analyses::fmt_bytes_f;
 use crate::analyses::fmt_dur;
@@ -24,6 +27,7 @@ use crate::analyses::fmt_dur_f;
 use crate::analyses::fmt_n;
 use crate::analyses::test_counts_text;
 use crate::analyses::test_status_words;
+use crate::types::Origin;
 
 /// Bound a full-record preview consistently in the GUI and headless inspector.
 pub(crate) const MAX_DETAIL_RECORD_BYTES: usize = 16 * 1024 * 1024;
@@ -387,8 +391,8 @@ pub const STAGES: &[Stage] = &[
         key: "memory_hold_us",
         plain: "Held back by Buck2",
         says: "Buck2 kept the step from running because memory was short: the step waited \
-               to start, was frozen while it ran, or waited to start again after Buck2 \
-               stopped it.",
+               to start, was frozen while it ran, or waited to run again after Buck2 \
+               killed it.",
         mind: Some(
             "The step was not running in this time. How long it lasts depends on what \
              else Buck2 was running.",
@@ -403,7 +407,7 @@ pub const STAGES: &[Stage] = &[
             "A delayed start is counted from the end of the stage before it: the scheduler \
              records when it let the command go, not when it took hold of it. Time for which \
              a running command was frozen is counted here, and not in execution. A command \
-             that is stopped takes a moment to end: that part of the hold is counted as the \
+             that is killed takes a moment to end: that part of the hold is counted as the \
              discarded run, so this total can be shorter than the hold.",
         ),
         // the window's pale fill for a caution
@@ -412,16 +416,39 @@ pub const STAGES: &[Stage] = &[
     Stage {
         key: "discarded_run_us",
         plain: "Discarded run",
-        says: "A run of the step that Buck2 stopped and discarded because memory was \
+        says: "A run of the step that Buck2 killed and discarded because memory was \
                short. The step ran again later.",
         mind: Some("The work of this run was lost. The run that counted is under execution."),
-        label: "a run that buck2 stopped and discarded",
+        label: "a run that buck2 killed and discarded",
         chip: "discarded run",
         help: "a run of the command that buck2's memory-pressure scheduler killed, to run \
                the command again later",
         prov: StageProv::Client,
         caveat: Some("The run that counted is the execution stage."),
         color: Some([0xee, 0x9a, 0x86]),
+    },
+    Stage {
+        key: "local_queue_us",
+        plain: "Waiting for a local slot",
+        says: "Waiting on the build machine for a free slot to run in: Buck2 limits how many \
+               steps it runs there at once.",
+        mind: Some(
+            "The step was not running in this time. How long it lasts depends on what \
+             else Buck2 was running.",
+        ),
+        label: "waiting for a local slot",
+        chip: "local slot wait",
+        help: "buck2 runs a limited number of commands at once on the build machine; time \
+               here is the command's wait in the local executor's queue, and for a local \
+               resource that it needs \u{2014} no work is happening",
+        prov: StageProv::Client,
+        caveat: Some(
+            "A wait that was cancelled is not counted. Neither is what a memory hold, or \
+             any other recorded state of the command, covers of a wait: that time is \
+             theirs.",
+        ),
+        // paler than the wait for an execution slot, which is its remote counterpart
+        color: Some([0xcf, 0xc9, 0xe6]),
     },
 ];
 
@@ -1207,6 +1234,20 @@ fn cancelled_attempt(args: &Value) -> Option<(bool, &str, i64, i64)> {
         .map(|(name, offset, dur, _)| (name.starts_with("Local."), name, offset, dur))
 }
 
+/// The side of a hybrid race that buck2 cancelled, for the pointer over the bar: whether it
+/// was the local attempt, and how long the attempt had been under way as it was cancelled,
+/// from the start of the first of its states. [`cancelled_attempt`] gives the state that
+/// it was in, which is the last of them and shorter.
+fn cancelled_attempt_took(args: &Value) -> Option<(bool, i64)> {
+    let (local, _, offset, dur) = cancelled_attempt(args)?;
+    let side = if local { "Local." } else { "Re." };
+    let of_the_attempt =
+        |(name, start, ..): &(&str, i64, i64, bool)| name.starts_with(side).then_some(*start);
+    let first = activity_spans(args).filter_map(|span| of_the_attempt(&span));
+    let first = first.min().unwrap_or(offset);
+    Some((local, offset.saturating_add(dur).saturating_sub(first)))
+}
+
 /// A cancelled attempt's stage, in words.
 /// A plain-language name for the stage a hybrid attempt was in.
 pub fn attempt_phase(stage: &str) -> &str {
@@ -1221,6 +1262,195 @@ pub fn attempt_phase(stage: &str) -> &str {
         "Re.Download" => "downloading outputs",
         other => other,
     }
+}
+
+/// The least that a bar has of something for the pointer over the bar to say so: a
+/// millisecond.
+const BAR_HAS_US: i64 = 1_000;
+
+/// When a bar started and how long it took, for the pointer over the bar. `started_us` is
+/// from `origin` to the start of the bar.
+pub fn bar_took(started_us: i64, dur: i64, origin: Origin) -> String {
+    let took = crate::humanize::dur(dur as f64);
+    format!("{}, took {took}", bar_started(started_us, origin))
+}
+
+/// What a time that is told from `origin` counts from, in the words that follow the
+/// time: the heading of a column of such times says it.
+pub fn told_from(origin: Origin) -> &'static str {
+    match origin {
+        Origin::Command => "into the command",
+        Origin::SelectedRun => "into the selected run",
+        Origin::FirstBar => "after the first bar",
+    }
+}
+
+/// When a bar started, in the words of the pointer over the bar: `started_us` is from
+/// `origin` to the start of the bar. A program that selects the bar is told the same.
+pub fn bar_started(started_us: i64, origin: Origin) -> String {
+    let said = |us: i64| crate::humanize::dur(us as f64);
+    let into = told_from(origin);
+    let (with, before) = match origin {
+        Origin::Command => ("with the command", "before the command"),
+        Origin::SelectedRun => ("with the selected run", "before the selected run"),
+        Origin::FirstBar => ("with the first bar", "before the first bar"),
+    };
+    if started_us <= -BAR_HAS_US {
+        let early = said(started_us.saturating_neg());
+        format!("started {early} {before}")
+    } else if started_us < BAR_HAS_US {
+        format!("started {with}")
+    } else {
+        format!("started {} {into}", said(started_us))
+    }
+}
+
+/// When a row started, for its detail: `offset_us` is from `origin` to the start of the row.
+pub fn started_said(offset_us: i64, origin: Origin) -> String {
+    let (after, at, before) = match origin {
+        Origin::Command => (
+            "into the command",
+            "at the start of the command",
+            "before the command",
+        ),
+        // of several runs, the one that is selected
+        Origin::SelectedRun => {
+            let sign = if offset_us < 0 { "" } else { "+" };
+            return format!("{sign}{} from selected run origin", fmt_dur(offset_us));
+        }
+        Origin::FirstBar => (
+            "after the first bar",
+            "at the start of the first bar",
+            "before the first bar",
+        ),
+    };
+    match offset_us {
+        0 => at.to_owned(),
+        early if early < 0 => format!("{} {before}", fmt_dur(early.saturating_neg())),
+        late => format!("{} {after}", fmt_dur(late)),
+    }
+}
+
+/// A moment in words, on the clock that starts at `origin`: `at_us` is from that start. The
+/// `Memory hold` row of a detail says each of its moments so, on the clock that the row
+/// `Started` is on.
+fn moment_said(at_us: i64, origin: Origin) -> String {
+    let (after, at, before) = match origin {
+        Origin::Command => (
+            "into the command",
+            "at the start of the command",
+            "before the command",
+        ),
+        Origin::SelectedRun => (
+            "into the selected run",
+            "at the start of the selected run",
+            "before the selected run",
+        ),
+        Origin::FirstBar => (
+            "after the first bar",
+            "at the start of the first bar",
+            "before the first bar",
+        ),
+    };
+    match at_us {
+        0 => at.to_owned(),
+        early if early < 0 => format!("{} {before}", about_secs(early.saturating_neg())),
+        late => format!("{} {after}", about_secs(late)),
+    }
+}
+
+/// What the bar of a record has besides work, for the pointer over the bar: a line for
+/// each kind of stretch that the bar has, with its length, and none for a kind that it has
+/// none of. The lengths are those of the record's stages, which its detail has too.
+pub fn bar_has(args: &Value) -> Vec<String> {
+    let stage = |key: &str| {
+        let us = args.get("stages")?.get(key)?.as_i64()?;
+        (us >= BAR_HAS_US).then(|| crate::humanize::dur(us as f64))
+    };
+    let mut has = Vec::new();
+    if let Some(waited) = stage("local_queue_us") {
+        has.push(format!("waited {waited} for a local slot"));
+    }
+    if let Some(held) = stage("memory_hold_us") {
+        has.push(format!("held {held} by buck2 for memory"));
+    }
+    if let Some(discarded) = stage("discarded_run_us") {
+        // those that the row has one by one, and those that it only counts
+        let kept = args.pointer("/guard/discarded").and_then(Value::as_array);
+        let unkept = args
+            .pointer("/guard/more/discarded")
+            .and_then(Value::as_u64);
+        has.push(
+            match kept.map_or(1, Vec::len) as u64 + unkept.unwrap_or(0) {
+                0 | 1 => format!("a run of {discarded} was killed and discarded"),
+                runs => format!(
+                    "{} runs of {discarded} in all were killed and discarded",
+                    fmt_n(runs as f64)
+                ),
+            },
+        );
+    }
+    has.extend(bar_is_cut(args));
+    if let Some((local, us)) = cancelled_attempt_took(args).filter(|took| took.1 >= BAR_HAS_US) {
+        let (this, other) = if local {
+            ("local", "remote")
+        } else {
+            ("remote", "local")
+        };
+        has.push(format!(
+            "a {this} attempt of {} was cancelled when the {other} result arrived",
+            crate::humanize::dur(us as f64)
+        ));
+    }
+    has
+}
+
+/// What the pointer says of a bar that is not drawn to its end: for how long it is drawn,
+/// and what its command has more of than a record keeps. A record keeps the first of very
+/// many holds, of very many runs that were discarded and of very many states. The bar is
+/// blank after the last hold or discarded run that is kept, and where its states end
+/// before that, or it has every hold and run, it is drawn in full as far as the last state
+/// that is kept starts.
+fn bar_is_cut(args: &Value) -> Vec<String> {
+    let kept = |list: &str| args.pointer(list).and_then(Value::as_array);
+    let more = |of: &str| args.pointer(of).and_then(Value::as_u64).unwrap_or(0) != 0;
+    let first = |kept: Option<&Vec<Value>>, of: &str| {
+        format!("the first {} {of}", fmt_n(kept.map_or(0, Vec::len) as f64))
+    };
+    let for_the_first = |us: i64| crate::humanize::dur(us.max(0) as f64);
+    let mut said = Vec::new();
+    let holds = more("/guard/more/holds").then(|| first(kept("/guard/holds"), "holds"));
+    let runs =
+        more("/guard/more/discarded").then(|| first(kept("/guard/discarded"), "discarded runs"));
+    let held_from = args.pointer("/guard/more/from_us").and_then(Value::as_i64);
+    let held_from = held_from.filter(|_| holds.is_some() || runs.is_some());
+    if let Some(from) = held_from {
+        let (of, more) = match (holds, runs) {
+            (Some(holds), Some(runs)) => (format!("{holds} and {runs}"), "more of each"),
+            (holds, runs) => (holds.or(runs).unwrap_or_default(), "more"),
+        };
+        said.push(format!(
+            "drawn for its first {} only: retrace keeps {of} of a bar, and this one has {more}",
+            for_the_first(from)
+        ));
+    }
+    // the states are kept in the order of their starts: every state that started before
+    // the last of them is there
+    let limit = crate::activity::MAX_ACTIVITY_SPANS;
+    let states = kept("/activity/spans").filter(|states| {
+        states.len() > limit || (states.len() == limit && more("/activity/rejected"))
+    });
+    let last = states.and_then(|states| states.get(limit - 1));
+    let states_from = last.and_then(|state| state.get(1)?.as_i64());
+    if let Some(from) = states_from.filter(|from| held_from.is_none_or(|held| *from < held)) {
+        said.push(format!(
+            "drawn in full for its first {} only: retrace keeps the first {} states of a bar, \
+             and this one has more",
+            for_the_first(from),
+            fmt_n(limit as f64)
+        ));
+    }
+    said
 }
 
 const CANCELLED_ATTEMPT_HELP: &str = "buck2 ran this action locally and remotely at once and kept \
@@ -2477,8 +2707,10 @@ impl Row {
 /// Everything the popup needs that is not in the record itself.
 #[derive(Clone, Debug, Default)]
 pub struct PopupCtx {
-    /// absolute µs of the first event
+    /// absolute µs of what the row's start is told from
     pub t0: i64,
+    /// what that is
+    pub origin: Origin,
     /// build-median effective preparation rate for >10 MiB logical input sets
     /// (bytes/s); `None` until the analysis pass has run
     pub fetch_med_bps: Option<f64>,
@@ -2549,15 +2781,19 @@ fn failed_cases(a: &Value) -> Option<i64> {
     (failed > 0 && a.get("failed").and_then(Value::as_bool) == Some(true)).then_some(failed)
 }
 
+/// What the detail of a part of the command's own work says that it is. It is no target
+/// and no action, and the window does not call it a step, which is what it calls a step
+/// of the critical path.
+pub const OWN_WORK_CATEGORY: &str = "the command's own work, not an action";
+
 /// The rows of the detail of a step of the command itself, from its record's `args.step`:
-/// what it is called, when it started, how long it took, and what the log says of it. A
-/// step is no command that buck2 ran, so it has no stages, no executor and no digest.
-fn step_rows(name: &str, started: String, dur: i64, step: &Value) -> Vec<Row> {
+/// what it is, when it started, how long it took, and what the log says of it. A step is
+/// no command that buck2 ran, so it has no stages, no executor and no digest. Its name is
+/// the title of its detail, and what buck2 calls its span is in the record alone.
+fn step_rows(started: String, dur: i64, step: &Value) -> Vec<Row> {
     let said = |key: &str| step.get(key).and_then(Value::as_str);
-    let what = said("what").unwrap_or("(unrecorded)");
     let mut rows = vec![
-        Row::plain("Target", name.to_owned()),
-        Row::plain("Category", format!("step of the command \u{2014} {what}")),
+        Row::plain("Category", OWN_WORK_CATEGORY.to_owned()),
         Row::plain("Started", started),
         Row::plain("Wall time", fmt_dur(dur)),
     ];
@@ -2565,9 +2801,12 @@ fn step_rows(name: &str, started: String, dur: i64, step: &Value) -> Vec<Row> {
         ("other_command", "Other command ID"),
         ("command_name", "Other command"),
         ("installer", "Installer"),
+        // of a BXL script, buck2 records the name of its function
+        ("function", "Script function"),
         ("artifact", "Sent"),
         ("path", "File"),
-        ("target", "Test target"),
+        // the target that provides the resource, set up once for the tests that need it
+        ("target", "Local resource"),
     ] {
         if let Some(value) = said(fact) {
             rows.push(Row::plain(key, value.to_owned()));
@@ -2590,11 +2829,8 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
     let ts = rec.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
     let dur = rec.get("dur").and_then(|v| v.as_i64()).unwrap_or(0);
     if let Some(step) = a.get("step") {
-        let started = format!(
-            "+{} from selected run origin",
-            fmt_dur(ts.saturating_sub(ctx.t0))
-        );
-        return step_rows(name, started, dur, step);
+        let started = started_said(ts.saturating_sub(ctx.t0), ctx.origin);
+        return step_rows(started, dur, step);
     }
     let exit = int_of(a, "exit");
     let sig = int_of(a, "sig");
@@ -2649,10 +2885,7 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
     ));
     rows.push(Row::plain(
         "Started",
-        format!(
-            "+{} from selected run origin",
-            fmt_dur(ts.saturating_sub(ctx.t0))
-        ),
+        started_said(ts.saturating_sub(ctx.t0), ctx.origin),
     ));
     rows.push(Row::plain("Wall time", fmt_dur(dur)));
     if let Some(k) = a.get("kind").and_then(|v| v.as_str()) {
@@ -2675,10 +2908,15 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
             failed: true,
         });
     } else if let Some(cases) = failed_cases(a) {
+        // a process whose exit the log lacks is not said to have exited with 0
+        let exited = match a.get("exit") {
+            Some(exit) if exit.is_number() => " (the process itself exited with 0)",
+            _ => "",
+        };
         rows.push(Row {
             key: "Result",
             value: format!(
-                "FAILED: {} test case{} failed (the process itself exited with 0)",
+                "FAILED: {} test case{} failed{exited}",
                 fmt_n(cases as f64),
                 if cases == 1 { "" } else { "s" }
             ),
@@ -2726,7 +2964,10 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
         }
     }
     let mut after = "Action";
-    for row in test_rows(a, dur).into_iter().chain(memory_hold_row(a)) {
+    for row in test_rows(a, dur)
+        .into_iter()
+        .chain(memory_hold_row(rec, ctx))
+    {
         let key = row.key;
         insert_after(&mut rows, after, row);
         after = key;
@@ -2932,12 +3173,15 @@ pub fn popup_rows(rec: &Value, ctx: &PopupCtx) -> Vec<Row> {
 }
 
 /// The most decisions about one command that its `Memory hold` row says one by one. The
-/// record has them all.
+/// record has more of them, and says how many more it does not have.
 const MEMORY_HOLD_LINES: usize = 100;
 
 /// What buck2's memory-pressure scheduler did to the command of a record, from its
-/// `args.guard`: one line for each decision, in order. Times are from the record's start.
-fn memory_hold_row(a: &Value) -> Option<Row> {
+/// `args.guard`: one line for each decision, in order. A moment is said in words, on the
+/// clock that the row `Started` is on, and a length as a length: a time that counted from
+/// the start of the bar would be a second clock in one detail.
+fn memory_hold_row(rec: &Value, ctx: &PopupCtx) -> Option<Row> {
+    let a = rec.get("args")?;
     let guard = a.get("guard")?;
     // a later version may mean other things by the same keys
     if guard.get("version").and_then(Value::as_u64) != Some(1) {
@@ -2951,7 +3195,7 @@ fn memory_hold_row(a: &Value) -> Option<Row> {
     } else {
         "this command"
     };
-    // what the scheduler read as it stopped the command
+    // what the scheduler read as it killed or froze the command
     let read = |event: &Value| {
         let bytes = |key: &str| event.get(key)?.as_f64().filter(|bytes| *bytes > 0.0);
         let mut parts = Vec::new();
@@ -2999,6 +3243,32 @@ fn memory_hold_row(a: &Value) -> Option<Row> {
             lasted.entry(end).or_insert(length);
         }
     }
+    // The scheduler holds the command's attempt on this machine alone. While its attempt
+    // on another machine was under way, the stages count the time as that attempt's, and
+    // not as the hold's: a line says how much of a hold that is.
+    let remote = Activity::from_record(rec).remote();
+    let elsewhere = |end: i64, length: i64| {
+        let hold = Interval {
+            start_us: end.saturating_sub(length),
+            end_us: end,
+        };
+        match shared_us(hold, &remote) {
+            // too short for a line to say
+            shared if shared < 50_000 => String::new(),
+            shared => format!(
+                "; for {} of that its attempt on another machine was under way",
+                about_secs(shared)
+            ),
+        }
+    };
+    // from the start of the clock to the start of the bar, which the events count from
+    let ts = rec.get("ts").and_then(Value::as_i64).unwrap_or(0);
+    let started = ts.saturating_sub(ctx.t0);
+    // a length between two moments of one bar: exact where a tenth of a second says nothing
+    let between = |us: i64| match us {
+        short if short < 50_000 => fmt_dur(short),
+        us => about_secs(us),
+    };
     let mut lines = Vec::new();
     for event in events.iter().take(MEMORY_HOLD_LINES) {
         let (Some(kind), Some(at)) = (
@@ -3008,57 +3278,83 @@ fn memory_hold_row(a: &Value) -> Option<Row> {
             continue;
         };
         let paired = event.get("unpaired").and_then(Value::as_bool) != Some(true);
-        let when = format!("+{}", about_secs(at));
-        let held = about_secs(lasted.get(&at).copied().unwrap_or(0));
+        let when = moment_said(started.saturating_add(at), ctx.origin);
+        let length = lasted.get(&at).copied().unwrap_or(0);
+        let (held, elsewhere) = (about_secs(length), elsewhere(at, length));
         lines.push(match (kind, paired) {
             ("wake_delayed_start", true) => {
-                format!("held for {held} before it started (until {when})")
+                format!("held for {held} before it started, until {when}{elsewhere}")
             }
             ("suspend_kill" | "suspend_freeze", _) => {
-                // A command takes time to stop: its run goes on past the kill. So the row
+                // A command takes time to die: its run goes on past the kill. So the row
                 // says how long the run had lasted at the kill, and when it ended.
                 let run = us(event, "run_offset_us").zip(us(event, "ran_us"));
-                let stopped = match (kind, run) {
-                    ("suspend_kill", Some((start, ran))) if start <= at => format!(
-                        "stopped at {when}, {} into its run (which ended at +{})",
-                        about_secs(at - start),
-                        about_secs(start.saturating_add(ran))
-                    ),
+                let done = match (kind, run) {
+                    // the event of a kill can come after the run that it killed had ended
+                    ("suspend_kill", Some((start, ran))) if start.saturating_add(ran) < at => {
+                        format!(
+                            "killed {when}, {} after its run of {} had ended",
+                            between(at - start.saturating_add(ran)),
+                            about_secs(ran)
+                        )
+                    }
+                    ("suspend_kill", Some((start, ran))) if start <= at => {
+                        let into = about_secs(at - start);
+                        match start.saturating_add(ran) - at {
+                            0 => format!("killed {when}, {into} into its run"),
+                            more => format!(
+                                "killed {when}, {into} into its run; the run ended {} later",
+                                between(more)
+                            ),
+                        }
+                    }
                     ("suspend_kill", Some((start, ran))) => format!(
-                        "stopped at {when}, before it ran (a run that it still started at \
-                         +{} ended at +{})",
-                        about_secs(start),
-                        about_secs(start.saturating_add(ran))
+                        "killed {when}, before it ran; a run that it still started {} later \
+                         lasted {}",
+                        between(start - at),
+                        about_secs(ran)
                     ),
-                    ("suspend_kill", None) => format!("stopped at {when}"),
-                    _ => format!("frozen at {when}"),
+                    ("suspend_kill", None) => format!("killed {when}"),
+                    _ => format!("frozen {when}"),
                 };
                 let unpaired = match (kind, paired) {
                     (_, true) => "",
                     ("suspend_kill", false) => "; no start again is recorded",
                     _ => "; no end of the freeze is recorded",
                 };
-                format!("{stopped}{}{unpaired}", read(event))
+                // what the scheduler read is of the moment of the kill, not of the run's end
+                match read(event) {
+                    read if kind == "suspend_kill" && run.is_some() && !read.is_empty() => {
+                        format!("{done}{unpaired}. At the kill{read}")
+                    }
+                    read => format!("{done}{read}{unpaired}"),
+                }
             }
-            ("wake_retry", true) => format!("started again {held} later (at {when})"),
-            ("wake_unfreeze", true) => format!("ran on {held} later (at {when})"),
+            ("wake_retry", true) => {
+                format!("started again {held} later ({when}){elsewhere}")
+            }
+            ("wake_unfreeze", true) => format!("ran on {held} later ({when}){elsewhere}"),
             ("wake_retry", false) => {
-                format!("started again at {when}; no stop is recorded before it")
+                format!("started again {when}; no kill is recorded before it")
             }
             ("wake_unfreeze", false) => {
-                format!("ran on at {when}; no freeze is recorded before it")
+                format!("ran on {when}; no freeze is recorded before it")
             }
             ("wake_delayed_start", false) => {
-                format!("let go to start at {when}, while it was stopped or frozen: not counted as a hold")
+                format!(
+                    "let go to start {when}, while it was killed or frozen: not counted as a hold"
+                )
             }
             _ => continue,
         });
     }
-    if events.len() > MEMORY_HOLD_LINES {
-        lines.push(format!(
-            "\u{2026} and {} more",
-            fmt_n((events.len() - MEMORY_HOLD_LINES) as f64)
-        ));
+    // those that the record has and the row does not say, and those that the record
+    // itself does not have
+    let unkept = guard.pointer("/more/events").and_then(Value::as_u64);
+    let more =
+        (events.len().saturating_sub(MEMORY_HOLD_LINES) as u64).saturating_add(unkept.unwrap_or(0));
+    if more > 0 {
+        lines.push(format!("\u{2026} and {} more", fmt_n(more as f64)));
     }
     (!lines.is_empty()).then(|| Row::plain("Memory hold", lines.join("\n")))
 }
@@ -3300,6 +3596,8 @@ pub fn prompt_intro() -> String {
 #[derive(Clone, Debug, Default)]
 pub struct PromptCtx<'a> {
     pub t0: i64,
+    /// what the action's start is told from, which `t0` is the time of
+    pub origin: Origin,
     /// 1-based rank of this action by descending duration
     pub rank: usize,
     pub n_events: usize,
@@ -3360,8 +3658,8 @@ pub fn analysis_prompt(rec: &Value, question: &str, ctx: &PromptCtx) -> String {
             ),
         },
         format!(
-            "  started:     +{} from selected run origin",
-            fmt_dur(ts.saturating_sub(ctx.t0))
+            "  started:     {}",
+            started_said(ts.saturating_sub(ctx.t0), ctx.origin)
         ),
         format!(
             "  exit status: {}  signal: {}",
@@ -3438,7 +3736,8 @@ pub struct SummaryFacts {
     pub n_events: i64,
     pub span: i64,
     pub busy: i64,
-    pub nlanes: i64,
+    /// The most of the actions that were there at one time: the lanes that they take alone.
+    pub at_once: i64,
     /// (cache-hit events, Σ args.cache.bytes)
     pub cache_events: Option<(i64, f64)>,
 }
@@ -3454,7 +3753,7 @@ pub fn summary_line(f: &SummaryFacts) -> String {
         } else {
             0.0
         },
-        crate::analyses::fmt_n(f.nlanes as f64)
+        crate::analyses::fmt_n(f.at_once as f64)
     );
     if let Some((nhits, rb)) = f.cache_events {
         if nhits > 0 {
@@ -3507,6 +3806,17 @@ mod tests {
             result(&row(true, json!({"timeout": 1}))),
             said("1 test case")
         );
+        // a process whose exit the log lacks is not said to have exited with 0
+        for exit in [None, Some(Value::Null)] {
+            let mut lacking = row(true, json!({"fail": 1}));
+            let args = lacking["args"].as_object_mut().unwrap();
+            match exit {
+                Some(exit) => args.insert("exit".to_owned(), exit),
+                None => args.remove("exit"),
+            };
+            let said = "FAILED: 1 test case failed".to_owned();
+            assert_eq!(result(&lacking), Some((said, true)));
+        }
         // a process that is failed with no failed test case: its command failed, and the
         // row says nothing of test cases
         assert_eq!(result(&row(true, json!({"pass": 4}))), None);
@@ -3529,6 +3839,7 @@ mod tests {
         });
         let ctx = PopupCtx {
             t0: 0,
+            origin: Origin::Command,
             fetch_med_bps: None,
             iu_inflight: None,
         };
@@ -5412,6 +5723,7 @@ mod tests {
             &rec,
             &PopupCtx {
                 t0: 1_000_100,
+                origin: Origin::Command,
                 fetch_med_bps: None,
                 iu_inflight: None,
             },
@@ -5419,7 +5731,7 @@ mod tests {
         let get = |k: &str| rows.iter().find(|r| r.key == k).map(|r| r.value.clone());
         assert_eq!(get("Target").unwrap(), "z (cxx_link)");
         assert_eq!(get("Category").unwrap(), "cxx_link \u{2014} library");
-        assert_eq!(get("Started").unwrap(), "+100us from selected run origin");
+        assert_eq!(get("Started").unwrap(), "100us into the command");
         assert_eq!(get("Wall time").unwrap(), "800us");
         assert!(get("Stages").unwrap().contains("lookup 100us"));
         assert!(get("Cache").unwrap().contains("HIT"));
@@ -5511,6 +5823,7 @@ mod tests {
             &rec,
             &PopupCtx {
                 t0: 1_000_100,
+                origin: Origin::Command,
                 fetch_med_bps: None,
                 iu_inflight: None,
             },
@@ -5957,6 +6270,7 @@ mod tests {
             "local cache",
             "memory hold",
             "discarded run",
+            "local slot",
         ];
         for (i, w) in chip_words.iter().enumerate() {
             assert!(
@@ -5986,7 +6300,7 @@ mod tests {
             n_events: 404_094,
             span: 707_864_107,
             busy: 2_049_088_194_705,
-            nlanes: 22_082,
+            at_once: 22_082,
             cache_events: Some((191, 34_000_000.0)),
         });
         assert!(s.contains("404,094 actions"), "{s}");
@@ -6007,6 +6321,7 @@ mod tests {
                 PROMPT_PRESETS[0],
                 &PromptCtx {
                     t0: 0,
+                    origin: Origin::Command,
                     rank: 3,
                     n_events: 10,
                     summary: "SUM",
@@ -6038,6 +6353,7 @@ mod tests {
             PROMPT_PRESETS[0],
             &PromptCtx {
                 t0: 0,
+                origin: Origin::Command,
                 rank: 3,
                 n_events: 10,
                 summary: "SUM",
@@ -6098,6 +6414,468 @@ mod tests {
             json!({"args": {"argv": ["<remote>"]}}),
         ] {
             assert_eq!(command_argv(&rec), None, "{rec}");
+        }
+    }
+
+    #[test]
+    fn the_pointer_over_a_bar_says_when_it_started_and_how_long_it_took() {
+        const S: i64 = 1_000_000;
+        let of_command = |started: i64, dur: i64| bar_took(started, dur, Origin::Command);
+        assert_eq!(
+            of_command(6_800_000, 16 * S),
+            "started 6.8 s into the command, took 16 s"
+        );
+        assert_eq!(
+            of_command(100 * S, 184 * S),
+            "started 1.7 minutes into the command, took 3.1 minutes"
+        );
+        // within a millisecond of the command's start, before it or after it
+        for started in [0, 999, -999] {
+            assert_eq!(
+                of_command(started, 2 * S),
+                "started with the command, took 2.0 s",
+                "{started}"
+            );
+        }
+        assert_eq!(
+            of_command(1_000, 2 * S),
+            "started 1.0 ms into the command, took 2.0 s"
+        );
+        // a bar that the log has before the start of its command
+        assert_eq!(
+            of_command(-5 * S, 2 * S),
+            "started 5.0 s before the command, took 2.0 s"
+        );
+        // a time that no log has is said too, and nothing panics
+        assert!(of_command(i64::MIN, i64::MAX).starts_with("started "));
+
+        // the start alone, as a program that selects the bar is told it
+        assert_eq!(
+            bar_started(-5 * S, Origin::Command),
+            "started 5.0 s before the command"
+        );
+        assert_eq!(bar_started(0, Origin::Command), "started with the command");
+        assert_eq!(
+            bar_started(6_800_000, Origin::SelectedRun),
+            "started 6.8 s into the selected run"
+        );
+
+        // a start that is not told from the start of the one command says what it is told
+        // from
+        assert_eq!(
+            bar_took(6_800_000, 16 * S, Origin::FirstBar),
+            "started 6.8 s after the first bar, took 16 s"
+        );
+        assert_eq!(
+            bar_took(0, 16 * S, Origin::FirstBar),
+            "started with the first bar, took 16 s"
+        );
+        assert_eq!(
+            bar_took(6_800_000, 16 * S, Origin::SelectedRun),
+            "started 6.8 s into the selected run, took 16 s"
+        );
+    }
+
+    /// The scheduler freezes the command's attempt on this machine alone. A freeze that
+    /// its attempt on another machine was under way for says how much of it that is, as a
+    /// hold before the start and a kill do.
+    #[test]
+    fn a_freeze_under_an_attempt_on_another_machine_says_how_much_of_it_that_is() {
+        const S: i64 = 1_000_000;
+        // frozen from 8 s to 20 s into its bar, and its remote attempt ran from 10 s to 16 s
+        let frozen = |remote: (i64, i64)| {
+            let rec = json!({
+                "ph": "X", "cat": "recipe", "name": "t2", "ts": 1_002 * S, "dur": 30 * S,
+                "args": {
+                    "guard": {
+                        "version": 1,
+                        "holds": [["frozen", 8 * S, 12 * S]],
+                        "events": [
+                            {"kind": "suspend_freeze", "offset_us": 8 * S},
+                            {"kind": "wake_unfreeze", "offset_us": 20 * S},
+                        ],
+                    },
+                    "activity": {"version": 1, "spans": [
+                        ["Local.Execute", 2 * S, 26 * S, false],
+                        ["Re.Execute", remote.0, remote.1, false],
+                    ]},
+                },
+            });
+            let ctx = PopupCtx {
+                t0: 1_000 * S,
+                ..Default::default()
+            };
+            let rows = popup_rows(&rec, &ctx);
+            let held = rows.iter().find(|row| row.key == "Memory hold");
+            held.expect("the row of the holds").value.clone()
+        };
+        assert_eq!(
+            frozen((10 * S, 6 * S)),
+            "frozen 10.0s into the command\n\
+             ran on 12.0s later (22.0s into the command); for 6.0s of that its attempt on \
+             another machine was under way"
+        );
+        // an attempt that ended before the freeze, or a moment of one, is not said
+        for elsewhere in [(3 * S, 4 * S), (19 * S + 960_000, 5 * S)] {
+            assert_eq!(
+                frozen(elsewhere),
+                "frozen 10.0s into the command\nran on 12.0s later (22.0s into the command)"
+            );
+        }
+    }
+
+    /// A detail has one clock. The `Memory hold` row says each of its moments on the clock
+    /// that the row `Started` is on, in words, and each length as a length: no time of it
+    /// counts from the start of the bar, and none has a `+` before it.
+    #[test]
+    fn the_memory_hold_row_says_its_moments_on_the_clock_of_the_detail() {
+        const S: i64 = 1_000_000;
+        // a bar that starts 40 s into its command: killed 9.8 s into the bar, 7.8 s into
+        // a run that ended 0.2 s later, and started again 20.2 s after the kill
+        let rec = json!({
+            "ph": "X", "cat": "test", "name": "alpha_test (test: Alpha.retried)",
+            "ts": 1_040 * S, "dur": 50 * S,
+            "args": {"test": {"what": "run"}, "guard": {
+                "version": 1,
+                "holds": [["killed", 9_800_000, 20_200_000]],
+                "events": [
+                    {"kind": "suspend_kill", "offset_us": 9_800_000, "run_offset_us": 2 * S,
+                     "ran_us": 8 * S},
+                    {"kind": "wake_retry", "offset_us": 30 * S},
+                ],
+            }},
+        });
+        let said = |t0: i64, origin: Origin| {
+            let ctx = PopupCtx {
+                t0,
+                origin,
+                ..Default::default()
+            };
+            let rows = popup_rows(&rec, &ctx);
+            let value = |key: &str| {
+                rows.iter()
+                    .find(|row| row.key == key)
+                    .map(|row| row.value.clone())
+            };
+            (value("Started").unwrap(), value("Memory hold").unwrap())
+        };
+        let (started, held) = said(1_000 * S, Origin::Command);
+        assert_eq!(started, "40.00s into the command");
+        assert_eq!(
+            held,
+            "killed 49.8s into the command, 7.8s into its run; the run ended 0.2s later\n\
+             started again 20.2s later (70.0s into the command)"
+        );
+        // the other things that a start is told from, each in words
+        let (_, held) = said(1_000 * S, Origin::SelectedRun);
+        assert_eq!(
+            held,
+            "killed 49.8s into the selected run, 7.8s into its run; the run ended 0.2s later\n\
+             started again 20.2s later (70.0s into the selected run)"
+        );
+        let (_, held) = said(1_000 * S, Origin::FirstBar);
+        assert_eq!(
+            held,
+            "killed 49.8s after the first bar, 7.8s into its run; the run ended 0.2s later\n\
+             started again 20.2s later (70.0s after the first bar)"
+        );
+        // a bar that starts before its command, and a moment that is the start of the command
+        let (started, held) = said(1_050 * S, Origin::Command);
+        assert_eq!(started, "10.00s before the command");
+        assert_eq!(
+            held,
+            "killed 0.2s before the command, 7.8s into its run; the run ended 0.2s later\n\
+             started again 20.2s later (20.0s into the command)"
+        );
+        let (_, held) = said(1_049_800_000, Origin::Command);
+        assert!(
+            held.starts_with("killed at the start of the command, 7.8s into its run;"),
+            "{held}"
+        );
+        for origin in [Origin::Command, Origin::SelectedRun, Origin::FirstBar] {
+            let (_, held) = said(1_000 * S, origin);
+            assert!(!held.contains('+'), "{origin:?}: {held}");
+        }
+    }
+
+    #[test]
+    fn the_detail_says_when_its_row_started_from_what_the_trace_has() {
+        const S: i64 = 1_000_000;
+        // one run: the command
+        assert_eq!(
+            started_said(6_800_000, Origin::Command),
+            "6.80s into the command"
+        );
+        assert_eq!(started_said(100, Origin::Command), "100us into the command");
+        assert_eq!(
+            started_said(0, Origin::Command),
+            "at the start of the command"
+        );
+        assert_eq!(
+            started_said(-5 * S, Origin::Command),
+            "5.00s before the command"
+        );
+        // several runs: the run that is selected
+        assert_eq!(
+            started_said(6_800_000, Origin::SelectedRun),
+            "+6.80s from selected run origin"
+        );
+        assert_eq!(
+            started_said(0, Origin::SelectedRun),
+            "+0us from selected run origin"
+        );
+        // a time before it has one sign
+        assert_eq!(
+            started_said(-5 * S, Origin::SelectedRun),
+            "-5.00s from selected run origin"
+        );
+        // no start of a run: the first bar
+        assert_eq!(
+            started_said(6_800_000, Origin::FirstBar),
+            "6.80s after the first bar"
+        );
+        assert_eq!(
+            started_said(0, Origin::FirstBar),
+            "at the start of the first bar"
+        );
+        assert_eq!(
+            started_said(i64::MIN, Origin::Command),
+            format!("{} before the command", fmt_dur(i64::MAX))
+        );
+    }
+
+    #[test]
+    fn the_pointer_over_a_bar_says_only_what_the_bar_has() {
+        const S: i64 = 1_000_000;
+        // a plain bar has nothing to say: it was at work, as far as the log says
+        for plain in [
+            json!({}),
+            json!({"stages": {}}),
+            json!({"stages": {"execute_us": 16 * S, "daemon_us": S}}),
+            // less than a millisecond of anything is not said
+            json!({"stages": {
+                "local_queue_us": 999, "memory_hold_us": 999, "discarded_run_us": 999,
+            }}),
+            json!({"activity": {"spans": [["Local.Execute", 0, 999, true]]}}),
+            // a state that ended is no attempt that was cancelled
+            json!({"activity": {"spans": [["Local.Execute", 0, 5 * S, false]]}}),
+        ] {
+            assert_eq!(bar_has(&plain), Vec::<String>::new(), "{plain}");
+        }
+        // each kind of stretch is said with its length, as the stages of the record have it
+        let waited = json!({"stages": {"local_queue_us": 103_044_227, "execute_us": 24 * S}});
+        assert_eq!(bar_has(&waited), ["waited 1.7 minutes for a local slot"]);
+        let held = json!({"stages": {"memory_hold_us": 56_100_000}});
+        assert_eq!(bar_has(&held), ["held 56 s by buck2 for memory"]);
+        let discarded = json!({
+            "stages": {"discarded_run_us": 21_500_000},
+            "guard": {"version": 1, "discarded": [[2 * S, 21_500_000]]},
+        });
+        assert_eq!(
+            bar_has(&discarded),
+            ["a run of 22 s was killed and discarded"]
+        );
+        // where the record does not list the runs, the stage is of one
+        let unlisted = json!({"stages": {"discarded_run_us": 1_000}});
+        assert_eq!(
+            bar_has(&unlisted),
+            ["a run of 1.0 ms was killed and discarded"]
+        );
+        let twice = json!({
+            "stages": {"discarded_run_us": 30 * S},
+            "guard": {"version": 1, "discarded": [[2 * S, 10 * S], [40 * S, 20 * S]]},
+        });
+        assert_eq!(
+            bar_has(&twice),
+            ["2 runs of 30 s in all were killed and discarded"]
+        );
+        // A row that keeps the first of very many holds: the runs that it only counts are
+        // counted, and the bar says how far it is drawn.
+        let many = json!({
+            "stages": {"memory_hold_us": 30 * S, "discarded_run_us": 240 * S},
+            "guard": {
+                "version": 1,
+                "holds": [["killed", 8_000, 1_000], ["killed", 18_000, 1_000]],
+                "discarded": [[0, 8_000], [10_000, 8_000]],
+                "more": {"events": 59_996, "holds": 29_998, "discarded": 29_998, "from_us": 10 * S},
+            },
+        });
+        assert_eq!(
+            bar_has(&many),
+            [
+                "held 30 s by buck2 for memory",
+                "30,000 runs of 4.0 minutes in all were killed and discarded",
+                "drawn for its first 10 s only: retrace keeps the first 2 holds and the first 2 \
+                 discarded runs of a bar, and this one has more of each",
+            ]
+        );
+        // The note says what is cut. A bar that has all of its holds and not all of its
+        // discarded runs: the holds are not what there is more of.
+        let kills = |holds: usize, more: Value| {
+            let holds: Vec<Value> = (0..holds).map(|n| json!(["killed", n * 10, 5])).collect();
+            let discarded: Vec<Value> = (0..1_000).map(|n| json!([n * 10, 5])).collect();
+            let args = json!({"guard": {
+                "version": 1, "holds": holds, "discarded": discarded, "more": more,
+            }});
+            bar_has(&args).pop()
+        };
+        assert_eq!(
+            kills(
+                600,
+                json!({"discarded": 600, "discarded_us": 3_000, "from_us": 6 * S})
+            )
+            .as_deref(),
+            Some(
+                "drawn for its first 6.0 s only: retrace keeps the first 1,000 discarded runs of \
+                 a bar, and this one has more"
+            )
+        );
+        assert_eq!(
+            kills(1_000, json!({"holds": 5, "holds_us": 25, "from_us": 6 * S})).as_deref(),
+            Some(
+                "drawn for its first 6.0 s only: retrace keeps the first 1,000 holds of a bar, \
+                 and this one has more"
+            )
+        );
+        // more decisions than are kept, and every hold and discarded run: nothing is cut
+        assert_eq!(kills(600, json!({"events": 5})), None);
+
+        // A bar that has all of its holds and not all of its states is drawn in full as far
+        // as the last state that it has starts: 16,384 states of 100 us, 1 ms apart.
+        let limit = crate::activity::MAX_ACTIVITY_SPANS as i64;
+        let states = |count: i64, rejected: Option<i64>, guard: Value| {
+            let spans: Vec<Value> = (0..count)
+                .map(|n| json!(["Local.Execute", n * 1_000, 100, false]))
+                .collect();
+            let mut activity = json!({"version": 1, "spans": spans});
+            if let Some(rejected) = rejected {
+                activity["rejected"] = json!(rejected);
+            }
+            bar_has(&json!({"activity": activity, "guard": guard}))
+        };
+        let no_hold = json!({"version": 1, "holds": [["frozen", 0, 5]]});
+        let in_full = "drawn in full for its first 16 s only: retrace keeps the first 16,384 \
+                       states of a bar, and this one has more";
+        assert_eq!(states(limit, Some(3_000), no_hold.clone()), [in_full]);
+        // a record that has more states than a reader takes
+        assert_eq!(states(limit + 5, None, no_hold.clone()), [in_full]);
+        // every state that there is, as many as a record can keep, and fewer: not cut
+        assert_eq!(states(limit, None, no_hold.clone()), [""; 0]);
+        assert_eq!(states(limit - 1, Some(2), no_hold), [""; 0]);
+        // More holds than are kept, too. Where the holds that are kept end after the
+        // states do, the bar is drawn in full as far as the states, and blank after the
+        // holds: the note says both.
+        let holds: Vec<Value> = (0..1_000).map(|n| json!(["killed", n * 10, 5])).collect();
+        let held = |from_us: i64| {
+            json!({
+                "version": 1,
+                "holds": holds,
+                "more": {"holds": 7, "holds_us": 35, "from_us": from_us},
+            })
+        };
+        assert_eq!(
+            states(limit, Some(1), held(20 * S)),
+            [
+                "drawn for its first 20 s only: retrace keeps the first 1,000 holds of a bar, \
+                 and this one has more",
+                in_full,
+            ]
+        );
+        // where they end before the states do, nothing is drawn after them
+        assert_eq!(
+            states(limit, Some(1), held(10 * S)),
+            [
+                "drawn for its first 10 s only: retrace keeps the first 1,000 holds of a bar, \
+                 and this one has more"
+            ]
+        );
+        // the side of a race that was cancelled, with the stage it was in
+        let local = json!({"activity": {"spans": [
+            ["Re.Execute", 0, 9 * S, false],
+            ["Local.Execute", S, 8 * S, true],
+        ]}});
+        assert_eq!(
+            bar_has(&local),
+            ["a local attempt of 8.0 s was cancelled when the remote result arrived"]
+        );
+        let remote = json!({"activity": {"spans": [["Re.Queue", 0, 1_000, true]]}});
+        assert_eq!(
+            bar_has(&remote),
+            ["a remote attempt of 1.0 ms was cancelled when the local result arrived"]
+        );
+        // The length is the attempt's, from the first of its states to the cancel, and not
+        // that of the state it was in: sent 3 s into the action, queued, the worker fetched
+        // its inputs and ran for 114 s.
+        let sent = json!({"activity": {"spans": [
+            // what the client and the local attempt did before it is no part of it
+            ["ReUpload", 0, 59 * S, false],
+            ["Local.Queued", S, 5 * S, false],
+            ["Re.Queue", 60 * S, S, false],
+            ["Re.WorkerDownload", 61 * S, 34 * S, false],
+            ["Local.Execute", 6 * S, 200 * S, false],
+            ["Re.Execute", 95 * S, 114 * S, true],
+        ]}});
+        assert_eq!(
+            bar_has(&sent),
+            ["a remote attempt of 2.5 minutes was cancelled when the local result arrived"]
+        );
+        // a local attempt with its wait for a slot
+        let waited = json!({"activity": {"spans": [
+            ["Re.Execute", 0, 200 * S, false],
+            ["Local.Queued", 10 * S, 100 * S, false],
+            ["Local.Execute", 110 * S, 5 * S, true],
+        ]}});
+        assert_eq!(
+            bar_has(&waited),
+            ["a local attempt of 1.8 minutes was cancelled when the remote result arrived"]
+        );
+        // a bar with all of it says each, in one order
+        let all = json!({
+            "stages": {
+                "local_queue_us": 3 * S, "memory_hold_us": 4 * S, "discarded_run_us": 5 * S,
+            },
+            "activity": {"spans": [["Local.Execute", S, 6 * S, true]]},
+        });
+        assert_eq!(
+            bar_has(&all),
+            [
+                "waited 3.0 s for a local slot",
+                "held 4.0 s by buck2 for memory",
+                "a run of 5.0 s was killed and discarded",
+                "a local attempt of 6.0 s was cancelled when the remote result arrived",
+            ]
+        );
+    }
+
+    /// What each kind of stretch of a bar means is said once, in the page of Help that
+    /// explains the window, in the words that the pointer over a bar uses.
+    #[test]
+    fn help_says_what_each_kind_of_stretch_of_a_bar_means() {
+        let page = include_str!("../docs/getting-started.md");
+        // a checkout whose lines end in another way has the same words
+        for page in crate::with_each_line_end(page) {
+            let page = page.split_whitespace().collect::<Vec<_>>().join(" ");
+            for said in [
+                "**Solid**: the command was at work",
+                "it waited for a local slot",
+                "it was held by buck2 for memory",
+                "a run that was killed and discarded",
+                "work that was cancelled",
+                "**Blank**: the log does not say what the command was doing",
+                // what a bar is where its stretches are too short to be seen
+                "Where stretches are too short to be seen one by one, many to a pixel, the bar \
+                 is there in a mix of their colours, by how much of that time each has.",
+                // and where such a bar is hatched
+                "Hatching is drawn there only where what is hatched has most of that time: a \
+                 bar that is mostly at work shows many short holds as a tint, and not as \
+                 hatching. Zoom in to see each of them.",
+                // and what else a blank stretch can be
+                "The bar of a command that Buck2 held or killed more often than retrace \
+                 keeps one by one is blank after the last hold or kill that is kept, and \
+                 the note at the pointer over it says so",
+            ] {
+                assert!(page.contains(said), "{said}");
+            }
         }
     }
 }

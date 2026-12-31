@@ -92,6 +92,7 @@ use crate::graph::SavedGraph;
 use crate::ingest::Staged;
 use crate::parse;
 use crate::types::Act;
+use crate::types::AtOnce;
 use crate::types::Band;
 use crate::types::CLASS_NAMES;
 use crate::types::Health;
@@ -100,7 +101,7 @@ use crate::types::Trace;
 use crate::types::TraceSource;
 
 /// The format of the file. A file of another format is refused.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 5;
 const HEADER_BYTES: u64 = 1024;
 const BUFFER_BYTES: usize = 1 << 20;
 /// The action rows of one chunk of a table that is written from memory: as many as the
@@ -192,15 +193,15 @@ struct Header {
     note: Part,
 }
 
-/// The tables of a trace as the file keeps them: `acts`, `names`, `lanes`, `bands`, `dirs`,
-/// `whys`, `run_ids`, `span`, `t0_abs`, `busy`, `n_failed`, `n_hits`, `class_count`,
-/// `class_time`, and of its health the warnings and the counts of dropped lines, rejected
-/// fields and runs with no end.
+/// The tables of a trace as the file keeps them: `acts`, `names`, `lanes`, `bands` with
+/// `at_once`, `dirs`, `whys`, `run_ids`, `span`, `t0_abs`, `busy`, `n_failed`, `n_hits`,
+/// `class_count`, `class_time`, and of its health the warnings and the counts of dropped
+/// lines, rejected fields and runs with no end.
 type SavedTrace = (
     Vec<Act>,
     Vec<String>,
     Vec<Lane>,
-    Vec<Band>,
+    (Vec<Band>, AtOnce),
     Vec<String>,
     Vec<String>,
     Vec<String>,
@@ -450,7 +451,7 @@ impl Writer {
                 &trace.acts,
                 &trace.names,
                 &trace.lanes,
-                &trace.bands,
+                (&trace.bands, &trace.at_once),
                 &trace.dirs,
                 &trace.whys,
                 &trace.run_ids,
@@ -818,7 +819,7 @@ impl Conversion {
             acts,
             names,
             lanes,
-            bands,
+            (bands, at_once),
             dirs,
             whys,
             run_ids,
@@ -837,6 +838,7 @@ impl Conversion {
             acts,
             names,
             lanes,
+            at_once,
             span,
             t0_abs,
             busy,
@@ -913,7 +915,7 @@ mod tests {
     use crate::ingest::testlog;
 
     /// The version of the converter that the files of these tests say made them.
-    const VERSION: u32 = 24;
+    const VERSION: u32 = 30;
 
     /// Loads the build whose rows are in `trace_file`, with the graph of `graph_file` if
     /// that is a graph, as the readers of those files load it. Writes the conversion file
@@ -1246,14 +1248,14 @@ mod tests {
         assert_eq!(
             header.trim_end(),
             concat!(
-                r#"{"retrace_conversion":3,"of":{"conversion_version":24,"run":"small","cap"#,
-                r#"ture":"stamp","phases":false},"bytes":2128,"store":{"at":1024,"len":0},""#,
+                r#"{"retrace_conversion":5,"of":{"conversion_version":30,"run":"small","cap"#,
+                r#"ture":"stamp","phases":false},"bytes":2133,"store":{"at":1024,"len":0},""#,
                 r#"rows":{"at":1024,"len":537,"hash":"b6b402e211a2a3ccc6f230e55460f2714baa7"#,
-                r#"7f7149f6c3249a93a310ac87aec"},"table":{"at":1561,"len":139,"hash":"81c32dc"#,
-                r#"c77253ef1412b4f3c2f38628e02b12b0ae1ad388e0bae9c11f0ee7010"},"trace":{"at"#,
-                r#"":1700,"len":116,"hash":"785c9a2dd85168f0678e5831c2eeb6133988ccdd4dd625e"#,
-                r#"5e0a4158957e38ad0"},"graph":{"at":1816,"len":156,"hash":"3b447315b8c987d"#,
-                r#"a08156a56ce7b204f882488b119328b1cfbe8d32b75a5f5eb"},"note":{"at":1972,"l"#,
+                r#"7f7149f6c3249a93a310ac87aec"},"table":{"at":1561,"len":140,"hash":"06a036b"#,
+                r#"c03818c4a743ff136a9fd966dba6e323baeace4539b999fe92af501ba"},"trace":{"at"#,
+                r#"":1701,"len":120,"hash":"78e898550edad5a0926a26a315e309e5d40cf8a2e77c44b"#,
+                r#"2d50e7e0790b0eb49"},"graph":{"at":1821,"len":156,"hash":"3b447315b8c987d"#,
+                r#"a08156a56ce7b204f882488b119328b1cfbe8d32b75a5f5eb"},"note":{"at":1977,"l"#,
                 r#"en":156,"hash":"b6fc9aa530f16764af373995f192835a39b1b17e56424b9f3726d569"#,
                 r#"896f0a8e"}}"#,
             )
@@ -1304,21 +1306,22 @@ mod tests {
             part(&kept.header.table),
             concat!(
                 "02010001000000000000000100000000000000000000fb00021e000000000000000000000000",
-                "000000000000000000000000000100000100010101010e000000000000000000000000000000",
-                "00000000010100020600000000000000000000020503030b6378785f636f6d70696c65046c69",
-                "6e6b0943616e63656c6c6564010863656c6c2f2f3a61020000",
+                "00000000000000000000000000000100000100010101010e0000000000000000000000000000",
+                "0000000000010100020600000000000000000000020503030b6378785f636f6d70696c65046c",
+                "696e6b0943616e63656c6c6564010863656c6c2f2f3a61020000",
             )
         );
-        // Two actions of 13 fields each, their names, one lane, one band, the three tables
-        // of one name each, the figures, the class totals, and a health with no warning. The
-        // bar of the second is of the class `cache`: a cache served the action.
+        // Two actions of 13 fields each, their names, one lane, one band, the most actions
+        // at one time (one, and no runs to tell apart), the three tables of one name each,
+        // the figures, the class totals, and a health with no warning. The bar of the
+        // second is of the class `cache`: a cache served the action.
         assert_eq!(
             part(&kept.header.trace),
             concat!(
                 "0200280000000060c10000000000280a00060201fb2101a401fcfffffffffcffffffff000100",
                 "00000000001c400209636f6d70696c652061066c696e6b206101000228010001056275636b32",
-                "0101640101770105736d616c6c32fbd00732000101000000000001002800000000000a000000",
-                "0000",
+                "01000101640101770105736d616c6c3cfbd0073200010100000000000100002800000000000a",
+                "000000000000",
             )
         );
         // The header line and its length before it, the two names, what each is, the
@@ -1374,16 +1377,16 @@ mod tests {
         );
         assert_eq!(
             said("of-another-converter", &bytes, VERSION + 1),
-            "FILE: this conversion was made by version 24 of the converter, and this retrace \
-             converts as version 25: the log has to be converted again"
+            "FILE: this conversion was made by version 30 of the converter, and this retrace \
+             converts as version 31: the log has to be converted again"
         );
         let mut later = bytes.clone();
-        let format = b"{\"retrace_conversion\":3,";
+        let format = b"{\"retrace_conversion\":5,";
         assert!(later.starts_with(format));
-        later[format.len() - 2] = b'4';
+        later[format.len() - 2] = b'6';
         assert_eq!(
             said("of-another-format", &later, VERSION),
-            "FILE: this conversion is kept in format 4, and this retrace reads format 3: \
+            "FILE: this conversion is kept in format 6, and this retrace reads format 5: \
              another version of retrace wrote it"
         );
         let not_one = "FILE: this is not a conversion that retrace keeps: it does not begin with \

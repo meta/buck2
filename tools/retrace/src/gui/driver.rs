@@ -3092,12 +3092,27 @@ impl Driven for Ready {
         self.navigate(chosen, self.canvas_w, self.canvas_h);
         self.clamp_view(self.canvas_w, self.canvas_h);
         let picked = tr.acts[chosen];
+        // The time is the ruler's, which `show` takes. The note at the pointer tells the
+        // start of a bar from the start of its command, or of its run: where that is not
+        // where the ruler starts, the answer has the words of the note too, so that one
+        // bar has one start whoever asks.
+        let from = tr.run_origin_us(self.run_id.as_deref());
+        let started = tr.t0_abs.saturating_add(picked.ts).saturating_sub(from);
+        let on_the_ruler = if started == picked.ts {
+            ""
+        } else {
+            " on the ruler"
+        };
         let mut said = format!(
-            "selected {}, which starts at {:.3} s and takes {:.3} s",
+            "selected {}, which starts at {:.3} s{on_the_ruler} and takes {:.3} s",
             name(chosen),
             picked.ts as f64 / 1e6,
             picked.dur as f64 / 1e6
         );
+        if started != picked.ts {
+            let started = crate::detail::bar_started(started, tr.origin());
+            said.push_str(&format!("; it {started}"));
+        }
         if fit.len() > 1 {
             said.push_str(&format!(
                 ": the longest of the {} {many} of that name",
@@ -3231,13 +3246,20 @@ impl Driven for App {
 }
 
 /// What there is to select on the timeline of a command, for the answers of `select`: one
-/// of them, and many. A command may have run tests, and may have steps of its own there.
-fn selectable(tests: bool, steps: bool) -> (&'static str, &'static str) {
-    match (tests, steps) {
+/// of them, and many. A command may have run tests, and may have bars of its own work
+/// there.
+fn selectable(tests: bool, own_work: bool) -> (&'static str, &'static str) {
+    match (tests, own_work) {
         (false, false) => ("action", "actions"),
         (true, false) => ("action or test", "actions and tests"),
-        (false, true) => ("action or step", "actions and steps"),
-        (true, true) => ("action, test or step", "actions, tests and steps"),
+        (false, true) => (
+            "action or part of the command's own work",
+            "actions and parts of the command's own work",
+        ),
+        (true, true) => (
+            "action, test or part of the command's own work",
+            "actions, tests and parts of the command's own work",
+        ),
     }
 }
 
@@ -3263,21 +3285,31 @@ mod tests {
 
     #[test]
     fn select_names_what_the_timeline_of_the_command_has() {
-        let manual = include_str!("../../docs/driving.md");
+        // a checkout whose lines end in another way has the same words
+        let manuals = crate::with_each_line_end(include_str!("../../docs/driving.md"));
         for (tests, steps, one, many) in [
             (false, false, "action", "actions"),
             (true, false, "action or test", "actions and tests"),
-            (false, true, "action or step", "actions and steps"),
+            (
+                false,
+                true,
+                "action or part of the command's own work",
+                "actions and parts of the command's own work",
+            ),
             (
                 true,
                 true,
-                "action, test or step",
-                "actions, tests and steps",
+                "action, test or part of the command's own work",
+                "actions, tests and parts of the command's own work",
             ),
         ] {
             assert_eq!(selectable(tests, steps), (one, many));
-            for says in [one, many] {
-                assert!(manual.contains(says), "docs/driving.md: {says}");
+            // the manual has each, on one line or over two
+            for manual in &manuals {
+                let manual = manual.split_whitespace().collect::<Vec<_>>().join(" ");
+                for says in [one, many] {
+                    assert!(manual.contains(says), "docs/driving.md: {says}");
+                }
             }
         }
     }
@@ -5091,11 +5123,16 @@ mod tests {
         ("gui/command_ui.rs", "hyperlink", 1),
         ("gui/detail_ui.rs", ".copy_text(", 5),
         ("gui/execution_ui.rs", ".copy_text(", 3),
+        // the page of the test session, where a test's detail says that it has what the
+        // test printed
+        ("gui/execution_ui.rs", "hyperlink", 1),
         // the page that starts a report asks first, so that it does not say that it copied
         ("gui/help_menu.rs", ".copy_text(", 1),
         ("gui/help_menu.rs", "hyperlink", 3),
         // the ink that a look writes its links in: it opens nothing
         ("gui/looks.rs", "hyperlink", 3),
+        // the page of the test session, in the overview
+        ("gui/panels.rs", "hyperlink", 1),
         ("gui/rerun_ui.rs", ".copy_text(", 1),
         ("gui/rerun_ui.rs", "hyperlink", 1),
         // Outside::ChooseFile

@@ -58,7 +58,6 @@ use crate::graph::UnwrittenRows;
 use crate::parse;
 use crate::parse::ChunkOut;
 use crate::parse::KeptRow;
-use crate::types::F_NOT_RECIPE;
 use crate::types::Trace;
 
 /// What is to be made of the log beside the trace.
@@ -407,7 +406,7 @@ impl Want<'_> {
             }
             if taken
                 && let (Some(name), Some(act)) = (self.keep, chunk.acts().last())
-                && act.flags & F_NOT_RECIPE == 0
+                && !act.is_bookkeeping()
                 && chunk.name(act) == name
             {
                 let mut line = serde_json::to_vec(&row)?;

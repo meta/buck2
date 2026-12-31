@@ -49,9 +49,9 @@ use crate::types::Outcome;
 
 /// Bump when scan/emission semantics change, even if the wire format does
 /// not. This is deliberately independent of GUI-only binary rebuilds.
-/// Version 24 gives the bar of an action the class that its category says, as the tables
-/// and the action's detail do.
-pub(super) const CONVERSION_VERSION: u32 = 24;
+/// Version 30 starts the command of a log with no start time in its header at the log's
+/// first event, and not at the first of all times.
+pub(super) const CONVERSION_VERSION: u32 = 30;
 
 #[cfg(not(unix))]
 fn content_digest(path: &Path, cancel: Option<&AtomicBool>) -> anyhow::Result<[u8; 20]> {

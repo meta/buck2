@@ -617,14 +617,15 @@ fn main() {
         retrace::humanize::count(selected.cache_hits as u64),
         retrace::humanize::count(selected.failed as u64),
         selected.span_us as f64 / 1e6,
-        selected.lanes,
+        selected.at_once,
         match run_id {
             Some(r) => format!(" | run {r}"),
             None => String::new(),
         }
     );
     let run = tr.run_named(run_id);
-    let tests = run.and_then(|run| analyses::tests_overview(run.tests.as_ref(), run.ts));
+    let tests = run
+        .and_then(|run| analyses::tests_overview(run.tests.as_ref(), run.clock(tr.t0_abs), None));
     if let Some(tests) = tests {
         println!(
             "{}: {}{}",

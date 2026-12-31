@@ -45,6 +45,8 @@ use crate::config::stage_color;
 use crate::dag;
 use crate::detail;
 use crate::humanize;
+use crate::types::F_STEP;
+use crate::types::F_TEST;
 use crate::types::Trace;
 
 /// A legend entry: `mark` in `colour`, then `name` in the text colour. A dark or a pale colour
@@ -465,6 +467,7 @@ fn prompt_for(tr: &Trace, d: &Detail, summary: &str, n_events: usize, q: Option<
                     .pointer("/args/run")
                     .and_then(serde_json::Value::as_str),
             ),
+            origin: tr.origin(),
             rank: d.rank,
             n_events,
             summary,
@@ -1211,7 +1214,8 @@ fn activity_color(name: &str) -> egui::Color32 {
         "Re.WorkerUpload" => "upload_us",
         "Re.Download" => "download_us",
         "Re.Execute" | "Local.Execute" | "Local.WorkerExecute" => "execute_us",
-        "Guard.DelayedStart" | "Guard.Stopped" | "Guard.Frozen" => "memory_hold_us",
+        "Guard.DelayedStart" | "Guard.Killed" | "Guard.Frozen" => "memory_hold_us",
+        "Local.Queued" | "Local.AcquireLocalResource" => "local_queue_us",
         n if n.starts_with("Re.Queue") || n.ends_with("Queued") => "queue_us",
         _ => "daemon_us",
     };
@@ -1254,7 +1258,8 @@ fn det_activity(ui: &mut egui::Ui, d: &Detail, out: &mut DetOut) {
         } else {
             "canceled or discarded"
         };
-        ui.weak(format!("Time since this action started. Rows can overlap; hatching means {hatching}, not idle. Hover for exact boundaries."));
+        // the one place of a detail whose times are not on the clock of the window
+        ui.weak(format!("Times count from the start of this bar. Rows can overlap; hatching means {hatching}, not idle. Hover for exact boundaries."));
         let label_w = 130.0_f32.min(ui.available_width() * 0.35);
         let row_h = 22.0;
         egui::ScrollArea::vertical().id_salt(("activity-axis", d.idx))
@@ -1307,7 +1312,7 @@ fn det_activity(ui: &mut egui::Ui, d: &Detail, out: &mut DetOut) {
                         if resp.hover_pos().is_some_and(|pos| r.expand(1.0).contains(pos)) {
                             hover = Some(format!("{} ({})\n+{} µs .. +{} µs · {}\n{}\nClient-clock observation; a state ending does not establish worker success or its underlying cause.",
                                 s.label, s.name, s.start_us, s.end_us, humanize::dur((s.end_us - s.start_us) as f64),
-                                if s.cancelled { "Recorded cancellation" } else if s.discarded { "Stopped by buck2 and discarded" } else { "Recorded state end" }));
+                                if s.cancelled { "Recorded cancellation" } else if s.discarded { "Killed by buck2 and discarded" } else { "Recorded state end" }));
                         }
                     }
                 }
@@ -1802,6 +1807,16 @@ pub fn show_detail_ui(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
         let have_dag = matches!(&app.gstate, GState::Ready { dag: Some(_), .. });
         let name = app.tr.names[app.tr.acts[aidx].name as usize].clone();
         let short: String = name.chars().take(48).collect();
+        // A test, and what the command itself did, is no action, and is not in the graph
+        // of the actions.
+        let flags = app.tr.acts[aidx].flags;
+        let no_action = if flags & F_STEP != 0 {
+            Some(detail::OWN_WORK_CATEGORY)
+        } else if flags & F_TEST != 0 {
+            Some("a test, not an action")
+        } else {
+            None
+        };
         let mut close = false;
         let mut req: Option<(bool, bool)> = None;
         let (_, dismissed) = widgets::ctx_menu(ctx, "actmenu", menu, |ui| {
@@ -1809,18 +1824,22 @@ pub fn show_detail_ui(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                 ui.set_min_width(240.0);
                 ui.label(egui::RichText::new(&short).monospace().size(10.5));
                 ui.separator();
-                for (up, list, label) in [
+                let ancestry = [
                     (true, false, "Highlight ancestors"),
                     (false, false, "Highlight descendants"),
                     (true, true, "List ancestors\u{2026}"),
                     (false, true, "List descendants\u{2026}"),
-                ] {
+                ];
+                for (up, list, label) in ancestry.into_iter().filter(|_| no_action.is_none()) {
                     if ui.add_enabled(have_dag, egui::Button::new(label)).clicked() {
                         req = Some((up, list));
                         close = true;
                     }
                 }
-                if !have_dag {
+                if let Some(no_action) = no_action {
+                    let said = format!("{no_action}: it has no ancestors and no descendants");
+                    ui.label(egui::RichText::new(said).size(10.0).weak());
+                } else if !have_dag {
                     ui.label(
                         egui::RichText::new("needs the dependency graph")
                             .size(10.0)
@@ -1867,7 +1886,10 @@ pub fn show_detail_ui(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     key,
                     cur,
                     &mut nav,
-                    ActTableOpts::default(),
+                    ActTableOpts {
+                        run: app.run_id.as_deref(),
+                        ..Default::default()
+                    },
                 )
                 .map(|v| (key, v));
             },
@@ -2724,7 +2746,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                 cur,
                 &mut table_nav,
                 ActTableOpts {
-                    origin_us: Some(app.tr.run_origin_us(app.run_id.as_deref())),
+                    run: app.run_id.as_deref(),
                     exec_us: Some(&exec_map),
                     // savings apply to the LIVE critical path; a
                     // simulated path's sensitivities would need a
@@ -2735,6 +2757,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                         None
                     },
                     data: None,
+                    kinds: None,
                     dur_us: dur_map.as_ref(),
                     sec: Some(&mut row_sec),
                     selected: Some(list[step]),
@@ -3023,6 +3046,7 @@ pub fn build_detail(app: &Ready, idx: usize) -> Option<Detail> {
     let iu_inflight = iu_admission_depth(app, &rec, a.ts);
     let ctx = detail::PopupCtx {
         t0: app.tr.run_origin_us(app.run_id.as_deref()),
+        origin: app.tr.origin(),
         fetch_med_bps,
         iu_inflight,
     };
@@ -3776,6 +3800,20 @@ mod tests {
             in_view_says(&stagebar::BarState::default()),
             "0% to 100% across the bar"
         );
+    }
+
+    /// The chronology draws a wait for a slot on the build machine in the colour of its
+    /// own stage, and a wait in the remote queue in the colour of that one.
+    #[test]
+    fn the_chronology_draws_a_wait_for_a_local_slot_in_the_colour_of_its_stage() {
+        let of = |key: &str| {
+            let stage = detail::STAGES.iter().position(|s| s.key == key);
+            stage_color(stage.expect("a stage of that key"))
+        };
+        for wait in ["Local.Queued", "Local.AcquireLocalResource"] {
+            assert_eq!(activity_color(wait), of("local_queue_us"), "{wait}");
+        }
+        assert_eq!(activity_color("Re.Queue"), of("queue_us"));
     }
 
     #[test]

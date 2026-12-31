@@ -22,10 +22,31 @@ use super::widgets::TRow;
 use super::widgets::Tbl;
 use super::widgets::act_table;
 use super::widgets::draw_tbl;
+use super::widgets::is_web_address;
 use super::widgets::popup;
 use super::widgets::popup_raise;
 use crate::analyses;
 use crate::humanize;
+
+/// What the times of the stall audit's windows count from, for the run `run`: how far
+/// that is before the zero of the timeline, which the windows are kept from, and the
+/// heading of their column, which says what it is.
+fn stall_window_clock(tr: &crate::types::Trace, run: Option<&str>) -> (i64, String) {
+    let from = tr.t0_abs.saturating_sub(tr.run_origin_us(run));
+    let heading = format!("Window ({})", crate::detail::told_from(tr.origin()));
+    (from, heading)
+}
+
+/// A window of the stall audit, from `t0` to `t1` on the timeline, whose zero is `from`
+/// after what the times are told from: its two times, each with its sign, and its length.
+fn stall_window(t0: i64, t1: i64, from: i64) -> String {
+    format!(
+        "{} .. {}  ({})",
+        humanize::offset(t0.saturating_add(from)),
+        humanize::offset(t1.saturating_add(from)),
+        humanize::dur((t1 - t0) as f64)
+    )
+}
 
 /// The parts of the window, and what to call them. Aaron asked for these
 /// names so we could talk about the same thing; they are the vocabulary the
@@ -33,12 +54,15 @@ use crate::humanize;
 const PARTS: [(&str, &str); 10] = [
     (
         "timeline",
-        "the big panel: one row per lane, one bar per action",
+        "the big panel: one row per lane, and a bar for each action, each test and each \
+         part of the command's own work",
     ),
     (
         "lane",
-        "a row. Lanes are packed, not threads \u{2014} a build has as \
-         many as it had actions in flight at its peak",
+        "a row. Lanes are packed, not threads \u{2014} the actions of a build take as \
+         many as were in flight at its peak. Tests and the command's own work are in the \
+         first lanes, and the timeline has more lanes where those need more, or ran while \
+         it built",
     ),
     (
         "lane gutter",
@@ -47,8 +71,12 @@ const PARTS: [(&str, &str); 10] = [
     ),
     (
         "bar",
-        "one action. Colored coverage comes only from positioned observations; \
-         neutral portions have no positioned evidence. Stage totals are in details",
+        "one action, one test or one part of the command's own work. It is solid where \
+         the command was at work, as far as the log says. A paler or a hatched stretch \
+         is a wait, a hold or work that did not count, and a blank one is time that the \
+         log says nothing of, or that retrace does not keep: Help \u{2192} Getting started \
+         says which is which, under \
+         \u{201c}Read the window\u{201d}. Stage totals are in details",
     ),
     ("time ruler", "the tick row along the top of the timeline"),
     (
@@ -196,7 +224,7 @@ static BREAKDOWN: Panel = Panel::new(
 );
 static RULE_SITES: Panel = Panel::new("Busiest categories", |p| &mut p.rule_sites, [1000.0, 640.0]);
 static PEERS: Panel = Panel::new("Exec-peer percentiles", |p| &mut p.peers, [900.0, 640.0]);
-static TOP_MEM: Panel = Panel::new(
+pub(super) static TOP_MEM: Panel = Panel::new(
     "Top memory (peak memory)",
     |p| &mut p.top_mem,
     [1200.0, 640.0],
@@ -222,8 +250,9 @@ static STALL: Panel = Panel::new(
     |p| &mut p.stall,
     [1100.0, 640.0],
 );
+/// The longest rows of the command: its actions, its tests and what the command itself did.
 pub(super) static LONGEST: Panel =
-    Panel::new("Longest actions", |p| &mut p.longest, [1200.0, 640.0]);
+    Panel::new("What took longest", |p| &mut p.longest, [1200.0, 640.0]);
 pub(super) static FAILED: Panel = Panel::new("Failed actions", |p| &mut p.failed, [1200.0, 640.0]);
 pub(super) static RETRIED: Panel =
     Panel::new("Retried actions", |p| &mut p.retried, [1100.0, 640.0]);
@@ -310,7 +339,21 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                             ui.scope(|ui| {
                                 ui.set_min_width(val_w);
                                 ui.set_max_width(val_w);
-                                ui.add(egui::Label::new(text).wrap());
+                                // A log is input that anyone can write: the address of
+                                // a page can be pressed in the test session's row, and
+                                // no other row is a link, whatever its value.
+                                let session = r.key == analyses::TEST_SESSION_ROW;
+                                if session && is_web_address(&r.value) {
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                                    ui.hyperlink_to(text, &r.value);
+                                } else if session {
+                                    // every character of it where a person sees it
+                                    let seen = super::widgets::with_unseen_shown(&r.value);
+                                    let text = egui::RichText::new(seen).monospace().size(11.0);
+                                    ui.add(egui::Label::new(text).wrap());
+                                } else {
+                                    ui.add(egui::Label::new(text).wrap());
+                                }
                             });
                             ui.end_row();
                         }
@@ -483,6 +526,18 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
             ui.label(analyses::TOP_MEMORY_REFUSAL);
         }
         Some(an) => {
+            // What the figure of a test is, where the table has one. It is above the
+            // table, where it is read whatever the table's length, and as wide as the
+            // table.
+            if an.top_mem.iter().any(|(row, _)| row.own.is_some()) {
+                let columns = analyses::TOP_MEMORY_COLUMNS.iter();
+                let width: f32 = columns.map(|column| column.1 as f32).sum();
+                ui.scope(|ui| {
+                    ui.set_max_width(width);
+                    let says = egui::RichText::new(analyses::TEST_MEMORY_IS).weak();
+                    ui.add(egui::Label::new(says).wrap());
+                });
+            }
             let t = Tbl {
                 cols: analyses::TOP_MEMORY_COLUMNS,
                 rows: an
@@ -960,6 +1015,9 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                 .weak(),
             );
             ui.separator();
+            // The times of a window have a sign, and are never without what they count
+            // from: where the detail of an action tells its start from.
+            let (from, window) = stall_window_clock(&app.tr, app.run_id.as_deref());
             egui::Grid::new("stallg")
                 .striped(true)
                 .min_col_width(80.0)
@@ -967,7 +1025,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                     for h in [
                         "Actions",
                         "Typical span",
-                        "Window",
+                        &window,
                         "Staged",
                         "Unattributed (\u{3a3} actions)",
                         "",
@@ -978,12 +1036,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                     for (c, sample) in rep.cohorts.iter().zip(&an.stall_samples) {
                         ui.label(humanize::count(c.n as u64));
                         ui.label(humanize::dur(c.dur_typ as f64));
-                        ui.label(format!(
-                            "+{} .. +{}  ({})",
-                            humanize::dur(c.t0 as f64),
-                            humanize::dur(c.t1 as f64),
-                            humanize::dur((c.t1 - c.t0) as f64)
-                        ));
+                        ui.label(stall_window(c.t0, c.t1, from));
                         ui.label(format!("{:.1}%", c.staged_frac * 100.0));
                         ui.label(humanize::dur(c.lost_us as f64));
                         match sample {
@@ -1021,8 +1074,9 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                 cur,
                 &mut nav,
                 ActTableOpts {
-                    origin_us: Some(app.tr.run_origin_us(app.run_id.as_deref())),
+                    run: app.run_id.as_deref(),
                     data: Some(&app.longest_data),
+                    kinds: Some(&app.longest_kinds),
                     ..Default::default()
                 },
             ),
@@ -1043,7 +1097,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                 cur,
                 &mut nav,
                 ActTableOpts {
-                    origin_us: Some(app.tr.run_origin_us(app.run_id.as_deref())),
+                    run: app.run_id.as_deref(),
                     ..Default::default()
                 },
             ),
@@ -1817,6 +1871,88 @@ mod tests {
     /// of the new line's indentation inside the string. It compiles, it
     /// lints clean, and it renders as a sentence with a hole punched
     /// through it.
+    /// The list of parts says what a bar is, and where the meaning of its stretches is said
+    /// at length: a page of Help, under a heading that the page has.
+    #[test]
+    fn the_glossary_says_what_a_bar_is_and_where_its_stretches_are_explained() {
+        let said = |part: &str| PARTS.iter().find(|(name, _)| *name == part).unwrap().1;
+        let own = "part of the command's own work";
+        assert!(
+            said("timeline").ends_with(&format!("a bar for each action, each test and each {own}")),
+            "{}",
+            said("timeline")
+        );
+        // The lanes of the actions are as many as were in flight at their peak. The
+        // timeline can have more: a command of one action and 330 tests has 330.
+        let lane = said("lane");
+        assert!(
+            lane.contains("the actions of a build take as many as were in flight at its peak"),
+            "{lane}"
+        );
+        assert!(
+            lane.ends_with(
+                "Tests and the command's own work are in the first lanes, and the timeline has \
+                 more lanes where those need more, or ran while it built"
+            ),
+            "{lane}"
+        );
+        let bar = said("bar");
+        assert!(
+            bar.starts_with(&format!("one action, one test or one {own}.")),
+            "{bar}"
+        );
+        assert!(bar.contains("Help \u{2192} Getting started"), "{bar}");
+        assert!(bar.contains("\u{201c}Read the window\u{201d}"), "{bar}");
+        assert!(!bar.contains("positioned"), "{bar}");
+        // It says of the stretches what the page says of them. A blank stretch is time
+        // that the log says nothing of, and a hatched one can be work that did not count:
+        // neither is a time in which the command is known not to have been at work.
+        assert!(
+            bar.contains("a blank one is time that the log says nothing of"),
+            "{bar}"
+        );
+        assert!(
+            bar.contains("a wait, a hold or work that did not count"),
+            "{bar}"
+        );
+        assert!(!bar.contains("where it was not"), "{bar}");
+        // the page has that title and that heading, however its lines end
+        let page = include_str!("../../docs/getting-started.md");
+        // A checkout on Windows ends the lines of the page with two characters already:
+        // the page is read with each ending, and none is made of three.
+        let pages = crate::with_each_line_end("one\r\ntwo\n");
+        assert_eq!(pages, ["one\r\ntwo\n", "one\ntwo\n", "one\r\ntwo\r\n"]);
+        for page in crate::with_each_line_end(page) {
+            assert_eq!(page.lines().next(), Some("# Getting started"));
+            assert!(page.lines().any(|line| line == "## Read the window"));
+            for stretch in [
+                "- **Blank**: the log does not say what the command was doing.",
+                "- **Hatched, in the bar's colour**: work that was cancelled, such as the",
+            ] {
+                assert!(page.lines().any(|line| line == stretch), "{stretch}");
+            }
+        }
+    }
+
+    /// The times of a window of the stall audit have a sign each, a minus for one before
+    /// what they are told from, and never two.
+    #[test]
+    fn a_window_of_the_stall_audit_has_its_times_with_their_signs() {
+        const S: i64 = 1_000_000;
+        // told from the zero of the timeline
+        assert_eq!(super::stall_window(0, S, 0), "+0µs .. +1.0 s  (1.0 s)");
+        // the timeline starts 2 s after what the times are told from
+        assert_eq!(
+            super::stall_window(5 * S, 8 * S, 2 * S),
+            "+7.0 s .. +10 s  (3.0 s)"
+        );
+        // and 10 s before it: a bar that starts before its command
+        assert_eq!(
+            super::stall_window(5 * S, 12 * S, -10 * S),
+            "-5.0 s .. +2.0 s  (7.0 s)"
+        );
+    }
+
     #[test]
     fn the_glossary_has_no_indentation_stuck_inside_it() {
         for (k, d) in PARTS {

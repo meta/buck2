@@ -31,8 +31,12 @@ use serde::Deserialize as _;
 
 use crate::humanize::grouped;
 use crate::types::F_NOT_RECIPE;
+use crate::types::F_OWN_WORK;
+use crate::types::F_STEP;
+use crate::types::F_TEST;
 use crate::types::NO_STR;
 use crate::types::Outcome;
+use crate::types::TEST_LISTING_CATEGORY;
 use crate::types::Trace;
 
 // ===================================================================
@@ -230,8 +234,11 @@ pub struct Stages {
     pub daemon_us: i64,
     /// Held back by buck2's memory-pressure scheduler: not running, and not a residual.
     pub memory_hold_us: i64,
-    /// A run that the scheduler stopped and discarded, before the run that counted.
+    /// A run that the scheduler killed and discarded, before the run that counted.
     pub discarded_run_us: i64,
+    /// Waiting for a slot on the build machine: in the local executor's queue, and for a
+    /// local resource. Recorded, like the remote queue, and not a residual.
+    pub local_queue_us: i64,
 }
 
 impl Stages {
@@ -254,6 +261,7 @@ impl Stages {
     pub const DAEMON: u32 = 1 << 15;
     pub const MEMORY_HOLD: u32 = 1 << 16;
     pub const DISCARDED_RUN: u32 = 1 << 17;
+    pub const LOCAL_QUEUE: u32 = 1 << 18;
     #[cfg(test)]
     pub const OUTPUT_RESULT: u32 = Self::UPLOAD | Self::RESULT_WAIT | Self::DOWNLOAD;
     pub const DERIVED: u32 = Self::RTT | Self::DAEMON;
@@ -285,6 +293,7 @@ impl Stages {
             self.daemon_us > 0,
             self.memory_hold_us > 0,
             self.discarded_run_us > 0,
+            self.local_queue_us > 0,
         ]
         .into_iter()
         .enumerate()
@@ -311,6 +320,7 @@ impl Stages {
             + self.download_us
             + self.memory_hold_us
             + self.discarded_run_us
+            + self.local_queue_us
     }
 }
 
@@ -597,6 +607,7 @@ struct JStages {
     daemon_us: Option<i64>,
     memory_hold_us: Option<i64>,
     discarded_run_us: Option<i64>,
+    local_queue_us: Option<i64>,
 }
 
 /// Execution attributable to this capture, rather than the original
@@ -843,6 +854,7 @@ impl JArgs<'_> {
                 &mut s.daemon_us,
                 &mut s.memory_hold_us,
                 &mut s.discarded_run_us,
+                &mut s.local_queue_us,
             ] {
                 counter(value, true);
             }
@@ -970,6 +982,7 @@ fn args_of_row(r: &JRow<'_>, name: &str, named: &mut Interned) -> (EvArgs, Optio
                 st.daemon_us,
                 st.memory_hold_us,
                 st.discarded_run_us,
+                st.local_queue_us,
             ]
             .iter()
             .enumerate()
@@ -1008,6 +1021,7 @@ fn args_of_row(r: &JRow<'_>, name: &str, named: &mut Interned) -> (EvArgs, Optio
                 daemon_us: st.daemon_us.unwrap_or(0),
                 memory_hold_us: st.memory_hold_us.unwrap_or(0),
                 discarded_run_us: st.discarded_run_us.unwrap_or(0),
+                local_queue_us: st.local_queue_us.unwrap_or(0),
             })
         });
         if let Some(re) = &a.re {
@@ -1736,6 +1750,11 @@ pub struct Facts<'a> {
     pub ev: Vec<u32>,
     /// event indices kept by run selection (indexes `ev`)
     pub sel: Vec<u32>,
+    /// The rows of the selected run that are work of the command and no action, its tests
+    /// and its own steps, as indices into `Trace::acts` (ts ascending, file order ties). No
+    /// event is of such a row: the tables that have them beside the actions take them from
+    /// here.
+    pub own_rows: Vec<u32>,
     pub run: Option<String>,
 }
 
@@ -1755,11 +1774,19 @@ impl<'a> Facts<'a> {
         let sel = (0..ev.len() as u32)
             .filter(|&e| tr.action_in_run(&tr.acts[ev[e as usize] as usize], run.as_deref()))
             .collect();
+        let mut own_rows: Vec<u32> = (0..tr.acts.len() as u32)
+            .filter(|&i| {
+                let row = &tr.acts[i as usize];
+                row.flags & F_OWN_WORK != 0 && tr.action_in_run(row, run.as_deref())
+            })
+            .collect();
+        own_rows.sort_by_key(|&i| (tr.acts[i as usize].ts, tr.acts[i as usize].seq));
         Ok(Facts {
             tr,
             x,
             ev,
             sel,
+            own_rows,
             run,
         })
     }
@@ -1796,6 +1823,89 @@ impl<'a> Facts<'a> {
             .copied()
             .unwrap_or("other")
     }
+
+    /// [`Self::own_rows`], each as its place in `Trace::acts`.
+    pub fn own(&self) -> impl Iterator<Item = usize> + '_ {
+        self.own_rows.iter().map(|&act| act as usize)
+    }
+
+    /// What the row at `act` of `Trace::acts` is, where it is work of the command and no
+    /// action.
+    pub fn own_work(&self, act: usize) -> Option<OwnWork> {
+        let flags = self.tr.acts.get(act)?.flags;
+        if flags & F_STEP != 0 {
+            return Some(OwnWork::Step);
+        }
+        let category = || {
+            Some(
+                self.x
+                    .srcs
+                    .get(self.x.action_args(act).src? as usize)?
+                    .as_str(),
+            )
+        };
+        (flags & F_TEST != 0).then(|| match category() {
+            Some(TEST_LISTING_CATEGORY) => OwnWork::Listing,
+            _ => OwnWork::Test,
+        })
+    }
+}
+
+/// What a row is, where it is work of the command and no action. The tables that rank the
+/// rows of a command have such rows beside the actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnWork {
+    /// A test process.
+    Test,
+    /// A test listing.
+    Listing,
+    /// What the command itself did: a wait, a sync, the sending of a file.
+    Step,
+}
+
+impl OwnWork {
+    /// What the row of `record` is.
+    pub fn of_record(record: &serde_json::Value) -> Option<Self> {
+        match record.get("cat")?.as_str()? {
+            "command" => Some(OwnWork::Step),
+            "test" => Some(match record.pointer("/args/test/what") {
+                Some(what) if what == "listing" => OwnWork::Listing,
+                _ => OwnWork::Test,
+            }),
+            _ => None,
+        }
+    }
+
+    /// What the `type` column of a table says of such a row.
+    pub fn in_a_table(self) -> &'static str {
+        match self {
+            OwnWork::Test => "test",
+            OwnWork::Listing => "test listing",
+            OwnWork::Step => "command",
+        }
+    }
+
+    /// What `--json` says of such a row, under `what`. No row of an action has that key.
+    pub fn in_json(self) -> &'static str {
+        match self {
+            OwnWork::Test => "test",
+            OwnWork::Listing => "test listing",
+            OwnWork::Step => "step",
+        }
+    }
+}
+
+/// What the `Type` column of a table says of the row of `record`: the kind of thing that an
+/// action builds, by the one rule for it, and what the row is where it is no action.
+pub fn type_in_a_table(record: &serde_json::Value) -> &'static str {
+    if let Some(own) = OwnWork::of_record(record) {
+        return own.in_a_table();
+    }
+    let said = |at: &str| record.pointer(at).and_then(serde_json::Value::as_str);
+    crate::parse::kind_name(
+        said("/args/src").unwrap_or_default(),
+        said("/name").unwrap_or_default(),
+    )
 }
 
 // ===================================================================
@@ -1980,11 +2090,16 @@ pub struct TestsOverview {
 
 /// What `tests` says for the overview: it is what the footer of a run says of the tests of
 /// its command, and is nothing for a command that ran none. Times are told from `origin`,
-/// the start of the command.
+/// the start of the command. `memory` is what the rows of the test processes say of their
+/// memory.
 ///
 /// Test processes ran, at once and together, for as long as their own commands executed. A
 /// process's bar on the timeline is longer: it starts with the wait for a slot.
-pub fn tests_overview(tests: Option<&serde_json::Value>, origin: i64) -> Option<TestsOverview> {
+pub fn tests_overview(
+    tests: Option<&serde_json::Value>,
+    (origin, clock): (i64, crate::types::Origin),
+    memory: Option<TestsMemory>,
+) -> Option<TestsOverview> {
     let tests = tests?;
     let n = |key: &str| tests.get(key).and_then(serde_json::Value::as_i64);
     let processes = n("processes").unwrap_or(0);
@@ -1992,10 +2107,38 @@ pub fn tests_overview(tests: Option<&serde_json::Value>, origin: i64) -> Option<
     let cases = n("cases").unwrap_or(0);
     let statuses = tests.get("statuses").unwrap_or(&serde_json::Value::Null);
 
+    // where a cache served every process, none ran
+    let cached = n("cached").unwrap_or(0).clamp(0, processes);
+    let all_cached = processes > 0 && cached == processes;
+    let counts = test_counts_text(statuses, cases);
     let mut ran = if processes == 0 {
         "No test process ran".to_owned()
+    } else if all_cached {
+        let cases = match (cases, counts.is_empty()) {
+            (0, _) => String::new(),
+            (_, true) => format!(" ({})", counted(cases, "test case", "test cases")),
+            (_, false) => format!(" ({}: {counts})", counted(cases, "test case", "test cases")),
+        };
+        format!(
+            "{} {} served by a cache and did not run{cases}",
+            counted(processes, "test process", "test processes"),
+            if processes == 1 { "was" } else { "were" },
+        )
+    } else if cached > 0 {
+        // of the processes that a cache served, it is not said that they ran
+        format!(
+            "{} ran and {} {} served by a cache and did not run: {} in all{}",
+            counted(processes - cached, "test process", "test processes"),
+            fmt_n(cached as f64),
+            if cached == 1 { "was" } else { "were" },
+            counted(cases, "test case", "test cases"),
+            if counts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({counts})")
+            }
+        )
     } else {
-        let counts = test_counts_text(statuses, cases);
         format!(
             "{} ran {}{}",
             counted(processes, "test process", "test processes"),
@@ -2007,56 +2150,121 @@ pub fn tests_overview(tests: Option<&serde_json::Value>, origin: i64) -> Option<
             }
         )
     };
-    ran.push_str(&match listings {
-        0 => "; no test listing".to_owned(),
-        n => format!("; {}", counted(n, "test listing", "test listings")),
+    // The result of a listing says that the tests were listed. Where the log has such a
+    // result and no listing to draw, "no test listing" would say that there was none.
+    let listed = ["listing_success", "listing_failed"].iter().any(|status| {
+        let results = tests.pointer(&format!("/whole_statuses/{status}"));
+        results.and_then(serde_json::Value::as_i64).unwrap_or(0) > 0
     });
-    let mut row = format!("{ran}.");
-    if let Some(cached) = n("cached").filter(|cached| *cached > 0) {
-        row.push_str(&format!(
-            " {} of the processes {} served by a cache and did not run.",
-            fmt_n(cached as f64),
-            if cached == 1 { "was" } else { "were" }
-        ));
+    match listings {
+        0 if listed => {}
+        0 => ran.push_str("; no test listing"),
+        n => ran.push_str(&format!(
+            "; {}",
+            counted(n, "test listing", "test listings")
+        )),
     }
+    let mut row = format!("{ran}.");
     let one = processes == 1;
+    // of those that ran: a process that a cache served neither ran nor waited
+    let one_ran = processes - cached == 1;
     // For as long as their commands executed, or else from the first start to the last end.
     // Where a cache served every process, none ran.
-    let all_cached = n("cached") == Some(processes);
     let from_to = n("ran_start_us")
         .zip(n("ran_end_us"))
         .or_else(|| n("process_start_us").zip(n("process_end_us")))
         .filter(|_| !all_cached);
     if let Some((start, end)) = from_to {
+        // Each moment on the one clock of the window, in words: one before the start of
+        // the command is said to be before it, as the detail of the test says it.
+        let (after, after_it, its_start, before, before_it) = match clock {
+            crate::types::Origin::FirstBar => (
+                "after the first bar",
+                "after it",
+                "the start of the first bar",
+                "before the first bar",
+                "before it",
+            ),
+            _ => (
+                "into the command",
+                "into it",
+                "the start of the command",
+                "before the command",
+                "before it",
+            ),
+        };
+        let from = match start.saturating_sub(origin) {
+            0 => its_start.to_owned(),
+            early if early < 0 => format!("{} {before}", about_secs(early.saturating_neg())),
+            us => format!("{} {after}", about_secs(us)),
+        };
+        let to = match end.saturating_sub(origin) {
+            early if early < 0 => format!("{} {before_it}", about_secs(early.saturating_neg())),
+            us => format!("{} {after_it}", about_secs(us)),
+        };
         row.push_str(&format!(
-            " {} ran from +{} to +{}",
-            if one { "It" } else { "Processes" },
-            about_secs(start.saturating_sub(origin).max(0)),
-            about_secs(end.saturating_sub(origin).max(0)),
+            " {} ran from {from} to {to}",
+            if one_ran { "It" } else { "Processes" },
         ));
-        if let Some(most) = n("at_once").filter(|_| !one) {
+        if let Some(most) = n("at_once").filter(|_| !one_ran) {
             row.push_str(&format!(", up to {} at once", fmt_n(most as f64)));
         }
         row.push('.');
     }
+    // For as long as their commands executed: "took" is said of a whole bar, which has
+    // the waits and the holds of its process too.
     let took = n("process_us").map(|us| {
-        if one {
-            format!("It took {}", about_secs(us))
+        if one_ran {
+            format!("It ran for {}", about_secs(us))
         } else {
-            format!("They took {} together", about_secs(us))
+            format!("They ran for {} together", about_secs(us))
         }
     });
-    let cases_took = n("case_us").map(|us| {
-        format!(
-            "the test cases themselves took {} as the test framework reports them",
-            about_secs(us)
-        )
-    });
+    let cases_took = n("case_us").map(|us| format!("test cases took {}", about_secs(us)));
+    let (its, of_it) = if one_ran {
+        ("its", "Its")
+    } else {
+        ("their", "Their")
+    };
     match (took, cases_took) {
-        (Some(took), Some(cases_took)) => row.push_str(&format!(" {took}; {cases_took}.")),
+        (Some(took), Some(cases_took)) => row.push_str(&format!(" {took}; {its} {cases_took}.")),
         (Some(took), None) => row.push_str(&format!(" {took}.")),
-        (None, Some(cases_took)) => row.push_str(&format!(" T{}.", &cases_took[1..])),
+        (None, Some(cases_took)) => row.push_str(&format!(" {of_it} {cases_took}.")),
         (None, None) => {}
+    }
+    // a wait of a second in all, or less, is not worth a sentence
+    if let Some(waited) = n("local_queue_us").filter(|waited| *waited > 1_000_000) {
+        row.push_str(&format!(
+            " {} waited {} for a local slot.",
+            if one_ran { "It" } else { "They" },
+            about_secs(waited)
+        ));
+    }
+    // The memory of one process each, and never a sum of them: see [`TestsMemory`].
+    if let Some(memory) = memory {
+        let (largest, middle) = (
+            fmt_bytes_f(memory.largest as f64),
+            fmt_bytes_f(memory.middle as f64),
+        );
+        // "half of them" is said of all the processes only where the log has a figure for
+        // each: a process that a cache served has none
+        row.push_str(
+            &match (memory.processes, memory.processes as i64 >= processes) {
+                (1, _) if one => format!(" It took {largest} of memory."),
+                (1, _) => format!(" The log has the memory of 1 of the test processes: {largest}."),
+                (_, true) => format!(
+                    " The largest test process took {largest} of memory, and half of them \
+                 {middle} or more."
+                ),
+                (with, false) => format!(
+                    " Of the {} test processes whose memory the log has, the largest took \
+                 {largest} and half of them {middle} or more.",
+                    fmt_n(with as f64)
+                ),
+            },
+        );
+        row.push(' ');
+        row.push_str(TEST_MEMORY_IS);
     }
     // how `results` results say that they ended, from the counts under `key`: for one result,
     // the one word
@@ -2080,8 +2288,8 @@ pub fn tests_overview(tests: Option<&serde_json::Value>, origin: i64) -> Option<
     if let Some(whole) = n("whole").filter(|whole| *whole > 0) {
         let is = if whole == 1 { "is" } else { "are" };
         row.push_str(&format!(
-            " {}{} {is} of a whole process or listing, not of a test case, and {is} not \
-             counted here.",
+            " {}{} {is} of a whole process or listing, and {is} not among the test cases \
+             above.",
             counted(whole, "result", "results"),
             said("whole_statuses", whole)
         ));
@@ -2133,14 +2341,18 @@ pub fn tests_rows(tests: TestsOverview) -> Vec<OverviewRow> {
         link: None,
     };
     std::iter::once(row("Tests", tests.row))
-        .chain(tests.session.map(|session| row("Test session", session)))
+        .chain(tests.session.map(|session| row(TEST_SESSION_ROW, session)))
         .collect()
 }
+
+/// The row of the overview whose value is the test session, as the log names it. It is the
+/// one row whose value the window draws as a link, where it is the address of a page.
+pub const TEST_SESSION_ROW: &str = "Test session";
 
 /// What the overview says of buck2's memory-pressure scheduler.
 pub struct GuardOverview {
     /// What the scheduler did, as a sentence with no full stop: how many commands it held
-    /// back, stopped or froze. `None` where it held none.
+    /// back, killed or froze. `None` where it held none.
     pub did: Option<String>,
     /// The `Memory holds` row.
     pub row: String,
@@ -2164,7 +2376,7 @@ pub fn guard_overview(guard: Option<&serde_json::Value>) -> Option<GuardOverview
     if decisions == 0 {
         return None;
     }
-    let (delayed, stopped, frozen) = (n("delayed_start"), n("stopped"), n("frozen"));
+    let (delayed, killed, frozen) = (n("delayed_start"), n("killed"), n("frozen"));
     let (held_us, discarded_us) = (n("held_us"), n("discarded_us"));
     // what was held: tests, actions, or some of each
     let (one, many) = match (n("tests") > 0, n("actions") > 0) {
@@ -2186,15 +2398,15 @@ pub fn guard_overview(guard: Option<&serde_json::Value>) -> Option<GuardOverview
         let they = if delayed == 1 { "it" } else { "they" };
         parts.push(format!("held back {which} before {they} started"));
     }
-    if stopped > 0 {
-        let which = which(&parts, stopped);
-        let (were, them) = if stopped == 1 {
+    if killed > 0 {
+        let which = which(&parts, killed);
+        let (were, them) = if killed == 1 {
             ("was", "it")
         } else {
             ("were", "them")
         };
         parts.push(format!(
-            "stopped {which} that {were} running, to start {them} again"
+            "killed {which} that {were} running, to run {them} again"
         ));
     }
     if frozen > 0 {
@@ -2204,7 +2416,7 @@ pub fn guard_overview(guard: Option<&serde_json::Value>) -> Option<GuardOverview
     let did = match parts.as_slice() {
         [] => None,
         [one] => Some(format!("buck2 {one} (memory pressure)")),
-        // the part about what was stopped has a comma of its own
+        // the part about what was killed has a comma of its own
         [first, second] if first.contains(',') => {
             Some(format!("buck2 {first}, and {second} (memory pressure)"))
         }
@@ -2239,7 +2451,8 @@ pub fn guard_overview(guard: Option<&serde_json::Value>) -> Option<GuardOverview
         // decision is about a row at all, the commands it held are ones that this log does
         // not see end: a log that is cut short has them.
         None => format!(
-            "buck2's scheduler decided {} to hold back, stop or start a command again{}",
+            "buck2's scheduler decided {} to hold back, kill, freeze or start a command \
+             again{}",
             counted(decisions, "time", "times"),
             if no_row == decisions {
                 "; none is about a command that this log sees end."
@@ -2318,11 +2531,13 @@ pub fn guard_overview(guard: Option<&serde_json::Value>) -> Option<GuardOverview
                 fmt_bytes_f(cache)
             ));
         }
+        // an event is a decision or a reading with none: each says the memory in use
         match n("peak_memory_of") {
             0 => {}
+            1 => row.push_str(" (in the one event of the scheduler)"),
             of => row.push_str(&format!(
-                " (the highest of {})",
-                counted(of, "reading", "readings")
+                " (the highest in {} events of the scheduler)",
+                fmt_n(of as f64)
             )),
         }
         row.push('.');
@@ -2341,11 +2556,17 @@ pub fn guard_overview(guard: Option<&serde_json::Value>) -> Option<GuardOverview
     })
 }
 
-/// What the overview says of the rows of a command's own steps, where a step may have no
-/// row: `steps` is what the footer of the run says of the rows, and `dropped` is how many
-/// spans the command profile, which the rows are made from, did not keep. Nothing where
-/// every step has its row.
-pub fn steps_overview(steps: Option<&serde_json::Value>, dropped: u64) -> Option<String> {
+/// The key of the overview's row about the bars of the command's own work.
+pub const OWN_WORK_ROW: &str = "Command's own work";
+
+/// What the overview says of the bars of the command's own work, where a part of that work
+/// has no bar or may have none: `steps` is what the footer of the run says of the rows, and
+/// `profile` the command profile that the rows are made from. Nothing where every part has
+/// its bar.
+pub fn steps_overview(
+    steps: Option<&serde_json::Value>,
+    profile: Option<&crate::command_profile::CommandProfile>,
+) -> Option<String> {
     let n = |key: &str| {
         steps
             .and_then(|steps| steps.get(key))
@@ -2353,21 +2574,53 @@ pub fn steps_overview(steps: Option<&serde_json::Value>, dropped: u64) -> Option
             .unwrap_or(0)
     };
     let (rows, left_out) = (n("rows"), n("left_out"));
+    let count = |of: fn(&crate::command_profile::CommandProfile) -> u64| profile.map_or(0, of);
+    let parts = |parts: u64| counted(parts as i64, "part", "parts");
+    let no_bar = |parts: u64| {
+        if parts == 1 {
+            "it has no bar"
+        } else {
+            "they have no bar"
+        }
+    };
     let mut said = Vec::new();
     if left_out > 0 {
         said.push(format!(
-            "The timeline has the {} longest steps of the command, and {} more are left \
-             out: a trace has rows for {} steps at most.",
+            "The timeline has bars for the {} longest parts of the command's own work, and {} \
+             more are left out: a trace has rows for {} of them at most.",
             fmt_n(rows as f64),
             fmt_n(left_out as f64),
             fmt_n(rows as f64)
         ));
     }
-    if dropped > 0 {
+    // the command that hangs, or that is killed: its log ends while it waits
+    let open = count(|profile| profile.own_work_open_at_eof);
+    if open > 0 {
         said.push(format!(
-            "The command profile, which the steps are read from, did not keep {} of what \
-             the command did: a step among them is not on the timeline.",
-            counted(dropped as i64, "span", "spans")
+            "{} of the command's own work had not ended as the log ended: {}.",
+            parts(open),
+            no_bar(open)
+        ));
+    }
+    let rejected = count(|profile| profile.own_work_rejected);
+    if rejected > 0 {
+        said.push(format!(
+            "The log gives no usable length for {} of the command's own work: {}.",
+            parts(rejected),
+            no_bar(rejected)
+        ));
+    }
+    let dropped = count(|profile| profile.dropped_lifecycle);
+    if dropped > 0 {
+        let among = if dropped == 1 {
+            "if it is a part of the command's own work"
+        } else {
+            "if a part of the command's own work is among them"
+        };
+        said.push(format!(
+            "The command profile, which the bars of the command's own work are made from, did \
+             not keep {} that the command did: {among}, it has no bar.",
+            counted(dropped as i64, "thing", "things")
         ));
     }
     (!said.is_empty()).then(|| said.join(" "))
@@ -2406,9 +2659,14 @@ pub fn overview_rows(
     let s = |k: &str| sa.get(k).and_then(|v| v.as_str());
     let i = |k: &str| sa.get(k).and_then(|v| v.as_i64());
 
-    let mut when_s = when(start.map(|m| m.ts).unwrap_or(o.t0));
+    // When the command started, where its run says so: a start at the first of all times
+    // is none.
+    let started = start.map(|m| m.ts).filter(|at| *at > 0);
+    let mut when_s = when(started.unwrap_or(o.t0));
     if start.is_none() {
         when_s.push_str("  (from the first action; no run header)");
+    } else if started.is_none() {
+        when_s.push_str("  (from the first action; the run header has no start time)");
     }
     let (invocation, jobs_label, who, toolinfo, cwd) = if start.is_some() {
         let argv: Vec<String> = match sa.get("argv") {
@@ -2472,9 +2730,15 @@ pub fn overview_rows(
         }
     };
     let totals = run_totals(meta, f.run.as_deref());
+    // from the start of the command, or of the first bar where the log does not say that
+    let clock = match started {
+        Some(started) => (started, crate::types::Origin::Command),
+        None => (f.tr.t0_abs, crate::types::Origin::FirstBar),
+    };
     let tests = tests_overview(
         end.and_then(|e| e.args.get("tests")),
-        start.map_or(f.tr.t0_abs, |m| m.ts),
+        clock,
+        tests_memory(f),
     );
 
     let mut result;
@@ -2489,26 +2753,26 @@ pub fn overview_rows(
                 },
                 Outcome::Unknown => "unknown — no reliable command outcome was recorded".to_owned(),
             };
-            wall = match start {
-                Some(st0) if e.ts >= st0.ts => match tests.as_ref().and_then(|t| t.window) {
+            wall = match started {
+                Some(st0) if e.ts >= st0 => match tests.as_ref().and_then(|t| t.window) {
                     Some((window, us)) if o.nwork == 0 => format!(
                         "{}  (no action ran; {window}: {}; remaining time is outside that)",
-                        fmt_dur(e.ts - st0.ts),
+                        fmt_dur(e.ts - st0),
                         about_secs(us),
                     ),
                     Some((window, us)) => format!(
                         "{}  (first-to-last action: {}; {window}: {}; remaining time is outside \
                          both)",
-                        fmt_dur(e.ts - st0.ts),
+                        fmt_dur(e.ts - st0),
                         fmt_dur(o.span),
                         about_secs(us),
                     ),
                     // a command with no action and no test has no window of either to say
-                    None if o.nwork == 0 => format!("{}  (no action ran)", fmt_dur(e.ts - st0.ts)),
+                    None if o.nwork == 0 => format!("{}  (no action ran)", fmt_dur(e.ts - st0)),
                     None => format!(
                         "{}  (first-to-last action: {}; remaining time is outside that action \
                          window)",
-                        fmt_dur(e.ts - st0.ts),
+                        fmt_dur(e.ts - st0),
                         fmt_dur(o.span),
                     ),
                 },
@@ -2612,12 +2876,10 @@ pub fn overview_rows(
         link: None,
     });
     let run = f.tr.run_named(f.run.as_deref());
-    let dropped = run
-        .and_then(|run| run.command_profile.as_ref())
-        .map_or(0, |profile| profile.dropped_lifecycle);
+    let profile = run.and_then(|run| run.command_profile.as_ref());
     let steps = end.and_then(|e| e.args.get("steps"));
-    let steps = steps_overview(steps, dropped).map(|value| OverviewRow {
-        key: "Command steps",
+    let steps = steps_overview(steps, profile).map(|value| OverviewRow {
+        key: OWN_WORK_ROW,
         value,
         link: None,
     });
@@ -3006,7 +3268,8 @@ pub fn rule_sites(f: &Facts, n: usize) -> Vec<RuleSiteRow> {
 pub const TOP_MEMORY_COLUMNS: Columns = &[
     ("peak memory", 90, 'e'),
     ("target", 280, 'w'),
-    ("type", 80, 'w'),
+    // as wide as `test listing`
+    ("type", 100, 'w'),
     ("wall", 80, 'e'),
     ("exec", 80, 'e'),
     ("category", 150, 'w'),
@@ -3014,15 +3277,22 @@ pub const TOP_MEMORY_COLUMNS: Columns = &[
 
 pub const TOP_MEMORY_N: usize = 10;
 
-pub const TOP_MEMORY_REFUSAL: &str = "No selected action carries a positive current-execution peak-RSS measurement. Reused cache-result resource metadata is historical and is excluded.";
+pub const TOP_MEMORY_REFUSAL: &str = "The log has no figure for the peak memory of any action of this command, or of any of its tests. An action that a cache served is left out: the figure that came with it is of an earlier run.";
+
+/// What the peak memory of a test is, wherever a table or a row says one: above the table
+/// of the most memory, in `top_memory.limitations` and in the overview's `Tests` row.
+pub const TEST_MEMORY_IS: &str = "A test's memory figure is the most memory that was charged to that one process, including file cache that it was the first to read, so the figures of several are not to be added up.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemRow {
-    /// `Facts` event index, for navigation
-    pub ev: u32,
+    /// index into `Trace::acts`, for navigation
+    pub act: usize,
     pub maxrss: i64,
     pub target: String,
+    /// the kind of thing that an action built
     pub ty: &'static str,
+    /// what the row is, where it is a test of the command and no action
+    pub own: Option<OwnWork>,
     pub dur_us: i64,
     /// executor time (`args.exec_us`); `None` when the capture did not record it
     pub exec_us: Option<i64>,
@@ -3034,10 +3304,15 @@ impl MemRow {
         vec![
             format!("{:.0} MiB", self.maxrss as f64 / (1u64 << 20) as f64),
             self.target.clone(),
-            self.ty.to_owned(),
+            self.own.map_or(self.ty, OwnWork::in_a_table).to_owned(),
             fmt_dur(self.dur_us),
             self.exec_us.map_or_else(|| "\u{2014}".to_owned(), fmt_dur),
-            self.rule.clone(),
+            // a test's category is said as its detail says it
+            match self.own {
+                Some(OwnWork::Test) => "test process".to_owned(),
+                Some(OwnWork::Listing) => "test listing".to_owned(),
+                Some(OwnWork::Step) | None => self.rule.clone(),
+            },
         ]
     }
 }
@@ -3062,33 +3337,194 @@ pub fn fetch_rate_median(f: &Facts) -> Option<f64> {
     Some(rates[rates.len() / 2])
 }
 
-/// Top `n` actions by peak RSS. Empty = no resource data; render the refusal.
+/// What a table that ranks the rows of a command ranks by itself. The bar of a test is as
+/// long as its waits and its holds make it, and a test process is charged the file cache
+/// that it reads: ranked with the actions, the tests of a command would leave none of its
+/// actions in a table of a few rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ranked {
+    Action,
+    /// A test process or a test listing.
+    Test,
+    /// A part of the command's own work.
+    OwnWork,
+}
+
+impl Ranked {
+    const ALL: [Ranked; 3] = [Ranked::Action, Ranked::Test, Ranked::OwnWork];
+
+    /// What a row is, by its flags.
+    pub fn of_flags(flags: u8) -> Self {
+        if flags & F_STEP != 0 {
+            Ranked::OwnWork
+        } else if flags & F_TEST != 0 {
+            Ranked::Test
+        } else {
+            Ranked::Action
+        }
+    }
+
+    /// What `coverage` calls how many rows of the kind a table has, of how many it ranked.
+    fn shown_scope(self) -> &'static str {
+        match self {
+            Ranked::Action => "actions-shown",
+            Ranked::Test => "tests-shown",
+            Ranked::OwnWork => "steps-shown",
+        }
+    }
+}
+
+/// The rows of a table that ranks the rows of a command: of each kind the first `n` of
+/// `rows` in the order of `key`, and those together in that order. Of two rows with one
+/// key, an action is before a test, and a test before a part of the command's own work;
+/// of two of one kind, the one that is first in `rows`.
+pub fn first_of_each_kind<Key: Ord>(
+    rows: &[usize],
+    kind: impl Fn(usize) -> Ranked,
+    key: impl Fn(usize) -> Key,
+    n: usize,
+) -> Vec<usize> {
+    let mut shown = Vec::new();
+    for of in Ranked::ALL {
+        let of_kind = rows.iter().copied().filter(|&row| kind(row) == of);
+        let mut of_kind: Vec<usize> = of_kind.collect();
+        of_kind.sort_by_key(|&row| key(row)); // stable
+        of_kind.truncate(n);
+        shown.extend(of_kind);
+    }
+    shown.sort_by_key(|&row| key(row)); // stable
+    shown
+}
+
+/// The rows of the list of what took longest: of `rows`, the `n` longest actions, the `n`
+/// longest tests and the longest parts of the command's own work, `n` of them at most,
+/// together in the order of `key`, which is how long a row took and then what puts two of
+/// one length in order. [`first_of_each_kind`] says the rest.
+///
+/// Where the actions are cut short, because there are more than `n` of them, a part of the
+/// command's own work is in the list only where it took at least as long as the shortest
+/// action that is. A sync of a millisecond is not among what took longest in a build
+/// whose twenty longest actions took seconds each, and the list of such a build is then
+/// what it is without the command's own work.
+pub fn longest_of_each_kind<Tie: Ord>(
+    rows: &[usize],
+    kind: impl Fn(usize) -> Ranked,
+    key: impl Fn(usize) -> (std::cmp::Reverse<i64>, Tie),
+    n: usize,
+) -> Vec<usize> {
+    let mut shown = first_of_each_kind(rows, &kind, &key, n);
+    let is_action = |row: &&usize| kind(**row) == Ranked::Action;
+    if rows.iter().filter(is_action).count() > n {
+        let took = |row: usize| key(row).0.0;
+        let shortest = shown.iter().filter(is_action).map(|&row| took(row)).min();
+        shown.retain(|&row| {
+            kind(row) != Ranked::OwnWork || shortest.is_some_and(|shortest| took(row) >= shortest)
+        });
+    }
+    shown
+}
+
+/// For the `coverage` of a table that [`first_of_each_kind`] made: of each kind that the
+/// selected run has rows of, how many of them the table has (`shown`), and how many were
+/// ranked (those that `ranked` holds for). Nothing for a table that has actions only: it
+/// is one list, cut as a list is.
+pub fn shown_of_each_kind(
+    f: &Facts,
+    shown: &[usize],
+    ranked: impl Fn(usize) -> bool,
+) -> Vec<(&'static str, u64, u64)> {
+    let kind = |act: &usize| Ranked::of_flags(f.tr.acts[*act].flags);
+    let actions = f.sel.iter().map(|&e| f.ev[e as usize] as usize);
+    let all: Vec<usize> = actions.chain(f.own()).filter(|&act| ranked(act)).collect();
+    let of_kind = |of: Ranked| {
+        let count = |rows: &[usize]| rows.iter().filter(|act| kind(act) == of).count() as u64;
+        (of.shown_scope(), count(shown), count(&all))
+    };
+    let kinds = Ranked::ALL.map(of_kind);
+    if kinds[1].1 + kinds[2].1 == 0 {
+        return Vec::new();
+    }
+    kinds.into_iter().filter(|kind| kind.2 != 0).collect()
+}
+
+/// The rows with the most peak memory: the `n` largest actions of the selected run and the
+/// `n` largest tests of its command (test processes and test listings together), each
+/// kind ranked by itself, and those in the order of the one figure. Empty = no resource
+/// data; render the refusal.
 pub fn top_memory(f: &Facts, n: usize) -> Vec<MemRow> {
-    let mut have: Vec<u32> = f
-        .sel
-        .iter()
-        .copied()
-        .filter(|&e| f.args(e).maxrss.unwrap_or(0) != 0)
+    let peak = |act: usize| f.x.action_args(act).maxrss.unwrap_or(0);
+    // the actions, then the tests: of two rows with one figure, the action is first
+    let actions = f.sel.iter().map(|&e| f.ev[e as usize] as usize);
+    let have: Vec<usize> = actions
+        .chain(f.own())
+        .filter(|&act| peak(act) != 0)
         .collect();
-    have.sort_by_key(|&e| -f.args(e).maxrss.unwrap_or(0)); // stable
-    have.truncate(n);
+    let kind = |act: usize| Ranked::of_flags(f.tr.acts[act].flags);
+    let have = first_of_each_kind(&have, kind, |act| -peak(act), n);
     have.into_iter()
-        .map(|e| {
-            let a = f.args(e);
+        .map(|act| {
+            let a = f.x.action_args(act);
+            let row = &f.tr.acts[act];
             MemRow {
-                ev: e,
-                maxrss: a.maxrss.unwrap_or(0),
-                target: f.name(e).to_owned(),
-                ty: f.ty(e),
-                dur_us: f.dur(e),
+                act,
+                maxrss: peak(act),
+                target: f.tr.names[row.name as usize].clone(),
+                ty: f.x.ty.get(act).copied().unwrap_or("other"),
+                own: f.own_work(act),
+                dur_us: row.dur,
                 exec_us: a.exec_us,
-                rule: match f.src(e) {
-                    Some(s) if !s.is_empty() => s.to_owned(),
+                rule: match a.src.and_then(|src| f.x.srcs.get(src as usize)) {
+                    Some(s) if !s.is_empty() => s.clone(),
                     _ => "(unrecorded)".to_owned(),
                 },
             }
         })
         .collect()
+}
+
+/// The longest rows of the selected run, as indices into `Trace::acts`: its `n` longest
+/// actions, the `n` longest tests of its command (test processes and test listings
+/// together) and the longest parts of the command's own work, each kind ranked by itself,
+/// and those in the order of how long each took: see [`longest_of_each_kind`].
+pub fn longest(f: &Facts, n: usize) -> Vec<usize> {
+    // the actions, then the others: of two rows of one length, the action is first
+    let actions = f.sel.iter().map(|&e| f.ev[e as usize] as usize);
+    let rows: Vec<usize> = actions.chain(f.own()).collect();
+    let kind = |act: usize| Ranked::of_flags(f.tr.acts[act].flags);
+    let took = |act: usize| (std::cmp::Reverse(f.tr.acts[act].dur), ());
+    longest_of_each_kind(&rows, kind, took, n)
+}
+
+/// The peak memory of the test processes of a command, of those that the log has a figure
+/// for. A figure is what was charged to one process, and file pages that several processes
+/// share are charged to the one that touched them first: the figures are never added up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TestsMemory {
+    /// How many test processes have a figure.
+    pub processes: usize,
+    /// The largest figure.
+    pub largest: i64,
+    /// The middle figure: half of the processes, or one more, have this much or more.
+    pub middle: i64,
+}
+
+/// What the test processes of the selected run took of memory. `None` where the log has no
+/// figure for any.
+pub fn tests_memory(f: &Facts) -> Option<TestsMemory> {
+    let processes = f
+        .own()
+        .filter(|&act| f.own_work(act) == Some(OwnWork::Test));
+    let mut peaks: Vec<i64> = processes
+        .filter_map(|act| f.x.action_args(act).maxrss)
+        .filter(|peak| *peak > 0)
+        .collect();
+    peaks.sort_unstable();
+    let largest = *peaks.last()?;
+    Some(TestsMemory {
+        processes: peaks.len(),
+        largest,
+        middle: peaks[percentile_index(peaks.len(), 50)],
+    })
 }
 
 // ===================================================================
@@ -3799,44 +4235,107 @@ mod tests {
     #[test]
     fn the_table_of_the_most_memory_calls_the_figure_peak_memory() {
         assert_eq!(TOP_MEMORY_COLUMNS[0].0, "peak memory");
+        // and so does the sentence that stands for the table where no row has the figure,
+        // which is about the tests of the command as about its actions
+        assert!(TOP_MEMORY_REFUSAL.starts_with(
+            "The log has no figure for the peak memory of any action of this command, or of \
+             any of its tests."
+        ));
+        for word in ["RSS", "measurement", "metadata", "current-execution"] {
+            assert!(!TOP_MEMORY_REFUSAL.contains(word), "{word}");
+        }
+    }
+
+    /// What the overview says of the bars of the command's own work: nothing where each part
+    /// of that work has its bar, and else how many have none, or may have none, and why.
+    #[test]
+    fn the_overview_says_of_the_commands_own_work_only_what_has_no_bar() {
+        use serde_json::json;
+
+        use crate::command_profile::CommandProfile;
+        let profile = |dropped: u64, open: u64, rejected: u64| CommandProfile {
+            dropped_lifecycle: dropped,
+            own_work_open_at_eof: open,
+            own_work_rejected: rejected,
+            ..Default::default()
+        };
+        let whole = profile(0, 0, 0);
+        // every part has its bar: nothing is said
+        assert_eq!(steps_overview(None, None), None);
+        assert_eq!(steps_overview(None, Some(&whole)), None);
+        assert_eq!(
+            steps_overview(Some(&json!({"rows": 14, "left_out": 0})), Some(&whole)),
+            None
+        );
+        // more parts than a trace has rows for
+        let cut = json!({"rows": 2_000, "left_out": 345});
+        let longest = "The timeline has bars for the 2,000 longest parts of the command's own \
+                       work, and 345 more are left out: a trace has rows for 2,000 of them at \
+                       most.";
+        assert_eq!(
+            steps_overview(Some(&cut), Some(&whole)).as_deref(),
+            Some(longest)
+        );
+        // A command profile that did not keep all that the command did: a part of its own
+        // work may be among what it did not keep, whether the command has a bar for one or
+        // none. The sentence says "if", and not that there is one.
+        let dropped = "The command profile, which the bars of the command's own work are made \
+                       from, did not keep 12 things that the command did: if a part of the \
+                       command's own work is among them, it has no bar.";
+        let kept = json!({"rows": 3, "left_out": 0});
+        let lost = profile(12, 0, 0);
+        assert_eq!(
+            steps_overview(Some(&kept), Some(&lost)).as_deref(),
+            Some(dropped)
+        );
+        assert_eq!(steps_overview(None, Some(&lost)).as_deref(), Some(dropped));
+        let one = steps_overview(None, Some(&profile(1, 0, 0))).unwrap();
+        assert!(
+            one.ends_with(
+                " did not keep 1 thing that the command did: if it is a part of the command's \
+                 own work, it has no bar."
+            ),
+            "{one}"
+        );
+        // a "span" is retrace's word, and is in neither
+        assert!(!dropped.contains("span") && !one.contains("span"));
+        // The log of a command that hung or was killed ends while a part of its own work is
+        // under way; and the log may give an end no length that can be used.
+        assert_eq!(
+            steps_overview(None, Some(&profile(0, 1, 0))).as_deref(),
+            Some(
+                "1 part of the command's own work had not ended as the log ended: it has no \
+                 bar."
+            )
+        );
+        assert_eq!(
+            steps_overview(None, Some(&profile(0, 2, 0))).as_deref(),
+            Some(
+                "2 parts of the command's own work had not ended as the log ended: they have \
+                 no bar."
+            )
+        );
+        assert_eq!(
+            steps_overview(None, Some(&profile(0, 0, 1))).as_deref(),
+            Some(
+                "The log gives no usable length for 1 part of the command's own work: it has \
+                 no bar."
+            )
+        );
+        // all of it, in one order
+        let open = "2 parts of the command's own work had not ended as the log ended: they \
+                    have no bar.";
+        let unusable = "The log gives no usable length for 3 parts of the command's own work: \
+                        they have no bar.";
+        assert_eq!(
+            steps_overview(Some(&cut), Some(&profile(12, 2, 3))),
+            Some(format!("{longest} {open} {unusable} {dropped}"))
+        );
     }
 
     /// What the overview says of buck2's memory-pressure scheduler, for what the footer of
     /// a run can say of it: what it held, of which kind, and what it decided that made no
     /// hold of a row.
-    #[test]
-    fn the_overview_says_of_the_steps_of_a_command_only_that_some_have_no_row() {
-        use serde_json::json;
-        // every step has its row: nothing is said
-        assert_eq!(steps_overview(None, 0), None);
-        assert_eq!(
-            steps_overview(Some(&json!({"rows": 14, "left_out": 0})), 0),
-            None
-        );
-        // more steps than a trace has rows for
-        let cut = json!({"rows": 2_000, "left_out": 345});
-        let longest = "The timeline has the 2,000 longest steps of the command, and 345 more \
-                       are left out: a trace has rows for 2,000 steps at most.";
-        assert_eq!(steps_overview(Some(&cut), 0).as_deref(), Some(longest));
-        // A command profile that did not keep all that the command did: a step may be among
-        // what it did not keep, whether the command has a row for a step or none.
-        let dropped = "The command profile, which the steps are read from, did not keep 12 \
-                       spans of what the command did: a step among them is not on the timeline.";
-        let kept = json!({"rows": 3, "left_out": 0});
-        assert_eq!(steps_overview(Some(&kept), 12).as_deref(), Some(dropped));
-        assert_eq!(steps_overview(None, 12).as_deref(), Some(dropped));
-        assert!(
-            steps_overview(None, 1)
-                .unwrap()
-                .contains("did not keep 1 span of what")
-        );
-        // both
-        assert_eq!(
-            steps_overview(Some(&cut), 12),
-            Some(format!("{longest} {dropped}"))
-        );
-    }
-
     #[test]
     fn the_overview_of_the_scheduler_has_words_for_tests_for_actions_and_for_both() {
         use serde_json::json;
@@ -3846,21 +4345,21 @@ mod tests {
         // tests alone: the figures of a real command
         let tests = said(json!({
             "decisions": 353,
-            "delayed_start": 233, "stopped": 60, "frozen": 0, "tests": 293, "actions": 0,
+            "delayed_start": 233, "killed": 60, "frozen": 0, "tests": 293, "actions": 0,
             "held_us": 21_962_100_000i64, "discarded_us": 1_627_800_000i64,
             "peak_memory": 129_519_992_832u64, "peak_memory_cache": 20_723_168_870u64,
             "peak_memory_of": 381,
         }));
-        let did = "buck2 held back 233 test processes before they started and stopped 60 that \
-                   were running, to start them again (memory pressure)";
+        let did = "buck2 held back 233 test processes before they started and killed 60 that \
+                   were running, to run them again (memory pressure)";
         assert_eq!(tests.did.as_deref(), Some(did));
         assert_eq!(
             tests.row,
             format!(
                 "{did}. They were held for 21,962s in all; 1,628s of running was discarded. \
                  The most memory charged to buck2 and what it ran was 120.6 GiB, of which \
-                 19.3 GiB was file cache that the kernel can drop (the highest of 381 \
-                 readings)."
+                 19.3 GiB was file cache that the kernel can drop (the highest in 381 \
+                 events of the scheduler)."
             )
         );
         assert_eq!(
@@ -3883,26 +4382,27 @@ mod tests {
              8.0s in all."
         );
         let one = said(json!({
-            "decisions": 2, "stopped": 1, "tests": 1, "held_us": 20 * S, "discarded_us": S,
+            "decisions": 2, "killed": 1, "tests": 1, "held_us": 20 * S, "discarded_us": S,
             // one reading, and a figure for the cache that an older footer does not have
             "peak_memory": 1 << 30, "peak_memory_of": 1,
         }));
         assert_eq!(
             one.row,
-            "buck2 stopped 1 test process that was running, to start it again (memory \
+            "buck2 killed 1 test process that was running, to run it again (memory \
              pressure). It was held for 20.0s in all; 1.0s of running was discarded. The most \
-             memory charged to buck2 and what it ran was 1.0 GiB (the highest of 1 reading)."
+             memory charged to buck2 and what it ran was 1.0 GiB (in the one event of the \
+             scheduler)."
         );
 
         // some of each are commands, and what is counted is named once
         let both = said(json!({
             "decisions": 10,
-            "stopped": 2, "frozen": 3, "tests": 1, "actions": 4, "held_us": 30 * S,
+            "killed": 2, "frozen": 3, "tests": 1, "actions": 4, "held_us": 30 * S,
             "frozen_us": 12 * S,
         }));
         assert_eq!(
             both.row,
-            "buck2 stopped 2 commands that were running, to start them again, and froze 3 for \
+            "buck2 killed 2 commands that were running, to run them again, and froze 3 for \
              12.0s (memory pressure). They were held for 30.0s in all."
         );
         let both = said(json!({
@@ -3945,24 +4445,24 @@ mod tests {
         // every decision is about a command that has no row: the figures of a real log
         // that was cut in half
         let cut = said(json!({
-            "decisions": 170, "unmatched": 170, "unpaired": 0, "stopped": 0,
+            "decisions": 170, "unmatched": 170, "unpaired": 0, "killed": 0,
             "peak_memory": 172_973_511_475u64, "peak_memory_cache": 53_687_091_200u64,
             "peak_memory_of": 190,
         }));
         assert_eq!(cut.did, None);
         assert_eq!(
             cut.row,
-            "buck2's scheduler decided 170 times to hold back, stop or start a command again; \
-             none is about a command that this log sees end. The most memory charged to buck2 \
-             and what it ran was 161.1 GiB, of which 50.0 GiB was file cache that the kernel \
-             can drop (the highest of 190 readings)."
+            "buck2's scheduler decided 170 times to hold back, kill, freeze or start a command \
+             again; none is about a command that this log sees end. The most memory charged to \
+             buck2 and what it ran was 161.1 GiB, of which 50.0 GiB was file cache that the kernel \
+             can drop (the highest in 190 events of the scheduler)."
         );
         assert_eq!((cut.held_us, cut.discarded_us), (0, 0));
         // one decision, and no hold: "1 time"
         let once = said(json!({"decisions": 1, "unmatched": 1}));
         assert_eq!(
             once.row,
-            "buck2's scheduler decided 1 time to hold back, stop or start a command again; \
+            "buck2's scheduler decided 1 time to hold back, kill, freeze or start a command again; \
              none is about a command that this log sees end."
         );
 
@@ -3973,12 +4473,12 @@ mod tests {
         }));
         assert_eq!(
             odd.row,
-            "buck2's scheduler decided 3 times to hold back, stop or start a command again. 1 \
-             decision is about a command that this log has no row for: another command of the \
-             same daemon, or one with no recorded end. 1 decision names a command that \
-             several rows ran at that time, and was given to none. 1 decision has no \
-             counterpart in the log, and made no hold. 1 event was of another command, and \
-             was not read. 1 event was of a kind that is not known here."
+            "buck2's scheduler decided 3 times to hold back, kill, freeze or start a command \
+             again. 1 decision is about a command that this log has no row for: another command of \
+             the same daemon, or one with no recorded end. 1 decision names a command that several \
+             rows ran at that time, and was given to none. 1 decision has no counterpart in the \
+             log, and made no hold. 1 event was of another command, and was not read. 1 event was \
+             of a kind that is not known here."
         );
         let odd = said(json!({
             "decisions": 9, "unmatched": 6, "ambiguous": 4, "unpaired": 3, "other_command": 4,
@@ -3986,21 +4486,21 @@ mod tests {
         }));
         assert_eq!(
             odd.row,
-            "buck2's scheduler decided 9 times to hold back, stop or start a command again. 2 \
-             decisions are about commands that this log has no row for: another command of \
-             the same daemon, or one with no recorded end. 4 decisions name a command that \
+            "buck2's scheduler decided 9 times to hold back, kill, freeze or start a command \
+             again. 2 decisions are about commands that this log has no row for: another command \
+             of the same daemon, or one with no recorded end. 4 decisions name a command that \
              several rows ran at that time, and were given to none. 3 decisions have no \
-             counterpart in the log, and made no hold. 4 events were of another command, and \
-             were not read. 5 events were of a kind that is not known here."
+             counterpart in the log, and made no hold. 4 events were of another command, and were \
+             not read. 5 events were of a kind that is not known here."
         );
         // Every decision names a command that several rows ran: their commands do end in
         // this log, so it is not said that none does.
         let twins = said(json!({"decisions": 2, "unmatched": 2, "ambiguous": 2}));
         assert_eq!(
             twins.row,
-            "buck2's scheduler decided 2 times to hold back, stop or start a command again. 2 \
-             decisions name a command that several rows ran at that time, and were given to \
-             none."
+            "buck2's scheduler decided 2 times to hold back, kill, freeze or start a command \
+             again. 2 decisions name a command that several rows ran at that time, and were given \
+             to none."
         );
 
         // beside commands that were held, the decisions that fit no row are "more"
@@ -4022,7 +4522,7 @@ mod tests {
         assert_eq!(
             off.row,
             "buck2's memory-pressure scheduler was switched off for this command. buck2's \
-             scheduler decided 1 time to hold back, stop or start a command again; none is \
+             scheduler decided 1 time to hold back, kill, freeze or start a command again; none is \
              about a command that this log sees end."
         );
         let on = said(json!({"decisions": 1, "unmatched": 1, "suspension": "enabled"}));
@@ -4040,8 +4540,10 @@ mod tests {
     fn the_overview_of_tests_has_words_for_one_for_none_and_for_what_is_not_counted() {
         use serde_json::json;
         const S: i64 = 1_000_000;
-        let said = |tests: serde_json::Value| tests_overview(Some(&tests), 0).unwrap();
-        assert!(tests_overview(None, 0).is_none());
+        let said = |tests: serde_json::Value| {
+            tests_overview(Some(&tests), FROM_THE_COMMAND, None).unwrap()
+        };
+        assert!(tests_overview(None, FROM_THE_COMMAND, None).is_none());
 
         // one process and no listing
         let one = said(json!({
@@ -4058,9 +4560,8 @@ mod tests {
         );
         assert_eq!(
             one.row,
-            "1 test process ran 1 test case (1 passed); no test listing. It ran from +6.0s to \
-             +34.0s. It took 28.0s; the test cases themselves took 2.0s as the test framework \
-             reports them."
+            "1 test process ran 1 test case (1 passed); no test listing. It ran from 6.0s \
+             into the command to 34.0s into it. It ran for 28.0s; its test cases took 2.0s."
         );
         assert_eq!(one.window, Some(("the test process", 30 * S)));
         assert_eq!(one.failed, 0);
@@ -4075,8 +4576,9 @@ mod tests {
         assert_eq!(
             none.row,
             "No test process ran; 1 test listing. 1 more test result matched no test process. \
-             1 result is of a whole process or listing, not of a test case, and is not counted \
-             here. 1 test with no recorded end (cancelled, or cut short by the log) is left out."
+             1 result is of a whole process or listing, and is not among the test cases \
+             above. 1 test with no recorded end (cancelled, or cut short by the log) is left \
+             out."
         );
         assert_eq!(none.window, Some(("the test listing", 3 * S)));
         // the one result of a whole listing says how it ended, where the footer has it
@@ -4088,7 +4590,7 @@ mod tests {
         assert_eq!(
             listed.row,
             "No test process ran; 1 test listing. 1 result (listing succeeded) is of a whole \
-             process or listing, not of a test case, and is not counted here."
+             process or listing, and is not among the test cases above."
         );
 
         // A log with no stage of a command executing: the processes ran from the start of
@@ -4102,16 +4604,72 @@ mod tests {
             "unattributed": 3, "unattributed_statuses": {"pass": 2, "omitted": 1},
             "whole": 2, "whole_statuses": {"pass": 1, "listing_success": 1}, "torn": 2,
         }));
+        // of the process that a cache served it is not said that it ran: one ran
+        assert_eq!(
+            unstaged.ran,
+            "1 test process ran and 1 was served by a cache and did not run: 3 test cases in \
+             all (1 passed, 1 fatal, 1 timed out)"
+        );
         assert_eq!(
             unstaged.row,
-            "2 test processes ran 3 test cases (1 passed, 1 fatal, 1 timed out); no test \
-             listing. 1 of the processes was served by a cache and did not run. Processes ran \
-             from +10.0s to +50.0s. The test cases themselves took 3.0s as the test framework \
-             reports them. 3 more test results (2 passed, 1 omitted) matched no test process. \
-             2 results (1 passed, 1 listing succeeded) are of a whole process or listing, not \
-             of a test case, and are not counted here. 2 tests with no recorded end \
-             (cancelled, or cut short by the log) are left out."
+            "1 test process ran and 1 was served by a cache and did not run: 3 test cases in \
+             all (1 passed, 1 fatal, 1 timed out). It ran from 10.0s into the command to \
+             50.0s into it. Its test cases took 3.0s. 3 more test results (2 passed, 1 \
+             omitted) matched no test process. 2 results (1 passed, 1 listing succeeded) are \
+             of a whole process or listing, and are not among the test cases above. 2 tests \
+             with no recorded end (cancelled, or cut short by the log) are left out."
         );
+        // Each moment is on the clock of the command and says so. A trace that does not
+        // say when its command started tells them from its first bar, and a process that
+        // started with the clock is said to.
+        let from = |clock: crate::types::Origin, started: i64| {
+            let tests = json!({
+                "processes": 39, "listings": 0, "cases": 39, "statuses": {"pass": 39},
+                "ran_start_us": 100 * S + started, "ran_end_us": 150 * S, "at_once": 12,
+                "cached": 30,
+            });
+            tests_overview(Some(&tests), (100 * S, clock), None)
+                .unwrap()
+                .row
+        };
+        assert_eq!(
+            from(crate::types::Origin::Command, 2 * S),
+            "9 test processes ran and 30 were served by a cache and did not run: 39 test \
+             cases in all (39 passed); no test listing. Processes ran from 2.0s into the \
+             command to 50.0s into it, up to 12 at once."
+        );
+        assert!(from(crate::types::Origin::FirstBar, 2 * S).ends_with(
+            " Processes ran from 2.0s after the first bar to 50.0s after it, up to 12 at \
+                 once."
+        ));
+        assert!(from(crate::types::Origin::Command, 0).ends_with(
+            " Processes ran from the start of the command to 50.0s into it, up to 12 at \
+                 once."
+        ));
+        assert!(from(crate::types::Origin::FirstBar, 0).ends_with(
+            " Processes ran from the start of the first bar to 50.0s after it, up to 12 \
+                 at once."
+        ));
+        for clock in [
+            crate::types::Origin::Command,
+            crate::types::Origin::FirstBar,
+        ] {
+            assert!(!from(clock, 2 * S).contains('+'), "{clock:?}");
+        }
+        // The result of a listing says that the tests were listed, though the log has no
+        // listing to draw: only with no such result is there "no test listing".
+        let listed = |whole: serde_json::Value| {
+            let row = said(json!({
+                "processes": 1, "listings": 0, "cases": 1, "statuses": {"pass": 1},
+                "whole": 1, "whole_statuses": whole,
+            }))
+            .row;
+            row.contains("no test listing")
+        };
+        assert!(!listed(json!({"listing_success": 1})));
+        assert!(!listed(json!({"listing_failed": 1})));
+        assert!(listed(json!({"pass": 1})));
+        assert!(listed(json!({"listing_success": 0})));
         // Where a cache served every process, none ran: nothing is said of when they did.
         let all_cached = |processes: i64| {
             said(json!({
@@ -4125,13 +4683,19 @@ mod tests {
         };
         assert_eq!(
             all_cached(1),
-            "1 test process ran 1 test case (1 passed); no test listing. 1 of the processes \
-             was served by a cache and did not run."
+            "1 test process was served by a cache and did not run (1 test case: 1 passed); no \
+             test listing."
         );
         assert_eq!(
             all_cached(3),
-            "3 test processes ran 3 test cases (3 passed); no test listing. 3 of the processes \
-             were served by a cache and did not run."
+            "3 test processes were served by a cache and did not run (3 test cases: 3 \
+             passed); no test listing."
+        );
+        // a process with no test case that the log knows of
+        let none = json!({"processes": 1, "listings": 2, "cases": 0, "statuses": {}, "cached": 1});
+        assert_eq!(
+            said(none).row,
+            "1 test process was served by a cache and did not run; 2 test listings."
         );
         assert_eq!(
             unstaged.window,
@@ -4178,13 +4742,170 @@ mod tests {
         }
     }
 
+    /// A moment of a run is told from the start of its command, where the run says when
+    /// that was, and else from the start of the first bar of its trace.
+    #[test]
+    fn a_run_tells_its_moments_from_its_start_or_from_the_first_bar() {
+        use crate::types::Origin;
+        use crate::types::RunInfo;
+        let started = RunInfo {
+            ts: 7_000,
+            started: true,
+            ..Default::default()
+        };
+        assert_eq!(started.clock(5_000), (7_000, Origin::Command));
+        assert_eq!(RunInfo::default().clock(5_000), (5_000, Origin::FirstBar));
+
+        // A test that ran before its command started is said to have: the `Tests` row
+        // says of such a moment what the detail of the test says, and not that it was
+        // the start of the command.
+        const S: i64 = 1_000_000;
+        let tests = serde_json::json!({
+            "processes": 1, "listings": 0, "cases": 1, "statuses": {"pass": 1},
+            "ran_start_us": 5 * S, "ran_end_us": 30 * S,
+        });
+        let ran = |command_started: i64| {
+            let clock = (command_started, Origin::Command);
+            let row = tests_overview(Some(&tests), clock, None).unwrap().row;
+            let from = row
+                .find(" It ran from ")
+                .expect("the row says from what time to what time the test ran");
+            row[from..].to_owned()
+        };
+        assert_eq!(
+            ran(2 * S),
+            " It ran from 3.0s into the command to 28.0s into it."
+        );
+        assert_eq!(
+            ran(5 * S),
+            " It ran from the start of the command to 25.0s into it."
+        );
+        assert_eq!(
+            ran(10 * S),
+            " It ran from 5.0s before the command to 20.0s into it."
+        );
+        assert_eq!(
+            ran(40 * S),
+            " It ran from 35.0s before the command to 10.0s before it."
+        );
+    }
+
+    /// A trace that does not say when its command started tells the moments of its tests
+    /// from its first bar, and says so, in the overview's `Tests` row as everywhere.
+    #[test]
+    fn the_tests_of_a_trace_that_does_not_say_when_its_command_started_are_told_from_its_first_bar()
+    {
+        let rows = |run_start: &str| {
+            format!(
+                "[\n{run_start}\
+                 {{\"ph\":\"X\",\"cat\":\"test\",\"name\":\"alpha_test (test: A)\",\"ts\":3000000,\
+                 \"dur\":30000000,\"args\":{{\"run\":\"r\",\"src\":\"test_run\",\"test\":{{\"what\":\"run\"}}}}}}\n\
+                 {{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_end\",\"ts\":40000000,\"args\":{{\"run\":\"r\",\
+                 \"exit\":0,\"tests\":{{\"processes\":1,\"listings\":0,\"cases\":1,\"statuses\":{{\"pass\":1}},\
+                 \"ran_start_us\":8000000,\"ran_end_us\":33000000}}}}}}\n]\n"
+            )
+        };
+        // the rows `Tests`, `Total time` and `Date` of the overview
+        let overview = |run_start: &str, tag: &str| {
+            let (tr, x) = census_of(&rows(run_start), tag);
+            let f = Facts::for_run(&tr, &x, None).unwrap();
+            let o = overview_facts(&f);
+            let rows = overview_rows(&f, &o, None, &fmt_when_utc);
+            ["Tests", "Total time", "Date"].map(|key| {
+                let row = rows.iter().find(|row| row.key == key);
+                row.unwrap_or_else(|| panic!("the row {key}")).value.clone()
+            })
+        };
+        let tests_row = |run_start: &str, tag: &str| overview(run_start, tag)[0].clone();
+        // the process started 3 s into the trace, and ran from 5 s after that
+        let unsaid = tests_row("", "tests-with-no-start");
+        assert!(
+            unsaid.ends_with(" It ran from 5.0s after the first bar to 30.0s after it."),
+            "{unsaid}"
+        );
+        // the same trace with a start of its command, a second before the first bar
+        let start = "{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_start\",\"ts\":2000000,\
+                     \"args\":{\"run\":\"r\"}}\n";
+        let said = tests_row(start, "tests-with-a-start");
+        assert!(
+            said.ends_with(" It ran from 6.0s into the command to 31.0s into it."),
+            "{said}"
+        );
+        // A start at the first of all times is none: a log with no start time in its
+        // header was once converted so. The tests are told from the first bar, the command
+        // took what the trace with no start says, and its date is that of the first bar.
+        let at_zero = start.replace("\"ts\":2000000", "\"ts\":0");
+        assert_ne!(at_zero, start);
+        let [tests, total, date] = overview(&at_zero, "tests-with-a-start-at-zero");
+        let [no_tests, no_total, no_date] = overview("", "tests-with-no-start-again");
+        assert_eq!(tests, unsaid);
+        assert_eq!((&tests, &total), (&no_tests, &no_total));
+        assert!(!total.contains("40.00s"), "{total}");
+        let of_the_first_bar = no_date.strip_suffix("; no run header)");
+        let of_the_first_bar = of_the_first_bar.unwrap_or_else(|| panic!("{no_date}"));
+        assert_eq!(
+            date,
+            format!("{of_the_first_bar}; the run header has no start time)")
+        );
+        // the first bar of this small trace is three seconds after the first of all times
+        assert!(date.starts_with("Thu 1970-01-01 00:00:03 UTC"), "{date}");
+    }
+
+    /// The overview says how long the test processes waited for a slot on the build
+    /// machine, where they waited more than a second in all.
+    #[test]
+    fn the_overview_of_tests_says_how_long_the_processes_waited_for_a_local_slot() {
+        use serde_json::json;
+        const S: i64 = 1_000_000;
+        let row = |processes: i64, waited: Option<i64>| {
+            let mut tests = json!({
+                "processes": processes, "listings": 0, "cases": processes,
+                "statuses": {"pass": processes},
+                "process_start_us": 0, "process_end_us": 200 * S,
+                "ran_start_us": 110 * S, "ran_end_us": 200 * S, "at_once": 1,
+                "process_us": 90 * S, "unattributed": 1, "whole": 0,
+            });
+            if let Some(waited) = waited {
+                tests["local_queue_us"] = json!(waited);
+            }
+            tests_overview(Some(&tests), FROM_THE_COMMAND, None)
+                .unwrap()
+                .row
+        };
+        // after how long their commands took, and before what is counted beside them
+        let waited = row(2, Some(13_716 * S));
+        assert!(
+            waited.ends_with(
+                " They ran for 90.0s together. They waited 13,716s for a local slot. 1 more \
+                 test result matched no test process."
+            ),
+            "{waited}"
+        );
+        let one = row(1, Some(103 * S));
+        assert!(
+            one.contains(" It ran for 90.0s. It waited 103.0s for a local slot. "),
+            "{one}"
+        );
+        // just over a second in all is said
+        let little = row(2, Some(S + 1));
+        assert!(
+            little.contains(" They waited 1.0s for a local slot. "),
+            "{little}"
+        );
+        // a second in all, less, or no wait: nothing is said of one
+        for none in [Some(S), Some(0), None] {
+            let row = row(2, none);
+            assert!(!row.contains("local slot"), "{none:?}: {row}");
+        }
+    }
+
     #[test]
     fn stage_presence_tracks_each_valid_counter_without_growing_the_layout() {
         use serde_json::json;
 
         assert_eq!(
             std::mem::size_of::<Stages>(),
-            std::mem::size_of::<([i64; 19], bool)>()
+            std::mem::size_of::<([i64; 20], bool)>()
         );
         for (key, bit) in [
             ("cache_query_us", Stages::CACHE_QUERY),
@@ -4205,6 +4926,7 @@ mod tests {
             ("daemon_us", Stages::DAEMON),
             ("memory_hold_us", Stages::MEMORY_HOLD),
             ("discarded_run_us", Stages::DISCARDED_RUN),
+            ("local_queue_us", Stages::LOCAL_QUEUE),
         ] {
             for value in [json!(0), json!(7), json!(-1), json!("bad"), json!(null)] {
                 let row = json!({"ph":"X","cat":"recipe","name":"job","ts":0,"dur":100,
@@ -4283,6 +5005,35 @@ mod tests {
         let raw = crate::detail::stages_of(&args).unwrap();
         assert_eq!(raw[crate::detail::STAGE_MEMORY_HOLD_IDX], 8);
         assert_eq!(raw.iter().sum::<i64>(), 21);
+    }
+
+    /// The wait for a slot on the build machine is recorded time in which the action did
+    /// not run, as the wait for a slot in remote execution is: it is among the counters
+    /// that are summed, and is no residual.
+    #[test]
+    fn the_wait_for_a_local_slot_is_among_the_recorded_stages_of_an_action() {
+        use serde_json::json;
+        let args = json!({"stages": {"execute_us": 9, "local_queue_us": 8, "daemon_us": 1}});
+        let row = json!({"ph":"X","cat":"recipe","name":"job","ts":0,"dur":18,"args":args});
+        let (_, extras) = census_of(&format!("[\n{row}\n]\n"), "waited-stages");
+        let stages = extras.args[0].stages.unwrap();
+        assert_eq!(stages.local_queue_us, 8);
+        assert_eq!(stages.hard_sum(), 17);
+        let waited = Stages {
+            local_queue_us: 8,
+            ..Stages::default()
+        };
+        assert!(waited.has_any(Stages::LOCAL_QUEUE));
+        assert!(waited.has_any(Stages::HARD_NON_EXECUTION));
+        assert!(!waited.has_any(Stages::EXECUTE | Stages::DERIVED));
+        assert!(!waited.has_any(Stages::HARD_NON_EXECUTION & !Stages::LOCAL_QUEUE));
+        // as the detail of the row reads it: nothing of the row is left over
+        let raw = crate::detail::stages_of(&args).unwrap();
+        let wait = crate::detail::STAGE_ORDER
+            .iter()
+            .position(|key| *key == "local_queue_us");
+        assert_eq!(wait.map(|wait| raw[wait]), Some(8));
+        assert_eq!(raw.iter().sum::<i64>(), 18);
     }
 
     #[test]
@@ -4717,6 +5468,387 @@ mod tests {
         assert_eq!(get("Ran by").unwrap(), "(not recorded)");
     }
 
+    /// What the tests of the overview of tests tell a moment from: the start of the command,
+    /// which is at no time at all in what they make up.
+    const FROM_THE_COMMAND: (i64, crate::types::Origin) = (0, crate::types::Origin::Command);
+
+    /// The rows of a command that compiled, listed tests, ran four test processes and
+    /// waited for another command. The last process starts as the wait ends, and is in its
+    /// lane: the rows are kept lane by lane, so it is before the other tests in the trace.
+    const TEST_COMMAND: &str = r#"[
+{"ph":"M","cat":"run","name":"run_start","ts":1000,"args":{"run":"r"}}
+{"ph":"X","cat":"recipe","name":"compile","ts":1000,"dur":150,"args":{"run":"r","src":"cxx_compile","maxrss":11811160064,"exec_us":140}}
+{"ph":"X","cat":"recipe","name":"small","ts":1010,"dur":10,"args":{"run":"r","src":"cxx_compile","maxrss":2684354560}}
+{"ph":"X","cat":"recipe","name":"plain","ts":1020,"dur":5,"args":{"run":"r","src":"cxx_compile"}}
+{"ph":"X","cat":"test","name":"alpha_test (test listing)","ts":1200,"dur":20,"args":{"run":"r","src":"test_listing","maxrss":536870912,"test":{"what":"listing"}}}
+{"ph":"X","cat":"test","name":"alpha_test (test: A)","ts":1300,"dur":200,"args":{"run":"r","src":"test_run","maxrss":3006267392,"exec_us":90,"test":{"what":"run"}}}
+{"ph":"X","cat":"test","name":"alpha_test (test: B)","ts":1300,"dur":180,"args":{"run":"r","src":"test_run","maxrss":2684354560,"test":{"what":"run"}}}
+{"ph":"X","cat":"test","name":"alpha_test (test: C)","ts":1300,"dur":170,"args":{"run":"r","src":"test_run","test":{"what":"run"}}}
+{"ph":"X","cat":"test","name":"alpha_test (test: D)","ts":1500,"dur":50,"args":{"run":"r","src":"test_run","test":{"what":"run"}}}
+{"ph":"X","cat":"command","name":"waited for another command","ts":1000,"dur":400,"args":{"run":"r","step":{"what":"ExclusiveCommandWait"}}}
+{"ph":"X","cat":"cache","name":"cache lookups","ts":1000,"dur":900,"args":{"run":"r","maxrss":103809024000}}
+{"ph":"M","cat":"run","name":"run_end","ts":2000,"args":{"run":"r","exit":0}}
+]
+"#;
+
+    /// The tables that rank the rows of a command by one figure have its tests beside its
+    /// actions, and the one of how long each took has its own steps too.
+    #[test]
+    fn the_tables_rank_the_tests_and_the_steps_of_a_command_with_its_actions() {
+        const MIB: i64 = 1 << 20;
+        let (tr, x) = census_of(TEST_COMMAND, "tables-with-tests");
+        let f = Facts::for_run(&tr, &x, None).unwrap();
+        let name = |act: usize| tr.names[tr.acts[act].name as usize].as_str();
+
+        // what each row is, in the order of their starts: a row of the cache is no work of
+        // the command
+        let own: Vec<(&str, OwnWork)> = f
+            .own()
+            .map(|act| (name(act), f.own_work(act).unwrap()))
+            .collect();
+        assert_eq!(
+            own,
+            [
+                ("waited for another command", OwnWork::Step),
+                ("alpha_test (test listing)", OwnWork::Listing),
+                ("alpha_test (test: A)", OwnWork::Test),
+                ("alpha_test (test: B)", OwnWork::Test),
+                ("alpha_test (test: C)", OwnWork::Test),
+                ("alpha_test (test: D)", OwnWork::Test),
+            ]
+        );
+        let kept: Vec<&str> = (0..tr.acts.len()).map(name).collect();
+        let place = |row: &str| kept.iter().position(|kept| *kept == row);
+        assert!(
+            place("alpha_test (test: D)") < place("alpha_test (test listing)"),
+            "{kept:?}"
+        );
+        let actions: Vec<usize> = f.sel.iter().map(|&e| f.ev[e as usize] as usize).collect();
+        for &action in &actions {
+            assert_eq!(f.own_work(action), None, "{}", name(action));
+        }
+
+        // By peak memory, each row that has a figure: of two rows with one figure the
+        // action is first, and neither a step nor a row of the cache is there.
+        let top = top_memory(&f, 10);
+        let said: Vec<Vec<String>> = top.iter().map(MemRow::cells).collect();
+        let said: Vec<Vec<&str>> = said
+            .iter()
+            .map(|cells| cells.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            said,
+            [
+                [
+                    "11264 MiB",
+                    "compile",
+                    "object",
+                    "150us",
+                    "140us",
+                    "cxx_compile"
+                ],
+                [
+                    "2867 MiB",
+                    "alpha_test (test: A)",
+                    "test",
+                    "200us",
+                    "90us",
+                    "test process"
+                ],
+                [
+                    "2560 MiB",
+                    "small",
+                    "object",
+                    "10us",
+                    "\u{2014}",
+                    "cxx_compile"
+                ],
+                [
+                    "2560 MiB",
+                    "alpha_test (test: B)",
+                    "test",
+                    "180us",
+                    "\u{2014}",
+                    "test process"
+                ],
+                [
+                    "512 MiB",
+                    "alpha_test (test listing)",
+                    "test listing",
+                    "20us",
+                    "\u{2014}",
+                    "test listing"
+                ],
+            ]
+        );
+        assert_eq!(
+            top.iter().map(|row| row.maxrss).collect::<Vec<_>>(),
+            [11264 * MIB, 2867 * MIB, 2560 * MIB, 2560 * MIB, 512 * MIB]
+        );
+        // a row is found again by its place among the rows of the trace
+        for row in &top {
+            assert_eq!(name(row.act), row.target);
+        }
+        assert_eq!(top[1].own, Some(OwnWork::Test));
+        assert_eq!(top[1].rule, "test_run");
+        // each kind is ranked by itself: the two largest actions and the two largest tests
+        assert_eq!(top_memory(&f, 2), top[..4]);
+        assert_eq!(top_memory(&f, 1), top[..2]);
+
+        // by how long each took: the wait first, and of two of one length the action first
+        let longest: Vec<&str> = longest(&f, 10).into_iter().map(name).collect();
+        assert_eq!(
+            longest,
+            [
+                "waited for another command",
+                "alpha_test (test: A)",
+                "alpha_test (test: B)",
+                "alpha_test (test: C)",
+                "compile",
+                "alpha_test (test: D)",
+                "alpha_test (test listing)",
+                "small",
+                "plain",
+            ]
+        );
+        // Each kind is ranked by itself, so that the tests, whose bars are as long as their
+        // waits, leave the longest actions in the table.
+        let longest_of =
+            |n: usize| -> Vec<&str> { super::longest(&f, n).into_iter().map(name).collect() };
+        assert_eq!(
+            longest_of(1),
+            [
+                "waited for another command",
+                "alpha_test (test: A)",
+                "compile"
+            ]
+        );
+        assert_eq!(
+            longest_of(2),
+            [
+                "waited for another command",
+                "alpha_test (test: A)",
+                "alpha_test (test: B)",
+                "compile",
+                "small",
+            ]
+        );
+        // how many of each kind such a table has, of how many there are
+        let two = super::longest(&f, 2);
+        assert_eq!(
+            shown_of_each_kind(&f, &two, |_| true),
+            [
+                ("actions-shown", 2, 3),
+                ("tests-shown", 2, 5),
+                ("steps-shown", 1, 1)
+            ]
+        );
+        let has_a_figure = |act: usize| f.x.action_args(act).maxrss.unwrap_or(0) != 0;
+        let largest: Vec<usize> = top_memory(&f, 1).iter().map(|row| row.act).collect();
+        assert_eq!(
+            shown_of_each_kind(&f, &largest, has_a_figure),
+            [("actions-shown", 1, 2), ("tests-shown", 1, 3)]
+        );
+        // What the test processes took of memory: the two that have a figure, and no
+        // listing. Half of them, or one more, have the middle figure or more.
+        let memory = tests_memory(&f).unwrap();
+        assert_eq!(
+            memory,
+            TestsMemory {
+                processes: 2,
+                largest: 2867 * MIB,
+                middle: 2560 * MIB,
+            }
+        );
+    }
+
+    /// A table that ranks the rows of a command has the first few of each kind, and those
+    /// in the one order. Of two rows with one figure an action is before a test, and a
+    /// test before a part of the command's own work; of two of one kind, the earlier row.
+    #[test]
+    fn each_kind_is_ranked_by_itself_and_an_action_is_before_a_test_of_one_figure() {
+        use Ranked::Action;
+        use Ranked::OwnWork;
+        use Ranked::Test;
+        // the kind of each row and its figure: the tests have the largest figures
+        let rows = [
+            (Test, 90),
+            (Test, 80),
+            (Action, 30),
+            (OwnWork, 30),
+            (Test, 30),
+            (Action, 30),
+            (Test, 70),
+            (Action, 20),
+            (OwnWork, 5),
+            (Action, 10),
+        ];
+        let all: Vec<usize> = (0..rows.len()).collect();
+        let first = |n: usize| {
+            let kind = |row: usize| rows[row].0;
+            first_of_each_kind(&all, kind, |row| std::cmp::Reverse(rows[row].1), n)
+        };
+        // one of each: the largest action is there, below two tests that are larger
+        assert_eq!(first(1), [0, 2, 3]);
+        // The tests of 90 and 80, then the two actions of 30 in their own order, before
+        // the part of the command's own work that has the same figure.
+        assert_eq!(first(2), [0, 1, 2, 5, 3, 8]);
+        // all of them: of the four rows of 30, the actions, then the test, then the other
+        assert_eq!(first(10), [0, 1, 6, 2, 5, 4, 3, 7, 9, 8]);
+        assert_eq!(first(0), [] as [usize; 0]);
+
+        // a command with actions alone has its table cut as one list, and nothing more to say
+        let plain = TEST_COMMAND
+            .lines()
+            .filter(|row| !row.contains("\"cat\":\"test\"") && !row.contains("\"cat\":\"command\""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (tr, x) = census_of(&format!("{plain}\n"), "tables-without-tests");
+        let f = Facts::for_run(&tr, &x, None).unwrap();
+        let name = |act: usize| tr.names[tr.acts[act].name as usize].as_str();
+        let two: Vec<usize> = longest(&f, 2);
+        assert_eq!(
+            two.iter().copied().map(name).collect::<Vec<_>>(),
+            ["compile", "small"]
+        );
+        assert!(shown_of_each_kind(&f, &two, |_| true).is_empty());
+
+        // of an action and a test of one length, the action is first
+        let tied = TEST_COMMAND.replace(
+            "\"name\":\"alpha_test (test: D)\",\"ts\":1500,\"dur\":50",
+            "\"name\":\"alpha_test (test: D)\",\"ts\":1500,\"dur\":150",
+        );
+        assert_ne!(tied, TEST_COMMAND);
+        let (tr, x) = census_of(&tied, "tables-with-a-tie");
+        let f = Facts::for_run(&tr, &x, None).unwrap();
+        let name = |act: usize| tr.names[tr.acts[act].name as usize].as_str();
+        let longest: Vec<&str> = longest(&f, 10).into_iter().map(name).collect();
+        assert_eq!(
+            longest[3..6],
+            ["alpha_test (test: C)", "compile", "alpha_test (test: D)"]
+        );
+    }
+
+    /// The middle figure of the memory of test processes is one that half of them have, or
+    /// more than half: of an even number, the lower of the two in the middle.
+    #[test]
+    fn the_memory_of_test_processes_is_said_by_the_largest_and_the_middle_one() {
+        let of = |peaks: &[i64]| {
+            let rows: String = peaks
+                .iter()
+                .enumerate()
+                .map(|(i, peak)| {
+                    format!(
+                        "{{\"ph\":\"X\",\"cat\":\"test\",\"name\":\"t{i}\",\"ts\":{i},\"dur\":5,\
+                         \"args\":{{\"src\":\"test_run\",\"maxrss\":{peak},\"test\":{{\"what\":\"run\"}}}}}}\n"
+                    )
+                })
+                .collect();
+            let (tr, x) = census_of(&format!("[\n{rows}]\n"), "tests-memory");
+            let f = Facts::for_run(&tr, &x, None).unwrap();
+            tests_memory(&f).map(|memory| (memory.processes, memory.largest, memory.middle))
+        };
+        assert_eq!(of(&[30, 10, 20]), Some((3, 30, 20)));
+        assert_eq!(of(&[40, 30, 10, 20]), Some((4, 40, 20)));
+        assert_eq!(of(&[7]), Some((1, 7, 7)));
+        // a process with no figure, or with one of nothing, is not one of them
+        assert_eq!(of(&[0, 7, 0]), Some((1, 7, 7)));
+        assert_eq!(of(&[0]), None);
+        assert_eq!(of(&[]), None);
+    }
+
+    /// The `Tests` row says what the test processes took of memory, each for itself: the
+    /// largest and the middle one, and never their sum.
+    #[test]
+    fn the_overview_says_what_the_test_processes_took_of_memory() {
+        use serde_json::json;
+        const S: i64 = 1_000_000;
+        const GIB: f64 = (1u64 << 30) as f64;
+        let row = |processes: i64, cached: i64, memory: Option<(usize, f64, f64)>| {
+            let tests = json!({
+                "processes": processes, "listings": 0, "cases": processes,
+                "statuses": {"pass": processes}, "cached": cached,
+                "process_start_us": 0, "process_end_us": 200 * S,
+                "ran_start_us": 110 * S, "ran_end_us": 200 * S, "at_once": 1,
+                "process_us": 90 * S, "local_queue_us": 20 * S, "unattributed": 1, "whole": 0,
+            });
+            let memory = memory.map(|(processes, largest, middle)| TestsMemory {
+                processes,
+                largest: (largest * GIB) as i64,
+                middle: (middle * GIB) as i64,
+            });
+            tests_overview(Some(&tests), FROM_THE_COMMAND, memory)
+                .unwrap()
+                .row
+        };
+        // After how long they waited, and before what is counted beside them. What a
+        // figure is, and that the figures are not to be added up, is said with them.
+        let figure = format!(" {TEST_MEMORY_IS} 1 more test result matched no test process.");
+        let all = row(330, 0, Some((330, 2.8, 2.3)));
+        assert!(
+            all.ends_with(&format!(
+                " They waited 20.0s for a local slot. The largest test process took 2.8 GiB of \
+                 memory, and half of them 2.3 GiB or more.{figure}"
+            )),
+            "{all}"
+        );
+        // one process
+        let one = row(1, 0, Some((1, 2.7, 2.7)));
+        assert!(
+            one.ends_with(&format!(
+                " It waited 20.0s for a local slot. It took 2.7 GiB of memory.{figure}"
+            )),
+            "{one}"
+        );
+        // A process that a cache served did not run, and has no figure: "half of them" is
+        // then said of those that have one, and not of all 39.
+        for (cached, with) in [(2, 37), (30, 9)] {
+            let served = row(39, cached, Some((with, 4.4, 2.3)));
+            assert!(
+                served.contains(&format!(
+                    " Of the {with} test processes whose memory the log has, the largest took \
+                     4.4 GiB and half of them 2.3 GiB or more.{figure}"
+                )),
+                "{served}"
+            );
+            assert!(!served.contains("The largest test process"), "{served}");
+        }
+        // one that ran, of two: what is said of running is said of that one
+        let one_ran = row(2, 1, Some((1, 2.7, 2.7)));
+        assert!(
+            one_ran.starts_with(
+                "1 test process ran and 1 was served by a cache and did not run: 2 test cases \
+                 in all (2 passed); no test listing. It ran from 110.0s into the command to \
+                 200.0s into it. It ran for 90.0s. It waited 20.0s for a local slot. The log \
+                 has the memory of 1 of the test processes: 2.7 GiB."
+            ),
+            "{one_ran}"
+        );
+        // the log has a figure for some of those that ran
+        let some = row(39, 0, Some((37, 4.4, 2.3)));
+        assert!(
+            some.contains(
+                " Of the 37 test processes whose memory the log has, the largest took 4.4 GiB \
+                 and half of them 2.3 GiB or more."
+            ),
+            "{some}"
+        );
+        let few = row(39, 0, Some((1, 4.4, 4.4)));
+        assert!(
+            few.contains(" The log has the memory of 1 of the test processes: 4.4 GiB."),
+            "{few}"
+        );
+        // and for none: nothing is said of memory
+        let none = row(330, 0, None);
+        assert!(!none.contains("memory"), "{none}");
+        assert!(
+            none.ends_with(
+                " They waited 20.0s for a local slot. 1 more test result matched no test process."
+            ),
+            "{none}"
+        );
+    }
+
     #[test]
     fn breakdown_rule_sites_top_memory() {
         let (tr, x) = smoke();
@@ -4811,6 +5943,30 @@ mod tests {
         assert_eq!(r.cohorts[0].dur_typ, 40_000_000);
         assert_eq!(r.cohorts[0].staged_frac, 0.0);
         assert_eq!(r.cohorts[0].stageless, 30);
+    }
+
+    /// Actions that waited for a slot on the build machine did not stall: their time is
+    /// recorded, and they are no cohort of unexplained long actions.
+    #[test]
+    fn actions_that_waited_for_a_local_slot_are_not_a_cohort_of_stalls() {
+        // 30 actions of 40 s each: 39 s in the queue for a local slot, and a second's run
+        let mut body = String::from("[\n");
+        for k in 0..30 {
+            body.push_str(&format!(
+                "{{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"waited{k} (x)\",\"ts\":{},\
+                 \"dur\":40000000,\"args\":{{\"src\":\"x\",\"run\":\"r\",\"stages\":\
+                 {{\"local_queue_us\":39000000,\"execute_us\":1000000}}}}}},\n",
+                1000 + k
+            ));
+        }
+        let (p, _scratch) = crate::scratch_path("retrace-waited.json");
+        std::fs::write(&p, body).unwrap();
+        let tr = parse::parse(p.to_str().unwrap()).unwrap();
+        let x = load_extras(&tr);
+        let f = Facts::for_run(&tr, &x, None).unwrap();
+        let r = stall_audit(&f);
+        assert!(r.cohorts.is_empty());
+        assert_eq!((r.staged, r.total_dur), (30 * 40_000_000, 30 * 40_000_000));
     }
 
     #[test]

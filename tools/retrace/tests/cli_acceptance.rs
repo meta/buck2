@@ -246,6 +246,111 @@ impl Ended for Output {
     }
 }
 
+/// The rows of a trace, as the text of a trace file.
+fn trace_text(rows: &[serde_json::Value]) -> String {
+    let lines: Vec<String> = rows.iter().map(|row| row.to_string()).collect();
+    format!("[\n{}\n]\n", lines.join(",\n"))
+}
+
+/// The first line of `--summary` counts the most actions that were there at one time. It
+/// is a figure of the build: a test that keeps an action out of the first lane puts the two
+/// actions in two lanes, and one was there at a time.
+#[test]
+fn the_summary_line_counts_the_most_actions_at_one_time() {
+    use serde_json::json;
+    const S: i64 = 1_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let bar = |cat: &str, name: &str, s: i64, lasts: i64| json!({"ph":"X","cat":cat,"name":name,"ts":s * S,"dur":lasts * S,"args":{"run":"r"}});
+    let rows = [
+        json!({"ph":"M","cat":"run","name":"run_start","ts":S,"args":{"run":"r","v":1}}),
+        bar("recipe", "first", 1, 10),
+        bar("recipe", "second", 21, 10),
+        bar("test", "a_test (test)", 6, 3),
+        json!({"ph":"M","cat":"run","name":"run_end","ts":31 * S,"args":{"run":"r","v":1,"outcome":"success","exit":0}}),
+    ];
+    let trace = dir.path().join("at-once-trace.json");
+    std::fs::write(&trace, trace_text(&rows)).unwrap();
+    let conversion = converted(dir.path(), trace.to_str().unwrap(), None);
+    let summary = stdout(&run(&[&conversion, "--summary"]).exited(0));
+    assert!(
+        summary.contains(": 2 actions (0 cache hits, 0 failed) | span 30.0s | 1 lanes | run r\n"),
+        "{summary}"
+    );
+    // the timeline has the two in two lanes: the first lane is the test's while the first
+    // action is there
+    let overview = run(&[&conversion, "--json=overview", "--compact"]).json();
+    assert_eq!(overview["trace"]["file_layout_lanes"], 2, "{overview}");
+}
+
+/// `--json=action-detail` says what it tells the start of a row from, as the window does:
+/// the selected run where the trace has several, and the first bar where the trace does not
+/// say when its command started.
+#[test]
+fn action_detail_says_what_it_tells_the_start_of_a_row_from() {
+    use serde_json::json;
+    const S: i64 = 1_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let start = |run: &str, s: i64| json!({"ph":"M","cat":"run","name":"run_start","ts":s * S,"args":{"run":run,"v":1}});
+    let end = |run: &str, s: i64| json!({"ph":"M","cat":"run","name":"run_end","ts":s * S,"args":{"run":run,"v":1,"outcome":"success","exit":0}});
+    let bar = |run: &str, name: &str, us: i64, lasts: i64| json!({"ph":"X","cat":"recipe","name":name,"ts":us,"dur":lasts,"args":{"run":run}});
+    let started = |name: &str, rows: &[serde_json::Value], args: &[&str]| {
+        let trace = dir.path().join(format!("{name}-trace.json"));
+        std::fs::write(&trace, trace_text(rows)).unwrap();
+        let conversion = converted(dir.path(), trace.to_str().unwrap(), None);
+        let detail = run(&[
+            &[conversion.as_str(), "--json=action-detail", "--compact"],
+            args,
+        ]
+        .concat());
+        let detail = detail.json();
+        let rows = detail["action_detail"]["data"]["rows"].as_array().cloned();
+        let rows = rows.unwrap_or_else(|| panic!("{detail}"));
+        let row = rows.iter().find(|row| row["key"] == "Started");
+        row.unwrap_or_else(|| panic!("{detail}"))["value"].clone()
+    };
+    // Two runs. The second starts at 110 s, and its action 6.8 s after that.
+    let several = [
+        start("a", 100),
+        bar("a", "first of a", 101 * S, S),
+        end("a", 104),
+        start("b", 110),
+        bar("b", "first of b", 116_800_000, 2 * S),
+        end("b", 120),
+    ];
+    assert_eq!(
+        started("several", &several, &["--run=b", "--action=first of b"]),
+        "+6.80s from selected run origin"
+    );
+    assert_eq!(
+        started("several", &several, &["--run=a", "--action=first of a"]),
+        "+1.00s from selected run origin"
+    );
+    // One run with an end and no start: an action, and one 6.8 s after it.
+    let no_start = [
+        bar("a", "first of a", 100 * S, 5 * S),
+        bar("a", "second of a", 106_800_000, 2 * S),
+        end("a", 110),
+    ];
+    assert_eq!(
+        started("no-start", &no_start, &["--action=second of a"]),
+        "6.80s after the first bar"
+    );
+    assert_eq!(
+        started("no-start", &no_start, &["--action=first of a"]),
+        "at the start of the first bar"
+    );
+    // and one run that says its start, 2 s before its action
+    let whole = [
+        start("a", 98),
+        bar("a", "first of a", 100 * S, 5 * S),
+        end("a", 110),
+    ];
+    assert_eq!(
+        started("whole", &whole, &["--action=first of a"]),
+        "2.00s into the command"
+    );
+}
+
 /// Run selection applies to the recorded command model, including a
 /// measured zero, without reconstructing it from the selected actions.
 #[test]
@@ -304,6 +409,16 @@ fn help_prints_to_stdout_and_succeeds() {
     }
     assert!(text.contains("--cascade-steps=<N>") && text.contains("cp-cascade"));
     assert!(text.contains("-V, --version"));
+    // what `--topk` is of the two tables that rank each kind of row by itself
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains(
+            "Rows per table [default: 20]. The list of what took longest has up to N rows of \
+             each kind: actions, tests, and parts of the command's own work. Top memory has 10 \
+             of each kind, whatever N is."
+        ),
+        "{text}"
+    );
     assert!(
         !text.contains('\x1b'),
         "no styling when stdout is not a terminal"
@@ -2028,8 +2143,9 @@ fn the_steps_of_a_command_are_counted_in_the_json_and_are_no_actions() {
         stats.contains("\nAction analyses    not applicable: "),
         "{stats}"
     );
-    // every step has its row: the report has nothing to say of rows that are left out
-    assert_eq!(row_of(&stats, "Command steps"), None, "{stats}");
+    // each part of the command's own work has its row: the report has nothing to say of
+    // rows that are left out
+    assert_eq!(row_of(&stats, "Command's own work"), None, "{stats}");
     let summary = stdout(&printed(&log, &["--summary"]));
     assert!(
         summary.contains(": 0 actions (0 cache hits, 0 failed) | span 0.0s | 0 lanes | run "),
@@ -2055,7 +2171,7 @@ fn the_steps_of_a_command_are_counted_in_the_json_and_are_no_actions() {
         Some("2 actions (one buck2 daemon)".to_owned()),
         "{stats}"
     );
-    assert_eq!(row_of(&stats, "Command steps"), None, "{stats}");
+    assert_eq!(row_of(&stats, "Command's own work"), None, "{stats}");
     let summary = stdout(&printed(&log, &["--summary"]));
     assert!(
         summary.contains(": 2 actions (0 cache hits, 0 failed) | span 9.0s | 1 lanes | run "),
@@ -2086,8 +2202,8 @@ fn what_the_memory_pressure_scheduler_did_is_in_the_stats_the_summary_and_the_js
             .find_map(|line| line.strip_prefix(key)?.strip_prefix("  "))
             .map(|said| said.trim_start().to_owned())
     };
-    let did = "buck2 held back 1 command before it started, stopped 1 that was running, to \
-               start it again, and froze 1 for 12.0s (memory pressure)";
+    let did = "buck2 held back 1 command before it started, killed 1 that was running, to \
+               run it again, and froze 1 for 12.0s (memory pressure)";
     let held = format!(
         "{did}. They were held for 40.2s in all; 8.0s of running was discarded. 2 more \
          decisions are about commands that this log has no row for: another command of the \
@@ -2096,7 +2212,7 @@ fn what_the_memory_pressure_scheduler_did_is_in_the_stats_the_summary_and_the_js
          counterpart in the log, and made no hold. 1 event was of another command, and was \
          not read. 1 event was of a kind that is not known here. The most memory charged to \
          buck2 and what it ran was 48.0 GiB, of which 12.0 GiB was file cache that the \
-         kernel can drop (the highest of 13 readings)."
+         kernel can drop (the highest in 13 events of the scheduler)."
     );
 
     let stats = stdout(&printed(&log, &["--stats"]));
@@ -2128,7 +2244,7 @@ fn what_the_memory_pressure_scheduler_did_is_in_the_stats_the_summary_and_the_js
         json["trace"]["guard"],
         json!({
             "version": 1, "readings": 3, "decisions": 9, "unmatched": 3, "ambiguous": 1,
-            "unpaired": 1, "other_command": 1, "unknown": 1, "delayed_start": 1, "stopped": 1,
+            "unpaired": 1, "other_command": 1, "unknown": 1, "delayed_start": 1, "killed": 1,
             "frozen": 1, "actions": 2, "tests": 1, "held_us": 40 * S + S / 5,
             "frozen_us": 12 * S, "discarded_us": 8 * S, "peak_memory": 48 * GIB,
             "peak_memory_cache": 12 * GIB, "peak_memory_of": 13,
@@ -2153,7 +2269,9 @@ fn what_the_memory_pressure_scheduler_did_is_in_the_stats_the_summary_and_the_js
     let said = rows.iter().find(|row| row["key"] == "Memory hold");
     assert_eq!(
         said.map(|row| &row["value"]),
-        Some(&json!("held for 8.0s before it started (until +10.0s)"))
+        Some(&json!(
+            "held for 8.0s before it started, until 11.0s into the command"
+        ))
     );
     let lines = data["stage_lines"].as_array().unwrap();
     let hold = lines.iter().find(|line| line["stage"] == "memory_hold_us");
@@ -2208,12 +2326,14 @@ fn the_tests_of_a_test_command_are_in_the_stats_the_summary_and_the_json() {
     };
     let ran = "4 test processes ran 6 test cases (3 passed, 1 failed, 1 skipped, 1 with no \
                result); 1 test listing";
+    let figure = retrace::analyses::TEST_MEMORY_IS;
     let tests = format!(
-        "{ran}. Processes ran from +35.0s to +79.0s, up to 3 at once. They took 46.0s \
-         together; the test cases themselves took 25.0s as the test framework reports them. \
-         1 more test result (omitted) matched no test process. 2 results (1 passed, 1 \
-         listing succeeded) are of a whole process or listing, not of a test case, and are \
-         not counted here."
+        "{ran}. Processes ran from 35.0s into the command to 79.0s into it, up to 3 at once. \
+         They ran for 46.0s together; their test cases took 25.0s. They waited 13.0s for a \
+         local slot. Of the 3 test processes whose memory the log has, the largest took 20.0 \
+         MiB and half of them 10.0 MiB or more. {figure} 1 more test result (omitted) matched \
+         no test process. 2 results (1 passed, 1 listing succeeded) are of a whole process or \
+         listing, and are not among the test cases above."
     );
     let total = "100.00s  (first-to-last action: 4.00s; first test listing to last test process: \
                  70.0s; remaining time is outside both)";
@@ -2271,7 +2391,7 @@ fn the_tests_of_a_test_command_are_in_the_stats_the_summary_and_the_json() {
             "start_us": t0 + 10_000_000, "end_us": t0 + 80_000_000,
             "process_start_us": t0 + 30_000_000, "process_end_us": t0 + 80_000_000,
             "ran_start_us": t0 + 35_000_000, "ran_end_us": t0 + 79_000_000,
-            "at_once": 3, "process_us": 46_000_000,
+            "at_once": 3, "process_us": 46_000_000, "local_queue_us": 13_000_000,
             "session": "https://example.com/tests/7", "session_id": "7", "exit": 32,
         })
     );
@@ -2294,7 +2414,7 @@ fn the_tests_of_a_test_command_are_in_the_stats_the_summary_and_the_json() {
     let stats = stdout(&run_apart(&tests_only, &[&log, &out_flag, "--stats"]).exited(0));
     assert!(
         stats.contains(&format!(
-            "\nTests              {ran}. Processes ran from +35.0s "
+            "\nTests              {ran}. Processes ran from 35.0s into the command "
         )),
         "{stats}"
     );

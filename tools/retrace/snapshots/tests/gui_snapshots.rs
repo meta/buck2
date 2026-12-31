@@ -537,7 +537,19 @@ fn harness_on(
     size: egui::Vec2,
     pixels: f32,
 ) -> egui_kittest::Harness<'static, gui::Ready> {
-    let mut h = egui_kittest::Harness::builder()
+    let mut h = harness_before_its_first_frames(app, size, pixels);
+    // a few frames: windows lay out on the second pass
+    h.run();
+    h
+}
+
+/// [`harness_on`] before the window has drawn the frames in which it lays itself out.
+fn harness_before_its_first_frames(
+    app: gui::Ready,
+    size: egui::Vec2,
+    pixels: f32,
+) -> egui_kittest::Harness<'static, gui::Ready> {
+    let h = egui_kittest::Harness::builder()
         .with_size(size)
         .with_pixels_per_point(pixels)
         .with_options(snapshot_options())
@@ -545,8 +557,21 @@ fn harness_on(
     // kittest builds its own context, so it does not pass through the
     // window's setup and would render arrows as the replacement square
     gui::set_up(&h.ctx);
-    // a few frames: windows lay out on the second pass
-    h.run();
+    h
+}
+
+/// A window 1,200 points wide with all of the command in view, on a screen that draws
+/// `pixels` to a point, over bars with so many stretches that reading them can take the
+/// window more frames than a test usually gives one: it is given as many as it asks for.
+fn harness_over_bars_of_many_stretches(
+    app: gui::Ready,
+    pixels: f32,
+) -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut h = harness_before_its_first_frames(app, egui::vec2(1200.0, 300.0), pixels);
+    settle(&mut h);
+    let width = h.state().canvas_w;
+    h.state_mut().fit(width);
+    settle(&mut h);
     h
 }
 
@@ -951,10 +976,11 @@ fn command_timeline_and_phase_selection() {
     h.event(egui::Event::PointerGone);
     h.run();
     snapshot(&mut h, "command_analysis_phase");
-    click_button(&mut h, "File watcher");
+    // a span of the command's own work is called what its bar on the timeline is called
+    click_button(&mut h, "file watcher sync");
     assert_eq!(h.state().1.selection, command_ui::Selection::Lifecycle(0));
     h.get_by_label("synchronize source changes");
-    click_button(&mut h, "Installer file-ready RPCs");
+    click_button(&mut h, "install: send");
     assert_eq!(h.state().1.selection, command_ui::Selection::Lifecycle(1));
     h.get_by_label("This is an installer file-ready RPC, not total device installation time. Artifact production and installer activity may overlap.");
 }
@@ -1009,6 +1035,7 @@ fn incomplete_command_keeps_cancellation_partial_coverage_and_missing_end() {
             start_offset_us: 3_000_000,
             duration_us: 2_000_000,
             cancelled: true,
+            ..Default::default()
         }],
         phases: vec![PhaseSummary {
             kind: "Analysis".into(),
@@ -1076,7 +1103,7 @@ fn incomplete_command_keeps_cancellation_partial_coverage_and_missing_end() {
             .is_none()
     );
     assert!(h.query_by_label("Buck reported path").is_none());
-    click_button(&mut h, "File watcher");
+    click_button(&mut h, "file watcher sync");
     assert_eq!(h.state().1.selection, command_ui::Selection::Lifecycle(0));
     h.get_by_label("Canceled");
     h.get_by_label("watcher canceled while synchronizing changes");
@@ -2595,6 +2622,18 @@ fn under_the_second_scheme() {
     );
 }
 
+/// Gives the thread of the test that calls it the first color scheme again, the built-in
+/// one: for a test that draws its scenes under each scheme in turn.
+fn under_the_first_scheme() {
+    let (settings, warnings) = retrace::config::parse("").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    retrace::config::on_this_thread(settings);
+    assert_eq!(
+        retrace::config::get().scheme,
+        retrace::config::Scheme::Default
+    );
+}
+
 /// A bar's name starts on its bar and runs on over what follows the bar on its row. Under the
 /// second scheme the bars of one class are a blue that the usual dark ink is hard to read on,
 /// and the part of a name that lies over such a bar is in the light ink, whichever bar the name
@@ -2974,7 +3013,7 @@ fn detail_legacy_timing_unavailable() {
     h.get_by_label("Stage totals — show stages");
     assert!(h.query_by_label("Observation").is_none());
     assert!(
-        h.query_by_label_contains("Time since this action started")
+        h.query_by_label_contains("Times count from the start of this bar")
             .is_none(),
         "duration-only totals must not fabricate a chronological axis",
     );
@@ -4503,10 +4542,10 @@ fn the_run_of_a_test_is_the_green_of_execution_in_its_stage_bar_and_its_chronolo
     let scratch = tempfile::tempdir().unwrap();
     let log = retrace::ingest::testlog::memory_pressure_log(scratch.path());
     let (mut app, _scratch) = ready_over_the_log(log, scratch);
-    let stopped = test_named(&app, "alpha_test (test: Alpha.stopped)");
-    assert_eq!(app.tr.acts[stopped].color, retrace::types::CLASS_TEST);
+    let retried = test_named(&app, "alpha_test (test: Alpha.retried)");
+    assert_eq!(app.tr.acts[retried].color, retrace::types::CLASS_TEST);
     let of_tests = retrace::config::class_color(usize::from(retrace::types::CLASS_TEST));
-    app.select(stopped);
+    app.select(retried);
     let mut h = harness(app);
     settle(&mut h);
 
@@ -4730,19 +4769,19 @@ fn hatching_is_easy_to_tell_on_whatever_it_is_drawn_over() {
             "at {pixels}"
         );
 
-        // A run that buck2 stopped and discarded, and the hold after it: on the timeline
+        // A run that buck2 killed and discarded, and the hold after it: on the timeline
         // over a pale tint of the bar's color and over the color of a hold, and in the
         // chronology over execution's green.
         let scratch = tempfile::tempdir().unwrap();
         let log = retrace::ingest::testlog::memory_pressure_log(scratch.path());
         let (mut app, _scratch) = ready_over_the_log(log, scratch);
-        let stopped = test_named(&app, "alpha_test (test: Alpha.stopped)");
-        let of_tests = config::class_color(usize::from(app.tr.acts[stopped].color));
-        let tint = gui::colors::discarded_run(of_tests, config::ui_color(config::UI_STAGE_TAIL));
-        app.select(stopped);
+        let retried = test_named(&app, "alpha_test (test: Alpha.retried)");
+        let of_tests = config::class_color(usize::from(app.tr.acts[retried].color));
+        let tint = gui::colors::not_at_work(of_tests, config::ui_color(config::UI_STAGE_TAIL));
+        app.select(retried);
         let mut h = harness_on(app, size, pixels);
         settle(&mut h);
-        let bar = bar_on_the_timeline(h.state(), stopped);
+        let bar = bar_on_the_timeline(h.state(), retried);
         assert_eq!(
             hatched_and_told(&h, bar),
             [tint, color_of_stage("memory_hold_us")],
@@ -4777,8 +4816,8 @@ fn hatching_stays_inside_what_is_hatched() {
         let scratch = tempfile::tempdir().unwrap();
         let log = retrace::ingest::testlog::memory_pressure_log(scratch.path());
         let (mut app, _scratch) = ready_over_the_log(log, scratch);
-        let stopped = test_named(&app, "alpha_test (test: Alpha.stopped)");
-        app.select(stopped);
+        let retried = test_named(&app, "alpha_test (test: Alpha.retried)");
+        app.select(retried);
         let mut h = harness_on(app, egui::vec2(1450.0, 900.0), scale);
         settle(&mut h);
         click_disclosure(&mut h, "Chronological activity");
@@ -4958,7 +4997,7 @@ fn longest_actions_show_the_data_each_action_moved() {
         .expect("the Analysis menu")
         .click();
     h.run();
-    click_button(&mut h, "Longest actions");
+    click_button(&mut h, "What took longest");
     h.get_by_label_contains("Inputs");
     h.get_by_label_contains("Outputs");
     // `y (rustc emit)` recorded 5,000,000 bytes of inputs and ran locally, so it shows its
@@ -9331,7 +9370,7 @@ fn a_press_does_what_a_persons_press_does() {
         why,
         "button \u{201c}Retried actions (0)\u{201d} is disabled: it takes no press now"
     );
-    done(&mut h, &driver, press("Longest actions"));
+    done(&mut h, &driver, press("What took longest"));
     assert!(h.state().panels.longest);
     h.state_mut().panels.longest = false;
     h.run();
@@ -12251,9 +12290,9 @@ fn a_test_command_shows_its_tests_in_the_lanes_that_its_build_leaves_free() {
         .map(lane_of),
         [0, 0, 1, 2, 0]
     );
-    // the time axis reaches the end of the last test, 80 s into a command whose first
-    // action started 1 s in
-    assert_eq!(app.tr.span, 79_000_000);
+    // the time axis is the command, of 100 s: its first action started 1 s in, and its
+    // last test ended 80 s in
+    assert_eq!(app.tr.span, 100_000_000);
     // the bar's figures are the actions': two of them, one served by the cache
     assert!(
         app.summary.starts_with("2 actions | span 4.00s | "),
@@ -12276,6 +12315,54 @@ fn a_test_command_shows_its_tests_in_the_lanes_that_its_build_leaves_free() {
         h.get_by_label(class);
     }
     snapshot(&mut h, "test_command_timeline");
+}
+
+/// The detail of a test process that waited for a slot on the build machine names the wait
+/// among its stages, so that nothing of its time is left over, and its chronology has the
+/// wait in its place, in the words of the stage.
+#[test]
+fn the_detail_of_a_test_that_waited_for_a_local_slot_names_the_wait() {
+    let built = retrace::ingest::testlog::TestCommand {
+        actions: true,
+        torn: false,
+    };
+    let (mut app, _scratch) = ready_over_a_test_command(built);
+    // the bundle: in the queue from 31 s to 40 s, then its run of 20 s, in a row of 30 s
+    let bundle = test_named(&app, "alpha_test (test: 3 cases)");
+    app.select(bundle);
+    let d = app.detail.as_ref().expect("the detail of what is selected");
+    let observed: Vec<(&str, i64, i64)> = d
+        .activity
+        .spans
+        .iter()
+        .map(|span| (span.label.as_str(), span.start_us, span.end_us))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            ("waiting for a local slot", 0, 9_000_000),
+            ("local execution", 9_000_000, 29_000_000),
+        ]
+    );
+    let mut h = harness(app);
+    settle(&mut h);
+    click_disclosure(&mut h, "Stages");
+    h.get_by_label_contains("waiting for a local slot 9.00s");
+    assert!(h.query_by_label_contains("counter remainder").is_none());
+    click_disclosure(&mut h, "Stages");
+    click_disclosure(&mut h, "Chronological activity");
+    h.get_by_label("Recorded client-clock activity");
+    // each observation is named on the chart and in the list under it
+    for observed in ["waiting for a local slot", "local execution"] {
+        let named = h.query_all_by_label(observed).count();
+        assert!(named >= 1, "{observed}");
+    }
+    // no state of it was cancelled or discarded, and nothing is said of a discarded run
+    h.get_by_label_contains("hatching means canceled, not idle");
+    h.get_by_label("Recorded client-clock activity")
+        .scroll_to_me();
+    h.run();
+    snapshot(&mut h, "local_slot_wait_detail");
 }
 
 /// The buttons of the menu `menu` of the window, each with whether it is offered.
@@ -12352,6 +12439,8 @@ fn a_command_with_tests_and_no_action_is_told_that_it_ran_none_where_it_asks_for
         [
             offered("Build Overview"),
             offered("Build Timeline"),
+            offered("Top memory (peak memory)"),
+            offered("What took longest"),
             ("Critical Path".to_owned(), false),
             ("Simulation".to_owned(), false),
         ]
@@ -12455,9 +12544,9 @@ fn the_command_tab_of_a_test_with_no_report_says_that_the_log_has_none() {
 }
 
 /// A command that ran tests and no action is offered what works for it: the overview, the
-/// critical path that buck2 reports, the command's own timeline. What is worked out from
-/// actions is not offered, as it is not for any command that ran no action. A command that
-/// ran actions too is offered all of it.
+/// critical path that buck2 reports, the command's own timeline, and the two tables that
+/// rank the rows of a command. What is worked out from actions is not offered, as it is not
+/// for any command that ran no action. A command that ran actions too is offered all of it.
 #[test]
 fn a_command_that_ran_tests_and_no_action_is_offered_what_works_for_it() {
     let tests_only = retrace::ingest::testlog::TestCommand::default();
@@ -12470,6 +12559,8 @@ fn a_command_that_ran_tests_and_no_action_is_offered_what_works_for_it() {
             offered("Build Overview"),
             offered("Critical Path"),
             offered("Build Timeline"),
+            offered("Top memory (peak memory)"),
+            offered("What took longest"),
             ("Simulation".to_owned(), false),
         ]
     );
@@ -12481,6 +12572,43 @@ fn a_command_that_ran_tests_and_no_action_is_offered_what_works_for_it() {
     h.get_by_label("Total time");
     for of_actions in ["Action wall sum", "Action model CP"] {
         assert!(h.query_by_label(of_actions).is_none(), "{of_actions}");
+    }
+    h.state_mut().panels.overview = false;
+    h.run();
+    // the two tables that rank the rows of a command have its tests, with no action there
+    for (table, first) in [
+        ("Top memory (peak memory)", "20 MiB"),
+        ("What took longest", "1"),
+    ] {
+        done(&mut h, &driver, press("Analysis"));
+        done(&mut h, &driver, press(table));
+        settle(&mut h);
+        let mut rows = table_in(&mut h, &driver, table);
+        // above the table of the most memory, what the figure of a test is
+        if table.starts_with("Top") {
+            assert_eq!(
+                rows.remove(0),
+                vec![retrace::analyses::TEST_MEMORY_IS.to_owned()]
+            );
+        }
+        assert_eq!(rows[1][0], first, "{table}: {rows:?}");
+        assert!(
+            rows[1]
+                .iter()
+                .any(|cell| cell == "alpha_test (test: 3 cases)"),
+            "{table}: {rows:?}"
+        );
+        let kinds: Vec<&str> = rows[1..]
+            .iter()
+            .map(|row| row[if table.starts_with("Top") { 2 } else { 3 }].as_str())
+            .collect();
+        assert!(
+            kinds
+                .iter()
+                .all(|kind| *kind == "test" || *kind == "test listing"),
+            "{table}: {kinds:?}"
+        );
+        assert!(kinds.contains(&"test listing"), "{table}: {kinds:?}");
     }
 
     // the same command with two actions
@@ -12499,7 +12627,7 @@ fn a_command_that_ran_tests_and_no_action_is_offered_what_works_for_it() {
     for of_actions in [
         "Build breakdown by type",
         "Ranked findings",
-        "Longest actions",
+        "What took longest",
         "Top memory (peak memory)",
         "Failed actions (0)",
     ] {
@@ -12533,6 +12661,426 @@ fn a_command_that_ran_tests_and_no_action_is_offered_what_works_for_it() {
     }
 }
 
+/// The words of the table in the popup `within`: its rows from the top, each from the left,
+/// the headings first. What the popup says above its table is rows of its own.
+fn table_in(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    within: &str,
+) -> Vec<Vec<String>> {
+    let middle = |part: &drive::Part| part.rect[1] + part.rect[3] / 2.0;
+    let mut cells: Vec<drive::Part> = looking(h, driver, Some(within), None)
+        .into_iter()
+        .filter(|part| part.role == "label" && !part.text.is_empty())
+        .collect();
+    cells.sort_by(|a, b| middle(a).total_cmp(&middle(b)));
+    let mut rows: Vec<Vec<drive::Part>> = Vec::new();
+    for cell in cells {
+        match rows.last_mut() {
+            Some(row) if (middle(&row[0]) - middle(&cell)).abs() < 4.0 => row.push(cell),
+            _ => rows.push(vec![cell]),
+        }
+    }
+    rows.into_iter()
+        .map(|mut row| {
+            row.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
+            row.into_iter().map(|cell| cell.text).collect()
+        })
+        .collect()
+}
+
+/// The tables that rank the rows of a command have its tests beside its actions, and the
+/// one of what took longest has what the command itself did too. Each row says what it is,
+/// and a press on it selects its bar.
+#[test]
+fn the_tables_have_the_tests_of_a_command_and_what_it_did_beside_its_actions() {
+    let built = retrace::ingest::testlog::TestCommand {
+        actions: true,
+        torn: false,
+    };
+    let (mut app, _scratch) = ready_over_a_test_command(built);
+    app.panels.top_mem = true;
+    let mut h = harness(app);
+    h.run();
+    // Above the table, where it is read however long the table is, what the figure of a
+    // test is. It is as wide as the columns of the table at most, which is narrower than
+    // the line, so that the line goes on to a second one.
+    let heading = h.get_by_label("Peak memory \u{25be}").rect();
+    let figure = h.get_by_label(retrace::analyses::TEST_MEMORY_IS).rect();
+    assert_eq!(figure.left(), heading.left());
+    assert!(
+        figure.bottom() <= heading.top(),
+        "{figure:?} over {heading:?}"
+    );
+    assert!(figure.width() <= 780.0, "{figure:?}");
+    assert!(figure.height() > 25.0, "{figure:?}");
+    snapshot(&mut h, "top_memory_with_tests");
+
+    // a command that ran no test has its table, and no such line under it
+    let mut plain = ready();
+    plain.panels.top_mem = true;
+    let mut h = harness(plain);
+    h.run();
+    h.get_by_label("Peak memory \u{25be}");
+    assert!(
+        h.query_by_label(retrace::analyses::TEST_MEMORY_IS)
+            .is_none()
+    );
+
+    let (app, _scratch) = ready_over_a_test_command(built);
+    let (mut h, driver) = driven(app);
+    done(&mut h, &driver, press("Analysis"));
+    done(&mut h, &driver, press("Top memory (peak memory)"));
+    settle(&mut h);
+    // By peak memory: one process took more than the compile, and the others and the
+    // listing less. The process that has no report of its command has no figure.
+    let top = table_in(&mut h, &driver, "Top memory (peak memory)");
+    let rows = |rows: &[&[&str]]| -> Vec<Vec<String>> {
+        let words = |row: &&[&str]| row.iter().map(|word| (*word).to_owned()).collect();
+        rows.iter().map(words).collect()
+    };
+    assert_eq!(
+        top,
+        rows(&[
+            // what the figure of a test is, where a row is a test's
+            &[retrace::analyses::TEST_MEMORY_IS],
+            &[
+                "Peak memory \u{25be}",
+                "Target",
+                "Type",
+                "Wall",
+                "Exec",
+                "Category"
+            ],
+            &[
+                "20 MiB",
+                "alpha_test (test: 3 cases)",
+                "test",
+                "30.00s",
+                "20.00s",
+                "test process"
+            ],
+            &[
+                "16 MiB",
+                "t1 (cxx_compile)",
+                "object",
+                "4.00s",
+                "3.00s",
+                "cxx_compile"
+            ],
+            &[
+                "10 MiB",
+                "alpha_test (test: Alpha.fails)",
+                "test",
+                "16.00s",
+                "10.00s",
+                "test process"
+            ],
+            &[
+                "8 MiB",
+                "alpha_test (test: Alpha.fails) ~2",
+                "test",
+                "10.00s",
+                "8.00s",
+                "test process"
+            ],
+            &[
+                "7 MiB",
+                "alpha_test (test listing)",
+                "test listing",
+                "10.00s",
+                "7.00s",
+                "test listing"
+            ],
+        ])
+    );
+    // a press on the row of a test selects its bar, as on the row of an action
+    let bundle = test_named(h.state(), "alpha_test (test: 3 cases)");
+    assert_eq!(h.state().selected, None);
+    h.get_by_label("alpha_test (test: 3 cases)").click();
+    h.run();
+    assert_eq!(h.state().selected, Some(bundle));
+    done(&mut h, &driver, key("shift+escape"));
+    h.state_mut().panels.top_mem = false;
+    h.run();
+
+    // By how long each took: the tests and the listing are among the actions, and each
+    // row says what it is.
+    done(&mut h, &driver, press("Analysis"));
+    done(&mut h, &driver, press("What took longest"));
+    settle(&mut h);
+    let longest = table_in(&mut h, &driver, "What took longest");
+    let dash = "\u{2014}";
+    assert_eq!(
+        longest,
+        rows(&[
+            &[
+                "#",
+                "Start (into the command)",
+                "Duration \u{25be}",
+                "Type",
+                "Inputs",
+                "Outputs",
+                "Name"
+            ],
+            &[
+                "1",
+                "+31 s",
+                "30 s",
+                "test",
+                dash,
+                dash,
+                "alpha_test (test: 3 cases)"
+            ],
+            &[
+                "2",
+                "+30 s",
+                "16 s",
+                "test",
+                dash,
+                dash,
+                "alpha_test (test: Alpha.fails)"
+            ],
+            &[
+                "3",
+                "+32 s",
+                "13 s",
+                "test",
+                dash,
+                dash,
+                "beta_test (test: Beta.only)"
+            ],
+            // of two that took as long, the one that started first
+            &[
+                "4",
+                "+10 s",
+                "10 s",
+                "test listing",
+                dash,
+                dash,
+                "alpha_test (test listing)"
+            ],
+            &[
+                "5",
+                "+70 s",
+                "10 s",
+                "test",
+                dash,
+                dash,
+                "alpha_test (test: Alpha.fails) ~2"
+            ],
+            &[
+                "6",
+                "+1.0 s",
+                "4.0 s",
+                // an action is of the kind that its category says: a compile makes an
+                // object, and a plain `cxx_link` a shared library
+                "object",
+                dash,
+                dash,
+                "t1 (cxx_compile)"
+            ],
+            &[
+                "7",
+                "+2.0 s",
+                "500 ms",
+                "library",
+                dash,
+                "4.0 KiB",
+                "t2 (cxx_link)"
+            ],
+        ])
+    );
+    // a press on a row selects its bar here too
+    let listing = test_named(h.state(), "alpha_test (test listing)");
+    h.get_by_label("alpha_test (test listing)").click();
+    h.run();
+    assert_eq!(h.state().selected, Some(listing));
+
+    // What a command itself did is in the list of what took longest, and is called what
+    // the legend calls it.
+    let (app, _scratch) =
+        ready_over_command_steps(retrace::ingest::testlog::CommandSteps::Installed);
+    let (mut h, driver) = driven(app);
+    done(&mut h, &driver, press("Analysis"));
+    done(&mut h, &driver, press("What took longest"));
+    settle(&mut h);
+    let longest = table_in(&mut h, &driver, "What took longest");
+    assert_eq!(
+        longest,
+        rows(&[
+            &[
+                "#",
+                "Start (into the command)",
+                "Duration \u{25be}",
+                "Type",
+                "Inputs",
+                "Outputs",
+                "Name"
+            ],
+            &[
+                "1",
+                "+24 s",
+                "16 s",
+                "command",
+                dash,
+                dash,
+                "install: send app.apk"
+            ],
+            &[
+                "2",
+                "+200 ms",
+                "10 s",
+                "command",
+                dash,
+                dash,
+                "waited for another command (exclusive)"
+            ],
+            &[
+                "3",
+                "+17 s",
+                "5.0 s",
+                "library",
+                dash,
+                dash,
+                "t2 (cxx_link)"
+            ],
+            &[
+                "4",
+                "+13 s",
+                "4.0 s",
+                "object",
+                dash,
+                dash,
+                "t1 (cxx_compile)"
+            ],
+            &[
+                "5",
+                "+10 s",
+                "2.0 s",
+                "command",
+                dash,
+                dash,
+                "file watcher sync"
+            ],
+            &[
+                "6",
+                "+23 s",
+                "1.0 s",
+                "command",
+                dash,
+                dash,
+                "install: connect to the installer"
+            ],
+            &[
+                "7",
+                "+22 s",
+                "500 ms",
+                "command",
+                dash,
+                dash,
+                "create output links"
+            ],
+        ])
+    );
+    let wait = (0..h.state().tr.acts.len())
+        .find(|&act| h.state().tr.names[h.state().tr.acts[act].name as usize].starts_with("waited"))
+        .expect("the row of the wait");
+    h.get_by_label("waited for another command (exclusive)")
+        .click();
+    h.run();
+    assert_eq!(h.state().selected, Some(wait));
+}
+
+/// A test is not in the graph of the actions. The menu of the second button on the bar of a
+/// test process, or of a test listing, offers nothing of that graph and says why, as the
+/// menu on the bar of a part of the command's own work does.
+#[test]
+fn the_menu_on_the_bar_of_a_test_offers_nothing_of_the_graph_and_says_why() {
+    let built = retrace::ingest::testlog::TestCommand {
+        actions: true,
+        torn: false,
+    };
+    let (app, _scratch) = ready_over_a_test_command(built);
+    let (mut h, driver) = driven(app);
+    for name in ["alpha_test (test: 3 cases)", "alpha_test (test listing)"] {
+        let test = test_named(h.state(), name);
+        done(&mut h, &driver, select(name));
+        h.state_mut().detail = None;
+        h.run();
+        let at = middle_of_bar(h.state(), test);
+        done(
+            &mut h,
+            &driver,
+            press_as(place(at[0], at[1]), drive::Press::Right),
+        );
+        assert!(
+            matches!(h.state().ctx_menu, Some((row, _)) if row == test),
+            "{name}"
+        );
+        for of_actions in [
+            "Highlight ancestors",
+            "Highlight descendants",
+            "List ancestors\u{2026}",
+            "List descendants\u{2026}",
+        ] {
+            assert!(
+                h.query_by_label(of_actions).is_none(),
+                "{name}: {of_actions}"
+            );
+        }
+        h.get_by_label("a test, not an action: it has no ancestors and no descendants");
+        h.get_by_label("Clear highlight");
+        assert!(
+            h.query_by_label_contains("needs the dependency graph")
+                .is_none(),
+            "{name}: no graph has a test"
+        );
+        done(&mut h, &driver, key("escape"));
+    }
+}
+
+/// A press on the heading of the Type column of the list of what took longest puts the rows
+/// of one kind together.
+#[test]
+fn the_list_of_what_took_longest_is_sorted_by_its_type_column() {
+    let (app, _scratch) =
+        ready_over_command_steps(retrace::ingest::testlog::CommandSteps::Installed);
+    let (mut h, driver) = driven(app);
+    done(&mut h, &driver, press("Analysis"));
+    done(&mut h, &driver, press("What took longest"));
+    settle(&mut h);
+    let kinds = |h: &mut egui_kittest::Harness<'_, gui::Ready>| {
+        let table = table_in(h, &driver, "What took longest");
+        let kinds = table[1..].iter().map(|row| row[3].clone());
+        (table[0][3].clone(), kinds.collect::<Vec<_>>())
+    };
+    // by how long each took, the kinds are as they come
+    let by_length = [
+        "command", "command", "library", "object", "command", "command", "command",
+    ];
+    assert_eq!(
+        kinds(&mut h),
+        ("Type".to_owned(), by_length.map(str::to_owned).to_vec())
+    );
+    click(&mut h, "Type");
+    settle(&mut h);
+    let (heading, sorted) = kinds(&mut h);
+    assert_eq!(heading, "Type \u{25be}");
+    let grouped = [
+        "object", "library", "command", "command", "command", "command", "command",
+    ];
+    assert_eq!(sorted, grouped);
+    click(&mut h, &heading);
+    settle(&mut h);
+    let (heading, sorted) = kinds(&mut h);
+    assert_eq!(heading, "Type \u{25b4}");
+    let grouped = [
+        "command", "command", "command", "command", "command", "library", "object",
+    ];
+    assert_eq!(sorted, grouped);
+}
+
 /// What the detail of a test says of its command is true of a test: its row has no other
 /// source to name, a trace does not keep what it printed, and the test session has that.
 #[test]
@@ -12547,10 +13095,8 @@ fn the_detail_of_a_test_says_where_what_it_printed_is() {
     for tab in ["stdout", "stderr"] {
         click(&mut h, tab);
         settle(&mut h);
-        h.get_by_label(
-            "retrace does not keep what a test printed. The test session has it: \
-             https://example.com/tests/7",
-        );
+        h.get_by_label("retrace does not keep what a test printed. The test session has it:");
+        h.get_by_label("https://example.com/tests/7");
         assert!(h.query_by_label("Source: legacy trace record").is_none());
         assert!(
             h.query_by_label_contains("No output is attributed to this selection")
@@ -12624,9 +13170,9 @@ fn a_command_shows_its_own_steps_in_the_lanes_that_its_build_leaves_free() {
     // between the sync and the install: all of it is in one lane, and there is no band of
     // steps.
     assert_eq!(bands, [("buck2", 0, 1)]);
-    // the time axis is from the start of the first step, 0.2 s in, to the end of the last,
-    // 40 s in
-    assert_eq!(app.tr.span, 39_800_000);
+    // the time axis is the command, of 45 s: its first step started 0.2 s in, and its last
+    // ended 40 s in
+    assert_eq!(app.tr.span, 45_000_000);
     // the bar's figures are the actions'
     assert!(
         app.summary.starts_with("2 actions | span 9.00s | "),
@@ -12640,6 +13186,58 @@ fn a_command_shows_its_own_steps_in_the_lanes_that_its_build_leaves_free() {
     h.state_mut().fit(width);
     h.run();
     snapshot(&mut h, "command_steps_timeline");
+}
+
+/// A BXL command that built what its script asked for opens on its timeline with all of
+/// the command in view, however short its sync of the file watcher was. The bars of what
+/// buck2 itself did are in the first lane, in the colour of their class, which the legend
+/// names. The bar of the building is over the actions that it is the building of: they
+/// fill the lanes after it, two at a time.
+#[test]
+fn a_bxl_command_that_built_shows_what_buck2_did_over_its_actions() {
+    let (app, _scratch) =
+        ready_over_command_steps(retrace::ingest::testlog::CommandSteps::Scripted);
+    assert!(app.command_view.has_timeline());
+    // the time axis is the command, of 30 s, and the first view is of all of it
+    assert_eq!(app.tr.span, 30_000_000);
+    assert_eq!(app.t_left, 0.0);
+    let shown = app.upp * f64::from(app.canvas_w);
+    assert!((shown - 30_000_000.0).abs() < 1.0, "{shown}");
+    let row = |name: &str| app.tr.acts[test_named(&app, name)];
+    let own_work = [
+        "wait for the last command's work to stop",
+        "file watcher sync",
+        "apply file changes to buck2's build graph",
+        "BXL: run the script",
+        "BXL: build and fetch what the script asked for",
+    ];
+    for name in own_work {
+        let bar = row(name);
+        assert_eq!(
+            (bar.lane, bar.color),
+            (0, retrace::types::CLASS_COMMAND),
+            "{name}"
+        );
+    }
+    // the sync of a tenth of a second is a bar of its own, a second and a half in
+    let sync = row("file watcher sync");
+    assert_eq!((sync.ts, sync.dur), (1_500_000, 100_000));
+    let actions = ["t1 (cxx_compile)", "t2 (cxx_compile)", "t3 (cxx_link)"];
+    let lanes = actions.map(|name| app.tr.acts[action_named(&app, name)].lane);
+    assert_eq!(lanes, [1, 2, 1]);
+    assert!(app.summary.starts_with("3 actions | "), "{}", app.summary);
+
+    let mut h = harness_sized(app, egui::vec2(1200.0, 300.0));
+    let width = h.state().canvas_w;
+    h.state_mut().fit(width);
+    h.run();
+    // the legend has a chip for the class of the command's own work, beside the actions'
+    // The legend has a chip for the class of the command's own work, beside the actions':
+    // a compile makes an object, and a plain `cxx_link` a shared library.
+    for class in ["command", "object", "library"] {
+        h.get_by_label(class);
+    }
+    snapshot(&mut h, "bxl_command_timeline");
 }
 
 /// A step of the command itself is found by name, selected by name, pointed at and pressed
@@ -12668,27 +13266,27 @@ fn a_step_of_a_command_is_pointed_at_selected_and_opened_as_an_action_is() {
     app.apply_filter();
 
     let (mut h, driver) = driven(app);
-    let coverage = "Solid: the log says what the command was doing.";
-    // the pointer over the bar of the file that was sent says which step it is, and
-    // nothing of the stretches of a bar, which a step does not have
+    // The bars of what the command itself did are of a class of their own, which the
+    // legend names: they do not look like the bars of actions.
     let sent = test_named(h.state(), "install: send app.apk");
     assert_eq!(h.state().tr.acts[sent].flags, F_NOT_RECIPE | F_STEP);
+    assert_eq!(h.state().tr.acts[sent].color, retrace::types::CLASS_COMMAND);
+    let link = action_named(h.state(), "cxx_link");
+    assert_ne!(h.state().tr.acts[link].color, retrace::types::CLASS_COMMAND);
+    h.get_by_label("command");
+    // the pointer over the bar of the file that was sent says which it is, when it started
+    // and how long it took, as it does over the bar of an action
     let at = middle_of_bar(h.state(), sent);
     done(&mut h, &driver, hover(place(at[0], at[1])));
     h.get_by_label("install: send app.apk");
-    assert!(h.query_by_label_contains(coverage).is_none());
-    // over an action it does
-    let action = test_named(h.state(), "t2 (cxx_link)");
-    let over = middle_of_bar(h.state(), action);
-    done(&mut h, &driver, hover(place(over[0], over[1])));
-    h.get_by_label_contains(coverage);
+    h.get_by_label("started 24 s into the command, took 16 s");
 
     // a press on the step's bar selects it and opens its detail
     done(&mut h, &driver, press_on(place(at[0], at[1])));
     assert_eq!(h.state().selected, Some(sent));
     settle(&mut h);
     for (key, value) in [
-        ("Category", "step of the command \u{2014} InstallEventInfo"),
+        ("Category", "the command's own work, not an action"),
         ("Wall time", "16.00s"),
         ("Sent", "app.apk"),
         ("File", "out/cell/demo/app.apk"),
@@ -12696,6 +13294,9 @@ fn a_step_of_a_command_is_pointed_at_selected_and_opened_as_an_action_is() {
         h.get_by_label(key);
         h.get_by_label(value);
     }
+    // it is no target, and what buck2 calls its span is in its record alone
+    assert!(h.query_by_label("Target").is_none());
+    assert!(h.query_by_label_contains("InstallEventInfo").is_none());
     h.get_by_label("Copy record JSON");
     // a step is no command that ran: no stages, no chronology, no output, no graph
     for of_a_command in [
@@ -12728,13 +13329,57 @@ fn a_step_of_a_command_is_pointed_at_selected_and_opened_as_an_action_is() {
     assert_eq!(h.state().selected, Some(connected));
     assert_eq!(
         not_done(&mut h, &driver, select("clang")),
-        "no action or step has \u{201c}clang\u{201d} in its name"
+        "no action or part of the command's own work has \u{201c}clang\u{201d} in its name"
     );
     let why = not_done(&mut h, &driver, select("install"));
     assert!(
-        why.starts_with("2 actions and steps have \u{201c}install\u{201d} in their names"),
+        why.starts_with(
+            "2 actions and parts of the command's own work have \u{201c}install\u{201d} in \
+             their names"
+        ),
         "{why}"
     );
+
+    // The menu of the second button on the bar of what the command itself did offers
+    // nothing of the graph of the actions, and says why. On the bar of an action it does.
+    done(&mut h, &driver, select("install: send app.apk"));
+    h.state_mut().detail = None;
+    h.run();
+    let at = middle_of_bar(h.state(), sent);
+    done(
+        &mut h,
+        &driver,
+        press_as(place(at[0], at[1]), drive::Press::Right),
+    );
+    assert!(matches!(h.state().ctx_menu, Some((row, _)) if row == sent));
+    for of_actions in [
+        "Highlight ancestors",
+        "Highlight descendants",
+        "List ancestors\u{2026}",
+        "List descendants\u{2026}",
+    ] {
+        assert!(h.query_by_label(of_actions).is_none(), "{of_actions}");
+    }
+    h.get_by_label("the command's own work, not an action: it has no ancestors and no descendants");
+    h.get_by_label("Clear highlight");
+    done(&mut h, &driver, key("escape"));
+    done(&mut h, &driver, select("t2 (cxx_link)"));
+    h.state_mut().detail = None;
+    h.run();
+    let at = middle_of_bar(h.state(), link);
+    done(
+        &mut h,
+        &driver,
+        press_as(place(at[0], at[1]), drive::Press::Right),
+    );
+    assert!(matches!(h.state().ctx_menu, Some((row, _)) if row == link));
+    h.get_by_label("Highlight ancestors");
+    h.get_by_label("List descendants\u{2026}");
+    assert!(
+        h.query_by_label_contains("it has no ancestors").is_none(),
+        "an action is in the graph"
+    );
+    done(&mut h, &driver, key("escape"));
 
     // A query that waited for another command and ran no action and no test has no
     // timeline, whatever steps of its own it has: the window shows its command profile, as
@@ -12771,6 +13416,107 @@ fn a_step_of_a_command_is_pointed_at_selected_and_opened_as_an_action_is() {
     }
 }
 
+/// The profile of a command calls a span by one name: in the row of the chart, at the
+/// pointer over the span, in the list of what is recorded and in the heading of what is
+/// selected. The span in which every command checks that no command that must run alone is
+/// running is a wait for another command only where the log names one. A name that is
+/// longer than its place does not move its row's bars from under the ruler. And a span
+/// that starts before the log does has one sign.
+#[test]
+fn the_chart_of_a_command_names_a_span_as_its_list_does() {
+    let checked = "check that no command that must run alone is running";
+    let (mut app, _scratch) =
+        ready_over_command_steps(retrace::ingest::testlog::CommandSteps::Waited);
+    // the sync of the file watcher starts 5 s before the log does, and lasts 7 s
+    let tr = Arc::get_mut(&mut app.tr).expect("the trace is uniquely owned");
+    let profile = tr.runs[0].command_profile.as_mut();
+    let spans = &mut profile.expect("the profile of the command").lifecycle;
+    let sync = spans.iter_mut().find(|span| span.kind == "FileWatcher");
+    let sync = sync.expect("the sync of the file watcher");
+    (sync.start_offset_us, sync.duration_us) = (-5_000_000, 7_000_000);
+    // and the command waited once more where it made its check, for a command that the log
+    // names: a span of the same kind, with another name
+    let waited = "waited for another command (exclusive)";
+    let check = spans
+        .iter()
+        .find(|span| span.kind == "ExclusiveCommandWait");
+    let check = check.expect("the check of the command").clone();
+    spans.push(retrace::command_profile::ObservedInterval {
+        label: Some("build".to_owned()),
+        start_offset_us: check.start_offset_us + 1_000_000,
+        ..check
+    });
+    let (mut h, driver) = driven(app);
+    h.run();
+
+    // the rows of the chart: a row has the spans of one name
+    let said = |h: &mut egui_kittest::Harness<'_, gui::Ready>, role: &str| {
+        let parts = look(h, &driver).into_iter();
+        let of_role = parts.filter(|part| part.role == role);
+        of_role.map(|part| part.text).collect::<Vec<_>>()
+    };
+    let rows = said(&mut h, "button");
+    for row in [
+        checked,
+        waited,
+        "waited for another command",
+        "file watcher sync",
+    ] {
+        assert_eq!(
+            rows.iter().filter(|said| *said == row).count(),
+            1,
+            "{row}: {rows:?}"
+        );
+    }
+    // Every row's bars start where the ruler does, however long the row's name is, and
+    // the longest name is whole: the names are as wide as the widest of them.
+    let named = |row: &str| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, row)
+            .rect()
+    };
+    let ends = ["Recorded window", "file watcher sync", checked].map(|row| named(row).right());
+    assert_eq!(ends, [ends[0]; 3]);
+    assert!(named(checked).width() > 300.0, "{:?}", named(checked));
+    assert_eq!(named(checked).width(), named("Recorded window").width());
+    // and the ruler starts where the bars do
+    snapshot(&mut h, "command_profile_names");
+
+    // the pointer over the span of the sync, at the left end of its row
+    let row = h.get_by_label("file watcher sync").rect();
+    h.event(egui::Event::PointerMoved(egui::pos2(
+        row.right() + 11.0,
+        row.center().y,
+    )));
+    // a tooltip comes up a few frames after the pointer stops
+    h.run_steps(10);
+    h.get_by_label("file watcher sync \u{b7} -5.0 s \u{b7} 7.0 s");
+    h.event(egui::Event::PointerGone);
+    h.run();
+
+    // the list of what is recorded
+    click_disclosure(&mut h, "Recorded lifecycle events");
+    let labels = said(&mut h, "label");
+    for named in [checked, waited] {
+        assert_eq!(
+            labels.iter().filter(|said| *said == named).count(),
+            1,
+            "{named}: {labels:?}"
+        );
+    }
+    assert!(labels.iter().any(|said| said == "-5.0 s"), "{labels:?}");
+    assert!(!labels.iter().any(|said| said.contains("+-")), "{labels:?}");
+
+    // a press on the row of the check: the heading of what is selected
+    click_button(&mut h, checked);
+    let labels = said(&mut h, "label");
+    assert_eq!(
+        labels.iter().filter(|said| *said == checked).count(),
+        1,
+        "{labels:?}"
+    );
+    h.get_by_label_contains("The log names no command that this one waited for here.");
+}
+
 /// Where buck2's memory-pressure scheduler held a command back is on the command's bar, as
 /// a stretch of its own kind, and the run that it discarded is a paler tint of the bar's
 /// colour, hatched.
@@ -12805,33 +13551,1049 @@ fn a_hold_and_a_discarded_run_are_read_under_the_second_scheme_too() {
     snapshot(&mut h, "memory_holds_timeline_second_scheme");
 }
 
-/// The pointer over a bar says in plain words what the stretches of a bar mean: a hold is
-/// one of them, and is placed on the timeline's own clock.
+/// The pointer over a bar says the bar's name, when the bar started in its command and how
+/// long it took, and then only what this bar has, each with its length. A bar that was at
+/// work from end to end says the first two and nothing more.
 #[test]
-fn the_pointer_over_a_bar_says_what_its_stretches_mean() {
+fn the_pointer_over_a_bar_says_what_the_bar_has() {
+    // what the note at the pointer says under the name `name` of a bar
+    fn said(
+        h: &mut egui_kittest::Harness<'_, gui::Ready>,
+        driver: &Driver,
+        name: &str,
+    ) -> Vec<String> {
+        let bar = test_named(h.state(), name);
+        let at = middle_of_bar(h.state(), bar);
+        done(h, driver, hover(place(at[0], at[1])));
+        let parts = look(h, driver);
+        let named = parts.iter().rposition(|part| part.text == name);
+        let named = named.unwrap_or_else(|| panic!("the note names {name}"));
+        let under = parts[named + 1..].iter();
+        under
+            .take_while(|part| part.depth == parts[named].depth && part.role == "label")
+            .map(|part| part.text.clone())
+            .collect()
+    }
+
     let scratch = tempfile::tempdir().unwrap();
     let log = retrace::ingest::testlog::memory_pressure_log(scratch.path());
     let (app, _scratch) = ready_over_the_log(log, scratch);
     let (mut h, driver) = driven(app);
-    let stopped = test_named(h.state(), "alpha_test (test: Alpha.stopped)");
-    let at = middle_of_bar(h.state(), stopped);
-    done(&mut h, &driver, hover(place(at[0], at[1])));
-    h.get_by_label_contains("alpha_test (test: Alpha.stopped)");
-    for said in [
-        "Solid: the log says what the command was doing.",
-        "Hatched, in a colour of its own: buck2 held the command back because memory was short.",
-        "Hatched, in a paler tint of the bar's colour: a run that buck2 stopped and discarded.",
-        "Hatched, in the bar's colour: work that was cancelled.",
-        "Blank: the log does not say what the command was doing.",
-    ] {
-        h.get_by_label_contains(said);
+    // a process that buck2 killed after a run of 8 s, and ran again 20 s later
+    assert_eq!(
+        said(&mut h, &driver, "alpha_test (test: Alpha.retried)"),
+        [
+            "started 40 s into the command, took 50 s",
+            "held 20 s by buck2 for memory",
+            "a run of 8.0 s was killed and discarded",
+        ]
+    );
+    // a process that nothing happened to: the note is of two lines
+    assert_eq!(
+        said(&mut h, &driver, "alpha_test (test: Alpha.alone)"),
+        ["started 44 s into the command, took 8.0 s"]
+    );
+    // and nothing of how a bar is drawn is said to every bar
+    for of_the_drawing in ["Solid", "Hatched", "Blank", "positioned", "clock"] {
+        assert!(
+            h.query_by_label_contains(of_the_drawing).is_none(),
+            "{of_the_drawing}"
+        );
     }
-    for jargon in ["positioned", "not placed on this clock"] {
-        assert!(h.query_by_label_contains(jargon).is_none(), "{jargon}");
+
+    // a process that waited for a slot on the build machine before it ran
+    let built = retrace::ingest::testlog::TestCommand {
+        actions: true,
+        torn: false,
+    };
+    let (app, _scratch) = ready_over_a_test_command(built);
+    let (mut h, driver) = driven(app);
+    assert_eq!(
+        said(&mut h, &driver, "alpha_test (test: 3 cases)"),
+        [
+            "started 31 s into the command, took 30 s",
+            "waited 9.0 s for a local slot",
+        ]
+    );
+}
+
+/// The timeline is the command, from its start to its end: the first view shows all of it,
+/// and a time is the same wherever the window gives it, on the ruler, at the pointer, in
+/// a detail and to a program.
+#[test]
+fn the_timeline_is_the_command_and_every_time_is_on_its_clock() {
+    use retrace::types::Origin;
+    let built = retrace::ingest::testlog::TestCommand {
+        actions: true,
+        torn: false,
+    };
+    let (app, _scratch) = ready_over_a_test_command(built);
+    // The command took 100 s. Its first action started 1 s in, and its last test ended
+    // 80 s in: the second before and the 20 s after are on the axis, and blank.
+    assert_eq!(app.tr.origin(), Origin::Command);
+    assert_eq!(app.tr.span, 100_000_000);
+    let first = app.tr.acts.iter().map(|act| act.ts).min();
+    let last = app.tr.acts.iter().map(|act| act.ts + act.dur).max();
+    assert_eq!((first, last), (Some(1_000_000), Some(80_000_000)));
+    // the first view, in a window of the size that retrace opens with, is of all of it
+    assert_eq!(app.t_left, 0.0);
+    let shown = app.upp * f64::from(app.canvas_w);
+    assert!((shown - 100_000_000.0).abs() < 1.0, "{shown}");
+
+    let (mut h, driver) = driven(app);
+    // a program is told how long the command took, and is shown all of it from 0 to 100
+    let state = done(&mut h, &driver, Request::State);
+    assert_eq!(state.result["command"]["seconds"].as_f64(), Some(100.0));
+    assert_eq!(state.result["in_view"]["from_s"].as_f64(), Some(0.0));
+    done(&mut h, &driver, show(0.0, 100.0));
+    let state = done(&mut h, &driver, Request::State);
+    let in_view = &state.result["in_view"];
+    assert_eq!(
+        (in_view["from_s"].as_f64(), in_view["to_s"].as_f64()),
+        (Some(0.0), Some(100.0))
+    );
+
+    // A process that started 31 s into the command: its bar starts there on the ruler,
+    let name = "alpha_test (test: 3 cases)";
+    let bundle = test_named(h.state(), name);
+    assert_eq!(h.state().tr.acts[bundle].ts, 31_000_000);
+    let at = middle_of_bar(h.state(), bundle);
+    let start = at[0] - (15_000_000.0 / h.state().upp) as f32;
+    let on_the_ruler = f64::from(start - h.state().canvas_x0) * h.state().upp;
+    // to the hundredth of a point of the window
+    assert!(
+        (on_the_ruler - 31_000_000.0).abs() < 0.01 * h.state().upp,
+        "the bar starts {on_the_ruler} us from the left edge of the timeline"
+    );
+    // the pointer over it says so,
+    done(&mut h, &driver, hover(place(at[0], at[1])));
+    h.get_by_label("started 31 s into the command, took 30 s");
+    // a program is told so,
+    let reply = done(&mut h, &driver, select(name));
+    assert_eq!(
+        reply.says(),
+        Some(format!("selected {name}, which starts at 31.000 s and takes 30.000 s").as_str())
+    );
+    let state = done(&mut h, &driver, Request::State);
+    assert_eq!(state.result["selected"]["starts_at_s"].as_f64(), Some(31.0));
+    // and so is the person who opens its detail.
+    settle(&mut h);
+    h.get_by_label("Started");
+    h.get_by_label("31.00s into the command");
+    assert!(
+        h.query_by_label_contains("selected run origin").is_none(),
+        "a trace of one run has no run to select"
+    );
+}
+
+/// The header of a log from before buck2 wrote the start time of a command there has none.
+/// The command of such a log starts with the first thing that its log has, so the timeline
+/// is the command and every time is on its clock, as for a log that says the start: not
+/// from the first of all times.
+#[test]
+fn a_log_with_no_start_time_in_its_header_has_the_timeline_of_its_command() {
+    use retrace::ingest::testlog;
+    use retrace::types::Origin;
+    let built = testlog::TestCommand {
+        actions: true,
+        torn: false,
+    };
+    // the windows over the log that says when its command started, and over the same log
+    // with that time taken out of its header
+    let over = |silent: bool| {
+        let scratch = tempfile::tempdir().unwrap();
+        let log = testlog::test_command_log(scratch.path(), built);
+        if silent {
+            testlog::drop_start_time(&log);
+        }
+        ready_over_the_log(log, scratch)
+    };
+    let name = "alpha_test (test: 3 cases)";
+    // what the window says of the command and of one of its tests
+    let said = |silent: bool| {
+        let (app, _scratch) = over(silent);
+        let clock = (app.tr.origin(), app.tr.t0_abs, app.tr.span);
+        let overview = &app.an.as_ref().expect("the analysis").ov_rows;
+        let row = |key: &str| {
+            let row = overview.iter().find(|row| row.key == key);
+            row.unwrap_or_else(|| panic!("the overview has {key}"))
+                .value
+                .clone()
+        };
+        let overview = (row("Tests"), row("Total time"), row("Date"));
+        let (mut h, driver) = driven(app);
+        let state = done(&mut h, &driver, Request::State);
+        let seconds = state.result["command"]["seconds"].as_f64();
+        // the note at the pointer over the bar of the test, and then its detail
+        let bar = test_named(h.state(), name);
+        let at = middle_of_bar(h.state(), bar);
+        done(&mut h, &driver, hover(place(at[0], at[1])));
+        h.get_by_label("started 31 s into the command, took 30 s");
+        let selected = done(&mut h, &driver, select(name));
+        let selected = selected.says().map(str::to_owned);
+        settle(&mut h);
+        h.get_by_label("Started");
+        h.get_by_label("31.00s into the command");
+        (clock, overview, seconds, selected)
+    };
+    let (clock, overview, seconds, selected) = said(false);
+    let (silent_clock, silent_overview, silent_seconds, silent_selected) = said(true);
+    // The command of the log that says its start takes 100 s from that start. The first
+    // event of the log is 100 us later: the other command starts there.
+    let (_, started, took) = clock;
+    assert_eq!(clock, (Origin::Command, started, 100_000_000));
+    assert_eq!(
+        silent_clock,
+        (Origin::Command, started + 100, 100_000_000 - 100)
+    );
+    assert_eq!(took, 100_000_000);
+    assert_eq!(
+        (seconds, silent_seconds),
+        (Some(100.0), Some(99.9999)),
+        "what a program is told the command took"
+    );
+    // The tests ran when they ran, in the words of the overview, and a program is told the
+    // same of the bar that it selects: to the millisecond, 100 us are nothing.
+    assert!(
+        overview
+            .0
+            .contains("ran from 35.0s into the command to 79.0s into it"),
+        "{overview:?}"
+    );
+    assert_eq!(silent_overview.0, overview.0);
+    assert_eq!(
+        selected.as_deref(),
+        Some(format!("selected {name}, which starts at 31.000 s and takes 30.000 s").as_str())
+    );
+    assert_eq!(silent_selected, selected);
+    // the command took what it took, and it started in this century
+    assert!(overview.1.starts_with("100.00s"), "{overview:?}");
+    assert!(
+        silent_overview.1.starts_with("100.00s"),
+        "{silent_overview:?}"
+    );
+    assert_eq!(silent_overview.2, overview.2);
+    assert!(!overview.2.contains("1970"), "{overview:?}");
+}
+
+/// A window over the trace whose rows are `rows`, with the run `run` selected, and what
+/// keeps the file of the rows.
+fn ready_over_rows(
+    rows: &[serde_json::Value],
+    run: Option<&str>,
+) -> (gui::Ready, tempfile::TempDir) {
+    let scratch = tempfile::tempdir().unwrap();
+    let file = scratch.path().join("rows-trace.json");
+    let lines: Vec<String> = rows.iter().map(|row| row.to_string()).collect();
+    std::fs::write(&file, format!("[\n{}\n]\n", lines.join(",\n"))).unwrap();
+    let mut tr = parse::parse(file.to_str().unwrap()).unwrap();
+    tr.parse_ms = 7;
+    tr.index_ms = 3;
+    let run = run.map(str::to_owned);
+    let mut app = gui::Ready::new(tr, run.clone());
+    app.an = Some(Box::new(
+        gui::compute_analysis(&app.tr, None, None, run.as_deref()).expect("analysis"),
+    ));
+    app.native_popups = false;
+    (app, scratch)
+}
+
+/// What the start of a bar is told from is said wherever the window says the start: at the
+/// pointer, in the detail, and in the prompt that is copied from the detail. A trace of
+/// several runs tells it from the selected run, and one that does not say when its command
+/// started tells it from the first bar.
+#[test]
+fn the_window_says_what_it_tells_the_start_of_a_bar_from() {
+    use serde_json::json;
+    const S: i64 = 1_000_000;
+    let start = |run: &str, s: i64| json!({"ph":"M","cat":"run","name":"run_start","ts":s * S,"args":{"run":run,"v":1}});
+    let end = |run: &str, s: i64| json!({"ph":"M","cat":"run","name":"run_end","ts":s * S,"args":{"run":run,"v":1,"exit":0}});
+    let bar = |run: &str, name: &str, us: i64, lasts: i64| json!({"ph":"X","cat":"recipe","name":name,"ts":us,"dur":lasts,"args":{"run":run}});
+    // Two runs. The second starts at 110 s, and its action 6.8 s after that.
+    let several = [
+        start("a", 100),
+        bar("a", "first of a", 101 * S, S),
+        end("a", 104),
+        start("b", 110),
+        bar("b", "first of b", 116_800_000, 2 * S),
+        end("b", 120),
+    ];
+    // One run with an end and no start: an action, and one 6.8 s after it.
+    let no_start = [
+        bar("a", "first of a", 100 * S, 5 * S),
+        bar("a", "second of a", 106_800_000, 2 * S),
+        end("a", 110),
+    ];
+    for (rows, run, name, at_the_pointer, in_the_detail) in [
+        (
+            &several[..],
+            Some("b"),
+            "first of b",
+            "started 6.8 s into the selected run, took 2.0 s",
+            "+6.80s from selected run origin",
+        ),
+        (
+            &no_start[..],
+            None,
+            "second of a",
+            "started 6.8 s after the first bar, took 2.0 s",
+            "6.80s after the first bar",
+        ),
+    ] {
+        let (app, _scratch) = ready_over_rows(rows, run);
+        let (mut h, driver) = driven(app);
+        let bar = action_named(h.state(), name);
+        let at = middle_of_bar(h.state(), bar);
+        done(&mut h, &driver, hover(place(at[0], at[1])));
+        h.get_by_label(at_the_pointer);
+        done(&mut h, &driver, select(name));
+        settle(&mut h);
+        h.get_by_label("Started");
+        h.get_by_label(in_the_detail);
+        // The person at a window that no program drives copies the prompt of the detail:
+        // a window in the hands of a program copies nothing.
+        let (mut app, _scratch) = ready_over_rows(rows, run);
+        app.select(action_named(&app, name));
+        let mut h = harness(app);
+        h.run();
+        h.get_by_label("Copy analysis prompt\u{2026}").click();
+        h.run();
+        h.get_by_label("Copy prompt").click();
+        let prompt = copied_in(&mut h, 5).expect("the prompt is copied");
+        let started = format!("  started:     {in_the_detail}\n");
+        assert!(prompt.contains(&started), "{name}: {prompt}");
     }
 }
 
-/// The detail of a process that buck2's memory-pressure scheduler stopped and started again
+/// On the screen, a bar zoomed out says what it says zoomed in: each column of its pixels is
+/// in the colours of its stretches by what each has of the column. A process that waited
+/// for a slot and was at work by turns, many times within a pixel, four tenths and six
+/// tenths of its time, is drawn in the colour that is four tenths the colour of a bar that
+/// only waited and six tenths that of one that was only at work. One stretch painted over
+/// another, or the ground of the bar left to show, would be another colour. It is so
+/// whatever the screen draws to a point: a pixel each, as many as a window zoomed to 110%
+/// draws, or one and a half, where a column of points is not a column of pixels. And it is
+/// so in the colours of either scheme.
+#[test]
+fn the_pixels_of_a_bar_are_in_the_colours_of_its_stretches_by_their_shares() {
+    use serde_json::json;
+    const S: i64 = 1_000_000;
+    if !pictures_are_compared() {
+        return;
+    }
+    let bar = |name: &str, s: i64, spans: Vec<serde_json::Value>| {
+        json!({
+            "ph": "X", "cat": "test", "name": name, "ts": (1_000 + s) * S, "dur": 2 * S,
+            "args": {"run": "a", "src": "test_run", "test": {"what": "run"},
+                "activity": {"version": 1, "spans": spans}},
+        })
+    };
+    // 200 turns of 10 ms: 4 ms in the queue for a slot, and then 6 ms at work
+    let turns = (0..200).flat_map(|turn: i64| {
+        [
+            json!(["Local.Queued", turn * 10_000, 4_000, false]),
+            json!(["Local.Execute", turn * 10_000 + 4_000, 6_000, false]),
+        ]
+    });
+    let rows = [
+        json!({"ph":"M","cat":"run","name":"run_start","ts":1_000 * S,"args":{"run":"a","v":1}}),
+        bar("by turns (test)", 10, turns.collect()),
+        bar(
+            "at work (test)",
+            20,
+            vec![json!(["Local.Execute", 0, 2 * S, false])],
+        ),
+        bar(
+            "waited (test)",
+            30,
+            vec![json!(["Local.Queued", 0, 2 * S, false])],
+        ),
+        json!({"ph":"M","cat":"run","name":"run_end","ts":1_060 * S,"args":{"run":"a","v":1,"exit":0}}),
+    ];
+    for (pixels, second_scheme) in [
+        (1.0, false),
+        (1.1, false),
+        (1.5, false),
+        (1.0, true),
+        (1.5, true),
+    ] {
+        if second_scheme {
+            under_the_second_scheme();
+        } else {
+            under_the_first_scheme();
+        }
+        let (app, _scratch) = ready_over_rows(&rows, None);
+        let mut h = harness_over_bars_of_many_stretches(app, pixels);
+        // a minute over some 1,100 points: five turns to the point, and a bar of 38 points
+        let to_the_point = h.state().upp;
+        assert!(
+            40_000.0 < to_the_point && to_the_point < 60_000.0,
+            "{to_the_point}"
+        );
+        let picture = h.render().expect("the window is drawn");
+        // the colour of each column of pixels of the bar `name`, but for its two at each end
+        let columns = |name: &str| -> Vec<[f64; 3]> {
+            let app = h.state();
+            let bar = test_named(app, name);
+            let row = &app.tr.acts[bar];
+            let x = |us: i64| {
+                let points = f64::from(app.canvas_x0) + (us as f64 - app.t_left) / app.upp;
+                points * f64::from(pixels)
+            };
+            let (from, to) = (
+                x(row.ts).ceil() as u32 + 2,
+                x(row.ts + row.dur).floor() as u32 - 2,
+            );
+            let y = (middle_of_bar(app, bar)[1] * pixels) as u32;
+            let colour = |x: u32| {
+                let pixel = picture.get_pixel(x, y).0;
+                [
+                    f64::from(pixel[0]),
+                    f64::from(pixel[1]),
+                    f64::from(pixel[2]),
+                ]
+            };
+            (from..to).map(colour).collect()
+        };
+        let mean = |columns: &[[f64; 3]]| -> [f64; 3] {
+            let sum = |channel: usize| columns.iter().map(|colour| colour[channel]).sum::<f64>();
+            [0, 1, 2].map(|channel| sum(channel) / columns.len() as f64)
+        };
+        let (by_turns, at_work, waited) = (
+            columns("by turns (test)"),
+            columns("at work (test)"),
+            columns("waited (test)"),
+        );
+        assert!(
+            by_turns.len() > 30,
+            "{} columns at {pixels}",
+            by_turns.len()
+        );
+        // the two that are of one kind are one colour from end to end, and not the same one
+        let (work, wait) = (at_work[0], waited[0]);
+        assert!(at_work.iter().all(|colour| *colour == work), "{at_work:?}");
+        assert!(waited.iter().all(|colour| *colour == wait), "{waited:?}");
+        let apart: f64 = (0..3)
+            .map(|channel| (work[channel] - wait[channel]).abs())
+            .sum();
+        assert!(apart > 60.0, "{work:?} and {wait:?}");
+        // All the columns of the bar by turns together are four tenths one and six tenths
+        // the other, to two levels of 256, and each column is near that: none is a stripe
+        // of another colour, as one that the paint of the column beside it fell on would be.
+        let seen = mean(&by_turns);
+        for channel in 0..3 {
+            let by_shares = 0.4 * wait[channel] + 0.6 * work[channel];
+            assert!(
+                (seen[channel] - by_shares).abs() < 2.0,
+                "at {pixels}: {seen:?} is seen, between {wait:?} and {work:?}"
+            );
+            let near = |colour: &[f64; 3]| (colour[channel] - by_shares).abs() < 12.0;
+            assert!(by_turns.iter().all(near), "at {pixels}: {by_turns:?}");
+        }
+    }
+}
+
+/// What is painted of a bar is on the same rows of pixels from one end of the bar to the
+/// other, whether a column of it is painted by shares or is part of a long stretch. The
+/// library that draws the window ends a narrow rect on other rows than a wide one where
+/// the two are not on whole pixels, which they are not in a lane of any height, on a
+/// dense screen or after scrolling: a bar would have a tooth of a pixel at each place
+/// where two of its stretches meet.
+#[test]
+fn a_bar_is_painted_on_the_same_rows_of_pixels_from_end_to_end() {
+    use serde_json::json;
+    const S: i64 = 1_000_000;
+    if !pictures_are_compared() {
+        return;
+    }
+    let bar = |name: String, ms: i64, spans: Vec<serde_json::Value>| {
+        json!({
+            "ph": "X", "cat": "test", "name": name, "ts": 1_000 * S + ms * 1_000, "dur": 2 * S,
+            "args": {"run": "a", "src": "test_run", "test": {"what": "run"},
+                "activity": {"version": 1, "spans": spans}},
+        })
+    };
+    // Three lanes, and in each a process that waited and was at work by turns, 200 times,
+    // and after it one that was only at work: the bars of a lane are there with those of
+    // the other lanes, so each lane is one further down.
+    let mut rows = vec![
+        json!({"ph":"M","cat":"run","name":"run_start","ts":1_000 * S,"args":{"run":"a","v":1}}),
+    ];
+    for lane in 0..3 {
+        let turns = (0..200).flat_map(|turn: i64| {
+            [
+                json!(["Local.Queued", turn * 10_000, 4_000, false]),
+                json!(["Local.Execute", turn * 10_000 + 4_000, 6_000, false]),
+            ]
+        });
+        rows.push(bar(
+            format!("by turns {lane} (test)"),
+            10_000 + lane * 500,
+            turns.collect(),
+        ));
+        rows.push(bar(
+            format!("at work {lane} (test)"),
+            20_000 + lane * 500,
+            vec![json!(["Local.Execute", 0, 2 * S, false])],
+        ));
+    }
+    rows.push(
+        json!({"ph":"M","cat":"run","name":"run_end","ts":1_060 * S,"args":{"run":"a","v":1,"exit":0}}),
+    );
+    // which of the two ends of what is painted would be on another row somewhere
+    let (mut top, mut bottom) = (false, false);
+    for (pixels, lane_height, second_scheme) in [
+        (1.0, 11.0, false),
+        (1.0, 11.3, false),
+        (1.0, 12.45, false),
+        (1.5, 11.0, false),
+        (1.1, 12.45, false),
+        (1.0, 11.3, true),
+        (1.5, 11.0, true),
+    ] {
+        if second_scheme {
+            under_the_second_scheme();
+        } else {
+            under_the_first_scheme();
+        }
+        let (mut app, _scratch) = ready_over_rows(&rows, None);
+        app.row_h = lane_height;
+        let mut h = harness_over_bars_of_many_stretches(app, pixels);
+        let picture = h.render().expect("the window is drawn");
+        let app = h.state();
+        assert_eq!(app.row_h, lane_height);
+        let ground = retrace::config::ui_color(retrace::config::UI_STAGE_TAIL);
+        // The first and the last row of pixels that each column of the bar `name` is
+        // painted on, but for its three columns at each end: the rows that are not the
+        // pale ground of the bar.
+        let painted_rows = |name: &str| -> Vec<(u32, u32)> {
+            let bar = test_named(app, name);
+            let on_the_timeline = bar_on_the_timeline(app, bar);
+            let (from, to) = (
+                (on_the_timeline.left() * pixels).ceil() as u32 + 3,
+                (on_the_timeline.right() * pixels).floor() as u32 - 3,
+            );
+            let (above, below) = (
+                (on_the_timeline.top() * pixels).round() as u32,
+                (on_the_timeline.bottom() * pixels).round() as u32,
+            );
+            let of_column = |x: u32| {
+                let painted = |y: &u32| {
+                    let [r, g, b, _] = picture.get_pixel(x, *y).0;
+                    egui::Color32::from_rgb(r, g, b) != ground
+                };
+                // within the bar, a row from its top and one and a half points from its
+                // bottom: the ground of the bar is around what is painted
+                let rows: Vec<u32> = (above + 1..below - 2).filter(painted).collect();
+                (rows[0], rows[rows.len() - 1])
+            };
+            (from..to).map(of_column).collect()
+        };
+        for lane in 0..3 {
+            let by_turns = painted_rows(&format!("by turns {lane} (test)"));
+            let at_work = painted_rows(&format!("at work {lane} (test)"));
+            assert!(by_turns.len() > 25 && at_work.len() > 25);
+            let rows = at_work[0];
+            assert!(
+                at_work
+                    .iter()
+                    .chain(&by_turns)
+                    .all(|column| *column == rows),
+                "at {pixels} pixels to the point in lanes of {lane_height}, lane {lane}: \
+                 {by_turns:?} by turns, {at_work:?} at work"
+            );
+            // Where the bar is, in pixels: a rect and a line that are given the same
+            // place end on other rows where that place is so far within a pixel.
+            let y =
+                bar_on_the_timeline(app, test_named(app, &format!("at work {lane} (test)"))).top();
+            top |= (0.5..0.75).contains(&((y + 1.0) * pixels).fract());
+            bottom |= (0.25..0.5).contains(&((y + lane_height - 2.5) * pixels).fract());
+        }
+    }
+    assert!(
+        top && bottom,
+        "the cases have a bar of each kind: {top}, {bottom}"
+    );
+}
+
+/// The name of a bar lies over the bar. Where the stretches of the bar are many to a
+/// pixel, a column of pixels under the name ends up as a mix of their colours, and the name
+/// is there in the ink that is read more easily on that mix. Under the second scheme a
+/// compiler's action is a blue that wants the light ink: it has it where the action was
+/// at work for nine tenths of each column, and the usual ink where it waited for four
+/// tenths or for half, which makes the mix a pale blue. A name is in one ink from end to
+/// end where its bar is the same from end to end, as far as the last column of the bar:
+/// past it a name that runs on is over the ground of the plot, in the usual ink.
+#[test]
+fn a_bars_name_is_in_the_ink_that_is_read_more_easily_on_what_each_column_ends_up_as() {
+    use serde_json::json;
+    const S: i64 = 1_000_000;
+    const LONG: &str = "nine tenths at work, under a name that runs on past the end of its bar";
+    under_the_second_scheme();
+    // 300 turns of 10 ms: at work for `work` of each, and for the rest of it in the queue
+    // for a slot, or frozen
+    let bar = |name: &str, s: i64, src: &str, work: i64, frozen: bool| {
+        let turns = 0..300_i64;
+        let mut spans: Vec<serde_json::Value> = Vec::new();
+        let mut holds: Vec<serde_json::Value> = Vec::new();
+        for turn in turns {
+            if frozen {
+                spans.push(json!(["Local.Execute", turn * 10_000, 10_000, false]));
+                holds.push(json!(["frozen", turn * 10_000 + work, 10_000 - work]));
+            } else {
+                spans.push(json!(["Local.Execute", turn * 10_000, work, false]));
+                let wait = json!(["Local.Queued", turn * 10_000 + work, 10_000 - work, false]);
+                spans.push(wait);
+            }
+        }
+        json!({
+            "ph": "X", "cat": "recipe", "name": name, "ts": s * S, "dur": 3 * S,
+            "args": {"src": src, "activity": {"version": 1, "spans": spans},
+                "guard": {"version": 1, "holds": holds}},
+        })
+    };
+    let (white, black) = (egui::Color32::WHITE, egui::Color32::BLACK);
+    let bars = [
+        // the action of a compiler: its bar is in the blue
+        (LONG, "cxx_compile", 9_000, false, white),
+        ("nine tenths at work", "cxx_compile", 9_000, false, white),
+        ("six tenths at work", "cxx_compile", 6_000, false, black),
+        ("half at work", "cxx_compile", 5_000, false, black),
+        // a rule that generates a file, frozen for more than half of each turn: the hold
+        // is a dark brown, and the mix with the bar's own colour is not
+        ("frozen for 55 hundredths", "genrule_x", 4_500, true, black),
+    ];
+    let rows: Vec<serde_json::Value> = bars
+        .iter()
+        .enumerate()
+        .map(|(nth, (name, src, work, frozen, _))| bar(name, 5 * nth as i64, src, *work, *frozen))
+        .collect();
+    let (app, _scratch) = ready_over_rows(&rows, None);
+    let h = harness_over_bars_of_many_stretches(app, 1.0);
+    // 23 seconds over some 1,100 pixels: two turns to the pixel, and bars of 150 pixels
+    let to_the_pixel = h.state().upp;
+    assert!(
+        15_000.0 < to_the_pixel && to_the_pixel < 25_000.0,
+        "{to_the_pixel}"
+    );
+    let mut painted = Vec::new();
+    // every box that is filled, in the order in which they are painted, with its colour
+    fn filled(shape: &egui::Shape, boxes: &mut Vec<(egui::Rect, egui::Color32)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| filled(shape, boxes)),
+            egui::Shape::Rect(rect) => boxes.push((rect.rect, rect.fill)),
+            _ => {}
+        }
+    }
+    let mut boxes = Vec::new();
+    for clipped in &h.output().shapes {
+        painted_by(&clipped.shape, clipped.clip_rect, &mut painted);
+        filled(&clipped.shape, &mut boxes);
+    }
+    // what a place ends up as: each box that is there over those before it, as opaque as it is
+    let ends_up_as = |at: egui::Pos2| {
+        let mut colour = [0.0_f32; 3];
+        for (_, fill) in boxes.iter().filter(|(rect, _)| rect.contains(at)) {
+            let [r, g, b, a] = fill.to_srgba_unmultiplied();
+            let opacity = f32::from(a) / 255.0;
+            for (so_far, over) in colour.iter_mut().zip([r, g, b]) {
+                *so_far = *so_far * (1.0 - opacity) + f32::from(over) * opacity;
+            }
+        }
+        let [r, g, b] = colour.map(|level| level.round() as u8);
+        egui::Color32::from_rgb(r, g, b)
+    };
+    for (name, _, _, _, ink) in bars {
+        let runs: Vec<(egui::Rangef, egui::Color32)> = painted
+            .iter()
+            .filter_map(|piece| match piece {
+                Painted::Words(rect, text) if text.galley.job.text == name => {
+                    Some((rect.x_range(), text.fallback_color))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut runs = runs;
+        runs.sort_by(|a, b| a.0.min.total_cmp(&b.0.min));
+        let inks: Vec<egui::Color32> = runs.iter().map(|run| run.1).collect();
+        if name == LONG {
+            // over its bar as far as the last column of the bar, and then past it, up to
+            // the bar that follows on the row
+            let bar = bar_on_the_timeline(h.state(), test_named(h.state(), name));
+            assert_eq!(inks[..2], [ink, black], "{name}: {runs:?}");
+            assert_eq!(runs[0].0.max, bar.right().round(), "{runs:?} on {bar:?}");
+        } else {
+            assert_eq!(inks, [ink], "{name}: {runs:?}");
+        }
+        // Under every column of pixels of the name that is over its bar, the ink is the
+        // one of the two that is further from what the column ends up as.
+        let y = middle_of_bar(h.state(), test_named(h.state(), name))[1];
+        let (from, to) = (runs[0].0.min.ceil() as i32, runs[0].0.max.floor() as i32);
+        assert!(
+            to - from > 40,
+            "{name}: the name is {} pixels wide",
+            to - from
+        );
+        for column in from..to {
+            let under = ends_up_as(egui::pos2(column as f32 + 0.5, y));
+            let other = if ink == white { black } else { white };
+            let (with_it, with_the_other) = (
+                retrace::config::contrast(ink, under),
+                retrace::config::contrast(other, under),
+            );
+            assert!(
+                with_it > with_the_other,
+                "{name}, column {column}: {ink:?} is {with_it:.1} to 1 on {under:?}, and \
+                 {other:?} would be {with_the_other:.1}"
+            );
+        }
+    }
+}
+
+/// A process that buck2 killed and ran again many times within a pixel is hatched as a run
+/// that was discarded is, from end to end: its runs have most of each column of pixels.
+/// The lines of the hatching go on from one column to the next, a whole number of steps
+/// apart, as over one stretch, and each is drawn once, in the stroke for the tint of a
+/// discarded run. It is so where the log accounts for every microsecond, and where it
+/// says nothing of a hundred of them in each turn, as real logs do between a hold and the
+/// run after it.
+#[test]
+fn the_hatching_of_a_bar_goes_on_from_one_column_of_pixels_to_the_next() {
+    use serde_json::json;
+    const S: i64 = 1_000_000;
+    for gap in [0, 100] {
+        // killed 400 times, after a run of 6 ms each time, and held after each for the
+        // rest of the turn of 10 ms but for `gap` microseconds
+        let each = |of: &dyn Fn(i64) -> serde_json::Value| (0..400).map(of).collect::<Vec<_>>();
+        let rows = [
+            json!({"ph":"M","cat":"run","name":"run_start","ts":1_000 * S,"args":{"run":"a","v":1}}),
+            json!({
+                "ph": "X", "cat": "test", "name": "killed by turns (test)", "ts": 1_010 * S, "dur": 4 * S,
+                "args": {"run": "a", "src": "test_run", "test": {"what": "run"},
+                    "activity": {"version": 1, "spans":
+                        each(&|n| json!(["Local.Execute", n * 10_000, 6_000, false]))},
+                    "guard": {"version": 1,
+                        "holds": each(&|n| json!(["killed", n * 10_000 + 6_000, 4_000 - gap])),
+                        "discarded": each(&|n| json!([n * 10_000, 6_000]))}},
+            }),
+            json!({"ph":"M","cat":"run","name":"run_end","ts":1_060 * S,"args":{"run":"a","v":1,"exit":0}}),
+        ];
+        let (app, _scratch) = ready_over_rows(&rows, None);
+        let h = harness_over_bars_of_many_stretches(app, 1.0);
+        // a minute over some 1,100 pixels: five turns to the pixel, and a bar of 76 pixels
+        let killed = test_named(h.state(), "killed by turns (test)");
+        let bar = bar_on_the_timeline(h.state(), killed);
+        assert!(70.0 < bar.width() && bar.width() < 90.0, "{bar:?}");
+        let of_tests = retrace::config::class_color(usize::from(h.state().tr.acts[killed].color));
+        let tint = gui::colors::not_at_work(
+            of_tests,
+            retrace::config::ui_color(retrace::config::UI_STAGE_TAIL),
+        );
+
+        let lines = hatching_within(&h, bar);
+        // a line crosses each column of the bar that it has all of, and no column has many
+        let columns = bar.width() as usize - 2;
+        assert!(
+            columns <= lines.len() && lines.len() <= 3 * columns,
+            "{} lines over {columns} columns, with {gap} us that the log says nothing of",
+            lines.len()
+        );
+        // where a line is along the slant, in pixels
+        let along = |line: &HatchLine| line.from.x + line.from.y;
+        let step = 4.0;
+        for (nth, line) in lines.iter().enumerate() {
+            // What is hatched is a run that was discarded. With no time that the log says
+            // nothing of, the runs are opaque under the lines.
+            assert_eq!(line.color, gui::colors::hatch_on(tint));
+            if gap == 0 {
+                assert_eq!(line.under, tint);
+            }
+            let steps = (along(line) - along(&lines[0])) / step;
+            assert!(
+                (steps - steps.round()).abs() < 0.01,
+                "a line of the hatching is {} pixels along the slant from the first",
+                along(line) - along(&lines[0])
+            );
+            let twice = lines[..nth].iter().any(|before| before.from == line.from);
+            assert!(!twice, "a line is drawn twice from {:?}", line.from);
+        }
+    }
+}
+
+/// The hatching of a state that was cancelled shows wherever the state is. Where the work
+/// that the state lies in is three pixels or less on the screen, the columns of that work
+/// are painted by shares, after the state: the hatching is over them all the same, at a
+/// pixel to the point and on a denser screen. Without it an action whose attempt on
+/// another machine was cancelled would look like one that only worked.
+#[test]
+fn the_hatching_of_a_cancelled_state_shows_over_work_that_is_painted_by_shares() {
+    use serde_json::json;
+    const S: i64 = 1_000_000;
+    // An action of 8 s. From 3.5 s on its attempt on another machine waits in a queue
+    // there, and is cancelled. What the action did here stops 20 microseconds before that
+    // and goes on 20 microseconds after it, as the states of a real log follow each other.
+    let action = |name: &str, s: i64, cancelled_after: i64| {
+        let goes_on = 3_500_000 + cancelled_after + 20;
+        json!({
+            "ph": "X", "cat": "recipe", "name": name, "ts": s * S, "dur": 8 * S,
+            "args": {"src": "cxx_compile", "activity": {"version": 1, "spans": [
+                ["Local.MaterializeInputs", 0, 3_500_000 - 20, false],
+                ["Re.Queue", 3_500_000, cancelled_after, true],
+                ["Local.Execute", goes_on, 8 * S - goes_on, false],
+            ]}},
+        })
+    };
+    // a minute over some 1,100 points: the three states are 1.1, 2.1 and 2.8 points long
+    let rows = [
+        action("cancelled after 60 ms", 0, 60_000),
+        action("cancelled after 110 ms", 10, 110_000),
+        action("cancelled after 150 ms", 20, 150_000),
+        action("the last of a minute", 52, 150_000),
+    ];
+    for pixels in [1.0, 1.5] {
+        let (app, _scratch) = ready_over_rows(&rows, None);
+        let h = harness_over_bars_of_many_stretches(app, pixels);
+        let to_the_point = h.state().upp;
+        assert!(
+            50_000.0 < to_the_point && to_the_point < 56_000.0,
+            "{to_the_point}"
+        );
+        for name in [
+            "cancelled after 60 ms",
+            "cancelled after 110 ms",
+            "cancelled after 150 ms",
+        ] {
+            let action = test_named(h.state(), name);
+            let of_class =
+                retrace::config::class_color(usize::from(h.state().tr.acts[action].color));
+            let bar = bar_on_the_timeline(h.state(), action);
+            assert_eq!(
+                hatched_and_told(&h, bar),
+                [of_class],
+                "{name}, at {pixels} pixels to the point"
+            );
+        }
+    }
+}
+
+/// The stretches of the bars in view are read some bars to a frame, and every frame reads
+/// those of one bar at least, whatever time it has for reading and however long the bars
+/// that are read take to paint. With no time at all for reading, a dozen bars are read in a
+/// dozen frames, one to a frame, each drawn with its stretches from the frame that reads
+/// it; then the window is at rest. Without that, a view whose bars take longer to paint
+/// than a frame has for reading would stay half drawn, and the window would never rest.
+#[test]
+fn every_frame_reads_the_stretches_of_a_bar_in_view_until_the_window_is_at_rest() {
+    use retrace::activity::Stretch;
+    use serde_json::json;
+    const S: i64 = 1_000_000;
+    // An action of 200 ms whose attempt on another machine was cancelled: with its
+    // stretches drawn, its bar has hatching.
+    let action = |name: String, us: i64| {
+        json!({
+            "ph": "X", "cat": "recipe", "name": name, "ts": us, "dur": 200_000,
+            "args": {"src": "cxx_compile", "activity": {"version": 1, "spans": [
+                ["Local.MaterializeInputs", 0, 50_000, false],
+                ["Re.Queue", 50_000, 100_000, true],
+                ["Local.Execute", 150_000, 50_000, false],
+            ]}},
+        })
+    };
+    // a command of a minute: from 30 s on a dozen such actions follow each other on a row
+    let mut rows = vec![action("the first".to_owned(), 0)];
+    rows.extend((0..12).map(|n| action(format!("action {n}"), 30 * S + n * 250_000)));
+    rows.push(action("the last".to_owned(), 60 * S - 200_000));
+    let (app, _scratch) = ready_over_rows(&rows, None);
+    let mut h = harness_over_bars_of_many_stretches(app, 1.0);
+    let dozen: Vec<usize> = (0..12)
+        .map(|n| test_named(h.state(), &format!("action {n}")))
+        .collect();
+    // how many of the dozen are read, and how many are drawn with their stretches
+    let read_and_drawn = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        let app = h.state();
+        let read = dozen.iter().filter(|&&bar| app.activity_state[bar] != 0);
+        let drawn = dozen
+            .iter()
+            .filter(|&&bar| !hatched_and_told(h, bar_on_the_timeline(app, bar)).is_empty());
+        (read.count(), drawn.count())
+    };
+    // With the minute in view a bar is four points wide, too narrow for its stretches:
+    // none is read.
+    assert_eq!(read_and_drawn(&h), (0, 0));
+    assert!(!h.ctx.has_requested_repaint(), "the window is at rest");
+
+    // The three seconds of the dozen in view, in a window with no time for reading.
+    let app = h.state_mut();
+    app.activity_read_limit = Duration::ZERO;
+    app.t_left = app.tr.acts[dozen[0]].ts as f64 - 100_000.0;
+    app.upp = 3_200_000.0 / f64::from(app.canvas_w);
+    for frame in 1..=dozen.len() {
+        h.step();
+        assert_eq!(read_and_drawn(&h), (frame, frame), "after {frame} frames");
+        assert_eq!(
+            h.ctx.has_requested_repaint(),
+            frame < dozen.len(),
+            "after {frame} frames"
+        );
+    }
+    // each has what its record says: at work throughout, with the state that was cancelled
+    for &bar in &dozen {
+        assert_eq!(
+            h.state().activity_cache[&bar],
+            [
+                (0, 200_000, Stretch::Worked),
+                (50_000, 150_000, Stretch::Lost)
+            ]
+        );
+    }
+}
+
+/// The list of what took longest tells the start of a row from where the detail of the row
+/// tells it from, and the heading of the column says what that is: a time with a sign is
+/// never without what it counts from. A bar that starts before its command has a minus,
+/// and not a plus and a minus.
+#[test]
+fn the_list_of_what_took_longest_says_what_its_starts_count_from() {
+    use serde_json::json;
+    const S: i64 = 1_000_000;
+    let start = |run: &str, s: i64| json!({"ph":"M","cat":"run","name":"run_start","ts":s * S,"args":{"run":run,"v":1}});
+    let end = |run: &str, s: i64| json!({"ph":"M","cat":"run","name":"run_end","ts":s * S,"args":{"run":run,"v":1,"exit":0}});
+    let bar = |run: &str, name: &str, us: i64, lasts: i64| json!({"ph":"X","cat":"recipe","name":name,"ts":us,"dur":lasts,"args":{"run":run}});
+    // the starts of the rows of the list, under the heading of their column
+    let starts = |rows: &[serde_json::Value], run: Option<&str>| {
+        let (app, _scratch) = ready_over_rows(rows, run);
+        let (mut h, driver) = driven(app);
+        done(&mut h, &driver, press("Analysis"));
+        done(&mut h, &driver, press("What took longest"));
+        settle(&mut h);
+        let list = table_in(&mut h, &driver, "What took longest");
+        list.iter().map(|row| row[1].clone()).collect::<Vec<_>>()
+    };
+    // One run: an action that starts 5 s before its command does, for 7 s, and one that
+    // starts 6.8 s into it.
+    let early = [
+        start("a", 100),
+        bar("a", "early", 95 * S, 7 * S),
+        bar("a", "late", 106_800_000, 2 * S),
+        end("a", 120),
+    ];
+    assert_eq!(
+        starts(&early, None),
+        ["Start (into the command)", "-5.0 s", "+6.8 s"]
+    );
+    // two runs, of which the second is selected
+    let several = [
+        start("a", 100),
+        bar("a", "first of a", 101 * S, S),
+        end("a", 104),
+        start("b", 110),
+        bar("b", "first of b", 116_800_000, 2 * S),
+        end("b", 120),
+    ];
+    assert_eq!(
+        starts(&several, Some("b")),
+        ["Start (into the selected run)", "+6.8 s"]
+    );
+    // The list of the ancestors of a bar is such a table, and is told from the selected
+    // run as well: not from the first run of the trace, nor from where the timeline starts.
+    let (mut app, _scratch) = ready_over_rows(&several, Some("b"));
+    app.anc_list = vec![test_named(&app, "first of b")];
+    app.anc_title = "Ancestors of first of b".to_owned();
+    app.anc_window = true;
+    let (mut h, driver) = driven(app);
+    settle(&mut h);
+    let list = table_in(&mut h, &driver, "Ancestors of first of b");
+    let of_the_table = list.iter().filter(|row| row.len() > 2);
+    assert_eq!(
+        of_the_table.map(|row| row[1].as_str()).collect::<Vec<_>>(),
+        ["Start (into the selected run)", "+6.8 s"]
+    );
+    // and a run that does not say when it started
+    let no_start = [
+        bar("a", "first of a", 100 * S, 5 * S),
+        bar("a", "second of a", 106_800_000, 2 * S),
+        end("a", 110),
+    ];
+    assert_eq!(
+        starts(&no_start, None),
+        ["Start (after the first bar)", "+0µs", "+6.8 s"]
+    );
+
+    // the note at the pointer over a start says it in the words of the detail
+    let (app, _scratch) = ready_over_rows(&early, None);
+    let (mut h, driver) = driven(app);
+    done(&mut h, &driver, press("Analysis"));
+    done(&mut h, &driver, press("What took longest"));
+    settle(&mut h);
+    done(&mut h, &driver, hover(words("-5.0 s")));
+    h.get_by_label("Recorded start: 5.00s before the command; not a simulated start");
+}
+
+/// The line above the lanes says the most actions that were there at one time in the whole
+/// command, which the first line of `--summary` says too, and no more than that for the
+/// part in view: three actions that follow each other were never two at one time, though
+/// the short stretch of the timeline in which one ends and the next starts has two.
+#[test]
+fn the_line_above_the_lanes_says_the_most_actions_at_one_time_in_the_whole_command() {
+    use serde_json::json;
+    const S: i64 = 1_000_000;
+    let bar = |name: &str, s: i64| json!({"ph":"X","cat":"recipe","name":name,"ts":s * S,"dur":S});
+    let rows = [bar("one", 100), bar("two", 101), bar("three", 102)];
+    let (app, _scratch) = ready_over_rows(&rows, None);
+    assert_eq!(app.tr.at_once.all, 1);
+    let h = harness(app);
+    assert_eq!(h.state().conc.iter().max(), Some(&2));
+    let mut painted = Vec::new();
+    for clipped in &h.output().shapes {
+        painted_by(&clipped.shape, clipped.clip_rect, &mut painted);
+    }
+    let lines = painted.iter().filter_map(|piece| match piece {
+        Painted::Words(_, text) if text.galley.job.text.starts_with("in flight") => {
+            Some(text.galley.job.text.as_str())
+        }
+        _ => None,
+    });
+    let said = "in flight \u{2014} up to 1 here; 1 at most at one time in the whole command";
+    let lines: Vec<&str> = lines.collect();
+    assert!(lines.len() == 1 && lines[0].starts_with(said), "{lines:?}");
+}
+
+/// The windows of the stall audit are told from where the detail of a bar tells its start
+/// from, and the heading of their column says what that is: here the start of the
+/// command, which is 5 s after the timeline starts, with a bar that started before it.
+#[test]
+fn the_windows_of_the_stall_audit_say_what_their_times_count_from() {
+    use serde_json::json;
+    const S: i64 = 1_000_000;
+    let bar = |name: String, us: i64, lasts: i64| json!({"ph":"X","cat":"recipe","name":name,"ts":us,"dur":lasts,"args":{"run":"a"}});
+    // The command starts at 100 s. Of its actions, 25 take 31 s each, from 10 s into it,
+    // and none of them says what it did in that time: the audit has them as one group.
+    let mut rows = vec![
+        json!({"ph":"M","cat":"run","name":"run_start","ts":100 * S,"args":{"run":"a","v":1}}),
+        bar("early".to_owned(), 95 * S, 2 * S),
+    ];
+    rows.extend((0..25).map(|n| bar(format!("stalled {n}"), 110 * S, 31 * S)));
+    rows.push(
+        json!({"ph":"M","cat":"run","name":"run_end","ts":150 * S,"args":{"run":"a","v":1,"exit":0}}),
+    );
+    let (mut app, _scratch) = ready_over_rows(&rows, None);
+    let groups = &app.an.as_ref().expect("the analysis").stall.cohorts;
+    // on the timeline, which starts with the early bar, the group is from 15 s to 46 s
+    assert_eq!(
+        groups
+            .iter()
+            .map(|group| (group.n, group.t0, group.t1))
+            .collect::<Vec<_>>(),
+        [(25, 15 * S, 46 * S)]
+    );
+    app.panels.stall = true;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("Window (into the command)");
+    h.get_by_label("+10 s .. +41 s  (31 s)");
+}
+
+/// The detail of a process that buck2's memory-pressure scheduler killed and ran again
 /// says each decision, in a row that is in view as the detail opens. Its stages name the
 /// hold and the run that was discarded, and its chronology has the hold in its place, on a
 /// row of its own, and the discarded run hatched.
@@ -12840,8 +14602,8 @@ fn the_detail_of_a_command_that_buck2_held_back_says_what_was_decided_and_when()
     let scratch = tempfile::tempdir().unwrap();
     let log = retrace::ingest::testlog::memory_pressure_log(scratch.path());
     let (mut app, _scratch) = ready_over_the_log(log, scratch);
-    let stopped = test_named(&app, "alpha_test (test: Alpha.stopped)");
-    app.select(stopped);
+    let retried = test_named(&app, "alpha_test (test: Alpha.retried)");
+    app.select(retried);
     let d = app.detail.as_ref().expect("the detail of what is selected");
     let held: Vec<(&str, i64, i64)> = d
         .activity_rows
@@ -12851,7 +14613,7 @@ fn the_detail_of_a_command_that_buck2_held_back_says_what_was_decided_and_when()
         .map(|&span| &d.activity.spans[span])
         .map(|span| (span.name.as_str(), span.start_us, span.end_us))
         .collect();
-    assert_eq!(held, [("Guard.Stopped", 9_800_000, 30_000_000)]);
+    assert_eq!(held, [("Guard.Killed", 9_800_000, 30_000_000)]);
     // the run that was discarded is marked as such, and the run that counted is not
     let runs: Vec<(&str, bool)> = d
         .activity
@@ -12863,11 +14625,17 @@ fn the_detail_of_a_command_that_buck2_held_back_says_what_was_decided_and_when()
     assert_eq!(runs, [("discarded run", true), ("local execution", false)]);
     let mut h = harness(app);
     settle(&mut h);
+    // the timeline is drawn a little larger than the whole command, so that the bar of the
+    // process is beside its detail, and not under it
+    h.state_mut().upp *= 0.9;
+    h.run();
+    // each moment is on the command's clock, as the row `Started` above it is
+    h.get_by_label_contains("40.00s into the command");
     let decided = [
-        "stopped at +9.8s, 7.8s into its run (which ended at +10.0s): this process had 3.0 \
-         GiB, buck2 and everything it ran had 48.0 GiB, memory pressure 72%; 5 commands were \
-         running and 2 held",
-        "started again 20.2s later (at +30.0s)",
+        "killed 49.8s into the command, 7.8s into its run; the run ended 0.2s later. At the \
+         kill: this process had 3.0 GiB, buck2 and everything it ran had 48.0 GiB, memory \
+         pressure 72%; 5 commands were running and 2 held",
+        "started again 20.2s later (70.0s into the command)",
     ];
     h.get_by_label("Memory hold");
     for said in decided {
@@ -12892,21 +14660,287 @@ fn the_detail_of_a_command_that_buck2_held_back_says_what_was_decided_and_when()
 
     click_disclosure(&mut h, "Stages");
     h.get_by_label_contains("held back by buck2 (memory pressure) 20.00s");
-    h.get_by_label_contains("a run that buck2 stopped and discarded 8.00s");
+    h.get_by_label_contains("a run that buck2 killed and discarded 8.00s");
     click_disclosure(&mut h, "Stages");
     click_disclosure(&mut h, "Chronological activity");
     h.get_by_label("Recorded client-clock activity");
     // each observation is named on the chart and in the list under it, with its whole name
-    for observed in ["held for memory (stopped)", "discarded run"] {
+    for observed in ["held for memory (killed)", "discarded run"] {
         let named = h.query_all_by_label(observed).count();
         assert!(named >= 1, "{observed}");
     }
     h.get_by_label("Discarded");
     h.get_by_label_contains("hatching means canceled or discarded, not idle");
+    // the one place of the detail whose times count from the start of the bar says so
+    h.get_by_label_contains("Times count from the start of this bar.");
     h.get_by_label("Recorded client-clock activity")
         .scroll_to_me();
     h.run();
     snapshot(&mut h, "memory_holds_chronology");
+}
+
+/// The address of the test session is a link, where the overview has it and where the
+/// detail of a test says that the session has what the test printed. A person's press hands
+/// the address to the system to open. A window in a program's hands opens no link, and says
+/// so. A session that the log names by anything but an address is plain text.
+#[test]
+fn the_address_of_the_test_session_is_a_link_to_press() {
+    let link = "https://example.com/tests/7";
+    let not_kept = "retrace does not keep what a test printed. The test session has it:";
+    let built = retrace::ingest::testlog::TestCommand {
+        actions: true,
+        torn: false,
+    };
+    // whether the window hands the system the address to open as a person presses the link
+    let pressed = |h: &mut egui_kittest::Harness<'_, gui::Ready>| {
+        h.get_by_label(link).click();
+        h.step();
+        matches!(handed_over(h), [egui::OutputCommand::OpenUrl(opened)] if opened.url == link)
+    };
+    // The kind of each part of the window whose words have `words` in them, as a program
+    // that looks at the window is told.
+    let kinds = |h: &mut egui_kittest::Harness<'_, gui::Ready>, driver: &Driver, words: &str| {
+        let parts = look(h, driver).into_iter();
+        let said = parts.filter(|part| part.text.contains(words));
+        said.map(|part| part.role).collect::<Vec<_>>()
+    };
+
+    // the overview: the value of the row is the link
+    let (mut app, _scratch) = ready_over_a_test_command(built);
+    app.panels.overview = true;
+    let (mut h, driver) = driven(app);
+    let driver = driver.hands_off(Duration::ZERO);
+    h.run();
+    h.get_by_label("Test session");
+    assert_eq!(kinds(&mut h, &driver, link), ["link"]);
+    assert!(pressed(&mut h), "{:?}", handed_over(&h));
+    // a program's press opens nothing, and the program is told so
+    let reply = ask_handing_nothing_over(&mut h, &driver, press_on(of_kind("link", link)));
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.refused, [refusal(Outside::OpenLink)]);
+
+    // the detail of a test, where it says that the session has what the test printed
+    h.state_mut().panels.overview = false;
+    done(&mut h, &driver, select("Alpha.fails) ~2"));
+    settle(&mut h);
+    for tab in ["stdout", "stderr"] {
+        click(&mut h, tab);
+        settle(&mut h);
+        h.get_by_label(not_kept);
+        assert_eq!(kinds(&mut h, &driver, link), ["link"], "{tab}");
+        assert!(pressed(&mut h), "{tab}: {:?}", handed_over(&h));
+    }
+    let reply = ask_handing_nothing_over(&mut h, &driver, press_on(of_kind("link", link)));
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.refused, [refusal(Outside::OpenLink)]);
+
+    // a session that the log names by words, though they hold an address
+    let words = "session 7, at https://example.com/tests/7";
+    let (mut app, _scratch) = ready_over_a_test_command(built);
+    name_the_session(&mut app, words);
+    app.panels.overview = true;
+    let (mut h, driver) = driven(app);
+    h.run();
+    h.get_by_label("Test session");
+    assert_eq!(kinds(&mut h, &driver, words), ["label"]);
+    h.get_by_label(words).click();
+    h.step();
+    assert_eq!(handed_over(&h), [], "a press on words opens nothing");
+    h.state_mut().panels.overview = false;
+    done(&mut h, &driver, select("Alpha.fails) ~2"));
+    settle(&mut h);
+    click(&mut h, "stdout");
+    settle(&mut h);
+    let said = format!("{not_kept} {words}");
+    assert_eq!(kinds(&mut h, &driver, "has it: session 7"), ["label"]);
+    h.get_by_label(&said).click();
+    h.step();
+    assert_eq!(handed_over(&h), [], "a press on words opens nothing");
+}
+
+/// Makes the log of `app` name its test session `session`: in the footer of the run, which
+/// the detail of a test reads, and in the row of the overview.
+fn name_the_session(app: &mut gui::Ready, session: &str) {
+    let tr = Arc::get_mut(&mut app.tr).expect("the trace is uniquely owned");
+    let tests = tr.runs[0]
+        .tests
+        .as_mut()
+        .and_then(|tests| tests.as_object_mut());
+    let tests = tests.expect("the command ran tests");
+    tests.insert("session".to_owned(), serde_json::json!(session));
+    let rows = &mut app
+        .an
+        .as_mut()
+        .expect("the analysis of the command")
+        .ov_rows;
+    let row = rows.iter_mut().find(|row| row.key == "Test session");
+    row.expect("the overview names the test session").value = session.to_owned();
+}
+
+/// A log is input that anyone can write, and the system opens a text that is no address as
+/// a file of that name. So a session that is not the address of a page to the letter is
+/// plain text, in the overview and in the detail of a test, and a press on it hands the
+/// system nothing. And no other row of the overview is a link, whatever its value.
+#[test]
+fn only_the_true_address_of_the_test_session_is_a_link() {
+    let built = retrace::ingest::testlog::TestCommand {
+        actions: true,
+        torn: false,
+    };
+    // the parts of the window whose words have `words` in them: what each is, for a program
+    let kinds = |h: &mut egui_kittest::Harness<'_, gui::Ready>, driver: &Driver, words: &str| {
+        let parts = look(h, driver).into_iter();
+        let said = parts.filter(|part| part.text.contains(words));
+        said.map(|part| part.role).collect::<Vec<_>>()
+    };
+    // Each with a few of its letters that nothing else in the window has: the system
+    // would open the first seven as files, and the others are not the address that a
+    // browser would open.
+    let sessions = [
+        (
+            "http://[/../../../../../../../../../../../../etc/hostname",
+            "etc/hostname",
+        ),
+        (
+            "https://x:y/../../../../../../../../../../../../etc/passwd",
+            "etc/passwd",
+        ),
+        (
+            "https://example.com:99999/../../../../../../../../tmp/evil.html",
+            "evil.html",
+        ),
+        ("https://?x", "https://?x"),
+        (
+            "https://:80/../../../../../../../../tmp/evil.html",
+            "evil.html",
+        ),
+        (
+            "https://user@/../../../../../../../../tmp/evil.html",
+            "evil.html",
+        ),
+        (
+            "https://exa<mple/../../../../../../../../tmp/evil.html",
+            "evil.html",
+        ),
+        (
+            "https://example.com/run\0\u{1b}[31mRED\u{7}/\u{202e}gnp.exe",
+            "gnp.exe",
+        ),
+        ("https://example.com/a\u{200b}b", "example.com/a"),
+        ("http:///tmp/x", "http:///tmp/x"),
+        (
+            "https://www.example.com@evil.example/runs/1",
+            "evil.example",
+        ),
+    ];
+    for (session, some) in sessions {
+        let (mut app, _scratch) = ready_over_a_test_command(built);
+        name_the_session(&mut app, session);
+        app.panels.overview = true;
+        let (mut h, driver) = driven(app);
+        h.run();
+        h.get_by_label("Test session");
+        assert_eq!(kinds(&mut h, &driver, some), ["label"], "{session:?}");
+        h.get_by_label_contains(some).click();
+        h.step();
+        assert_eq!(handed_over(&h), [], "{session:?}");
+
+        h.state_mut().panels.overview = false;
+        done(&mut h, &driver, select("Alpha.fails) ~2"));
+        settle(&mut h);
+        for tab in ["stdout", "stderr"] {
+            click(&mut h, tab);
+            settle(&mut h);
+            assert_eq!(
+                kinds(&mut h, &driver, some),
+                ["label"],
+                "{tab}: {session:?}"
+            );
+            h.get_by_label_contains(some).click();
+            h.step();
+            assert_eq!(handed_over(&h), [], "{tab}: {session:?}");
+        }
+    }
+
+    // A character of a session that a person would not see is written as its number, in
+    // the overview and in the detail of a test: a person sees what the log has.
+    let unseen = [
+        (
+            "https://example.com/run\0\u{1b}[31mRED\u{7}/\u{202e}gnp.exe",
+            "https://example.com/run\\u{0}\\u{1b}[31mRED\\u{7}/\\u{202e}gnp.exe",
+        ),
+        (
+            "https://example.com/a\u{200b}b",
+            "https://example.com/a\\u{200b}b",
+        ),
+    ];
+    for (session, written) in unseen {
+        let (mut app, _scratch) = ready_over_a_test_command(built);
+        name_the_session(&mut app, session);
+        app.panels.overview = true;
+        let (mut h, driver) = driven(app);
+        h.run();
+        h.get_by_label(written);
+        h.state_mut().panels.overview = false;
+        done(&mut h, &driver, select("Alpha.fails) ~2"));
+        settle(&mut h);
+        click(&mut h, "stdout");
+        settle(&mut h);
+        h.get_by_label_contains(written);
+    }
+
+    // every other row of the overview with the address of a page as its value
+    let (mut app, _scratch) = ready_over_a_test_command(built);
+    let rows = &mut app
+        .an
+        .as_mut()
+        .expect("the analysis of the command")
+        .ov_rows;
+    let others = rows.iter_mut().filter(|row| row.key != "Test session");
+    let mut changed = 0;
+    for (at, row) in others.enumerate() {
+        row.value = format!("https://example.com/rows/{at}");
+        changed += 1;
+    }
+    assert!(changed >= 5, "{changed} rows");
+    app.panels.overview = true;
+    let (mut h, driver) = driven(app);
+    h.run();
+    let parts = look(&mut h, &driver);
+    let links = parts.iter().filter(|part| part.role == "link");
+    let links: Vec<&str> = links.map(|part| part.text.as_str()).collect();
+    assert_eq!(links, ["https://example.com/tests/7"]);
+    let plain = parts
+        .iter()
+        .filter(|part| part.text.contains("example.com/rows/"));
+    assert_eq!(plain.filter(|part| part.role == "label").count(), changed);
+    h.get_by_label("https://example.com/rows/0").click();
+    h.step();
+    assert_eq!(handed_over(&h), [], "a press on another row opens nothing");
+}
+
+/// The address of a test session that is longer than the overview is wide goes on to the
+/// next line, as any long value of the overview does: all of it can be read and pressed.
+#[test]
+fn a_long_address_of_the_test_session_wraps_in_the_overview() {
+    let built = retrace::ingest::testlog::TestCommand {
+        actions: true,
+        torn: false,
+    };
+    let long = format!("https://example.com/tests/{}", "7".repeat(700));
+    let (mut app, _scratch) = ready_over_a_test_command(built);
+    name_the_session(&mut app, &long);
+    app.panels.overview = true;
+    let (mut h, _driver) = driven(app);
+    h.run();
+    let key = h.get_by_label("Test session").rect();
+    let link = h.get_by_label(&long).rect();
+    let window = h.ctx.content_rect();
+    assert!(link.right() <= window.right(), "{link:?} in {window:?}");
+    assert!(
+        link.height() > 3.0 * key.height(),
+        "{link:?} beside {key:?}"
+    );
 }
 
 /// A command that built nothing and ran tests has a timeline, with its tests on it. A test
@@ -12924,7 +14958,8 @@ fn a_test_command_that_built_nothing_has_a_timeline_of_its_tests() {
     let (first, last) = app.command_view.tests.expect("the command ran tests");
     assert_eq!(last - first, 70_000_000);
     assert!(app.command_view.has_timeline());
-    assert_eq!(app.tr.span, 70_000_000);
+    // the time axis is the command, of 100 s
+    assert_eq!(app.tr.span, 100_000_000);
     assert!(app.summary.starts_with("0 actions | "), "{}", app.summary);
 
     // the find box finds tests by their names

@@ -216,7 +216,11 @@ that failed is left out only where more than 5,000 failed.
 memory of the command, in bytes. For a command that ran on the build machine it
 is the highest sampled reading of the memory charged to the command's own
 control group. For one that ran remotely it is what the worker reports. It is
-not a resident set size.
+not a resident set size. The figure is of one command. File pages that several
+commands share are charged to the one that touched them first, so the figures
+of several commands are never added up: a sum is not the memory in use at any
+moment. The overview's `Tests` row says the largest figure of the test
+processes and the middle one, which half of the processes, or one more, reach.
 
 A result names its target and its test case, not the process that ran it. It
 goes to a process of that target that was started to run the case and has no
@@ -249,46 +253,184 @@ with `processes: 0`.
 | `ran_start_us`, `ran_end_us` | the first start and the last end of a process's command executing |
 | `at_once` | the most processes whose commands were executing at one time |
 | `process_us` | the sum of the time that those commands executed |
+| `local_queue_us` | the sum of the time that the processes waited for a slot on the build machine: the `local_queue_us` of the stages of their rows (`docs/stages.md`); absent where none waited |
 | `session`, `session_id`, `exit` | the test session, and the test runner's exit code |
 
 `start_us`, `end_us`, `process_start_us`, `process_end_us`, `ran_start_us` and
 `ran_end_us` are instants: microseconds since the epoch, as a row's `ts` is.
-`case_us` and `process_us` are lengths, in microseconds.
+`case_us`, `process_us` and `local_queue_us` are lengths, in microseconds.
 
 A process's command executes for as long as the executor's stages under its
 span say (`Local.Execute`, `Local.WorkerExecute`, `Re.Execute`), which is
 shorter than its row: the row starts with the wait for a slot and for the
-inputs. A command that was stopped and started again executed twice, and both
+inputs. A command that was killed and run again executed twice, and both
 times count in `at_once` and `process_us`. A log with no such stage has no
 `ran_start_us`, `ran_end_us`, `at_once` or `process_us`, and any other time or
 name is absent where the log does not have it.
 
 Tests are not actions. The counts of actions, of failures and of cache hits,
 the cache figures, the dependency graph, the action model's critical path, the
-per-action tables and the in-flight chart are what they are without the tests.
-The timeline does show the tests, in the lanes that the actions leave free.
-Each action is in the lane that it has without the tests, and each test, in the
-order of their starts, is in the lowest lane that no action and no earlier test
-is in at any time from its start to its end: so a lane reads from the build to
-the tests that follow it. A test that fits no lane of the actions has a lane
-after them. The rows of a trace are kept lane by lane, so the row number of an
-action (`action_index`, `--action=action:N`) counts the tests in lower lanes
-and earlier in its own lane, and `trace.file_layout_lanes` counts the lanes
-that tests alone are in.
+tables of what is worked out from actions and the in-flight chart are what they
+are without the tests.
 
-The time axis starts at the earliest bar and reaches the end of the last one,
-tests included: where a test starts before the first action, a time on the
-axis is told from the start of that test. A test process whose command failed,
-or of which a test case failed, is drawn as a failed action is. A step of the
-critical path that Buck reports opens a test only where the step names that
-test's span: none is matched by its time or by its name.
+Two tables rank the rows of a command, and have its tests beside its actions:
+**Top memory** (`--json=top-memory`), by peak memory, and **What took longest**
+(`--json=longest`), by how long each took, which has the rows of the command's
+own work too (below). In `--json` the row of an action is what it is without
+the tests, key for key, and its `type` is the kind of thing that it built. The
+row of a test, or of the command's own work, has no `type`. It has `what`,
+which no row of an action has: `test`, `test listing` or `step`. In the window
+the Type column of the two tables says the kind of thing that an action built,
+and `test`, `test listing` or `command` of a row that is no action.
+
+Each kind is ranked by itself. The bar of a test is as long as its waits and
+its holds make it, and a test process is charged the file cache that it reads,
+so the tests of a command, ranked with its actions, would leave none of the
+actions in a short table. A table has the first N actions, the first N tests
+(test processes and test listings together) and, in the list of what took
+longest, the first N parts of the command's own work, together in the order of
+the figure; of two rows with one figure, an action is first. N is 10 for Top
+memory, in the window and in `--json=top-memory`, whatever `--topk` says. For
+the list of what took longest it is 60 in the window and `--topk` in
+`--json=longest`.
+
+Where the list of what took longest does not have every action, because the
+command ran more than N, a part of the command's own work is in it only where
+it took at least as long as the shortest action that is. A sync of the file
+watcher that took a millisecond is not among what took longest in a build.
+
+Where a table has a row that is no action, `coverage` says how many rows of
+each kind the table has, of how many were ranked: `actions-shown`,
+`tests-shown`, `steps-shown`, which is 0 of some where every part of the
+command's own work took less than the shortest action in the list. A table of
+actions alone is the table that it always was, one list cut at N, with no such
+counts: the list of what took longest of a plain build is that, whatever its
+command did of its own.
+
+The peak memory of a test is the most memory that was charged to that one
+process, including file cache that it was the first to read, so the figures of
+several are not to be added up. The window says so above the Top memory table
+where a row is a test's, `top_memory.limitations` says so, and so does the
+overview's `Tests` row beside its figures.
+
+`top_memory.coverage` says how many of the tests have a figure
+(`tests-with-maxrss`) beside how many of the actions do. A command that ran no
+action has Top memory where it has tests, and the list of what took longest
+where it has tests or rows of its own work. `--json=action-detail
+--action=<name>` finds a test, or a row of the command's own work, by its exact
+name as it finds an action, and its `data` then has `what` too. The breakdown
+by type has no row for tests: its shares are of the work of the actions.
+
+The timeline does show the tests, in its first lanes, where they are seen. Each
+test, in the order of their starts, is in the lowest lane that no row of the
+command's own work (below) and no earlier test is in at any time from its start
+to its end. The actions are then packed around the tests and the command's own
+work: each action, in the order of their starts, is in the lowest lane that no
+earlier action is in as it starts, and that no test and no row of the command's
+own work is in at any time from its start to its end.
+
+- Where no test and no row of the command's own work is there at any time from
+  the start of the first action to the end of the last, every action has the
+  lane that it has without them, and a lane reads from the build to the tests
+  that follow it. Tests mostly follow the build.
+- Otherwise any action can be in another lane than it has without them, further
+  down or further up. An action that is kept out of a lane leaves that lane to
+  the others, so one that meets no test and no row of the command's own work
+  can move too. The actions can then be in more lanes than the most of them
+  that were there at one time.
+- A command with no test and no row of its own work is laid out as if there
+  were no such thing.
+
+The count at the end of the first line of `--summary` (`… | 9227 lanes`) is
+the most actions that were there at one time: the lanes that the actions take
+with nothing else in their way. It is a figure of the build, and the same
+whatever tests and work of its own the command has. An action is there from
+its start to its end, and for a microsecond where it has no length, and one
+that ends as another starts is not there with it. The window says that figure
+on the line above the lanes (`in flight — up to 5,471 here; 9,227 at most at
+one time in the whole command · lanes 0–70 of 9,231`). How many lanes the
+timeline has, with the tests and the command's own work in them, is on the same
+line, after `of`, and in the corner of the overview (`9,231 lanes`). The first
+figure of the line is of the part of the timeline in view. The timeline is cut
+into short stretches, and each counts every action that is there at any time of
+it: so it is a limit, the most that can have been in flight there, and no more
+than were ever there at one time.
+
+The rows of a trace are kept lane by lane, so the row number of an action
+(`action_index`, `--action=action:N`) counts the tests in lower lanes and
+earlier in its own lane, and `trace.file_layout_lanes` counts the lanes that
+tests alone are in.
+
+The time axis of the timeline is the command, from its start to its end. Zero
+on it is the command's start (`run_start`), and it ends where the command does
+(`run_end`), or at the end of the last bar where the trace has no end of the
+run or a bar outlasts it. The start is the start time in the header of the
+log. A log from before Buck2 wrote that time has none: its command then starts
+with the first event of the log, the first thing that the log has, and
+`run_start` has that time. The offsets of the command profile are from it too.
+
+The time before the first bar and after the last is blank: it is the part of
+the command's time that no bar accounts for. Every time that the window gives
+is on that one clock: the ruler, the note at the pointer, the `Started` and
+`Memory hold` rows of a detail, the overview, and what `retrace ctl` says and
+takes. Away from the ruler a moment is said in words (`49.8s into the
+command`), and a length as a length (`7.8s into its run`, `20.2s later`). Only
+the chronology of a detail counts from the start of its bar, with a `+` before
+each time, and says so above its chart.
+
+Any other trace is on the clock of its bars, from the earliest bar to the end
+of the last: a trace with no `run_start`, one with several runs, and one with a
+bar that starts before its run does. A `run_start` at the first of all times,
+or before it, is no start: a trace made by hand can have one, and a log with no
+start time in its header was once converted so. The note at the pointer and
+the `Started` row of a detail then say what they tell a start from: the first
+bar where the trace does not say when its command started
+("6.80s after the first bar"), the selected run where there are several
+(`+6.80s from selected run origin`), and the command where a bar starts before
+it ("5.00s before the command"), though the ruler does not start with the
+command there. `retrace ctl select` then says both: where the bar starts on the
+ruler, which is what `show` takes, and when it started, in the words of the
+note at the pointer. `--json` gives times as they are in the log, and gives the
+same ones whichever clock the timeline is on.
+
+A test process whose command failed, or of which a test case failed, is drawn
+as a failed action is. A step of the critical path that Buck reports opens a
+test only where the step names that test's span: none is matched by its time or
+by its name.
 
 `--json` prints `run_end.args.tests` as `trace.tests`. For a command that ran
 actions, the overview (`--stats`, `--json=overview` and the Overview window)
 has a `Tests` row after `Actions run`, and a `Test session` row where the log
-names the session. Its `Total time` row also says how long it was from the
-first start of a test to the last end of one, and its `Result` row how many
-test cases failed (`fail`, `fatal` or `timeout`).
+names the session.
+
+The window draws the session as a link to press where the log names it by the
+address of a page: in that row, and in the `stdout` and `stderr` tabs of a
+test's detail. Nothing else that a log says is a link: no other row of the
+overview, whatever its value. A log is input that anyone can write, and the
+system opens a text that is no address as a file of that name, so a text is
+taken for an address only where a parser of addresses reads it as the very text
+that is written, and a press opens what is shown, to the letter:
+
+- every character is a printing ASCII character;
+- it starts with `http://` or `https://`, in small letters;
+- then a host that is a name: labels of small letters, digits and hyphens with
+  a dot between two, each starting and ending with a letter or a digit, none
+  starting with `xn--`, and the last one starting with a letter. No user name,
+  no number and nothing in brackets;
+- then, if any, a colon and a port: a number up to 65535 with no zero before
+  it, and not the port that the scheme has anyway;
+- then a path that starts with `/` and has no `.` or `..` segment, and after
+  it, if any, a query after `?` and one fragment after `#`: letters, digits,
+  `-._~!$&()*+,;=:@/` and `%` before two hexadecimal digits.
+
+Any other text is plain text, among them some true addresses (one with no
+path, one whose host is a number).
+
+The `Tests` row says how long the processes waited for a
+local slot, where they waited more than a second in all. The overview's `Total
+time` row also says how long it was from the first start of a test to the last
+end of one, and its `Result` row how many test cases failed (`fail`, `fatal`
+or `timeout`).
 
 For a command that ran tests and no action, `--stats` and `--json=overview`
 print the report of a command, as they do for any command that ran no action:
@@ -305,20 +447,21 @@ rows, which have nothing to say of a command that ran no action.
 ### What Buck2's memory-pressure scheduler did
 
 Buck2 watches the memory pressure on the control group of everything it runs.
-Under pressure it holds back a command that is about to start, and it stops one
-that is running: it freezes the command, or it kills it and runs it again
-later. Its event log records each such decision as an instant, and a reading
-of memory now and then. A conversion keeps the decisions in the rows of the
-commands they are about, an action's or a test's, as `args.guard`:
+Under pressure it holds back a command that is about to start, and it freezes
+a command that is running, or kills it and runs it again later. Its event log
+records each such decision as an instant, and a reading of memory now and
+then. A conversion keeps the decisions in the rows of the commands they are
+about, an action's or a test's, as `args.guard`:
 
 | Key | Meaning |
 |---|---|
 | `version` | 1 |
-| `holds` | `[what, offset_us, duration_us]` for each stretch for which the command was held, in time order; `what` is `delayed_start`, `stopped` or `frozen` |
-| `discarded` | `[offset_us, duration_us]` for each run of the command that was killed and run again; absent where there is none |
-| `events` | the decisions about the command, in time order |
-| `held_us` | how long the command was held: the holds, clipped to the row, with no stretch counted twice |
-| `discarded_us` | what the discarded runs lasted, together |
+| `holds` | `[what, offset_us, duration_us]` for each stretch for which the command was held, in time order: the first 1,000 of them; `what` is `delayed_start`, `killed` (killed, to be run again) or `frozen` |
+| `discarded` | `[offset_us, duration_us]` for each run of the command that was killed and run again: the first 1,000 of them; absent where there is none |
+| `events` | the decisions about the command, in time order: the first 1,000 of them |
+| `more` | what the row does not keep one by one, where the command has more than 1,000 of any of the three: `events`, how many more decisions; `holds` and `holds_us`, how many more holds and the sum of their lengths; `discarded` and `discarded_us`, the same of the discarded runs; `from_us`, the offset of the first hold or discarded run that the row does not keep. Each is absent where there is none, and so is `more` |
+| `held_us` | how long the command was held: all of its holds, clipped to the row, with no stretch counted twice |
+| `discarded_us` | what all of its discarded runs lasted, together |
 | `unpaired` | how many of the decisions made no hold; absent where every one did |
 
 An offset is from the row's `ts`. Each of `events` has:
@@ -326,9 +469,9 @@ An offset is from the row's `ts`. Each of `events` has:
 | Key | Meaning |
 |---|---|
 | `kind` | Buck2's name for the decision, in lower case: `wake_delayed_start`, `suspend_kill`, `wake_retry`, `suspend_freeze` or `wake_unfreeze` |
-| `offset_us` | the time that the scheduler gives the decision, not the time at which the log took it in |
+| `offset_us` | the time that the scheduler gives the decision, not the time at which the log took it in. That later time stands for it only where the event gives none |
 | `unpaired` | `true` for a decision that made no hold; absent otherwise |
-| `run_offset_us`, `ran_us` | for a kill: when the run that it stopped started, and how long that run lasted, where the row has that run. A command takes time to stop, so the run can end after the kill. Where the command was killed before it ran, the run starts after the kill |
+| `run_offset_us`, `ran_us` | for a kill: when the run that it ended started, and how long that run lasted, where the row has that run. A command takes time to die, so the run can end after the kill. Where the command was killed before it ran, the run starts after the kill |
 | `memory`, `memory_peak` | the memory charged to the command's own control group at that time, and the most it had reached, in bytes; absent where the event has none |
 | `all_memory` | the memory charged to Buck2 and everything it ran, in bytes: file cache that the kernel can drop is part of it |
 | `pressure` | the memory pressure on Buck2 and everything it ran: the kernel's figure, a percentage |
@@ -343,18 +486,20 @@ The holds of a row are made of its decisions, in the order of their times:
 - A delayed start at `t` is a hold `delayed_start` from the end of the last
   stage of the row that ended by `t`, or from the row's start, to `t`. The
   scheduler records when it let the command go, not when it took hold of it.
-- A kill and the retry after it are the two ends of a hold `stopped`. The run
-  that the kill stopped is discarded: it is the run on the build machine
+- A kill and the retry after it are the two ends of a hold `killed`. The run
+  that the kill ended is discarded: it is the run on the build machine
   (`Local.Execute` or `Local.WorkerExecute`) that the kill falls in, or that
   ended within a second before it. A command that is killed before it runs may
   still start a run: then every run that starts between the kill and the retry
-  is discarded.
+  is discarded. None is where the retry has no time of its own: the time at
+  which the log took it in is later, and the run that counted may have started
+  by then.
 - A freeze and the unfreeze after it are the two ends of a hold `frozen`.
-- A decision with no counterpart makes no hold: a stop with no start again
-  before the row ends, a start again with no stop before it, a start while the
-  command is stopped. No hold is taken to last to the end of the row. Such a
-  decision is in `events` with `unpaired: true`, and a kill among them
-  discards no run.
+- A decision with no counterpart makes no hold: a kill or a freeze with no
+  start again before the row ends, a start again with neither before it, a
+  start while the command is killed or frozen. No hold is taken to last to the
+  end of the row. Such a decision is in `events` with `unpaired: true`, and a
+  kill among them discards no run.
 
 `args.stages` of a row with a hold has `memory_hold_us`, and
 `discarded_run_us` where a run was discarded (`docs/stages.md`). No stretch of
@@ -369,30 +514,46 @@ the row is counted by two stages:
 - A frozen command is held inside its run. That time is counted as the hold's,
   and is taken out of `execute_us`. No other hold takes time out of
   `execute_us`.
+- What a hold covers of a wait for a local slot is counted as the hold's, and
+  is no part of `local_queue_us`.
 
 So `memory_hold_us` can be less than `held_us`. `daemon_us`, the residual, and
 the `args.re.gap_*` keys are then of what neither a recorded stage nor a hold
 covers; the three `gap_*` keys are absent where nothing is left, as in any row.
+
+A command that Buck2 kills and runs again without end would make a row too
+large to be read back, so a row keeps the first 1,000 of its decisions, of its
+holds and of its discarded runs, and counts the rest in `more`. For the same
+reason `args.activity.spans` has the first 16,384 states of a row, which is as
+many as a reader takes, and `rejected` counts the rest. `held_us`,
+`discarded_us` and every figure of `args.stages` are of the whole row all the
+same. A reader knows nothing of such a row from `more.from_us` on: the window
+draws its bar as far as that, lists no state after it, and says so where the
+pointer is over the bar and in the list of what the row recorded. The note at
+the pointer says what the command has more of than the row keeps: holds,
+discarded runs, or both. A row that keeps every hold and every discarded run
+and not every state is drawn in full as far as its last state starts, and the
+note says that.
 
 `run_end.args.guard` sums it up, and `--json` prints it as `trace.guard`:
 
 | Key | Meaning |
 |---|---|
 | `version` | 1 |
-| `readings` | readings of memory that the log has, which are no decision |
+| `readings` | events of the scheduler that are a reading of memory and no decision |
 | `decisions` | decisions about commands |
 | `unmatched` | decisions that were given to no row |
 | `ambiguous` | those of `unmatched` that name a command that more than one row ran at that time, as an action built in several configurations does; absent where there is none |
 | `unpaired` | decisions that were given to a row and made no hold |
 | `other_command` | events that say they are of another command, which are not read; absent where there is none |
 | `unknown` | events of a kind that is not known here; absent where there is none |
-| `delayed_start`, `stopped`, `frozen` | how many rows have a hold of each kind |
+| `delayed_start`, `killed`, `frozen` | how many rows have a hold of each kind |
 | `actions`, `tests` | how many rows of actions, and of tests, have a hold |
 | `held_us`, `frozen_us`, `discarded_us` | the sums of the rows' `held_us`, of the time they were frozen, and of their `discarded_us` |
-| `peak_memory` | the highest reading of the memory charged to Buck2's control group, over the events of this command, in bytes. It is the daemon, everything it ran for any command, and file cache |
+| `peak_memory` | the most memory charged to Buck2's control group that an event of this command says, in bytes. It is the daemon, everything it ran for any command, and file cache |
 | `peak_memory_cache` | how much of `peak_memory` was file cache, which the kernel can drop, in bytes |
-| `peak_memory_of` | how many readings `peak_memory` is the highest of: the events of this command. Readings with no decision are about ten seconds apart |
-| `suspension` | `disabled` where the events say that the scheduler was switched off for the daemon: it then records what it reads and may stop no command. Absent otherwise |
+| `peak_memory_of` | how many events `peak_memory` is the highest of: every event of this command, a decision or a reading, says how much memory was in use. Readings are about ten seconds apart |
+| `suspension` | `disabled` where the events say that the scheduler was switched off for the daemon: it then records what it reads and may kill or freeze no command. Absent otherwise |
 
 A log with no event of the scheduler has no `guard` key, in `run_end` or in
 any row. That is not the same as a log that says nothing was held: an older
@@ -408,8 +569,8 @@ no recorded end, which has no row: a log that is cut short has those.
 
 The overview (`--stats`, `--json=overview` and the Overview window) has a
 `Memory holds` row after the `Tests` rows wherever the scheduler decided
-anything: how many commands were held back before they started, stopped to
-start again or frozen, for how long in all, how much running was discarded,
+anything: how many commands were held back before they started, killed to
+be run again or frozen, for how long in all, how much running was discarded,
 what was not matched or not read, and the most memory that was charged to
 Buck2 with how much of it was file cache. It says "test processes" where every
 row with a hold is a test's, "actions" where every one is an action's, and
@@ -419,26 +580,35 @@ that no command was held. A log with readings and no decision has no such row:
 `trace.guard` has what was read. `--summary` prints a line for it after the
 line for the tests, only where a command was held.
 
-### The steps of the command itself
+### The command's own work
 
-A command does work that is no action and no test: it waits for another
-command to let go of the daemon, it syncs the file watcher, it sends files to
-a device. The command profile keeps each such span in its list of what the
-command did (`--json=command-profile`, `lifecycle`). A conversion also has a
-row for each span of the kinds below that lasted a millisecond or more, beside
-the rows of the actions and of the tests: `ph:"X"`, `cat:"command"`.
+A command does work that is no action and no test: it waits for another command
+to let go of the daemon, it syncs the file watcher, it takes the file changes
+into its graph, it sends files to a device. The command profile keeps each such
+span in its list of what the command did (`--json=command-profile`,
+`lifecycle`). A conversion also has a row for each span of the kinds below that
+lasted a millisecond or more, beside the rows of the actions and of the tests:
+`ph:"X"`, `cat:"command"`. The window calls these rows the command's own work.
+Their bars are of a class of their own, `command`, with its own colour
+(`[colors.class]`) and its chip in the legend, so that they do not look like
+actions. The keys of `--json` call such a row a step (`args.step`,
+`trace.steps`, `what: "step"`): the window keeps that word for a step of the
+critical path.
 
 | Span | The row's name | `args.step` also has |
 |---|---|---|
 | `DiceBlockConcurrentCommand` | `waited for another command` | `other_command`: the ID of that command |
 | `ExclusiveCommandWait`, where the log names the command that was waited for | `waited for another command (exclusive)` | `command_name`: the name of that command |
+| `DiceCleanup` | `wait for the last command's work to stop` | |
 | `FileWatcher` | `file watcher sync` | |
+| `DiceStateUpdate` | `apply file changes to buck2's build graph` | |
 | `ConnectToInstaller` | `install: connect to the installer` | `installer`: where the installer listens |
-| `InstallEventInfo` | `install: send <artifact>` | `artifact`: the name of what was sent, and `path`: the file |
+| `InstallEventInfo` | `install: send <artifact>` | `artifact`: the name of what was sent, and `path`: where the file is. Either can have a space in it |
 | `CreateOutputSymlinks` | `create output links` | |
-| `SetupLocalResources` | `set up local resources for tests` | `target`: the test target they are for |
+| `SetupLocalResources` | `set up local resources for tests` | `target`: the target that provides the resource, set up once for the tests that need it |
 | `ReleaseLocalResources` | `release local resources` | |
-| `BxlEnsureArtifacts` | `BXL: ensure artifacts` | |
+| `BxlExecution` | `BXL: run the script` | `function`: the name of the script's function, which is what the log has of the script. The detail calls it `Script function` |
+| `BxlEnsureArtifacts` | `BXL: build and fetch what the script asked for` | |
 | `CqueryUniverseBuild` | `build the query universe` | |
 
 `args.step.what` is the kind of the span, as in the table, and
@@ -447,42 +617,58 @@ the rows of the actions and of the tests: `ph:"X"`, `cat:"command"`.
 of actions have. The event log calls the span of `SetupLocalResources`
 `LocalResources`. An `InstallEventInfo` span is from Buck2's telling the
 installer that a file is ready to the installer's answer: what the installer
-does with the file before it answers, such as copying it to a device, is
-within the span. A step has no stages, no command line and no digest. Every
-command has an `ExclusiveCommandWait` span, in which it takes the daemon's
-gate: that is a wait for another command, and has a row, only where the log
-names the command.
+does with the file before it answers, such as copying it to a device, is within
+the span. A `BxlEnsureArtifacts` span is around the building of what the script
+asked for: the actions of that building have rows of their own at the same
+time, so its time is not time beside theirs. Such a row has no stages, no
+command line and no digest. Its detail says `the command's own work, not an
+action` where an action's says its category, and has no row for a target: the
+kind of the span is in `--json` alone. The `Build timeline` popup and the
+command profile call a span of these kinds by the name of its row, wherever
+they name it: the row of the chart, the note at the pointer, the list of what
+is recorded and the heading of what is selected. Every command has an
+`ExclusiveCommandWait` span, in which it checks that no command that must run
+alone is running; a command that must itself run alone, as `buck2 explain`
+must, waits there for the others to end. That span is a wait for another
+command, and has a row, only where the log names the command. Where it names
+none, the popup and the profile call it `check that no command that must run
+alone is running`.
 
-The spans that only enclose others (`Command`, `CommandCritical`,
-`DiceCriticalSection`, `DiceSynchronizeSection`, `DiceStateUpdate`,
-`DiceCleanup`, `BxlExecution`) have no row. Neither have the phases (`Load`,
-`Analysis`, `Materialization`, `FinalMaterialization` and the others), which
-`--phases` draws.
+The spans that enclose the work of others (`Command`, `CommandCritical`,
+`DiceCriticalSection`, `DiceSynchronizeSection`) have no row. Neither have the
+phases (`Load`, `Analysis`, `Materialization`, `FinalMaterialization` and the
+others), which `--phases` draws.
 
-A trace has rows for 2,000 steps at most. Of more, the longest have rows, so
-that the timeline stays right about where the command's time went.
+A trace has rows for 2,000 such spans at most. Of more, the longest have rows,
+so that the timeline stays right about where the command's time went.
 `run_end.args.steps` says how many rows there are (`rows`) and how many more
-steps have none (`left_out`), and `--json` prints it as `trace.steps`. A
+spans have none (`left_out`), and `--json` prints it as `trace.steps`. A
 command with no such row has no such key. The rows are made from the command
-profile's list, which is bounded too: a span that it did not keep
-(`dropped_lifecycle`) has no row either. Where a step has no row, or may have
-none, for either reason, the overview (`--stats`, `--json=overview` and the
-Overview window) has a `Command steps` row that says so, with the counts. It
-has none otherwise.
+profile's list, which is bounded too: it keeps the first 4,096 spans to end, so
+a span that ends after those (`dropped_lifecycle`) has no row, however long it
+is. A long wait can be the one that is left out. A span that had not ended as
+the log ended has no row either: that is the log of a command that hung or was
+killed. Nor has one whose end has no usable length. The command profile counts
+the spans of the kinds above that have no row for these two reasons
+(`own_work_open_at_eof`, `own_work_rejected`). Where a part of the command's
+own work has no row, or may have none, for any of these reasons, the overview
+(`--stats`, `--json=overview` and the Overview window) has a `Command's own
+work` row that says so, with the counts. It has none otherwise.
 
-Steps are not actions. As with tests, every count and figure about actions is
-what it is without them. The timeline does show them, in the lanes that the
-actions and the tests leave free: once the tests have their lanes, each step,
-in the order of their starts, is in the lowest lane that no action, no test
-and no earlier step is in at any time from its start to its end. So a wait
-before a build is in the first lane, before the build, and the steps of an
-install follow the build in its lanes. As with tests, the row number of an
-action counts the steps in lower lanes and earlier in its own lane, and
-`trace.file_layout_lanes` counts the lanes that steps alone are in. The time
-axis starts at the earliest bar and ends at the last, steps included. Steps
-alone make no timeline: a command that ran no action and no test, such as a
-query that waited for another command, is shown as its command profile, which
-draws that wait among what the command did.
+The command's own work is no action. As with tests, every count and figure
+about actions is what it is without it, but for the lanes that the actions are
+in. The timeline does show it, in its first lanes: its rows are placed before
+the tests and the actions, each, in the order of their starts, in the lowest
+lane that no earlier such row is in as it starts. So a wait before a build is
+in the first lane, before the build, and a row that is there while the build is
+has a lane at the top, with the actions around it. As with tests, the row
+number of an action counts such rows in lower lanes and earlier in its own
+lane, and `trace.file_layout_lanes` counts the lanes that they alone are in.
+Such a row lengthens nothing: the time axis is the command's. The command's own
+work alone makes no timeline: a command that ran no action and no test, such as
+a query that waited for another command, is shown as its command profile, which
+draws that wait among what the command did. The list of what took longest
+(`--json=longest`) has these rows beside the actions and the tests.
 
 ### One pass, with nothing written (`--no-cache`)
 
@@ -651,10 +837,13 @@ But for the file of a shared library in a link, the words of an action's name do
 count: a name holds a target and a file, which say nothing of what the action does.
 Only a row with no category at all goes by its name.
 
-Two classes of the timeline are not kinds. The bar of an action that a cache served
+Three classes of the timeline are not kinds. The bar of an action that a cache served
 is `cache`, whatever the action builds and whichever cache it was: the action cache,
 the local one, a dep file, or remote execution's own. These are the actions that are
-counted as cache hits. The bar of a test is `test`.
+counted as cache hits. The bar of a test is `test`, and the bar of a part of the
+command's own work is `command`: neither is an action, whatever its row says. The two
+tables that have such rows beside the actions say `test`, `test listing` or `command`
+in their Type column, where they say an action's kind.
 
 ## Build outcome and capture completeness are independent
 

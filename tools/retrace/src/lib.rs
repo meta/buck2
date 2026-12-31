@@ -101,6 +101,17 @@ pub(crate) fn scratch_dir() -> (std::path::PathBuf, tempfile::TempDir) {
     (kept.path().to_path_buf(), kept)
 }
 
+/// A document as a test is to read it, whichever way its lines end: as it is in this
+/// checkout, with each line ended by one character, and with each ended by the two of a
+/// checkout on Windows. The last is made from the second: a document that already ends its
+/// lines with two would else end them with three.
+#[cfg(test)]
+pub(crate) fn with_each_line_end(document: &str) -> [String; 3] {
+    let ended_in_one = document.replace("\r\n", "\n");
+    let ended_in_two = ended_in_one.replace('\n', "\r\n");
+    [document.to_owned(), ended_in_one, ended_in_two]
+}
+
 /// A path called `name` with nothing at it yet, in a [`scratch_dir`] of its own.
 #[cfg(test)]
 pub(crate) fn scratch_path(name: &str) -> (std::path::PathBuf, tempfile::TempDir) {

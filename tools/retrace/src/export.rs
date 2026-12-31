@@ -159,41 +159,47 @@ fn refused(limitations: Vec<String>) -> Value {
 
 /// Selection stays graph-independent and never guesses between same-named
 /// actions. Indices are local to this loaded trace, not stable build IDs.
-fn detail_action(f: &Facts, query: &str) -> Result<u32, String> {
+///
+/// The row that is found is an action of the selected run, or a test of its command, or
+/// one of the command's own steps: it is given as its place in `Trace::acts`.
+fn detail_action(f: &Facts, query: &str) -> Result<usize, String> {
     if query.trim().is_empty() {
         return Err("--action requires an exact action name or action:N".into());
     }
+    let rows = || {
+        let actions = f.sel.iter().map(|&e| f.ev[e as usize] as usize);
+        actions.chain(f.own())
+    };
     if let Some(index) = query.strip_prefix("action:") {
         return index
-            .parse::<u32>()
+            .parse::<usize>()
             .ok()
-            .and_then(|index| f.sel.iter().copied().find(|&e| f.ev[e as usize] == index))
+            .filter(|index| rows().any(|act| act == *index))
             .ok_or_else(|| {
-                "--action=action:N must name a recipe action in the selected run".into()
+                "--action=action:N must name a row of the selected run: an action, a test or a part of the command's own work".into()
             });
     }
+    let name = |act: usize| f.tr.names[f.tr.acts[act].name as usize].as_str();
     let mut count = 0;
-    let matches: Vec<_> = f
-        .sel
-        .iter()
-        .copied()
-        .filter(|&e| f.name(e) == query)
+    let matches: Vec<_> = rows()
+        .filter(|&act| name(act) == query)
         .filter(|_| {
             count += 1;
             count <= 8
         })
         .collect();
     match matches.as_slice() {
-        [e] => Ok(*e),
+        [act] => Ok(*act),
         [] => Err(format!(
-            "No action has the exact name `{query}` in the selected run"
+            "No action, test or part of the command's own work has the exact name `{query}` \
+             in the selected run"
         )),
         _ => Err(format!(
             "Action name `{query}` is ambiguous ({count} actions); choose {}{} from this loaded trace",
             matches
                 .iter()
                 .take(8)
-                .map(|&e| format!("action:{}", f.ev[e as usize]))
+                .map(|act| format!("action:{act}"))
                 .collect::<Vec<_>>()
                 .join(", "),
             if count > matches.len() {
@@ -205,8 +211,8 @@ fn detail_action(f: &Facts, query: &str) -> Result<u32, String> {
     }
 }
 
-fn detail_record(f: &Facts, e: u32) -> anyhow::Result<Value> {
-    let a = f.act(e);
+fn detail_record(f: &Facts, act: usize) -> anyhow::Result<Value> {
+    let a = &f.tr.acts[act];
     anyhow::ensure!(
         a.len as usize <= MAX_DETAIL_RECORD_BYTES,
         "action record exceeds the {MAX_DETAIL_RECORD_BYTES}-byte detail limit"
@@ -228,25 +234,31 @@ fn detail_record(f: &Facts, e: u32) -> anyhow::Result<Value> {
     Ok(record)
 }
 
+/// What `--json=action-detail` says of a part of the command's own work, in the place of
+/// what it says of the states of an action.
+const OWN_WORK_HAS_NO_STATES: &str = "This is a part of the command's own work, not an action: it has no states and no stages of its own, so `activity` lists none and `stage_lines` is null.";
+
 fn action_detail(f: &Facts, query: Option<&str>, q: &quality::Quality) -> Value {
     let Some(query) = query else {
         return refused(vec!["action-detail requires --action=<exact name> or --action=action:N; no remote inputs or outputs are downloaded".into()]);
     };
-    let e = match detail_action(f, query) {
-        Ok(e) => e,
+    let act = match detail_action(f, query) {
+        Ok(act) => act,
         Err(error) => return refused(vec![error]),
     };
-    let record = match detail_record(f, e) {
+    let record = match detail_record(f, act) {
         Ok(record) => record,
         Err(error) => return refused(vec![format!("Cannot read action detail: {error:#}")]),
     };
+    let row = &f.tr.acts[act];
     let activity = crate::activity::Activity::from_record(&record);
     let context = crate::detail::PopupCtx {
         t0: f.tr.run_origin_us(f.run.as_deref()),
+        origin: f.tr.origin(),
         ..Default::default()
     };
     let rows = crate::detail::popup_rows(&record, &context);
-    let stage_lines = crate::detail::stage_lines(&record["args"], f.dur(e), None, None);
+    let stage_lines = crate::detail::stage_lines(&record["args"], row.dur, None, None);
     let intervals = |intervals: &[crate::activity::Interval]| {
         intervals
             .iter()
@@ -257,25 +269,36 @@ fn action_detail(f: &Facts, query: Option<&str>, q: &quality::Quality) -> Value 
             })
             .collect::<Vec<_>>()
     };
-    let mut limits = activity.explanations.clone();
-    limits.push("One source record, no remote downloads. Activity positions are offsets on the client clock; their union is observed coverage, not worker occupancy. Uncovered time has no measured cause. Stage counters can overlap and are not added to interval coverage. Build-wide comparison medians and modeled upload occupancy are not recomputed for this one-record report.".into());
-    let complete = activity.has_complete_evidence();
-    if !complete {
-        limits.push(activity.evidence.label().to_owned());
-    }
-    q.seal(
+    // A part of the command's own work has no states, by what it is. Its record lacks none
+    // of them, and is no older record: of it, what is said of a record without them is not
+    // so.
+    let own_step = analyses::OwnWork::of_record(&record) == Some(analyses::OwnWork::Step);
+    let (limits, complete, evidence, diagnosis) = if own_step {
+        let none = OWN_WORK_HAS_NO_STATES.to_owned();
+        (vec![none.clone()], true, "none by design", none)
+    } else {
+        let mut limits = activity.explanations.clone();
+        limits.push("One source record, no remote downloads. Activity positions are offsets on the client clock; their union is observed coverage, not worker occupancy. Uncovered time has no measured cause. Stage counters can overlap and are not added to interval coverage. Build-wide comparison medians and modeled upload occupancy are not recomputed for this one-record report.".into());
+        let complete = activity.has_complete_evidence();
+        if !complete {
+            limits.push(activity.evidence.label().to_owned());
+        }
+        let evidence = activity.evidence.label();
+        (limits, complete, evidence, activity.diagnosis.clone())
+    };
+    let mut detail = q.seal(
         Dep::Trace,
         Claim::Measurement,
         if complete { "available" } else { "partial" },
         activity.covered_us.zip(activity.duration_us).map(|(n, d)| vec![("action-microseconds-covered-by-observations", n as u64, d as u64)]).unwrap_or_default(),
         limits,
         json!({
-            "action_index": f.ev[e as usize],
-            "action_sequence": f.act(e).seq,
-            "target": f.name(e),
+            "action_index": act,
+            "action_sequence": row.seq,
+            "target": f.tr.names[row.name as usize],
             "run": f.run,
-            "start_us": f.tr.t0_abs.saturating_add(f.ts(e)),
-            "duration_us": f.dur(e),
+            "start_us": f.tr.t0_abs.saturating_add(row.ts),
+            "duration_us": row.dur,
             "span_id": record["args"]["span_id"],
             "rows": rows.into_iter().map(|r| json!({"key": r.key, "value": r.value, "failed": r.failed})).collect::<Vec<_>>(),
             "stage_lines": stage_lines.map(|lines| lines.into_iter().map(|line| {
@@ -290,14 +313,14 @@ fn action_detail(f: &Facts, query: Option<&str>, q: &quality::Quality) -> Value 
                 })
             }).collect::<Vec<_>>()),
             "activity": {
-                "evidence": activity.evidence.label(),
+                "evidence": evidence,
                 "complete_observation_list": complete,
                 "clock": "client clock, offsets relative to action start",
                 "covered_us": activity.covered_us,
                 "uncovered_us": activity.uncovered_us,
                 "rejected_spans": activity.rejected_spans,
                 "clipped_spans": activity.clipped_spans,
-                "diagnosis": activity.diagnosis,
+                "diagnosis": diagnosis,
                 "highlights": activity.highlights,
                 "spans": activity.spans.iter().map(|s| json!({
                     "name": s.name, "label": s.label, "lane": s.lane.label(),
@@ -308,7 +331,14 @@ fn action_detail(f: &Facts, query: Option<&str>, q: &quality::Quality) -> Value 
                 "gaps": intervals(&activity.gaps),
             },
         }),
-    )
+    );
+    // a key that only the row of a test or of a step of the command has
+    if let Some(own) = analyses::OwnWork::of_record(&record)
+        && detail["data"].is_object()
+    {
+        detail["data"]["what"] = json!(own.in_json());
+    }
+    detail
 }
 
 /// Never pick a heavier action merely because several display names match.
@@ -370,25 +400,33 @@ fn simulation_node(b: &dag::DagBundle, query: &str) -> Result<u32, String> {
     }
 }
 
-fn ev_json(f: &Facts, e: u32) -> Value {
-    let a = f.act(e);
-    json!({
-        "target": f.name(e),
+/// The row at `act` of `Trace::acts`. The row of an action says under `type` what kind of
+/// thing it built. The row of a test of the command, or of one of its own steps, has no
+/// `type`: it says under `what` what it is, which no row of an action has.
+fn ev_json(f: &Facts, act: usize) -> Value {
+    let a = &f.tr.acts[act];
+    let category = f.x.action_args(act).src;
+    let mut row = json!({
+        "target": f.tr.names[a.name as usize],
         "start_us": f.tr.t0_abs.saturating_add(a.ts),
         "duration_us": a.dur,
         "lane": a.lane,
         "failed": a.flags & F_FAILED != 0,
         "cache_hit": a.flags & F_CACHE_HIT != 0,
-        "category": f.src(e),
-        "type": f.ty(e),
-    })
+        "category": category.and_then(|src| f.x.srcs.get(src as usize)),
+    });
+    match f.own_work(act) {
+        Some(own) => row["what"] = json!(own.in_json()),
+        None => row["type"] = json!(f.x.ty.get(act).copied().unwrap_or("other")),
+    }
+    row
 }
 
 /// [`ev_json`] plus the data the action moved: logical input and output sizes,
 /// and the transfers RE measured. `null` is "not recorded".
-fn data_moved_json(f: &Facts, e: u32) -> Value {
-    let a = f.args(e);
-    let mut v = ev_json(f, e);
+fn data_moved_json(f: &Facts, act: usize) -> Value {
+    let a = f.x.action_args(act);
+    let mut v = ev_json(f, act);
     v["bytes_in"] = json!(a.bytes_in_recorded.then_some(a.bytes_in));
     v["bytes_out"] = json!(a.bytes_out_recorded.then_some(a.bytes_out));
     v["uploaded_bytes"] = json!(a.iu_bytes_uploaded);
@@ -472,7 +510,19 @@ pub fn export(
     let all = want.is_empty() || want.iter().any(|w| w == "all");
     let nsel = f.sel.len() as u64;
     let requested = |t: &str| all || want.iter().any(|w| w == t);
-    let applicable = |t: &str| nsel != 0 || matches!(t, "overview" | "command-profile" | "health");
+    // The tables that rank the rows of a command have its tests, and the one of how long
+    // each took has its own steps too: a step has no peak memory. The detail of a row is
+    // of any of them.
+    let own = f.own().next().is_some();
+    let tests = f
+        .own()
+        .any(|act| f.own_work(act) != Some(analyses::OwnWork::Step));
+    let applicable = |t: &str| {
+        nsel != 0
+            || matches!(t, "overview" | "command-profile" | "health")
+            || (own && matches!(t, "longest" | "action-detail"))
+            || (tests && t == "top-memory")
+    };
     let asked = |t: &str| requested(t) && applicable(t);
 
     // the selected run's record, or the sole run's
@@ -837,18 +887,19 @@ pub fn export(
     }
 
     if asked("longest") {
-        let mut idx: Vec<u32> = f.sel.clone();
-        idx.sort_by_key(|&e| std::cmp::Reverse(f.dur(e)));
-        idx.truncate(topk);
+        let idx = analyses::longest(f, topk);
+        // of the actions of a command that ran none, there is nothing to say
+        let mut coverage = Vec::from_iter((nsel != 0).then_some(args_cov));
+        coverage.extend(analyses::shown_of_each_kind(f, &idx, |_| true));
         out.insert(
             "longest".into(),
             qq.seal(
                 Dep::Trace,
                 Claim::Measurement,
                 part,
-                vec![args_cov],
+                coverage,
                 args_lim(),
-                Value::Array(idx.iter().map(|&e| data_moved_json(f, e)).collect()),
+                Value::Array(idx.iter().map(|&act| data_moved_json(f, act)).collect()),
             ),
         );
     }
@@ -860,7 +911,7 @@ pub fn export(
                 "top_memory".into(),
                 refused({
                     let mut lims = args_lim();
-                    lims.push("No decoded action in the selected run carries a positive peak-RSS measurement; absent data is not zero memory use.".to_owned());
+                    lims.push("No decoded action in the selected run, and no test of its command, carries a positive peak-memory measurement; absent data is not zero memory use.".to_owned());
                     lims
                 }),
             );
@@ -870,26 +921,66 @@ pub fn export(
                 .iter()
                 .filter(|&&e| f.args(e).maxrss.unwrap_or(0) != 0)
                 .count();
+            // the tests of the command are ranked with its actions
+            let tests: Vec<usize> = f
+                .own()
+                .filter(|&act| f.own_work(act) != Some(analyses::OwnWork::Step))
+                .collect();
+            let tests_with = tests
+                .iter()
+                .filter(|&&act| f.x.action_args(act).maxrss.unwrap_or(0) != 0)
+                .count();
+            let mut coverage = Vec::new();
+            if nsel != 0 {
+                coverage.push(("actions-with-maxrss", with as u64, nsel));
+            }
+            if !tests.is_empty() {
+                coverage.push(("tests-with-maxrss", tests_with as u64, tests.len() as u64));
+            }
+            let shown: Vec<usize> = rows.iter().map(|row| row.act).collect();
+            let has_a_figure = |act: usize| f.x.action_args(act).maxrss.unwrap_or(0) != 0;
+            coverage.extend(analyses::shown_of_each_kind(f, &shown, has_a_figure));
+            let short = with < nsel as usize || tests_with < tests.len();
             out.insert(
                 "top_memory".into(),
                 qq.seal(
                     Dep::Trace,
                     Claim::Measurement,
-                    if with < nsel as usize { "partial" } else { part },
-                    vec![("actions-with-maxrss", with as u64, nsel.max(1))],
+                    if short { "partial" } else { part },
+                    coverage,
                     {
                         let mut lims = args_lim();
+                        // of the kind that it is said of: the table ranks each by itself
+                        let of_the_actions = match (tests.is_empty(), with) {
+                            (true, _) => "ranking covers measured actions only",
+                            (false, 0) => "the ranking is of the tests alone",
+                            (false, _) => {
+                                "of the actions, the ranking covers the measured ones only"
+                            }
+                        };
                         if with < nsel as usize {
-                            lims.push(format!("{} action(s) carry no positive peak-RSS measurement; ranking covers measured actions only", nsel - with as u64));
+                            lims.push(format!("{} action(s) carry no positive peak-memory measurement; {of_the_actions}", nsel - with as u64));
+                        }
+                        if tests_with < tests.len() {
+                            lims.push(format!("{} test(s) carry no positive peak-memory measurement; of the tests, the ranking covers the measured ones only", tests.len() - tests_with));
+                        }
+                        if rows.iter().any(|row| row.own.is_some()) {
+                            lims.push(analyses::TEST_MEMORY_IS.to_owned());
                         }
                         lims
                     },
                     Value::Array(
                         rows.iter()
                             .map(|r| {
+                                // what the row is, in the place of the kind of thing an
+                                // action built
+                                let (key, kind) = match r.own {
+                                    Some(own) => ("what", own.in_json()),
+                                    None => ("type", r.ty),
+                                };
                                 json!({
                                     "target": r.target, "maxrss_bytes": r.maxrss,
-                                    "type": r.ty, "duration_us": r.dur_us,
+                                    key: kind, "duration_us": r.dur_us,
                                     "exec_us": r.exec_us, "category": r.rule,
                                 })
                             })
@@ -1668,7 +1759,10 @@ fn command_rows(f: &Facts) -> Vec<analyses::OverviewRow> {
                 add("Recorded phase", phase_line(phase));
             }
         }
-        if let Some(tests) = analyses::tests_overview(run.tests.as_ref(), run.ts) {
+        let memory = analyses::tests_memory(f);
+        if let Some(tests) =
+            analyses::tests_overview(run.tests.as_ref(), run.clock(f.tr.t0_abs), memory)
+        {
             for row in analyses::tests_rows(tests) {
                 add(row.key, row.value);
             }
@@ -1676,12 +1770,9 @@ fn command_rows(f: &Facts) -> Vec<analyses::OverviewRow> {
         if let Some(held) = analyses::guard_overview(run.guard.as_ref()) {
             add("Memory holds", held.row);
         }
-        let dropped = run
-            .command_profile
-            .as_ref()
-            .map_or(0, |profile| profile.dropped_lifecycle);
-        if let Some(steps) = analyses::steps_overview(run.steps.as_ref(), dropped) {
-            add("Command steps", steps);
+        let profile = run.command_profile.as_ref();
+        if let Some(steps) = analyses::steps_overview(run.steps.as_ref(), profile) {
+            add(analyses::OWN_WORK_ROW, steps);
         }
     }
     add("Action analyses", "not applicable: no completed actions recorded; use --json=command-profile for retained command evidence".into());
@@ -1941,6 +2032,557 @@ mod tests {
             assert!(error.contains(&format!("({count} actions)")), "{error}");
             assert_eq!(error.contains("(+2 more)"), count == 10, "{error}");
         }
+    }
+
+    /// A command that compiled, listed tests, ran three test processes and waited for
+    /// another command: `tests` leaves out the rows of its tests and of its wait.
+    fn rows_of_a_test_command(tests: bool) -> Vec<Value> {
+        let test = |name: &str, dur: i64, peak: Option<i64>| {
+            json!({
+                "ph":"X", "cat":"test", "name":name, "ts":1300, "dur":dur,
+                "args":{"run":"r", "src":"test_run", "maxrss":peak, "test":{"what":"run"}},
+            })
+        };
+        let mut rows = vec![
+            json!({"ph":"M", "cat":"run", "name":"run_start", "ts":1000, "args":{"run":"r"}}),
+            json!({
+                "ph":"X", "cat":"recipe", "name":"compile", "ts":1000, "dur":150,
+                "args":{"run":"r", "src":"cxx_compile", "maxrss":11000, "exec_us":140},
+            }),
+            json!({
+                "ph":"X", "cat":"recipe", "name":"small", "ts":1010, "dur":10,
+                "args":{"run":"r", "src":"cxx_compile", "maxrss":2500},
+            }),
+        ];
+        if tests {
+            rows.extend([
+                json!({
+                    "ph":"X", "cat":"test", "name":"alpha_test (test listing)", "ts":1200,
+                    "dur":20,
+                    "args":{"run":"r", "src":"test_listing", "maxrss":500,
+                            "test":{"what":"listing"}},
+                }),
+                test("alpha_test (test: A)", 200, Some(2800)),
+                test("alpha_test (test: B)", 180, Some(2500)),
+                test("alpha_test (test: C)", 170, None),
+                json!({
+                    "ph":"X", "cat":"command", "name":"waited for another command",
+                    "ts":1000, "dur":400,
+                    "args":{"run":"r", "step":{"what":"ExclusiveCommandWait"}},
+                }),
+            ]);
+        }
+        rows.push(
+            json!({"ph":"M", "cat":"run", "name":"run_end", "ts":2000, "args":{"run":"r", "exit":0}}),
+        );
+        rows
+    }
+
+    /// What `--json` gives for `topics` of the trace of `rows`, with `action` asked for.
+    fn exported(rows: &[Value], topics: &[&str], action: Option<&str>) -> Value {
+        exported_first(rows, topics, action, 10)
+    }
+
+    /// [`exported`], with `--topk=<topk>`.
+    fn exported_first(rows: &[Value], topics: &[&str], action: Option<&str>, topk: usize) -> Value {
+        // the file of the trace is there for as long as a row is read from it again
+        let (path, _scratch) = crate::scratch_path("tables-trace.json");
+        let body: Vec<String> = rows.iter().map(Value::to_string).collect();
+        std::fs::write(&path, format!("[\n{}\n]\n", body.join("\n"))).unwrap();
+        let tr = crate::parse::parse(path.to_str().unwrap()).unwrap();
+        let x = analyses::load_extras(&tr);
+        let f = Facts::for_run(&tr, &x, None).unwrap();
+        let want: Vec<String> = topics.iter().map(|topic| (*topic).to_owned()).collect();
+        let args = TopicArgs {
+            action,
+            ..Default::default()
+        };
+        export(&tr, &f, None, None, &want, topk, &args)
+    }
+
+    /// The tables that rank the rows of a command have its tests and its own steps beside
+    /// its actions. The row of an action is what it is without them, key for key, and the
+    /// row of a test or a step says what it is under a key that no row of an action has.
+    #[test]
+    fn the_tables_have_the_tests_and_the_steps_of_a_command_beside_its_actions() {
+        let topics = ["longest", "top-memory"];
+        let with = exported(&rows_of_a_test_command(true), &topics, None);
+        let without = exported(&rows_of_a_test_command(false), &topics, None);
+        let rows = |value: &Value, topic: &str| value[topic]["data"].as_array().unwrap().clone();
+        let named = |rows: &[Value], name: &str| {
+            let row = rows.iter().find(|row| row["target"] == name);
+            row.unwrap_or_else(|| panic!("no row of {name}")).clone()
+        };
+        let said = |rows: &[Value]| -> Vec<(String, String)> {
+            let word = |row: &Value, key: &str| row[key].as_str().unwrap_or("-").to_owned();
+            let what = |row: &Value| format!("{}/{}", word(row, "type"), word(row, "what"));
+            rows.iter()
+                .map(|row| (word(row, "target"), what(row)))
+                .collect()
+        };
+        let pairs = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+            let pair = |(name, what): &(&str, &str)| ((*name).to_owned(), (*what).to_owned());
+            rows.iter().map(pair).collect()
+        };
+
+        // by how long each took: the wait first, and the three processes before the compile
+        let longest = rows(&with, "longest");
+        assert_eq!(
+            said(&longest),
+            pairs(&[
+                ("waited for another command", "-/step"),
+                ("alpha_test (test: A)", "-/test"),
+                ("alpha_test (test: B)", "-/test"),
+                ("alpha_test (test: C)", "-/test"),
+                ("compile", "object/-"),
+                ("alpha_test (test listing)", "-/test listing"),
+                ("small", "object/-"),
+            ])
+        );
+        // by its peak memory, each that has one: of two with one figure, the action first
+        let top_memory = rows(&with, "top_memory");
+        assert_eq!(
+            said(&top_memory),
+            pairs(&[
+                ("compile", "object/-"),
+                ("alpha_test (test: A)", "-/test"),
+                ("small", "object/-"),
+                ("alpha_test (test: B)", "-/test"),
+                ("alpha_test (test listing)", "-/test listing"),
+            ])
+        );
+        assert_eq!(
+            named(&top_memory, "alpha_test (test: A)")["maxrss_bytes"],
+            2800
+        );
+        assert_eq!(
+            named(&top_memory, "alpha_test (test: A)")["category"],
+            "test_run"
+        );
+
+        // the row of an action is the one that a command with no test and no step has
+        for (topic, table) in [("longest", &longest), ("top_memory", &top_memory)] {
+            let alone = rows(&without, topic);
+            assert_eq!(
+                said(&alone),
+                pairs(&[("compile", "object/-"), ("small", "object/-")])
+            );
+            for action in ["compile", "small"] {
+                // but for its lane: the wait is in the first lane, and the actions after it
+                let mut beside = named(table, action);
+                let alone = named(&alone, action);
+                if topic == "longest" {
+                    let lane = |row: &Value| row["lane"].as_u64().unwrap();
+                    assert_eq!(lane(&beside), lane(&alone) + 1, "{action}");
+                    beside["lane"] = alone["lane"].clone();
+                }
+                assert_eq!(beside, alone, "{topic} {action}");
+                assert!(beside.get("what").is_none(), "{topic} {action}");
+            }
+        }
+        // the keys of the row of an action, and what they hold
+        assert_eq!(
+            without["longest"]["data"][0],
+            json!({
+                "target": "compile", "start_us": 1000, "duration_us": 150, "lane": 0,
+                "failed": false, "cache_hit": false, "category": "cxx_compile",
+                "type": "object", "bytes_in": null, "bytes_out": null,
+                "uploaded_bytes": null, "worker_bytes_in": null, "worker_bytes_out": null,
+            })
+        );
+        assert_eq!(
+            without["top_memory"]["data"][0],
+            json!({
+                "target": "compile", "maxrss_bytes": 11000, "type": "object",
+                "duration_us": 150, "exec_us": 140, "category": "cxx_compile",
+            })
+        );
+        // and those of the row of a test: `what` in the place of `type`
+        assert_eq!(
+            named(&longest, "alpha_test (test: A)"),
+            json!({
+                "target": "alpha_test (test: A)", "start_us": 1300, "duration_us": 200,
+                "lane": 1, "failed": false, "cache_hit": false, "category": "test_run",
+                "what": "test", "bytes_in": null, "bytes_out": null,
+                "uploaded_bytes": null, "worker_bytes_in": null, "worker_bytes_out": null,
+            })
+        );
+        assert_eq!(
+            named(&top_memory, "alpha_test (test listing)"),
+            json!({
+                "target": "alpha_test (test listing)", "maxrss_bytes": 500,
+                "what": "test listing", "duration_us": 20, "exec_us": null,
+                "category": "test_listing",
+            })
+        );
+        assert_eq!(
+            without["top_memory"]["coverage"],
+            json!([{"scope": "actions-with-maxrss", "numerator": 2, "denominator": 2}])
+        );
+        assert_eq!(without["top_memory"]["status"], "available");
+
+        assert_eq!(
+            without["longest"]["coverage"],
+            json!([{"scope": "actions-with-args", "numerator": 2, "denominator": 2}])
+        );
+
+        // How many of the tests have a figure is said beside how many of the actions do,
+        // and of each kind how many of the rows that were ranked the table has.
+        assert_eq!(
+            with["top_memory"]["coverage"],
+            json!([
+                {"scope": "actions-with-maxrss", "numerator": 2, "denominator": 2},
+                {"scope": "tests-with-maxrss", "numerator": 3, "denominator": 4},
+                {"scope": "actions-shown", "numerator": 2, "denominator": 2},
+                {"scope": "tests-shown", "numerator": 3, "denominator": 3},
+            ])
+        );
+        assert_eq!(
+            with["longest"]["coverage"],
+            json!([
+                {"scope": "actions-with-args", "numerator": 2, "denominator": 2},
+                {"scope": "actions-shown", "numerator": 2, "denominator": 2},
+                {"scope": "tests-shown", "numerator": 4, "denominator": 4},
+                {"scope": "steps-shown", "numerator": 1, "denominator": 1},
+            ])
+        );
+        assert_eq!(with["top_memory"]["status"], "partial");
+        // what is not ranked is said of the kind that it is, and what the figure of a test is
+        assert_eq!(
+            with["top_memory"]["limitations"],
+            json!([
+                "1 test(s) carry no positive peak-memory measurement; of the tests, the \
+                 ranking covers the measured ones only",
+                analyses::TEST_MEMORY_IS,
+            ])
+        );
+        assert_eq!(without["top_memory"]["limitations"], json!([]));
+    }
+
+    /// What the table of the most memory does not rank is said of the kind that it is.
+    /// The table of a command with tests ranks each kind by itself, so the sentence about
+    /// its actions is about its actions alone.
+    #[test]
+    fn what_is_not_ranked_is_said_of_its_kind() {
+        let unmeasured = |tests: bool| {
+            let mut rows = rows_of_a_test_command(tests);
+            let small = rows.iter_mut().find(|row| row["name"] == "small");
+            let args = small.expect("the row of the action").get_mut("args");
+            args.and_then(Value::as_object_mut)
+                .unwrap()
+                .remove("maxrss");
+            exported(&rows, &["top-memory"], None)["top_memory"]["limitations"].clone()
+        };
+        assert_eq!(
+            unmeasured(false),
+            json!([
+                "1 action(s) carry no positive peak-memory measurement; ranking covers \
+                    measured actions only"
+            ])
+        );
+        // a command of which no action has a figure: its table is of its tests
+        let mut none = rows_of_a_test_command(true);
+        for row in none.iter_mut().filter(|row| row["cat"] == "recipe") {
+            let args = row.get_mut("args").and_then(Value::as_object_mut);
+            args.unwrap().remove("maxrss");
+        }
+        let none = exported(&none, &["top-memory"], None);
+        assert_eq!(
+            none["top_memory"]["limitations"][0],
+            "2 action(s) carry no positive peak-memory measurement; the ranking is of the tests \
+             alone"
+        );
+        assert_eq!(
+            unmeasured(true),
+            json!([
+                "1 action(s) carry no positive peak-memory measurement; of the actions, the \
+                 ranking covers the measured ones only",
+                "1 test(s) carry no positive peak-memory measurement; of the tests, the \
+                 ranking covers the measured ones only",
+                analyses::TEST_MEMORY_IS,
+            ])
+        );
+    }
+
+    /// Each kind is ranked by itself, and `--topk` is how many rows of each kind the list
+    /// of what took longest has: the tests of a command, whose rows are as long as their
+    /// waits, leave its longest actions in the list. `coverage` says how many of each kind
+    /// the list has. Of an action and a test of one length, the action is first.
+    #[test]
+    fn the_list_of_what_took_longest_has_the_first_rows_of_each_kind() {
+        let named = |value: &Value| -> Vec<String> {
+            let rows = value["longest"]["data"].as_array().unwrap();
+            let name = |row: &Value| row["target"].as_str().unwrap().to_owned();
+            rows.iter().map(name).collect()
+        };
+        let rows = rows_of_a_test_command(true);
+        let one = exported_first(&rows, &["longest"], None, 1);
+        assert_eq!(
+            named(&one),
+            [
+                "waited for another command",
+                "alpha_test (test: A)",
+                "compile"
+            ]
+        );
+        assert_eq!(
+            one["longest"]["coverage"],
+            json!([
+                {"scope": "actions-with-args", "numerator": 2, "denominator": 2},
+                {"scope": "actions-shown", "numerator": 1, "denominator": 2},
+                {"scope": "tests-shown", "numerator": 1, "denominator": 4},
+                {"scope": "steps-shown", "numerator": 1, "denominator": 1},
+            ])
+        );
+        assert_eq!(one["longest"]["status"], "available");
+
+        // a command with actions alone: its list is cut as one list, as it was
+        let alone = exported_first(&rows_of_a_test_command(false), &["longest"], None, 1);
+        assert_eq!(named(&alone), ["compile"]);
+        assert_eq!(
+            alone["longest"]["coverage"],
+            json!([{"scope": "actions-with-args", "numerator": 2, "denominator": 2}])
+        );
+
+        // A build with more actions than the list has room for, whose command did
+        // something of its own that took less than the shortest action in the list: the
+        // list is what it is without that, rows and coverage, and so says nothing of kinds.
+        let step = rows.iter().find(|row| row["cat"] == "command");
+        let step = step.expect("the row of the command's own work");
+        let with_a_step = |took: i64, topk: usize| {
+            let mut step = step.clone();
+            // before the actions, so that it is in the way of none of them
+            (step["ts"], step["dur"]) = (json!(10), json!(took));
+            let mut rows = rows_of_a_test_command(false);
+            rows.insert(1, step);
+            exported_first(&rows, &["longest"], None, topk)
+        };
+        let compile = alone["longest"]["data"][0]["duration_us"].as_i64().unwrap();
+        assert_eq!(with_a_step(compile - 1, 1)["longest"], alone["longest"]);
+        // one that took as long as that action is in the list, after it
+        let as_long = with_a_step(compile, 1);
+        assert_eq!(named(&as_long), ["compile", "waited for another command"]);
+        assert_eq!(
+            as_long["longest"]["coverage"],
+            json!([
+                {"scope": "actions-with-args", "numerator": 2, "denominator": 2},
+                {"scope": "actions-shown", "numerator": 1, "denominator": 2},
+                {"scope": "steps-shown", "numerator": 1, "denominator": 1},
+            ])
+        );
+        // and where the list has room for every action, so is one that took a microsecond
+        let all = with_a_step(1, 2);
+        assert_eq!(named(&all).len(), 3);
+        assert_eq!(named(&all)[2], "waited for another command");
+        // Beside tests, a part that took less than the shortest action in the list is not
+        // in it either, and the coverage says that none of the one is.
+        let mut brief = rows_of_a_test_command(true);
+        let step = brief.iter_mut().find(|row| row["cat"] == "command");
+        step.expect("the row of the command's own work")["dur"] = json!(1);
+        let brief = exported_first(&brief, &["longest"], None, 1);
+        assert_eq!(named(&brief), ["alpha_test (test: A)", "compile"]);
+        assert_eq!(
+            brief["longest"]["coverage"][3],
+            json!({"scope": "steps-shown", "numerator": 0, "denominator": 1})
+        );
+        // the contract says so, and that `--topk` is not how many rows Top memory has
+        for contract in crate::with_each_line_end(include_str!("../docs/contract.md")) {
+            let contract = contract.split_whitespace().collect::<Vec<_>>().join(" ");
+            for said in [
+                "a part of the command's own work is in it only where it took at least as \
+                 long as the shortest action that is",
+                "Where a table has a row that is no action, `coverage` says how many rows of",
+                "`steps-shown`, which is 0 of some where every part of the command's own \
+                 work took less than the shortest action in the list",
+                "A table of actions alone is the table that it always was, one list cut at \
+                 N, with no such counts",
+                "in the window and in `--json=top-memory`, whatever `--topk` says",
+            ] {
+                assert!(contract.contains(said), "docs/contract.md: {said}");
+            }
+        }
+
+        // the compile and a test process of one length
+        let mut tied = rows_of_a_test_command(true);
+        let process = tied
+            .iter_mut()
+            .find(|row| row["name"] == "alpha_test (test: C)");
+        let process = process.expect("the row of the test process");
+        process["dur"] = json!(150);
+        let tied = exported(&tied, &["longest"], None);
+        assert_eq!(
+            named(&tied)[2..5],
+            ["alpha_test (test: B)", "compile", "alpha_test (test: C)"]
+        );
+    }
+
+    /// A command that ran tests and no action has the tables that rank its rows, and no
+    /// table of what is worked out from actions.
+    #[test]
+    fn a_command_that_ran_no_action_has_the_tables_of_its_tests_and_steps() {
+        let no_action = |row: &&Value| row["cat"] != "recipe";
+        let rows: Vec<Value> = rows_of_a_test_command(true);
+        let rows: Vec<Value> = rows.iter().filter(no_action).cloned().collect();
+        let value = exported(&rows, &["longest", "top-memory", "breakdown"], None);
+        let names = |topic: &str| -> Vec<String> {
+            let rows = value[topic]["data"].as_array().unwrap();
+            let name = |row: &Value| row["target"].as_str().unwrap().to_owned();
+            rows.iter().map(name).collect()
+        };
+        assert_eq!(
+            names("longest"),
+            [
+                "waited for another command",
+                "alpha_test (test: A)",
+                "alpha_test (test: B)",
+                "alpha_test (test: C)",
+                "alpha_test (test listing)",
+            ]
+        );
+        assert_eq!(
+            names("top_memory"),
+            [
+                "alpha_test (test: A)",
+                "alpha_test (test: B)",
+                "alpha_test (test listing)",
+            ]
+        );
+        // of the actions that there are none of, nothing is said
+        assert_eq!(
+            value["top_memory"]["coverage"],
+            json!([
+                {"scope": "tests-with-maxrss", "numerator": 3, "denominator": 4},
+                {"scope": "tests-shown", "numerator": 3, "denominator": 3},
+            ])
+        );
+        assert_eq!(value["breakdown"]["status"], "refused");
+
+        // where no row has a figure, the refusal is about the tests as about the actions
+        let mut unmeasured = rows_of_a_test_command(true);
+        for row in &mut unmeasured {
+            if let Some(args) = row["args"].as_object_mut() {
+                args.remove("maxrss");
+            }
+        }
+        let refused = exported(&unmeasured, &["top-memory"], None);
+        assert_eq!(refused["top_memory"]["status"], "refused");
+        assert!(has_lim(
+            &refused["top_memory"],
+            "No decoded action in the selected run, and no test of its command, carries a \
+             positive peak-memory measurement; absent data is not zero memory use."
+        ));
+
+        // a command with steps alone has the one table: no step has a peak memory
+        let steps_only: Vec<Value> = rows
+            .iter()
+            .filter(|row| row["cat"] != "test")
+            .cloned()
+            .collect();
+        let value = exported(&steps_only, &["longest", "top-memory"], None);
+        assert_eq!(value["longest"]["data"][0]["what"], "step");
+        assert_eq!(
+            value["longest"]["coverage"],
+            json!([{"scope": "steps-shown", "numerator": 1, "denominator": 1}])
+        );
+        assert_eq!(value["top_memory"]["status"], "refused");
+        let why = value["top_memory"]["limitations"][0].as_str().unwrap();
+        assert!(why.starts_with("Not applicable: this command recorded no completed actions."));
+
+        // and a command with no row at all has neither, as it had
+        let bare: Vec<Value> = rows
+            .iter()
+            .filter(|row| row["ph"] == "M")
+            .cloned()
+            .collect();
+        let value = exported(&bare, &["longest", "top-memory"], None);
+        for topic in ["longest", "top_memory"] {
+            assert_eq!(value[topic]["status"], "refused", "{topic}");
+            let why = value[topic]["limitations"][0].as_str().unwrap();
+            assert!(why.starts_with("Not applicable: this command recorded no completed actions."));
+        }
+    }
+
+    /// The detail of a test of a command, and of one of its own steps, is found by its name
+    /// as the detail of an action is, and says what it is the detail of.
+    #[test]
+    fn the_detail_of_a_test_or_a_step_is_found_by_its_name() {
+        let rows = rows_of_a_test_command(true);
+        let detail = |action: &str| {
+            exported(&rows, &["action-detail"], Some(action))["action_detail"].clone()
+        };
+        for (name, what) in [
+            ("alpha_test (test: A)", Some("test")),
+            ("alpha_test (test listing)", Some("test listing")),
+            ("waited for another command", Some("step")),
+            ("compile", None),
+        ] {
+            let found = detail(name);
+            assert_ne!(found["status"], "refused", "{name}: {found}");
+            assert_eq!(found["data"]["target"], name);
+            assert_eq!(found["data"]["what"].as_str(), what, "{name}");
+        }
+        assert_eq!(detail("alpha_test (test: A)")["data"]["duration_us"], 200);
+        // A part of the command's own work has no states, by what it is: its detail is
+        // whole, and says nothing of a record that lacks them or of an older record.
+        let step = detail("waited for another command");
+        assert_eq!(step["status"], "available");
+        assert_eq!(step["limitations"], json!([OWN_WORK_HAS_NO_STATES]));
+        let activity = &step["data"]["activity"];
+        assert_eq!(activity["evidence"], "none by design");
+        assert_eq!(activity["complete_observation_list"], true);
+        assert_eq!(activity["diagnosis"], OWN_WORK_HAS_NO_STATES);
+        assert_eq!(activity["spans"], json!([]));
+        assert_eq!(step["data"]["stage_lines"], Value::Null);
+        let said = step["data"]["rows"].as_array().unwrap();
+        let keys: Vec<&str> = said
+            .iter()
+            .map(|row| row["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["Category", "Started", "Wall time"]);
+        assert_eq!(said[0]["value"], "the command's own work, not an action");
+        assert_eq!(said[1]["value"], "at the start of the command");
+        // the record of an action or of a test that has no states does lack them
+        for with_states in ["compile", "alpha_test (test: A)"] {
+            let found = detail(with_states);
+            assert_eq!(found["status"], "partial", "{with_states}");
+            assert!(
+                has_lim(&found, "activity intervals not recorded"),
+                "{with_states}"
+            );
+            assert!(!has_lim(&found, "the command's own work"), "{with_states}");
+        }
+        // by its number too, which is its place among all the rows
+        let place = detail("alpha_test (test: B)")["data"]["action_index"]
+            .as_u64()
+            .unwrap();
+        let again = detail(&format!("action:{place}"));
+        assert_eq!(again["data"]["target"], "alpha_test (test: B)");
+        assert_eq!(again["data"]["what"], "test");
+        // a name that no row has is not found, and neither is a number that no row has
+        for missing in ["alpha_test (test: Z)", "action:99"] {
+            assert_eq!(detail(missing)["status"], "refused", "{missing}");
+        }
+        // a name can be that of a test or of a part of the command's own work
+        assert_eq!(
+            detail("alpha_test (test: Z)")["limitations"][0],
+            "No action, test or part of the command's own work has the exact name \
+             `alpha_test (test: Z)` in the selected run"
+        );
+        // what a number can name is said as it is: a test and a step have one too
+        assert_eq!(
+            detail("action:99")["limitations"][0],
+            "--action=action:N must name a row of the selected run: an action, a test or a part \
+             of the command's own work"
+        );
+
+        // a command that ran no action finds its tests all the same
+        let no_action: Vec<Value> = rows
+            .iter()
+            .filter(|row| row["cat"] != "recipe")
+            .cloned()
+            .collect();
+        let found = exported(&no_action, &["action-detail"], Some("alpha_test (test: A)"));
+        assert_eq!(found["action_detail"]["data"]["what"], "test");
     }
 
     #[test]
@@ -2354,7 +2996,7 @@ mod tests {
         assert_eq!(value["top_memory"]["status"], "partial");
         assert!(has_lim(
             &value["top_memory"],
-            "ranking covers measured actions only"
+            "carry no positive peak-memory measurement; ranking covers measured actions only"
         ));
         assert!(value["critical_path"]["data"].get("t1_us").is_none());
         assert!(value["critical_path"]["data"]["summed_node_duration_us"].is_i64());
@@ -2635,6 +3277,7 @@ mod tests {
             lifecycle: vec![crate::command_profile::ObservedInterval {
                 kind: "command".to_owned(),
                 label: None,
+                path: None,
                 start_offset_us: 0,
                 duration_us: 0,
                 cancelled: false,
@@ -3109,11 +3752,12 @@ mod tests {
             ]
             .map(|(category, name)| (category.to_owned(), name.to_owned())),
         );
-        let rows: Vec<Value> = actions
+        let mut rows: Vec<Value> = actions
             .iter()
             .enumerate()
             .map(|(nth, (category, name))| {
-                let mut args = json!({"run": "r", "kind": "local"});
+                // each has a peak memory, so that each is a row of the table of the most memory
+                let mut args = json!({"run": "r", "kind": "local", "maxrss": 1_000 + nth});
                 if !category.is_empty() {
                     args["src"] = json!(category);
                 }
@@ -3123,6 +3767,24 @@ mod tests {
                 })
             })
             .collect();
+        // A test and a part of the command's own work are no actions and are of no kind,
+        // whatever their rows say: the tables that have them beside the actions say what
+        // they are.
+        let others = [
+            (
+                "test",
+                "a_library_compile_link_script (test: 2 cases)",
+                json!({"run": "r", "src": "test_run", "maxrss": 500, "test": {"what": "run"}}),
+            ),
+            (
+                "command",
+                "install: send libx.so",
+                json!({"run": "r", "src": "cxx_link", "step": {"what": "InstallEventInfo"}}),
+            ),
+        ];
+        rows.extend(others.iter().map(|(cat, name, args)| {
+            json!({"ph": "X", "cat": cat, "name": name, "ts": 9_000, "dur": 10, "args": args})
+        }));
         let (path, _scratch) = crate::scratch_path("kinds-trace.json");
         let body: Vec<String> = rows.iter().map(Value::to_string).collect();
         std::fs::write(&path, format!("[\n{}\n]\n", body.join(",\n"))).unwrap();
@@ -3134,19 +3796,22 @@ mod tests {
                 action,
                 ..Default::default()
             };
-            export(
-                &tr,
-                &f,
-                None,
-                None,
-                &[topic.to_owned()],
-                actions.len(),
-                &args,
-            )
+            export(&tr, &f, None, None, &[topic.to_owned()], rows.len(), &args)
         };
         let longest = asked("longest", None);
         let longest = longest["longest"]["data"].as_array().unwrap();
-        assert_eq!(longest.len(), actions.len());
+        assert_eq!(longest.len(), rows.len());
+        // the two tables that rank the rows of a command: their Type column
+        let most_memory = analyses::top_memory(&f, usize::MAX);
+        let type_in_top_memory = |name: &str| {
+            let row = most_memory.iter().find(|row| row.target == name);
+            row.map(|row| row.cells()[2].clone())
+        };
+        assert_eq!(analyses::TOP_MEMORY_COLUMNS[2].0, "type");
+        let type_in_what_took_longest = |name: &str| {
+            let row = rows.iter().find(|row| row["name"] == name).unwrap();
+            analyses::type_in_a_table(row)
+        };
 
         let mut of_kind = std::collections::BTreeMap::new();
         for (category, name) in &actions {
@@ -3160,6 +3825,17 @@ mod tests {
             assert_eq!(x.ty[at], kind, "{name} in the tables");
             let row = longest.iter().find(|row| row["target"] == **name).unwrap();
             assert_eq!(row["type"], kind, "{name} in --json");
+            assert!(row.get("what").is_none(), "{name} in --json");
+            assert_eq!(
+                type_in_top_memory(name).as_deref(),
+                Some(kind),
+                "{name} in the table of the most memory"
+            );
+            assert_eq!(
+                type_in_what_took_longest(name),
+                kind,
+                "{name} in the list of what took longest"
+            );
             let detail = asked("action-detail", Some(name.as_str()));
             let said = detail["action_detail"]["data"]["rows"]
                 .as_array()
@@ -3184,6 +3860,26 @@ mod tests {
                 "the prompt of {name}: {prompt}"
             );
         }
+        // A test and a part of the command's own work: the class of its bar, what the two
+        // tables call it, and what `--json` says of it, which is no `type`.
+        let class = |name: &str| {
+            let at = (0..tr.acts.len()).find(|&at| tr.names[tr.acts[at].name as usize] == name);
+            crate::types::CLASS_NAMES[usize::from(tr.acts[at.unwrap()].color)]
+        };
+        for (name, of_class, in_a_table, in_json, in_top_memory) in [
+            (others[0].1, "test", "test", "test", Some("test")),
+            // it has no peak memory, so it is no row of that table
+            (others[1].1, "command", "command", "step", None),
+        ] {
+            assert_eq!(class(name), of_class, "the bar of {name}");
+            assert_eq!(type_in_what_took_longest(name), in_a_table, "{name}");
+            assert_eq!(type_in_top_memory(name).as_deref(), in_top_memory, "{name}");
+            let row = longest.iter().find(|row| row["target"] == name).unwrap();
+            assert_eq!(row["what"], in_json, "{name} in --json");
+            assert!(row.get("type").is_none(), "{name} in --json");
+        }
+        assert_eq!(most_memory.len(), actions.len() + 1);
+
         // the breakdown by type counts the actions of each kind, and knows no other kind
         let breakdown = asked("breakdown", None);
         let breakdown = breakdown["breakdown"]["data"].as_array().unwrap();

@@ -138,6 +138,8 @@ pub const CLASS_COLORS: [[u8; 3]; CLASS_N] = [
     [0xb8, 0xb2, 0xaa],
     [0x8a, 0xd0, 0xe6],
     [0x8f, 0x6b, 0xd1],
+    // darker than every other class, and no stage's colour
+    [0x39, 0x42, 0x4f],
 ];
 
 // ------------------------------------------------------------- settings
@@ -201,6 +203,7 @@ mod hue {
     pub(super) const VERMILLION: [u8; 3] = [0xd5, 0x5e, 0x00];
     pub(super) const REDDISH_PURPLE: [u8; 3] = [0xcc, 0x79, 0xa7];
     pub(super) const BROWN: [u8; 3] = [0x8c, 0x4a, 0x00];
+    pub(super) const BLACK: [u8; 3] = [0x00, 0x00, 0x00];
     pub(super) const DARK_GREY: [u8; 3] = [0x48, 0x48, 0x48];
     pub(super) const GREY: [u8; 3] = [0x70, 0x70, 0x70];
     pub(super) const LIGHT_GREY: [u8; 3] = [0xc0, 0xc0, 0xc0];
@@ -217,6 +220,8 @@ const COLOR_VISION_DEFICIENCY_CLASS: &[(&str, [u8; 3])] = &[
     ("other", hue::LIGHT_GREY),
     ("cache", hue::SKY_BLUE),
     ("test", hue::DARK_GREY),
+    // the one of the set that nothing else has: no class, no stage and no failure
+    ("command", hue::BLACK),
 ];
 
 /// The `color-vision-deficiency` scheme's colour for each stage, by its [`STAGE_ORDER`] key.
@@ -232,6 +237,8 @@ const COLOR_VISION_DEFICIENCY_STAGE: &[(&str, [u8; 3])] = &[
     ("upload_us", hue::REDDISH_PURPLE),
     ("exec_slot_wait_us", hue::DARK_GREY),
     ("queue_us", hue::LIGHT_GREY),
+    // a command waits in the remote queue or for a local slot: one grey for a queue
+    ("local_queue_us", hue::LIGHT_GREY),
     ("materialize_us", hue::SKY_BLUE),
     ("hashing_us", hue::ORANGE),
     ("prepare_us", hue::ORANGE),
@@ -1231,13 +1238,12 @@ mod tests {
                 "no built-in class colour is a stage's too"
             );
         }
+        // In the scheme a class's colour is also a stage's, or execution's, but for the class
+        // of the command's own work, whose black no stage has.
         let scheme = Palette::color_vision_deficiency();
         for (i, class) in CLASS_NAMES.into_iter().enumerate() {
-            assert_eq!(
-                class_among_stages(&scheme, i),
-                None,
-                "{class}'s colour in the scheme is also a stage's, or execution's"
-            );
+            let own = (class == "command").then_some(hue::BLACK);
+            assert_eq!(class_among_stages(&scheme, i), own, "{class}");
         }
         // the rule goes by the colours, not by the scheme's name
         let mut custom = Palette::builtin();
@@ -1284,9 +1290,15 @@ mod tests {
             "black on this blue is {:.1} to 1",
             contrast(egui::Color32::BLACK, colour(hue::BLUE))
         );
-        // Every built-in class keeps the black it had.
-        for bg in Palette::builtin().class.into_iter().map(colour) {
-            assert_eq!(black_or_white_on(bg), egui::Color32::BLACK);
+        // Every built-in class keeps the black it had. The class of the command's own work
+        // is darker than them all, and has white.
+        for (class, bg) in CLASS_NAMES.into_iter().zip(Palette::builtin().class) {
+            let words = if class == "command" {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::BLACK
+            };
+            assert_eq!(black_or_white_on(colour(bg)), words, "{class}");
         }
         assert_eq!(
             readable_on(
@@ -1565,6 +1577,36 @@ mod tests {
         least
     }
 
+    /// The bars of what a command itself did are not to be taken for actions: the colour of
+    /// their class is easy to tell from that of every other class, and from the colour of
+    /// a failure, with each kind of colour vision and in both palettes.
+    #[test]
+    fn the_class_of_the_commands_own_work_is_easy_to_tell_from_every_other() {
+        let command = CLASS_NAMES.iter().position(|n| *n == "command").unwrap();
+        for (palette, named) in [
+            (Palette::builtin(), "built-in"),
+            (
+                Palette::color_vision_deficiency(),
+                "color-vision-deficiency",
+            ),
+        ] {
+            let own = ("command", palette.class[command]);
+            let others = CLASS_NAMES.into_iter().zip(palette.class);
+            let others = others.filter(|(class, _)| *class != "command");
+            for other in others.chain([("failure", palette.ui[UI_FAILURE])]) {
+                let (apart, which) = least_apart(&[own, other]);
+                assert!(apart >= 25.0, "{named}: {which} are only {apart:.1} apart");
+            }
+        }
+        // where the rest of the built-in palette is: its closest two classes
+        let classes: Vec<_> = CLASS_NAMES
+            .into_iter()
+            .zip(Palette::builtin().class)
+            .collect();
+        let (closest, which) = least_apart(&classes[..command]);
+        assert!(closest < 10.0, "{which} are {closest:.1} apart");
+    }
+
     #[test]
     fn the_color_vision_deficiency_scheme_keeps_its_colours_apart_for_each_kind_of_colour_vision() {
         let scheme = Palette::color_vision_deficiency();
@@ -1715,6 +1757,7 @@ mod tests {
             local_cache_check_us = "112233"
             memory_hold_us = "112233"
             discarded_run_us = "112233"
+            local_queue_us = "112233"
             [colors.ui]
             focus = "#ffffff"
             "##,
@@ -1735,6 +1778,7 @@ mod tests {
             "local_cache_check_us",
             "memory_hold_us",
             "discarded_run_us",
+            "local_queue_us",
         ] {
             let stage = STAGE_ORDER.iter().position(|name| *name == key).unwrap();
             assert_eq!(s.palette.stage[stage], Some([0x11, 0x22, 0x33]));

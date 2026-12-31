@@ -353,8 +353,8 @@ A menu is a part like any other. Press it, then press what it holds:
 ```
 $ retrace ctl click @2
 pressed button “Analysis”
-$ retrace ctl click "Longest actions"
-pressed button “Longest actions”
+$ retrace ctl click "What took longest"
+pressed button “What took longest”
 ```
 
 The answer to a press comes a few frames after it, with what it led to at
@@ -465,8 +465,8 @@ not done: slider “Step” takes 1 to 9: 40 is outside that
 `retrace ctl select NAME`
 
 Selects an action by its name, or by a part of its name that no other action
-has, and brings its bar into view. A test of a `buck2 test` command, and a step
-of the command itself, is selected by its name as an action is. The window
+has, and brings its bar into view. A test of a `buck2 test` command, and a part
+of the command's own work, is selected by its name as an action is. The window
 opens the action's details, as it does
 for a click on the bar. `shift+escape` closes them again, and the action stays
 selected.
@@ -476,17 +476,25 @@ $ retrace ctl select "symlink tree"
 selected root//cli:buck2 (symlink tree), which starts at 5.800 s and takes 0.050 s
 ```
 
-A name is taken whole before it is taken as a part of one, and as a part of
-one whatever its case. If actions of different names have the text, none is
+The time is the ruler's, which `show` takes. In a build whose ruler does not
+start with the command, such as one with a bar that starts before its command
+does, the answer says so and adds when the bar started, in the words of the
+note at the pointer: `which starts at 0.000 s on the ruler and takes 7.000 s;
+it started 5.0 s before the command`.
+
+A name is taken whole before it is taken as a part of one, and as a part of one
+whatever its case. If actions of different names have the text, none is
 selected: `3 actions have “link” in their names, among them`, then up to five
 of the names. If several actions have the very same name, the one that took
 longest is selected, and the answer ends `: the longest of the 4 actions of
 that name`. If none has it: `no action has “link” in its name`. For a command
 that ran tests, these answers say `actions and tests` and `action or test`: `no
-action or test has “link” in its name`. For one with steps of its own on the
-timeline they say `actions and steps` and `action or step`, and with both
-`actions, tests and steps` and `action, test or step`. In a window with no
-build: `no command is open: open one first`.
+action or test has “link” in its name`. For one whose own work has bars on the
+timeline, such as a wait for another command, they say `actions and parts of
+the command's own work` and `action or part of the command's own work`, and
+with both `actions, tests and parts of the command's own work` and `action,
+test or part of the command's own work`. In a window with no build: `no command
+is open: open one first`.
 
 ### show
 

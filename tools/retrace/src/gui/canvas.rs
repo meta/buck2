@@ -18,6 +18,8 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::time::Duration;
+use std::time::Instant;
 
 use super::Ready;
 use super::colors;
@@ -68,13 +70,6 @@ fn held_fill() -> egui::Color32 {
     config::stage_color(detail::STAGE_MEMORY_HOLD_IDX)
 }
 
-/// What the stretches of a bar mean, for the pointer over a bar.
-const BAR_STRETCHES: &str = "Solid: the log says what the command was doing. Hatched, in a \
-     colour of its own: buck2 held the command back because memory was short. Hatched, in a \
-     paler tint of the bar's colour: a run that buck2 stopped and discarded. Hatched, in the \
-     bar's colour: work that was cancelled. Blank: the log does not say what the command was \
-     doing. The detail has how long each took.";
-
 /// Wall belonging to actions that carry no stage counters. Darker than
 /// [`stage_tail`] and always hatched, because it is the one span on a
 /// bar that reports an absence rather than a measurement.
@@ -108,6 +103,14 @@ impl WantLight {
     /// Notes that `stretch` of row `row` is painted in a colour that wants the light ink.
     fn painted(&mut self, row: usize, stretch: egui::Rangef) {
         self.0.entry(row).or_default().push(stretch);
+    }
+
+    /// Notes what `stretch` of row `row` ends up as, where several colours are painted over
+    /// each other there: a name over it is in the ink that is read more easily on `colour`.
+    fn painted_in(&mut self, row: usize, stretch: egui::Rangef, colour: egui::Color32) {
+        if !config::is_light(colour) {
+            self.painted(row, stretch);
+        }
     }
 
     /// The runs of a name that lies across `words` of row `row`, each with whether it is to
@@ -177,10 +180,259 @@ fn make_activity_room(
     }
 }
 
+/// How long a frame goes on reading the stretches of the bars in view, once it has read
+/// those of one: what [`Ready::activity_read_limit`] is when a window opens.
+pub const READING_IN_A_FRAME: Duration = Duration::from_millis(2);
+
+/// What a frame has read so far of the stretches of the bars in view, and how long that
+/// took. A frame reads those of some bars and leaves the rest to the frames after it, so
+/// that a view of very many bars is drawn at once and filled in over the next frames.
+#[derive(Default)]
+struct ReadThisFrame {
+    bars: usize,
+    took: Duration,
+}
+
+impl ReadThisFrame {
+    /// A frame reads the stretches of so many bars at most.
+    const BARS: usize = 80;
+
+    /// Whether the frame reads the stretches of one more bar, where it may go on reading
+    /// for `limit`. Those of the first are read whatever the time: so every frame fills
+    /// in some of the view, however long its bars take to paint, and after as many frames
+    /// as there are bars at most the window has nothing left to read and comes to rest.
+    fn another(&self, limit: Duration) -> bool {
+        self.bars == 0 || (self.bars < Self::BARS && self.took < limit)
+    }
+
+    /// The stretches of a bar, as `read` reads them. Only the time that `read` takes is
+    /// counted: what the frame does between one bar and the next, which is to paint
+    /// them, is no part of it.
+    fn read<T>(&mut self, read: impl FnOnce() -> T) -> T {
+        let since = Instant::now();
+        let stretches = read();
+        self.took += since.elapsed();
+        self.bars += 1;
+        stretches
+    }
+}
+
 fn interval_pixels(start: f64, end: f64, left: f64, upp: f64, width: f32) -> Option<(f32, f32)> {
     let x0 = ((start - left) / upp).clamp(-4.0, f64::from(width) + 4.0);
     let x1 = ((end - left) / upp).clamp(-4.0, f64::from(width) + 4.0);
     (x1 > x0).then_some((x0 as f32, x1 as f32))
+}
+
+/// The kinds of stretch that share a column of pixels by what each has of it, in the order
+/// in which they are painted. No two of them have the same time of a bar. A state that was
+/// cancelled is not among them: it is hatching over what else the bar has there.
+const SHARING: [Stretch; 4] = [
+    Stretch::Worked,
+    Stretch::Waited,
+    Stretch::Discarded,
+    Stretch::Held,
+];
+
+/// A stretch of so many pixels or fewer is painted by what it has of each column of pixels
+/// that it is in, and a longer one as a rect. The library that draws the window draws a
+/// rect of two pixels or less as a line, down the middle of a pixel or between two, and so
+/// not where the rect is: it is only given a rect that is wider than that or that lies on
+/// whole pixels. A longer stretch is such a rect with a column taken from either end.
+const BY_SHARES_UP_TO: f32 = 3.0;
+
+/// Whether a kind that is given `opacity` in a column of pixels that is painted by shares is
+/// the one that is hatched there, if it is a kind that is hatched. It is the kind that is
+/// given first, where it has more of the column than what no stretch has of it: only that
+/// kind is more than half opaque. So a column is hatched for what has the most of it, and
+/// a log that leaves a few microseconds between its stretches is hatched as one that
+/// leaves none.
+fn is_hatched_at(opacity: f32) -> bool {
+    opacity > 0.5
+}
+
+/// Gives `paint` what to draw of the stretches of a bar, with where each thing starts and
+/// ends as `place` says, in pixels of the screen from its left edge: a column of pixels
+/// here is one of the screen. `stretches` is in the order in which the kinds are painted,
+/// those of one kind in the order of time, and `bar` is where the bar itself starts and
+/// ends, in those pixels.
+///
+/// A column of pixels shows one colour, so stretches that are many to a pixel cannot lie
+/// side by side in it, and one painted over another hides it. Such a column is painted by
+/// shares, and so is any column in which a short stretch lies or two stretches meet. Each
+/// kind that is in it is given once, over the whole column, with how opaque to paint it:
+/// so opaque that it is left its share of the column once the kinds after it are painted
+/// over it. The kind that has most of the column is given first, and is the one that is
+/// hatched ([`is_hatched_at`]): what is painted over it leaves of its hatching what it
+/// leaves of the kind. What no stretch has of the column is left to the ground of the
+/// bar. So a bar zoomed out says what it says zoomed in, however many of its stretches
+/// are in a pixel, and no more is painted than a few rects to the column: the bar of a
+/// command that was killed and run again very many times has thousands of stretches in a
+/// pixel.
+///
+/// A stretch of more than [`BY_SHARES_UP_TO`] pixels is given as it is, with no such
+/// figure, less the columns that it shares at its ends: one that ends next to time that no
+/// stretch has keeps its end. A state that was cancelled has no share of a column: its
+/// stretches of less than a pixel in one column are given as one, where the first of them
+/// starts. Its hatching is over the work and the waits that it lies in, so what it has of
+/// a column that is painted by shares is given once more after that column; not where a
+/// discarded run or a hold has a share of the column, which are painted over it.
+///
+/// The rect of the bar is drawn from the whole pixel nearest to its start to the one
+/// nearest to its end, and its stretches are painted on those pixels and on no other. Of
+/// a column that the bar has only a part of, at one of its ends, a kind has what it has
+/// of that part. So the ends of a bar are as sharp as its rect, and two bars that follow
+/// each other on a row meet with no pixel that both are painted on.
+///
+/// The last thing given is where what is painted starts before any column is taken from
+/// it: the lines of hatching over a stretch are counted from there, and so are where they
+/// are whether or not the stretch shares the column that it starts in.
+fn each_stretch_to_paint(
+    stretches: &[(i64, i64, Stretch)],
+    bar: (f32, f32),
+    place: impl Fn(i64, i64) -> Option<(f32, f32)>,
+    mut paint: impl FnMut(f32, f32, Stretch, Option<f32>, f32),
+) {
+    let sharing = |stretch: Stretch| SHARING.iter().position(|kind| *kind == stretch);
+    // What the stretches have of the columns that they do not have all of: the column,
+    // the kind, how much of the column, and whether the stretch is a short one. Most bars
+    // have a few stretches, and each has a part of two columns or of a few.
+    let mut parts: Vec<(i32, usize, f32, bool)> = Vec::with_capacity(32);
+    for &(start, end, stretch) in stretches {
+        let (Some(kind), Some((x0, x1))) = (sharing(stretch), place(start, end)) else {
+            continue;
+        };
+        let short = x1 - x0 <= BY_SHARES_UP_TO;
+        let (first, last) = (x0.floor() as i32, x1.floor() as i32);
+        let mut has = |column: i32, share: f32| {
+            if share > 0.0 {
+                parts.push((column, kind, share, short));
+            }
+        };
+        if short {
+            // what it has of each column that it is in
+            for column in first..=last {
+                let (from, to) = (column as f32, (column + 1) as f32);
+                has(column, x1.min(to) - x0.max(from));
+            }
+        } else {
+            // what it has of the two columns that it ends in
+            has(first, x0.ceil() - x0);
+            has(last, x1 - x1.floor());
+        }
+    }
+    // The columns that are painted by shares, from left to right, each with what the
+    // kinds have of it: one that a short stretch is in, or in which two stretches meet.
+    // Any other is the end of one longer stretch, and is painted with that as a rect is.
+    parts.sort_by_key(|part| part.0);
+    let mut columns: Vec<(i32, [f32; SHARING.len()])> = Vec::new();
+    for of_column in parts.chunk_by(|a, b| a.0 == b.0) {
+        if of_column.len() > 1 || of_column[0].3 {
+            let mut shares = [0.0; SHARING.len()];
+            for part in of_column {
+                shares[part.1] += part.2;
+            }
+            columns.push((of_column[0].0, shares));
+        }
+    }
+    // whether the column that `x` is in is shared, where `x` is not at its edge
+    let in_shared = |x: f32| {
+        let column = x.floor() as i32;
+        x != x.floor()
+            && columns
+                .binary_search_by_key(&column, |shared| shared.0)
+                .is_ok()
+    };
+
+    // the hatching of the cancelled states as it is given: where each starts and ends
+    let mut cancelled: Vec<(f32, f32)> = Vec::new();
+    // the cancelled states of less than a pixel that are being joined: their column,
+    // where the first starts, and how wide they are together
+    let mut joined: Option<(f32, f32, f32)> = None;
+    let placed = stretches
+        .iter()
+        .filter_map(|&(start, end, stretch)| Some((place(start, end)?, stretch)));
+    // after the last stretch, what is still being joined is given
+    for stretch in placed.map(Some).chain([None]) {
+        if let Some(((x0, x1), Stretch::Lost)) = stretch
+            && let Some((column, _, width)) = &mut joined
+            && x1 - x0 < 1.0
+            && *column == x0.floor()
+        {
+            *width += x1 - x0;
+            continue;
+        }
+        if let Some((_, from, width)) = joined.take() {
+            cancelled.push((from, from + width));
+            paint(from, from + width, Stretch::Lost, None, from);
+        }
+        let Some(((x0, x1), stretch)) = stretch else {
+            break;
+        };
+        match stretch {
+            Stretch::Lost if x1 - x0 < 1.0 => joined = Some((x0.floor(), x0, x1 - x0)),
+            Stretch::Lost => {
+                cancelled.push((x0, x1));
+                paint(x0, x1, stretch, None, x0);
+            }
+            // its columns have it
+            _ if x1 - x0 <= BY_SHARES_UP_TO => {}
+            _ => {
+                let from = if in_shared(x0) { x0.ceil() } else { x0 };
+                let to = if in_shared(x1) { x1.floor() } else { x1 };
+                if from < to {
+                    paint(from, to, stretch, None, x0);
+                }
+            }
+        }
+    }
+
+    cancelled.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // the first of the cancelled states that does not end before the column
+    let mut first_cancelled = 0;
+    // the columns of pixels that the rect of the bar is drawn on
+    let on = bar.0.round() as i32..bar.1.round() as i32;
+    for (column, shares) in columns.iter().filter(|shared| on.contains(&shared.0)) {
+        let x = *column as f32;
+        // what the bar has of the column: all of it, but at an end of the bar, where it
+        // is half or more
+        let of_bar = (bar.1.min(x + 1.0) - bar.0.max(x)).clamp(0.5, 1.0);
+        let shares = shares.map(|share| (share / of_bar).min(1.0));
+        // the kinds that are in the column, the one that has most of it first
+        let mut kinds: [(Stretch, f32); SHARING.len()] =
+            std::array::from_fn(|kind| (SHARING[kind], shares[kind]));
+        kinds.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // what the kinds that are painted after one have of the column
+        let mut after: f32 = shares.iter().sum();
+        let in_column = kinds.into_iter().filter(|(_, share)| *share > 0.0);
+        for (nth, (kind, share)) in in_column.enumerate() {
+            after -= share;
+            let opacity = share / (1.0 - after).max(share);
+            // a colour is opaque from 254.5 of 255 on
+            let opacity = if opacity > 0.998 { 1.0 } else { opacity };
+            // no kind but the first is more than half opaque, to the last bit
+            let opacity = if nth == 0 { opacity } else { opacity.min(0.5) };
+            paint(x, x + 1.0, kind, Some(opacity), x);
+        }
+        // What a cancelled state has of the column, over the work and the waits that were
+        // just painted: a discarded run or a hold of the column is over the state instead.
+        let covers = |kind: &Stretch| matches!(kind, Stretch::Discarded | Stretch::Held);
+        let covered = SHARING
+            .iter()
+            .zip(shares)
+            .any(|(kind, share)| covers(kind) && share > 0.0);
+        while cancelled
+            .get(first_cancelled)
+            .is_some_and(|state| state.1 <= x)
+        {
+            first_cancelled += 1;
+        }
+        let in_reach = cancelled[first_cancelled..]
+            .iter()
+            .take_while(|state| state.0 < x + 1.0);
+        for &(from, to) in in_reach.filter(|state| !covered && state.1 > x) {
+            paint(from.max(x), to.min(x + 1.0), Stretch::Lost, None, from);
+        }
+    }
 }
 
 /// Width of the lane-number gutter to the left of the plot.
@@ -240,17 +492,20 @@ pub fn stages_from_record(v: &serde_json::Value) -> Option<[i64; detail::STAGE_N
 }
 
 /// What the strip of the actions in flight says of them: `in_flight` is how many were in
-/// each of its buckets, `peak` the most at one time in view, and `overall` the fullest
-/// bucket of the whole command as the strip is scaled to it. A command that ran no action
-/// has neither figure.
-fn in_flight_said(in_flight: &[u32], peak: u32, overall: u32) -> String {
+/// each of its buckets, `peak` the fullest of those in view, and `at_once` the most
+/// actions that were there at one time in the whole command, which the summary line says
+/// too. A bucket counts every action that is there at any time of it, so `peak` is the
+/// most that can have been in flight at one time in view, and not a count of those that
+/// were: it is said as a limit, and as no more than were there at one time at all. A
+/// command that ran no action has neither figure.
+fn in_flight_said(in_flight: &[u32], peak: u32, at_once: u32) -> String {
     if in_flight.iter().all(|&n| n == 0) {
         return "no action ran".to_owned();
     }
     format!(
-        "exact peak {} here, {} max bucket occupancy overall",
-        humanize::count(peak as u64),
-        humanize::count(overall as u64)
+        "up to {} here; {} at most at one time in the whole command",
+        humanize::count(peak.min(at_once) as u64),
+        humanize::count(at_once as u64)
     )
 }
 
@@ -276,12 +531,25 @@ pub fn actions_window(tr: &Trace) -> (i64, i64) {
     from.zip(to).unwrap_or((0, tr.span))
 }
 
-/// Which of the `n` buckets of [`build_concurrency`] the time `t` is in, where the buckets
-/// are spread over `window`.
-fn concurrency_bucket(t: f64, window: (i64, i64), n: usize) -> Option<usize> {
+/// The most actions in flight at a time of the column of the strip that starts at `t` and
+/// is `length` long: the largest of the buckets of [`build_concurrency`] that the column
+/// covers, where the buckets `in_flight` are spread over `window`. `None` for a column
+/// that no bucket is at a time of.
+///
+/// A column that took the bucket at its start alone would leave out the buckets after it,
+/// and the peak that the strip says would move with the place of the columns.
+fn in_flight_in_column(in_flight: &[u32], window: (i64, i64), t: f64, length: f64) -> Option<u32> {
+    let n = in_flight.len();
     let span = (window.1 - window.0).max(1) as f64;
-    let b = (((t - window.0 as f64) / span) * n as f64) as isize;
-    (0..n as isize).contains(&b).then_some(b as usize)
+    let place = |t: f64| ((t - window.0 as f64) / span) * n as f64;
+    // the bucket that the column starts in, and the last that it reaches into
+    let (first, end) = (place(t).floor(), place(t + length.max(0.0)).ceil() - 1.0);
+    let last = end.max(first);
+    if last < 0.0 || first >= n as f64 {
+        return None;
+    }
+    let (first, last) = (first.max(0.0) as usize, (last as usize).min(n - 1));
+    in_flight[first..=last].iter().copied().max()
 }
 
 /// Concurrency profile: how many actions are in flight over time, at a
@@ -963,14 +1231,14 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     egui::pos2(rect.right(), top + conc_h),
                 );
                 painter.rect_filled(strip, 0.0, colors::INSET);
-                let n = app.conc.len();
                 let step_px = 2.0f32;
                 let cols = (width / step_px).ceil() as usize;
                 let mut peak = 0u32;
+                let column = app.upp * f64::from(step_px);
                 for c in 0..cols {
                     let t = app.t_left + app.upp * (c as f32 * step_px) as f64;
-                    let v = match concurrency_bucket(t, app.conc_window, n) {
-                        Some(b) => app.conc[b],
+                    let v = match in_flight_in_column(&app.conc, app.conc_window, t, column) {
+                        Some(most) => most,
                         // none is in flight before the first action or after the last
                         None if (0.0..app.tr.span as f64).contains(&t) => 0,
                         None => continue,
@@ -999,7 +1267,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     egui::Align2::LEFT_TOP,
                     format!(
                         "in flight — {}   ·   lanes {}–{} of {}",
-                        in_flight_said(&app.conc, peak, app.conc_max),
+                        in_flight_said(&app.conc, peak, app.tr.at_once.all),
                         l0,
                         l1.saturating_sub(1),
                         humanize::count(n_lanes as u64),
@@ -1162,22 +1430,20 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
             // Only client-clock observations have positions. Negative cache
             // entries survive eviction so uninstrumented bars are not reread.
             {
-                let mut budget = 80usize;
-                let since = std::time::Instant::now();
+                let mut reading = ReadThisFrame::default();
                 let mut need_repaint = false;
                 let on_screen: HashSet<_> = wide.iter().map(|&(idx, ..)| idx).collect();
-                for &(idx, _x0, _x1, y, base, row, light) in &wide {
-                    if app.activity_state[idx] == 0
-                        && budget > 0
-                        && since.elapsed() < std::time::Duration::from_millis(2)
-                    {
-                        budget -= 1;
+                let pixels = ctx.pixels_per_point();
+                for &(idx, bar_left, bar_right, y, base, row, light) in &wide {
+                    if app.activity_state[idx] == 0 && reading.another(app.activity_read_limit) {
                         let a = app.tr.acts[idx];
-                        let spans = load_full(&app.tr, a.off, a.len)
-                            .map(|record| {
-                                crate::activity::Activity::from_record(&record).stretches()
-                            })
-                            .unwrap_or_default();
+                        let spans = reading.read(|| {
+                            load_full(&app.tr, a.off, a.len)
+                                .map(|record| {
+                                    crate::activity::Activity::from_record(&record).stretches()
+                                })
+                                .unwrap_or_default()
+                        });
                         app.activity_state[idx] = if spans.is_empty() { 1 } else { 2 };
                         if !spans.is_empty() {
                             const MAX_CACHED_INTERVALS: usize = 65_536;
@@ -1200,48 +1466,83 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                         continue;
                     };
                     let action_start = app.tr.acts[idx].ts as f64;
-                    for &(start, end, stretch) in spans {
-                        let Some((x0, x1)) = interval_pixels(
+                    // In pixels of the screen from its left edge, which is what is painted
+                    // on: a point of the window is more than a pixel on a dense screen and
+                    // in a window that is zoomed, and the plot can start within a pixel.
+                    let place = |start: i64, end: i64| {
+                        let (x0, x1) = interval_pixels(
                             action_start + start as f64,
                             action_start + end as f64,
                             app.t_left,
                             app.upp,
                             width,
-                        ) else {
-                            continue;
+                        )?;
+                        Some(((plot_left + x0) * pixels, (plot_left + x1) * pixels))
+                    };
+                    let bar = (bar_left * pixels, bar_right * pixels);
+                    // The rows of pixels that the stretches of the bar are painted on, whole
+                    // ones: the library ends a narrow rect, which it draws as a line, on
+                    // other rows than a wide one unless both are given whole pixels.
+                    let on_pixels = |y: f32| (y * pixels).round() / pixels;
+                    let rows = egui::Rangef::new(on_pixels(y + 1.0), on_pixels(y + row_h - 2.5));
+                    // the column of pixels that is being painted by shares, and what it is so far
+                    let mut column: Option<(egui::Rangef, egui::Color32)> = None;
+                    let paint = |x0: f32, x1: f32, stretch, share: Option<f32>, starts: f32| {
+                        let across = egui::Rangef::new(x0 / pixels, x1 / pixels);
+                        let rect = egui::Rect::from_x_y_ranges(across, rows);
+                        // What the stretch is in, and whether the usual ink of a name is
+                        // hard to read on that. A state that was cancelled is among what
+                        // was going on, so the bar's own colour is under its hatching.
+                        let (fill, wants_light) = match stretch {
+                            Stretch::Worked => (base, light),
+                            Stretch::Lost => (base, false),
+                            Stretch::Waited | Stretch::Discarded => {
+                                (colors::not_at_work(base, stage_tail()), false)
+                            }
+                            Stretch::Held => (held, held_wants_light),
                         };
-                        let rect = egui::Rect::from_min_max(
-                            egui::pos2(plot_left + x0, y + 1.0),
-                            egui::pos2(plot_left + x1, y + row_h - 2.5),
-                        );
-                        match stretch {
-                            Stretch::Worked => {
-                                plot_painter.rect_filled(rect, 0.0, base);
-                                if light {
-                                    want_light.painted(row, rect.x_range());
-                                }
-                            }
-                            // A state that was cancelled is among what was going on, so the
-                            // bar's own colour is under its hatching. Where a discarded run or
-                            // a hold has the stretch, that is painted over it.
-                            Stretch::Lost => widgets::hatch(&plot_painter, rect, base),
-                            Stretch::Discarded => {
-                                let tint = colors::discarded_run(base, stage_tail());
-                                plot_painter.rect_filled(rect, 0.0, tint);
-                                widgets::hatch(&plot_painter, rect, tint);
-                            }
-                            Stretch::Held => {
-                                plot_painter.rect_filled(rect, 0.0, held);
-                                widgets::hatch(&plot_painter, rect, held);
-                                if held_wants_light {
-                                    want_light.painted(row, rect.x_range());
-                                }
+                        // What a kind has of a column of pixels is painted as faint as
+                        // leaves it its share, and hatched in the lines of its bar, which
+                        // go on from one column to the next.
+                        let (opacity, lines_from) = match share {
+                            Some(opacity) => (opacity, bar_left),
+                            None => (1.0, starts / pixels),
+                        };
+                        if stretch != Stretch::Lost {
+                            plot_painter.rect_filled(rect, 0.0, colors::of_a_share(fill, opacity));
+                        }
+                        let hatched =
+                            matches!(stretch, Stretch::Lost | Stretch::Discarded | Stretch::Held);
+                        if hatched && share.is_none_or(is_hatched_at) {
+                            widgets::hatch_part(&plot_painter, rect, fill, lines_from);
+                        }
+                        match share {
+                            None if wants_light => want_light.painted(row, across),
+                            None => {}
+                            // The name of the bar is in the ink for what the column ends up
+                            // as: the ground of the bar with each of its kinds over it.
+                            Some(opacity) => {
+                                let so_far = match column.take() {
+                                    Some((of, colour)) if of == across => colour,
+                                    Some((of, colour)) => {
+                                        want_light.painted_in(row, of, colour);
+                                        stage_tail()
+                                    }
+                                    None => stage_tail(),
+                                };
+                                column =
+                                    Some((across, colors::under_a_share(so_far, fill, opacity)));
                             }
                         }
+                    };
+                    each_stretch_to_paint(spans, bar, place, paint);
+                    if let Some((of, colour)) = column {
+                        want_light.painted_in(row, of, colour);
                     }
                 }
+                // a bar in view is not read yet: the next frame reads on
                 if need_repaint {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                    ctx.request_repaint_after(Duration::from_millis(30));
                 }
             }
             for label in labels {
@@ -1434,6 +1735,17 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                             .filter(|a| a.ts.saturating_add(a.dur) as f64 >= t_at)
                             .map(|a| (hi - 1, a));
                         if let Some((k, a)) = hit {
+                            let (a, hit_idx) = (*a, l.start as usize + k);
+                            // the bar's name, when it started and how long it took, and
+                            // then only what this bar has besides work
+                            if app.bar_has.as_ref().is_none_or(|(of, _)| *of != hit_idx) {
+                                let record = load_full(&app.tr, a.off, a.len);
+                                let has = record.map(|record| detail::bar_has(&record["args"]));
+                                app.bar_has = Some((hit_idx, has.unwrap_or_default()));
+                            }
+                            let origin = app.tr.run_origin_us(app.run_id.as_deref());
+                            let started = a.ts.saturating_add(app.tr.t0_abs.saturating_sub(origin));
+                            let from = app.tr.origin();
                             egui::Tooltip::always_open(
                                 ctx.clone(),
                                 ui.layer_id(),
@@ -1441,26 +1753,19 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                                 egui::PopupAnchor::Pointer,
                             )
                             .show(|ui: &mut egui::Ui| {
-                                ui.set_min_width(460.0);
+                                // room for a long name: the note is as wide as its lines
+                                ui.set_max_width(460.0);
                                 ui.label(
                                     egui::RichText::new(&app.tr.names[a.name as usize])
                                         .monospace()
                                         .size(11.0),
                                 );
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "+{}  for {}",
-                                        humanize::dur(a.ts as f64),
-                                        humanize::dur(a.dur as f64)
-                                    ))
-                                    .size(11.0),
-                                );
-                                // a step of the command itself has neither activity nor stages
-                                if a.flags & F_STEP == 0 {
-                                    ui.weak(BAR_STRETCHES);
+                                let said = |line: &str| egui::RichText::new(line).size(11.0);
+                                ui.label(said(&detail::bar_took(started, a.dur, from)));
+                                for line in app.bar_has.iter().flat_map(|(_, has)| has) {
+                                    ui.label(said(line));
                                 }
                             });
-                            let hit_idx = l.start as usize + k;
                             if resp.clicked() {
                                 app.select(hit_idx);
                             }
@@ -1528,6 +1833,91 @@ mod tests {
         }
     }
 
+    /// A bar is in its own colour where its command was at work. For as long as the command
+    /// waited for a slot on the build machine it is in a paler tint of that colour, with no
+    /// hatch: a hatch is for what was held, discarded or cancelled.
+    #[test]
+    fn a_bar_is_pale_and_not_hatched_while_its_command_waits_for_a_local_slot() {
+        // an action of ten seconds: in the queue for six of them, and then its run
+        let row = serde_json::json!({
+            "ph": "X", "cat": "recipe", "name": "a.cpp", "ts": 0, "dur": 10_000_000,
+            "args": {"activity": {"version": 1, "spans": [
+                ["Local.Queued", 0, 6_000_000, false],
+                ["Local.Execute", 6_000_000, 4_000_000, false],
+            ]}},
+        });
+        // the file of the row is read again as the bar is drawn
+        let (path, _scratch) = crate::scratch_path("waited.json");
+        std::fs::write(&path, format!("[\n{row},\n")).unwrap();
+        let mut app = Ready::new(parse::parse(path.to_str().unwrap()).unwrap(), None);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show_canvas(&mut app, ui, None);
+        });
+        output.textures_delta.clear();
+        let rects: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        let bar = rects
+            .iter()
+            .find(|r| r.fill == stage_tail())
+            .expect("a bar that is wide enough has a pale ground")
+            .rect;
+        let within = |fill: egui::Color32| -> Vec<egui::Rect> {
+            let filled = rects.iter().filter(|r| r.fill == fill);
+            let inside = filled.filter(|r| bar.expand(0.5).contains_rect(r.rect));
+            inside.map(|r| r.rect).collect()
+        };
+        let class = config::class_color(app.tr.acts[0].color as usize);
+        let tint = colors::not_at_work(class, stage_tail());
+        // The wait is the first six tenths of the bar, and the run is the rest. Each has
+        // the columns of pixels that are all its own as one rect, and the two share the
+        // column in which they meet.
+        let waited = within(tint);
+        let worked: Vec<egui::Rect> = within(class);
+        let worked: Vec<_> = worked.into_iter().filter(|r| r.width() > 1.0).collect();
+        assert_eq!((waited.len(), worked.len()), (1, 1));
+        let met = bar.left() + 0.6 * bar.width();
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        assert!(
+            near(waited[0].left(), bar.left())
+                && waited[0].right() == met.floor()
+                && worked[0].left() == met.ceil()
+                && near(worked[0].right(), bar.right()),
+            "{waited:?} and {worked:?} in {bar:?}"
+        );
+        // That column is painted for the one that has more of it, and then for the other,
+        // as opaque as its share of the column: the first is left the rest.
+        let shared: Vec<_> = rects
+            .iter()
+            .filter(|r| r.rect.left() == met.floor() && r.rect.width() == 1.0)
+            .collect();
+        assert_eq!(shared.len(), 2, "{shared:?}");
+        let wait = met - met.floor();
+        assert!(
+            0.05 < wait && wait < 0.95,
+            "the two meet within a column: {met}"
+        );
+        let fills = if wait > 0.5 {
+            [tint, colors::of_a_share(class, 1.0 - wait)]
+        } else {
+            [class, colors::of_a_share(tint, wait)]
+        };
+        assert_eq!([shared[0].fill, shared[1].fill], fills);
+        // no line is in the stroke of hatching over anything that the bar is filled with
+        let strokes = [class, tint, stage_tail()].map(colors::hatch_on);
+        let hatch = |s: &egui::epaint::ClippedShape| match &s.shape {
+            egui::Shape::LineSegment { stroke, .. } => strokes.contains(&stroke.color),
+            _ => false,
+        };
+        assert!(!output.shapes.iter().any(hatch));
+    }
+
     #[test]
     fn positioned_geometry_clips_edges_without_rescaling_the_interval() {
         assert_eq!(
@@ -1552,6 +1942,8 @@ mod tests {
             None
         );
     }
+
+    use std::collections::BTreeSet;
 
     use super::*;
     use crate::gui::tests::one_bar_app;
@@ -1706,6 +2098,37 @@ mod tests {
         assert_eq!(cache.len(), 10);
         assert_eq!(total, 100);
         assert_eq!(state, vec![2; 10]);
+    }
+
+    /// A frame reads the stretches of one bar whatever the time, so that a view is filled
+    /// in however long its frames are, and then reads on for as long as its limit says.
+    /// The limit is on the time of reading alone: what a frame does between two bars,
+    /// which is to paint them, takes none of it.
+    #[test]
+    fn a_frame_reads_one_bar_whatever_the_time_and_counts_the_time_of_reading_alone() {
+        // the first bar with no time at all for reading, and no other
+        let mut frame = ReadThisFrame::default();
+        assert!(frame.another(Duration::ZERO));
+        assert_eq!(frame.read(|| 7), 7);
+        assert!(!frame.another(Duration::ZERO));
+
+        // a frame that is longer than the limit by what is not reading reads on
+        let limit = Duration::from_millis(50);
+        let mut frame = ReadThisFrame::default();
+        frame.read(|| ());
+        std::thread::sleep(2 * limit);
+        assert!(frame.another(limit), "reading took {:?}", frame.took);
+        // and one whose reading is longer than the limit does not
+        frame.read(|| std::thread::sleep(2 * limit));
+        assert!(!frame.another(limit), "reading took {:?}", frame.took);
+
+        // so many bars to a frame at most, however little time they take
+        let mut frame = ReadThisFrame::default();
+        for _ in 0..ReadThisFrame::BARS {
+            assert!(frame.another(Duration::MAX));
+            frame.read(|| ());
+        }
+        assert!(!frame.another(Duration::MAX));
     }
 
     #[test]
@@ -2323,7 +2746,7 @@ mod tests {
             let row = ((super::lane_frac(lane as usize, n) * h as f64) as usize).min(h - 1);
             map[c * h + row]
         };
-        assert_eq!(wait.color, crate::types::CLASS_OTHER);
+        assert_eq!(wait.color, crate::types::CLASS_COMMAND);
         assert_eq!(cell(4_000_000.0, wait.lane), wait.color);
         assert_eq!(cell(9_000_000.0, action.lane), action.color);
         // the wait was over, and the cache row is never drawn
@@ -2436,8 +2859,14 @@ mod tests {
     #[test]
     fn the_strip_of_the_actions_in_flight_says_so_where_no_action_ran() {
         assert_eq!(
-            in_flight_said(&[0, 7_264, 12], 5_471, 7_264),
-            "exact peak 5,471 here, 7,264 max bucket occupancy overall"
+            in_flight_said(&[0, 7_264, 12], 5_471, 7_055),
+            "up to 5,471 here; 7,055 at most at one time in the whole command"
+        );
+        // The fullest bucket in view counts every action that is there at any time of it,
+        // which can be more than were ever there at one time: no more than that is said.
+        assert_eq!(
+            in_flight_said(&[0, 7_264, 12], 7_264, 7_055),
+            "up to 7,055 here; 7,055 at most at one time in the whole command"
         );
         // the strip of no action is scaled to one, and is not said to have held one
         assert_eq!(in_flight_said(&[0, 0, 0], 0, 1), "no action ran");
@@ -2491,26 +2920,813 @@ mod tests {
         );
         assert_eq!(build_concurrency(&among), (buckets, most));
 
-        // the strip is read through the same window: the bucket of a time on the timeline
+        // The strip is read through the same window: the bucket of a time on the timeline,
+        // which is what a column of no length has. Each bucket here holds its own place.
         let n = CONC_BUCKETS;
-        assert_eq!(concurrency_bucket(0.0, (0, 1_000_500), n), Some(0));
-        assert_eq!(
-            concurrency_bucket(500_250.0, (0, 1_000_500), n),
-            Some(n / 2)
-        );
+        let places: Vec<u32> = (0..n as u32).collect();
+        let bucket = |t: f64, window: (i64, i64)| {
+            in_flight_in_column(&places, window, t, 0.0).map(|place| place as usize)
+        };
+        assert_eq!(bucket(0.0, (0, 1_000_500)), Some(0));
+        assert_eq!(bucket(500_250.0, (0, 1_000_500)), Some(n / 2));
         let window = actions_window(&among);
-        assert_eq!(concurrency_bucket(10_000_000.0, window, n), Some(0));
-        assert_eq!(concurrency_bucket(10_500_250.0, window, n), Some(n / 2));
-        assert_eq!(concurrency_bucket(11_000_499.0, window, n), Some(n - 1));
+        assert_eq!(bucket(10_000_000.0, window), Some(0));
+        assert_eq!(bucket(10_500_250.0, window), Some(n / 2));
+        assert_eq!(bucket(11_000_499.0, window), Some(n - 1));
         // before the first action and after the last, no action is in flight
-        assert_eq!(concurrency_bucket(5_000_000.0, window, n), None);
-        assert_eq!(concurrency_bucket(11_000_500.0, window, n), None);
-        assert_eq!(concurrency_bucket(200_000_000.0, window, n), None);
+        assert_eq!(bucket(5_000_000.0, window), None);
+        assert_eq!(bucket(11_000_500.0, window), None);
+        assert_eq!(bucket(200_000_000.0, window), None);
 
         // a command with no action has its whole timeline for a window, and nothing in it
         let tests_only = app_from(&format!("{test}\n"), "in-flight-tests-only");
         assert_eq!(actions_window(&tests_only), (0, 300_000_000));
         assert_eq!(build_concurrency(&tests_only), (vec![0; n], 1));
+    }
+
+    /// A column of pixels in which a stretch of three pixels or fewer lies, or in which
+    /// two longer ones meet, is painted by shares: each kind once, over the whole column,
+    /// the one with most of it first, as opaque as leaves it its share once the kinds
+    /// after it are painted over it. Any other stretch is as it is.
+    #[test]
+    fn a_column_that_stretches_share_is_painted_by_their_shares() {
+        // a hundred microseconds to the pixel
+        let px = |us: i64| us * 10;
+        let place =
+            |start: i64, end: i64| interval_pixels(start as f64, end as f64, 0.0, 100.0, 5_000.0);
+        // what is painted of a bar that starts and ends at `bar`, to the thousandth of a
+        // pixel, and how opaque, in thousandths
+        let painted_of = |bar: (f32, f32), stretches: &[(i64, i64, Stretch)]| {
+            let mut painted = Vec::new();
+            each_stretch_to_paint(stretches, bar, place, |x0, x1, stretch, share, _| {
+                let thousandths = |x: f32| (x * 1_000.0).round() as i64;
+                painted.push((
+                    thousandths(x0),
+                    thousandths(x1),
+                    stretch,
+                    share.map(thousandths),
+                ));
+            });
+            painted
+        };
+        // of a bar that is on whole pixels, and longer than any of these stretches
+        let painted = |stretches: &[(i64, i64, Stretch)]| painted_of((0.0, 1_000.0), stretches);
+        // Ten thousand runs of 8 us, 2 us apart: ten to the pixel. The runs have eight
+        // tenths of each column of pixels, and each column is painted once.
+        let runs: Vec<_> = (0..10_000)
+            .map(|n| (n * 10, n * 10 + 8, Stretch::Discarded))
+            .collect();
+        let columns = painted(&runs);
+        assert_eq!(columns.len(), 1_000);
+        assert_eq!(columns[0], (px(0), px(100), Stretch::Discarded, Some(800)));
+        let last = (px(99_900), px(100_000), Stretch::Discarded, Some(800));
+        assert_eq!(columns[999], last);
+
+        // a stretch of more than three pixels whose ends are in columns of their own is
+        // as it is
+        let alone = [(30, 570, Stretch::Worked)];
+        assert_eq!(painted(&alone), [(px(30), px(570), Stretch::Worked, None)]);
+        let just_over = [(30, 331, Stretch::Held)];
+        assert_eq!(
+            painted(&just_over),
+            [(px(30), px(331), Stretch::Held, None)]
+        );
+        // One of three pixels or fewer is not given as a rect, which the library would
+        // draw as a line in another place: each column that it is in has its share.
+        let short = [(520, 750, Stretch::Worked)];
+        assert_eq!(
+            painted(&short),
+            [
+                (px(500), px(600), Stretch::Worked, Some(800)),
+                (px(600), px(700), Stretch::Worked, Some(1_000)),
+                (px(700), px(800), Stretch::Worked, Some(500)),
+            ]
+        );
+        let nearly_three = [(510, 800, Stretch::Held)];
+        assert_eq!(
+            painted(&nearly_three),
+            [
+                (px(500), px(600), Stretch::Held, Some(900)),
+                (px(600), px(700), Stretch::Held, Some(1_000)),
+                (px(700), px(800), Stretch::Held, Some(1_000)),
+            ]
+        );
+        // Two longer ones of one kind that meet within a column, a hundredth of a pixel
+        // apart: the column is painted once, for what both have of it, and not left bare
+        // by two rects that each end at the nearest whole pixel.
+        let one_kind = [(0, 560, Stretch::Worked), (561, 1_000, Stretch::Worked)];
+        assert_eq!(
+            painted(&one_kind),
+            [
+                (px(0), px(500), Stretch::Worked, None),
+                (px(600), px(1_000), Stretch::Worked, None),
+                (px(500), px(600), Stretch::Worked, Some(990)),
+            ]
+        );
+        // Two kinds that meet within a column: each is given as far as that column, and
+        // the column to both. The one that is painted last is as opaque as its share, four
+        // tenths, and the one before it fills the column, of which that leaves it six.
+        let met = [(0, 560, Stretch::Worked), (560, 900, Stretch::Held)];
+        assert_eq!(
+            painted(&met),
+            [
+                (px(0), px(500), Stretch::Worked, None),
+                (px(600), px(900), Stretch::Held, None),
+                (px(500), px(600), Stretch::Worked, Some(1_000)),
+                (px(500), px(600), Stretch::Held, Some(400)),
+            ]
+        );
+        // Three narrow ones of three kinds in a column, a tenth of it each, with time
+        // between them that no stretch has: seven tenths of the column are left bare.
+        let apart = [
+            (540, 550, Stretch::Worked),
+            (510, 520, Stretch::Discarded),
+            (580, 590, Stretch::Held),
+        ];
+        assert_eq!(
+            painted(&apart),
+            [
+                // a tenth of the eight that the two after it leave
+                (px(500), px(600), Stretch::Worked, Some(125)),
+                // a tenth of the nine that the one after it leaves
+                (px(500), px(600), Stretch::Discarded, Some(111)),
+                (px(500), px(600), Stretch::Held, Some(100)),
+            ]
+        );
+        // a short one that reaches into the next column has a share of both
+        let across = [(580, 630, Stretch::Waited)];
+        assert_eq!(
+            painted(&across),
+            [
+                (px(500), px(600), Stretch::Waited, Some(200)),
+                (px(600), px(700), Stretch::Waited, Some(300)),
+            ]
+        );
+        // The kind that has most of a column is first, whichever is painted first as a
+        // stretch: here the hold, which has seven tenths, and is opaque.
+        let mostly_held = [(500, 530, Stretch::Worked), (530, 600, Stretch::Held)];
+        assert_eq!(
+            painted(&mostly_held),
+            [
+                (px(500), px(600), Stretch::Held, Some(1_000)),
+                (px(500), px(600), Stretch::Worked, Some(300)),
+            ]
+        );
+        // Short and long of one kind: the long one ends where the column of the short
+        // one starts, and that column has what both have of it.
+        let both = [(0, 530, Stretch::Worked), (550, 580, Stretch::Worked)];
+        assert_eq!(
+            painted(&both),
+            [
+                (px(0), px(500), Stretch::Worked, None),
+                (px(500), px(600), Stretch::Worked, Some(600)),
+            ]
+        );
+        // A cancelled state is hatching over what the bar has there, and has no share of
+        // a column: its stretches of less than a pixel in a column are joined where the
+        // first of them starts, a longer one is as it is, and neither changes what else
+        // is painted.
+        let cancelled = [
+            (0, 500, Stretch::Worked),
+            (100, 110, Stretch::Lost),
+            (140, 160, Stretch::Lost),
+            (300, 500, Stretch::Lost),
+        ];
+        assert_eq!(
+            painted(&cancelled),
+            [
+                (px(0), px(500), Stretch::Worked, None),
+                (px(100), px(130), Stretch::Lost, None),
+                (px(300), px(500), Stretch::Lost, None),
+            ]
+        );
+        // Where the work that a cancelled state lies in is painted by shares, the
+        // hatching of the state is given once more after each of its columns, for what
+        // the state has of the column: the work of the column is painted over what was
+        // given before it. Here the state is all of a stretch of work of two pixels.
+        let all_of_short_work = [
+            (1_020, 1_220, Stretch::Worked),
+            (1_020, 1_220, Stretch::Lost),
+        ];
+        assert_eq!(
+            painted(&all_of_short_work),
+            [
+                (px(1_020), px(1_220), Stretch::Lost, None),
+                (px(1_000), px(1_100), Stretch::Worked, Some(800)),
+                (px(1_020), px(1_100), Stretch::Lost, None),
+                (px(1_100), px(1_200), Stretch::Worked, Some(1_000)),
+                (px(1_100), px(1_200), Stretch::Lost, None),
+                (px(1_200), px(1_300), Stretch::Worked, Some(200)),
+                (px(1_200), px(1_220), Stretch::Lost, None),
+            ]
+        );
+        // each time the state is given, its lines are counted from where the state starts:
+        // they go on from one of its columns to the next
+        let mut counted_from = Vec::new();
+        let bar = (0.0, 1_000.0);
+        each_stretch_to_paint(
+            &all_of_short_work,
+            bar,
+            place,
+            |_, _, stretch, _, starts| {
+                if stretch == Stretch::Lost {
+                    counted_from.push(starts);
+                }
+            },
+        );
+        assert_eq!(counted_from, [10.2; 4]);
+        // a state of two pixels in work of two and a half
+        let in_short_work = [
+            (1_000, 1_250, Stretch::Worked),
+            (1_020, 1_220, Stretch::Lost),
+        ];
+        assert_eq!(
+            painted(&in_short_work),
+            [
+                (px(1_020), px(1_220), Stretch::Lost, None),
+                (px(1_000), px(1_100), Stretch::Worked, Some(1_000)),
+                (px(1_020), px(1_100), Stretch::Lost, None),
+                (px(1_100), px(1_200), Stretch::Worked, Some(1_000)),
+                (px(1_100), px(1_200), Stretch::Lost, None),
+                (px(1_200), px(1_300), Stretch::Worked, Some(500)),
+                (px(1_200), px(1_220), Stretch::Lost, None),
+            ]
+        );
+        // one of half a pixel: it is given again after the one column that it is in
+        let brief = [
+            (1_000, 1_250, Stretch::Worked),
+            (1_120, 1_170, Stretch::Lost),
+        ];
+        assert_eq!(
+            painted(&brief),
+            [
+                (px(1_120), px(1_170), Stretch::Lost, None),
+                (px(1_000), px(1_100), Stretch::Worked, Some(1_000)),
+                (px(1_100), px(1_200), Stretch::Worked, Some(1_000)),
+                (px(1_120), px(1_170), Stretch::Lost, None),
+                (px(1_200), px(1_300), Stretch::Worked, Some(500)),
+            ]
+        );
+        // two brief ones that the log has in another order than that of time: each is
+        // given again after its own column
+        let not_in_order = [
+            (1_000, 1_300, Stretch::Worked),
+            (1_210, 1_260, Stretch::Lost),
+            (1_020, 1_090, Stretch::Lost),
+        ];
+        assert_eq!(
+            painted(&not_in_order),
+            [
+                (px(1_210), px(1_260), Stretch::Lost, None),
+                (px(1_020), px(1_090), Stretch::Lost, None),
+                (px(1_000), px(1_100), Stretch::Worked, Some(1_000)),
+                (px(1_020), px(1_090), Stretch::Lost, None),
+                (px(1_100), px(1_200), Stretch::Worked, Some(1_000)),
+                (px(1_200), px(1_300), Stretch::Worked, Some(1_000)),
+                (px(1_210), px(1_260), Stretch::Lost, None),
+            ]
+        );
+        // A long one over the column in which two long stretches of work meet: the
+        // column is painted after the state, and the state again after the column.
+        let over_a_seam = [
+            (0, 560, Stretch::Worked),
+            (561, 1_000, Stretch::Worked),
+            (300, 800, Stretch::Lost),
+        ];
+        assert_eq!(
+            painted(&over_a_seam),
+            [
+                (px(0), px(500), Stretch::Worked, None),
+                (px(600), px(1_000), Stretch::Worked, None),
+                (px(300), px(800), Stretch::Lost, None),
+                (px(500), px(600), Stretch::Worked, Some(990)),
+                (px(500), px(600), Stretch::Lost, None),
+            ]
+        );
+        // One at the start of work that follows a wait: the column in which the two
+        // meet has the hatching over both.
+        let after_a_wait = [
+            (1_020, 4_000, Stretch::Worked),
+            (500, 1_020, Stretch::Waited),
+            (1_020, 1_270, Stretch::Lost),
+        ];
+        assert_eq!(
+            painted(&after_a_wait),
+            [
+                (px(1_100), px(4_000), Stretch::Worked, None),
+                (px(500), px(1_000), Stretch::Waited, None),
+                (px(1_020), px(1_270), Stretch::Lost, None),
+                (px(1_000), px(1_100), Stretch::Worked, Some(1_000)),
+                (px(1_000), px(1_100), Stretch::Waited, Some(200)),
+                (px(1_020), px(1_100), Stretch::Lost, None),
+            ]
+        );
+        // A hold has a share of two of the state's columns: it is painted over the state
+        // there, as a long hold is, and the state is not given again. Of two kinds that
+        // have as much of a column, the second is half opaque, and no more.
+        let under_a_hold = [
+            (1_000, 1_150, Stretch::Worked),
+            (1_020, 1_220, Stretch::Lost),
+            (1_150, 1_250, Stretch::Held),
+        ];
+        assert_eq!(
+            painted(&under_a_hold),
+            [
+                (px(1_020), px(1_220), Stretch::Lost, None),
+                (px(1_000), px(1_100), Stretch::Worked, Some(1_000)),
+                (px(1_020), px(1_100), Stretch::Lost, None),
+                (px(1_100), px(1_200), Stretch::Worked, Some(1_000)),
+                (px(1_100), px(1_200), Stretch::Held, Some(500)),
+                (px(1_200), px(1_300), Stretch::Held, Some(500)),
+            ]
+        );
+        // Whatever a log has, one kind at most is more than half opaque in a column, and
+        // so hatched: here a run and a hold that have the same time, which no log of
+        // buck2 gives.
+        let at_one_time = [
+            (1_000, 1_090, Stretch::Discarded),
+            (1_010, 1_090, Stretch::Held),
+        ];
+        assert_eq!(
+            painted(&at_one_time),
+            [
+                (px(1_000), px(1_100), Stretch::Discarded, Some(1_000)),
+                (px(1_000), px(1_100), Stretch::Held, Some(500)),
+            ]
+        );
+        // Two states of an action follow each other a few microseconds apart, which is a
+        // thousandth of a pixel here: the kind has all but that of the column in which
+        // they meet, and is opaque there. It is what is hatched, and no seam shows.
+        let ten_thousand_to_the_pixel = |start: i64, end: i64| {
+            interval_pixels(start as f64, end as f64, 0.0, 10_000.0, 5_000.0)
+        };
+        let mut seam = Vec::new();
+        let states = [(0, 56_000, Stretch::Held), (56_010, 100_000, Stretch::Held)];
+        let paint = |x0, x1, _, share, _| seam.push((x0, x1, share));
+        each_stretch_to_paint(&states, (0.0, 10.0), ten_thousand_to_the_pixel, paint);
+        assert_eq!(
+            seam,
+            [(0.0, 5.0, None), (6.0, 10.0, None), (5.0, 6.0, Some(1.0))]
+        );
+        // A bar that starts and ends within a pixel is drawn from the whole pixel nearest
+        // to its start to the one nearest to its end, and so are its stretches. This one
+        // has seven tenths of its first column and of its last: a run that has three
+        // tenths of the first has three sevenths of what the bar has of it, and a hold that
+        // has all that the bar has of the last is opaque there.
+        let ends = [
+            (530, 560, Stretch::Discarded),
+            (2_000, 2_070, Stretch::Held),
+        ];
+        assert_eq!(
+            painted_of((5.3, 20.7), &ends),
+            [
+                (px(500), px(600), Stretch::Discarded, Some(429)),
+                (px(2_000), px(2_100), Stretch::Held, Some(1_000)),
+            ]
+        );
+        // One that has less than half of the column that it starts in, and of the one that
+        // it ends in, is not drawn on them, and neither is anything of it: the pixel is
+        // the next bar's, or no bar's.
+        let off = [
+            (560, 590, Stretch::Discarded),
+            (700, 720, Stretch::Worked),
+            (2_000, 2_040, Stretch::Held),
+        ];
+        assert_eq!(
+            painted_of((5.6, 20.4), &off),
+            [(px(700), px(800), Stretch::Worked, Some(200))]
+        );
+        // a stretch of no width is not painted, and neither is nothing
+        assert_eq!(painted(&[(2_000, 2_000, Stretch::Held)]), []);
+        assert_eq!(painted(&[]), []);
+    }
+
+    /// What is left to see of each of `kinds`, in pixels, once the rects `painted` are
+    /// laid on a line in their order, the later over the earlier, each as opaque as it is
+    /// given, and how much of the line from 0 to `width` is left bare.
+    fn left_to_see(
+        painted: &[(f32, f32, Stretch, Option<f32>)],
+        kinds: &[Stretch],
+        width: f64,
+    ) -> (Vec<f64>, f64) {
+        let on_the_line = |x: f32| f64::from(x).clamp(0.0, width);
+        let edges = painted.iter().flat_map(|&(x0, x1, ..)| [x0, x1]);
+        let mut edges: Vec<f64> = edges.map(on_the_line).chain([0.0, width]).collect();
+        edges.sort_by(f64::total_cmp);
+        edges.dedup();
+        let mut seen = vec![0.0; kinds.len()];
+        let mut bare = 0.0;
+        for edge in edges.windows(2) {
+            let (from, to) = (edge[0], edge[1]);
+            // what each kind has of this part of the line, and what is under them all
+            let mut has = vec![0.0; kinds.len()];
+            let mut under = 1.0;
+            for &(x0, x1, kind, share) in painted {
+                if on_the_line(x0) <= from && to <= on_the_line(x1) {
+                    let opacity = f64::from(share.unwrap_or(1.0));
+                    for has in &mut has {
+                        *has *= 1.0 - opacity;
+                    }
+                    under *= 1.0 - opacity;
+                    let kind = kinds.iter().position(|k| *k == kind);
+                    has[kind.expect("a kind that is asked for")] += opacity;
+                }
+            }
+            for (seen, has) in seen.iter_mut().zip(has) {
+                *seen += has * (to - from);
+            }
+            bare += under * (to - from);
+        }
+        (seen, bare)
+    }
+
+    /// How near its share of a bar what is left to see of a kind of stretch is, in pixels.
+    const LEFT_TO_SEE_WITHIN: f64 = 0.1;
+
+    /// Zoomed out, a bar says what it says zoomed in: what is left to see of each kind of
+    /// stretch, once all of them are painted, is its share of the bar, however many of its
+    /// stretches are in a pixel, and no part of the bar that the log accounts for is bare.
+    /// A process that was frozen for a fifth of its time is not painted as held for most
+    /// of it, and the runs of one that was killed 600 times are not painted over.
+    #[test]
+    fn what_is_left_to_see_of_each_kind_of_stretch_is_its_share_of_the_bar_at_any_zoom() {
+        use serde_json::json;
+        const BAR: i64 = 8_000_000;
+        const EACH: i64 = 12_500;
+        // a process that ran for 8 s and was frozen 600 times for 2.5 ms
+        let frozen: Vec<_> = (0..600)
+            .map(|n| json!(["frozen", n * EACH + 5_000, 2_500]))
+            .collect();
+        let freezes = json!({"ph": "X", "cat": "test", "name": "freezes", "ts": 0, "dur": BAR, "args": {
+            "activity": {"version": 1, "spans": [["Local.Execute", 0, BAR, false]]},
+            "guard": {"version": 1, "holds": frozen}}});
+        // one that was killed 600 times after a run of 7.5 ms and held for 5 ms after each
+        let mut runs: Vec<_> = (0..600)
+            .map(|n| json!(["Local.Execute", n * EACH, 7_500, false]))
+            .collect();
+        runs.push(json!([
+            "Local.Execute",
+            600 * EACH,
+            BAR - 600 * EACH,
+            false
+        ]));
+        let killed: Vec<_> = (0..600)
+            .map(|n| json!(["killed", n * EACH + 7_500, 5_000]))
+            .collect();
+        let discarded: Vec<_> = (0..600).map(|n| json!([n * EACH, 7_500])).collect();
+        let kills = json!({"ph": "X", "cat": "test", "name": "kills", "ts": 0, "dur": BAR, "args": {
+            "activity": {"version": 1, "spans": runs},
+            "guard": {"version": 1, "holds": killed, "discarded": discarded}}});
+
+        const KINDS: [Stretch; 3] = [Stretch::Worked, Stretch::Discarded, Stretch::Held];
+        let of = |kind: Stretch| KINDS.iter().position(|k| *k == kind).unwrap();
+        for (record, times) in [
+            // at work for 6.5 s and held for 1.5 s: a fifth of its time
+            (&freezes, [6_500_000, 0, 1_500_000]),
+            // 0.5 s of the run that counted, 4.5 s of runs that did not, held for 3 s
+            (&kills, [500_000, 4_500_000, 3_000_000]),
+        ] {
+            let stretches = crate::activity::Activity::from_record(record).stretches();
+            let mut time = [0i64; 3];
+            for (start, end, kind) in &stretches {
+                time[of(*kind)] += end - start;
+            }
+            assert_eq!(time, times);
+            // the log accounts for all of the bar
+            assert_eq!(time.iter().sum::<i64>(), BAR);
+            // From the first view, where the bar is 115 pixels, to where every stretch is
+            // wide: among them where the runs are wider than a pixel and the holds are not.
+            for us_to_the_pixel in [69_541.0, 20_000.0, 7_500.0, 5_563.0, 3_000.0, 1_000.0] {
+                let place = |start: i64, end: i64| {
+                    interval_pixels(start as f64, end as f64, 0.0, us_to_the_pixel, 200_000.0)
+                };
+                let mut painted = Vec::new();
+                let bar = (0.0, (BAR as f64 / us_to_the_pixel) as f32);
+                each_stretch_to_paint(&stretches, bar, place, |x0, x1, kind, share, _| {
+                    painted.push((x0, x1, kind, share));
+                });
+                // Over the columns of pixels that the bar has all of. What it has of the
+                // one after them, which it ends in, is time at work in both.
+                let width = (BAR as f64 / us_to_the_pixel).floor();
+                let past_them = BAR as f64 / us_to_the_pixel - width;
+                let (seen, bare) = left_to_see(&painted, &KINDS, width);
+                for kind in KINDS {
+                    let mut share = time[of(kind)] as f64 / us_to_the_pixel;
+                    if kind == Stretch::Worked {
+                        share -= past_them;
+                    }
+                    let seen = seen[of(kind)];
+                    assert!(
+                        (seen - share).abs() < LEFT_TO_SEE_WITHIN,
+                        "{kind:?} at {us_to_the_pixel} us to the pixel: {seen} px are left to \
+                         see of {share}"
+                    );
+                }
+                // nothing of them is bare
+                assert!(
+                    bare < LEFT_TO_SEE_WITHIN,
+                    "{bare} px of {width} are bare at {us_to_the_pixel} us to the pixel"
+                );
+                // The log accounts for all of every column, so each column that is
+                // painted by shares has a kind that is painted first and is opaque, to the
+                // last bit: it is what is hatched, and what the name of the bar is read on.
+                let by_shares = painted.iter().filter(|rect| rect.3.is_some());
+                let mut columns = 0;
+                let mut last = None;
+                for &(x0, _, _, share) in by_shares.clone() {
+                    if last != Some(x0) && f64::from(x0) < width {
+                        assert_eq!(share, Some(1.0), "the column at {x0}");
+                    }
+                    columns += usize::from(last != Some(x0));
+                    last = Some(x0);
+                }
+                // no more rects than the three kinds of each column, and a rect to a stretch
+                assert!(columns <= width as usize + 1 && by_shares.count() <= 3 * columns);
+                assert!(painted.iter().filter(|rect| rect.3.is_none()).count() <= stretches.len());
+            }
+        }
+    }
+
+    /// What each of [`SHARING`] has of each of the first `columns` columns of pixels, as
+    /// `place` puts `stretches`: what the painting of a column is held to.
+    fn shares_of_columns(
+        stretches: &[(i64, i64, Stretch)],
+        place: impl Fn(i64, i64) -> Option<(f32, f32)>,
+        columns: usize,
+    ) -> Vec<[f64; SHARING.len()]> {
+        let mut shares = vec![[0.0; SHARING.len()]; columns];
+        for &(start, end, stretch) in stretches {
+            let kind = SHARING.iter().position(|kind| *kind == stretch);
+            let (Some(kind), Some((x0, x1))) = (kind, place(start, end)) else {
+                continue;
+            };
+            let (x0, x1) = (f64::from(x0), f64::from(x1));
+            let (first, last) = (x0.floor() as usize, x1.floor() as usize);
+            for (column, has) in shares.iter_mut().enumerate().take(last + 1).skip(first) {
+                let (from, to) = (column as f64, column as f64 + 1.0);
+                has[kind] += (x1.min(to) - x0.max(from)).max(0.0);
+            }
+        }
+        shares
+    }
+
+    /// The columns of pixels that are hatched for a discarded run or a hold, as `painted`
+    /// has them. A stretch that is given as it is has those from the whole pixel nearest
+    /// to its start to the one nearest to its end, which is what a painter that keeps to
+    /// whole pixels makes of it. A column that is painted by shares is one of them where
+    /// the kind that is hatched there is one of the two.
+    fn hatched_columns(painted: &[(f32, f32, Stretch, Option<f32>)]) -> BTreeSet<i32> {
+        let mut hatched = BTreeSet::new();
+        for &(x0, x1, kind, share) in painted {
+            if !matches!(kind, Stretch::Discarded | Stretch::Held) {
+                continue;
+            }
+            match share {
+                None => hatched.extend(x0.round() as i32..x1.round() as i32),
+                Some(opacity) if is_hatched_at(opacity) => {
+                    hatched.insert(x0 as i32);
+                }
+                Some(_) => {}
+            }
+        }
+        hatched
+    }
+
+    /// A column of pixels is hatched for a discarded run or a hold where one of them has
+    /// the most of it: more than any other kind, and more than what no stretch has. A log
+    /// leaves some microseconds between one stretch and the next, as the real ones do,
+    /// and the bar of a command that was killed and held 640 times is hatched from end to
+    /// end all the same, at the first view and zoomed in. So is one that was frozen for
+    /// four fifths of its time.
+    #[test]
+    fn a_column_is_hatched_for_what_has_the_most_of_it_whatever_a_log_leaves_between_stretches() {
+        use serde_json::json;
+        const BAR: i64 = 8_000_000;
+        const EACH: i64 = 12_500;
+        let turns = |of: &dyn Fn(i64) -> serde_json::Value| -> Vec<serde_json::Value> {
+            (0..BAR / EACH).map(of).collect()
+        };
+        // Killed 640 times after a run of 7.5 ms, and held after each for the rest of the
+        // turn but for `gap` microseconds, of which the log says nothing.
+        let kills = |gap: i64| {
+            json!({"ph": "X", "cat": "test", "name": "kills", "ts": 0, "dur": BAR, "args": {
+                "activity": {"version": 1,
+                    "spans": turns(&|n| json!(["Local.Execute", n * EACH, 7_500, false]))},
+                "guard": {"version": 1,
+                    "holds": turns(&|n| json!(["killed", n * EACH + 7_500, 5_000 - gap])),
+                    "discarded": turns(&|n| json!([n * EACH, 7_500]))}}})
+        };
+        // At work at the start of each turn, and frozen for 10 ms from 2.5 ms on: the work
+        // stops `gap` microseconds before that.
+        let freezes = |gap: i64| {
+            json!({"ph": "X", "cat": "test", "name": "freezes", "ts": 0, "dur": BAR, "args": {
+                "activity": {"version": 1,
+                    "spans": turns(&|n| json!(["Local.Execute", n * EACH, 2_500 - gap, false]))},
+                "guard": {"version": 1,
+                    "holds": turns(&|n| json!(["frozen", n * EACH + 2_500, 10_000]))}}})
+        };
+        let bars = [
+            kills(0),
+            kills(20),
+            kills(30),
+            kills(100),
+            kills(250),
+            freezes(100),
+            freezes(250),
+        ];
+        for record in &bars {
+            let stretches = crate::activity::Activity::from_record(record).stretches();
+            // The first view of a command of a minute, where a column has three turns,
+            // then one with a turn to a column and a half, then one in which every
+            // stretch is longer than three pixels.
+            for us_to_the_pixel in [41_841.0, 8_368.2, 697.4] {
+                let place = |start: i64, end: i64| {
+                    interval_pixels(start as f64, end as f64, 0.0, us_to_the_pixel, 200_000.0)
+                };
+                let width = BAR as f64 / us_to_the_pixel;
+                let mut painted = Vec::new();
+                let bar = (0.0, width as f32);
+                each_stretch_to_paint(&stretches, bar, place, |x0, x1, kind, share, _| {
+                    painted.push((x0, x1, kind, share));
+                });
+                let hatched = hatched_columns(&painted);
+                // the columns that the bar has all of
+                let columns = width.floor() as usize;
+                let mut most_is_hatched = 0;
+                let shares = shares_of_columns(&stretches, place, columns);
+                for (column, has) in shares.iter().enumerate() {
+                    // what the kinds have of the column, and what no stretch has, the
+                    // most first: each with whether it is a kind that is hatched
+                    let is_hatched =
+                        |kind: &Stretch| matches!(kind, Stretch::Discarded | Stretch::Held);
+                    let mut parts: Vec<(f64, bool)> = SHARING
+                        .iter()
+                        .zip(has)
+                        .map(|(kind, share)| (*share, is_hatched(kind)))
+                        .collect();
+                    parts.push((1.0 - has.iter().sum::<f64>(), false));
+                    parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    // a column that two have all but the same of is either's
+                    if parts[0].0 - parts[1].0 < 0.02 {
+                        continue;
+                    }
+                    most_is_hatched += usize::from(parts[0].1);
+                    assert_eq!(
+                        hatched.contains(&(column as i32)),
+                        parts[0].1,
+                        "column {column} at {us_to_the_pixel} us to the pixel has {has:?}"
+                    );
+                }
+                // what is hatched has four fifths of the time of each of these bars, or more
+                assert!(
+                    most_is_hatched * 10 >= columns * 7,
+                    "{most_is_hatched} of {columns} columns at {us_to_the_pixel} us to the pixel"
+                );
+            }
+        }
+    }
+
+    /// Whatever the stretches of a bar are, narrow and wide together, with time between
+    /// them that no stretch has: what is left to see of each kind is what it has of the
+    /// bar, and what is left bare is what no stretch has.
+    #[test]
+    fn what_is_left_to_see_of_stretches_of_any_widths_and_kinds_is_what_they_have() {
+        // numbers that are the same at every run
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = |n: i64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as i64
+        };
+        for round in 0..300 {
+            // A bar in pieces, one after the other: most of them far narrower than a
+            // pixel, some as wide as many. Each is of a kind, or is time that the log
+            // says nothing of.
+            let mut at = 0;
+            let mut pieces = Vec::new();
+            for _ in 0..20 + below(180) {
+                let longest = if below(4) == 0 { 2_000 } else { 60 };
+                let lasts = 1 + below(longest);
+                let kind = SHARING.get(below(5) as usize).copied();
+                pieces.push((at, at + lasts, kind));
+                at += lasts;
+            }
+            // in the order in which they are painted: kind by kind, each in time order
+            let stretches: Vec<(i64, i64, Stretch)> = SHARING
+                .iter()
+                .flat_map(|kind| {
+                    let of_kind = pieces.iter().filter(move |piece| piece.2 == Some(*kind));
+                    of_kind.map(move |piece| (piece.0, piece.1, *kind))
+                })
+                .collect();
+            let us_to_the_pixel = [100.0, 170.0, 450.0, 2_000.0][round % 4];
+            let place = |start: i64, end: i64| {
+                interval_pixels(start as f64, end as f64, 0.0, us_to_the_pixel, 1.0e6)
+            };
+            let mut painted = Vec::new();
+            let bar = (0.0, (at as f64 / us_to_the_pixel) as f32);
+            each_stretch_to_paint(&stretches, bar, place, |x0, x1, kind, share, _| {
+                painted.push((x0, x1, kind, share));
+            });
+            // over the columns of pixels that the bar has all of, and the time that is in them
+            let width = (at as f64 / us_to_the_pixel).floor();
+            let in_them = |us: i64| (us as f64).min(width * us_to_the_pixel);
+            let (seen, bare) = left_to_see(&painted, &SHARING, width);
+            let mut accounted = 0.0;
+            for (kind, seen) in SHARING.iter().zip(seen) {
+                let of_kind = stretches.iter().filter(|stretch| stretch.2 == *kind);
+                let time: f64 = of_kind
+                    .map(|stretch| in_them(stretch.1) - in_them(stretch.0))
+                    .sum();
+                accounted += time;
+                let has = time / us_to_the_pixel;
+                assert!(
+                    (seen - has).abs() < LEFT_TO_SEE_WITHIN,
+                    "round {round}: {seen} px are left to see of the {has} of {kind:?}"
+                );
+            }
+            let unaccounted = width - accounted / us_to_the_pixel;
+            assert!(
+                (bare - unaccounted).abs() < LEFT_TO_SEE_WITHIN,
+                "round {round}: {bare} px are bare, and no stretch has {unaccounted}"
+            );
+            // Of the kinds of a column that is painted by shares, the first alone can be
+            // more than half opaque, and it is where it has more of the column than what
+            // no stretch has: it is the one that is hatched.
+            let shares = shares_of_columns(&stretches, place, width as usize);
+            let by_shares: Vec<_> = painted.iter().filter(|rect| rect.3.is_some()).collect();
+            for of_column in by_shares.chunk_by(|a, b| a.0 == b.0) {
+                let column = of_column[0].0 as usize;
+                // but for the column in which the bar ends
+                let Some(has) = shares.get(column) else {
+                    continue;
+                };
+                let most = has.iter().copied().fold(0.0, f64::max);
+                let bare = 1.0 - has.iter().sum::<f64>();
+                if (most - bare).abs() > 0.001 {
+                    assert_eq!(
+                        of_column[0].3.is_some_and(is_hatched_at),
+                        most > bare,
+                        "round {round}, column {column}: {has:?}"
+                    );
+                }
+                let after_it = of_column[1..].iter();
+                assert!(
+                    after_it
+                        .clone()
+                        .all(|rect| !rect.3.is_some_and(is_hatched_at))
+                );
+            }
+            // every rect is on the bar, and a share of a column is on a whole column
+            for &(x0, x1, _, share) in &painted {
+                assert!(0.0 <= x0 && x0 < x1 && f64::from(x1) <= width + 1.0);
+                if let Some(opacity) = share {
+                    assert_eq!((x0.fract(), x1 - x0), (0.0, 1.0));
+                    assert!(0.0 < opacity && opacity <= 1.0);
+                }
+            }
+        }
+    }
+
+    /// A column of the strip of the actions in flight has the most that were in flight at
+    /// any time of it: the largest of the buckets that it covers. So the peak that the
+    /// strip says is the same however wide its columns are and wherever they start, and
+    /// with all of the actions in view it is the peak of the whole command.
+    #[test]
+    fn a_column_of_the_in_flight_strip_has_the_largest_of_the_buckets_that_it_covers() {
+        // eight buckets of 100 each
+        let in_flight = [1, 5, 2, 9, 3, 0, 7, 4];
+        let window = (0, 800);
+        let column = |t: f64, length: f64| in_flight_in_column(&in_flight, window, t, length);
+        // one bucket, and no part of the next
+        assert_eq!(column(0.0, 100.0), Some(1));
+        assert_eq!(column(300.0, 100.0), Some(9));
+        assert_eq!(column(310.0, 20.0), Some(9));
+        // more than one: the largest of them, wherever in the column it is
+        assert_eq!(column(0.0, 200.0), Some(5));
+        assert_eq!(column(150.0, 100.0), Some(5));
+        assert_eq!(column(250.0, 400.0), Some(9));
+        assert_eq!(column(400.0, 300.0), Some(7));
+        // a column that reaches into the buckets from before them, or past their end
+        assert_eq!(column(-100.0, 150.0), Some(1));
+        assert_eq!(column(750.0, 150.0), Some(4));
+        assert_eq!(column(-1_000.0, 5_000.0), Some(9));
+        // and one that is at no time of theirs
+        assert_eq!(column(-200.0, 100.0), None);
+        assert_eq!(column(-100.0, 100.0), None);
+        assert_eq!(column(800.0, 100.0), None);
+        assert_eq!(in_flight_in_column(&[], window, 0.0, 100.0), None);
+
+        // Columns of any width, laid from any start: the largest of them is the largest
+        // bucket. A column that had the bucket at its start alone would miss it.
+        for width in [1.0, 7.0, 33.0, 100.0, 250.0, 333.0, 800.0] {
+            for start in [0.0, -50.0, -249.0] {
+                let columns = (0..2_000).map(|c| start + f64::from(c) * width);
+                let peak = columns.filter_map(|t| column(t, width)).max();
+                assert_eq!(peak, Some(9), "columns of {width} from {start}");
+            }
+        }
     }
 
     /// A trace whose every action is instantaneous has a span of zero, and

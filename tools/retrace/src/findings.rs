@@ -505,6 +505,7 @@ fn cp_wait_share(
             ("download", st.download_us),
             ("memory hold", st.memory_hold_us),
             ("discarded run", st.discarded_run_us),
+            ("local slot wait", st.local_queue_us),
             ("submit window", d.si.submit[i]),
         ] {
             if us > 0 {
@@ -1251,6 +1252,40 @@ mod tests {
         assert_eq!(row.opportunity_us, Some(13_000_000));
         assert!(row.detail.contains("memory hold 9.00s"), "{}", row.detail);
         assert!(row.detail.contains("discarded run 4.00s"), "{}", row.detail);
+    }
+
+    #[test]
+    fn cp_non_execution_details_name_the_wait_for_a_local_slot() {
+        let trace = format!(
+            "[\n{},\n",
+            serde_json::json!({
+                "ph":"X", "cat":"recipe", "name":"waited", "ts":0, "dur":20_000_000,
+                "args":{"stages":{
+                    "execute_us":6_000_000, "local_queue_us":13_000_000, "daemon_us":1_000_000,
+                }},
+            })
+        );
+        let graph = "{\"graph\":{\"enc\":2}}\n{\"t\":\"waited\",\"d\":[]}\n";
+        let (tr, g, _scratch) = write_pair(&trace, graph, "waited");
+        let x = load_extras(&tr);
+        assert!(x.source_error.is_none());
+        let f = Facts::for_run(&tr, &x, None).unwrap();
+        let (b, _) = crate::dag::build_full(&tr, &g, None).unwrap();
+        let si = sim::sim_input(&b, &x);
+        let d = DagCtx::new(&b, &si);
+        let report = findings(&f, Some(&d));
+        let row = report
+            .rows
+            .iter()
+            .find(|r| r.class == "cp_wait_share")
+            .unwrap();
+        // without the wait, the step is its run and the second that nothing explains
+        assert_eq!(row.opportunity_us, Some(13_000_000));
+        assert!(
+            row.detail.contains("local slot wait 13.00s"),
+            "{}",
+            row.detail
+        );
     }
 
     #[test]

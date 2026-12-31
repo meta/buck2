@@ -63,6 +63,7 @@ use crate::types::CLASS_NAMES;
 use crate::types::F_CACHE_HIT;
 use crate::types::F_FAILED;
 use crate::types::F_NOT_RECIPE;
+use crate::types::F_STEP;
 use crate::types::F_TEST;
 use crate::types::Trace;
 
@@ -445,7 +446,7 @@ fn compute_analysis_cancellable(
     let top_mem = analyses::top_memory(&f, analyses::TOP_MEMORY_N)
         .into_iter()
         .map(|r| {
-            let a = resolve(r.ev);
+            let a = Some(r.act);
             (r, a)
         })
         .collect();
@@ -887,6 +888,12 @@ pub struct Ready {
     pub activity_cache: HashMap<usize, Vec<(i64, i64, crate::activity::Stretch)>>,
     pub activity_state: Vec<u8>,
     pub activity_cache_intervals: usize,
+    /// How long a frame goes on reading the stretches of the bars in view, once it has
+    /// read those of one. The rest are read in the frames after it.
+    pub activity_read_limit: std::time::Duration,
+    /// For the bar that the pointer was last over, by its index: what the pointer over it
+    /// says that the bar has, which is read from the bar's record once.
+    pub bar_has: Option<(usize, Vec<String>)>,
     /// per act, the recorded `stages.cache_query_us`: `None` when the
     /// record has no such key, which is distinct from a measured zero
     pub lookup_cache: HashMap<usize, Option<i64>>,
@@ -914,9 +921,12 @@ pub struct Ready {
     /// along with them
     pub cp_evidence: HashMap<usize, detail::StepEvidence>,
     pub panels: Panels,
+    /// The longest rows of the command: its actions, its tests and its own steps
     pub longest: Vec<usize>,
     /// What each of `longest` moved, read from its record when the list is built
     pub longest_data: HashMap<usize, detail::DataMoved>,
+    /// What each of `longest` is, as the list's `Type` column says it
+    pub longest_kinds: HashMap<usize, &'static str>,
     pub failed_list: Vec<usize>,
     pub cp_list: Vec<usize>,
     /// act -> lowercase RE digest, built lazily by `ensure_digest_ix`
@@ -1079,7 +1089,7 @@ impl Ready {
             n_events,
             span: selected.span_us.max(1),
             busy,
-            nlanes: selected.lanes as i64,
+            at_once: selected.at_once as i64,
             cache_events: Some((nhits, restored)),
         });
         // fit the *plot*, not the window: dividing the span by the
@@ -1142,6 +1152,8 @@ impl Ready {
             activity_cache: HashMap::new(),
             activity_state: vec![0; n_acts],
             activity_cache_intervals: 0,
+            activity_read_limit: canvas::READING_IN_A_FRAME,
+            bar_has: None,
             lookup_cache: HashMap::new(),
             anc_set: None,
             anc_list: Vec::new(),
@@ -1159,6 +1171,7 @@ impl Ready {
             panels: Panels::default(),
             longest: Vec::new(),
             longest_data: HashMap::new(),
+            longest_kinds: HashMap::new(),
             failed_list,
             cp_list: Vec::new(),
             digest_ix: None,
@@ -2695,6 +2708,67 @@ fn critical_path_button(
     clicked
 }
 
+/// How many rows of each kind the list of what took longest has, at most.
+const LONGEST_OF_A_KIND: usize = 60;
+
+/// The rows of the list of what took longest, of the run `run`: its longest actions, the
+/// longest tests of its command and the longest parts of the command's own work, each
+/// kind ranked by itself and [`LONGEST_OF_A_KIND`] of each at most, as `--json=longest`
+/// has them: where the actions are cut short, a part of the command's own work is among
+/// them only where it took at least as long as the shortest action that is. They are in
+/// the order of how long each took: of two of one length an action is before a test or a
+/// part of the command's own work, and the one that started first before the other.
+fn longest_rows(tr: &Trace, run: Option<&str>) -> Vec<usize> {
+    let in_run = |&i: &usize| {
+        let row = &tr.acts[i];
+        !row.is_bookkeeping() && tr.action_in_run(row, run)
+    };
+    let rows: Vec<usize> = (0..tr.acts.len()).filter(in_run).collect();
+    let kind = |i: usize| analyses::Ranked::of_flags(tr.acts[i].flags);
+    let order = |i: usize| {
+        let row = &tr.acts[i];
+        let own = row.flags & F_NOT_RECIPE != 0;
+        (std::cmp::Reverse(row.dur), (own, row.ts, row.seq))
+    };
+    analyses::longest_of_each_kind(&rows, kind, order, LONGEST_OF_A_KIND)
+}
+
+/// The entry of the Analysis menu that opens the list of the longest rows of the command:
+/// see [`longest_rows`]. The list is made as it is first asked for.
+fn longest_button(app: &mut Ready, ui: &mut egui::Ui, ctx: &egui::Context) {
+    if !ui.button(panels::LONGEST.title).clicked() {
+        return;
+    }
+    if app.longest.is_empty() {
+        let idx = longest_rows(&app.tr, app.run_id.as_deref());
+        for &i in &idx {
+            let row = &app.tr.acts[i];
+            let record = load_full(&app.tr, row.off, row.len);
+            // what the row is: by its record, and for a row that cannot be read by its flags
+            let own = match &record {
+                Some(record) => analyses::OwnWork::of_record(record),
+                None if row.flags & F_STEP != 0 => Some(analyses::OwnWork::Step),
+                None if row.flags & F_TEST != 0 => Some(analyses::OwnWork::Test),
+                None => None,
+            };
+            let kind = match (own, &record) {
+                (Some(own), _) => own.in_a_table(),
+                (None, Some(record)) => analyses::type_in_a_table(record),
+                // an action whose row cannot be read does not say what it builds
+                (None, None) => "action",
+            };
+            app.longest_kinds.insert(i, kind);
+            if let Some(record) = record {
+                let moved = detail::DataMoved::of(&record["args"]);
+                app.longest_data.insert(i, moved);
+            }
+        }
+        app.longest = idx;
+    }
+    panels::LONGEST.open(app, ctx);
+    ui.close();
+}
+
 fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
     egui::Panel::top("bar").show(root, |ui| {
         ui.horizontal(|ui| {
@@ -2723,9 +2797,16 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 }
                 if !actions {
                     // What is worked out from the actions of a command is not offered for one
-                    // that ran none, whether or not it ran tests.
+                    // that ran none, whether or not it ran tests. The tables that rank the
+                    // rows of a command have its tests.
                     if timeline {
                         ui.separator();
+                        if ui.button(panels::TOP_MEM.title).clicked() {
+                            panels::TOP_MEM.open(app, ctx);
+                            app.ensure_analysis();
+                            ui.close();
+                        }
+                        longest_button(app, ui, ctx);
                     }
                     if !path {
                         no_critical_path_button(ui, "Critical Path");
@@ -2745,29 +2826,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                     }
                 }
                 ui.separator();
-                if ui.button(panels::LONGEST.title).clicked() {
-                    if app.longest.is_empty() {
-                        let mut idx: Vec<usize> = (0..app.tr.acts.len())
-                            .filter(|&i| {
-                                app.tr.acts[i].flags & F_NOT_RECIPE == 0
-                                    && app.tr.action_in_run(&app.tr.acts[i], app.run_id.as_deref())
-                            })
-                            .collect();
-                        idx.sort_unstable_by_key(|&i| std::cmp::Reverse(app.tr.acts[i].dur));
-                        idx.truncate(60);
-                        app.longest_data = idx
-                            .iter()
-                            .filter_map(|&i| {
-                                let a = &app.tr.acts[i];
-                                let record = load_full(&app.tr, a.off, a.len)?;
-                                Some((i, detail::DataMoved::of(&record["args"])))
-                            })
-                            .collect();
-                        app.longest = idx;
-                    }
-                    panels::LONGEST.open(app, ctx);
-                    ui.close();
-                }
+                longest_button(app, ui, ctx);
                 let entry = format!("{} ({})", panels::FAILED.title, app.failed_list.len());
                 if ui
                     .add_enabled(!app.failed_list.is_empty(), egui::Button::new(entry))
@@ -4133,6 +4192,151 @@ mod tests {
 
     /// The fixture at `path` as a load hands a build over: its trace, with the graph of the
     /// fixture that goes with it by its name.
+    /// The list of what took longest has the longest rows of each kind, 60 of each at most:
+    /// the tests of a command, whose bars are as long as their waits, leave its longest
+    /// actions in the list. Of two rows of one length an action is before a test, and of
+    /// two actions the one that started first.
+    #[test]
+    fn the_list_of_what_took_longest_has_the_longest_rows_of_each_kind() {
+        let row = |cat: &str, name: &str, ts: i64, dur: i64, args: &str| {
+            format!(
+                "{{\"ph\":\"X\",\"cat\":\"{cat}\",\"name\":\"{name}\",\"ts\":{ts},\"dur\":{dur},\
+                 \"args\":{{\"run\":\"r\"{args}}}}}"
+            )
+        };
+        let mut rows = vec![
+            "[".to_owned(),
+            "{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_start\",\"ts\":1000,\"args\":{\"run\":\"r\"}}".to_owned(),
+        ];
+        // 70 actions of 100 to 169 µs and 70 tests of 1000 to 1069 µs: every test is
+        // longer than every one of these actions
+        for i in 0..70 {
+            rows.push(row("recipe", &format!("a{i}"), 2000 + i, 100 + i, ""));
+            let test = ",\"src\":\"test_run\",\"test\":{\"what\":\"run\"}";
+            rows.push(row("test", &format!("t{i}"), 3000 + i, 1000 + i, test));
+        }
+        // an action as long as the shortest test that the list has, and one as long as
+        // the longest of the 70 actions that started before it
+        rows.push(row("recipe", "long", 2500, 1010, ""));
+        rows.push(row("recipe", "twin", 1500, 169, ""));
+        // Parts of the command's own work: one that took longer than every action, one as
+        // long as the shortest action that the list has, and two that took less.
+        for (name, dur) in [
+            ("waited", 5000),
+            ("as long", 112),
+            ("synced", 50),
+            ("linked", 1),
+        ] {
+            let step = ",\"step\":{\"what\":\"FileWatcher\"}";
+            rows.push(row("command", name, 1000, dur, step));
+        }
+        rows.push("{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_end\",\"ts\":9000,\"args\":{\"run\":\"r\",\"exit\":0}}".to_owned());
+        rows.push("]\n".to_owned());
+        let (path, _scratch) = crate::scratch_path("longest-of-each-kind.json");
+        std::fs::write(&path, rows.join("\n")).unwrap();
+        let tr = parse::parse(path.to_str().unwrap()).unwrap();
+
+        let longest = longest_rows(&tr, None);
+        let name = |i: &usize| tr.names[tr.acts[*i].name as usize].as_str();
+        let of_kind = |kind: analyses::Ranked| {
+            let is = |i: &&usize| analyses::Ranked::of_flags(tr.acts[**i].flags) == kind;
+            longest.iter().filter(is).map(name).collect::<Vec<_>>()
+        };
+        let (actions, tests) = (
+            of_kind(analyses::Ranked::Action),
+            of_kind(analyses::Ranked::Test),
+        );
+        assert_eq!((actions.len(), tests.len()), (60, 60));
+        // The actions are cut short, at `a12` of 112 us: a part of the command's own work
+        // that took less than that is not among what took longest.
+        assert_eq!(of_kind(analyses::Ranked::OwnWork), ["waited", "as long"]);
+        // the longest of each kind, down to the sixtieth
+        assert_eq!(actions[..4], ["long", "twin", "a69", "a68"]);
+        assert_eq!(actions[59], "a12");
+        assert_eq!((tests[0], tests[59]), ("t69", "t10"));
+        // together, in the order of how long each took
+        let took: Vec<i64> = longest.iter().map(|i| tr.acts[*i].dur).collect();
+        assert!(took.is_sorted_by(|a, b| a >= b), "{took:?}");
+        let names: Vec<&str> = longest.iter().map(name).collect();
+        assert_eq!(names[..2], ["waited", "t69"]);
+        assert_eq!(names[59..63], ["t11", "long", "t10", "twin"]);
+        // of two of one length, the action is first
+        assert_eq!(names[120..], ["a12", "as long"]);
+
+        // A command with fewer actions than the list has room for: every part of its own
+        // work is in the list, however little it took.
+        let few: Vec<String> = rows
+            .iter()
+            .filter(|row| !row.contains("\"cat\":\"recipe\"") || row.contains("\"name\":\"a1"))
+            .cloned()
+            .collect();
+        let (path, _scratch) = crate::scratch_path("longest-with-few-actions.json");
+        std::fs::write(&path, few.join("\n")).unwrap();
+        let tr = parse::parse(path.to_str().unwrap()).unwrap();
+        let longest = longest_rows(&tr, None);
+        let names: Vec<&str> = longest
+            .iter()
+            .map(|i| tr.names[tr.acts[*i].name as usize].as_str())
+            .collect();
+        // `a1` and `a10` to `a19`, the 60 tests and the four parts
+        assert_eq!(names.len(), 11 + 60 + 4);
+        assert_eq!(names[names.len() - 2..], ["synced", "linked"]);
+    }
+
+    /// A bar that starts before its command does: the ruler of such a trace starts with
+    /// the bar. A program that selects the bar is told where it starts on the ruler, which
+    /// is what it gives to be shown a stretch, and what the pointer over the bar says of
+    /// its start, in the same words.
+    #[test]
+    fn a_program_is_told_of_a_bar_before_its_command_what_the_pointer_says() {
+        let trace = |command_starts: i64| {
+            let rows = [
+                "[".to_owned(),
+                format!(
+                    "{{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_start\",\"ts\":{command_starts},\
+                     \"args\":{{\"run\":\"r\"}}}}"
+                ),
+                "{\"ph\":\"X\",\"cat\":\"command\",\"name\":\"file watcher sync\",\"ts\":1000000,\
+                 \"dur\":7000000,\"args\":{\"run\":\"r\",\"step\":{\"what\":\"FileWatcher\"}}}"
+                    .to_owned(),
+                "{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"compile\",\"ts\":8000000,\"dur\":2000000,\
+                 \"args\":{\"run\":\"r\"}}"
+                    .to_owned(),
+                "{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_end\",\"ts\":20000000,\
+                 \"args\":{\"run\":\"r\",\"exit\":0}}"
+                    .to_owned(),
+                "]\n".to_owned(),
+            ];
+            let (path, _scratch) = crate::scratch_path("a-bar-before-its-command.json");
+            std::fs::write(&path, rows.join("\n")).unwrap();
+            Ready::new(parse::parse(path.to_str().unwrap()).unwrap(), None)
+        };
+        // the sync starts 5 s before its command, which starts 6 s into the log
+        let mut app = trace(6_000_000);
+        assert_eq!(app.tr.origin(), crate::types::Origin::Command);
+        let selected = |app: &mut Ready, name: &str| driver::Driven::select(app, name).unwrap();
+        assert_eq!(
+            selected(&mut app, "file watcher sync"),
+            "selected file watcher sync, which starts at 0.000 s on the ruler and takes 7.000 s; \
+             it started 5.0 s before the command"
+        );
+        assert_eq!(
+            selected(&mut app, "compile"),
+            "selected compile, which starts at 7.000 s on the ruler and takes 2.000 s; it \
+             started 2.0 s into the command"
+        );
+        // where the ruler starts with the command, the one time is the time of both
+        let mut app = trace(1_000_000);
+        assert_eq!(
+            selected(&mut app, "file watcher sync"),
+            "selected file watcher sync, which starts at 0.000 s and takes 7.000 s"
+        );
+        assert_eq!(
+            selected(&mut app, "compile"),
+            "selected compile, which starts at 7.000 s and takes 2.000 s"
+        );
+    }
+
     fn loaded_fixture(path: &str) -> anyhow::Result<LoadedTrace> {
         let graph = graph::sibling_graph_path(path).map(|graph| graph::load_graph(&graph));
         Ok(LoadedTrace::read(parse::parse(path)?, graph))

@@ -102,11 +102,30 @@ pub fn envelope(color: Color32) -> Color32 {
     color.gamma_multiply(0.5)
 }
 
-/// A run of a command that buck2 stopped and discarded: `color`, the bar's own, as it shows
-/// through `ground`, the pale ground of a bar. The stretch is plainly part of the bar, and
-/// plainly not one in which the command was at work.
-pub fn discarded_run(color: Color32, ground: Color32) -> Color32 {
+/// A stretch of a bar in which the command was not at work: `color`, the bar's own, as it
+/// shows through `ground`, the pale ground of a bar. The stretch is plainly part of the bar,
+/// and plainly not one in which the command was at work. A wait for a slot on the build
+/// machine is drawn so, and so is a run that buck2 killed and discarded, with a hatch
+/// over it.
+pub fn not_at_work(color: Color32, ground: Color32) -> Color32 {
     ground.lerp_to_gamma(color, 0.4)
+}
+
+/// `color` for what has a share of a column of pixels of a bar: as faint as `opacity`
+/// says, so that what is painted in it is left that share once the rest of the column is
+/// painted over it.
+pub fn of_a_share(color: Color32, opacity: f32) -> Color32 {
+    if opacity < 1.0 {
+        color.gamma_multiply(opacity)
+    } else {
+        color
+    }
+}
+
+/// What is seen where `color` is painted over `under` as faint as `opacity` says, as
+/// [`of_a_share`] makes it: what a column of pixels of a bar ends up as, kind by kind.
+pub fn under_a_share(under: Color32, color: Color32, opacity: f32) -> Color32 {
+    under.lerp_to_gamma(color, opacity)
 }
 
 /// Along the top of the bar of an action whose result came from a cache.
@@ -260,9 +279,10 @@ mod tests {
     use crate::gui::scanned;
 
     /// Every color that hatching is drawn over, in the two schemes: the color of a bar (a
-    /// class's, or that of a failure), the pale tint of a run that was discarded, a stage's
-    /// color (a hold's and execution's green among them), the ground of a bar and the color
-    /// of what was not measured.
+    /// class's, or that of a failure), the pale tint of a run that was discarded, which is
+    /// also the tint of a wait for a local slot, a stage's color (a hold's, execution's
+    /// green and that of a wait for a local slot among them), the ground of a bar and the
+    /// color of what was not measured.
     fn hatched_fills() -> Vec<(&'static str, Color32)> {
         let schemes = [
             ("default", config::Palette::builtin()),
@@ -285,7 +305,7 @@ mod tests {
             let of_scheme = bars
                 .iter()
                 .copied()
-                .chain(bars.iter().map(|bar| discarded_run(*bar, ground)))
+                .chain(bars.iter().map(|bar| not_at_work(*bar, ground)))
                 .chain(stages)
                 .chain([ground, rgb(palette.ui[config::UI_UNMEASURED])]);
             fills.extend(of_scheme.map(|fill| (scheme, fill)));
@@ -337,6 +357,29 @@ mod tests {
     fn hatching_is_easy_to_tell_on_every_color_that_it_is_drawn_over() {
         for (scheme, fill) in hatched_fills() {
             told_and_read(scheme, fill);
+        }
+        // Among them are the colors of what a command itself did and of a wait for a local
+        // slot: the bar of the class `command` and its pale tint, and the stage of the wait,
+        // which a wait that was cancelled is hatched over in a chronology.
+        let fills = hatched_fills();
+        let held = |scheme: &str, fill: Color32| fills.contains(&(scheme, fill));
+        let wait = crate::detail::STAGES
+            .iter()
+            .position(|stage| stage.key == "local_queue_us")
+            .expect("the wait for a local slot is a stage");
+        for (scheme, palette) in [
+            ("default", config::Palette::builtin()),
+            (
+                "color-vision-deficiency",
+                config::Palette::color_vision_deficiency(),
+            ),
+        ] {
+            let command = rgb(palette.class[usize::from(crate::types::CLASS_COMMAND)]);
+            let ground = rgb(palette.ui[config::UI_STAGE_TAIL]);
+            assert!(held(scheme, command), "{scheme}");
+            assert!(held(scheme, not_at_work(command, ground)), "{scheme}");
+            let waited = palette.stage[wait].expect("the wait has a color of its own");
+            assert!(held(scheme, rgb(waited)), "{scheme}");
         }
         for red in (0..=255u8).step_by(15) {
             for green in (0..=255u8).step_by(15) {
@@ -407,7 +450,7 @@ mod tests {
         // test's discarded run has dark lines that are 3:1 from the black words and from it.
         let test = usize::from(crate::types::CLASS_TEST);
         let ground = rgb(builtin.ui[config::UI_STAGE_TAIL]);
-        let tint = discarded_run(rgb(builtin.class[test]), ground);
+        let tint = not_at_work(rgb(builtin.class[test]), ground);
         let lines = hatch_on(tint);
         assert!(on_the_side_of_the_words(lines, tint));
         assert!(from(lines, Color32::BLACK) >= 3.0 && from(lines, tint) >= 3.0);
@@ -431,7 +474,7 @@ mod tests {
         assert!(from(lines, Color32::WHITE) >= 3.0 && from(lines, dark_grey) >= 3.0);
         // The tint of that bar's discarded run is a color that no grey is 3:1 from with the
         // words too: the lines keep 3:1 from the tint, and the words are 2.8:1 from them.
-        let tint = discarded_run(dark_grey, rgb(second.ui[config::UI_STAGE_TAIL]));
+        let tint = not_at_work(dark_grey, rgb(second.ui[config::UI_STAGE_TAIL]));
         let lines = hatch_on(tint);
         assert!(!a_grey_is_far_from_both(tint));
         assert!(from(lines, tint) >= 3.0);

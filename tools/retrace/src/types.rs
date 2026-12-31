@@ -45,15 +45,19 @@ pub const F_CACHE_HIT: u8 = 2;
 pub const F_NOT_RECIPE: u8 = 4;
 /// `cat` is `"test"`: a test listing or a test process of a `buck2 test` command. Such a
 /// row is no action, so it has [`F_NOT_RECIPE`] too, but it is work of the command that
-/// the timeline shows in a band of its own, and that a person can find and open.
+/// the timeline shows in its first lanes, and that a person can find and open.
 pub const F_TEST: u8 = 8;
 /// `cat` is `"command"`: a step of the command itself, such as a wait for another command
 /// or the sending of a file to a device. Such a row is no action, so it has
-/// [`F_NOT_RECIPE`] too, but it is work of the command that the timeline shows in a band of
-/// its own, and that a person can find and open.
+/// [`F_NOT_RECIPE`] too, but it is work of the command that the timeline shows in its
+/// first lanes, in a colour of its own, and that a person can find and open.
 pub const F_STEP: u8 = 16;
 /// The rows that are work of the command and no action: its tests, and its own steps.
 pub const F_OWN_WORK: u8 = F_TEST | F_STEP;
+
+/// The category (`args.src`) of the row of a test listing. The row of a test process has
+/// another.
+pub const TEST_LISTING_CATEGORY: &str = "test_listing";
 
 pub const NO_STR: u32 = u32::MAX;
 
@@ -72,9 +76,10 @@ pub fn micros_value(v: &serde_json::Value) -> Option<i64> {
     }
 }
 
-/// A labelled group of rows: the tests of the command, the buck2 daemon's packed
-/// concurrency lanes, or the trailing cache/phase rows. Content occupies `base..base+nrows`
-/// with no row reserved for the label, so a row index is a lane number.
+/// A labelled group of rows: the buck2 daemon's packed concurrency lanes, which the tests
+/// of the command and its own steps are in too, or the trailing cache/phase rows. Content
+/// occupies `base..base+nrows` with no row reserved for the label, so a row index is a
+/// lane number.
 #[derive(Debug, bincode::Encode, bincode::Decode)]
 pub struct Band {
     pub base: u32,
@@ -172,7 +177,7 @@ pub struct RunInfo {
     /// they ran. `None` for a command that ran no test.
     pub tests: Option<serde_json::Value>,
     /// What the `run_end` record says of buck2's memory-pressure scheduler: how many
-    /// commands it held back or stopped, for how long, and the most memory in use. `None`
+    /// commands it held back, killed or froze, for how long, and the most memory in use. `None`
     /// for a log with no event of the scheduler, which says nothing of whether it held any.
     pub guard: Option<serde_json::Value>,
     /// What the `run_end` record says of the rows of the command's own steps: how many
@@ -191,6 +196,25 @@ pub struct RunInfo {
     pub ended: bool,
     pub duplicate_records: usize,
     pub end_ts: Option<i64>,
+}
+
+impl RunInfo {
+    /// When the command of the run started, where the run says so. A start at the first of
+    /// all times is none: a trace made by hand can have it there, and a log with no start
+    /// time in its header was once converted so.
+    pub fn start_us(&self) -> Option<i64> {
+        (self.started && self.ts > 0).then_some(self.ts)
+    }
+
+    /// What a moment of the run is told from, and when that is: the start of the command,
+    /// where the run says when it started, and else `first_bar`, the start of the earliest
+    /// bar of its trace.
+    pub fn clock(&self, first_bar: i64) -> (i64, Origin) {
+        match self.start_us() {
+            Some(started) => (started, Origin::Command),
+            None => (first_bar, Origin::FirstBar),
+        }
+    }
 }
 
 #[derive(Default, Debug)]
@@ -1135,11 +1159,13 @@ pub struct Trace {
     /// The opened generation the offsets address. Never reopen `path`
     /// for a lazy read: another ingest may have replaced that name.
     pub(crate) source: TraceSource,
-    /// Grouped by lane, timestamp-ascending within each lane. `Lane::start..end`,
-    /// culling and `selected_summary`'s lane count rely on this order; do not reorder.
+    /// Grouped by lane, timestamp-ascending within each lane. `Lane::start..end` and
+    /// culling rely on this order; do not reorder.
     pub acts: Vec<Act>,
     pub names: Vec<String>,
     pub lanes: Vec<Lane>,
+    /// The most actions that were there at one time, which the summary line says.
+    pub at_once: AtOnce,
     pub span: i64,
     pub t0_abs: i64, // original min ts (us since epoch) before rebase
     /// Sum of action durations in microseconds. Parsing rejects totals above
@@ -1179,38 +1205,50 @@ impl Trace {
         self.runs.iter().all(|r| r.run == run) && self.run_ids.iter().all(|id| id == run)
     }
 
+    /// The time that the start of a row of the run `run` is told from: the start of its
+    /// command, or the start of the first bar of the trace where the run does not say when
+    /// its command started.
     pub fn run_origin_us(&self, run: Option<&str>) -> i64 {
         self.runs
             .iter()
             .find(|r| run.is_none_or(|id| r.run == id))
-            .map(|r| r.ts)
+            .and_then(RunInfo::start_us)
             .unwrap_or(self.t0_abs)
     }
 
     /// The selected run's actions in figures: how many, how many failed or were cache hits,
-    /// the lanes they sit on and the time from the first start to the last end. The summary
-    /// line, the overview and the header of `--json` all take them from here.
+    /// the most of them that were there at one time and the time from the first start to the
+    /// last end. The summary line, the overview and the header of `--json` all take them
+    /// from here.
     pub fn selected_summary(&self, run: Option<&str>) -> SelectedSummary {
         let mut summary = SelectedSummary::default();
-        let mut last_lane = None;
+        let mut of_the_trace = 0usize;
         let mut first = None::<i64>;
         let mut end = None::<i64>;
         for action in &self.acts {
-            if action.flags & F_NOT_RECIPE != 0 || !self.action_in_run(action, run) {
+            if action.flags & F_NOT_RECIPE != 0 {
+                continue;
+            }
+            of_the_trace += 1;
+            if !self.action_in_run(action, run) {
                 continue;
             }
             summary.actions += 1;
             summary.cache_hits += usize::from(action.flags & F_CACHE_HIT != 0);
             summary.failed += usize::from(action.flags & F_FAILED != 0);
-            if last_lane != Some(action.lane) {
-                summary.lanes += 1;
-                last_lane = Some(action.lane);
-            }
             first = Some(first.map_or(action.ts, |ts| ts.min(action.ts)));
             let action_end = action.ts.saturating_add(action.dur);
             end = Some(end.map_or(action_end, |ts| ts.max(action_end)));
         }
         summary.span_us = first.zip(end).map_or(0, |(a, b)| b - a);
+        // of all the actions where they are all of the run, and else of the run's own
+        summary.at_once = if summary.actions == of_the_trace {
+            self.at_once.all as usize
+        } else {
+            let place = run.and_then(|run| self.run_ids.iter().position(|id| id == run));
+            let of_run = place.and_then(|place| self.at_once.of_run.get(place));
+            of_run.map_or(0, |most| *most as usize)
+        };
         summary
     }
 
@@ -1263,6 +1301,17 @@ impl Trace {
             .unwrap_or(&[])
     }
 
+    /// What the time that [`Self::run_origin_us`] gives is the time of: what the note at
+    /// the pointer and a detail tell the start of a row from. With one run that says when
+    /// it started, that is zero on the ruler too, but for a bar that starts before its run.
+    pub fn origin(&self) -> Origin {
+        match self.runs.as_slice() {
+            [run] if run.start_us().is_some() => Origin::Command,
+            [] | [_] => Origin::FirstBar,
+            _ => Origin::SelectedRun,
+        }
+    }
+
     /// The run with the Command ID `run_id`, or the trace's first run when none is asked for.
     pub fn run_named(&self, run_id: Option<&str>) -> Option<&RunInfo> {
         match run_id {
@@ -1272,12 +1321,39 @@ impl Trace {
     }
 }
 
+/// The most actions that were there at one time. An action is there from its start to its
+/// end, and for a microsecond where it has no length: one that ends as another starts is
+/// not there with it. That is how many lanes the actions take where nothing else is in
+/// their lanes, so it is a figure of the build, whatever else its command did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, bincode::Encode, bincode::Decode)]
+pub struct AtOnce {
+    /// Of all the actions of the trace.
+    pub all: u32,
+    /// Of the actions of each run, by the place of the run's name in [`Trace::run_ids`],
+    /// where the actions are of more than one run. Empty where they are of one.
+    pub of_run: Vec<u32>,
+}
+
+/// What the start of a row is told from, where the window says it in words.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Origin {
+    /// The start of the command: the trace has one run, which says when it started.
+    #[default]
+    Command,
+    /// The start of the selected run: the trace has several runs.
+    SelectedRun,
+    /// The start of the earliest bar: the trace does not say when its command started.
+    FirstBar,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SelectedSummary {
     pub actions: usize,
     pub failed: usize,
     pub cache_hits: usize,
-    pub lanes: usize,
+    /// The most of the actions that were there at one time: see [`AtOnce`]. The timeline
+    /// can have more lanes, with the tests and the command's own work in them.
+    pub at_once: usize,
     pub span_us: i64,
 }
 
@@ -1447,7 +1523,7 @@ impl Seek for TraceReader<'_> {
     }
 }
 
-pub const CLASS_NAMES: [&str; 8] = [
+pub const CLASS_NAMES: [&str; 9] = [
     "object",
     "library",
     "binary",
@@ -1456,10 +1532,14 @@ pub const CLASS_NAMES: [&str; 8] = [
     "other",
     "cache",
     "test",
+    "command",
 ];
 
 /// The class of a test's row, as `Act::color` has it: its place in [`CLASS_NAMES`].
 pub const CLASS_TEST: u8 = 7;
+/// The class of the row of a step of the command itself: what the command did that is no
+/// action and no test.
+pub const CLASS_COMMAND: u8 = 8;
 /// The class of a row that is of no other class.
 pub const CLASS_OTHER: u8 = 5;
 

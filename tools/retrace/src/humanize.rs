@@ -14,6 +14,13 @@
 //! clock durations where readers need to compare long spans precisely.
 //! Keep formatting separate from the raw values used for sorting and analysis.
 
+/// A time told from a start, with its sign: one before the start has a minus, and no plus
+/// before it. What it is told from is said beside it, never left out.
+pub fn offset(us: i64) -> String {
+    let sign = if us < 0 { "" } else { "+" };
+    format!("{sign}{}", dur(us as f64))
+}
+
 /// Decimal single-unit duration from microseconds. Pairs with a raw value
 /// for sorting: display this, sort on the µs integer.
 pub fn dur(us: f64) -> String {

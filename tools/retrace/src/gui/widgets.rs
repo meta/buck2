@@ -31,6 +31,97 @@ pub fn fail_color() -> egui::Color32 {
     config::ui_color(config::UI_FAILURE)
 }
 
+/// Whether `text` is the address of a page that a browser opens, to the letter, and
+/// nothing else. The window draws such a text as a link, and a press hands the text to the
+/// system as it is.
+///
+/// A log is input that anyone can write. What the system does with a text that is no
+/// address is not to open a page: it can open a file of that name. And a text that a
+/// parser of addresses reads as another address than the one that is written would be
+/// shown as one page and open another. So a text is an address only where such a parser
+/// reads it as the very text that is written:
+///
+/// - every character is a printing ASCII character: no space, no control character;
+/// - it starts with `http://` or `https://`, in small letters;
+/// - then a host: labels of small letters, digits and hyphens, with one dot between two.
+///   A label starts and ends with a letter or a digit and does not start with `xn--`, and
+///   the last label starts with a letter, so that the host is a name and no number. A
+///   host has no user name before it;
+/// - then, if any, a colon and a port: up to five digits with no zero before them, 65535
+///   at most, and not the port that the scheme has anyway;
+/// - then a path, which starts with `/` and has no segment that is `.` or `..`, and after
+///   it, if any, a query after `?` and one fragment after `#`. These are of letters,
+///   digits, `-._~!$&()*+,;=:@/` and `%` before two hexadecimal digits.
+///
+/// That is fewer texts than are addresses: one with no path, one whose host is a number,
+/// or one with another character is drawn as plain text, which is what any text was
+/// before there was a link.
+///
+/// [`with_unseen_shown`] is how such a text is drawn.
+pub fn is_web_address(text: &str) -> bool {
+    let (default_port, rest) = if let Some(rest) = text.strip_prefix("https://") {
+        ("443", rest)
+    } else if let Some(rest) = text.strip_prefix("http://") {
+        ("80", rest)
+    } else {
+        return false;
+    };
+    if !text.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return false;
+    }
+    // the host and the port end where the path starts
+    let Some(slash) = rest.find('/') else {
+        return false;
+    };
+    let (authority, path) = rest.split_at(slash);
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let letter_or_digit = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let is_a_label = |label: &str| {
+        let label = label.as_bytes();
+        let ends = label.first().zip(label.last());
+        ends.is_some_and(|(first, last)| letter_or_digit(*first) && letter_or_digit(*last))
+            && label.iter().all(|b| letter_or_digit(*b) || *b == b'-')
+            && !label.starts_with(b"xn--")
+    };
+    let last_label = host.rsplit('.').next().unwrap_or_default();
+    let host_is_a_name = host.split('.').all(is_a_label)
+        && last_label
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase());
+    let port_is_read_as_written = port.is_none_or(|port| {
+        (1..=5).contains(&port.len())
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && (port.len() == 1 || !port.starts_with('0'))
+            && port.parse::<u16>().is_ok()
+            && port != default_port
+    });
+    if !host_is_a_name || !port_is_read_as_written {
+        return false;
+    }
+
+    let (before_fragment, fragment) = path.split_once('#').unwrap_or((path, ""));
+    let segments = before_fragment.split('?').next().unwrap_or_default();
+    // a parser takes a segment of dots out of the path, however the dots are written
+    let is_dots = |segment: &str| {
+        let plain = segment.replace("%2e", ".").replace("%2E", ".");
+        plain == "." || plain == ".."
+    };
+    let written_as_read = |b: u8| b.is_ascii_alphanumeric() || b"-._~!$&()*+,;=:@/%?#".contains(&b);
+    let bytes = path.as_bytes();
+    let escapes_are_whole = (0..bytes.len()).filter(|at| bytes[*at] == b'%').all(|at| {
+        let digits = bytes.get(at + 1..at + 3);
+        digits.is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+    });
+    bytes.iter().all(|b| written_as_read(*b))
+        && escapes_are_whole
+        && !fragment.contains('#')
+        && !segments.split('/').any(is_dots)
+}
+
 /// How tall a tile is: its name, and two lines under it.
 const TILE_HEIGHT: f32 = 68.0;
 
@@ -202,6 +293,12 @@ const HATCH_STEP: f32 = 4.0;
 /// the counter view marks missing measurements; the observed-activity view
 /// marks a canceled state with recorded boundaries (not unmeasured time).
 pub fn hatch(p: &egui::Painter, r: egui::Rect, fill: egui::Color32) {
+    hatch_part(p, r, fill, r.left());
+}
+
+/// [`hatch`] over `r`, which is a part of a rect that starts at `from`: the lines are
+/// those of that rect, so that they go on from one part of it to the next.
+pub fn hatch_part(p: &egui::Painter, r: egui::Rect, fill: egui::Color32, from: f32) {
     let stroke = egui::Stroke::new(1.0, colors::hatch_on(fill));
     // A line has a width and soft edges, and its ends are on the edges of `r`: what of it
     // would fall outside `r` is not drawn.
@@ -213,10 +310,12 @@ pub fn hatch(p: &egui::Painter, r: egui::Rect, fill: egui::Color32) {
     // runs so and the gaps between them are equal at any zoom.
     let pixels = p.pixels_per_point();
     let step = (HATCH_STEP * pixels).round().max(1.0) / pixels;
-    let first = r.left() - r.height();
+    let first = from - r.height();
     let first = first - ((first + r.bottom()) * pixels).rem_euclid(1.0) / pixels;
+    // the lines from the first that reaches `r` to the last that does
+    let before = ((r.left() - r.height() - first) / step).floor().max(0.0) as usize;
     let lines = ((r.right() - first) / step).ceil().max(0.0) as usize;
-    for line in 0..lines {
+    for line in before..lines {
         let x = first + line as f32 * step;
         let a = egui::pos2(x.max(r.left()), r.bottom() - (r.left() - x).max(0.0));
         let b = egui::pos2(
@@ -584,14 +683,19 @@ pub fn draw_tbl(
 /// Optional [`act_table`] extras: per-panel columns and interactions.
 #[derive(Default)]
 pub struct ActTableOpts<'a> {
-    /// Absolute origin for recorded Start values; defaults to the trace origin.
-    pub origin_us: Option<i64>,
+    /// The run that is selected: the Start of a row is told from where the detail of the
+    /// row tells it from, and the heading of the column says what that is.
+    pub run: Option<&'a str>,
     /// adds a sortable "Execution" column (execute-stage time)
     pub exec_us: Option<&'a HashMap<usize, i64>>,
     /// adds a sortable "Savings" column (\u{2026} while computing)
     pub savings_us: Option<&'a HashMap<usize, i64>>,
     /// adds sortable "Inputs" and "Outputs" columns: the data each action moved
     pub data: Option<&'a HashMap<usize, DataMoved>>,
+    /// adds a sortable "Type" column that says what kind of thing each action builds and
+    /// what each other row is, and calls the last column "Name": for a list that has the
+    /// tests of a command and what the command itself did beside its actions
+    pub kinds: Option<&'a HashMap<usize, &'static str>>,
     /// replaces the Duration column's value and sort key, so a simulated
     /// path's rows cannot disagree with the totals drawn around them
     pub dur_us: Option<&'a HashMap<usize, i64>>,
@@ -632,6 +736,45 @@ impl ActionCell {
     }
 }
 
+/// `text` with each character that a person would not see written as its number, as Rust
+/// writes one in a string: a backslash, `u`, and the number in braces. A log is input that
+/// anyone can write, and a person who reads a text of one is to see what the log has.
+pub fn with_unseen_shown(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for character in text.chars() {
+        if is_unseen(character) {
+            shown.push_str(&format!("\\u{{{:x}}}", u32::from(character)));
+        } else {
+            shown.push(character);
+        }
+    }
+    shown
+}
+
+/// Whether a character is drawn as nothing or as an empty box, or changes the order in
+/// which those around it are drawn: a control character, a soft hyphen, a mark or an
+/// override of the direction of writing, a space or a joiner of no width, a separator of
+/// lines or of paragraphs, a mark of the order of bytes, an annotation, a tag, and three
+/// that are blank where a letter would be: a joiner of marks, the pattern of no dots, a
+/// filler.
+fn is_unseen(character: char) -> bool {
+    let unseen = matches!(
+        u32::from(character),
+        0xad | 0x34f
+            | 0x61c
+            | 0x180e
+            | 0x200b..=0x200f
+            | 0x2028..=0x202e
+            | 0x2060..=0x206f
+            | 0x2800
+            | 0x3164
+            | 0xfeff
+            | 0xfff9..=0xfffb
+            | 0xe0000..=0xe007f
+    );
+    unseen || character.is_control()
+}
+
 fn selected_action_row(items: &[usize], order: &[usize], selected: Option<usize>) -> Option<usize> {
     order
         .iter()
@@ -654,10 +797,11 @@ pub fn act_table(
     opts: ActTableOpts<'_>,
 ) -> Option<(u8, bool)> {
     let ActTableOpts {
-        origin_us,
+        run,
         exec_us,
         savings_us,
         data,
+        kinds,
         dur_us,
         mut sec,
         selected,
@@ -670,15 +814,15 @@ pub fn act_table(
             .unwrap_or(tr.acts[i].dur)
     };
     let (col, desc) = sort;
-    let mut headers: Vec<&str> = vec![
-        "#",
-        if dur_us.is_some() {
-            "Recorded start"
-        } else {
-            "Start"
-        },
-        "Duration",
-    ];
+    // a time with a sign is never without what it counts from
+    let (origin_us, origin) = (tr.run_origin_us(run), tr.origin());
+    let start = if dur_us.is_some() {
+        "Recorded start"
+    } else {
+        "Start"
+    };
+    let start = format!("{start} ({})", crate::detail::told_from(origin));
+    let mut headers: Vec<&str> = vec!["#", &start, "Duration"];
     let exec_col = exec_us.map(|_| {
         headers.push("Execution");
         headers.len() as u8 - 1
@@ -687,12 +831,16 @@ pub fn act_table(
         headers.push("Savings");
         headers.len() as u8 - 1
     });
+    let kind_col = kinds.map(|_| {
+        headers.push("Type");
+        headers.len() as u8 - 1
+    });
     let data_cols = data.map(|_| {
         headers.push("Inputs");
         headers.push("Outputs");
         (headers.len() as u8 - 2, headers.len() as u8 - 1)
     });
-    headers.push("Action");
+    headers.push(if kinds.is_some() { "Name" } else { "Action" });
     let action_col = headers.len() as u8 - 1;
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| {
@@ -713,6 +861,10 @@ pub fn act_table(
             && let Some(m) = savings_us
         {
             by_map(m)
+        } else if kind_col == Some(col)
+            && let Some(m) = kinds
+        {
+            m.get(&ia).cmp(&m.get(&ib))
         } else if let Some((inputs, outputs)) = data_cols
             && (col == inputs || col == outputs)
             && let Some(m) = data
@@ -766,7 +918,7 @@ pub fn act_table(
         let a = tr.acts[idx];
         let label =
             |text: String| egui::Label::new(egui::RichText::new(text).monospace().size(11.0));
-        let start = recorded_action_start(a.ts, tr.t0_abs, origin_us.unwrap_or(tr.t0_abs));
+        let start = recorded_action_start(a.ts, tr.t0_abs, origin_us);
         let dur = dur_of(idx);
         let mut cells = vec![
             ActionCell {
@@ -774,10 +926,10 @@ pub fn act_table(
                 hover: None,
             },
             ActionCell {
-                label: label(format!("+{}", humanize::dur(start as f64))),
+                label: label(humanize::offset(start)),
                 hover: Some(format!(
-                    "Recorded +{:.3}s from the selected command's origin; not a simulated start",
-                    start as f64 / 1e6
+                    "Recorded start: {}; not a simulated start",
+                    crate::detail::started_said(start, origin)
                 )),
             },
             ActionCell {
@@ -815,6 +967,12 @@ pub fn act_table(
                      do not add."
                         .into(),
                 ),
+            });
+        }
+        if let Some(m) = kinds {
+            cells.push(ActionCell {
+                label: label(m.get(&idx).copied().unwrap_or_default().to_owned()),
+                hover: None,
             });
         }
         if let Some(m) = data {
@@ -980,6 +1138,316 @@ pub fn act_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Addresses of a page that the `url` crate reads as the very text that is written.
+    /// The system's opener parses a text with that crate, so a press on one of these opens
+    /// the page that is shown. What the crate makes of each text of these tables is as a
+    /// scratch program that was built with it recorded.
+    const ADDRESSES: &[&str] = &[
+        "https://example.com/tests/7",
+        "https://www.example.com/runs/70000000000000007",
+        "http://localhost:8080/run?id=1#top",
+        "https://test-runs.example.org:8443/a/b.c/~d/%2Fe?x=1&y=(2)#part-3",
+        "https://example.com/",
+        "https://example.com//a",
+        "https://example.com/a/",
+        "https://a.b-c.d0/x",
+        // a port that is not the one that the scheme has anyway
+        "http://example.com:0/x",
+        "https://example.com:80/x",
+        "http://example.com:443/x",
+        "https://example.com:65535/x",
+        // dots that are not a segment of dots, and dots after the path
+        "https://example.com/a/..b/...",
+        "https://example.com/a?b/../c",
+        "https://example.com/a#b/../c",
+        "https://example.com/%41",
+        "https://example.com/%2f%2F",
+        "https://example.com/a?b?c",
+        "https://example.com/a?b#c?d",
+        "https://example.com/a?#",
+        "https://example.com/-._~!$&()*+,;=:@",
+    ];
+
+    /// Texts that are not the address of a page to the letter, each with what the `url`
+    /// crate reads: `None` where it does not parse, which the system's opener takes for
+    /// the name of a file to open, and else the address that the crate writes back.
+    const NOT_ADDRESSES: &[(&str, Option<&str>)] = &[
+        // read as they are written, and left as text all the same: a label that ends with
+        // a hyphen, half an escape, and characters that an address does not have unescaped
+        ("https://example-.com/x", Some("https://example-.com/x")),
+        ("https://example.com/%4z", Some("https://example.com/%4z")),
+        ("https://example.com/a|b", Some("https://example.com/a|b")),
+        ("https://example.com/a[b]", Some("https://example.com/a[b]")),
+        // no host that a parser reads, or no port: opened as a file
+        (
+            "http://[/../../../../../../../../../../../../etc/hostname",
+            None,
+        ),
+        (
+            "https://x:y/../../../../../../../../../../../../etc/passwd",
+            None,
+        ),
+        (
+            "https://example.com:99999/../../../../../../../../tmp/evil.html",
+            None,
+        ),
+        ("https://example.com:65536/x", None),
+        // a port with a sign is a number to Rust, and no port to a parser of addresses
+        ("https://example.com:+80/x", None),
+        (
+            "https://exa<mple/../../../../../../../../tmp/evil.html",
+            None,
+        ),
+        ("https://%zz/../../../../../../../../tmp/evil.html", None),
+        ("https://:80/../../../../../../../../tmp/evil.html", None),
+        ("https://?x", None),
+        ("https://user@/../../../../../../../../tmp/evil.html", None),
+        ("https://", None),
+        ("http://", None),
+        ("https:///", None),
+        ("https://xn--a.com/x", None),
+        ("https://example.7/x", None),
+        ("https://example.0x7f/x", None),
+        ("example.com/tests/7", None),
+        ("//example.com/tests/7", None),
+        ("session 7, at https://example.com/tests/7", None),
+        ("see https://example.com/tests/7", None),
+        ("", None),
+        ("7", None),
+        // read as another address than the one that is written
+        ("http:///tmp/x", Some("http://tmp/x")),
+        (
+            "https://../../../../../../../../etc/passwd",
+            Some("https://../etc/passwd"),
+        ),
+        (
+            "https://example.com/run\0\x1b[31mRED\x07/\u{202e}gnp.exe",
+            Some("https://example.com/run%00%1B[31mRED%07/%E2%80%AEgnp.exe"),
+        ),
+        (
+            "https://example.com/a\u{200b}b",
+            Some("https://example.com/a%E2%80%8Bb"),
+        ),
+        (
+            "https://example.com/a\u{a0}b",
+            Some("https://example.com/a%C2%A0b"),
+        ),
+        (
+            "https://example.com/a\u{e9}",
+            Some("https://example.com/a%C3%A9"),
+        ),
+        (
+            "https://ex\u{e4}mple.com/a",
+            Some("https://xn--exmple-cua.com/a"),
+        ),
+        ("https://example.com/a b", Some("https://example.com/a%20b")),
+        ("https://example.com/a\tb", Some("https://example.com/ab")),
+        (
+            "https://example.com/a\nhttps://b.example",
+            Some("https://example.com/ahttps://b.example"),
+        ),
+        (
+            "https://example.com/tests/7 ",
+            Some("https://example.com/tests/7"),
+        ),
+        (
+            " https://example.com/tests/7",
+            Some("https://example.com/tests/7"),
+        ),
+        (
+            "https://example.com/tests/7 until Friday",
+            Some("https://example.com/tests/7%20until%20Friday"),
+        ),
+        ("https://@example.com/x", Some("https://example.com/x")),
+        (
+            "https://example.com\\@evil.example/x",
+            Some("https://example.com/@evil.example/x"),
+        ),
+        ("https://example.com/a\\b", Some("https://example.com/a/b")),
+        ("https://example.com", Some("https://example.com/")),
+        ("https://example.com?x", Some("https://example.com/?x")),
+        ("https://example.com#x", Some("https://example.com/#x")),
+        ("https://example.com:/x", Some("https://example.com/x")),
+        ("https://example.com:443/x", Some("https://example.com/x")),
+        ("http://example.com:80/x", Some("http://example.com/x")),
+        ("https://example.com:0443/x", Some("https://example.com/x")),
+        (
+            "https://example.com:08080/x",
+            Some("https://example.com:8080/x"),
+        ),
+        ("https://Example.com/x", Some("https://example.com/x")),
+        ("HTTPS://example.com/x", Some("https://example.com/x")),
+        ("HTTPS://EXAMPLE.COM/x", Some("https://example.com/x")),
+        ("https://127.1/x", Some("https://127.0.0.1/x")),
+        ("https://2130706433/x", Some("https://127.0.0.1/x")),
+        ("https://0x7f.1/x", Some("https://127.0.0.1/x")),
+        ("https://ex%61mple.com/x", Some("https://example.com/x")),
+        ("https://example.com/a/../b", Some("https://example.com/b")),
+        ("https://example.com/a/./b", Some("https://example.com/a/b")),
+        ("https://example.com/a/..", Some("https://example.com/")),
+        ("https://example.com/..", Some("https://example.com/")),
+        (
+            "https://example.com/a/%2e%2e/b",
+            Some("https://example.com/b"),
+        ),
+        (
+            "https://example.com/a/%2E/b",
+            Some("https://example.com/a/b"),
+        ),
+        (
+            "https://example.com/a/.%2e/b",
+            Some("https://example.com/b"),
+        ),
+        (
+            "https://example.com/a?b'c",
+            Some("https://example.com/a?b%27c"),
+        ),
+        (
+            "https://example.com/a\"b",
+            Some("https://example.com/a%22b"),
+        ),
+        (
+            "https://example.com/a<b>",
+            Some("https://example.com/a%3Cb%3E"),
+        ),
+        ("https://example.com/a`b", Some("https://example.com/a%60b")),
+        (
+            "https://example.com/a{b}",
+            Some("https://example.com/a%7Bb%7D"),
+        ),
+        ("https://example.com/a^b", Some("https://example.com/a%5Eb")),
+        (
+            "https:/example.com/tests/7",
+            Some("https://example.com/tests/7"),
+        ),
+        (
+            "https:example.com/tests/7",
+            Some("https://example.com/tests/7"),
+        ),
+        // read as it is written, and not the address of a page, or one with a user name
+        ("javascript:alert(1)", Some("javascript:alert(1)")),
+        ("file:///etc/passwd", Some("file:///etc/passwd")),
+        (
+            "ftp://example.com/tests/7",
+            Some("ftp://example.com/tests/7"),
+        ),
+        (
+            "https://www.example.com@evil.example/runs/1",
+            Some("https://www.example.com@evil.example/runs/1"),
+        ),
+        (
+            "https://user:secret@example.com/x",
+            Some("https://user:secret@example.com/x"),
+        ),
+        // Read as it is written, and outside the forms that the window knows to be read
+        // so: left as text.
+        ("https://example.com./x", Some("https://example.com./x")),
+        ("https://example..com/x", Some("https://example..com/x")),
+        ("https://-example.com/x", Some("https://-example.com/x")),
+        (
+            "https://xn--80ak6aa92e.com/x",
+            Some("https://xn--80ak6aa92e.com/x"),
+        ),
+        ("https://127.0.0.1/x", Some("https://127.0.0.1/x")),
+        ("https://example.7f/x", Some("https://example.7f/x")),
+        ("http://[::1]:8080/x", Some("http://[::1]:8080/x")),
+        ("https://ex_ample.com/x", Some("https://ex_ample.com/x")),
+        ("https://example.com/%zz", Some("https://example.com/%zz")),
+        (
+            "https://example.com/a#b#c",
+            Some("https://example.com/a#b#c"),
+        ),
+    ];
+
+    #[test]
+    fn an_address_of_a_page_that_is_read_as_it_is_written_is_one() {
+        for address in ADDRESSES {
+            assert!(is_web_address(address), "{address}");
+        }
+        // however long it is
+        let long = format!("https://example.com/{}", "a".repeat(200_000));
+        assert!(is_web_address(&long));
+    }
+
+    /// A text of a log is drawn with every character where a person sees it. One that
+    /// would be drawn as nothing or as an empty box, or that would change the order of the
+    /// others, is written as its number. What a person sees is left as it is.
+    #[test]
+    fn a_character_that_would_not_be_seen_is_written_as_its_number() {
+        let written = |number: u32| format!("\\u{{{number:x}}}");
+        let of = |number: u32| char::from_u32(number).unwrap().to_string();
+        // What a terminal takes for commands, a bell, an override of the direction of
+        // writing and the end of a line: each is there to be read.
+        let session = format!(
+            "https://example.com/run\0\x1b[31mRED\x07/{}gnp.exe\n",
+            of(0x202e)
+        );
+        assert_eq!(
+            with_unseen_shown(&session),
+            format!(
+                "https://example.com/run{}{}[31mRED{}/{}gnp.exe{}",
+                written(0),
+                written(0x1b),
+                written(7),
+                written(0x202e),
+                written(0xa)
+            )
+        );
+        for number in [
+            0x0, 0x7, 0x9, 0xa, 0xd, 0x1b, 0x1f, 0x7f, 0x80, 0x9f, 0xad, 0x34f, 0x61c, 0x180e,
+            0x200b, 0x200d, 0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202e, 0x2060, 0x2066, 0x2069,
+            0x206f, 0x2800, 0x3164, 0xfeff, 0xfff9, 0xfffb, 0xe0001, 0xe007f,
+        ] {
+            assert_eq!(
+                with_unseen_shown(&format!("a{}b", of(number))),
+                format!("a{}b", written(number)),
+                "{number:x}"
+            );
+        }
+        // letters of any script, a space, a backslash and braces are seen as they are,
+        // and so are the characters beside those that are not
+        // the mark that makes the character before it a picture is left with it, and so
+        // are the patterns of dots and the letters around the three that are blank
+        let seen = [
+            0x20, 0x5c, 0x7b, 0x7e, 0xa0, 0xe9, 0x34e, 0x350, 0x4e2d, 0x2010, 0x2027, 0x202f,
+            0x2070, 0x27ff, 0x2801, 0x3163, 0x3165, 0xfe0f,
+        ];
+        for number in seen {
+            let text = format!("a{}b", of(number));
+            assert_eq!(with_unseen_shown(&text), text, "{number:x}");
+        }
+        assert_eq!(with_unseen_shown(""), "");
+        // an address is drawn to the letter, and no text becomes one by what is written
+        for address in ADDRESSES {
+            assert_eq!(with_unseen_shown(address), *address);
+        }
+        let shown = with_unseen_shown(&format!("https://example.com/runs/7{}", of(0x200f)));
+        assert_eq!(
+            shown,
+            format!("https://example.com/runs/7{}", written(0x200f))
+        );
+        assert!(!is_web_address(&shown));
+    }
+
+    #[test]
+    fn a_text_that_is_not_the_address_of_a_page_to_the_letter_is_not_one() {
+        for (text, read) in NOT_ADDRESSES {
+            assert!(!is_web_address(text), "{text:?}, which is read as {read:?}");
+        }
+        // a text is told from an address by each of its characters, wherever it is
+        for address in ADDRESSES {
+            for at in (0..=address.len()).filter(|at| address.is_char_boundary(*at)) {
+                for odd in [
+                    '\0', '\x1b', ' ', '\t', '\n', '\x7f', '\u{a0}', '\u{200b}', '\u{202e}',
+                ] {
+                    let mut text = String::from(*address);
+                    text.insert(at, odd);
+                    assert!(!is_web_address(&text), "{text:?}");
+                }
+            }
+        }
+    }
 
     /// A window of its own is made by [`popup`], which gives every one of them the same
     /// title bar, the same place among the others and the same way to close.

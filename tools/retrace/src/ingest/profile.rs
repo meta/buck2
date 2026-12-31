@@ -29,6 +29,7 @@ use crate::command_profile::CriticalPathEntry;
 use crate::command_profile::ObservedInterval;
 use crate::command_profile::PhaseSummary;
 use crate::command_profile::SnapshotSample;
+use crate::command_profile::is_own_work;
 
 /// The most phases followed while they are open at once. A large build has more than a
 /// hundred thousand materializations under way at a time. Memory is taken for the phases
@@ -56,6 +57,7 @@ struct Open {
     kind: Kind,
     start: i64,
     label: Option<String>,
+    path: Option<String>,
 }
 
 struct Phase {
@@ -199,9 +201,17 @@ impl Collector {
         if self.origin.is_none() {
             self.origin = Some(timestamp);
             self.profile.origin_us = timestamp;
-            self.note("Invocation start is absent; profile offsets use the first observed non-action event, not client startup.");
+            self.note("Invocation start is absent; profile offsets use the first event of the log, not client startup.");
         }
         self.origin.unwrap()
+    }
+
+    /// Tells the profile of an event of the log, at `timestamp`. Where the header of the log
+    /// has no start time, the command starts with the first event that the log has, of
+    /// whatever kind, and the offsets of the profile are from there: the time that the
+    /// run of the trace starts at.
+    pub(super) fn event_at(&mut self, timestamp: i64) {
+        self.origin(timestamp);
     }
 
     pub(super) fn action_start(&mut self, sid: u64) {
@@ -421,12 +431,14 @@ impl Collector {
                     .as_ref()
                     .and_then(start_label)
                     .map(|s| bounded(&s));
+                let path = start.data.as_ref().and_then(start_path);
                 self.open.insert(
                     event.span_id,
                     Open {
                         kind,
                         start: offset,
                         label,
+                        path: path.map(|path| bounded(&path)),
                     },
                 );
                 self.open_counts[group] += 1;
@@ -500,12 +512,16 @@ impl Collector {
                         phase.summary.rejected_intervals =
                             phase.summary.rejected_intervals.saturating_add(1);
                         phase.summary.union_complete = false;
+                    } else if is_own_work(open.kind.name, open.label.as_deref()) {
+                        let rejected = &mut self.profile.own_work_rejected;
+                        *rejected = rejected.saturating_add(1);
                     }
                     return;
                 };
                 let interval = ObservedInterval {
                     kind: open.kind.name.to_owned(),
                     label: open.label,
+                    path: open.path,
                     start_offset_us: open.start,
                     duration_us: duration,
                     cancelled,
@@ -657,6 +673,10 @@ impl Collector {
             } else {
                 self.profile.lifecycle_open_at_eof =
                     self.profile.lifecycle_open_at_eof.saturating_add(1);
+                if is_own_work(open.kind.name, open.label.as_deref()) {
+                    let open = &mut self.profile.own_work_open_at_eof;
+                    *open = open.saturating_add(1);
+                }
             }
         }
         if incomplete {
@@ -909,12 +929,21 @@ fn start_label(data: &buck2_data::span_start_event::Data) -> Option<String> {
         )),
         Data::AnalysisResolveQueries(p) => p.standard_target.as_ref().map(configured_label),
         Data::Materialization(p) => p.action_digest.clone(),
-        Data::InstallEventInfo(p) => Some(format!("{} {}", p.artifact_name, p.file_path)),
+        // the name of what an install sent: where it is has a place of its own
+        Data::InstallEventInfo(p) => Some(p.artifact_name.clone()),
         Data::ConnectToInstaller(p) => Some(format!("localhost:{}", p.tcp_port)),
         Data::ExclusiveCommandWait(p) => p.command_name.clone(),
         Data::DiceBlockConcurrentCommand(p) => Some(p.current_active_trace_id.clone()),
         Data::LocalResources(p) => p.target_label.as_ref().map(configured_label),
         Data::BxlExecution(p) => Some(p.name.clone()),
+        _ => None,
+    }
+}
+
+/// Where the file that an install sent is, for the span of that.
+fn start_path(data: &buck2_data::span_start_event::Data) -> Option<String> {
+    match data {
+        buck2_data::span_start_event::Data::InstallEventInfo(sent) => Some(sent.file_path.clone()),
         _ => None,
     }
 }
@@ -1118,6 +1147,138 @@ mod tests {
         }
     }
 
+    /// The name of a file that an install sent, and where the file is, are kept apart:
+    /// either can have a space in it, and joined they could not be told apart again.
+    #[test]
+    fn the_name_of_a_file_that_an_install_sent_is_kept_apart_from_its_path() {
+        let sent = |name: &str, path: &str| {
+            Start::InstallEventInfo(buck2_data::InstallEventInfoStart {
+                artifact_name: name.to_owned(),
+                file_path: path.to_owned(),
+            })
+        };
+        let mut c = Collector::new(Some(0), "run".to_owned());
+        for e in [
+            start(1, 10, Start::Command(Default::default())),
+            start(2, 20, sent("My App.app", "out/cell/demo/My App.app")),
+            end(2, 50, Some(30), End::InstallEventInfo(Default::default())),
+            start(3, 60, sent("app.apk", "/abs/out/app.apk")),
+            end(3, 70, Some(10), End::InstallEventInfo(Default::default())),
+            start(4, 80, Start::FileWatcher(Default::default())),
+            end(4, 90, Some(10), End::FileWatcher(Default::default())),
+            end(1, 200, Some(190), End::Command(Default::default())),
+        ] {
+            c.event(&e);
+        }
+        let p = c.finish(false).unwrap();
+        let kept: Vec<(&str, Option<&str>, Option<&str>)> = p
+            .lifecycle
+            .iter()
+            .map(|i| (i.kind.as_str(), i.label.as_deref(), i.path.as_deref()))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("Command", None, None),
+                (
+                    "InstallEventInfo",
+                    Some("My App.app"),
+                    Some("out/cell/demo/My App.app")
+                ),
+                (
+                    "InstallEventInfo",
+                    Some("app.apk"),
+                    Some("/abs/out/app.apk")
+                ),
+                // a span of another kind has no path, and its row in a trace says none
+                ("FileWatcher", None, None),
+            ]
+        );
+        let row = serde_json::to_value(&p).unwrap();
+        assert_eq!(row["lifecycle"][1]["path"], "out/cell/demo/My App.app");
+        assert!(row["lifecycle"][3].get("path").is_none(), "{row}");
+        // and the profile is read back as it was written
+        let read: CommandProfile = serde_json::from_value(row).unwrap();
+        assert_eq!(read.lifecycle, p.lifecycle);
+    }
+
+    /// A part of the command's own work that had not ended as the log ended, or whose end
+    /// has no usable length, has no bar on the timeline: the profile counts each, so that
+    /// the overview can say so. A span that the timeline has no bar for is not counted.
+    #[test]
+    fn the_commands_own_work_that_has_no_end_or_no_length_is_counted() {
+        let wait = |command: Option<&str>| {
+            Start::ExclusiveCommandWait(buck2_data::ExclusiveCommandWaitStart {
+                command_name: command.map(str::to_owned),
+            })
+        };
+        let blocked = || {
+            Start::DiceBlockConcurrentCommand(buck2_data::DiceBlockConcurrentCommandStart {
+                current_active_trace_id: "other".to_owned(),
+                cmd_args: "build".to_owned(),
+            })
+        };
+        // The log of a command that hangs: it ends during the wait for another command and
+        // during a sync, with the command's own span and a critical section open too. The
+        // gate that names no command is no wait.
+        let mut c = Collector::new(Some(0), "run".to_owned());
+        for e in [
+            start(1, 10, Start::Command(Default::default())),
+            start(2, 20, blocked()),
+            start(3, 30, Start::FileWatcher(Default::default())),
+            start(4, 40, Start::DiceCriticalSection(Default::default())),
+            start(5, 50, wait(None)),
+        ] {
+            c.event(&e);
+        }
+        let hung = c.finish(true).unwrap();
+        assert_eq!(
+            (hung.lifecycle_open_at_eof, hung.own_work_open_at_eof),
+            (5, 2)
+        );
+        assert_eq!(hung.own_work_rejected, 0);
+
+        // an end with no length, of a wait and of a critical section; and the same of the
+        // gate, with and without the name of a command
+        let mut c = Collector::new(Some(0), "run".to_owned());
+        for e in [
+            start(1, 10, Start::Command(Default::default())),
+            start(2, 20, blocked()),
+            end(
+                2,
+                30,
+                None,
+                End::DiceBlockConcurrentCommand(Default::default()),
+            ),
+            start(3, 40, Start::DiceCriticalSection(Default::default())),
+            end(3, 50, None, End::DiceCriticalSection(Default::default())),
+            start(4, 60, wait(Some("build"))),
+            end(4, 70, None, End::ExclusiveCommandWait(Default::default())),
+            start(5, 80, wait(None)),
+            end(5, 90, None, End::ExclusiveCommandWait(Default::default())),
+            end(1, 200, Some(190), End::Command(Default::default())),
+        ] {
+            c.event(&e);
+        }
+        let unusable = c.finish(false).unwrap();
+        assert_eq!(
+            (unusable.rejected_records, unusable.own_work_rejected),
+            (4, 2)
+        );
+        assert_eq!(unusable.own_work_open_at_eof, 0);
+        // a profile with nothing to count writes neither count, and reads as none
+        let whole = serde_json::to_value(CommandProfile::default()).unwrap();
+        for key in ["own_work_open_at_eof", "own_work_rejected"] {
+            assert!(whole.get(key).is_none(), "{key}");
+            assert_eq!(
+                serde_json::to_value(&hung).unwrap()[key].is_u64(),
+                key.ends_with("eof")
+            );
+        }
+        let read: CommandProfile = serde_json::from_value(whole).unwrap();
+        assert_eq!((read.own_work_open_at_eof, read.own_work_rejected), (0, 0));
+    }
+
     /// What a test needs set up before it runs, what a BXL script does and the universe of
     /// a query are steps of the command, kept on the list of what it did with what the log
     /// says of each.
@@ -1134,7 +1295,7 @@ mod tests {
             target_label: Some(target),
         };
         let script = buck2_data::BxlExecutionStart {
-            name: "demo.bxl:main".to_owned(),
+            name: "main".to_owned(),
         };
         let mut c = Collector::new(Some(0), "run".to_owned());
         for e in [
@@ -1182,7 +1343,7 @@ mod tests {
                 ("Command", None, 10, 190),
                 ("SetupLocalResources", Some("cell//demo:alpha_test"), 20, 30),
                 ("ReleaseLocalResources", None, 60, 10),
-                ("BxlExecution", Some("demo.bxl:main"), 80, 19),
+                ("BxlExecution", Some("main"), 80, 19),
                 ("BxlEnsureArtifacts", None, 90, 5),
                 ("CqueryUniverseBuild", None, 100, 40),
             ]

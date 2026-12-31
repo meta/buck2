@@ -21,6 +21,54 @@ use serde::Serialize;
 use serde_json::Value;
 
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// The spans of a command that are its own work, and that the timeline has a bar for: by
+/// the kind that the profile keeps each as, what its bar and every window call it. The
+/// spans that enclose the work of others are not among them, and neither are the phases.
+pub const OWN_WORK: [(&str, &str); 13] = [
+    ("DiceBlockConcurrentCommand", "waited for another command"),
+    (
+        "ExclusiveCommandWait",
+        "waited for another command (exclusive)",
+    ),
+    ("FileWatcher", "file watcher sync"),
+    (
+        "DiceStateUpdate",
+        "apply file changes to buck2's build graph",
+    ),
+    ("DiceCleanup", "wait for the last command's work to stop"),
+    ("ConnectToInstaller", "install: connect to the installer"),
+    ("InstallEventInfo", "install: send"),
+    ("CreateOutputSymlinks", "create output links"),
+    ("SetupLocalResources", "set up local resources for tests"),
+    ("ReleaseLocalResources", "release local resources"),
+    ("BxlExecution", "BXL: run the script"),
+    (
+        "BxlEnsureArtifacts",
+        "BXL: build and fetch what the script asked for",
+    ),
+    ("CqueryUniverseBuild", "build the query universe"),
+];
+
+/// What a span of the command's own work is called, by its kind: see [`OWN_WORK`].
+pub fn own_work_name(kind: &str) -> Option<&'static str> {
+    let named = OWN_WORK.iter().find(|(known, _)| *known == kind);
+    named.map(|(_, name)| *name)
+}
+
+/// Whether the span of `kind`, of which the log says `label`, is work of the command that
+/// the timeline has a bar for. Every command takes the daemon's gate, which is an
+/// `ExclusiveCommandWait` span: it is a wait for another command, and work of the command,
+/// only where the log names that command.
+pub fn is_own_work(kind: &str, label: Option<&str>) -> bool {
+    let waited_for_none = kind == "ExclusiveCommandWait" && label.is_none_or(str::is_empty);
+    own_work_name(kind).is_some() && !waited_for_none
+}
+
+/// Whether `count` is nothing: a profile says such a count only where it is not.
+fn is_zero<Count: Default + PartialEq>(count: &Count) -> bool {
+    *count == Count::default()
+}
 /// Limit each profile before deserializing its owned strings and arrays.
 pub const MAX_PROFILE_BYTES: usize = 8 << 20;
 pub const MAX_PROFILE_RECORDS: usize = 64;
@@ -65,6 +113,14 @@ pub struct CommandProfile {
     pub lifecycle_open_at_eof: u64,
     #[serde(default)]
     pub rejected_records: u64,
+    /// Of the spans that had not ended as the log ended, how many are the command's own
+    /// work ([`is_own_work`]): the timeline has no bar for them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub own_work_open_at_eof: u64,
+    /// How many spans of the command's own work have an end with no usable length, and so
+    /// no bar either.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub own_work_rejected: u64,
     #[serde(default)]
     pub critical_path: Option<BuckCriticalPath>,
     #[serde(default)]
@@ -100,6 +156,8 @@ impl Default for CommandProfile {
             dropped_lifecycle: 0,
             lifecycle_open_at_eof: 0,
             rejected_records: 0,
+            own_work_open_at_eof: 0,
+            own_work_rejected: 0,
             critical_path: None,
             phases: Vec::new(),
             snapshots: Vec::new(),
@@ -116,6 +174,10 @@ pub struct ObservedInterval {
     pub kind: String,
     #[serde(default)]
     pub label: Option<String>,
+    /// Where the file that an install sent is, for the span of that: `label` is its name.
+    /// The two are kept apart, because either can have a space in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     pub start_offset_us: i64,
     pub duration_us: i64,
     #[serde(default)]
@@ -418,8 +480,8 @@ impl CommandProfile {
 
     fn interval(&self, interval: &ObservedInterval) -> anyhow::Result<()> {
         text_bound(&interval.kind)?;
-        if let Some(label) = &interval.label {
-            text_bound(label)?;
+        for text in [&interval.label, &interval.path].into_iter().flatten() {
+            text_bound(text)?;
         }
         self.offset(interval.start_offset_us)?;
         self.offset(

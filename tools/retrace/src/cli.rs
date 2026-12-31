@@ -296,7 +296,11 @@ pub struct Analysis {
         long,
         require_equals = true,
         value_name = "N",
-        long_help = format!("Rows per table [default: {DEFAULT_TOPK}]")
+        long_help = format!(
+            "Rows per table [default: {DEFAULT_TOPK}]. The list of what took longest has up to \
+             N rows of each kind: actions, tests, and parts of the command's own work. Top \
+             memory has 10 of each kind, whatever N is."
+        )
     )]
     pub topk: Option<NonZeroUsize>,
 
@@ -309,13 +313,13 @@ pub struct Analysis {
     )]
     pub target: Option<String>,
 
-    /// With --json=action-detail: the action by name or index
+    /// With --json=action-detail: the action, test or part of the command's own work, by name or index
     #[arg(
         long,
         require_equals = true,
         value_name = "NAME|action:N",
         value_parser = NonEmptyStringValueParser::new(),
-        long_help = "With --json=action-detail: the action to describe, by exact name or by index"
+        long_help = "With --json=action-detail: what to describe, by exact name or by index: an action, a test or a part of the command's own work"
     )]
     pub action: Option<String>,
 

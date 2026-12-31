@@ -21,6 +21,7 @@ use std::time::Duration;
 use super::Gone;
 use super::Worker;
 use super::driver;
+use super::widgets;
 use crate::detail::Ran;
 use crate::drive::Outside;
 use crate::execution;
@@ -124,6 +125,44 @@ fn no_command_line_of_a_test(ran: Ran, digest: bool) -> &'static str {
     }
 }
 
+/// What the tabs of a test's output say: a trace does not keep what a test printed.
+const TEST_OUTPUT_NOT_KEPT: &str = "retrace does not keep what a test printed.";
+
+/// What follows [`TEST_OUTPUT_NOT_KEPT`] where the log names the test session, before the
+/// name.
+const TEST_SESSION_HAS_IT: &str = "The test session has it:";
+
+/// For a test, where what it printed is: the test session, as the log names it. `None`
+/// where the log names none.
+struct TestOutput {
+    session: Option<String>,
+}
+
+impl TestOutput {
+    /// Says that a trace does not keep what a test printed, and where that is. A session
+    /// that the log names by the address of its page is a link to that page.
+    fn show(&self, ui: &mut egui::Ui) {
+        match self.session.as_deref() {
+            Some(session) if widgets::is_web_address(session) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("{TEST_OUTPUT_NOT_KEPT} {TEST_SESSION_HAS_IT}"));
+                    ui.hyperlink_to(session, session);
+                });
+            }
+            Some(session) => {
+                // every character of it where a person sees it
+                let session = widgets::with_unseen_shown(session);
+                ui.label(format!(
+                    "{TEST_OUTPUT_NOT_KEPT} {TEST_SESSION_HAS_IT} {session}"
+                ));
+            }
+            None => {
+                ui.label(TEST_OUTPUT_NOT_KEPT);
+            }
+        }
+    }
+}
+
 struct FetchPermit;
 
 impl Drop for FetchPermit {
@@ -142,8 +181,8 @@ pub struct ExecutionUi {
     legacy: Option<Command>,
     legacy_digest: Option<String>,
     legacy_use_case: Option<String>,
-    /// For a test: that a trace does not keep what a test printed, and where that is.
-    test_output: Option<String>,
+    /// For a test: where what it printed is, which a trace does not keep.
+    test_output: Option<TestOutput>,
     /// Where the record says that its command ran.
     ran: Ran,
     selection: Selection,
@@ -190,12 +229,8 @@ impl ExecutionUi {
                 let session = tr
                     .run_named(run)
                     .and_then(|run| run.tests.as_ref()?.get("session")?.as_str());
-                match session {
-                    Some(session) => format!(
-                        "retrace does not keep what a test printed. The test session has it: \
-                         {session}"
-                    ),
-                    None => "retrace does not keep what a test printed.".to_owned(),
+                TestOutput {
+                    session: session.map(str::to_owned),
                 }
             }),
             ran: Ran::of(&rec["args"]),
@@ -479,12 +514,15 @@ impl ExecutionUi {
                 );
             }
         } else {
-            let message = match (self.output(), &self.test_output) {
-                (Some(output), _) => output_message(self.tab, output.state),
-                (None, Some(kept_elsewhere)) => kept_elsewhere.clone(),
-                (None, None) => "No output is attributed to this selection. Select a recorded command report when available.".to_owned(),
-            };
-            ui.label(message);
+            match (self.output(), &self.test_output) {
+                (Some(output), _) => {
+                    ui.label(output_message(self.tab, output.state));
+                }
+                (None, Some(kept_elsewhere)) => kept_elsewhere.show(ui),
+                (None, None) => {
+                    ui.label("No output is attributed to this selection. Select a recorded command report when available.");
+                }
+            }
             if let Some(note) = self.output().and_then(|output| output.note.as_deref()) {
                 ui.weak(note);
             }

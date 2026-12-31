@@ -64,9 +64,12 @@ impl Lane {
 pub enum Stretch {
     /// Something that was recorded was going on: the bar's own colour.
     Worked,
+    /// The command waited for a slot on the build machine, and did nothing else: a paler
+    /// tint of the bar's colour, with no hatch.
+    Waited,
     /// A state that was cancelled: hatched, over what else the bar has there.
     Lost,
-    /// A run that buck2 stopped and discarded: a paler tint of the bar's colour, hatched.
+    /// A run that buck2 killed and discarded: a paler tint of the bar's colour, hatched.
     Discarded,
     /// buck2 held the command back: the colour of the memory hold, hatched.
     Held,
@@ -92,7 +95,7 @@ pub struct ActivitySpan {
     pub start_us: i64,
     pub end_us: i64,
     pub cancelled: bool,
-    /// Whether the span is a run of the command that buck2 stopped and discarded.
+    /// Whether the span is a run of the command that buck2 killed and discarded.
     pub discarded: bool,
 }
 
@@ -130,8 +133,12 @@ pub struct Activity {
     /// The stretches for which buck2's memory-pressure scheduler held the command back,
     /// joined where they touch. Each is a span on [`Lane::Held`] too.
     pub holds: Vec<Interval>,
-    /// The runs of the command that the scheduler stopped and discarded.
+    /// The runs of the command that the scheduler killed and discarded.
     pub discarded: Vec<Interval>,
+    /// From when the row has no hold and no discarded run of a command that had more of
+    /// them than a row keeps. Nothing of the row is known here from then on: its states
+    /// are left out, and its bar is not drawn.
+    pub holds_kept_until: Option<i64>,
     pub explanations: Vec<String>,
     pub diagnosis: String,
     /// Current-record summary facts, not additional interval coverage.
@@ -153,6 +160,7 @@ impl Activity {
             clipped_spans: 0,
             holds: Vec::new(),
             discarded: Vec::new(),
+            holds_kept_until: None,
             explanations: Vec::new(),
             diagnosis: String::new(),
             highlights: Vec::new(),
@@ -261,7 +269,7 @@ impl Activity {
             // names that a narrow column of the chronology shows whole
             let (name, label) = match hold[0].as_str() {
                 Some("delayed_start") => ("Guard.DelayedStart", "held for memory (before start)"),
-                Some("stopped") => ("Guard.Stopped", "held for memory (stopped)"),
+                Some("killed") => ("Guard.Killed", "held for memory (killed)"),
                 Some("frozen") => ("Guard.Frozen", "held for memory (frozen)"),
                 _ => continue,
             };
@@ -292,11 +300,36 @@ impl Activity {
                 span.discarded = true;
             }
         }
+        // A run after the last hold that the row keeps may be one that was discarded, and
+        // the row does not say: a state from then on is not passed off as work.
+        let until = guard.pointer("/more/from_us").and_then(Value::as_i64);
+        if let Some(until) = until.map(|until| until.clamp(0, duration)) {
+            let before = self.spans.len();
+            self.spans.retain(|span| span.start_us < until);
+            self.rejected_spans += before - self.spans.len();
+            self.evidence = Evidence::Invalid;
+            self.holds_kept_until = Some(until);
+        }
+    }
+
+    /// The stretches for which the command's attempt on another machine was under way,
+    /// joined. buck2's memory-pressure scheduler does not act on that attempt.
+    pub fn remote(&self) -> Vec<Interval> {
+        let remote = self.spans.iter().filter(|span| span.lane == Lane::Remote);
+        union(remote.map(|span| Interval {
+            start_us: span.start_us,
+            end_us: span.end_us,
+        }))
     }
 
     /// The stretches of the row's bar on the timeline, in the order they are painted: what
-    /// was going on, in the bar's colour, then the hatching of what was cancelled, then the
-    /// runs that were discarded, then the holds.
+    /// was going on, in the bar's colour, then the waits for a local slot, then the hatching
+    /// of what was cancelled, then the runs that were discarded, then the holds.
+    ///
+    /// A wait for a slot on the build machine is no part of what was going on: the command
+    /// did nothing in it. Where something else of the command was going on at the same
+    /// time, the stretch is that work's. So the waits are as long as the stage of the wait
+    /// among the row's stages.
     ///
     /// A hold is no part of what was going on, though a stage may have been open through
     /// it: a frozen command is inside its run. Neither is a discarded run, and where a
@@ -312,9 +345,11 @@ impl Activity {
             }))
         };
         let remote = of(|span| span.lane == Lane::Remote);
-        let here = of(|span| !matches!(span.lane, Lane::Remote | Lane::Held));
+        let here =
+            of(|span| !matches!(span.lane, Lane::Remote | Lane::Held) && !is_local_wait(span));
         let not_going_on = union(self.holds.iter().chain(&self.discarded).copied());
         let worked = union(less(&here, &not_going_on).into_iter().chain(remote.clone()));
+        let waited = less(&less(&of(is_local_wait), &worked), &not_going_on);
         let cancelled = self.spans.iter().filter(|span| span.cancelled);
         let discarded = less(&self.discarded, &remote);
         let elsewhere = union(self.discarded.iter().chain(&remote).copied());
@@ -322,10 +357,16 @@ impl Activity {
         let all = |of: Vec<Interval>, stretch: Stretch| {
             of.into_iter().map(move |i| (i.start_us, i.end_us, stretch))
         };
-        all(worked, Stretch::Worked)
+        let stretches = all(worked, Stretch::Worked)
+            .chain(all(waited, Stretch::Waited))
             .chain(cancelled.map(|span| (span.start_us, span.end_us, Stretch::Lost)))
             .chain(all(discarded, Stretch::Discarded))
-            .chain(all(held, Stretch::Held))
+            .chain(all(held, Stretch::Held));
+        // the bar is drawn as far as the row keeps the holds of its command
+        let until = self.holds_kept_until.unwrap_or(i64::MAX);
+        stretches
+            .filter(|stretch| stretch.0 < until)
+            .map(|(start, end, stretch)| (start, end.min(until), stretch))
             .collect()
     }
 
@@ -399,10 +440,7 @@ impl Activity {
             // Re.* also contains client scaffolding and output materialization.
             // Only known remote states belong on the remote-observation lane;
             // unknown names retain their literal identity on the client lane.
-            let lane = if matches!(
-                name,
-                "Re.Queue" | "Re.Execute" | "Re.WorkerDownload" | "Re.WorkerUpload"
-            ) {
+            let lane = if is_remote_state(name) {
                 Lane::Remote
             } else if name.starts_with("Local.") {
                 Lane::Local
@@ -426,7 +464,7 @@ impl Activity {
                 "CasArtifact.TreeMetadata" => "CAS artifact tree metadata",
                 "CasArtifact.DeclareOutputs" => "CAS artifact output declaration",
                 "Local.Execute" | "Local.Execute.command" => "local execution",
-                "Local.Queued" => "local queue",
+                "Local.Queued" | "Local.AcquireLocalResource" => "waiting for a local slot",
                 "CacheQuery" => "cache lookup",
                 "LocalCache.CheckIdenticalAction" => "local identical-action cache check",
                 "LocalCache.CheckFilteredInputs" => "local filtered-input cache check",
@@ -474,6 +512,14 @@ impl Activity {
             self.explanations.push(format!(
                 "{} interval(s) were rejected by the producer or reader.",
                 self.rejected_spans
+            ));
+        }
+        if let Some(until) = self.holds_kept_until {
+            self.explanations.push(format!(
+                "buck2 held or killed this command more often than retrace keeps one by one. \
+                 Nothing is listed or drawn after the first {} of its bar: the holds and the \
+                 discarded runs after that are in the stage totals alone.",
+                seconds(until)
             ));
         }
         if self.clipped_spans > 0 {
@@ -792,6 +838,21 @@ fn total(ranges: &[Interval]) -> i64 {
         .fold(0i64, |sum, r| sum.saturating_add(r.duration_us()))
 }
 
+/// Whether a recorded state is of the command's attempt on another machine: in its queue,
+/// executing, or fetching and sending what it needs and makes there.
+pub fn is_remote_state(name: &str) -> bool {
+    matches!(
+        name,
+        "Re.Queue" | "Re.Execute" | "Re.WorkerDownload" | "Re.WorkerUpload"
+    )
+}
+
+/// How much of `of` lies in `within`, which is as [`Activity::remote`] gives it.
+pub fn shared_us(of: Interval, within: &[Interval]) -> i64 {
+    let of = [of];
+    total(&of) - total(&less(&of, within))
+}
+
 fn quoted(value: &Value) -> String {
     match value {
         Value::String(s) if s.len() > 4096 => format!(
@@ -805,6 +866,17 @@ fn quoted(value: &Value) -> String {
 
 fn seconds(us: i64) -> String {
     format!("{:.2}s", us as f64 / 1e6)
+}
+
+/// Whether a recorded state is a wait for a slot on the build machine that the command
+/// then got: in the local executor's queue, or for a local resource. A wait that was
+/// cancelled is drawn as any state that was cancelled is.
+fn is_local_wait(span: &ActivitySpan) -> bool {
+    !span.cancelled
+        && matches!(
+            span.name.as_str(),
+            "Local.Queued" | "Local.AcquireLocalResource"
+        )
 }
 
 /// What of `of` is in none of `without`. Both are as [`union`] gives them, and so is what
@@ -869,10 +941,10 @@ mod tests {
 
     const S: i64 = 1_000_000;
 
-    /// The record of a command of 50 s that buck2's memory-pressure scheduler stopped and
-    /// started again: it ran from 2 s to 10 s, was stopped at 9.8 s, and ran again from
-    /// 30 s to 48 s.
-    fn stopped_record() -> Value {
+    /// The record of a command of 50 s that buck2's memory-pressure scheduler killed and
+    /// ran again: it ran from 2 s to 10 s, was killed at 9.8 s, and ran again from 30 s to
+    /// 48 s.
+    fn killed_record() -> Value {
         let runs = json!([
             ["Local.Execute", 2 * S, 8 * S, false],
             ["Local.Execute", 30 * S, 18 * S, false],
@@ -880,7 +952,7 @@ mod tests {
         let mut rec = record(50 * S, runs);
         rec["args"]["guard"] = json!({
             "version": 1,
-            "holds": [["stopped", 9_800_000, 20_200_000]],
+            "holds": [["killed", 9_800_000, 20_200_000]],
             "discarded": [[2 * S, 8 * S]],
             "events": [],
             "held_us": 20_200_000,
@@ -895,7 +967,7 @@ mod tests {
 
     #[test]
     fn the_holds_of_the_scheduler_are_on_a_lane_of_their_own_and_are_time_accounted_for() {
-        let activity = Activity::from_record(&stopped_record());
+        let activity = Activity::from_record(&killed_record());
         assert_eq!(activity.holds, [interval(9_800_000, 30 * S)]);
         assert_eq!(activity.discarded, [interval(2 * S, 10 * S)]);
         let held: Vec<&ActivitySpan> = activity
@@ -906,7 +978,7 @@ mod tests {
         assert_eq!(held.len(), 1);
         assert_eq!(
             (held[0].name.as_str(), held[0].label.as_str()),
-            ("Guard.Stopped", "held for memory (stopped)")
+            ("Guard.Killed", "held for memory (killed)")
         );
         assert_eq!(
             (held[0].start_us, held[0].end_us, held[0].cancelled),
@@ -946,7 +1018,7 @@ mod tests {
             ["frozen", 6 * S, -S],
             ["frozen", "soon", S],
             // a hold that goes on past the end of the record ends with it
-            ["stopped", 49 * S, 5 * S],
+            ["killed", 49 * S, 5 * S],
         ]});
         let activity = Activity::from_record(&rec);
         let held: Vec<(&str, &str, i64, i64)> = activity
@@ -959,13 +1031,13 @@ mod tests {
             [
                 ("Guard.DelayedStart", "held for memory (before start)", 0, S),
                 ("Guard.Frozen", "held for memory (frozen)", 2 * S, 3 * S),
-                ("Guard.Stopped", "held for memory (stopped)", 49 * S, 50 * S),
+                ("Guard.Killed", "held for memory (killed)", 49 * S, 50 * S),
             ]
         );
         assert!(activity.spans.iter().all(|s| s.lane == Lane::Held));
 
         // what a later version says is not read as if it were this one
-        let mut rec = stopped_record();
+        let mut rec = killed_record();
         rec["args"]["guard"]["version"] = json!(2);
         let activity = Activity::from_record(&rec);
         assert!(activity.holds.is_empty() && activity.discarded.is_empty());
@@ -981,8 +1053,8 @@ mod tests {
         // The run that was discarded is no stretch in which the command was at work: it is
         // a stretch of its own kind, over all of its length. The hold is drawn from the end
         // of that run to the start again: the fifth of a second that the run went on after
-        // the stop is the run's, as in the totals of the stages.
-        let activity = Activity::from_record(&stopped_record());
+        // the kill is the run's, as in the totals of the stages.
+        let activity = Activity::from_record(&killed_record());
         assert_eq!(
             activity.stretches(),
             [
@@ -1042,7 +1114,7 @@ mod tests {
         ]);
         let mut rec = record(20 * S, spans);
         rec["args"]["guard"] = json!({
-            "version": 1, "holds": [["stopped", 5 * S, 11 * S]], "discarded": [[0, 6 * S]],
+            "version": 1, "holds": [["killed", 5 * S, 11 * S]], "discarded": [[0, 6 * S]],
         });
         assert_eq!(
             Activity::from_record(&rec).stretches(),
@@ -1051,6 +1123,73 @@ mod tests {
                 (0, 4 * S, Discarded),
                 (14 * S, 16 * S, Held),
             ]
+        );
+    }
+
+    /// A bar is not at work while its command waits for a slot on the build machine: the
+    /// wait is a stretch of its own kind, for as long as nothing else of the command was
+    /// going on.
+    #[test]
+    fn a_bar_is_not_at_work_while_its_command_waits_for_a_local_slot() {
+        use Stretch::Held;
+        use Stretch::Lost;
+        use Stretch::Waited;
+        use Stretch::Worked;
+        // A test process: waiting for a local resource and then in the queue until 103 s,
+        // held back until 159 s, and then its run.
+        let spans = json!([
+            ["Local.AcquireLocalResource", 0, S, false],
+            ["Local.Queued", S, 102 * S, false],
+            ["Local.Execute", 159 * S, 25 * S, false],
+        ]);
+        let mut rec = record(184 * S, spans);
+        rec["args"]["guard"] = json!({"version": 1, "holds": [["delayed_start", 103 * S, 56 * S]]});
+        let activity = Activity::from_record(&rec);
+        assert_eq!(
+            activity.stretches(),
+            [
+                (159 * S, 184 * S, Worked),
+                (0, 103 * S, Waited),
+                (103 * S, 159 * S, Held),
+            ]
+        );
+        // the two waits are called what the detail calls them
+        let labels: Vec<&str> = activity.spans.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            labels[..2],
+            ["waiting for a local slot", "waiting for a local slot"]
+        );
+
+        // Where something else of the command was going on while it waited, the stretch is
+        // that work's: an upload for its attempt on another machine. And a hold over a wait
+        // is the hold's.
+        let spans = json!([
+            ["Local.Queued", 0, 4 * S, false],
+            ["ReUpload", 2 * S, 3 * S, false],
+            ["Local.Queued", 6 * S, 5 * S, false],
+            ["Local.Execute", 12 * S, 8 * S, false],
+        ]);
+        let mut rec = record(20 * S, spans);
+        rec["args"]["guard"] = json!({"version": 1, "holds": [["delayed_start", 8 * S, 4 * S]]});
+        assert_eq!(
+            Activity::from_record(&rec).stretches(),
+            [
+                (2 * S, 5 * S, Worked),
+                (12 * S, 20 * S, Worked),
+                (0, 2 * S, Waited),
+                (6 * S, 8 * S, Waited),
+                (8 * S, 12 * S, Held),
+            ]
+        );
+
+        // a wait that was cancelled is drawn as any state that was cancelled is
+        let rec = record(
+            100,
+            json!([["Local.Queued", 0, 60, true], ["Re.Execute", 50, 50, false],]),
+        );
+        assert_eq!(
+            Activity::from_record(&rec).stretches(),
+            [(0, 100, Worked), (0, 60, Lost)]
         );
     }
 
@@ -1625,5 +1764,69 @@ mod tests {
         }
         assert!(!text.contains("run\nnot instructions"));
         assert!(text.contains("not establish command success"));
+    }
+
+    /// The row of a command that was held more often than a row keeps says from when it
+    /// keeps no hold. Nothing of the row is known from then on: no state after that is
+    /// listed, the bar is drawn as far as that, and no gap is worked out.
+    #[test]
+    fn a_row_that_keeps_the_first_of_its_holds_is_known_as_far_as_they_reach() {
+        let mut rec = json!({
+            "name": "t", "ts": 0, "dur": 20 * S,
+            "args": {
+                "activity": {"version": 1, "spans": [
+                    ["Local.MaterializeInputs", 0, 8 * S, false],
+                    ["Local.Execute", 9 * S, 2 * S, false],
+                ]},
+                "guard": {
+                    "version": 1,
+                    "holds": [["killed", 2 * S, S]],
+                    "discarded": [[S, S]],
+                    "more": {"events": 7, "holds": 3, "holds_us": 3 * S, "from_us": 5 * S},
+                },
+            },
+        });
+        let cut = Activity::from_record(&rec);
+        assert_eq!(cut.holds_kept_until, Some(5 * S));
+        // the state that starts after it is not listed, and the one that is under way
+        // then is drawn as far as it
+        let names: Vec<&str> = cut.spans.iter().map(|span| span.name.as_str()).collect();
+        assert_eq!(names, ["Local.MaterializeInputs", "Guard.Killed"]);
+        assert_eq!(
+            cut.stretches(),
+            [
+                (0, S, Stretch::Worked),
+                (3 * S, 5 * S, Stretch::Worked),
+                (S, 2 * S, Stretch::Discarded),
+                (2 * S, 3 * S, Stretch::Held),
+            ]
+        );
+        assert_eq!((cut.evidence, cut.rejected_spans), (Evidence::Invalid, 1));
+        assert!(cut.gaps.is_empty() && cut.uncovered_us.is_none());
+        // the sentence says what its time counts from: a program reads it too
+        let why = "Nothing is listed or drawn after the first 5.00s of its bar: ";
+        assert!(cut.explanations.iter().any(|said| said.contains(why)));
+
+        // with no state after it, the row is still not known to its end
+        rec["args"]["activity"]["spans"] = json!([["Local.MaterializeInputs", 0, 4 * S, false]]);
+        let cut = Activity::from_record(&rec);
+        assert_eq!((cut.evidence, cut.rejected_spans), (Evidence::Invalid, 0));
+        assert!(cut.gaps.is_empty() && cut.uncovered_us.is_none());
+
+        // a `more` that counts decisions alone cuts nothing, and neither does none
+        for more in [Some(json!({"events": 7})), None] {
+            let guard = rec["args"]["guard"].as_object_mut().unwrap();
+            match more {
+                Some(more) => guard.insert("more".to_owned(), more),
+                None => guard.remove("more"),
+            };
+            let whole = Activity::from_record(&rec);
+            assert_eq!(
+                (whole.holds_kept_until, whole.evidence),
+                (None, Evidence::Current)
+            );
+            assert!(whole.has_complete_evidence());
+            assert!(!whole.explanations.iter().any(|said| said.contains(why)));
+        }
     }
 }

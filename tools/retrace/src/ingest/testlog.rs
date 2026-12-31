@@ -729,6 +729,25 @@ pub fn demo_log_with(dir: &Path, o: DemoOpts) -> PathBuf {
     path
 }
 
+/// Takes the start time of the command out of the header of the log at `log`: a log from
+/// before buck2 wrote that time in the header has none.
+pub fn drop_start_time(log: &Path) {
+    set_start_time(log, None);
+}
+
+/// Makes the header of the log at `log` say that its command started at `at`, or say
+/// nothing of when it started.
+pub(super) fn set_start_time(log: &Path, at: Option<::prost_types::Timestamp>) {
+    let input = std::fs::read(log).expect("should read the log");
+    let mut rest = input.as_slice();
+    let mut invocation = buck2_data::Invocation::decode_length_delimited(&mut rest)
+        .expect("should read the header of the log");
+    invocation.start_time = at;
+    let mut output = invocation.encode_length_delimited_to_vec();
+    output.extend_from_slice(rest);
+    std::fs::write(log, output).expect("should write the log");
+}
+
 /// Mutate producer records, not the projected Scan: regression tests must
 /// exercise both compaction and ordered reduction of the same wire evidence.
 #[cfg(test)]
@@ -2274,7 +2293,8 @@ pub fn test_command_log_without(dir: &Path, case: TestCommand, without: Without)
             }),
         }))
     };
-    // the report of a test's command, with what a test process printed
+    // the report of a test's command, with what a test process printed: a command that
+    // executed for longer took more memory, 1 MiB for each second
     let report = |argv: &[&str], exec_us: i64, exit: i32| {
         let mut report = local_success(argv, exec_us);
         if let Some(details) = &mut report.details {
@@ -2285,7 +2305,7 @@ pub fn test_command_log_without(dir: &Path, case: TestCommand, without: Without)
                 metadata.execution_stats = Some(buck2_data::CommandExecutionStats {
                     cpu_instructions_user: Some(7_000),
                     cpu_instructions_kernel: Some(500),
-                    memory_peak: Some(3 << 20),
+                    memory_peak: Some((exec_us / S) as u64 * (1 << 20)),
                     ..Default::default()
                 });
             }
@@ -2335,7 +2355,15 @@ pub fn test_command_log_without(dir: &Path, case: TestCommand, without: Without)
             ..action_end(2, None, 3, Vec::new())
         };
         put(2 * S + S / 2, 11, 1, span_end(S / 2, ended(cached)));
-        let ran = action_end(1, None, 1, vec![local_success(&["clang"], 3 * S)]);
+        // the compile took more memory than every test process but one
+        let mut compiled = local_success(&["clang"], 3 * S);
+        if let Some(metadata) = compiled.details.as_mut().and_then(|d| d.metadata.as_mut()) {
+            metadata.execution_stats = Some(buck2_data::CommandExecutionStats {
+                memory_peak: Some(16 << 20),
+                ..Default::default()
+            });
+        }
+        let ran = action_end(1, None, 1, vec![compiled]);
         put(5 * S, 10, 1, span_end(4 * S, ended(ran)));
     }
     put(
@@ -2726,10 +2754,10 @@ pub fn test_command_log_without(dir: &Path, case: TestCommand, without: Without)
 }
 
 /// The digests of the commands of [`memory_pressure_log`] that buck2 held back before they
-/// started, froze, stopped to start again, and stopped for good.
+/// started, froze, killed to run again, and killed for good.
 pub const HELD: &str = "held:1";
 pub const FROZEN: &str = "frozen:1";
-pub const STOPPED: &str = "stopped:1";
+pub const RETRIED: &str = "retried:1";
 pub const KILLED: &str = "killed:1";
 
 /// The log of a `buck2 test` command of 100 s that ran short of memory, with what buck2's
@@ -2743,10 +2771,10 @@ pub const KILLED: &str = "killed:1";
 ///   on at 22 s: of the 26 s of its run it was held for 12 s.
 ///
 /// Five test processes of `alpha_test`, of one test case each, which passes:
-/// - `Alpha.stopped`, from 40 s to 90 s, runs from 42 s to 50 s. It is stopped at 49.8 s,
+/// - `Alpha.retried`, from 40 s to 90 s, runs from 42 s to 50 s. It is killed at 49.8 s,
 ///   while buck2 and what it ran have 48 GiB in use, and started again at 70 s. It then runs
 ///   until 88 s. The run of 8 s is discarded, and the process is held for 20.2 s.
-/// - `Alpha.killed`, from 41 s to 60 s, runs from 43 s to 55 s and is stopped at 55 s. The
+/// - `Alpha.killed`, from 41 s to 60 s, runs from 43 s to 55 s and is killed at 55 s. The
 ///   log does not say that it started again.
 /// - `Alpha.alone`, from 44 s to 52 s: the scheduler decides nothing about it.
 /// - `Alpha.twin`, twice, with one command: from 61 s to 75 s and from 63 s to 77 s. A
@@ -2885,7 +2913,7 @@ pub fn memory_pressure_log(dir: &Path) -> PathBuf {
             put(to + 100, 0, 0, instant(Instant::TestResult(result)));
         };
     let twice = [(42 * S, 50 * S), (70 * S, 88 * S)];
-    process(30, "Alpha.stopped", STOPPED, 40 * S, 90 * S, &twice);
+    process(30, "Alpha.retried", RETRIED, 40 * S, 90 * S, &twice);
     process(
         40,
         "Alpha.killed",
@@ -2955,11 +2983,11 @@ pub fn memory_pressure_log(dir: &Path) -> PathBuf {
         ),
         decided(Kind::WakeDelayedStart, "nothing:1", 20 * S, 30),
         decided(Kind::WakeUnfreeze, FROZEN, 22 * S, 30),
-        decided(Kind::SuspendKill, STOPPED, 50 * S - S / 5, 48),
+        decided(Kind::SuspendKill, RETRIED, 50 * S - S / 5, 48),
         said(RUN_ID, Kind::Scheduled as i32, None, 50 * S + S / 2, 40),
         decided(Kind::SuspendKill, KILLED, 55 * S, 30),
         decided(Kind::WakeDelayedStart, "twin:1", 64 * S, 30),
-        decided(Kind::WakeRetry, STOPPED, 70 * S, 30),
+        decided(Kind::WakeRetry, RETRIED, 70 * S, 30),
         said(RUN_ID, 77, Some(HELD), 80 * S, 30),
         decided(Kind::WakeDelayedStart, HELD, 95 * S, 30),
         said(RUN_ID, Kind::Scheduled as i32, None, 95 * S + S / 2, 20),
@@ -2996,6 +3024,14 @@ pub enum CommandSteps {
     /// artifacts, the local resources released, and a second sync of the file watcher that
     /// was cancelled.
     SetUp,
+    /// A `buck2 bxl` of 30 s that built what its script asked for. It waited a second for
+    /// the work of the last command to stop, synced the file watcher for a tenth of a
+    /// second, took the file changes into its graph for 3 s, ran its script, of which the
+    /// log has the function `main`, as Buck2 writes it, from 5 s to 8 s, and then built and
+    /// fetched what the script asked for until 28 s:
+    /// three actions (`t1` from 9 s to 15 s, `t2` from 9.5 s to 20 s, `t3` from 15 s to
+    /// 27 s), of which two are there at a time.
+    Scripted,
 }
 
 /// The command that the command of [`command_steps_log`] waited for.
@@ -3027,6 +3063,14 @@ pub fn command_steps_log(dir: &Path, case: CommandSteps) -> PathBuf {
     let waited = || End::ExclusiveCommandWait(Default::default());
     let watch = || Start::FileWatcher(Default::default());
     let watched = || End::FileWatcher(Default::default());
+    // the stage of an action whose command is executing on the build machine
+    let executing = || {
+        let stage = Stage::Local(buck2_data::LocalStage {
+            stage: Some(L::Execute(Default::default())),
+        });
+        let stage = Start::ExecutorStage(buck2_data::ExecutorStageStart { stage: Some(stage) });
+        (stage, End::ExecutorStage(Default::default()))
+    };
     let (name, kind, took, response) = match case {
         CommandSteps::Waited => {
             span(1, 2, 17_841, 19_059, wait(None), waited());
@@ -3058,12 +3102,7 @@ pub fn command_steps_log(dir: &Path, case: CommandSteps) -> PathBuf {
                 let id = 20 + u64::from(n);
                 // Its command ran from a quarter of a second after the action started. The
                 // log has the end of that before the end of the action.
-                let stage = Stage::Local(buck2_data::LocalStage {
-                    stage: Some(L::Execute(Default::default())),
-                });
-                let stage =
-                    Start::ExecutorStage(buck2_data::ExecutorStageStart { stage: Some(stage) });
-                let staged = End::ExecutorStage(Default::default());
+                let (stage, staged) = executing();
                 span(id, id + 10, from + S / 4, to, stage, staged);
                 let ran = action_end(n, None, 1, vec![local_success(&["run"], to - from)]);
                 span(1, id, from, to, action_start(n, category), ended(ran));
@@ -3091,6 +3130,40 @@ pub fn command_steps_log(dir: &Path, case: CommandSteps) -> PathBuf {
                 R::InstallResponse(Default::default()),
             )
         }
+        CommandSteps::Scripted => {
+            let stopped = End::DiceCleanup(Default::default());
+            let cleanup = Start::DiceCleanup(Default::default());
+            span(1, 2, S / 5, S + S / 5, cleanup, stopped);
+            span(1, 3, S + S / 2, S + S * 6 / 10, watch(), watched());
+            let update = Start::DiceStateUpdate(Default::default());
+            let updated = End::DiceStateUpdate(Default::default());
+            span(1, 4, S + S * 6 / 10, 4 * S + S * 6 / 10, update, updated);
+            let script = Start::BxlExecution(buck2_data::BxlExecutionStart {
+                name: "main".to_owned(),
+            });
+            let ran = End::BxlExecution(Default::default());
+            span(1, 5, 5 * S, 8 * S, script, ran);
+            let ensure = Start::BxlEnsureArtifacts(Default::default());
+            let ensured = End::BxlEnsureArtifacts(Default::default());
+            span(1, 6, 8 * S, 28 * S, ensure, ensured);
+            for (n, category, from, to) in [
+                (1, "cxx_compile", 9 * S, 15 * S),
+                (2, "cxx_compile", 9 * S + S / 2, 20 * S),
+                (3, "cxx_link", 15 * S, 27 * S),
+            ] {
+                let id = 20 + u64::from(n);
+                let (stage, staged) = executing();
+                span(id, id + 10, from + S / 4, to, stage, staged);
+                let ran = action_end(n, None, 1, vec![local_success(&["run"], to - from)]);
+                span(1, id, from, to, action_start(n, category), ended(ran));
+            }
+            (
+                "bxl",
+                Command::Bxl(Default::default()),
+                30 * S,
+                R::BxlResponse(Default::default()),
+            )
+        }
         CommandSteps::SetUp => {
             span(1, 2, S / 2, S + S / 2, watch(), watched());
             let target = buck2_data::ConfiguredTargetLabel {
@@ -3112,7 +3185,7 @@ pub fn command_steps_log(dir: &Path, case: CommandSteps) -> PathBuf {
                 End::LocalResources(Default::default()),
             );
             let script = Start::BxlExecution(buck2_data::BxlExecutionStart {
-                name: "demo.bxl:main".to_owned(),
+                name: "main".to_owned(),
             });
             span(
                 1,

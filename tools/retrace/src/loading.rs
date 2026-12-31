@@ -905,6 +905,28 @@ mod tests {
         }
     }
 
+    /// What `--json=action-detail` gives of the row of `build` whose name is `action`.
+    fn detail_of(build: &Loaded, action: &str) -> serde_json::Value {
+        let facts = analyses::Facts::for_run(&build.trace, &build.extras, build.run.as_deref())
+            .expect("should select the run");
+        let asked = crate::export::TopicArgs {
+            action: Some(action),
+            ..Default::default()
+        };
+        let want = ["action-detail".to_owned()];
+        let run = build.run.as_deref();
+        crate::export::export(
+            &build.trace,
+            &facts,
+            build.graph.as_ref(),
+            run,
+            &want,
+            20,
+            &asked,
+        )["action_detail"]
+            .clone()
+    }
+
     /// The names of what is in `dir`, in order.
     fn listed(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
@@ -970,6 +992,66 @@ mod tests {
         assert_eq!(listed(&dir), before);
     }
 
+    /// The row that one pass keeps can be that of a test of the command, or of one of the
+    /// command's own steps: its detail is then the one that a conversion gives, and says
+    /// what it is the detail of.
+    #[test]
+    fn one_pass_keeps_the_row_of_a_test_or_of_a_step_that_it_was_asked_for() {
+        let limits = LoadOpts::default();
+        let (dir, _scratch) = crate::scratch_dir();
+        let built = testlog::TestCommand {
+            actions: true,
+            torn: false,
+        };
+        // each log in a directory of its own
+        let of = |name: &str| {
+            let of = dir.join(name);
+            std::fs::create_dir(&of).expect("should make a directory");
+            of
+        };
+        let tests = testlog::test_command_log(&of("tests"), built);
+        let steps = testlog::command_steps_log(&of("steps"), testlog::CommandSteps::Installed);
+        for (log, name, what) in [
+            (&tests, "alpha_test (test: 3 cases)", "test"),
+            (&tests, "alpha_test (test listing)", "test listing"),
+            (&steps, "file watcher sync", "step"),
+        ] {
+            let source = ingest::Source::Path(log.clone());
+            let cache = dir.join(format!("cache of {what}"));
+            let (cached, _) = loaded(&Request {
+                extras: true,
+                ..request(
+                    Input::Log {
+                        source: &source,
+                        from: &dir,
+                        cache: &cache,
+                        phases: false,
+                        cache_limit: None,
+                        fetch: ingest::Fetch::Allowed,
+                    },
+                    &limits,
+                )
+            });
+            let cached = cached.expect("should convert the log");
+            let from_cache = detail_of(&cached, name);
+            assert_eq!(from_cache["data"]["target"], name, "{from_cache}");
+            assert_eq!(from_cache["data"]["what"], what, "{name}");
+
+            let (once, _) = loaded(&Request {
+                extras: true,
+                ..request(in_one_pass(&source, &dir, Some(name)), &limits)
+            });
+            let once = once.expect("should load the log");
+            assert_eq!(detail_of(&once, name), from_cache, "{name}");
+            let held = once
+                .trace
+                .acts
+                .iter()
+                .filter(|act| once.trace.holds_row(act));
+            assert_eq!(held.count(), 1, "{name}: one row is kept");
+        }
+    }
+
     #[test]
     fn one_pass_keeps_the_row_it_was_asked_for_and_no_other() {
         let limits = LoadOpts::default();
@@ -1004,26 +1086,7 @@ mod tests {
         };
         assert_ne!(kept, other);
 
-        let detail = |build: &Loaded, action: &str| {
-            let facts = analyses::Facts::for_run(&build.trace, &build.extras, build.run.as_deref())
-                .expect("should select the run");
-            let asked = crate::export::TopicArgs {
-                action: Some(action),
-                ..Default::default()
-            };
-            let want = ["action-detail".to_owned()];
-            let run = build.run.as_deref();
-            crate::export::export(
-                &build.trace,
-                &facts,
-                build.graph.as_ref(),
-                run,
-                &want,
-                20,
-                &asked,
-            )["action_detail"]
-                .clone()
-        };
+        let detail = detail_of;
         // each row read as a piece of its own, by the caller alone and by workers: the row
         // that is kept is found by its place among all the rows
         for (kept, other, threads) in [(kept, other, 0), (other, kept, 1), (other, kept, 3)] {

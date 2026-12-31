@@ -40,7 +40,8 @@ single array everything else is parallel to.
 | 15 | `local_finalize_outputs_us` | local output finalization | client |
 | 16 | `local_cache_check_us` | local cache check | client |
 | 17 | `memory_hold_us` | held back by buck2 (memory pressure) | buck2's scheduler |
-| 18 | `discarded_run_us` | a run that buck2 stopped and discarded | client |
+| 18 | `discarded_run_us` | a run that buck2 killed and discarded | client |
+| 19 | `local_queue_us` | waiting for a local slot | client |
 
 \* band 4 flips to "measured by this machine's materializer" when the
 action ran locally: a local action's input fetch is this machine writing
@@ -120,7 +121,9 @@ Client operations, remote progress states and local execution occupy
 separate rows; simultaneous observations in the same group get separate
 rows too. The stretches for which Buck2's memory-pressure scheduler held the
 command back have a row of their own, **Held by buck2**, and a run that the
-scheduler stopped and discarded is named **discarded run** and is hatched.
+scheduler killed and discarded is named **discarded run** and is hatched.
+A wait in the local executor's queue, or for a local resource, is named
+**waiting for a local slot** and is in the colour of its band.
 Rows are not invented worker attempts. An end event is not proof
 of success. Hatching marks a recorded cancellation or a discarded run, not
 CPU inactivity or its cause. Worker duration counters are never given made-up
@@ -142,8 +145,10 @@ New native conversions preserve `args.activity` version 1:
 Each tuple is `[name, offset_us, duration_us, cancelled]`, with the offset
 relative to this action's timestamp. All intervals come from the client's
 recorded stage starts and ends; unfinished starts are not closed at EOF.
-The optional `rejected` count exposes invalid producer records. Consumers
-validate and clip intervals to the action before taking their **union**.
+The optional `rejected` count exposes invalid producer records, and the
+intervals after the first 16,384 of an action, which the list does not have.
+Consumers validate and clip intervals to the action before taking their
+**union**.
 Only that union's complement is a gap without a recorded state. Overlap
 does not count twice. Invalid/incomplete interval data cannot establish a
 complete complement; old captures remain usable with explicit limited
@@ -239,10 +244,10 @@ their previously discarded coverage without repeating the build.
 ### Time that Buck2's memory-pressure scheduler took
 
 Buck2 watches the memory pressure on the control group of everything it runs.
-Under pressure it holds back a command that is about to start, and it stops one
-that is running: it freezes the command, or it kills it and runs it again later.
-A log that records those decisions gives two more bands to the rows they are
-about, an action's or a test's (`args.guard` in `docs/contract.md`).
+Under pressure it holds back a command that is about to start, and it freezes
+a command that is running, or kills it and runs it again later. A log that
+records those decisions gives two more bands to the rows they are about, an
+action's or a test's (`args.guard` in `docs/contract.md`).
 
 `memory_hold_us` is the time for which the scheduler kept the command from
 running: before it started, while it was frozen, or from the kill to the start
@@ -275,8 +280,42 @@ is part of the command, and no work of it counted. A cancelled state is hatched
 over the bar's colour. The lines of the hatching are a grey that is plain on
 the colour under them. Where it can be, the grey is on the far side of that
 colour from the words written over it: light lines under dark words, dark lines
-under light ones. Where the pointer is over a bar, the window says what each
-kind of stretch means.
+under light ones. The pointer over a bar says how long each of these lasted on
+that bar, and [Getting started](getting-started.md#read-the-window) says what
+each kind of stretch means.
+
+### Waiting for a local slot
+
+Buck2 runs a limited number of commands at once on the build machine. A
+command that is to run there waits in the local executor's queue, and for a
+local resource where it needs one. The log has a state for each wait
+(`Local.Queued`, `Local.AcquireLocalResource`). `local_queue_us` is the time
+for which the command of a row, an action's or a test's, did nothing but wait:
+
+- the waits that ended normally, clipped to the row, with no stretch counted
+  twice. A wait that was cancelled is not counted: the attempt that waited
+  came to nothing.
+- less what a hold of the memory-pressure scheduler covers of them: that time
+  is `memory_hold_us`.
+- less what any other recorded state of the command covers of them. Buck2 can
+  race an action's attempt on another machine against its attempt on the
+  build machine: while that attempt uploads or runs, the action is not idle.
+
+So the band is recorded time in which no work is happening, as
+`exec_slot_wait_us` and `queue_us` are for a remote attempt, and it shares no
+stretch of the row with another band.
+
+The wait is not in `daemon_us`, which is the time that no recorded state
+covers. A trace of an older conversion has no band for it: there the wait is
+in the **counter remainder**, the part of a row's wall time that no band
+counts.
+
+On the timeline the wait is a paler tint of the bar's own colour, with no
+hatch, for exactly the time that the band counts: a command that waits for a
+local slot does not look as if it were at work. A hatch is for a hold and for
+what was discarded or cancelled. A wait in the remote queue is a state of the
+attempt on another machine, and is drawn in the bar's own colour as its other
+states are.
 
 ### Why there is no band called "upload"
 
@@ -518,6 +557,7 @@ The taxonomy degrades by band, never by refusing the trace:
 | local output hashing sub-row | explicit local-output source and valid finalization counter |
 | band 10 | the retained legacy counter |
 | bands 17–18 | the recorded decisions of Buck2's memory-pressure scheduler (`ResourceControlEvent`) |
+| band 19 | the local executor's `Queued` and `AcquireLocalResource` stages |
 | band 2 and its sub-rows | `rs_*` instrumentation |
 | inputs-upload sub-rows | `iu_*` instrumentation |
 | cache lookup/result sub-rows | optional `cache_query` / `cache_hit` diagnostics |

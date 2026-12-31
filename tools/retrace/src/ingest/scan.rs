@@ -1024,11 +1024,18 @@ async fn scan_input_with_details_cancellable(
     mut details: Option<&mut crate::execution::DetailWriter>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<Scan> {
+    // A start time at the first of all times, or before it, is none: no command started
+    // then, and a reader of the trace takes no such time for a start either.
     let profile_origin = invocation
         .start_time
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .and_then(|d| i64::try_from(d.as_micros()).ok());
+        .and_then(|d| i64::try_from(d.as_micros()).ok())
+        .filter(|started| *started > 0);
     let start_time_us = profile_origin.unwrap_or(0);
+    // The header of a log from before Buck2 wrote the start time of its command has none.
+    // Such a command starts with the first thing that its log has: the first event at a
+    // time that an event can have.
+    let mut first_event_us = None::<i64>;
     let mut command_profile =
         super::profile::Collector::new(profile_origin, invocation.trace_id.to_string());
     let argv = if invocation.expanded_command_line_args.is_empty() {
@@ -1129,6 +1136,10 @@ async fn scan_input_with_details_cancellable(
             let value = match value {
                 normalized::Record::Raw(value) => value,
                 normalized::Record::Start(start) => {
+                    if start.ts > 0 && first_event_us.is_none() {
+                        first_event_us = Some(start.ts);
+                        command_profile.event_at(start.ts);
+                    }
                     command_profile.action_start(start.sid);
                     parent.insert(start.sid, start.parent);
                     command_observations.remove(&start.sid);
@@ -1205,6 +1216,13 @@ async fn scan_input_with_details_cancellable(
             if !event.trace_id.is_empty() && !event.trace_id.eq_ignore_ascii_case(&out.trace_id) {
                 out.integrity.foreign_event_ids += 1;
                 continue;
+            }
+            if let Some(at) = event.timestamp.as_ref().map(ts_us)
+                && at > 0
+                && first_event_us.is_none()
+            {
+                first_event_us = Some(at);
+                command_profile.event_at(at);
             }
             command_profile.event(&event);
             // Who ran the command does not depend on when its event came.
@@ -1808,6 +1826,11 @@ async fn scan_input_with_details_cancellable(
     }
 
     drop(input);
+    if profile_origin.is_none()
+        && let Some(first) = first_event_us
+    {
+        out.start_time_us = first;
+    }
     if !out.command_result_seen && out.incomplete.is_none() {
         out.incomplete = Some(Incomplete::NoResult);
     }
@@ -5213,22 +5236,19 @@ mod tests {
                     (Decision::DelayedStart, 11 * S, testlog::HELD),
                     (Decision::DelayedStart, 20 * S, "nothing:1"),
                     (Decision::Unfreeze, 22 * S, testlog::FROZEN),
-                    (Decision::Kill, 50 * S - S / 5, testlog::STOPPED),
+                    (Decision::Kill, 50 * S - S / 5, testlog::RETRIED),
                     (Decision::Kill, 55 * S, testlog::KILLED),
                     (Decision::DelayedStart, 64 * S, "twin:1"),
-                    (Decision::Retry, 70 * S, testlog::STOPPED),
+                    (Decision::Retry, 70 * S, testlog::RETRIED),
                     (Decision::DelayedStart, 95 * S, testlog::HELD),
                 ]
             );
-            let stopped = &said.decisions[4];
+            let kill = &said.decisions[4];
             assert_eq!(
-                (stopped.memory, stopped.memory_peak, stopped.all_memory),
+                (kill.memory, kill.memory_peak, kill.all_memory),
                 (Some(3 * GIB), Some(4 * GIB), 48 * GIB)
             );
-            assert_eq!(
-                (stopped.pressure, stopped.running, stopped.suspended),
-                (72, 5, 2)
-            );
+            assert_eq!((kill.pressure, kill.running, kill.suspended), (72, 5, 2));
 
             let held = guard::resolve(said, &scan.actions, &scan.stages, &scan.tests.rows);
             // A decision about a command that the log does not have, one about a command
@@ -5271,14 +5291,14 @@ mod tests {
             assert_eq!(of_action(testlog::FROZEN).held_in_run_us, 12 * S);
 
             assert_eq!(held.tests.len(), 2);
-            let stopped = of_test(testlog::STOPPED).unwrap();
-            assert_eq!(stopped.holds, [hold(Held::Stopped, 50 * S - S / 5, 70 * S)]);
-            assert_eq!(stopped.discarded, [(t0 + 42 * S, t0 + 50 * S)]);
+            let retried = of_test(testlog::RETRIED).unwrap();
+            assert_eq!(retried.holds, [hold(Held::Killed, 50 * S - S / 5, 70 * S)]);
+            assert_eq!(retried.discarded, [(t0 + 42 * S, t0 + 50 * S)]);
             assert_eq!(
-                (stopped.held_us, stopped.discarded_us, stopped.unpaired()),
+                (retried.held_us, retried.discarded_us, retried.unpaired()),
                 (20 * S + S / 5, 8 * S, 0)
             );
-            // stopped, and not started again: no hold, and the run is not discarded
+            // killed, and not run again: no hold, and the run is not discarded
             let killed = of_test(testlog::KILLED).unwrap();
             assert_eq!((killed.holds.len(), killed.unpaired()), (0, 1));
             assert_eq!(killed.discarded, []);

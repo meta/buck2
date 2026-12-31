@@ -514,4 +514,6 @@ The most commands that the list asks a record of commands for, from 10 to 5000:
 For headless action evidence, use `--json=action-detail --action=EXACT_NAME`
 or `--action=action:N` with a selected trace action index. It reads one bounded
 source record and exports chronology, coverage, stage-counter provenance and
-diagnostic explanations without downloading inputs or loading the graph.
+diagnostic explanations without downloading inputs or loading the graph. A test
+of a `buck2 test` command, and a part of the command's own work such as a wait
+for another command, is found by its name in the same way.

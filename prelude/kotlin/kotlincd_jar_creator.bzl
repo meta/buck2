@@ -64,10 +64,18 @@ load("@prelude//kotlin:kotlin_compile_spec.bzl", "RokokoCompilerMode")
 load("@prelude//kotlin:kotlin_compiler_plugin_info.bzl", "abi_affecting_plugins")
 load("@prelude//kotlin:kotlin_toolchain.bzl", "KotlinToolchainInfo")
 load("@prelude//kotlin:kotlin_utils.bzl", "get_kotlinc_compatible_target", "jvm_abi_gen_preserves_declaration_order", "kotlinc_arg_text")
+load(
+    "@prelude//kotlin:kotlincd_plugin_plan.bzl",
+    "ConfiguredPluginInput",  # @unused Used as a type
+    "resolve_plugin_inputs",
+    "write_library_plugin_plan_shadow",
+)
 load("@prelude//kotlin:rokoko_jar_creator.bzl", "create_rokoko_library_action", "resolve_rokoko_compiler_route")
 load("@prelude//utils:argfile.bzl", "at_argfile")
 load("@prelude//utils:expect.bzl", "expect")
 load("@prelude//utils:utils.bzl", "map_idx")
+
+_PLUGIN_PLAN_SHADOW_TARGET = read_root_config("kotlin", "plugin_plan_shadow_target", "")
 
 def create_jar_artifact_kotlincd(
     actions: AnalysisActions,
@@ -296,10 +304,21 @@ def create_jar_artifact_kotlincd(
     # this is required for the Kotlin compiler to be able to use jspecify annotations
     extra_kotlinc_arguments = ["-Xjspecify-annotations=strict"] + extra_kotlinc_arguments
 
+    shadow_plugin_inputs = (
+        resolve_plugin_inputs(kotlin_compiler_plugins)
+        if _PLUGIN_PLAN_SHADOW_TARGET
+        and srcs
+        and not is_creating_subtarget
+        and rokoko_compiler_mode == None
+        and _PLUGIN_PLAN_SHADOW_TARGET == str(label.raw_target())
+        else None
+    )
+
     def library_extra_params(library_kotlinc_arguments: list):
         return _encode_kotlin_extra_params(
             kotlin_toolchain = kotlin_toolchain,
             kotlin_compiler_plugins = kotlin_compiler_plugins,
+            shadow_plugin_inputs = shadow_plugin_inputs,
             extra_kotlinc_arguments = library_kotlinc_arguments,
             bootclasspath_entries = bootclasspath_entries,
             bootclasspath_snapshot_entries = bootclasspath_snapshot_entries,
@@ -456,6 +475,8 @@ def create_jar_artifact_kotlincd(
         library["used_jars_json"] = used_jars_json
         library["final_jar_output"] = final_jar_output
         library["applicability_report"] = applicability_report
+        if shadow_plugin_inputs != None:
+            library["plugin_plan_shadow"] = write_library_plugin_plan_shadow(actions, actions_identifier, label, shadow_plugin_inputs)
         return final_jar_output.final_jar
 
     if not is_creating_subtarget:
@@ -591,6 +612,8 @@ def create_jar_artifact_kotlincd(
                 sub_target_outputs["rokoko_shadow_report"] = rokoko_library_outputs.shadow_report
         if library["applicability_report"]:
             sub_target_outputs[APPLICABILITY_REPORT_SUB_TARGET] = library["applicability_report"]
+        if "plugin_plan_shadow" in library:
+            sub_target_outputs["kotlin_plugin_plan_shadow"] = library["plugin_plan_shadow"]
         return (
             make_compile_outputs(
                 full_library = library["final_jar_output"].final_jar,
@@ -801,6 +824,7 @@ def _encode_kotlin_extra_params(
     source_only_abi_ksp_options: list[str] = [],
     library_ksp_options: list[str] = [],
     rokoko_kosabi_bin: Dependency | None = None,
+    shadow_plugin_inputs: dict[Artifact, ConfiguredPluginInput] | None = None,
 ):
     kosabiPluginOptionsMap = {}
 
@@ -840,13 +864,18 @@ def _encode_kotlin_extra_params(
         expect(classpath_jars_tag != None, "applicabilityClasspathOrigins requires classpath_jars_tag")
         optional_params["applicabilityClasspathOrigins"] = classpath_jars_tag.tag_artifacts(cmd_args(source_only_abi_applicability_classpath_origins))
 
+    compiler_plugins = (
+        {artifact: {"params": plugin.options} for artifact, plugin in shadow_plugin_inputs.items()}
+        if shadow_plugin_inputs != None
+        else {plugin[DefaultInfo].default_outputs[0]: {"params": plugin_options} for plugin, plugin_options in kotlin_compiler_plugins}
+    )
     return struct(
         extraClassPaths = bootclasspath_entries,
         extraClassPathSnapshots = bootclasspath_snapshot_entries if should_kotlinc_run_incrementally else [],
         standardLibraryClassPath = kotlin_toolchain.kotlin_stdlib[JavaLibraryInfo].library_output.full_library,
         annotationProcessingClassPath = kotlin_toolchain.annotation_processing_jar[JavaLibraryInfo].library_output.full_library,
         jvmAbiGenPlugin = kotlin_toolchain.jvm_abi_gen_plugin,
-        kotlinCompilerPlugins = {plugin[DefaultInfo].default_outputs[0]: {"params": plugin_options} for plugin, plugin_options in kotlin_compiler_plugins},
+        kotlinCompilerPlugins = compiler_plugins,
         kosabiPluginOptions = struct(**kosabiPluginOptionsMap),
         friendPaths = friend_paths,
         kotlinHomeLibraries = kotlin_toolchain.kotlin_home_libraries,

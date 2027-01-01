@@ -940,8 +940,10 @@ def rust_compile(
                 linker_type = compile_ctx.cxx_toolchain_info.linker_info.type,
                 output_short_path = emit_op.output.short_path,
             )
+            shared_dep_runtime_ld_flags = linker_info.shared_dep_runtime_ld_flags or []
         else:
             import_library_args = []
+            shared_dep_runtime_ld_flags = []
 
         subdir = common_args.subdir
         tempfile = common_args.tempfile
@@ -964,6 +966,7 @@ def rust_compile(
                 LinkArgs(flags = extra_link_args),
                 inherited_link_args,
                 LinkArgs(flags = import_library_args),
+                LinkArgs(flags = shared_dep_runtime_ld_flags),
             ],
             output_short_path = emit_op.output.short_path,
             has_content_based_path = emit_cbp,

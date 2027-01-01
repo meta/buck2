@@ -702,8 +702,7 @@ def _pack(
     pkg_file = actions.declare_output("pkg{}.a".format(build_variant_id), has_content_based_path = True)
 
     pack_cmd = [
-        go_toolchain.packer,
-        "c",
+        go_toolchain.go_pack,
         pkg_file.as_output(),
         a_file,
         o_files,

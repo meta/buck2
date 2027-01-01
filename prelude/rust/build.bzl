@@ -145,7 +145,6 @@ load(
     "inherited_shared_libs",
     "normalize_crate",
     "strategy_info",
-    "strategy_info_link_strategy",
 )
 load(
     ":outputs.bzl",
@@ -1156,17 +1155,9 @@ def dependency_args(
     dep_metadata_kind: MetadataKind,
     has_content_based_path: bool,
     arch: str | None = None,
-    # Whether the dependencies' sources are inputs along with their artifacts. Compiles need
-    # that (https://github.com/rust-lang/rust/issues/153898). Without it, every artifact is
-    # an input of its own, which only suits a small graph.
-    sources: bool = True,
 ) -> (cmd_args, list[(CrateName, Label)]):
     projection = crate_artifacts_projection(toolchain_info, dep_link_strategy, dep_metadata_kind)
-    if sources:
-        args = cmd_args(hidden = crate_deps.graph.project_as_args(projection.args))
-    else:
-        rust_dep_link_strategy = strategy_info_link_strategy(toolchain_info, dep_link_strategy)
-        args = cmd_args(hidden = [crate.outputs[rust_dep_link_strategy].get(dep_metadata_kind) or [] for crate in graph_crates(crate_deps.graph)])
+    args = cmd_args(hidden = crate_deps.graph.project_as_args(projection.args))
     crate_targets = []
     available_proc_macros = get_available_proc_macros(ctx)
 

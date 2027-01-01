@@ -189,15 +189,6 @@ RustCrate = record(
     crate = field(CrateName),
     # `RustLinkStrategyInfo.outputs` of each link strategy.
     outputs = field(dict[LinkStrategy, dict[MetadataKind, Artifact]]),
-    # The crate's sources. They are inputs of every compile that depends on the crate, for crate
-    # hashes that are the same wherever the compile runs
-    # (https://github.com/rust-lang/rust/issues/153898): rustc desugars a format string
-    # differently depending on whether it can read the string back from the file it is in, and a
-    # `macro_rules!` macro of a dependency expands to strings in that dependency's files. A proc
-    # macro has no way to expand to a string that reads back from its own files, or from those
-    # of what it is built from, so those are not inputs. `test_rust_build_reproducibility`
-    # covers both kinds of macro.
-    srcs = field(Artifact),
     # The proc macros among the crate's dependencies, as keys into `get_available_proc_macros`.
     # A dependent has to load them too, and each dependent gets them from its own plugins.
     proc_macro_deps = field(list[TargetLabel]),
@@ -227,10 +218,9 @@ RustGraphNode = record(
 
 # The projections of `RustGraph` for one choice of each crate's artifact.
 CrateArtifactsProjection = record(
-    # Projects a crate to the artifact and to `RustCrate.srcs`, which is everything of the crate
-    # that a compile against the artifact has to have as an input. Sources are in the same
-    # projection as the artifacts so that an action takes one projection: the input directories
-    # of two projections over the same crates are merged again for every action.
+    # Projects a crate to the artifact, which is everything of the crate that a compile against
+    # the artifact has to have as an input. The input directories of two projections over the
+    # same crates are merged again for every action.
     args = field(str),
     # Projects a crate to what `transitive_dependency_symlinks.py` needs to know about the
     # artifact, or to `null` if the crate has no such artifact.
@@ -247,7 +237,7 @@ def _project_artifact_args(link_strategy: LinkStrategy, metadata_kind: MetadataK
         if crate == None:
             return []
         artifact = crate.outputs[link_strategy].get(metadata_kind)
-        return [crate.srcs, artifact] if artifact else [crate.srcs]
+        return [artifact] if artifact else []
 
     return project
 
@@ -733,7 +723,6 @@ def crate_graph(
                 label = ctx.label.configured_target(),
                 crate = attr_crate(ctx),
                 outputs = {link_strategy: info.outputs for link_strategy, info in strategies.items()},
-                srcs = srcs,
                 proc_macro_deps = [dep.dep.label.raw_target() for dep in deps.direct if not isinstance(dep.info, RustLinkInfo)],
                 preferred_linkage = Linkage(ctx.attrs.preferred_linkage),
                 global_allocator_scan = global_allocator_scan,

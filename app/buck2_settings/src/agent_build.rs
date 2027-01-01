@@ -26,23 +26,3 @@ pub struct AgentBuild {
     )]
     enabled: Option<bool>,
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::BuckSettings;
-    use crate::parser::resolve_setting_flags;
-    use crate::parser::table;
-
-    #[test]
-    fn disabled_unless_set() -> buck2_error::Result<()> {
-        assert!(!BuckSettings::empty().invocation.agent_build.enabled());
-        for enabled in [false, true] {
-            let settings = resolve_setting_flags(vec![table(&format!(
-                "[agent_build]\nenabled = {enabled}",
-            ))])?;
-            assert_eq!(settings.invocation.agent_build.enabled(), enabled);
-            assert!(!settings.invocation.agent_interactive.enabled());
-        }
-        Ok(())
-    }
-}

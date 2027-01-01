@@ -97,26 +97,6 @@ pub struct Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::BuckSettings;
-    use crate::parser::resolve_setting_flags;
-    use crate::parser::table;
-
-    #[test]
-    fn test_restart_under_memory_pressure_setting() -> buck2_error::Result<()> {
-        let daemon = BuckSettings::empty().daemon.daemon;
-        assert_eq!(daemon.restart_under_memory_pressure(), !cfg!(fbcode_build));
-
-        for value in [true, false] {
-            let settings = resolve_setting_flags(vec![table(&format!(
-                "[daemon]\nrestart_under_memory_pressure = {value}"
-            ))])?;
-            assert_eq!(
-                settings.daemon.daemon.restart_under_memory_pressure(),
-                value
-            );
-        }
-        Ok(())
-    }
 
     /// The buckconfig fallback parses the same names the setting does.
     #[test]

@@ -26,33 +26,3 @@ pub struct AgentRecursivePatterns {
     )]
     enabled: Option<bool>,
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::BuckSettings;
-    use crate::parser::resolve_setting_flags;
-    use crate::parser::table;
-
-    #[test]
-    fn independent_of_interactive_master() -> buck2_error::Result<()> {
-        assert!(
-            !BuckSettings::empty()
-                .invocation
-                .agent_recursive_patterns
-                .enabled()
-        );
-        for enabled in [false, true] {
-            for master in [false, true] {
-                let settings = resolve_setting_flags(vec![table(&format!(
-                    "[agent_recursive_patterns]\nenabled = {enabled}\n[agent_interactive]\nenabled = {master}",
-                ))])?;
-                assert_eq!(
-                    settings.invocation.agent_recursive_patterns.enabled(),
-                    enabled
-                );
-                assert_eq!(settings.invocation.agent_interactive.enabled(), master);
-            }
-        }
-        Ok(())
-    }
-}

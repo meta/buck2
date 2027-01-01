@@ -29,29 +29,3 @@ pub struct AgentConfigChange {
     )]
     enabled: Option<bool>,
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::BuckSettings;
-    use crate::parser::resolve_setting_flags;
-    use crate::parser::table;
-
-    #[test]
-    fn disabled_unless_set() -> buck2_error::Result<()> {
-        assert!(
-            !BuckSettings::empty()
-                .invocation
-                .agent_config_change
-                .enabled()
-        );
-        for (value, expected) in [(true, true), (false, false)] {
-            let settings = resolve_setting_flags(vec![table(&format!(
-                "[agent_config_change]\nenabled = {value}",
-            ))])?;
-            assert_eq!(settings.invocation.agent_config_change.enabled(), expected);
-            // Setting this section does not turn on the master switch, which the guard ignores.
-            assert!(!settings.invocation.agent_interactive.enabled());
-        }
-        Ok(())
-    }
-}

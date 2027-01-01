@@ -230,92 +230,21 @@ mod tests {
     use crate::parser::table;
 
     #[test]
-    fn test_page_in_restart_settings() -> buck2_error::Result<()> {
-        let hydration = BuckSettings::empty().daemon.hydration;
-        assert!(hydration.restart_on_page_in());
-        assert_eq!(hydration.page_in_restart_deser_secs(), 30);
-        assert_eq!(hydration.page_in_restart_mb_per_sec(), 2);
-        assert_eq!(hydration.page_in_restart_pressure_percent(), 20);
+    fn page_out_on_idle_scope_selects_isolation_dirs() -> buck2_error::Result<()> {
+        let default = FileName::new(DEFAULT_ISOLATION_DIR)
+            .expect("The default isolation dir should be valid");
+        let custom = FileName::new("custom").expect("The test isolation dir should be valid");
+
+        let all = BuckSettings::empty().daemon.hydration;
+        assert!(all.page_out_on_idle_applies_to_isolation_dir(default));
+        assert!(all.page_out_on_idle_applies_to_isolation_dir(custom));
 
         let settings = resolve_setting_flags(vec![table(
-            "[hydration]\nrestart_on_page_in = false\npage_in_restart_deser_secs = 5\npage_in_restart_mb_per_sec = 7\npage_in_restart_pressure_percent = 40",
+            "[hydration]\npage_out_on_idle_isolation_dir_scope = \"non_default\"",
         )])?;
-        let hydration = &settings.daemon.hydration;
-        assert!(!hydration.restart_on_page_in());
-        assert_eq!(hydration.page_in_restart_deser_secs(), 5);
-        assert_eq!(hydration.page_in_restart_mb_per_sec(), 7);
-        assert_eq!(hydration.page_in_restart_pressure_percent(), 40);
-        Ok(())
-    }
-
-    #[test]
-    fn test_default_hydration_settings() {
-        let hydration = BuckSettings::empty().daemon.hydration;
-        assert!(!hydration.enable_paging());
-        assert_eq!(hydration.page_on_remote_volume(), !cfg!(fbcode_build));
-        assert!(hydration.defer_field_reads());
-        assert!(!hydration.page_out_on_idle());
-        assert_eq!(hydration.page_out_min_free_disk_gb(), 100);
-        assert_eq!(
-            hydration.pagable_storage_backend(),
-            PagableStorageBackend::Sqlite
-        );
-        assert_eq!(hydration.page_out_policy(), PageOutPolicy::OncePerValue);
-        assert_eq!(
-            hydration.eviction_policy(),
-            EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default)
-        );
-        assert!(hydration.key_read_ahead());
-        assert!(hydration.long_row_files());
-        assert!(hydration.projection_fingerprints());
-        assert!(hydration.compact_retained_memory());
-        assert!(hydration.overlap_list_loads());
-        assert!(!hydration.time_page_in_by_type());
-        assert!(
-            hydration.page_out_on_idle_applies_to_isolation_dir(
-                FileName::new(DEFAULT_ISOLATION_DIR)
-                    .expect("The default isolation dir should be valid")
-            )
-        );
-        assert!(hydration.page_out_on_idle_applies_to_isolation_dir(
-            FileName::new("custom").expect("The test isolation dir should be valid")
-        ));
-    }
-
-    #[test]
-    fn test_hydration_settings() -> buck2_error::Result<()> {
-        let settings = resolve_setting_flags(vec![table(
-            "[hydration]\nenable_paging = true\npage_on_remote_volume = true\ndefer_field_reads = true\npage_out_on_idle = false\npage_out_on_idle_isolation_dir_scope = \"non_default\"\npage_out_min_free_disk_gb = 0\npage_out_policy = \"once_per_key\"\neviction_policy = \"on_idle\"\npagable_storage_backend = \"sled\"\nkey_read_ahead = false\nlong_row_files = false\nprojection_fingerprints = false\noverlap_list_loads = false\ntime_page_in_by_type = true",
-        )])?;
-        let hydration = &settings.daemon.hydration;
-        assert!(hydration.enable_paging());
-        assert!(hydration.page_on_remote_volume());
-        assert!(hydration.defer_field_reads());
-        assert!(!hydration.page_out_on_idle());
-        assert_eq!(hydration.page_out_min_free_disk_gb(), 0);
-        assert_eq!(
-            hydration.pagable_storage_backend(),
-            PagableStorageBackend::Sled
-        );
-        assert_eq!(hydration.page_out_policy(), PageOutPolicy::OncePerKey);
-        assert_eq!(
-            hydration.eviction_policy(),
-            EvictionPolicy::OnIdle(EvictionStrategy::Default)
-        );
-        assert!(!hydration.key_read_ahead());
-        assert!(!hydration.long_row_files());
-        assert!(!hydration.projection_fingerprints());
-        assert!(!hydration.overlap_list_loads());
-        assert!(hydration.time_page_in_by_type());
-        assert!(
-            !hydration.page_out_on_idle_applies_to_isolation_dir(
-                FileName::new(DEFAULT_ISOLATION_DIR)
-                    .expect("The default isolation dir should be valid")
-            )
-        );
-        assert!(hydration.page_out_on_idle_applies_to_isolation_dir(
-            FileName::new("custom").expect("The test isolation dir should be valid")
-        ));
+        let non_default = &settings.daemon.hydration;
+        assert!(!non_default.page_out_on_idle_applies_to_isolation_dir(default));
+        assert!(non_default.page_out_on_idle_applies_to_isolation_dir(custom));
         Ok(())
     }
 

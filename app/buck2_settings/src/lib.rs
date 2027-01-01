@@ -63,6 +63,8 @@ mod target_compatibility;
 mod target_platforms;
 pub mod telemetry;
 mod test;
+#[cfg(test)]
+mod test_fixture;
 mod write_actions;
 
 pub use action_cache::ActionCache;

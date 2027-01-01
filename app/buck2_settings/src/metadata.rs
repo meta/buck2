@@ -188,3 +188,21 @@ pub(crate) fn find_setting_metadata<'a>(
         .iter()
         .find(|metadata| metadata.name == key.name)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixture::ProbeSection;
+
+    #[test]
+    fn find_setting_metadata_matches_the_section_and_key() {
+        let sections = [ProbeSection::METADATA];
+        let find = |section, name| {
+            find_setting_metadata(&sections, SettingKeyRef { section, name })
+                .map(|metadata| metadata.name)
+        };
+        assert_eq!(find("probe", "scalar_fallback"), Some("scalar_fallback"));
+        assert_eq!(find("probe", "scalar_fallbak"), None);
+        assert_eq!(find("other", "scalar_fallback"), None);
+    }
+}

@@ -760,8 +760,11 @@ mod tests {
     use crate::buckconfig::NoBuckconfig;
     use crate::metadata::SectionScope;
     use crate::metadata::SettingKeyMetadata;
+    use crate::metadata::SettingsSection;
     use crate::settings::testing::TestBuckSettingsData;
     use crate::settings::testing::TestSection;
+    use crate::test_fixture::ProbeSection;
+    use crate::test_fixture::ProbeSettingsData;
 
     impl MergedSettings {
         fn provenance(&self, key: SettingKeyRef<'_>) -> Option<&SettingOrigin> {
@@ -2265,6 +2268,22 @@ mod tests {
     fn test_unknown_key_uses_deserialization_error() {
         let error = resolve_setting_flags(vec![table("nonexistent = true")]).unwrap_err();
         assert!(error.to_string().contains("unknown field"));
+
+        for content in [
+            "[probe]\nnonexistent = true",
+            "[probe]\ndiffering_default = \"invalid\"",
+        ] {
+            let error = resolve_with_sections::<ProbeSettingsData>(
+                vec![SettingsLayer::setting_flag(table(content))],
+                &[ProbeSection::METADATA],
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("unknown field")
+                    || error.to_string().contains("invalid type"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

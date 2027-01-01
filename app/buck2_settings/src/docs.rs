@@ -185,6 +185,17 @@ mod tests {
                 }),
             },
             SettingKeyMetadata {
+                name: "executor",
+                doc: "The executor internal builds use.",
+                type_name: "String",
+                overridable_in: &[OverrideSource::CommandLine],
+                internal_default: text,
+                oss_default: unset,
+                internal_e2e_test_default: unset,
+                oss_e2e_test_default: unset,
+                buckconfig_fallback: None,
+            },
+            SettingKeyMetadata {
                 name: "url",
                 doc: "Where logs are uploaded.",
                 type_name: "String",
@@ -208,6 +219,13 @@ mod tests {
                 settings: &[],
             },
             SectionMetadata {
+                section_name: "middle",
+                section_version: 0,
+                scope: SectionScope::Invocation,
+                doc: "One command.",
+                settings: &[],
+            },
+            SectionMetadata {
                 section_name: "alpha",
                 section_version: 3,
                 scope: SectionScope::Daemon,
@@ -226,7 +244,17 @@ Scope: `daemon`.
 | --- | --- | --- | --- | --- |
 | `backend` | `Backend` | `\"sqlite\"` | `--setting`, home local file, repo local file | Where values go: `sqlite` \\| `noop`. |
 | `upload` | `bool` | `false`; `true` in Meta-internal builds | no | Whether logs are uploaded. Falls back to `buck2.upload` in `.buckconfig`. |
+| `executor` | `String` | unset; `\"sqlite\"` in Meta-internal builds | `--setting` | The executor internal builds use. |
 | `url` | `String` |  | repo local file | Where logs are uploaded. In open source builds, falls back to `buck2.url` in `.buckconfig`. |
+
+## [middle]
+
+One command.
+
+Scope: `invocation`.
+
+| Key | Type | Default | Overridable | Description |
+| --- | --- | --- | --- | --- |
 
 ## [zeta]
 

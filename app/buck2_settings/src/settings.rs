@@ -593,6 +593,21 @@ mod tests {
         let daemon = daemon.as_object().unwrap();
         let invocation = invocation.as_object().unwrap();
         let dice = dice.as_object().unwrap();
+        for (scope, serialized) in [
+            (SectionScope::Daemon, daemon),
+            (SectionScope::Invocation, invocation),
+            (SectionScope::Dice, dice),
+        ] {
+            let mut serialized: Vec<&str> = serialized.keys().map(String::as_str).collect();
+            serialized.sort_unstable();
+            let mut declared: Vec<&str> = ALL_SECTION_METADATA
+                .iter()
+                .filter(|section| section.scope == scope)
+                .map(|section| section.section_name)
+                .collect();
+            declared.sort_unstable();
+            assert_eq!(serialized, declared, "{scope:?}");
+        }
         assert!(daemon.keys().all(|name| !invocation.contains_key(name)));
         assert!(
             dice.keys()

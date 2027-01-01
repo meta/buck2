@@ -78,6 +78,31 @@ def _run_script(tmp: Path, name: str) -> str:
     return proc.stdout
 
 
+class CxxHeaderDirsTest(unittest.TestCase):
+    def test_include_dir_in_a_symlinked_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "pkg" / "include").mkdir(parents=True)
+            src = tmp / "src"
+            src.mkdir()
+            (src / "linked").symlink_to(tmp / "pkg", target_is_directory=True)
+            header_dirs = tmp / "header_dirs.txt"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(EXTRACT),
+                    "--cxx-header-dirs",
+                    str(header_dirs),
+                    str(src),
+                ],
+                check=True,
+            )
+            self.assertEqual(
+                header_dirs.read_text().splitlines(),
+                [os.path.join("linked", "include")],
+            )
+
+
 class ConsoleScriptsTest(unittest.TestCase):
     def test_object_references(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

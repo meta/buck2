@@ -14,6 +14,8 @@ import os
 import re
 import sys
 
+from walk_source_dir import walk_source_dir
+
 
 def main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser()
@@ -29,10 +31,10 @@ def main(argv: list[str]) -> None:
         exclude = re.compile(args.exclude)
 
     entries = []
-    for root, dirs, files in os.walk(args.extracted):
+    for root, dirs, files in walk_source_dir(args.extracted):
         # Ensure a consistent iteration order.
         # Sorting dirs in place affects the future iteration
-        # order of os.walk.
+        # order of walk_source_dir.
         dirs.sort()
         files.sort()
         for name in files:

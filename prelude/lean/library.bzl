@@ -146,6 +146,14 @@ def _import_arts(direct: list[(str, bool, bool, bool)], modules: dict[str, LeanM
             arts[name] = [[module.olean]]
     return arts, fallback.values()
 
+def _closure(actions: AnalysisActions, sets: list[typing.Any]) -> list[typing.Any]:
+    """The files of the transitive sets `sets`, as inputs of an action. They are
+    one projection, because Buck expands each projection separately, and the
+    imports of a module share most of the files they need."""
+    if not sets:
+        return []
+    return [actions.tset(LeanArtifactsTSet, children = sets).project_as_args("artifacts")]
+
 def _compile_impl(
     actions: AnalysisActions,
     label: Label,
@@ -274,10 +282,10 @@ def _compile_impl(
                 {"dynlibs": [], "importArts": import_arts, "isModule": True, "name": name, "options": {}, "plugins": []},
             )
             setup_args = ["--setup", setup]
-            inputs = [f for levels in import_arts.values() for files in levels for f in files] + [s.project_as_args("artifacts") for s in fallback]
+            inputs = [f for levels in import_arts.values() for files in levels for f in files] + _closure(actions, fallback)
         else:
             setup_args = []
-            inputs = [s.project_as_args("artifacts") for s in import_sets]
+            inputs = _closure(actions, import_sets)
 
         actions.run(
             cmd_args(

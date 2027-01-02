@@ -229,11 +229,19 @@ impl KillallFilter {
     }
 }
 
+/// The global `--isolation-dir` argument for a buck2 process that buck2 spawns.
+///
+/// The value is attached with `=`, so a name that starts with `-` is read as the value and not
+/// as another option.
+pub fn isolation_dir_arg(isolation_dir: &str) -> String {
+    format!("--isolation-dir={isolation_dir}")
+}
+
 /// Extract the isolation dir from a buck2 process's command line.
 ///
 /// buck2 daemons, forkservers and clients are launched with the global
-/// `--isolation-dir <name>` flag (see `buck2_client_ctx::daemon::client::connect`),
-/// accepting both the `--isolation-dir <name>` and `--isolation-dir=<name>` forms.
+/// `--isolation-dir` flag ([`isolation_dir_arg`]), accepting both the
+/// `--isolation-dir <name>` and `--isolation-dir=<name>` forms.
 /// Returns `None` when the flag is absent (e.g. the isolation dir was supplied via
 /// the `BUCK_ISOLATION_DIR` env var, which does not appear in argv, or the process
 /// predates the flag being added to forkserver spawns).
@@ -564,6 +572,14 @@ mod tests {
                 Some("custom"),
             ),
             (&["buck2", "daemon"][..], None),
+            (
+                &["buck2", isolation_dir_arg("-dash").as_str(), "daemon"][..],
+                Some("-dash"),
+            ),
+            (
+                &["buck2", isolation_dir_arg("a=b").as_str(), "daemon"][..],
+                Some("a=b"),
+            ),
             (&["buck2", "--isolation-dir"][..], None),
         ] {
             let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();

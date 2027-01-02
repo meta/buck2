@@ -260,9 +260,10 @@ fn spawn(
         buck2_util::process::background_command(buck2_wrapper_common::current_exe_for_exec()?);
     command
         .current_dir(&spec.tenant.project_root)
-        .args([
-            "--isolation-dir",
+        .arg(buck2_wrapper_common::isolation_dir_arg(
             &spec.tenant.isolation,
+        ))
+        .args([
             "daemon",
             "--dont-daemonize",
             "--skip-macos-qos",

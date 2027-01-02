@@ -75,7 +75,7 @@ def main():
             # On Windows, os.exec* does not quote arguments containing spaces,
             # and exits with status 0 without waiting for the child process.
             sys.exit(subprocess.call(cc))
-        os.execl(cc[0], cc[0], *cc[1:])
+        os.execvp(cc[0], cc)
     except Exception:
         print(f"exec failed: {pformat(cc)}", file=sys.stderr)
         raise

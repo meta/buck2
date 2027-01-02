@@ -360,6 +360,16 @@ def create_jar_artifact_kotlincd(
     # and writes its report when it passes. A Rokoko compiler route, which a target that checks the
     # rule never takes, defines it first.
     library = {}
+    plan_target = (
+        label
+        if _PLUGIN_PLAN_TARGET
+        and _PLUGIN_PLAN_TARGET == str(label.raw_target())
+        and srcs
+        and not is_creating_subtarget
+        and not should_kotlinc_run_incrementally
+        and not checks_composable_applier_parity
+        else None
+    )
 
     rokoko_library_outputs = None
     if rokoko_compiler_mode != None:
@@ -457,6 +467,7 @@ def create_jar_artifact_kotlincd(
             source_only_abi_compiling_deps = None,
             track_class_usage = track_class_usage,
         )
+        plan = declare_prefixed_output(actions, actions_identifier, "effective_plugin_plan.json", has_content_based_path = True) if plan_target != None else None
         proto, used_jars_json = define_kotlincd_action(
             category_prefix = "",
             actions_identifier = actions_identifier,
@@ -469,7 +480,10 @@ def create_jar_artifact_kotlincd(
             is_creating_subtarget = is_creating_subtarget,
             incremental_state_dir = incremental_state_dir,
             should_action_run_incrementally = should_kotlinc_run_incrementally,
+            plugin_plan = plan,
+            plugin_plan_target = plan_target,
         )
+        library["plugin_plan"] = plan
         final_jar_output = prepare_library_jar()
         library["proto"] = proto
         library["used_jars_json"] = used_jars_json
@@ -610,6 +624,8 @@ def create_jar_artifact_kotlincd(
             sub_target_outputs["kotlin_compile_spec_json"] = rokoko_library_outputs.spec_json
             if rokoko_library_outputs.shadow_report != None:
                 sub_target_outputs["rokoko_shadow_report"] = rokoko_library_outputs.shadow_report
+        if library.get("plugin_plan") != None:
+            sub_target_outputs[_PLUGIN_PLAN_SUBTARGET] = library["plugin_plan"]
         if library["applicability_report"]:
             sub_target_outputs[APPLICABILITY_REPORT_SUB_TARGET] = library["applicability_report"]
         if "plugin_plan_shadow" in library:
@@ -1536,6 +1552,8 @@ def _define_kotlincd_action(
     is_creating_subtarget: bool = False,
     incremental_state_dir: Artifact | None = None,
     should_action_run_incrementally: bool = False,
+    plugin_plan: Artifact | None = None,
+    plugin_plan_target: Label | None = None,
 ):
     compiler = kotlin_toolchain.kotlincd[DefaultInfo].default_outputs[0]
     exe, local_only = prepare_cd_exe(
@@ -1677,7 +1695,85 @@ def _define_kotlincd_action(
         error_handler = kotlin_toolchain.kotlin_error_handler,
         **incremental_run_params,
     )
+    if plugin_plan != None:
+        expect(plugin_plan_target != None, "Expected configured KotlinCD plan target")
+        _define_plugin_plan(actions, java_toolchain, kotlin_toolchain, plugin_plan_target, compiler, proto, encoded_command, plugin_plan)
     return proto, used_jars_json_output
+
+_PLUGIN_PLAN_TARGET = read_root_config("kotlin", "effective_plugin_plan_target", "")
+_PLUGIN_PLAN_SUBTARGET = "kotlin_effective_plugin_plan"
+
+def _define_plugin_plan(
+    actions: AnalysisActions,
+    java_toolchain: JavaToolchainInfo,
+    kotlin_toolchain: KotlinToolchainInfo,
+    label: Label,
+    compiler: Artifact,
+    proto: Artifact,
+    command: struct,
+    output: Artifact,
+):
+    params = command.kotlinExtraParams
+    base = command.baseJarCommand
+    declarations = {}
+    for artifact in params.kotlinCompilerPlugins:
+        declarations[artifact] = "plugin"
+    home = params.kotlinHomeLibraries
+    for artifact in home if isinstance(home, list) else home.traverse():
+        declarations[artifact] = "home"
+    if params.jvmAbiGenPlugin != None:
+        declarations[params.jvmAbiGenPlugin] = "plugin"
+    for name, role in [
+        ("kosabi_stubs_gen_k2_plugin", "plugin"),
+        ("kosabi_jvm_abi_gen_k2_plugin", "plugin"),
+        ("kosabi_applicability_plugin", "applicability"),
+    ]:
+        artifact = getattr(params.kosabiPluginOptions, name, None)
+        if artifact != None:
+            declarations[artifact] = role
+    if params.depTrackerPlugin != None:
+        declarations[params.depTrackerPlugin] = "dep_tracker"
+    declarations[compiler] = "worker"
+    for artifact in declarations:
+        expect(artifact.owner != None, "Expected configured producer for KotlinCD plan artifact")
+    inventory = actions.write_json(
+        "effective_plugin_plan_declaration.json",
+        {
+            "actionName": base.buildTargetValue.fullyQualifiedName,
+            "artifacts": [{"path": artifact, "producer": str(artifact.owner), "role": role} for artifact, role in declarations.items()],
+            # Forward only input-bearing fields of the shared command. Forwarding the entire
+            # command as cmd_args would also bind the real compile action's outputs.
+            "inputs": [
+                base.javaSrcs,
+                base.compileTimeClasspathPaths,
+                base.compileTimeClasspathAbiAndDirPaths,
+                base.resolvedJavacOptions.bootclasspathList,
+                base.resolvedJavacOptions.systemImage,
+                params.extraClassPaths,
+                params.applicabilityClasspath,
+                params.standardLibraryClassPath,
+            ],
+            "kotlinVersion": kotlin_toolchain.kotlin_version,
+            "target": str(label),
+        },
+        with_inputs = True,
+        has_content_based_path = True,
+    )
+    trusted = actions.declare_output("effective_plugin_plan_inventory.json", has_content_based_path = True)
+    candidate = actions.declare_output("effective_plugin_plan_candidate.json", has_content_based_path = True)
+    exe = cmd_args(java_toolchain.java[RunInfo], "-cp", compiler, "com.facebook.buck.jvm.kotlin.cd.workertool.KotlinPluginPlan")
+    for mode, category, inputs, result in [
+        ("inventory", "kotlincd_plugin_plan_inventory", [], trusted),
+        ("project", "kotlincd_effective_plugin_plan", [trusted], candidate),
+        ("verify", "kotlincd_verify_plugin_plan", [trusted, candidate], output),
+    ]:
+        actions.run(
+            cmd_args(exe, mode, proto, inventory, inputs, result.as_output()),
+            category = category,
+            env = {"JAVACD_ABSOLUTE_PATHS_ARE_RELATIVE_TO_CWD": "1"},
+            metadata_env_var = "KOTLIN_PLUGIN_PLAN_INPUTS",
+            metadata_path = "effective_plugin_plan_{}_inputs.json".format(mode),
+        )
 
 def _without_resources(
     actions: AnalysisActions, actions_identifier: [str, None], jar_builder: RunInfo, jar: Artifact, resources_map: dict[str, Artifact]

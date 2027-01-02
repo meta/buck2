@@ -245,6 +245,39 @@ constructor(
           )
         }
 
+    return renderCompilerArguments(ruleCellRoot, expandedSources, options) to expandedSources
+  }
+
+  /** Projects the final BTA handoff for an ordinary library with no source archive extraction. */
+  fun projectLibraryInvocation(
+      ruleCellRoot: AbsPath,
+      sources: ImmutableSortedSet<RelPath>,
+      target: BuildTargetValue,
+      options: List<String>,
+      kotlinHome: ImmutableList<AbsPath>,
+      loggingContext: KotlinCDLoggingContext,
+      reportOutputs: Boolean,
+  ): KotlinCompilerInvocation {
+    require(sources.all { it.toString().endsWith(".kt") || it.toString().endsWith(".java") }) {
+      "Plugin plan supports only direct Kotlin and Java sources"
+    }
+    val paths = getExpandedSourcePaths(ruleCellRoot, sources, Optional.empty())
+    return KotlinCompilerInvocation(
+        target,
+        loggingContext.step,
+        compilerInvocationArguments(
+            renderCompilerArguments(ruleCellRoot, paths, options),
+            reportOutputs,
+        ),
+        kotlinHome,
+    )
+  }
+
+  private fun renderCompilerArguments(
+      ruleCellRoot: AbsPath,
+      expandedSources: List<Path>,
+      options: List<String>,
+  ): List<String> {
     val resolvedExpandedSources = expandedSources.map { path ->
       ruleCellRoot.resolve(path).toString()
     }
@@ -263,7 +296,7 @@ constructor(
       }
 
       addAll(resolvedExpandedSources)
-    } to expandedSources
+    }
   }
 
   private fun getExpandedSourcePathsOrThrow(

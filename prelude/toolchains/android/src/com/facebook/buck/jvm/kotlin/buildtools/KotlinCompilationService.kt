@@ -18,6 +18,11 @@ import org.jetbrains.kotlin.buildtools.api.ExperimentalBuildToolsApi
 import org.jetbrains.kotlin.buildtools.api.KotlinLogger
 import org.jetbrains.kotlin.buildtools.api.ProjectId
 
+internal fun compilerInvocationArguments(
+    arguments: List<String>,
+    reportOutputs: Boolean,
+): List<String> = if (reportOutputs) arguments + "-Xreport-output-files" else arguments
+
 // Legacy BTA API is DEPRECATION_ERROR from Kotlin 2.4; KotlinToolchains replaces it.
 @Suppress("DEPRECATION_ERROR")
 @OptIn(ExperimentalBuildToolsApi::class)
@@ -52,8 +57,7 @@ internal class KotlinCompilationService(
               }
             }
 
-    val compilerArguments =
-        if (classToSourceMap != null) arguments + "-Xreport-output-files" else arguments
+    val compilerArguments = compilerInvocationArguments(arguments, classToSourceMap != null)
     observeArguments?.invoke(compilerArguments)
     val result =
         compilationService.compileJvm(

@@ -1,5 +1,5 @@
 load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
-load("@prelude//toolchains/android/tools:build_rules.bzl", "buck_java_binary", "buck_java_library")
+load("@prelude//toolchains/android/tools:build_rules.bzl", "buck_java_binary", "buck_java_library", "buck_kotlin_library")
 load("@prelude//utils:source_listing.bzl", "source_listing")
 
 oncall("android_devxx")
@@ -100,6 +100,35 @@ buck_java_library(
     ],
 )
 
+buck_kotlin_library(
+    name = "effective_plugin_plan",
+    srcs = ["KotlinPluginPlan.kt"],
+    tests = ["prelude//toolchains/android/test/com/facebook/buck/jvm/kotlin/cd/workertool:effective_plugin_plan"],
+    visibility = ["prelude//toolchains/android/test/com/facebook/buck/jvm/kotlin/cd/workertool:"],
+    deps = [
+        "prelude//toolchains/android/src/com/facebook/buck/cd/resources/proto:javacd-model",
+        "prelude//toolchains/android/src/com/facebook/buck/cd/resources/proto:kotlincd-model",
+        "prelude//toolchains/android/src/com/facebook/buck/core/build/execution/context:context",
+        "prelude//toolchains/android/src/com/facebook/buck/core/filesystems:filesystems",
+        "prelude//toolchains/android/src/com/facebook/buck/jvm/cd:cd",
+        "prelude//toolchains/android/src/com/facebook/buck/jvm/cd/command:command",
+        "prelude//toolchains/android/src/com/facebook/buck/jvm/cd/command/kotlin:command",
+        "prelude//toolchains/android/src/com/facebook/buck/jvm/core:core",
+        "prelude//toolchains/android/src/com/facebook/buck/jvm/java:support",
+        "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin:steps",
+        "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/analytics:analytics",
+        "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/kotlinc:kotlinc",
+        "prelude//toolchains/android/src/com/facebook/buck/step/isolatedsteps/java:java",
+        "prelude//toolchains/android/src/com/facebook/buck/util:process_executor",
+        "prelude//toolchains/android/src/com/facebook/buck/util:util",
+        "prelude//toolchains/android/third-party:guava",
+        "prelude//toolchains/android/third-party:jackson-annotations",
+        "prelude//toolchains/android/third-party:jackson-databind",
+        "prelude//toolchains/android/third-party:protobuf",
+        "prelude//toolchains/android/third-party:protobuf-util",
+    ],
+)
+
 buck_java_binary(
     name = "kotlincd_tool-main",
     concat_deps = not is_full_meta_repo(),
@@ -108,6 +137,7 @@ buck_java_binary(
         "PUBLIC",
     ],
     deps = [
+        ":effective_plugin_plan",
         ":main_lib",
     ],
 )
@@ -120,6 +150,7 @@ buck_java_binary(
         "PUBLIC",
     ],
     deps = [
+        ":effective_plugin_plan",
         ":grpc_worker_tool_lib",
     ],
 )

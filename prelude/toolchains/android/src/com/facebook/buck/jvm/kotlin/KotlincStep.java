@@ -23,8 +23,10 @@ import com.facebook.buck.jvm.core.BuildTargetValue;
 import com.facebook.buck.jvm.java.CompilerClassToSourceMap;
 import com.facebook.buck.jvm.java.CompilerOutputPaths;
 import com.facebook.buck.jvm.java.JavaPaths;
+import com.facebook.buck.jvm.kotlin.buildtools.BuildToolsKotlinc;
 import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDAnalytics;
 import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDLoggingContext;
+import com.facebook.buck.jvm.kotlin.kotlinc.KotlinCompilerInvocation;
 import com.facebook.buck.jvm.kotlin.kotlinc.Kotlinc;
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.KotlincMode;
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.RebuildReason;
@@ -555,6 +557,30 @@ public class KotlincStep implements IsolatedStep {
     return ((KotlincMode.Incremental) kotlincMode).getKotlicWorkingDir().getPath().getParent();
   }
 
+  /** Builds the argument list without running any step or loading the Kotlin compiler. */
+  public KotlinCompilerInvocation projectLibraryInvocation(IsolatedExecutionContext context) {
+    if (getClass() != KotlincStep.class
+        || !invokingRule.isLibraryJar()
+        || !(kotlincMode instanceof KotlincMode.NonIncremental)
+        || !(kotlinc instanceof BuildToolsKotlinc)
+        || !ownGeneratedClassRoots.isEmpty()) {
+      throw new IllegalArgumentException("Unsupported KotlinCD compiler site for plugin plan");
+    }
+    return ((BuildToolsKotlinc) kotlinc)
+        .projectLibraryInvocation(
+            context.getRuleCellRoot(),
+            sourceFilePaths,
+            invokingRule,
+            getOptions(context, combinedClassPathEntries),
+            kotlinHomeLibraries,
+            KotlinCDLoggingContextFactory.create(this, languageVersion, kotlincMode),
+            reportsClassToSourceMap());
+  }
+
+  private boolean reportsClassToSourceMap() {
+    return emitsClassToSourceMap() && outputPaths.getCompilerClassToSourceMap() != null;
+  }
+
   private int compile(
       IsolatedExecutionContext context,
       IsolatedExecutionContext firstOrderContext,
@@ -574,7 +600,7 @@ public class KotlincStep implements IsolatedStep {
         mode,
         loggingContext,
         context.getRuleCellRoot().resolve(outputDirectory),
-        emitsClassToSourceMap() && outputPaths.getCompilerClassToSourceMap() != null
+        reportsClassToSourceMap()
             ? context
                 .getRuleCellRoot()
                 .resolve(outputPaths.getWorkingDirectory())

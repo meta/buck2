@@ -2581,7 +2581,7 @@ def _shared_library(
             )
         ],
         post_flags = (
-            impl_params.extra_exported_link_flags + impl_params.extra_link_flags + linker_flags.post_flags + (linker_info.shared_dep_runtime_ld_flags or [])
+            impl_params.extra_exported_link_flags + impl_params.extra_link_flags + linker_flags.post_flags
             # TODO(cjhopman): Why doesn't this add exported_linker_flags.post_flags?
         ),
         external_debug_info = external_debug_info,

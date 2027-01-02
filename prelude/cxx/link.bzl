@@ -842,7 +842,9 @@ def _build_cxx_link_shared_library_options(
 
     deffile_args = get_deffile_flags(ctx, linker_type)
 
-    links_with_extra_args = [LinkArgs(flags = extra_args)] + opts.links + [LinkArgs(flags = import_library_args + deffile_args)]
+    shared_dep_runtime_ld_flags = linker_info.shared_dep_runtime_ld_flags or []
+
+    links_with_extra_args = [LinkArgs(flags = extra_args)] + opts.links + [LinkArgs(flags = shared_dep_runtime_ld_flags + import_library_args + deffile_args)]
 
     return merge_link_options(
         opts,

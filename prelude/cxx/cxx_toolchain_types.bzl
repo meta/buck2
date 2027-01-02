@@ -87,6 +87,7 @@ LinkerInfo = provider(
         "sanitizer_runtime_enabled": provider_field(bool, default = False),
         "sanitizer_runtime_files": provider_field(list[Artifact], default = []),
         "shlib_interfaces": provider_field(ShlibInterfacesMode),
+        # Extra linker flags for shared libraries, such as a run path.
         "shared_dep_runtime_ld_flags": provider_field(list[CmdArgsLike] | None, default = None),
         # "lib" on Linux/Mac/Android, "" on Windows.
         "shared_library_name_default_prefix": provider_field(str | None, default = None),

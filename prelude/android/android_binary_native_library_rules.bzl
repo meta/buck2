@@ -3088,9 +3088,6 @@ def _create_link_args(
         else:
             links.append(node.link_infos[preferred_linkable_type].default)
 
-    extra_runtime_flags = cxx_toolchain.linker_info.shared_dep_runtime_ld_flags or []
-    if extra_runtime_flags:
-        links.append(LinkInfo(pre_flags = extra_runtime_flags))
     return LinkArgs(infos = links), shlib_deps, link_traversal_cache
 
 # Equivalent to _create_link_args but for somerge
@@ -3131,9 +3128,6 @@ def _create_merged_link_args(
             if linkable_node.shared_lib:
                 shlib_deps.append(label)
 
-    extra_runtime_flags = cxx_toolchain.linker_info.shared_dep_runtime_ld_flags or []
-    if extra_runtime_flags:
-        links.append(LinkInfo(pre_flags = extra_runtime_flags))
     return LinkArgs(infos = links), shlib_deps, link_traversal_cache
 
 def _bolt_libraries(

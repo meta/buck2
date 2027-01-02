@@ -151,6 +151,18 @@ impl<E: Env> CoreState<E> {
                     && cover[0].interval.until.is_none();
                 if covers_all {
                     self.register_edges(child, &new.cert);
+                    let local;
+                    let effective = if cover[0].attribute == new.attribute {
+                        new
+                    } else {
+                        local = Claim {
+                            cert: new.cert.clone(),
+                            window: Window::open(first),
+                            attribute: cover[0].attribute,
+                        };
+                        self.set_claim(key, child, Some(local.clone()));
+                        &local
+                    };
                     let grandchildren: Vec<BranchId> = self
                         .branch(child)
                         .children
@@ -166,7 +178,7 @@ impl<E: Env> CoreState<E> {
                         }
                         self.discharge(
                             key,
-                            new,
+                            effective,
                             Cascade::FillInOrShadow {
                                 child: grandchild,
                                 candidate: candidate.clone(),

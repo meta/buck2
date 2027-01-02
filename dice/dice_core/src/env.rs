@@ -69,7 +69,7 @@ pub trait Env: 'static {
     /// The attribute of a derivation: [`Self::assertion`] at an (Assert) leaf, [`Self::combine`]
     /// over the premises at a (Cert) step. The core keeps the attribute of the derivation each
     /// claim stands for and hands it out with every `Valid` lookup.
-    type Attribute: Copy + Allocative;
+    type Attribute: Copy + PartialEq + Allocative;
 
     /// The attribute of a derivation that rests on no assertion: a certificate without premises
     /// whose key was never dirtied.

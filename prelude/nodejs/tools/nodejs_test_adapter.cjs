@@ -1439,6 +1439,7 @@ async function runVitestGroup(options, group, reportFile, coverageDirectory, inc
     ...vitestArgs(options),
     'run',
     '--reporter=json',
+    '--reporter=default',
     `--outputFile=${reportFile}`,
     ...(patterns.length > 0 ? [`--testNamePattern=${patterns.join('|')}`] : []),
     ...(coverageDirectory === undefined

@@ -14,7 +14,7 @@ import sys
 import time
 from enum import Enum
 from pathlib import Path
-from typing import List, NamedTuple, Optional
+from typing import Dict, List, NamedTuple, Optional
 
 
 MAX_RETRIES = 5
@@ -24,9 +24,22 @@ _FALLBACK_GIT_PATHS = [
     "/usr/local/bin/git",
 ]
 
-# Don't apply the user's git template (init.templateDir). It can install hooks,
-# which would run during the fetch and leave user-specific files in the output.
-_GIT_ENV = {**os.environ, "GIT_TEMPLATE_DIR": ""}
+_GIT_ENV = {
+    **os.environ,
+    # Don't apply the user's git template (init.templateDir). It can install hooks,
+    # which would run during the fetch and leave user-specific files in the output.
+    "GIT_TEMPLATE_DIR": "",
+    # Always store refs as files: reftable gives its files random names.
+    "GIT_DEFAULT_REF_FORMAT": "files",
+}
+
+# Fetching needs the user's config, for example for credentials. Rewriting the
+# result doesn't, and settings like pack.compression would change the output.
+_GIT_ENV_NO_USER_CONFIG = {
+    **_GIT_ENV,
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
 
 
 def _find_git(explicit: Optional[str] = None) -> str:
@@ -41,12 +54,17 @@ def _find_git(explicit: Optional[str] = None) -> str:
     return "git"
 
 
-def run(cmd: List[str], check: bool, retries: int = MAX_RETRIES) -> str:
+def run(
+    cmd: List[str],
+    check: bool,
+    retries: int = MAX_RETRIES,
+    env: Dict[str, str] = _GIT_ENV,
+) -> str:
     print(f"Running {cmd}", file=sys.stderr)
     try:
         proc = subprocess.run(
             cmd,
-            env=_GIT_ENV,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             encoding="utf-8",
@@ -59,7 +77,7 @@ def run(cmd: List[str], check: bool, retries: int = MAX_RETRIES) -> str:
         print(ex.stderr, file=sys.stderr)
         if "The requested URL returned error: 429" in ex.stderr and retries > 0:
             time.sleep(2 ** (MAX_RETRIES - retries))
-            return run(cmd, check, retries - 1)
+            return run(cmd, check, retries - 1, env)
         sys.exit(ex.returncode)
     return proc.stdout
 
@@ -99,6 +117,36 @@ def git_configure(git: List[str]):
     run([*git, "config", "core.autocrlf", "false"], check=False)
 
 
+def git_normalize(git: List[str], git_dir: Path) -> None:
+    """Make the repository depend only on the fetched commit.
+
+    Otherwise each fetch of the same commit gives a different output.
+    """
+
+    def run_local(*args: str) -> None:
+        run([*git, *args], check=True, env=_GIT_ENV_NO_USER_CONFIG)
+
+    # Contains the URL after applying the user's url.<base>.insteadOf. A submodule
+    # only has it if the commit is not the tip of the remote's default branch.
+    (git_dir / "FETCH_HEAD").unlink(missing_ok=True)
+    # The index records times and inodes of the work tree. This writes one without.
+    run_local("read-tree", "HEAD")
+    # Servers may pack the same objects differently each time. -F compresses them
+    # again instead of copying the server's data. Threads make the result vary, and
+    # searching for deltas takes longer than it is worth for a single commit.
+    run_local("-c", "pack.threads=1", "repack", "-q", "-a", "-d", "-F", "--window=0")
+
+
+def git_normalize_submodule(git_bin: List[str], git_dir: Path) -> None:
+    # Cloning a submodule also fetches the remote's default branch, which moves.
+    # HEAD is detached, so nothing needs the refs, and without them the repack
+    # drops the objects of that branch.
+    (git_dir / "packed-refs").unlink(missing_ok=True)
+    shutil.rmtree(git_dir / "refs")
+    (git_dir / "refs").mkdir()
+    git_normalize([*git_bin, f"--git-dir={git_dir}"], git_dir)
+
+
 def main() -> None:
     args = arg_parse()
 
@@ -106,8 +154,20 @@ def main() -> None:
 
     # Don't run the hooks of the user's core.hooksPath either. Set on the command
     # line rather than in the repository's config, so that it also covers the
-    # init and submodule clones.
-    git_bin = [_find_git(args.git), "-c", "core.hooksPath=/dev/null"]
+    # init and submodule clones. The other settings keep files out of the
+    # repository that differ between fetches: reflogs, the socket of the file
+    # system monitor, and the shared part of a split index.
+    git_bin = [
+        _find_git(args.git),
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.logAllRefUpdates=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.splitIndex=false",
+    ]
     git = [*git_bin, f"--git-dir={args.git_dir}", f"--work-tree={args.work_tree}"]
     if args.object_format is None:
         object_format_args = []
@@ -148,6 +208,24 @@ def main() -> None:
             ],
             check=True,
         )
+        submodule_git_dirs = run(
+            [
+                *git_in_worktree,
+                "submodule",
+                "foreach",
+                "--quiet",
+                "--recursive",
+                "git rev-parse --absolute-git-dir",
+            ],
+            check=True,
+        )
+        for submodule_git_dir in submodule_git_dirs.splitlines():
+            git_normalize_submodule(git_bin, Path(submodule_git_dir))
+
+    # `git init` records the absolute path of the work tree. Submodules have a
+    # relative path, which they need.
+    run([*git, "config", "--unset", "core.worktree"], check=True)
+    git_normalize(git, args.git_dir)
 
 
 if __name__ == "__main__":

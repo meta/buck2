@@ -1,0 +1,7 @@
+# The same target in another package, so that its output is in another place.
+git_fetch(
+    name = "submodules.git",
+    repo = read_config("test_git_fetch", "repo"),
+    rev = read_config("test_git_fetch", "rev"),
+    update_submodules = True,
+)

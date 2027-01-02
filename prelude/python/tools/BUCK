@@ -12,16 +12,23 @@ python_internal_tools(
 
 prelude = native
 
+prelude.python_bootstrap_library(
+    name = "walk_source_dir",
+    srcs = ["walk_source_dir.py"],
+)
+
 prelude.python_bootstrap_binary(
     name = "extract",
     main = "extract.py",
     visibility = ["PUBLIC"],
+    deps = [":walk_source_dir"],
 )
 
 prelude.python_bootstrap_binary(
     name = "create_manifest_for_source_dir",
     main = "create_manifest_for_source_dir.py",
     visibility = ["PUBLIC"],
+    deps = [":walk_source_dir"],
 )
 
 prelude.python_bootstrap_binary(
@@ -206,6 +213,7 @@ prelude.python_library(
         "patchelf.py",
         "static_extension_finder.py",
         "type_check_result_to_validation.py",
+        "walk_source_dir.py",
         "wheel.py",
     ]
     + glob(
@@ -237,10 +245,32 @@ prelude.python_test(
 )
 
 prelude.python_test(
+    name = "create_manifest_for_source_dir_test",
+    srcs = ["tests/create_manifest_for_source_dir_test.py"],
+    base_module = "",
+    resources = [
+        "create_manifest_for_source_dir.py",
+        "walk_source_dir.py",
+    ],
+)
+
+prelude.python_test(
+    name = "walk_source_dir_test",
+    srcs = [
+        "tests/walk_source_dir_test.py",
+        "walk_source_dir.py",
+    ],
+    base_module = "",
+)
+
+prelude.python_test(
     name = "extract_test",
     srcs = ["tests/extract_test.py"],
     base_module = "",
-    resources = ["extract.py"],
+    resources = [
+        "extract.py",
+        "walk_source_dir.py",
+    ],
 )
 
 prelude.python_test(

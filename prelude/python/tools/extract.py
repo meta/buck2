@@ -29,6 +29,8 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+from walk_source_dir import walk_source_dir
+
 
 def strip_soabi_tag(path: Path) -> Path | None:
     """
@@ -150,7 +152,7 @@ def main() -> None:
     # Infer C++ header dirs.
     if args.cxx_header_dirs is not None:
         with open(args.cxx_header_dirs, mode="w") as f:
-            for root, dirs, _files in os.walk(source_root):
+            for root, dirs, _files in walk_source_dir(str(source_root)):
                 root = os.path.relpath(root, source_root)
                 if "include" in dirs:
                     print(os.path.normpath(os.path.join(root, "include")), file=f)

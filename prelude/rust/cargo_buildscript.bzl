@@ -393,6 +393,13 @@ def _cargo_buildscript_impl(ctx: AnalysisContext) -> list[Provider]:
         name = "__ar_shim",
         cmd = cmd_args(cxx_toolchain_info.linker_info.archiver),
     )
+    binary_utilities_info = cxx_toolchain_info.binary_utilities_info
+    if binary_utilities_info != None and binary_utilities_info.ranlib != None:
+        rule_env["RANLIB"] = _make_cc_shim(
+            ctx = ctx,
+            name = "__ranlib_shim",
+            cmd = cmd_args(binary_utilities_info.ranlib),
+        )
 
     # A target that blanks CC leaves cc-rs with a `<target>-gcc` PATH lookup
     # when cross-compiling, which exists nowhere. Re-export the shim as

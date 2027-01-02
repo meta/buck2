@@ -101,6 +101,7 @@ def _cgo(
         ["--go", go_toolchain.cgo],
         "--",
         cmd_args(gen_dir, format = "-objdir={}"),
+        ["-importpath", pkg_import_path],
         ["-trimpath", trimpath_replaces],
         ["-import_runtime_cgo=false"] if "runtime/cgo" not in imports else [],
         ["-import_syscall=false"] if "syscall" not in imports else [],

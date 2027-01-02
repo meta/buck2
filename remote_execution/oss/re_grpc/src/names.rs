@@ -235,6 +235,13 @@ impl BlobNames {
         Ok(self.digest_functions.blob_resource(compressor, digest))
     }
 
+    pub(crate) fn read_digest_function(&self, digest: &TDigest) -> Option<DigestFunction> {
+        self.digest_functions.of(digest).or_else(|| {
+            // Resource names without a digest function use the standard hashes by length.
+            DigestFunctions::new([DigestFunction::Sha1, DigestFunction::Sha256]).of(digest)
+        })
+    }
+
     /// The `ByteStream` resource to read the blob from.
     pub(crate) fn read_resource(
         &self,

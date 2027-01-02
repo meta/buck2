@@ -33,12 +33,16 @@ use crate::digest::DigestFunction;
 use crate::digest::DigestFunctions;
 use crate::digest::TDigest;
 use crate::digest::UnsupportedDigestFunction;
+use crate::error::REClientError;
+use crate::error::TCode;
 use crate::metadata::RemoteExecutionMetadata;
 use crate::request::ActionResultRequest;
 use crate::request::DownloadRequest;
 use crate::request::ExecuteRequest;
 use crate::request::GetDigestsTtlRequest;
 use crate::request::InlinedBlobWithDigest;
+use crate::request::NamedDigest;
+use crate::request::NamedDigestWithPermissions;
 use crate::request::UploadRequest;
 use crate::request::WriteActionResultRequest;
 use crate::testing::FakeServer;
@@ -116,6 +120,181 @@ async fn download(client: &REClient, digests: &[&TDigest]) -> anyhow::Result<Vec
         .await?;
     let blobs = response.inlined_blobs.unwrap_or_default();
     Ok(blobs.into_iter().map(|blob| blob.blob).collect())
+}
+
+#[tokio::test]
+async fn bytestream_download_resumes_after_unavailable() -> anyhow::Result<()> {
+    let function = DigestFunction::Sha256;
+    let data = [b'a'; BATCH]
+        .into_iter()
+        .chain([b'b'; BATCH])
+        .chain([b'c'; BATCH])
+        .chain([b'd'; BATCH])
+        .collect::<Vec<_>>();
+    let digest = digest_of(function, &data);
+
+    for to_file in [true, false] {
+        let server = FakeServer::new(&[function]);
+        let client = connect(&server, [function]).await?;
+        upload(&client, &[(&data, &digest)]).await?;
+        server.fail_reads_after([
+            (2 * BATCH, tonic::Status::unavailable("first interruption")),
+            (BATCH, tonic::Status::unavailable("second interruption")),
+        ]);
+
+        let downloaded = if to_file {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("output");
+            std::fs::write(&path, vec![b'x'; data.len() + 1])?;
+            client
+                .download(
+                    &RemoteExecutionMetadata::default(),
+                    DownloadRequest {
+                        file_digests: Some(vec![NamedDigestWithPermissions {
+                            named_digest: NamedDigest {
+                                name: path.to_str().unwrap().to_owned(),
+                                digest: digest.clone(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            std::fs::read(path)?
+        } else {
+            download(&client, &[&digest]).await?.pop().unwrap()
+        };
+        assert_eq!(digest_of(function, &downloaded), digest);
+        assert_eq!(
+            server
+                .requests::<ReadRequest>("Read")
+                .into_iter()
+                .map(|request| request.read_offset)
+                .collect::<Vec<_>>(),
+            [0, 2048, 3072]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bytestream_download_does_not_retry_not_found() -> anyhow::Result<()> {
+    let function = DigestFunction::Sha256;
+    let server = FakeServer::new(&[function]);
+    let client = connect(&server, [function]).await?;
+    let data = [b'a'; 2 * BATCH];
+    let digest = digest_of(function, &data);
+    upload(&client, &[(&data, &digest)]).await?;
+    server.fail_reads_after([(BATCH, tonic::Status::not_found("blob disappeared"))]);
+
+    let error = download(&client, &[&digest]).await.unwrap_err();
+    let error = error.downcast_ref::<REClientError>().unwrap();
+    assert_eq!(error.code, TCode::NOT_FOUND);
+    assert_eq!(error.message, "blob disappeared");
+    assert_eq!(server.requests::<ReadRequest>("Read").len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bytestream_rejects_wrong_resume_offset() -> anyhow::Result<()> {
+    let (server, client, data, digest) = integrity_fixture().await?;
+    server.reply_to_reads([
+        (
+            data[..BATCH].to_vec(),
+            Some(tonic::Status::unavailable("interrupted")),
+        ),
+        (data[..BATCH].to_vec(), None),
+    ]);
+    assert_eq!(download(&client, &[&digest]).await?, [data]);
+    assert_read_offsets(&server, &[0, 1024, 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bytestream_rejects_corrupted_resume_chunk() -> anyhow::Result<()> {
+    let (server, client, data, digest) = integrity_fixture().await?;
+    let mut corrupted = data[BATCH..].to_vec();
+    corrupted[0] ^= 1;
+    server.reply_to_reads([
+        (
+            data[..BATCH].to_vec(),
+            Some(tonic::Status::unavailable("interrupted")),
+        ),
+        (corrupted, None),
+    ]);
+    assert_eq!(download(&client, &[&digest]).await?, [data]);
+    assert_read_offsets(&server, &[0, 1024, 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bytestream_rejects_short_completed_read() -> anyhow::Result<()> {
+    let (server, client, data, digest) = integrity_fixture().await?;
+    server.reply_to_reads([(data[..BATCH].to_vec(), None)]);
+    assert_eq!(download(&client, &[&digest]).await?, [data]);
+    assert_read_offsets(&server, &[0, 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bytestream_never_publishes_corrupt_file() -> anyhow::Result<()> {
+    let (server, client, mut data, digest) = integrity_fixture().await?;
+    data[0] ^= 1;
+    data.pop();
+    let actual = digest_of(DigestFunction::Sha256, &data);
+    server.reply_to_reads((0..6).map(|_| (data.clone(), None)));
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("output");
+    let result = client
+        .download(
+            &RemoteExecutionMetadata::default(),
+            DownloadRequest {
+                file_digests: Some(vec![NamedDigestWithPermissions {
+                    named_digest: NamedDigest {
+                        name: path.to_str().unwrap().to_owned(),
+                        digest: digest.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .await;
+    let error = result.err().expect("accepted corrupt ByteStream data");
+    let message = format!("{error:#}");
+    assert!(message.contains(&format!("expected {digest}")), "{message}");
+    assert!(
+        message.contains(&format!(
+            "read {} bytes with hash {}",
+            actual.size_in_bytes, actual.hash
+        )),
+        "{message}"
+    );
+    assert_eq!(directory.path().read_dir()?.count(), 0);
+    assert_read_offsets(&server, &[0, 0, 0, 0, 0]);
+    Ok(())
+}
+
+async fn integrity_fixture() -> anyhow::Result<(FakeServer, REClient, Vec<u8>, TDigest)> {
+    let function = DigestFunction::Sha256;
+    let server = FakeServer::new(&[function]);
+    let client = connect(&server, [function]).await?;
+    let data = [[b'a'; BATCH], [b'b'; BATCH]].concat();
+    let digest = digest_of(function, &data);
+    upload(&client, &[(&data, &digest)]).await?;
+    Ok((server, client, data, digest))
+}
+
+fn assert_read_offsets(server: &FakeServer, expected: &[i64]) {
+    let requests = server.requests::<ReadRequest>("Read");
+    assert_eq!(
+        requests.iter().map(|r| r.read_offset).collect::<Vec<_>>(),
+        expected
+    );
 }
 
 /// Those of `digests` that the server says it does not have.

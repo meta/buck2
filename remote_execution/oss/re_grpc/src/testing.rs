@@ -13,6 +13,7 @@
 //! and it checks what it is given against its digest.
 
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::future;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -113,6 +114,8 @@ struct State {
     action_results: HashMap<(DigestFunction, String), ActionResult>,
     /// The messages of the requests so far, encoded, with the name of their call.
     requests: Vec<(&'static str, Vec<u8>)>,
+    read_failures: VecDeque<(usize, tonic::Status)>,
+    read_replies: VecDeque<(Vec<u8>, Option<tonic::Status>)>,
 }
 
 #[derive(Clone)]
@@ -158,6 +161,20 @@ impl FakeServer {
             capabilities,
             keeps_its_capabilities_to_itself: false,
         }
+    }
+
+    pub(crate) fn fail_reads_after(
+        &self,
+        failures: impl IntoIterator<Item = (usize, tonic::Status)>,
+    ) {
+        self.state.lock().unwrap().read_failures.extend(failures);
+    }
+
+    pub(crate) fn reply_to_reads(
+        &self,
+        replies: impl IntoIterator<Item = (Vec<u8>, Option<tonic::Status>)>,
+    ) {
+        self.state.lock().unwrap().read_replies.extend(replies);
     }
 
     /// The server as one that is a cache and does not execute.
@@ -494,7 +511,21 @@ impl ByteStream for FakeServer {
         let data = self
             .blob(function, &digest)
             .ok_or_else(|| tonic::Status::not_found("No such blob"))?;
-        let responses = [Ok(ReadResponse { data })];
+        let offset = usize::try_from(request.read_offset)
+            .ok()
+            .filter(|offset| *offset <= data.len())
+            .ok_or_else(|| tonic::Status::out_of_range("Read offset outside blob"))?;
+        if let Some((data, status)) = self.state.lock().unwrap().read_replies.pop_front() {
+            let responses = std::iter::once(Ok(ReadResponse { data })).chain(status.map(Err));
+            return Ok(Response::new(futures::stream::iter(responses).boxed()));
+        }
+        let data = &data[offset..];
+        let failure = self.state.lock().unwrap().read_failures.pop_front();
+        let size = failure.as_ref().map_or(data.len(), |(size, _)| *size);
+        let responses = std::iter::once(Ok(ReadResponse {
+            data: data[..size.min(data.len())].to_vec(),
+        }))
+        .chain(failure.map(|(_, status)| Err(status)));
         Ok(Response::new(futures::stream::iter(responses).boxed()))
     }
 

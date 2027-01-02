@@ -20,8 +20,11 @@ use buck2_cli_proto::ClientContext;
 use buck2_cmd_audit_client::output::command::AuditOutputCommand;
 use buck2_common::dice::cells::HasCellResolver;
 use buck2_core::cells::CellResolver;
+use buck2_core::execution_types::execution_platforms::ExecutionPlatformFallback;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::global_cfg_options::GlobalCfgOptions;
+use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
+use buck2_node::execution::GetExecutionPlatforms;
 use buck2_node::target_calculation::ConfiguredTargetCalculation;
 use buck2_server_ctx::ctx::ServerCommandContextTrait;
 use buck2_server_ctx::ctx::ServerCommandDiceContext;
@@ -49,6 +52,38 @@ pub(crate) enum AuditOutputError {
     InvalidPathTwoHashesFound(String),
 }
 
+/// Configures a toolchain for the execution platform whose configuration has the given hash.
+///
+/// A toolchain runs on the execution platform of the target that uses it, which may not be the one
+/// that the toolchain resolves to by itself. Returns `None` if there is no such execution platform
+/// or if the target is not a toolchain.
+async fn with_exec_cfg_hash(
+    dice_ctx: &mut DiceComputations<'_>,
+    target_label: ConfiguredTargetLabel,
+    exec_cfg_hash: &str,
+) -> buck2_error::Result<Option<ConfiguredTargetLabel>> {
+    let Some(exec_cfg) = target_label.exec_cfg() else {
+        return Ok(None);
+    };
+    if exec_cfg.output_hash().as_str() == exec_cfg_hash {
+        return Ok(Some(target_label));
+    }
+
+    let Some(execution_platforms) = dice_ctx.get_execution_platforms().await? else {
+        return Ok(None);
+    };
+    let fallback = match execution_platforms.fallback() {
+        ExecutionPlatformFallback::Platform(platform) => Some(platform),
+        ExecutionPlatformFallback::Error | ExecutionPlatformFallback::UseUnspecifiedExec => None,
+    };
+    Ok(execution_platforms
+        .candidates()
+        .chain(fallback)
+        .map(|platform| platform.cfg())
+        .find(|cfg| cfg.output_hash().as_str() == exec_cfg_hash)
+        .map(|cfg| target_label.with_exec_cfg(cfg.dupe())))
+}
+
 async fn audit_output<'v>(
     output_path: &'v str,
     working_dir: &'v ProjectRelativePath,
@@ -59,7 +94,7 @@ async fn audit_output<'v>(
     let buck_out_parser = BuckOutPathParser::new(cell_resolver);
     let parsed = buck_out_parser.parse(output_path)?;
 
-    let (target_label, config_hash, content_hash, short_path) = match parsed {
+    let (target_label, config_hash, exec_cfg_hash, content_hash, short_path) = match parsed {
         BuckOutPathType::RuleOutput {
             target_label,
             common_attrs,
@@ -68,6 +103,7 @@ async fn audit_output<'v>(
         } => (
             target_label,
             common_attrs.config_hash,
+            common_attrs.exec_cfg_hash,
             common_attrs.content_hash,
             short_path,
         ),
@@ -95,11 +131,18 @@ async fn audit_output<'v>(
 
     let command_config = configured_target_label.cfg();
     let command_config_hash = command_config.output_hash();
-    if command_config_hash.as_str() != config_hash {
+    let configured_target_label = if command_config_hash.as_str() != config_hash {
+        None
+    } else if let Some(exec_cfg_hash) = exec_cfg_hash {
+        with_exec_cfg_hash(dice_ctx, configured_target_label, &exec_cfg_hash).await?
+    } else {
+        Some(configured_target_label)
+    };
+    let Some(configured_target_label) = configured_target_label else {
         return Ok(Some(
             AuditOutputResult::MaybeRelevantForConfigurationHashPath(target_label),
         ));
-    }
+    };
 
     let analysis = dice_ctx
         .get_analysis_result(&configured_target_label)

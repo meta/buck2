@@ -43,6 +43,9 @@ enum BuckOutPathParserError {
 pub(crate) struct BuckOutPathTypeCommon {
     /// Configuration hash within the `buck-out` path, if present.
     pub(crate) config_hash: Option<String>,
+    /// Hash of the execution platform's configuration within the `buck-out` path, if present. The
+    /// outputs of toolchains have it.
+    pub(crate) exec_cfg_hash: Option<String>,
     /// Content hash within the `buck-out` path, if present.
     pub(crate) content_hash: Option<String>,
     /// The path starting from cell to the artifact, without the configuration hash. For example, in
@@ -129,12 +132,8 @@ fn validate_buck_out_and_isolation_prefix<'v>(
 struct BuckOutPathData {
     // Cell path of the target label that created the artifact.
     cell_path: CellPath,
-    config_hash: Option<String>,
-    content_hash: Option<String>,
     anon_hash: Option<String>,
-    /// The path starting from cell to the artifact, without the configuration hash. For example, in
-    /// `buck-out/v2/art/cell/<CONFIG_HASH>/path/to/__target_name__/target`, it would be `cell/path/to/__target_name__/target`.
-    raw_path_to_output: ForwardRelativePathBuf,
+    common_attrs: BuckOutPathTypeCommon,
 }
 
 fn is_hash(s: &str) -> bool {
@@ -149,6 +148,20 @@ fn is_hash(s: &str) -> bool {
     }
 
     true
+}
+
+/// Parses `<cfg_hash>` or `<cfg_hash>-<exec_cfg_hash>`.
+fn parse_config_hashes(s: &str) -> Option<(String, Option<String>)> {
+    let (config_hash, exec_cfg_hash) = match s.split_once('-') {
+        Some((config_hash, exec_cfg_hash)) => (config_hash, Some(exec_cfg_hash)),
+        None => (s, None),
+    };
+    (is_hash(config_hash) && exec_cfg_hash.is_none_or(is_hash)).then(|| {
+        (
+            config_hash.to_owned(),
+            exec_cfg_hash.map(|hash| hash.to_owned()),
+        )
+    })
 }
 
 fn get_cell_path<'v>(
@@ -180,13 +193,13 @@ fn get_cell_path<'v>(
         ));
     };
 
-    let potential_config_hash_string = potential_config_hash.to_string();
-    let config_hash = if is_hash(potential_config_hash_string.as_str()) {
-        // Advance the iterator if it is a config hash
-        iter.next();
-        Some(potential_config_hash_string)
-    } else {
-        None
+    let (config_hash, exec_cfg_hash) = match parse_config_hashes(potential_config_hash.as_str()) {
+        Some((config_hash, exec_cfg_hash)) => {
+            // Advance the iterator if it is a config hash
+            iter.next();
+            (Some(config_hash), exec_cfg_hash)
+        }
+        None => (None, None),
     };
 
     // If we found a config hash, then the raw_path_to_output is just the remaining path.
@@ -216,6 +229,13 @@ fn get_cell_path<'v>(
         ));
     };
 
+    let common_attrs = BuckOutPathTypeCommon {
+        config_hash,
+        exec_cfg_hash,
+        content_hash,
+        raw_path_to_output,
+    };
+
     // Get cell relative path and construct the cell path
     let mut cell_relative_path = CellRelativePath::unchecked_new("").to_owned();
 
@@ -243,10 +263,8 @@ fn get_cell_path<'v>(
 
         let buck_out_path_data = BuckOutPathData {
             cell_path,
-            config_hash,
-            content_hash,
             anon_hash,
-            raw_path_to_output: raw_path_to_output.to_buf(),
+            common_attrs,
         };
 
         return Ok(buck_out_path_data);
@@ -255,10 +273,8 @@ fn get_cell_path<'v>(
     if is_test {
         let buck_out_path_data = BuckOutPathData {
             cell_path: CellPath::new(cell_name, &cell_relative_path),
-            config_hash,
-            content_hash,
             anon_hash: None,
-            raw_path_to_output: raw_path_to_output.to_buf(),
+            common_attrs,
         };
         Ok(buck_out_path_data)
     } else {
@@ -348,7 +364,7 @@ impl BuckOutPathParser {
 
         self.parse_after_isolation_dir(iter).with_buck_error_context(||
             format!(
-                "Malformed buck-out path. Expected format: `buck-out/<isolation_prefix>/<gen|tmp|test|gen-anon|gen-bxl>/<cell_name>/<cfg_hash>/<target_path?>/__<target_name>__/<__action__id__?>/<outputs>`. Actual path was: `{}`",
+                "Malformed buck-out path. Expected format: `buck-out/<isolation_prefix>/<gen|tmp|test|gen-anon|gen-bxl>/<cell_name>/<cfg_hash><-exec_cfg_hash?>/<target_path?>/__<target_name>__/<__action__id__?>/<outputs>`. Actual path was: `{}`",
                 output_path,
             )
         )
@@ -368,31 +384,19 @@ impl BuckOutPathParser {
                         let target_label =
                             get_target_label(&mut iter, buck_out_path_data.cell_path)?;
 
-                        let common_attrs = BuckOutPathTypeCommon {
-                            config_hash: buck_out_path_data.config_hash,
-                            content_hash: buck_out_path_data.content_hash,
-                            raw_path_to_output: buck_out_path_data.raw_path_to_output,
-                        };
-
                         Ok(BuckOutPathType::TmpOutput {
                             path: buck_out_path_data.cell_path,
                             target_label,
-                            common_attrs,
+                            common_attrs: buck_out_path_data.common_attrs,
                         })
                     }
                     "test" => {
                         let buck_out_path_data =
                             get_cell_path(&mut iter, &self.cell_resolver, "test")?;
 
-                        let common_attrs = BuckOutPathTypeCommon {
-                            config_hash: buck_out_path_data.config_hash,
-                            content_hash: buck_out_path_data.content_hash,
-                            raw_path_to_output: buck_out_path_data.raw_path_to_output,
-                        };
-
                         Ok(BuckOutPathType::TestOutput {
                             path: buck_out_path_data.cell_path,
-                            common_attrs,
+                            common_attrs: buck_out_path_data.common_attrs,
                         })
                     }
                     "gen" | "art" => {
@@ -408,17 +412,12 @@ impl BuckOutPathParser {
                         let path_after_target_name =
                             ForwardRelativePathBuf::new(iter.clone().join("/"))
                                 .categorize_internal()?;
-                        let common_attrs = BuckOutPathTypeCommon {
-                            config_hash: buck_out_path_data.config_hash,
-                            content_hash: buck_out_path_data.content_hash,
-                            raw_path_to_output: buck_out_path_data.raw_path_to_output,
-                        };
 
                         Ok(BuckOutPathType::RuleOutput {
                             path: buck_out_path_data.cell_path,
                             target_label,
                             short_path: path_after_target_name,
-                            common_attrs,
+                            common_attrs: buck_out_path_data.common_attrs,
                         })
                     }
                     "art-anon" => {
@@ -426,11 +425,6 @@ impl BuckOutPathParser {
                             get_cell_path(&mut iter, &self.cell_resolver, part.as_str())?;
                         let target_label =
                             get_target_label(&mut iter, buck_out_path_data.cell_path)?;
-                        let common_attrs = BuckOutPathTypeCommon {
-                            config_hash: buck_out_path_data.config_hash,
-                            content_hash: buck_out_path_data.content_hash,
-                            raw_path_to_output: buck_out_path_data.raw_path_to_output,
-                        };
 
                         Ok(BuckOutPathType::AnonOutput {
                             path: buck_out_path_data.cell_path,
@@ -438,7 +432,7 @@ impl BuckOutPathParser {
                             attr_hash: buck_out_path_data
                                 .anon_hash
                                 .expect("No hash found in anonymous artifact buck-out"),
-                            common_attrs,
+                            common_attrs: buck_out_path_data.common_attrs,
                         })
                     }
                     "art-bxl" => {
@@ -446,15 +440,10 @@ impl BuckOutPathParser {
                             get_cell_path(&mut iter, &self.cell_resolver, part.as_str())?;
                         let bxl_function_label =
                             get_bxl_function_label(&mut iter, buck_out_path_data.cell_path)?;
-                        let common_attrs = BuckOutPathTypeCommon {
-                            config_hash: buck_out_path_data.config_hash,
-                            content_hash: buck_out_path_data.content_hash,
-                            raw_path_to_output: buck_out_path_data.raw_path_to_output,
-                        };
 
                         Ok(BuckOutPathType::BxlOutput {
                             bxl_function_label,
-                            common_attrs,
+                            common_attrs: buck_out_path_data.common_attrs,
                         })
                     }
                     _ => Err(buck2_error!(
@@ -495,7 +484,12 @@ mod tests {
     use buck2_core::configuration::data::ConfigurationData;
     use buck2_core::configuration::data::ConfigurationDataData;
     use buck2_core::configuration::data::ExecPlatformMarking;
+    use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
+    use buck2_core::fs::buck_out_path::BuckOutPathKind;
+    use buck2_core::fs::buck_out_path::BuckOutPathResolver;
+    use buck2_core::fs::buck_out_path::BuildArtifactPath;
     use buck2_core::fs::project_rel_path::ProjectRelativePath;
+    use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
     use buck2_core::package::PackageLabel;
     use buck2_core::target::label::label::TargetLabel;
     use buck2_core::target::name::TargetNameRef;
@@ -632,6 +626,78 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    /// Toolchains have the hash of their execution platform's configuration in the path too. Takes
+    /// the path from `BuckOutPathResolver`, so that the parser keeps up with what buck2 writes.
+    #[test]
+    fn test_toolchain_output() -> buck2_error::Result<()> {
+        let (buck_out_parser, _, expected_target_label, expected_cell_path) = get_test_data();
+
+        let cfg = ConfigurationData::testing_new();
+        let exec_cfg = ConfigurationData::unspecified_exec();
+        let toolchain_path = BuckOutPathResolver::new(ProjectRelativePathBuf::unchecked_new(
+            "buck-out/v2".to_owned(),
+        ))
+        .resolve_gen(
+            &BuildArtifactPath::new(
+                BaseDeferredKey::TargetLabel(
+                    expected_target_label.configure_with_exec(cfg.dupe(), exec_cfg.dupe()),
+                ),
+                ForwardRelativePathBuf::new("output".to_owned()).unwrap(),
+                BuckOutPathKind::Configuration,
+            ),
+            None,
+        )?;
+
+        let res = buck_out_parser.parse(toolchain_path.as_str())?;
+
+        match res {
+            BuckOutPathType::RuleOutput {
+                path,
+                target_label,
+                short_path,
+                common_attrs,
+            } => {
+                assert_eq!(
+                    short_path,
+                    ForwardRelativePathBuf::new("output".to_owned()).unwrap(),
+                );
+                assert_eq!(target_label, expected_target_label);
+                assert_eq!(path, expected_cell_path);
+                assert_eq!(
+                    common_attrs.config_hash.as_deref(),
+                    Some(cfg.output_hash().as_str())
+                );
+                assert_eq!(
+                    common_attrs.exec_cfg_hash.as_deref(),
+                    Some(exec_cfg.output_hash().as_str())
+                );
+                assert_eq!(common_attrs.content_hash, None);
+                assert_eq!(
+                    common_attrs.raw_path_to_output.as_str(),
+                    "bar/path/to/target/__target_name__/output"
+                )
+            }
+            _ => panic!("Should have parsed buck-out path successfully"),
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_malformed_exec_cfg_hash_is_rejected() {
+        let (buck_out_parser, config_hash, _, _) = get_test_data();
+        for hashes in [
+            format!("{config_hash}-"),
+            format!("-{config_hash}"),
+            format!("{config_hash}-not_a_hash"),
+            format!("{config_hash}-{config_hash}-{config_hash}"),
+        ] {
+            let path =
+                format!("buck-out/v2/art/bar/{hashes}/path/to/target/__target_name__/output");
+            assert!(buck_out_parser.parse(&path).is_err(), "{path}");
+        }
     }
 
     #[test]

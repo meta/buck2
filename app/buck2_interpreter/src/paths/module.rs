@@ -13,6 +13,7 @@ use std::hash::Hasher;
 
 use allocative::Allocative;
 use buck2_core::bxl::BxlFilePath;
+use buck2_core::bzl::ImportFormat;
 use buck2_core::bzl::ImportPath;
 use buck2_core::cells::cell_path::CellPath;
 use dupe::Dupe;
@@ -53,13 +54,25 @@ impl Equivalent<OwnedStarlarkModulePath> for StarlarkModulePath<'_> {
 }
 
 impl<'a> StarlarkModulePath<'a> {
-    /// The module that a `load()` of `path` names: data for a `.json` or `.toml` file, and
-    /// Starlark for any other file.
+    /// The module that a `load()` of `path` names: its [`ImportPath::format`] in the
+    /// module-path vocabulary. Asking the path rather than the extension means a bare
+    /// `ImportPath` always resolves to the type it was loaded as, e.g. `uv.lock?as=toml`.
     pub fn for_import(path: &'a ImportPath) -> Self {
-        match path.path().path().extension() {
-            Some("json") => Self::JsonFile(path),
-            Some("toml") => Self::TomlFile(path),
-            _ => Self::LoadFile(path),
+        match path.format() {
+            ImportFormat::Bzl => Self::LoadFile(path),
+            ImportFormat::Json => Self::JsonFile(path),
+            ImportFormat::Toml => Self::TomlFile(path),
+        }
+    }
+
+    /// The [`ImportPath`] behind anything a `load()` can name. `None` only for
+    /// `.bxl`, which cannot be loaded.
+    pub fn unpack_import_path(self) -> Option<&'a ImportPath> {
+        match self {
+            StarlarkModulePath::LoadFile(p)
+            | StarlarkModulePath::JsonFile(p)
+            | StarlarkModulePath::TomlFile(p) => Some(p),
+            StarlarkModulePath::BxlFile(_) => None,
         }
     }
 

@@ -34,6 +34,17 @@ pub(crate) type KeySlots<E> = SmallVec<[Slot<E>; 1]>;
 pub(crate) type KeyAssertions<E> =
     SmallVec<[(BranchId, History<Revision, <E as Env>::AssertionData>); 1]>;
 
+// Keep room for a fork and its parent. Waiting for quarter occupancy
+// leaves room for more forks after each resize. SmallVec::grow sets
+// the capacity even when the new allocation is smaller.
+fn remove_branch_entry<T>(entries: &mut SmallVec<[T; 1]>, index: usize) {
+    entries.remove(index);
+    let capacity = entries.capacity();
+    if capacity > 2 && entries.len() <= capacity / 4 {
+        entries.grow(capacity / 2);
+    }
+}
+
 /// The core state (`incrementality.md` §4): the branch tree, one slot per key and branch, and
 /// the assertion histories of injected keys.
 ///
@@ -288,12 +299,12 @@ impl<E: Env> CoreState<E> {
                 if slots[index].claim.is_some() {
                     affected.push(key);
                 }
-                slots.remove(index);
+                remove_branch_entry(slots, index);
             }
         }
         for (key, histories) in self.assertions.iter_mut() {
             if let Some(index) = histories.iter().position(|(hb, _)| *hb == b) {
-                histories.remove(index);
+                remove_branch_entry(histories, index);
                 affected.push(*key);
             }
         }

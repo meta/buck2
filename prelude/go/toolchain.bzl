@@ -63,6 +63,7 @@ GoToolchainInfo = provider(
 def get_toolchain_env_vars(toolchain: GoToolchainInfo) -> dict[str, str | cmd_args | Artifact]:
     env = {
         "GOARCH": toolchain.env_go_arch,
+        "GOENV": "off",
         "GOEXPERIMENT": ",".join(toolchain.env_go_experiment),
         "GOOS": toolchain.env_go_os,
     }

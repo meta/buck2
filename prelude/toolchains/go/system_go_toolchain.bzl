@@ -43,7 +43,7 @@ def _system_go_toolchain_impl(ctx):
     # Since we don't know the user's GOROOT location at analysis time, we copy it
     # at build time. A symlink won't work because .project() requires a real directory.
     # We use a Go binary for the copy as it's more portable than shell scripts.
-    ctx.actions.run([ctx.attrs.copy_goroot[RunInfo], "-o", go_root.as_output()], category = "go_copy_goroot")
+    ctx.actions.run([ctx.attrs.copy_goroot[RunInfo], "-o", go_root.as_output()], env = {"GOENV": "off"}, category = "go_copy_goroot")
 
     suffix = ".exe" if go_os == "windows" else ""
     tool_prefix = "pkg/tool/{}_{}".format(go_os, go_arch)

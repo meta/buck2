@@ -313,6 +313,14 @@ impl<'v> CommandLineArgLike<'v> for ResolvedStringWithMacros<'v> {
     }
 }
 
+/// The resolved value of an `attrs.arg()` attribute.
+///
+/// It consists of a sequence of literal string parts and macros, such as
+/// `$(location ...)`, `$(exe ...)` and query macros. When it is used in
+/// `cmd_args` or passed as an input to `ctx.actions.run`, the macros are
+/// expanded and the artifacts they reference are tracked as inputs. If it
+/// contains no macros, it compares equal to the plain string with the same
+/// contents.
 #[starlark_value(type = "ResolvedStringWithMacros")]
 impl<'v> StarlarkValue<'v> for ResolvedStringWithMacros<'v> {
     fn equals(this: &Self, other: Either<&Self, &str>) -> bool {
@@ -328,6 +336,10 @@ impl<'v> StarlarkValue<'v> for ResolvedStringWithMacros<'v> {
     }
 
     #[starlark(method)]
+    /// Returns whether the first literal part starts with `prefix`.
+    ///
+    /// Only the first literal part is examined. If the value starts with a
+    /// macro, this returns `False`.
     fn startswith(
         this: &ResolvedStringWithMacros<'v>,
         #[starlark(require = pos)] prefix: &str,

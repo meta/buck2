@@ -35,6 +35,7 @@ rust_library(
         "fbsource//third-party/rust:tower",
         "fbsource//third-party/rust:tracing",
         "fbsource//third-party/rust:uuid",
+        "//buck2/app/buck2_build_info:buck2_build_info",
         "//buck2/app/buck2_re_configuration:buck2_re_configuration",
         "//buck2/app/buck2_util:buck2_util",
         "//buck2/gazebo/dupe:dupe",

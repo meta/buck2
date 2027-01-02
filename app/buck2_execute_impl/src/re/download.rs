@@ -42,6 +42,7 @@ use buck2_execute::execute::manager::CommandExecutionManager;
 use buck2_execute::execute::manager::CommandExecutionManagerExt;
 use buck2_execute::execute::manager::CommandExecutionManagerWithClaim;
 use buck2_execute::execute::output::CommandStdStreams;
+use buck2_execute::execute::request::CommandExecutionInput;
 use buck2_execute::execute::request::CommandExecutionOutput;
 use buck2_execute::execute::request::CommandExecutionOutputRef;
 use buck2_execute::execute::request::CommandExecutionPaths;
@@ -500,9 +501,8 @@ impl CasDownloader<'_> {
         // 3. pass those new ArtifactValue to the materializer
         phases.tree_count = output_spec.output_directories().len() as u64;
         let mut start = Instant::now();
-        let input_dir = paths.input_directory();
         let output_paths = paths.output_paths();
-        let mut input_dir = input_dir.clone().into_builder();
+        let mut input_dir = inputs_without_previous_outputs(paths)?;
 
         for x in output_spec.output_files() {
             let digest = FileDigest::from_re(&x.digest.digest, self.digest_config)?;
@@ -610,6 +610,21 @@ impl CasDownloader<'_> {
     }
 }
 
+/// Returns the inputs that an output symlink can point at, without the previous outputs that an
+/// incremental action got as inputs. Otherwise, the download would find the previous copy of an
+/// output that the run deleted, and return it as an output of this run.
+fn inputs_without_previous_outputs(
+    paths: &CommandExecutionPaths,
+) -> buck2_error::Result<ActionDirectoryBuilder> {
+    let mut inputs = paths.input_directory().clone().into_builder();
+    for input in paths.inputs() {
+        if let CommandExecutionInput::IncrementalRemoteOutput(path, _) = input {
+            inputs.remove_prefix(path.as_forward_relative_path())?;
+        }
+    }
+    Ok(inputs)
+}
+
 /// The outputs at the paths they resolve to, for the paranoid download to put there.
 fn output_payloads(
     artifact_fs: &ArtifactFs,
@@ -660,7 +675,25 @@ impl FromResidual<ControlFlow<Self, Infallible>> for DownloadResult {
 
 #[cfg(test)]
 mod tests {
+    use buck2_core::cells::CellResolver;
+    use buck2_core::cells::cell_root_path::CellRootPathBuf;
+    use buck2_core::cells::name::CellName;
+    use buck2_core::fs::buck_out_path::BuckOutPathResolver;
+    use buck2_core::fs::buck_out_path::BuckOutTestPath;
+    use buck2_core::fs::project::ProjectRootTemp;
+    use buck2_execute::digest::CasDigestToReExt;
+    use buck2_execute::directory::ActionDirectoryEntry;
+    use buck2_execute::directory::ActionSharedDirectory;
+    use buck2_execute::directory::INTERNER;
+    use buck2_execute::execute::action_digest::ActionDigest;
+    use buck2_execute::execute::request::OutputCreationBehavior;
+    use buck2_execute::execute::target::CommandExecutionTarget;
+    use buck2_execute::re::manager::UnconfiguredRemoteExecutionClient;
+    use buck2_execute::re::remote_action_result::ActionCacheResult;
+    use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
+
     use super::*;
+    use crate::materializer::core::DiskStateMaterializer;
 
     #[test]
     fn test_download_phases_to_proto() {
@@ -680,6 +713,167 @@ mod tests {
                 tree_count: 1,
             },
             "each phase goes to its own field, and an unmeasured one stays unset"
+        );
+    }
+
+    fn file(content: &[u8]) -> FileMetadata {
+        FileMetadata {
+            digest: TrackedFileDigest::from_content(
+                content,
+                DigestConfig::testing_default().cas_digest_config(),
+            ),
+            is_executable: false,
+        }
+    }
+
+    fn output(name: &str, create: OutputCreationBehavior) -> CommandExecutionOutput {
+        CommandExecutionOutput::TestPath {
+            path: BuckOutTestPath::new(
+                ForwardRelativePathBuf::unchecked_new("outputs".to_owned()),
+                ForwardRelativePathBuf::unchecked_new(name.to_owned()),
+            ),
+            create,
+        }
+    }
+
+    /// The outputs `created`, `log`, and `state`, sorted by path. Buck2 makes a directory at
+    /// `created` before the run.
+    fn outputs() -> [CommandExecutionOutput; 3] {
+        [
+            output("created", OutputCreationBehavior::Create),
+            output("log", OutputCreationBehavior::Parent),
+            output("state", OutputCreationBehavior::Parent),
+        ]
+    }
+
+    /// The paths of an action that declares [`outputs`] and gets `previous_outputs` as inputs.
+    fn paths_with_previous_outputs(
+        previous_outputs: Vec<(&str, ActionDirectoryEntry<ActionSharedDirectory>)>,
+    ) -> CommandExecutionPaths {
+        let project = ProjectRootTemp::new().unwrap();
+        let fs = ArtifactFs::new(
+            CellResolver::testing_with_name_and_path(
+                CellName::testing_new("cell"),
+                CellRootPathBuf::testing_new("cell"),
+            ),
+            BuckOutPathResolver::new(ProjectRelativePathBuf::testing_new("buck-out/v2")),
+            project.path().dupe(),
+        );
+        let mut inputs = Vec::new();
+        for (name, entry) in previous_outputs {
+            let path = output(name, OutputCreationBehavior::Parent)
+                .as_ref()
+                .resolve(&fs, None)
+                .unwrap()
+                .into_path();
+            inputs.push(CommandExecutionInput::IncrementalRemoteOutput(path, entry));
+        }
+        CommandExecutionPaths::new(
+            inputs,
+            outputs().into_iter().collect(),
+            &fs,
+            DigestConfig::testing_default(),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[derive(Debug)]
+    struct TestTarget;
+
+    impl CommandExecutionTarget for TestTarget {
+        fn re_action_key(&self) -> String {
+            "action".to_owned()
+        }
+
+        fn re_affinity_key(&self) -> String {
+            "affinity".to_owned()
+        }
+
+        fn as_proto_action_key(&self) -> buck2_data::ActionKey {
+            Default::default()
+        }
+
+        fn as_proto_action_name(&self) -> buck2_data::ActionName {
+            Default::default()
+        }
+    }
+
+    /// When a run gets its previous `log` and `state` but returns only a new `log`, its outputs
+    /// are the new `log` and the `created` directory.
+    #[tokio::test]
+    async fn previous_output_that_the_run_did_not_return_is_not_an_output() {
+        let digest_config = DigestConfig::testing_default();
+        let project = ProjectRootTemp::new().unwrap();
+        let materializer = DiskStateMaterializer::testing_new(project.path().dupe()).unwrap();
+        let use_case = RemoteExecutorUseCase::buck2_default();
+        let re_client =
+            UnconfiguredRemoteExecutionClient::testing_new_dummy().with_use_case(use_case);
+        let output_trees_download_config = OutputTreesDownloadConfig::new(None);
+        let downloader = CasDownloader {
+            materializer: &materializer,
+            re_client: &re_client,
+            digest_config,
+            paranoid: None,
+            output_trees_download_config: &output_trees_download_config,
+        };
+
+        let mut state = ActionDirectoryBuilder::empty_exhaustive();
+        state
+            .insert(
+                ForwardRelativePath::unchecked_new("file"),
+                DirectoryEntry::Leaf(ActionDirectoryMember::File(file(b"previous"))),
+            )
+            .unwrap();
+        let state = state
+            .fingerprint(digest_config.as_directory_serializer())
+            .shared(&*INTERNER);
+        let paths = paths_with_previous_outputs(vec![
+            (
+                "log",
+                DirectoryEntry::Leaf(ActionDirectoryMember::File(file(b"previous"))),
+            ),
+            ("state", DirectoryEntry::Dir(state)),
+        ]);
+        let [created, log, state] = outputs();
+
+        let returned = TrackedFileDigest::from_content(b"new", digest_config.cas_digest_config());
+        let mut response = RE::ActionResultResponse::default();
+        response.action_result.output_files = vec![RE::TFile {
+            name: paths.output_paths()[1].0.as_str().to_owned(),
+            digest: RE::DigestWithStatus {
+                digest: returned.to_re(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let now = Timestamp::now();
+
+        let returned_outputs = downloader
+            .extract_artifacts(
+                &ReActionIdentity::new(&TestTarget, None, &paths),
+                &paths,
+                [created.as_ref(), log.as_ref(), state.as_ref()],
+                &ActionCacheResult(response, buck2_data::CacheType::ActionCache),
+                now,
+                &CasDownloadInfo::new_execution(
+                    ActionDigest::empty(digest_config.cas_digest_config()),
+                    use_case,
+                    now,
+                    Default::default(),
+                ),
+                &mut DownloadPhases::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            returned_outputs.keys().collect::<Vec<_>>(),
+            [&created, &log]
+        );
+        assert_eq!(
+            returned_outputs.get(&log).unwrap(),
+            &ArtifactValue::file(file(b"new"))
         );
     }
 }

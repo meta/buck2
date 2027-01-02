@@ -98,6 +98,30 @@ async fn test_incremental_file_not_materialized_after_daemon_restart(
 }
 
 #[buck_test(meta_only = "remote execution")]
+async fn test_incremental_run_starts_from_outputs_of_failed_run(buck: &Buck) -> anyhow::Result<()> {
+    let target = "root//:plate";
+    let seed = || format!("test.seed={}", random_string());
+
+    let result = buck.run(&[target, "--remote-only", "-c", &seed()]).await?;
+    assert_eq!(result.stdout, "0");
+
+    buck.build(&[
+        target,
+        "--remote-only",
+        "-c",
+        &seed(),
+        "-c",
+        "test.fail=true",
+    ])
+    .await
+    .expect_failure();
+
+    let result = buck.run(&[target, "--remote-only", "-c", &seed()]).await?;
+    assert_eq!(result.stdout, "2");
+    Ok(())
+}
+
+#[buck_test(meta_only = "remote execution")]
 async fn test_remote_cache_is_used(buck: &Buck) -> anyhow::Result<()> {
     let seed = random_string();
     let result = buck

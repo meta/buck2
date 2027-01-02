@@ -2,6 +2,7 @@ seed_val = read_config("test", "seed", "42")
 
 china(
     name = "plate",
+    fail = read_config("test", "fail", "") == "true",
     increment = "increment.py",
     invalidate = seed_val,
 )

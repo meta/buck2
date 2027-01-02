@@ -118,13 +118,36 @@ main = bxl_main(
 Running the script prints the path of `output.txt`, which contains
 `content: hello`.
 
+## Building targets named in the file
+
+`configured_targets()` and `analysis()` work in a dynamic action, so it can look
+up targets whose labels it reads from a file. Use their outputs as inputs to an
+action, and Buck2 builds them first. This impl function concatenates the outputs
+of the targets listed in `file`, one label per line:
+
+```python
+def concat_impl(bxl_ctx: bxl.Context, file: ArtifactValue, output: OutputArtifact):
+    inputs = []
+    for label in file.read_string().splitlines():
+        target = bxl_ctx.configured_targets(label)
+        inputs += bxl_ctx.analysis(target).providers()[DefaultInfo].default_outputs
+
+    script = 'out="$1"; shift; cat "$@" > "$out"'
+    bxl_ctx.bxl_actions().actions.run(
+        ["sh", "-c", script, "--", output, inputs],
+        category = "concat",
+    )
+    return []
+```
+
 ## Limitations
 
 - `ctx.output` is not available from a dynamic lambda. This means you can’t
   ensure artifacts or print cached outputs within a dynamic lambda.
 - Error messages from skipping incompatible targets are only emitted to the
   console, and not cached in the stderr
-- `build()` is not available from a dynamic lambda
+- `build()` is not available from a dynamic lambda. Use a target's outputs as
+  action inputs instead, as shown [above](#building-targets-named-in-the-file).
 - `bxl_actions` in a dynamic lambda always inherits the execution platform
   resolution of the root/parent BXL.
   - The expected usage of `bxl_actions` from within a dynamic lambda is to

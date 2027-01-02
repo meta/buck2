@@ -831,10 +831,8 @@ def _encode_kotlin_extra_params(
     if kotlin_toolchain.kosabi_stubs_gen_k2_plugin != None:
         kosabiPluginOptionsMap["kosabi_stubs_gen_k2_plugin"] = kotlin_toolchain.kosabi_stubs_gen_k2_plugin
 
-    if kotlin_toolchain.kosabi_applicability_plugin != None:
-        kosabiPluginOptionsMap["kosabi_applicability_plugin"] = kotlin_toolchain.kosabi_applicability_plugin
-
     if kosabi_applicability_cell_root != None:
+        kosabiPluginOptionsMap["kosabi_applicability_plugin"] = kotlin_toolchain.kosabi_applicability_plugin
         kosabiPluginOptionsMap["kosabi_applicability_cell_root"] = cmd_args(kosabi_applicability_cell_root, delimiter = "")
 
     if kotlin_toolchain.kosabi_jvm_abi_gen_k2_plugin != None:

@@ -74,3 +74,72 @@ as follows:
 - `remote_execution_properties` - other additional properties.
   - If the RE engine requires a container image, this can be done by setting
     `container-image` to an image URL, as is done in the example above.
+
+## Remote caching without remote execution
+
+Buck2 can use a remote cache on its own, with every action still run locally.
+The server needs the action cache, CAS and capabilities services of the
+[remote execution API](https://github.com/bazelbuild/remote-apis), and the
+ByteStream service for large files.
+[bazel-remote](https://github.com/buchgr/bazel-remote) provides all of them. For
+a server without the capabilities service, set `capabilities = false` under
+`[buck2_re_client]`. A cache like this is a low-effort way to share build
+results between checkouts on one machine, or across a small team.
+
+Start the cache, here bazel-remote with its gRPC endpoint on port 9092:
+
+```sh
+bazel-remote --dir ~/.cache/bazel-remote --max_size 20 \
+    --grpc_address 127.0.0.1:9092 --http_address 127.0.0.1:8080
+```
+
+Both addresses are local because bazel-remote accepts reads and writes from
+anyone who can reach it unless authentication is configured. Set up
+authentication and TLS before you share it over a network.
+
+Then point Buck2 at it in `.buckconfig`, or in `.buckconfig.local` to keep the
+setting to one checkout:
+
+```ini
+[buck2_re_client]
+action_cache_address = grpc://127.0.0.1:9092
+cas_address = grpc://127.0.0.1:9092
+# Required even when nothing runs remotely. Buck2 asks this address for the
+# server's capabilities but sends it no actions to run.
+engine_address = grpc://127.0.0.1:9092
+# bazel-remote serves plain gRPC unless it is given a TLS certificate.
+tls = false
+
+[buck2]
+# Upload the results of actions that don't set `allow_cache_upload` themselves.
+default_allow_cache_upload = true
+```
+
+In the execution platform, run actions locally and enable the cache:
+
+```python
+CommandExecutorConfig(
+    local_enabled = True,
+    remote_enabled = False,
+    # Look up action results in the cache before running an action.
+    remote_cache_enabled = True,
+    # Upload the results of local actions to the cache.
+    allow_cache_uploads = True,
+)
+```
+
+The result of a run action is uploaded only when the platform sets
+`allow_cache_uploads` and the action allows it: through its own
+`allow_cache_upload` argument, or through `buck2.default_allow_cache_upload`
+when it doesn't set one. To only read from the cache, for example when CI fills
+a shared one, set `allow_cache_uploads = False` in the platform.
+
+Buck2 restarts its daemon when `[buck2_re_client]` changes in `.buckconfig` or
+`.buckconfig.local`. If you change it in a file that one of those includes, run
+`buck2 kill` for the change to take effect.
+
+A cache key covers an action's command line, declared inputs and the environment
+variables that the action sets. It does not cover variables that a local action
+inherits from the host, such as `PATH` or `LANG`, or tools and headers that it
+finds on the host. Share a cache only between machines where these match, or use
+hermetic toolchains and set the variables that affect outputs in the action.
